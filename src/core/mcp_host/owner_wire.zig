@@ -114,7 +114,7 @@ pub const OwnerMessage = union(enum) {
     /// falls back for that server, or ends that call as one that never went
     /// out, and every other key on the connection keeps working.
     refused: struct { reason: Refused, key: ?share_key.Key = null, call: ?u32 = null },
-    status: struct { key: share_key.Key, phase: mcp.engine.Phase, version: ?[]const u8 = null, last_error: ?[]const u8 = null, stderr_tail: ?[]const u8 = null, instructions: ?[]const u8 = null, exit_code: ?u8 = null, exit_signal: ?u8 = null, stray_line: ?[]const u8 = null, list_refusal: ?[]const u8 = null },
+    status: struct { key: share_key.Key, phase: mcp.engine.Phase, version: ?[]const u8 = null, last_error: ?[]const u8 = null, stderr_tail: ?[]const u8 = null, instructions: ?[]const u8 = null, exit_code: ?u8 = null, exit_signal: ?u8 = null, stray_line: ?[]const u8 = null, list_refusal: ?[]const u8 = null, tools_pending: bool = false },
 };
 
 pub const Message = union(enum) {
@@ -310,6 +310,8 @@ fn writeOwnerFields(writer: *std.Io.Writer, comptime tag: std.meta.Tag(OwnerMess
             if (m.exit_signal) |value| try uint(writer, "exit_signal", value);
             if (m.stray_line) |value| try textField(writer, "stray_line", value);
             if (m.list_refusal) |value| try textField(writer, "list_refusal", value);
+            // Only when it waits, so a status reads the same to an owner or a session built before the field.
+            if (m.tools_pending) try boolean(writer, "tools_pending", true);
         },
     }
 }
@@ -441,6 +443,7 @@ fn ownerMessage(object: std.json.ObjectMap, tag: std.meta.Tag(OwnerMessage)) Dec
             .exit_signal = try optionalU8(object, "exit_signal"),
             .stray_line = try optionalText(object, "stray_line"),
             .list_refusal = try optionalText(object, "list_refusal"),
+            .tools_pending = try boolFieldDefault(object, "tools_pending", false),
         } },
     };
 }
@@ -766,6 +769,16 @@ test "every owner message round-trips" {
     const refusing = try expectOwner(a, .{ .status = .{ .key = key, .phase = .ready, .list_refusal = "a field is written twice" } });
     try testing.expectEqualStrings("a field is written twice", refusing.status.list_refusal.?);
 
+    // A server that waits for its first tool list says so in its status, so a
+    // session shows it as loading. A status without the field, as an older
+    // owner sends, means it waits for none.
+    const pending = try expectOwner(a, .{ .status = .{ .key = key, .phase = .ready, .tools_pending = true } });
+    try testing.expect(pending.status.tools_pending);
+    try testing.expect(!refusing.status.tools_pending);
+    const older = try decode(a, "{\"v\":2,\"t\":\"status\",\"key\":\"00112233445566778899aabbccddeeff\",\"phase\":\"ready\"}");
+    try testing.expect(!older.owner.status.tools_pending);
+    try testing.expectError(error.Malformed, decode(a, "{\"v\":2,\"t\":\"status\",\"key\":\"00112233445566778899aabbccddeeff\",\"phase\":\"ready\",\"tools_pending\":1}"));
+
     // Why a call was lost crosses with its end, so a shared call logs as
     // detailed a reason as one this session ran itself.
     const lost_call = try expectOwner(a, .{ .called = .{ .id = 5, .outcome = .lost, .maybe_ran = true, .timed_out = false, .lost_why = .link_down } });
@@ -782,8 +795,12 @@ test "what the owner's engine left out of a list crosses with it, by reason, and
     var dropped: mcp.tools.Dropped = .{};
     dropped.add(.repeated_field, 2);
     dropped.add(.over_limit, 1);
+    dropped.add(.escaped_name, 4);
     const sent = try expectOwner(a, .{ .tools = .{ .key = key, .ok = true, .fresh = true, .needs_auth = false, .dropped = dropped } });
     try testing.expectEqual(dropped, sent.tools.dropped);
+    // Each reason is its own field, so a session that has no field for a reason skips it: no wire code knows `escaped_name`.
+    const frame_with_escaped = try encode(a, @as(OwnerMessage, .{ .tools = .{ .key = key, .ok = true, .fresh = true, .needs_auth = false, .dropped = dropped } }));
+    try testing.expect(std.mem.find(u8, frame_with_escaped, "\"dropped_escaped_name\":4") != null);
     // Only the reasons that left tools out are written, so a frame that left none out is the frame an older owner sends.
     const frame = try encode(a, @as(OwnerMessage, .{ .tools = .{ .key = key, .ok = true, .fresh = true, .needs_auth = false } }));
     try testing.expect(std.mem.find(u8, frame, "dropped_") == null);

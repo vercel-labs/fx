@@ -12,6 +12,7 @@ pub const cache = @import("cache.zig");
 pub const view = @import("view.zig");
 pub const codex = @import("codex.zig");
 pub const grok = @import("grok.zig");
+const testing_allocator = @import("../core/shared/testing_allocator.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -48,7 +49,9 @@ pub const Response = struct {
     body: []u8,
 };
 
-pub const FetchError = error{ Cancelled, Unavailable, OutOfMemory };
+/// `Unavailable` means no usable answer arrived. `BadResponse` means an answer
+/// arrived but cannot be used.
+pub const FetchError = error{ Cancelled, Unavailable, BadResponse, OutOfMemory };
 
 pub const Host = struct {
     ctx: ?*anyopaque = null,
@@ -214,9 +217,14 @@ pub const Snapshot = struct {
 
     /// When the numbers on screen were fetched, if any are shown.
     pub fn fetchedAtMs(self: *const Snapshot) ?i64 {
+        return self.fetchedAtMsFor(.today);
+    }
+
+    /// When the numbers shown for `period` were fetched, if today's numbers are included.
+    pub fn fetchedAtMsFor(self: *const Snapshot, period: Period) ?i64 {
         if (self.scope == .codex) return self.codex_at_ms;
         if (self.scope == .grok) return self.grok_at_ms;
-        return self.views[0].fetched_at_ms;
+        return self.of(period).fetched_at_ms;
     }
 
     pub fn deinit(self: *Snapshot) void {
@@ -255,6 +263,9 @@ pub const Dashboard = struct {
     session: ?Session = null,
     unavailable: ?Unavailable = null,
     entry: ?cache.Owned = null,
+    /// In-memory partial result for the fetch in flight (or retained after a
+    /// later request fails); never written to the shared cache file.
+    partial: ?Partial = null,
     failure: ?Failure = null,
     /// Bumps on every change the UI should redraw for. `usize` keeps it
     /// atomic on wasm32; readers only compare it, so wrapping is harmless.
@@ -288,6 +299,8 @@ pub const Dashboard = struct {
         self.queued_job = null;
         if (self.session) |*s| s.deinit(self.gpa);
         self.session = null;
+        if (self.partial) |*p| p.owned.deinit();
+        self.partial = null;
         if (self.entry) |*e| e.deinit();
         self.entry = null;
         self.is_open = false;
@@ -319,7 +332,7 @@ pub const Dashboard = struct {
         self.is_open = false;
     }
 
-    /// `r`. Returns whether a fetch started.
+    /// `Ctrl+R`. Returns whether a fetch started.
     pub fn refresh(self: *Dashboard) bool {
         self.mutex.lockUncancelable(self.io());
         defer self.mutex.unlock(self.io());
@@ -352,12 +365,58 @@ pub const Dashboard = struct {
         return self.generation.load(.acquire);
     }
 
+    const PartialState = struct {
+        entry: ?cache.Entry,
+        days_7_entry: ?cache.Entry,
+        month_entry: ?cache.Entry,
+        available: view.Availability,
+    };
+
+    fn resolveSnapshotPartialLocked(
+        self: *const Dashboard,
+        gpa: Allocator,
+        now: i64,
+        merged_partial: *?cache.Owned,
+    ) PartialState {
+        const base: ?cache.Entry = if (self.entry) |e| e.entry else null;
+        const fallback: PartialState = .{
+            .entry = base,
+            .days_7_entry = base,
+            .month_entry = base,
+            .available = .{},
+        };
+        const s = self.session orelse return fallback;
+        const p = self.partial orelse return fallback;
+        if (!std.mem.eql(u8, &s.identity, &p.identity)) return fallback;
+        const today = report.utcDay(now);
+        const base_fin = if (base) |b| cache.finishedBy(b.finished, now) else null;
+        const base_finished_today = if (base_fin) |f| f.day == today else false;
+        const base_has_finished = base_fin != null;
+        var incoming = p.owned.entry;
+        if (base_finished_today and !p.available.month) incoming.finished = null;
+        const combined = cache.merge(base orelse .{}, incoming, now);
+        merged_partial.* = cache.own(gpa, p.identity, combined) catch return fallback;
+        const merged = merged_partial.*.?.entry;
+        return .{
+            .entry = merged,
+            .days_7_entry = if (p.available.days_7 or base_finished_today or !base_has_finished) merged else base,
+            .month_entry = if (p.available.month or base_finished_today or !base_has_finished) merged else base,
+            .available = .{
+                .days_7 = base_has_finished or p.available.days_7,
+                .month = base_has_finished or p.available.month,
+            },
+        };
+    }
+
     pub fn snapshot(self: *Dashboard, gpa: Allocator) Allocator.Error!Snapshot {
         self.mutex.lockUncancelable(self.io());
         defer self.mutex.unlock(self.io());
         self.reloadEntryLocked();
         const now = self.host.now_fn(self.host.ctx);
-        const entry: ?cache.Entry = if (self.entry) |e| e.entry else null;
+        var merged_partial: ?cache.Owned = null;
+        defer if (merged_partial) |*m| m.deinit();
+        const state = self.resolveSnapshotPartialLocked(gpa, now, &merged_partial);
+        const entry = state.entry;
         var arena = std.heap.ArenaAllocator.init(gpa);
         errdefer arena.deinit();
         const label = try arena.allocator().dupe(u8, if (self.session) |s| s.label else "");
@@ -365,7 +424,12 @@ pub const Dashboard = struct {
         var built: usize = 0;
         errdefer for (views[0..built]) |*v| v.deinit();
         for (Period.all, 0..) |period, i| {
-            views[i] = try view.build(gpa, entry, period, now);
+            const period_entry = switch (period) {
+                .today => state.entry,
+                .days_7 => state.days_7_entry,
+                .month => state.month_entry,
+            };
+            views[i] = try view.buildParts(gpa, period_entry, period, now, state.available);
             built += 1;
         }
         const status: Status = if (self.unavailable) |u|
@@ -485,13 +549,18 @@ pub const Dashboard = struct {
         self.fetch_state.failed_at_ms = null;
         self.fetch_owed = true;
         // Another identity's numbers never stay on screen (ShowsOwnIdentity).
+        if (self.partial) |*p| p.owned.deinit();
+        self.partial = null;
         if (self.entry) |*e| e.deinit();
-        self.entry = self.readCache(identity);
+        self.entry = null;
+        self.reloadEntryLocked();
     }
 
     fn dropSessionLocked(self: *Dashboard, reason: Unavailable) void {
         if (self.session) |*s| s.deinit(self.gpa);
         self.session = null;
+        if (self.partial) |*p| p.owned.deinit();
+        self.partial = null;
         if (self.entry) |*e| e.deinit();
         self.entry = null;
         self.unavailable = reason;
@@ -505,18 +574,15 @@ pub const Dashboard = struct {
     fn reloadEntryLocked(self: *Dashboard) void {
         const s = self.session orelse return;
         var fresh = self.readCache(s.identity) orelse return;
-        const current = if (self.entry) |*e| e else {
-            self.entry = fresh;
-            return;
-        };
         const now = self.host.now_fn(self.host.ctx);
-        const merged = cache.own(self.gpa, s.identity, cache.merge(current.entry, fresh.entry, now)) catch {
-            current.deinit();
-            self.entry = fresh;
+        const base: cache.Entry = if (self.entry) |*e| e.entry else .{};
+        const merged = cache.own(self.gpa, s.identity, cache.merge(base, fresh.entry, now)) catch {
+            // Keep the existing in-memory entry (or null) on OOM so an unfiltered future-day cache never enters self.entry.
+            fresh.deinit();
             return;
         };
         fresh.deinit();
-        current.deinit();
+        if (self.entry) |*e| e.deinit();
         self.entry = merged;
     }
 
@@ -602,20 +668,7 @@ pub const Dashboard = struct {
         switch (outcome) {
             .stored => |owned| {
                 self.fetch_state.failed_at_ms = null;
-                const current = if (self.session) |s| std.mem.eql(u8, &s.identity, &job.identity) else false;
-                if (current) {
-                    // This sign-in has had its fetch.
-                    self.fetch_owed = false;
-                    self.failure = null;
-                    if (self.entry) |*e| e.deinit();
-                    self.entry = owned;
-                    self.adoptRenewedBearerLocked(job);
-                } else {
-                    // The sign-in changed mid-fetch: the answer is cached
-                    // for its own identity but not shown.
-                    var o = owned;
-                    o.deinit();
-                }
+                self.installOwnedLocked(job, owned);
             },
             .failed => |failure| {
                 // Only this sign-in's own failures hold its floor.
@@ -631,6 +684,61 @@ pub const Dashboard = struct {
         self.bump();
     }
 
+    fn installOwnedLocked(self: *Dashboard, job: *const Job, owned: cache.Owned) void {
+        const current = if (self.session) |s| std.mem.eql(u8, &s.identity, &job.identity) else false;
+        if (current) {
+            // This sign-in has had its fetch.
+            self.fetch_owed = false;
+            self.failure = null;
+            if (self.partial) |*p| p.owned.deinit();
+            self.partial = null;
+            if (self.entry) |*e| e.deinit();
+            self.entry = owned;
+            self.adoptRenewedBearerLocked(job);
+        } else {
+            // The sign-in changed mid-fetch: the answer is cached
+            // for its own identity but not shown.
+            var o = owned;
+            o.deinit();
+        }
+    }
+
+    fn publishPartial(self: *Dashboard, job: *const Job, fetched: cache.Entry, available: view.Availability) void {
+        self.mutex.lockUncancelable(self.io());
+        defer self.mutex.unlock(self.io());
+        const s = self.session orelse return;
+        if (!std.mem.eql(u8, &s.identity, &job.identity)) return;
+        const now = self.host.now_fn(self.host.ctx);
+        const existing: ?Partial = if (self.partial) |p| (if (std.mem.eql(u8, &p.identity, &job.identity)) p else null) else null;
+        const base: ?cache.Entry = if (existing) |p| p.owned.entry else if (self.entry) |e| e.entry else null;
+        const base_fin = if (base) |b| cache.finishedBy(b.finished, now) else null;
+        const base_days_7 = if (existing) |p| p.available.days_7 else base_fin != null;
+        const base_month = if (existing) |p| p.available.month else base_fin != null;
+        var incoming = fetched;
+        var inc_fin = cache.finishedBy(incoming.finished, now);
+        if (base_month and base_fin != null and inc_fin != null and base_fin.?.day == inc_fin.?.day and !available.month) {
+            incoming.finished = null;
+            inc_fin = null;
+        }
+        const merged = cache.merge(base orelse .{}, incoming, now);
+        const owned = cache.own(self.gpa, job.identity, merged) catch return;
+        if (self.partial) |*p| p.owned.deinit();
+        const took_incoming = inc_fin != null and (base_fin == null or inc_fin.?.day >= base_fin.?.day);
+        self.partial = .{
+            .identity = job.identity,
+            .owned = owned,
+            .available = if (took_incoming)
+                available
+            else if (base_fin != null)
+                .{ .days_7 = base_days_7, .month = base_month }
+            else
+                .{ .days_7 = false, .month = false },
+        };
+        self.failure = null;
+        self.adoptRenewedBearerLocked(job);
+        self.bump();
+    }
+
     /// Later fetches send the token a refused fetch renewed to, unless the
     /// session took a fresher one from fx while the fetch ran.
     fn adoptRenewedBearerLocked(self: *Dashboard, job: *const Job) void {
@@ -642,6 +750,12 @@ pub const Dashboard = struct {
         self.gpa.free(s.bearer);
         s.bearer = bearer;
     }
+};
+
+const Partial = struct {
+    identity: cache.Identity,
+    owned: cache.Owned,
+    available: view.Availability,
 };
 
 const Outcome = union(enum) {
@@ -767,6 +881,10 @@ fn fetchAll(dashboard: *Dashboard, job: *const Job) Outcome {
     return .{ .stored = stored };
 }
 
+fn publishProgress(run: *Run, fetched: cache.Entry, available: view.Availability) void {
+    run.dashboard.publishPartial(run.job, fetched, available);
+}
+
 /// What a fetch shows when the cache cannot be written (a read-only or
 /// misplaced `~/.fx/usage-cache`): the fetch merged with whatever can still
 /// be read, or else with what the dashboard holds, kept in memory only.
@@ -786,13 +904,26 @@ fn collect(run: *Run) error{Stop}!cache.Entry {
     var fetched: cache.Entry = .{
         .today = .{ .day = job.plan.day, .at_ms = job.started_ms, .models = try fetchRows(run, job.plan.todayRange()) },
     };
+    if (job.plan.finished or job.plan.budget) publishProgress(run, fetched, .{ .days_7 = false, .month = false });
     if (job.plan.finished) {
+        const week_rows = try fetchRows(run, job.plan.weekRange());
+        const month_range = job.plan.monthRange();
         fetched.finished = .{
             .day = job.plan.day,
             .at_ms = job.started_ms,
-            .days_7 = try fetchRows(run, job.plan.weekRange()),
-            .month = if (job.plan.monthRange()) |range| try fetchRows(run, range) else &.{},
+            .days_7 = week_rows,
+            .month = &.{},
         };
+        if (month_range != null or job.plan.budget) publishProgress(run, fetched, .{ .days_7 = true, .month = month_range == null });
+        if (month_range) |range| {
+            fetched.finished = .{
+                .day = job.plan.day,
+                .at_ms = job.started_ms,
+                .days_7 = week_rows,
+                .month = try fetchRows(run, range),
+            };
+            if (job.plan.budget) publishProgress(run, fetched, .{ .days_7 = true, .month = true });
+        }
     }
     if (job.plan.budget) {
         // The budget line is extra: a failure here keeps the usage numbers.
@@ -839,9 +970,13 @@ fn fetchCodex(run: *Run) error{Stop}!codex.Usage {
     const owned = codex.parse(dashboard.gpa, body, dashboard.host.now_fn(dashboard.host.ctx)) catch return run.fail(.{ .failed = .bad_response });
     run.codex_part = owned;
     var value = owned.usage;
+    publishProgress(run, .{ .codex = .{ .at_ms = job.started_ms, .value = value } }, .{ .days_7 = false, .month = false });
     // The activity and breakdown are extra: a failure keeps the limits, and
     // the cache keeps what it already has.
-    if (fetchProfile(run)) |profile| value.profile = profile else |_| {}
+    if (fetchProfile(run)) |profile| {
+        value.profile = profile;
+        publishProgress(run, .{ .codex = .{ .at_ms = job.started_ms, .value = value } }, .{ .days_7 = false, .month = false });
+    } else |_| {}
     if (fetchBreakdown(run)) |breakdown| value.breakdown = breakdown else |_| {}
     return value;
 }
@@ -899,6 +1034,7 @@ fn fetchGrok(run: *Run) error{Stop}!grok.Usage {
     const owned = grok.parseBilling(gpa, body) catch return run.fail(.{ .failed = .bad_response });
     run.grok_part = owned;
     var value = owned.usage;
+    publishProgress(run, .{ .grok = .{ .at_ms = job.started_ms, .value = value } }, .{ .days_7 = false, .month = false });
     // The plan's name is extra: a failure keeps the billing, and the cache
     // keeps the name it already has.
     if (fetchGrokSettings(run)) |settings| value.settings = settings else |_| {}
@@ -936,6 +1072,7 @@ fn get(run: *Run, request: Request) error{Stop}![]u8 {
     const dashboard = run.dashboard;
     const response = dashboard.host.fetch_fn(dashboard.host.ctx, dashboard.gpa, request, &dashboard.cancel) catch |err| return run.fail(switch (err) {
         error.Cancelled => .cancelled,
+        error.BadResponse => .{ .failed = .bad_response },
         error.Unavailable, error.OutOfMemory => .{ .failed = .network },
     });
     if (response.status == 200) return response.body;
@@ -958,6 +1095,7 @@ test {
     _ = cache;
     _ = codex;
     _ = view;
+    _ = grok;
 }
 
 // ---------------------------------------------------------------------------
@@ -980,6 +1118,14 @@ const FakeGateway = struct {
     count: usize = 0,
     /// While set, every request waits, so a test can keep a fetch in flight.
     held: std.atomic.Value(bool) = .init(false),
+    /// While set, requests whose path contains `slow_match` signal `slow_entered`
+    /// and wait until `slow_release` is set.
+    slow_match: ?[]const u8 = null,
+    slow_entered: std.atomic.Value(bool) = .init(false),
+    slow_release: std.atomic.Value(bool) = .init(true),
+    /// Status returned for requests whose path contains `fail_match`.
+    fail_match: ?[]const u8 = null,
+    fail_status: u16 = 500,
     /// When set, every request first redraws and ticks this dashboard, as the
     /// WebAssembly terminal's pulse does while a request waits.
     reenter: ?*Dashboard = null,
@@ -991,6 +1137,10 @@ const FakeGateway = struct {
     /// What `renew_fn` offers for the refused token; null offers nothing.
     renewed_bearer: ?[]const u8 = null,
     renewals: usize = 0,
+    /// When set, every request fails with this error, as the host's send does.
+    fail_with: ?FetchError = null,
+    /// Optional override for `/v1/report` response bodies in tests.
+    gateway_body_fn: ?*const fn ([]const u8) []const u8 = null,
 
     const today_body = "{\"results\":[{\"model\":\"anthropic/claude-opus-5.5\",\"request_count\":10,\"input_tokens\":5,\"total_cost\":2.5}]}";
     const window_body = "{\"results\":[{\"model\":\"anthropic/claude-opus-5.5\",\"request_count\":90,\"total_cost\":40},{\"model\":\"openai/gpt-5.6-luna\",\"request_count\":7,\"total_cost\":0.5}]}";
@@ -1041,14 +1191,22 @@ const FakeGateway = struct {
             self.reentries += 1;
         }
         while (self.held.load(.acquire)) std.atomic.spinLoopHint();
+        if (self.slow_match) |needle| if (std.mem.find(u8, request.path, needle) != null) {
+            self.slow_entered.store(true, .release);
+            while (!self.slow_release.load(.acquire)) std.atomic.spinLoopHint();
+        };
         self.mutex.lockUncancelable(testing.io);
         defer self.mutex.unlock(testing.io);
+        if (self.fail_with) |err| return err;
         const i = self.count;
         self.count += 1;
         @memcpy(self.paths[i][0..request.path.len], request.path);
         self.path_lens[i] = request.path.len;
         self.teams[i] = request.team != null;
         self.accounts[i] = request.account_id != null;
+        if (self.fail_match) |needle| if (std.mem.find(u8, request.path, needle) != null) {
+            return .{ .status = self.fail_status, .body = try alloc.dupe(u8, "{}") };
+        };
         if (self.refused_bearer) |refused| if (std.mem.eql(u8, request.bearer, refused)) {
             self.refusals += 1;
             return .{ .status = 401, .body = try alloc.dupe(u8, "{}") };
@@ -1065,6 +1223,8 @@ const FakeGateway = struct {
             codex_body
         else if (request.service == .vercel_api)
             budget_body
+        else if (self.gateway_body_fn) |f|
+            f(request.path)
         else if (std.mem.find(u8, request.path, "start_date=2026-10-11") != null)
             today_body
         else
@@ -1157,7 +1317,7 @@ test "without a worker thread, tick runs the fetch open started, outside the loc
     try testing.expect(snap.status == .ready);
     try testing.expectApproxEqAbs(@as(f64, 2.5), snap.of(.today).totals.total_cost, 1e-9);
 
-    // `r` queues the next fetch, and `fx usage` runs one by waiting for it.
+    // `Ctrl+R` queues the next fetch, and `fx usage` runs one by waiting for it.
     try testing.expect(dashboard.refresh());
     try testing.expectEqual(@as(usize, 3), gateway.count);
     dashboard.waitForFetch();
@@ -1472,6 +1632,36 @@ test "a refused refresh keeps the cached numbers and says why" {
     try testing.expectApproxEqAbs(@as(f64, 2.5), today.of(.today).totals.total_cost, 1e-9);
 }
 
+test "an answer that arrived but cannot be read shows as a bad response, not a network failure" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    var gateway: FakeGateway = .{ .fail_with = error.BadResponse };
+    var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+    defer dashboard.deinit();
+    dashboard.open(member);
+    dashboard.waitForFetch();
+    var snapshot = try dashboard.snapshot(testing.allocator);
+    defer snapshot.deinit();
+    try testing.expectEqual(Status{ .failed = .bad_response }, snapshot.status);
+}
+
+test "a fetch that cannot connect still shows as a network failure" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    var gateway: FakeGateway = .{ .fail_with = error.Unavailable };
+    var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+    defer dashboard.deinit();
+    dashboard.open(member);
+    dashboard.waitForFetch();
+    var snapshot = try dashboard.snapshot(testing.allocator);
+    defer snapshot.deinit();
+    try testing.expectEqual(Status{ .failed = .network }, snapshot.status);
+}
+
 test "a sign-in another fx renewed is refused once, then fetched with the new token from then on" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1755,5 +1945,1018 @@ test "an empty or relative home is no home, and a fetch still shows" {
         var shown = try dashboard.snapshot(testing.allocator);
         defer shown.deinit();
         try testing.expectEqual(@as(?i64, gateway.now_ms), shown.of(.today).fetched_at_ms);
+    }
+}
+
+test "today's numbers show while 7d is slow, and a later month failure keeps today and 7d" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    var gateway: FakeGateway = .{
+        .slow_match = "start_date=2026-10-05",
+        .slow_release = .init(false),
+        .fail_match = "start_date=2026-10-01",
+        .fail_status = 500,
+    };
+    var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+    defer {
+        gateway.slow_release.store(true, .release);
+        dashboard.deinit();
+    }
+
+    dashboard.open(api_key);
+    while (!gateway.slow_entered.load(.acquire)) std.atomic.spinLoopHint();
+
+    {
+        var while_slow = try dashboard.snapshot(testing.allocator);
+        defer while_slow.deinit();
+        try testing.expect(while_slow.status == .fetching);
+        try testing.expect(while_slow.of(.today).today_current);
+        try testing.expectApproxEqAbs(@as(f64, 2.5), while_slow.of(.today).totals.total_cost, 1e-9);
+        try testing.expectEqual(@as(usize, 1), while_slow.of(.today).models.len);
+    }
+
+    gateway.slow_release.store(true, .release);
+    dashboard.waitForFetch();
+
+    var after_fail = try dashboard.snapshot(testing.allocator);
+    defer after_fail.deinit();
+    try testing.expectEqual(Status{ .failed = .server }, after_fail.status);
+    try testing.expect(after_fail.of(.today).today_current);
+    try testing.expectApproxEqAbs(@as(f64, 2.5), after_fail.of(.today).totals.total_cost, 1e-9);
+    try testing.expect(after_fail.of(.days_7).finished_current);
+    try testing.expect(!after_fail.of(.month).finished_current);
+    try testing.expect(!after_fail.of(.month).today_current);
+    try testing.expectEqual(@as(f64, 0), after_fail.of(.month).totals.total_cost);
+    try testing.expectEqual(@as(usize, 0), after_fail.of(.month).models.len);
+    try testing.expectApproxEqAbs(@as(f64, 43), after_fail.of(.days_7).totals.total_cost, 1e-9);
+    try testing.expectEqual(@as(usize, 2), after_fail.of(.days_7).models.len);
+}
+
+test "only today arrived while 7d is held leaves 7d and month empty with no numbers" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    var gateway: FakeGateway = .{
+        .slow_match = "start_date=2026-10-05",
+        .slow_release = .init(false),
+    };
+    var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+    defer {
+        gateway.slow_release.store(true, .release);
+        dashboard.deinit();
+    }
+
+    dashboard.open(api_key);
+    while (!gateway.slow_entered.load(.acquire)) std.atomic.spinLoopHint();
+
+    var while_slow = try dashboard.snapshot(testing.allocator);
+    defer while_slow.deinit();
+    try testing.expect(while_slow.status == .fetching);
+    try testing.expect(while_slow.of(.today).today_current);
+    try testing.expectApproxEqAbs(@as(f64, 2.5), while_slow.of(.today).totals.total_cost, 1e-9);
+    try testing.expect(while_slow.of(.days_7).empty());
+    try testing.expectEqual(@as(f64, 0), while_slow.of(.days_7).totals.total_cost);
+    try testing.expectEqual(@as(usize, 0), while_slow.of(.days_7).models.len);
+    try testing.expect(while_slow.of(.month).empty());
+    try testing.expectEqual(@as(f64, 0), while_slow.of(.month).totals.total_cost);
+    try testing.expectEqual(@as(usize, 0), while_slow.of(.month).models.len);
+
+    gateway.slow_release.store(true, .release);
+    dashboard.waitForFetch();
+}
+
+test "a partial result stays in memory only and is not written to the cache file" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    var gateway: FakeGateway = .{
+        .slow_match = "start_date=2026-10-05",
+        .slow_release = .init(false),
+        .fail_match = "start_date=2026-10-01",
+        .fail_status = 500,
+    };
+    var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+    defer {
+        gateway.slow_release.store(true, .release);
+        dashboard.deinit();
+    }
+
+    dashboard.open(api_key);
+    while (!gateway.slow_entered.load(.acquire)) std.atomic.spinLoopHint();
+
+    const identity = cache.identityOf(.api_key, api_key.subject, "");
+    // While 7d is pending, today is in memory only: nothing is stored on disk yet.
+    if (cache.read(testing.allocator, testing.io, tmp.dir, identity)) |*on_disk| {
+        var owned = on_disk.*;
+        owned.deinit();
+        return error.UnexpectedPartialCacheWrite;
+    }
+    var fx_dir = try tmp.dir.openDir(testing.io, ".fx", .{});
+    defer fx_dir.close(testing.io);
+    if (cache.read(testing.allocator, testing.io, fx_dir, identity)) |*on_disk| {
+        var owned = on_disk.*;
+        owned.deinit();
+        return error.UnexpectedPartialCacheWrite;
+    }
+
+    gateway.slow_release.store(true, .release);
+    dashboard.waitForFetch();
+    // Month failed: still no partial cache file written on disk.
+    if (cache.read(testing.allocator, testing.io, fx_dir, identity)) |*on_disk| {
+        var owned = on_disk.*;
+        owned.deinit();
+        return error.UnexpectedPartialCacheWrite;
+    }
+}
+
+fn cachedDaysBody(path: []const u8) []const u8 {
+    if (std.mem.find(u8, path, "start_date=2026-10-10") != null) {
+        return "{\"results\":[{\"model\":\"provider/yday\",\"request_count\":1,\"total_cost\":1}]}";
+    }
+    if (std.mem.find(u8, path, "start_date=2026-10-04") != null) {
+        return "{\"results\":[{\"model\":\"provider/week-cached\",\"request_count\":5,\"total_cost\":10}]}";
+    }
+    if (std.mem.find(u8, path, "start_date=2026-10-11") != null) {
+        return "{\"results\":[{\"model\":\"provider/today\",\"request_count\":2,\"total_cost\":2.5}]}";
+    }
+    if (std.mem.find(u8, path, "start_date=2026-10-05") != null) {
+        return "{\"results\":[{\"model\":\"provider/week-fresh\",\"request_count\":6,\"total_cost\":12.5}]}";
+    }
+    if (std.mem.find(u8, path, "start_date=2026-10-01") != null) {
+        return "{\"results\":[{\"model\":\"provider/month-cached\",\"request_count\":15,\"total_cost\":30}]}";
+    }
+    return FakeGateway.window_body;
+}
+
+fn seedCachedDaysEntry(home: []const u8, day1_ms: i64) void {
+    var seed_gw: FakeGateway = .{ .now_ms = day1_ms, .gateway_body_fn = cachedDaysBody };
+    var seed = Dashboard.init(testing.allocator, seed_gw.host(home));
+    defer seed.deinit();
+    seed.open(api_key);
+    seed.waitForFetch();
+}
+
+test "1874_U1: earlier UTC day cached 7d and month stay visible when today's partial arrives" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    const day_ms = std.time.ms_per_day;
+    const day1_ms = 20736 * day_ms + 3 * std.time.ms_per_hour;
+    const day2_ms = day1_ms + day_ms;
+
+    seedCachedDaysEntry(home, day1_ms);
+
+    var gateway: FakeGateway = .{
+        .now_ms = day2_ms,
+        .gateway_body_fn = cachedDaysBody,
+        .slow_match = "start_date=2026-10-05",
+        .slow_release = .init(false),
+    };
+    var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+    defer {
+        gateway.slow_release.store(true, .release);
+        dashboard.deinit();
+    }
+
+    dashboard.open(api_key);
+    while (!gateway.slow_entered.load(.acquire)) std.atomic.spinLoopHint();
+
+    var snap = try dashboard.snapshot(testing.allocator);
+    defer snap.deinit();
+    try testing.expect(snap.status == .fetching);
+    try testing.expect(snap.of(.today).today_current);
+    try testing.expectApproxEqAbs(@as(f64, 2.5), snap.of(.today).totals.total_cost, 1e-9);
+    try testing.expect(!snap.of(.days_7).empty());
+    try testing.expect(!snap.of(.days_7).today_current);
+    try testing.expect(!snap.of(.days_7).finished_current);
+    try testing.expectApproxEqAbs(@as(f64, 10), snap.of(.days_7).totals.total_cost, 1e-9);
+    try testing.expectEqualStrings("provider/week-cached", snap.of(.days_7).models[0].model);
+    try testing.expect(!snap.of(.month).empty());
+    try testing.expect(!snap.of(.month).today_current);
+    try testing.expect(!snap.of(.month).finished_current);
+    try testing.expectApproxEqAbs(@as(f64, 30), snap.of(.month).totals.total_cost, 1e-9);
+    try testing.expectEqualStrings("provider/month-cached", snap.of(.month).models[0].model);
+
+    gateway.slow_release.store(true, .release);
+    dashboard.waitForFetch();
+}
+
+test "1874_U2: earlier UTC day cached 7d and month stay visible when 7d or month fails" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    const day_ms = std.time.ms_per_day;
+    const day1_ms = 20736 * day_ms + 3 * std.time.ms_per_hour;
+    const day2_ms = day1_ms + day_ms;
+
+    seedCachedDaysEntry(home, day1_ms);
+
+    {
+        var fail_week_gw: FakeGateway = .{
+            .now_ms = day2_ms,
+            .gateway_body_fn = cachedDaysBody,
+            .fail_match = "start_date=2026-10-05",
+            .fail_status = 500,
+        };
+        var dashboard = Dashboard.init(testing.allocator, fail_week_gw.host(home));
+        defer dashboard.deinit();
+        dashboard.open(api_key);
+        dashboard.waitForFetch();
+
+        var snap = try dashboard.snapshot(testing.allocator);
+        defer snap.deinit();
+        try testing.expectEqual(Status{ .failed = .server }, snap.status);
+        try testing.expectApproxEqAbs(@as(f64, 2.5), snap.of(.today).totals.total_cost, 1e-9);
+        try testing.expectApproxEqAbs(@as(f64, 10), snap.of(.days_7).totals.total_cost, 1e-9);
+        try testing.expectEqualStrings("provider/week-cached", snap.of(.days_7).models[0].model);
+        try testing.expectApproxEqAbs(@as(f64, 30), snap.of(.month).totals.total_cost, 1e-9);
+        try testing.expectEqualStrings("provider/month-cached", snap.of(.month).models[0].model);
+    }
+
+    {
+        var fail_month_gw: FakeGateway = .{
+            .now_ms = day2_ms,
+            .gateway_body_fn = cachedDaysBody,
+            .fail_match = "start_date=2026-10-01",
+            .fail_status = 500,
+        };
+        var dashboard = Dashboard.init(testing.allocator, fail_month_gw.host(home));
+        defer dashboard.deinit();
+        dashboard.open(api_key);
+        dashboard.waitForFetch();
+
+        var snap = try dashboard.snapshot(testing.allocator);
+        defer snap.deinit();
+        try testing.expectEqual(Status{ .failed = .server }, snap.status);
+        try testing.expect(snap.of(.days_7).finished_current);
+        try testing.expectApproxEqAbs(@as(f64, 15), snap.of(.days_7).totals.total_cost, 1e-9);
+        try testing.expect(!snap.of(.month).finished_current);
+        try testing.expectApproxEqAbs(@as(f64, 30), snap.of(.month).totals.total_cost, 1e-9);
+        try testing.expectEqualStrings("provider/month-cached", snap.of(.month).models[0].model);
+    }
+}
+
+test "1874_U5: OOM in cache.own falls back to base with base availability" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    const day_ms = std.time.ms_per_day;
+    const day1_ms = 20736 * day_ms + 3 * std.time.ms_per_hour;
+    const day2_ms = day1_ms + day_ms;
+
+    seedCachedDaysEntry(home, day1_ms);
+
+    var gateway: FakeGateway = .{
+        .now_ms = day2_ms,
+        .gateway_body_fn = cachedDaysBody,
+        .slow_match = "start_date=2026-10-05",
+        .slow_release = .init(false),
+    };
+    var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+    defer {
+        gateway.slow_release.store(true, .release);
+        dashboard.deinit();
+    }
+
+    dashboard.open(api_key);
+    while (!gateway.slow_entered.load(.acquire)) std.atomic.spinLoopHint();
+
+    const FailFirst = struct {
+        backing: Allocator,
+        alloc_calls: usize = 0,
+
+        fn allocator(self: *@This()) Allocator {
+            return .{ .ptr = self, .vtable = &.{
+                .alloc = allocFn,
+                .resize = resizeFn,
+                .remap = remapFn,
+                .free = freeFn,
+            } };
+        }
+
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const index = self.alloc_calls;
+            self.alloc_calls += 1;
+            if (index == 0) return null;
+            return self.backing.rawAlloc(len, alignment, ret_addr);
+        }
+
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+        }
+
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    var fail_first = FailFirst{ .backing = testing.allocator };
+    var snap = try dashboard.snapshot(fail_first.allocator());
+    defer snap.deinit();
+    try testing.expect(snap.of(.today).empty());
+    try testing.expectApproxEqAbs(@as(f64, 10), snap.of(.days_7).totals.total_cost, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 30), snap.of(.month).totals.total_cost, 1e-9);
+
+    gateway.slow_release.store(true, .release);
+    dashboard.waitForFetch();
+}
+
+test "1875_U1: uncached in-memory 7d from yesterday stays visible across UTC midnight when today arrives" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    const day_ms = std.time.ms_per_day;
+    const day1_ms = 20736 * day_ms + 3 * std.time.ms_per_hour;
+    const day2_ms = day1_ms + day_ms;
+
+    // Day 1 with no disk cache: today and 7d succeed, month fails -> partial in memory only.
+    var day1_gw: FakeGateway = .{
+        .now_ms = day1_ms,
+        .gateway_body_fn = cachedDaysBody,
+        .fail_match = "start_date=2026-10-01",
+        .fail_status = 500,
+    };
+    var dashboard = Dashboard.init(testing.allocator, day1_gw.host(home));
+    defer dashboard.deinit();
+    dashboard.open(api_key);
+    dashboard.waitForFetch();
+
+    {
+        var day1_snap = try dashboard.snapshot(testing.allocator);
+        defer day1_snap.deinit();
+        try testing.expectEqual(Status{ .failed = .server }, day1_snap.status);
+        try testing.expectApproxEqAbs(@as(f64, 11), day1_snap.of(.days_7).totals.total_cost, 1e-9);
+        try testing.expect(day1_snap.of(.month).empty());
+    }
+
+    // Advance past UTC midnight to Day 2 in the same process; hold 7d after Day 2 today arrives.
+    var day2_gw: FakeGateway = .{
+        .now_ms = day2_ms,
+        .gateway_body_fn = cachedDaysBody,
+        .slow_match = "start_date=2026-10-05",
+        .slow_release = .init(false),
+    };
+    dashboard.host = day2_gw.host(home);
+    defer day2_gw.slow_release.store(true, .release);
+
+    try testing.expect(dashboard.refresh());
+    while (!day2_gw.slow_entered.load(.acquire)) std.atomic.spinLoopHint();
+
+    var day2_snap = try dashboard.snapshot(testing.allocator);
+    defer day2_snap.deinit();
+    try testing.expect(day2_snap.status == .fetching);
+    try testing.expect(day2_snap.of(.today).today_current);
+    try testing.expectApproxEqAbs(@as(f64, 2.5), day2_snap.of(.today).totals.total_cost, 1e-9);
+    try testing.expect(!day2_snap.of(.days_7).empty());
+    try testing.expect(!day2_snap.of(.days_7).today_current);
+    try testing.expect(!day2_snap.of(.days_7).finished_current);
+    try testing.expectApproxEqAbs(@as(f64, 10), day2_snap.of(.days_7).totals.total_cost, 1e-9);
+    try testing.expectEqualStrings("provider/week-cached", day2_snap.of(.days_7).models[0].model);
+    try testing.expect(day2_snap.of(.month).empty());
+
+    day2_gw.slow_release.store(true, .release);
+    dashboard.waitForFetch();
+}
+
+test "1875_U2: Codex shows limits while profile waits, then profile while breakdown waits" {
+    const codex_cred: Credential = .{ .scope = .codex, .bearer = "cgpt_tok", .team = null, .subject = "acct_1", .account_id = "acct_1" };
+
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try testHome(&tmp);
+        defer testing.allocator.free(home);
+        var gateway: FakeGateway = .{
+            .slow_match = codex.profile_path,
+            .slow_release = .init(false),
+        };
+        var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+        defer {
+            gateway.slow_release.store(true, .release);
+            dashboard.deinit();
+        }
+        dashboard.open(codex_cred);
+        while (!gateway.slow_entered.load(.acquire)) std.atomic.spinLoopHint();
+
+        var snap = try dashboard.snapshot(testing.allocator);
+        defer snap.deinit();
+        try testing.expect(snap.status == .fetching);
+        const u = snap.codex_usage orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings("plus", u.plan);
+        try testing.expect(u.profile == null);
+        try testing.expect(u.breakdown == null);
+
+        gateway.slow_release.store(true, .release);
+        dashboard.waitForFetch();
+    }
+
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try testHome(&tmp);
+        defer testing.allocator.free(home);
+        var gateway: FakeGateway = .{
+            .slow_match = codex.breakdown_path,
+            .slow_release = .init(false),
+        };
+        var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+        defer {
+            gateway.slow_release.store(true, .release);
+            dashboard.deinit();
+        }
+        dashboard.open(codex_cred);
+        while (!gateway.slow_entered.load(.acquire)) std.atomic.spinLoopHint();
+
+        var snap = try dashboard.snapshot(testing.allocator);
+        defer snap.deinit();
+        try testing.expect(snap.status == .fetching);
+        const u = snap.codex_usage orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings("samdoe", u.profile.?.name.?);
+        try testing.expect(u.breakdown == null);
+
+        gateway.slow_release.store(true, .release);
+        dashboard.waitForFetch();
+
+        var final_snap = try dashboard.snapshot(testing.allocator);
+        defer final_snap.deinit();
+        try testing.expect(final_snap.status == .ready);
+        try testing.expect(final_snap.codex_usage.?.breakdown != null);
+    }
+}
+
+test "1875_U3: Grok shows billing while settings waits" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    var gateway: FakeGateway = .{
+        .slow_match = grok.settings_path,
+        .slow_release = .init(false),
+    };
+    var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+    defer {
+        gateway.slow_release.store(true, .release);
+        dashboard.deinit();
+    }
+
+    const grok_cred: Credential = .{ .scope = .grok, .bearer = "grok_tok", .team = null, .subject = "grok_1", .account_id = "grok_1" };
+    dashboard.open(grok_cred);
+    while (!gateway.slow_entered.load(.acquire)) std.atomic.spinLoopHint();
+
+    {
+        var snap = try dashboard.snapshot(testing.allocator);
+        defer snap.deinit();
+        try testing.expect(snap.status == .fetching);
+        const u = snap.grok_usage orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(?f64, 42.5), u.used_percent);
+        try testing.expect(u.settings == null);
+    }
+
+    gateway.slow_release.store(true, .release);
+    dashboard.waitForFetch();
+
+    var final_snap = try dashboard.snapshot(testing.allocator);
+    defer final_snap.deinit();
+    try testing.expect(final_snap.status == .ready);
+    try testing.expectEqualStrings("SuperGrok", final_snap.grok_usage.?.settings.?.plan.?);
+}
+
+test "1875_U4: first day of month skips month range request and marks month current when 7d arrives" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    // 2026-10-01 is UTC day 20727.
+    const oct1_ms: i64 = 20727 * std.time.ms_per_day + 3 * std.time.ms_per_hour;
+    try testing.expect(policy.plan(.member, null, oct1_ms).monthRange() == null);
+
+    var gateway: FakeGateway = .{
+        .now_ms = oct1_ms,
+        .slow_match = "/ai-gateway/usage-report",
+        .slow_release = .init(false),
+    };
+    var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+    defer {
+        gateway.slow_release.store(true, .release);
+        dashboard.deinit();
+    }
+
+    dashboard.open(member);
+    while (!gateway.slow_entered.load(.acquire)) std.atomic.spinLoopHint();
+
+    {
+        var snap = try dashboard.snapshot(testing.allocator);
+        defer snap.deinit();
+        try testing.expect(snap.status == .fetching);
+        try testing.expect(snap.of(.days_7).finished_current);
+        try testing.expect(snap.of(.month).finished_current);
+        try testing.expect(snap.of(.month).today_current);
+        try testing.expectApproxEqAbs(@as(f64, 40.5), snap.of(.month).totals.total_cost, 1e-9);
+    }
+
+    gateway.slow_release.store(true, .release);
+    dashboard.waitForFetch();
+    // Only today, 7d, and budget (no month report call).
+    try testing.expectEqual(@as(usize, 3), gateway.count);
+}
+
+test "2026_U1: straddling Day 1 7d arriving after UTC midnight keeps days_7 available" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    const day_ms = std.time.ms_per_day;
+    const day1_ms = 20736 * day_ms + (23 * 60 + 59) * std.time.ms_per_min;
+    const day2_ms = 20737 * day_ms + 1_000;
+
+    // Uncached Day 1 fetch starts at 23:59, crosses UTC midnight to Day 2 00:00:01
+    // before 7d returns, and month fails.
+    var gateway: FakeGateway = .{
+        .now_ms = day1_ms,
+        .gateway_body_fn = cachedDaysBody,
+        .slow_match = "start_date=2026-10-04",
+        .slow_release = .init(false),
+        .fail_match = "start_date=2026-10-01",
+        .fail_status = 500,
+    };
+    var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+    defer {
+        gateway.slow_release.store(true, .release);
+        dashboard.deinit();
+    }
+
+    dashboard.open(api_key);
+    while (!gateway.slow_entered.load(.acquire)) std.atomic.spinLoopHint();
+
+    gateway.now_ms = day2_ms;
+    gateway.slow_release.store(true, .release);
+    dashboard.waitForFetch();
+
+    var snap = try dashboard.snapshot(testing.allocator);
+    defer snap.deinit();
+    try testing.expectEqual(Status{ .failed = .server }, snap.status);
+    try testing.expect(!snap.of(.days_7).empty());
+    try testing.expectApproxEqAbs(@as(f64, 10), snap.of(.days_7).totals.total_cost, 1e-9);
+    try testing.expectEqualStrings("provider/week-cached", snap.of(.days_7).models[0].model);
+}
+
+test "2026_U2: backward wall-clock jump keeps Day 1 7d when Day 2 7d arrives" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    const day_ms = std.time.ms_per_day;
+    const day1_ms = 20736 * day_ms + 23 * std.time.ms_per_hour;
+    const day2_ms = 20737 * day_ms + 1_000;
+
+    // Day 1 with no disk cache: today + 7d succeed, month fails -> Day 1 7d in memory.
+    var day1_gw: FakeGateway = .{
+        .now_ms = day1_ms,
+        .gateway_body_fn = cachedDaysBody,
+        .fail_match = "start_date=2026-10-01",
+        .fail_status = 500,
+    };
+    var dashboard = Dashboard.init(testing.allocator, day1_gw.host(home));
+    defer dashboard.deinit();
+    dashboard.open(api_key);
+    dashboard.waitForFetch();
+
+    // Advance to Day 2, hold Day 2 7d after Day 2 today arrives, then step clock back to Day 1.
+    var day2_gw: FakeGateway = .{
+        .now_ms = day2_ms,
+        .gateway_body_fn = cachedDaysBody,
+        .slow_match = "start_date=2026-10-05",
+        .slow_release = .init(false),
+        .fail_match = "start_date=2026-10-01",
+        .fail_status = 500,
+    };
+    dashboard.host = day2_gw.host(home);
+    defer day2_gw.slow_release.store(true, .release);
+
+    try testing.expect(dashboard.refresh());
+    while (!day2_gw.slow_entered.load(.acquire)) std.atomic.spinLoopHint();
+
+    day2_gw.now_ms = day1_ms;
+    day2_gw.slow_release.store(true, .release);
+    dashboard.waitForFetch();
+
+    var snap = try dashboard.snapshot(testing.allocator);
+    defer snap.deinit();
+    try testing.expectEqual(Status{ .failed = .server }, snap.status);
+    try testing.expect(!snap.of(.days_7).empty());
+    try testing.expectApproxEqAbs(@as(f64, 10), snap.of(.days_7).totals.total_cost, 1e-9);
+    try testing.expectEqualStrings("provider/week-cached", snap.of(.days_7).models[0].model);
+
+    // Future-day partial on a Day 1 partial with month available must also keep Day 1 month.
+    var tmp2 = testing.tmpDir(.{});
+    defer tmp2.cleanup();
+    const home2 = try testHome(&tmp2);
+    defer testing.allocator.free(home2);
+    var day1_full_gw: FakeGateway = .{
+        .now_ms = day1_ms,
+        .gateway_body_fn = cachedDaysBody,
+        .slow_match = "/ai-gateway/usage-report",
+        .slow_release = .init(false),
+    };
+    var full_dash = Dashboard.init(testing.allocator, day1_full_gw.host(home2));
+    defer {
+        day1_full_gw.slow_release.store(true, .release);
+        full_dash.deinit();
+    }
+    full_dash.open(member);
+    while (!day1_full_gw.slow_entered.load(.acquire)) std.atomic.spinLoopHint();
+
+    const session = blk: {
+        full_dash.mutex.lockUncancelable(testing.io);
+        defer full_dash.mutex.unlock(testing.io);
+        break :blk full_dash.session.?;
+    };
+    var job = try Job.init(testing.allocator, session, policy.plan(.member, null, day2_ms), day2_ms);
+    defer job.deinit(testing.allocator);
+    const future_week = [_]report.ModelRow{.{ .model = "provider/week-future", .totals = .{ .request_count = 6, .total_cost = 12.5 } }};
+    full_dash.publishPartial(&job, .{
+        .finished = .{
+            .day = report.utcDay(day2_ms),
+            .at_ms = day2_ms,
+            .days_7 = &future_week,
+            .month = &.{},
+        },
+    }, .{ .days_7 = true, .month = false });
+
+    var full_snap = try full_dash.snapshot(testing.allocator);
+    defer full_snap.deinit();
+    try testing.expect(!full_snap.of(.month).empty());
+    try testing.expectApproxEqAbs(@as(f64, 31), full_snap.of(.month).totals.total_cost, 1e-9);
+    try testing.expectEqualStrings("provider/month-cached", full_snap.of(.month).models[0].model);
+}
+
+test "2026_U3: straddling Day 1 7d does not overwrite Day 1 month on Day 2" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    const day_ms = std.time.ms_per_day;
+    const day1_ms = 20736 * day_ms + (23 * 60 + 59) * std.time.ms_per_min;
+    const day2_ms = 20737 * day_ms + 1_000;
+
+    // Seed Day 1 7d + month in memory (self.partial) without disk cache.
+    var gateway: FakeGateway = .{
+        .now_ms = day1_ms,
+        .gateway_body_fn = cachedDaysBody,
+        .slow_match = "/ai-gateway/usage-report",
+        .slow_release = .init(false),
+    };
+    var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+    defer {
+        gateway.slow_release.store(true, .release);
+        dashboard.deinit();
+    }
+
+    dashboard.open(member);
+    while (!gateway.slow_entered.load(.acquire)) std.atomic.spinLoopHint();
+
+    // Straddling Day 1 fetch's 7d arrives on Day 2 with month failing.
+    gateway.now_ms = day2_ms;
+    const session = blk: {
+        dashboard.mutex.lockUncancelable(testing.io);
+        defer dashboard.mutex.unlock(testing.io);
+        break :blk dashboard.session.?;
+    };
+    var job = try Job.init(testing.allocator, session, policy.plan(.member, null, day1_ms), day1_ms);
+    defer job.deinit(testing.allocator);
+    const week_models = [_]report.ModelRow{.{ .model = "provider/week-fresh", .totals = .{ .request_count = 6, .total_cost = 12.5 } }};
+    dashboard.publishPartial(&job, .{
+        .finished = .{
+            .day = report.utcDay(day1_ms),
+            .at_ms = day1_ms,
+            .days_7 = &week_models,
+            .month = &.{},
+        },
+    }, .{ .days_7 = true, .month = false });
+
+    var snap = try dashboard.snapshot(testing.allocator);
+    defer snap.deinit();
+    try testing.expect(!snap.of(.month).empty());
+    try testing.expectApproxEqAbs(@as(f64, 30), snap.of(.month).totals.total_cost, 1e-9);
+    try testing.expectEqualStrings("provider/month-cached", snap.of(.month).models[0].model);
+
+    gateway.slow_release.store(true, .release);
+    dashboard.waitForFetch();
+}
+
+test "2065_U1: resolveSnapshotPartialLocked drops future-day finished month after backward clock jump with unwritable cache" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+
+    // Block ~/.fx/usage-cache with a regular file so Day 2 lives only in self.entry.
+    const dot_fx = try std.Io.Dir.path.join(testing.allocator, &.{ home, ".fx" });
+    defer testing.allocator.free(dot_fx);
+    try std.Io.Dir.cwd().createDirPath(testing.io, dot_fx);
+    var dot_fx_dir = try std.Io.Dir.cwd().openDir(testing.io, dot_fx, .{});
+    defer dot_fx_dir.close(testing.io);
+    const blocker = try dot_fx_dir.createFile(testing.io, cache.dir_name, .{});
+    blocker.close(testing.io);
+
+    const day_ms = std.time.ms_per_day;
+    const day1_ms = 20736 * day_ms + 23 * std.time.ms_per_hour;
+    const day2_ms = 20737 * day_ms + 3 * std.time.ms_per_hour;
+
+    var day2_gw: FakeGateway = .{
+        .now_ms = day2_ms,
+        .gateway_body_fn = cachedDaysBody,
+    };
+    var dashboard = Dashboard.init(testing.allocator, day2_gw.host(home));
+    defer dashboard.deinit();
+    dashboard.open(api_key);
+    dashboard.waitForFetch();
+
+    // Clock steps back to Day 1; Day 1 today + 7d succeed while month fails (500).
+    var day1_gw: FakeGateway = .{
+        .now_ms = day1_ms,
+        .gateway_body_fn = cachedDaysBody,
+        .fail_match = "start_date=2026-10-01",
+        .fail_status = 500,
+    };
+    dashboard.host = day1_gw.host(home);
+    try testing.expect(dashboard.refresh());
+    dashboard.waitForFetch();
+
+    var snap = try dashboard.snapshot(testing.allocator);
+    defer snap.deinit();
+    try testing.expectEqual(Status{ .failed = .server }, snap.status);
+    try testing.expect(!snap.of(.days_7).empty());
+    try testing.expectApproxEqAbs(@as(f64, 11), snap.of(.days_7).totals.total_cost, 1e-9);
+    try testing.expectEqualStrings("provider/week-cached", snap.of(.days_7).models[0].model);
+    try testing.expect(!snap.of(.month).finished_current);
+    for (snap.of(.month).models) |row| {
+        try testing.expect(!std.mem.eql(u8, row.model, "provider/month-cached"));
+    }
+}
+
+test "2065_U2: publishPartial filters future-day incoming finished when base is null" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    const day_ms = std.time.ms_per_day;
+    const day1_ms = 20736 * day_ms + 23 * std.time.ms_per_hour;
+    const day2_ms = 20737 * day_ms + 1_000;
+
+    var gateway: FakeGateway = .{
+        .now_ms = day1_ms,
+        .gateway_body_fn = cachedDaysBody,
+        .slow_match = "start_date=2026-10-10",
+        .slow_release = .init(false),
+    };
+    var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+    defer {
+        gateway.slow_release.store(true, .release);
+        dashboard.deinit();
+    }
+
+    dashboard.open(api_key);
+    while (!gateway.slow_entered.load(.acquire)) std.atomic.spinLoopHint();
+
+    const session = blk: {
+        dashboard.mutex.lockUncancelable(testing.io);
+        defer dashboard.mutex.unlock(testing.io);
+        break :blk dashboard.session.?;
+    };
+    var job = try Job.init(testing.allocator, session, policy.plan(.api_key, null, day2_ms), day2_ms);
+    defer job.deinit(testing.allocator);
+    const future_week = [_]report.ModelRow{.{ .model = "provider/week-future", .totals = .{ .request_count = 6, .total_cost = 12.5 } }};
+    dashboard.publishPartial(&job, .{
+        .finished = .{
+            .day = report.utcDay(day2_ms),
+            .at_ms = day2_ms,
+            .days_7 = &future_week,
+            .month = &.{},
+        },
+    }, .{ .days_7 = true, .month = false });
+
+    {
+        dashboard.mutex.lockUncancelable(testing.io);
+        defer dashboard.mutex.unlock(testing.io);
+        try testing.expect(dashboard.entry == null);
+        try testing.expect(dashboard.partial != null);
+        try testing.expect(dashboard.partial.?.owned.entry.finished == null);
+        try testing.expect(!dashboard.partial.?.available.days_7);
+    }
+
+    var snap = try dashboard.snapshot(testing.allocator);
+    defer snap.deinit();
+    try testing.expect(snap.of(.days_7).empty());
+}
+
+test "2125_U1: reloadEntryLocked filters future-day disk cache when self.entry is null" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+
+    const day_ms = std.time.ms_per_day;
+    const day1_ms = 20736 * day_ms + 23 * std.time.ms_per_hour;
+    const day2_ms = 20737 * day_ms + 3 * std.time.ms_per_hour;
+
+    var day1_gw: FakeGateway = .{
+        .now_ms = day1_ms,
+        .status = 500,
+    };
+    var dashboard = Dashboard.init(testing.allocator, day1_gw.host(home));
+    defer dashboard.deinit();
+    // Open while no cache exists so self.entry starts null.
+    dashboard.open(api_key);
+    dashboard.waitForFetch();
+
+    // Another fx process writes a Day 2 cache entry while its clock is ahead.
+    const dot_fx = try std.Io.Dir.path.join(testing.allocator, &.{ home, ".fx" });
+    defer testing.allocator.free(dot_fx);
+    try std.Io.Dir.cwd().createDirPath(testing.io, dot_fx);
+    var dot_fx_dir = try std.Io.Dir.cwd().openDir(testing.io, dot_fx, .{});
+    defer dot_fx_dir.close(testing.io);
+    const identity = cache.identityOf(.api_key, api_key.bearer, "");
+    const future_week = [_]report.ModelRow{.{ .model = "provider/week-future", .totals = .{ .request_count = 4, .total_cost = 12.5 } }};
+    const future_month = [_]report.ModelRow{.{ .model = "provider/month-future", .totals = .{ .request_count = 15, .total_cost = 50.0 } }};
+    var stored = try cache.store(testing.allocator, testing.io, dot_fx_dir, identity, .{
+        .finished = .{
+            .day = report.utcDay(day2_ms),
+            .at_ms = day2_ms,
+            .days_7 = &future_week,
+            .month = &future_month,
+        },
+    }, day2_ms, null);
+    stored.deinit();
+
+    // First reopen/snapshot while clock is Day 1 must drop the future Day 2 finished entry.
+    var snap = try dashboard.snapshot(testing.allocator);
+    defer snap.deinit();
+    try testing.expect(snap.of(.days_7).empty());
+    try testing.expect(snap.of(.month).empty());
+    try testing.expect(!snap.of(.month).finished_current);
+    for (snap.of(.month).models) |row| {
+        try testing.expect(!std.mem.eql(u8, row.model, "provider/month-future"));
+    }
+}
+
+test "2125_U2: reloadEntryLocked out-of-memory fallback never stores unfiltered future-day cache" {
+    const base_alloc = testing_allocator.no_resize;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+
+    const day_ms = std.time.ms_per_day;
+    const day1_ms = 20736 * day_ms + 23 * std.time.ms_per_hour;
+    const day2_ms = 20737 * day_ms + 3 * std.time.ms_per_hour;
+
+    // Seed self.entry with Day 1 data (full Day 1 fetch succeeds so self.entry is populated).
+    var day1_gw: FakeGateway = .{
+        .now_ms = day1_ms,
+        .gateway_body_fn = cachedDaysBody,
+    };
+    var dashboard = Dashboard.init(base_alloc, day1_gw.host(home));
+    defer dashboard.deinit();
+    dashboard.open(api_key);
+    dashboard.waitForFetch();
+    try testing.expect(dashboard.entry != null);
+
+    // Overwrite the shared cache with a Day 2 entry containing a future month.
+    const dot_fx = try std.Io.Dir.path.join(base_alloc, &.{ home, ".fx" });
+    defer base_alloc.free(dot_fx);
+    var dot_fx_dir = try std.Io.Dir.cwd().openDir(testing.io, dot_fx, .{});
+    defer dot_fx_dir.close(testing.io);
+    const identity = cache.identityOf(.api_key, api_key.bearer, "");
+    const future_week = [_]report.ModelRow{.{ .model = "provider/week-future", .totals = .{ .request_count = 6, .total_cost = 22.5 } }};
+    const future_month = [_]report.ModelRow{.{ .model = "provider/month-future", .totals = .{ .request_count = 15, .total_cost = 50.0 } }};
+    var stored = try cache.store(base_alloc, testing.io, dot_fx_dir, identity, .{
+        .finished = .{
+            .day = report.utcDay(day2_ms),
+            .at_ms = day2_ms,
+            .days_7 = &future_week,
+            .month = &future_month,
+        },
+    }, day2_ms, null);
+    stored.deinit();
+
+    // Count exact allocations made by readCache so FailingAllocator fails inside cache.own.
+    var probe = std.testing.FailingAllocator.init(base_alloc, .{});
+    dashboard.gpa = probe.allocator();
+    if (dashboard.readCache(identity)) |p| {
+        var owned = p;
+        owned.deinit();
+    }
+    const read_allocs = probe.alloc_index;
+    try testing.expect(read_allocs > 0);
+
+    var failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = read_allocs });
+    dashboard.gpa = failing.allocator();
+    {
+        dashboard.mutex.lockUncancelable(testing.io);
+        defer dashboard.mutex.unlock(testing.io);
+        dashboard.reloadEntryLocked();
+    }
+    dashboard.gpa = base_alloc;
+    try testing.expect(failing.has_induced_failure);
+
+    {
+        dashboard.mutex.lockUncancelable(testing.io);
+        defer dashboard.mutex.unlock(testing.io);
+        const fin = dashboard.entry.?.entry.finished.?;
+        try testing.expectEqual(report.utcDay(day1_ms), fin.day);
+        for (fin.month) |row| {
+            try testing.expect(!std.mem.eql(u8, row.model, "provider/month-future"));
+        }
+    }
+
+    // Null-entry reload under OOM also keeps self.entry null rather than storing unfiltered disk data.
+    var null_dash = Dashboard.init(base_alloc, day1_gw.host(home));
+    defer null_dash.deinit();
+    var null_day1_gw: FakeGateway = .{ .now_ms = day1_ms, .status = 500 };
+    null_dash.host = null_day1_gw.host(home);
+    null_dash.session = .{
+        .identity = identity,
+        .scope = .api_key,
+        .bearer = try base_alloc.dupe(u8, api_key.bearer),
+        .team = null,
+        .label = try base_alloc.dupe(u8, "test"),
+        .account_id = null,
+    };
+    var null_failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = read_allocs });
+    null_dash.gpa = null_failing.allocator();
+    {
+        null_dash.mutex.lockUncancelable(testing.io);
+        defer null_dash.mutex.unlock(testing.io);
+        null_dash.reloadEntryLocked();
+    }
+    null_dash.gpa = base_alloc;
+    try testing.expect(null_failing.has_induced_failure);
+    try testing.expect(null_dash.entry == null);
+}
+
+test "2236_U1: view.buildParts drops future-day finished entry when unwritable cache and Day 1 today HTTP 500 leave Day 2 in self.entry" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+
+    // Block ~/.fx/usage-cache with a regular file so Day 2 lives only in self.entry.
+    const dot_fx = try std.Io.Dir.path.join(testing.allocator, &.{ home, ".fx" });
+    defer testing.allocator.free(dot_fx);
+    try std.Io.Dir.cwd().createDirPath(testing.io, dot_fx);
+    var dot_fx_dir = try std.Io.Dir.cwd().openDir(testing.io, dot_fx, .{});
+    defer dot_fx_dir.close(testing.io);
+    const blocker = try dot_fx_dir.createFile(testing.io, cache.dir_name, .{});
+    blocker.close(testing.io);
+
+    const day_ms = std.time.ms_per_day;
+    const day1_ms = 20736 * day_ms + 23 * std.time.ms_per_hour;
+    const day2_ms = 20737 * day_ms + 3 * std.time.ms_per_hour;
+
+    var day2_gw: FakeGateway = .{
+        .now_ms = day2_ms,
+        .gateway_body_fn = cachedDaysBody,
+    };
+    var dashboard = Dashboard.init(testing.allocator, day2_gw.host(home));
+    defer dashboard.deinit();
+    dashboard.open(api_key);
+    dashboard.waitForFetch();
+
+    // Clock moves back to Day 1 and today fails with HTTP 500 so reloadEntryLocked returns early with Day 2 in self.entry.
+    var day1_gw: FakeGateway = .{
+        .now_ms = day1_ms,
+        .gateway_body_fn = cachedDaysBody,
+        .fail_match = "start_date=2026-10-10",
+        .fail_status = 500,
+    };
+    dashboard.host = day1_gw.host(home);
+    try testing.expect(dashboard.refresh());
+    dashboard.waitForFetch();
+
+    var snap = try dashboard.snapshot(testing.allocator);
+    defer snap.deinit();
+    try testing.expectEqual(Status{ .failed = .server }, snap.status);
+    try testing.expect(snap.of(.days_7).empty());
+    try testing.expect(snap.of(.month).empty());
+    try testing.expect(!snap.of(.month).finished_current);
+    for (snap.of(.month).models) |row| {
+        try testing.expect(!std.mem.eql(u8, row.model, "provider/month-cached"));
     }
 }

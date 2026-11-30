@@ -3,7 +3,9 @@ const testing_allocator = @import("testing_allocator.zig");
 const text_utils = @import("text_utils.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const recovery = @import("../recovery/recovery.zig");
+const quiet_notice = @import("../execution/quiet_notice.zig");
 const json_decode = @import("json_decode.zig");
+const tls_roots = @import("tls_roots.zig");
 
 pub const Layout = struct {
     rows: u16,
@@ -46,17 +48,17 @@ pub const SemanticNotice = struct {
     /// An optional dim line under the body, indented like a wrapped body row
     /// and without its own glyph.
     detail: []const u8 = "",
+    /// Where the detail row shows; `.full_only` keeps it to the full transcript.
+    detail_visibility: NoticeVisibility = .compact_and_full,
 };
 
-/// Status glyph leading every semantic notice, keyed by tone. Tool activity
-/// owns "●"; notices deliberately use distinct git-style status glyphs so the
-/// two channels never read as the same raw marker. The neutral marker "*"
-/// avoids the middot, which the footer already uses as a separator.
+/// Status glyph leading every semantic notice, keyed by tone. Tool activity owns "●",
+/// so notices use other marks; "⚠" matches the status line's warning sign, and "*" avoids the footer's middot.
 pub fn noticeGlyph(tone: NoticeTone) []const u8 {
     return switch (tone) {
         .information => "i",
         .success => "✓",
-        .warning => "!",
+        .warning => "⚠",
         .@"error" => "✗",
         .cancelled => "⊘",
         .neutral => "*",
@@ -76,6 +78,7 @@ pub fn dupeSemanticNotice(alloc: std.mem.Allocator, notice: SemanticNotice) std.
         .body = body,
         .visibility = notice.visibility,
         .detail = try alloc.dupe(u8, notice.detail),
+        .detail_visibility = notice.detail_visibility,
     };
 }
 
@@ -120,6 +123,8 @@ pub const CredentialSource = enum {
     stored_key,
     chatgpt_subscription,
     grok_subscription,
+    gemini_api_key,
+    google_subscription,
     host_managed,
     configured,
 };
@@ -275,6 +280,26 @@ pub const McpToolName = struct {
     tool: []const u8,
 };
 
+/// Where an admitted shell command runs: on this machine (`local`), in the
+/// kept remote sandbox (`remote`), or in a fresh isolated sandbox (`isolated`).
+/// Live lifecycle events and in-memory transcript records carry it; saved
+/// sessions never write it (R3.5).
+pub const CommandPlacement = enum {
+    local,
+    remote,
+    isolated,
+
+    /// The runner phrase placed after the row verb (`"on remote"`, `"on isolated"`),
+    /// or null for a local run whose text does not change.
+    pub fn runnerPhrase(self: CommandPlacement) ?[]const u8 {
+        return switch (self) {
+            .local => null,
+            .remote => "on remote",
+            .isolated => "on isolated",
+        };
+    }
+};
+
 pub const ToolLifecycleEvent = union(enum) {
     provisional: struct {
         id: ToolLifecycleId,
@@ -305,6 +330,9 @@ pub const ToolLifecycleEvent = union(enum) {
         resolved_display_target: ?[]const u8 = null,
         /// As `provisional.mcp_tool`.
         mcp_tool: ?McpToolName = null,
+        /// Where an admitted shell command runs, when admission placed it.
+        /// Live memory only; saved sessions never write it (R3.5).
+        command_placement: ?CommandPlacement = null,
     },
     progress: struct {
         id: ToolLifecycleId,
@@ -487,7 +515,8 @@ pub fn plainErrorText(raw: []const u8, buf: []u8) []const u8 {
         .{ "ConnectionTimedOut", "connection timed out" },
         .{ "ConnectionSetupTimedOut", "connection took too long to open" },
         .{ "TlsInitializationFailed", "couldn't make a secure connection" },
-        .{ "CertificateBundleLoadFailure", "couldn't load trusted certificates" },
+        .{ "CertificateBundleLoadFailure", tls_roots.load_failed_text },
+        .{ "SslCertFileUnusable", tls_roots.unusable_file_text },
         .{ "Timeout", "timed out" },
         .{ "StreamStalled", "stream stalled" },
         .{ "UnknownHostName", "cannot resolve host" },
@@ -521,6 +550,8 @@ pub fn plainErrorText(raw: []const u8, buf: []u8) []const u8 {
         // A write to fx's own stdout or stderr, which a command reports in
         // place of `WriteFailed` (`cli_surface.runIfRequested`).
         .{ "OutputWriteFailed", "couldn't write the output" },
+        // A turn that needed a new summary a PreCompact hook blocked.
+        .{ "CompactionBlockedByHook", "a hook blocked the summary this session needs" },
     };
     inline for (pairs) |pair| {
         if (std.mem.eql(u8, raw, pair[0])) return pair[1];
@@ -1105,6 +1136,9 @@ pub const ToolCall = struct {
     /// decide it as the tool it replaced. Borrowed only for this action.
     /// Copies and durable/provider encodings omit it.
     toolbox_lookup: ?ToolboxLookup = null,
+    /// Where an admitted shell command runs, when admission placed it.
+    /// Action-scoped only; copies and durable/provider encodings omit it (R3.5).
+    command_placement: ?CommandPlacement = null,
 
     /// The name the model called, which this call's result goes back under.
     pub fn calledName(self: ToolCall) []const u8 {
@@ -1301,7 +1335,41 @@ pub const PersistedToolResult = struct {
     /// A `subagent` message that made a new subagent, which a v2 session
     /// saves as an item of its own beside the result (D101).
     subagent_started: bool = false,
+    /// What the saved call a `read_tool_result` call reopened did, which a v2
+    /// session saves as an item of its own beside the result (D105). Owned.
+    opened_record: ?OpenedRecord = null,
 };
+
+/// What the saved tool call a `read_tool_result` call reopened by its record
+/// ID did, read from the record's head when the call ran, so its row can say
+/// it the same way live and after a resume (D105). The model never sees it.
+pub const OpenedRecord = struct {
+    kind: Kind,
+    /// The one argument that names the saved call, such as the path it read
+    /// or the command it ran, as the call sent it.
+    target: []const u8,
+
+    pub const Kind = enum { read, search, run, fetch, edit, write, mcp };
+
+    /// The most bytes of a target fx saves; a call named by more gets no
+    /// record name.
+    pub const max_target_bytes = 1024;
+
+    /// Whether fx saves `target`, and reads it back on resume.
+    pub fn validTarget(target: []const u8) bool {
+        return target.len > 0 and target.len <= max_target_bytes and std.unicode.utf8ValidateSlice(target);
+    }
+};
+
+/// The caller owns the copy; free it with `freeOpenedRecord`.
+pub fn dupeOpenedRecord(alloc: std.mem.Allocator, record: ?OpenedRecord) !?OpenedRecord {
+    const value = record orelse return null;
+    return .{ .kind = value.kind, .target = try alloc.dupe(u8, value.target) };
+}
+
+pub fn freeOpenedRecord(alloc: std.mem.Allocator, record: ?OpenedRecord) void {
+    if (record) |value| alloc.free(value.target);
+}
 
 pub const CommandOutputReplayDescriptor = struct {
     handle: []const u8,
@@ -1410,6 +1478,10 @@ pub const deferred_tool_result_output = "Not executed";
 pub const context_deferred_tool_result_output = "Scoped project instructions were added before execution. Review them and reissue this tool call if it is still appropriate.";
 pub const context_deferred_tool_status_label = "Reading project instructions before continuing:";
 pub const scoped_instructions_pending_tool_result_output = "Not executed: new scoped project instructions apply to this path. Reissue this tool call so fx can load them before execution.";
+pub const target_changed_tool_result_output = "Not executed: the target of this call changed after this step was prepared. Reissue the call to run it on the current target.";
+pub const target_unavailable_tool_result_output = "Not executed: the target of this call was deleted or can no longer be resolved after this step was prepared. Reissue the call if you still want to run it.";
+pub const file_mutation_target_changed_tool_result_output = "Not executed: the file target of this mutation changed after this step was prepared. Reissue the call to prepare and run it on the current target.";
+pub const non_file_mutation_tool_result_output = "Not executed: this tool does not use built-in file-mutation target verification.";
 
 pub fn isContextDeferredToolResult(result: PersistedToolResult) bool {
     return result.status == .failure and
@@ -1420,7 +1492,11 @@ pub fn isDeferredToolResult(result: PersistedToolResult) bool {
     return result.status == .failure and
         (std.mem.eql(u8, result.output, deferred_tool_result_output) or
             std.mem.eql(u8, result.output, context_deferred_tool_result_output) or
-            std.mem.eql(u8, result.output, scoped_instructions_pending_tool_result_output));
+            std.mem.eql(u8, result.output, scoped_instructions_pending_tool_result_output) or
+            std.mem.eql(u8, result.output, target_changed_tool_result_output) or
+            std.mem.eql(u8, result.output, target_unavailable_tool_result_output) or
+            std.mem.eql(u8, result.output, file_mutation_target_changed_tool_result_output) or
+            std.mem.eql(u8, result.output, non_file_mutation_tool_result_output));
 }
 
 test "persisted deferred tool result classifier is exact" {
@@ -1464,6 +1540,45 @@ test "persisted deferred tool result classifier is exact" {
     result.status = .success;
     result.output = @constCast(scoped_instructions_pending_tool_result_output);
     try std.testing.expect(!isDeferredToolResult(result));
+
+    result.status = .failure;
+    for ([_][]const u8{
+        target_changed_tool_result_output,
+        target_unavailable_tool_result_output,
+        file_mutation_target_changed_tool_result_output,
+        non_file_mutation_tool_result_output,
+    }) |output| {
+        result.output = @constCast(output);
+        try std.testing.expect(isDeferredToolResult(result));
+        try std.testing.expect(!isContextDeferredToolResult(result));
+    }
+
+    result.status = .success;
+    result.output = @constCast(target_changed_tool_result_output);
+    try std.testing.expect(!isDeferredToolResult(result));
+}
+
+test "mid-step target freshness reasons stay true for both internal and external changes" {
+    try std.testing.expectEqualStrings(
+        "Not executed: the target of this call changed after this step was prepared. Reissue the call to run it on the current target.",
+        target_changed_tool_result_output,
+    );
+    try std.testing.expectEqualStrings(
+        "Not executed: the target of this call was deleted or can no longer be resolved after this step was prepared. Reissue the call if you still want to run it.",
+        target_unavailable_tool_result_output,
+    );
+    try std.testing.expectEqualStrings(
+        "Not executed: the file target of this mutation changed after this step was prepared. Reissue the call to prepare and run it on the current target.",
+        file_mutation_target_changed_tool_result_output,
+    );
+    for ([_][]const u8{
+        target_changed_tool_result_output,
+        target_unavailable_tool_result_output,
+        file_mutation_target_changed_tool_result_output,
+    }) |output| {
+        try std.testing.expect(std.mem.startsWith(u8, output, "Not executed: "));
+        try std.testing.expect(std.mem.find(u8, output, "an earlier call in this step") == null);
+    }
 }
 
 pub const ToolResultMemory = struct {
@@ -1473,6 +1588,9 @@ pub const ToolResultMemory = struct {
     tool_image_handle: ?[]const u8 = null,
     output_handle: ?[]const u8 = null,
     preview: ?[]const u8 = null,
+    /// The notice lines of a shell run's result, joined by newlines, without the shell snapshot
+    /// warning (`shell_result_notice.visibleNotice`). The person sees them; the model sees the result.
+    notice: ?[]const u8 = null,
     output_bytes: usize = 0,
     stored_output_bytes: usize = 0,
     truncated: bool = false,
@@ -1489,6 +1607,11 @@ pub const ToolResultMemory = struct {
     /// A `subagent` message that made a new subagent, so its row reads
     /// "Started" rather than "Messaged". The model never sees it.
     subagent_started: bool = false,
+    /// What the saved call a `read_tool_result` call reopened did (D105).
+    opened_record: ?OpenedRecord = null,
+    /// Where an admitted shell command ran, when admission placed it.
+    /// Live memory only; saved sessions never write it (R3.5).
+    command_placement: ?CommandPlacement = null,
 };
 
 /// A shell command that crossed the quiet limit during a wait: its command
@@ -1497,6 +1620,7 @@ pub const ToolResultMemory = struct {
 pub const QuietCrossing = struct {
     command: []const u8,
     quiet_ms: u64,
+    activity: quiet_notice.Activity = .{},
 };
 
 pub const ToolExecutionStep = struct {
@@ -1541,6 +1665,20 @@ pub const ModelCallPurpose = enum { turn, compaction };
 /// How a model call ended.
 pub const ModelCallOutcome = enum { completed, failed, cancelled };
 
+/// What fx estimated for one request before the provider answered: its
+/// serialized size, its uncalibrated text tokens, its estimated input tokens,
+/// and the identity of its images (null when it has none).
+pub const RequestEstimate = struct {
+    serialized_bytes: u64,
+    text_tokens: u64,
+    estimated_input_tokens: u64,
+    image_identity: ?[32]u8 = null,
+    /// How many compactions the request's conversation had been through. A
+    /// later compaction replaced what it measured. An estimate saved without
+    /// it counts as 0.
+    compaction_count: u64 = 0,
+};
+
 /// One settled model call, shown in Ctrl+O where it happened and never sent
 /// to the model. A turn's records sit at a tool step boundary, as context
 /// notes do: the calls made for step `after_tool_step_count`, which a
@@ -1557,6 +1695,9 @@ pub const ModelCallRecord = struct {
     provider: []const u8,
     model: []const u8,
     served_by: ?[]const u8 = null,
+    /// The model that answered in place of the requested one, when a custom
+    /// connection's reply named a different model. Null otherwise.
+    served_model: ?[]const u8 = null,
     /// The gateway's generation id, or the provider's response id.
     generation_id: ?[]const u8 = null,
     /// The finish reason's name for a completed call.
@@ -1571,6 +1712,10 @@ pub const ModelCallRecord = struct {
     /// its boundary, so a message delivered after it, at the same boundary,
     /// is saved after it.
     after_steering_count: usize = 0,
+    /// The estimate of the turn request this call measured, saved beside its
+    /// usage so a resumed process calibrates its first request the way the
+    /// process that made the call did. Absent in records an older fx wrote.
+    request_estimate: ?RequestEstimate = null,
 };
 
 pub const model_call_text_max_bytes = 256;
@@ -1609,6 +1754,8 @@ pub fn dupeModelCallRecord(alloc: std.mem.Allocator, record: ModelCallRecord) !M
     errdefer alloc.free(copy.model);
     copy.served_by = try dupeOptionalText(alloc, record.served_by);
     errdefer if (copy.served_by) |text| alloc.free(text);
+    copy.served_model = try dupeOptionalText(alloc, record.served_model);
+    errdefer if (copy.served_model) |text| alloc.free(text);
     copy.generation_id = try dupeOptionalText(alloc, record.generation_id);
     errdefer if (copy.generation_id) |text| alloc.free(text);
     copy.finish = try dupeOptionalText(alloc, record.finish);
@@ -1624,7 +1771,7 @@ fn dupeOptionalText(alloc: std.mem.Allocator, text: ?[]const u8) !?[]const u8 {
 pub fn freeModelCallRecordStrings(alloc: std.mem.Allocator, record: ModelCallRecord) void {
     alloc.free(record.provider);
     alloc.free(record.model);
-    inline for (.{ record.served_by, record.generation_id, record.finish, record.failure }) |text| {
+    inline for (.{ record.served_by, record.served_model, record.generation_id, record.finish, record.failure }) |text| {
         if (text) |value| alloc.free(value);
     }
 }
@@ -1720,6 +1867,23 @@ pub const FileEvidence = struct {
     stale: bool = false,
 };
 
+/// The toolbox menu a conversation sends on every request (D103).
+pub const SavedToolboxMenu = struct {
+    /// The lead and the menu, as the requests send them.
+    text: []u8,
+    /// `toolbox.entriesHash` of what the menu lists.
+    entries_hash: u64,
+};
+
+/// What a toolbox change note told the conversation the toolbox holds (D103).
+pub const ToolboxNoted = struct {
+    /// `toolbox.entriesHash` of what the toolbox held.
+    entries_hash: u64,
+    /// How many compactions the conversation had when the note was added. A
+    /// later compaction's summary replaces the note.
+    compaction_count: usize,
+};
+
 pub const ExecutionMemory = struct {
     tool_steps: []ToolExecutionStep = &.{},
     files: []FileEvidence = &.{},
@@ -1733,6 +1897,21 @@ pub const ExecutionMemory = struct {
     /// that captured it saves it; later turns send the newest saved copy
     /// unchanged (D94).
     runtime_context: ?[][]u8 = null,
+    /// The toolbox menu this turn sent first for the conversation. Later
+    /// turns, resumed ones included, send these bytes unchanged (D103).
+    toolbox_menu: ?SavedToolboxMenu = null,
+    /// What this turn's toolbox change note told the conversation (D103).
+    toolbox_noted: ?ToolboxNoted = null,
+    /// The reasoning effort this turn asked for, saved only for a model that
+    /// takes effort changes as messages (`vercel_model_policy.effortUpdates`).
+    /// Every save of the turn carries it. Every request names the session's
+    /// first saved effort as its own (D106).
+    turn_effort: ?ReasoningEffort = null,
+    /// The update this turn sent right before its message, decided once from
+    /// saved data, or null for none. Every later request sends it the same
+    /// way, so the turn's bytes never change (D106). Set only with
+    /// `turn_effort`.
+    effort_update: ?ReasoningEffort = null,
     turn_summary: ?TurnSummary = null,
     /// The turn's settled model calls, in order, for Ctrl+O. Display data:
     /// never part of what the model is sent.
@@ -1829,9 +2008,11 @@ pub fn dupeToolResultMemory(alloc: std.mem.Allocator, memory: ToolResultMemory) 
         null;
     errdefer if (command_output_replay) |replay| freeCommandOutputReplay(alloc, replay);
     const quiet_crossing: ?QuietCrossing = if (memory.quiet_crossing) |crossing|
-        .{ .command = try alloc.dupe(u8, crossing.command), .quiet_ms = crossing.quiet_ms }
+        .{ .command = try alloc.dupe(u8, crossing.command), .quiet_ms = crossing.quiet_ms, .activity = crossing.activity }
     else
         null;
+    errdefer if (quiet_crossing) |crossing| alloc.free(crossing.command);
+    const opened_record = try dupeOpenedRecord(alloc, memory.opened_record);
     return .{
         .review_feedback = memory.review_feedback,
         .tool_images = tool_images,
@@ -1848,6 +2029,8 @@ pub fn dupeToolResultMemory(alloc: std.mem.Allocator, memory: ToolResultMemory) 
         .terminal_action_presentation = memory.terminal_action_presentation,
         .quiet_crossing = quiet_crossing,
         .subagent_started = memory.subagent_started,
+        .opened_record = opened_record,
+        .command_placement = memory.command_placement,
     };
 }
 
@@ -1861,6 +2044,7 @@ pub fn freeToolResultMemory(alloc: std.mem.Allocator, memory: ToolResultMemory) 
     if (memory.committed_file_presentation) |presentation| freeCommittedFilePresentation(alloc, presentation);
     if (memory.command_output_replay) |replay| freeCommandOutputReplay(alloc, replay);
     if (memory.quiet_crossing) |crossing| alloc.free(crossing.command);
+    freeOpenedRecord(alloc, memory.opened_record);
 }
 
 test "dupeToolResultMemory copies survive teardown of every source allocation" {
@@ -1883,6 +2067,7 @@ test "dupeToolResultMemory copies survive teardown of every source allocation" {
         .model_view_covers_full_file = false,
         .command_output_replay = .{ .available = .{ .handle = try alloc.dupe(u8, "cmd-replay-1"), .framed_bytes = 42 } },
         .command_process_presentation = .{ .exit_code = 3 },
+        .command_placement = .remote,
     };
     const copy = try dupeToolResultMemory(alloc, source);
     // Tear down every source allocation; the testing allocator scribbles
@@ -1913,6 +2098,8 @@ test "dupeToolResultMemory copies survive teardown of every source allocation" {
         .unavailable => return error.TestUnexpectedResult,
     }
     try std.testing.expect(copy.command_process_presentation.? == .exit_code);
+    try std.testing.expectEqual(?CommandPlacement, @TypeOf(copy.command_placement));
+    try std.testing.expectEqual(@as(?CommandPlacement, .remote), copy.command_placement);
 
     freeToolResultMemory(alloc, copy);
 }
@@ -2082,6 +2269,10 @@ pub const ChatMessage = struct {
     /// provider's compaction block stands for, which only the model that
     /// wrote it can read (`tests/tla/compaction/ProviderCompaction.tla` Wire).
     replay_fallback: ?[]const u8 = null,
+    /// On a turn's first user message, for a model that takes effort changes
+    /// as messages: the update the turn sent, which the Gateway request
+    /// writer prints right before this message (D106).
+    effort_update: ?ReasoningEffort = null,
     /// The user's own answer to a question fx asked, which the security
     /// review and compaction take as the user's words. Set from the call
     /// that ran and its result (`isUserAnswer`), where the result is made and
@@ -2089,23 +2280,34 @@ pub const ChatMessage = struct {
     /// counts too and fx's note for a cancelled question never does. Never
     /// saved or sent to a provider.
     user_answer: bool = false,
+    /// A question's result that fx stored outside the session behind a
+    /// preview (`ToolResultMemory.output_handle`), so its answers are not in
+    /// `content`. The security review reads them by handle before it takes
+    /// them as the user's words (`isStoredUserAnswer`). Never saved or sent
+    /// to a provider.
+    stored_user_answer: bool = false,
 };
 
 /// The tool that asks the user questions.
 pub const user_question_tool_name = "ask_user_question";
 
-/// The user's answers in a question tool's result, which lists each answered
-/// question. Null for any other text, such as fx's note that the user
-/// cancelled the question or that no one could answer it. The answers borrow
-/// `arena`.
-pub fn questionAnswers(arena: std.mem.Allocator, output: []const u8) std.mem.Allocator.Error!?[]const []const u8 {
-    const Answered = struct { answer: []const u8 };
-    const answered = json_decode.parseFromSliceLeaky([]const Answered, arena, output, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+/// The answered questions in a question tool's result, in its order. Null for
+/// any other text, such as fx's note that the user cancelled the question or
+/// that no one could answer it. Only the answers must be there; a missing
+/// question reads as empty. The strings borrow `output` or `arena`.
+pub fn answeredQuestions(arena: std.mem.Allocator, output: []const u8) std.mem.Allocator.Error!?[]const QuestionAnswer {
+    return json_decode.parseFromSliceLeaky([]const QuestionAnswer, arena, output, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
-    const answers = try arena.alloc([]const u8, answered.len);
-    for (answers, answered) |*answer, item| answer.* = item.answer;
+}
+
+/// The user's answers in a question tool's result (`answeredQuestions`). The
+/// answers borrow `output` or `arena`.
+pub fn questionAnswers(arena: std.mem.Allocator, output: []const u8) std.mem.Allocator.Error!?[]const []const u8 {
+    const pairs = try answeredQuestions(arena, output) orelse return null;
+    const answers = try arena.alloc([]const u8, pairs.len);
+    for (answers, pairs) |*answer, pair| answer.* = pair.answer;
     return answers;
 }
 
@@ -2117,7 +2319,18 @@ pub fn isUserAnswer(alloc: std.mem.Allocator, ran_tool: []const u8, status: ?Per
     if (!std.mem.eql(u8, ran_tool, user_question_tool_name) or status == .failure) return false;
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
-    return try questionAnswers(scratch.allocator(), output) != null;
+    return try answeredQuestions(scratch.allocator(), output) != null;
+}
+
+/// Whether a result is a question's answers that fx stored behind a preview:
+/// the question tool ran (`ran_tool`, as for `isUserAnswer`), it did not
+/// fail, the model saw only a preview (`truncated`), and the whole output has
+/// a stored handle. fx saves a short result under a handle too, but the model
+/// sees all of it, so that result is not one.
+pub fn isStoredUserAnswer(ran_tool: []const u8, status: ?PersistedToolStatus, memory: ?ToolResultMemory) bool {
+    if (!std.mem.eql(u8, ran_tool, user_question_tool_name) or status == .failure) return false;
+    const stored = memory orelse return false;
+    return stored.truncated and stored.output_handle != null;
 }
 
 test "only a question's listed answers are the user's answer" {
@@ -2135,6 +2348,34 @@ test "only a question's listed answers are the user's answer" {
         "(ask_user_question: invalid arguments; provide {questions})",
         "[{\"question\":\"Choose next step?\"}]",
     }) |note| try std.testing.expect(!try isUserAnswer(alloc, "ask_user_question", .success, note));
+}
+
+test "a question's result gives each question with its answer, in order" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const pairs = (try answeredQuestions(arena, "[{\"question\":\"Choose next step?\",\"answer\":\"Run tests\"},{\"question\":\"When may I push?\",\"answer\":\"only after CI is green\"}]")).?;
+    try std.testing.expectEqual(@as(usize, 2), pairs.len);
+    try std.testing.expectEqualStrings("Choose next step?", pairs[0].question);
+    try std.testing.expectEqualStrings("Run tests", pairs[0].answer);
+    try std.testing.expectEqualStrings("When may I push?", pairs[1].question);
+    try std.testing.expectEqualStrings("only after CI is green", pairs[1].answer);
+    const unasked = (try answeredQuestions(arena, "[{\"answer\":\"Run tests\"}]")).?;
+    try std.testing.expectEqualStrings("", unasked[0].question);
+    try std.testing.expect(try answeredQuestions(arena, "(user cancelled the question)") == null);
+    // A question that is not a string makes the text no answer list.
+    try std.testing.expect(try answeredQuestions(arena, "[{\"question\":5,\"answer\":\"Run tests\"}]") == null);
+    // An empty list is a list of no answers.
+    try std.testing.expectEqual(@as(usize, 0), (try answeredQuestions(arena, "[]")).?.len);
+    // A full batch of 20 reads whole, in order.
+    var full: std.Io.Writer.Allocating = .init(arena);
+    try full.writer.writeByte('[');
+    for (0..20) |n| try full.writer.print("{s}{{\"question\":\"Q{d}?\",\"answer\":\"A{d}\"}}", .{ if (n == 0) "" else ",", n, n });
+    try full.writer.writeByte(']');
+    const batch = (try answeredQuestions(arena, full.written())).?;
+    try std.testing.expectEqual(@as(usize, 20), batch.len);
+    try std.testing.expectEqualStrings("Q19?", batch[19].question);
+    try std.testing.expectEqualStrings("A19", batch[19].answer);
 }
 
 /// Returns a caller-owned shallow projection only when incompatible replay exists.
@@ -2421,6 +2662,10 @@ pub const ModelCompletion = struct {
     /// gateway's routing finalProvider/resolvedProvider). Null when the
     /// provider did not report routing metadata.
     resolved_provider: ?[]const u8 = null,
+    /// Owned name of the model the reply said answered, from a custom
+    /// connection's reply (`config/served_model.zig` `fromReply`). Null when
+    /// the reply named none.
+    served_model: ?[]const u8 = null,
     /// Gateway-applied service tier. Null when the provider did not confirm it.
     service_tier: ?ProviderServiceTier = null,
     /// Gateway generation or resolved-model metadata was malformed or conflicting.
@@ -2989,6 +3234,10 @@ pub const CompactedSummaryHistoryTurn = struct {
     permission_feedback: [][]u8 = &.{},
     /// Legacy completeness marker retained for storage compatibility.
     permission_feedback_complete: bool = true,
+    /// The raw turns right after this summary that its compaction kept: the
+    /// log held them before it. Set when a session is restored from its log,
+    /// and never saved.
+    kept_turns: usize = 0,
 };
 
 pub const HistoryTurn = union(enum) {
@@ -3233,6 +3482,9 @@ pub const ToolPermissionDecision = enum {
 pub const PermissionGrant = struct {
     tool_name: []u8,
     target_path: []u8,
+    /// The shell approval epoch a bash grant was made under. It matches only
+    /// while the shell owner is still in that epoch; other grants ignore it.
+    shell_epoch: u64,
 };
 
 pub const PermissionAction = enum {
@@ -3289,7 +3541,9 @@ pub const QuestionBatchEntry = struct {
 /// One persisted answer from an interactive question batch. The strings are
 /// borrowed from the short-lived arena that decodes the completed tool result.
 pub const QuestionAnswer = struct {
-    question: []const u8,
+    /// Empty when a saved answer list leaves the question out
+    /// (`answeredQuestions`).
+    question: []const u8 = "",
     answer: []const u8,
 };
 
@@ -3393,6 +3647,7 @@ pub fn dupeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) !HistoryTurn
                 .root_user_messages_complete = entry.root_user_messages_complete,
                 .permission_feedback = permission_feedback,
                 .permission_feedback_complete = entry.permission_feedback_complete,
+                .kept_turns = entry.kept_turns,
             } };
         },
         .assistant => |entry| blk: {
@@ -3557,6 +3812,11 @@ pub fn dupeExecutionMemory(alloc: std.mem.Allocator, memory: ExecutionMemory) !E
     errdefer freePersistedContextNotes(alloc, context_notes);
     const runtime_context = if (memory.runtime_context) |texts| try dupeRuntimeContext(alloc, texts) else null;
     errdefer if (runtime_context) |texts| freeRuntimeContext(alloc, texts);
+    const toolbox_menu: ?SavedToolboxMenu = if (memory.toolbox_menu) |menu|
+        .{ .text = try alloc.dupe(u8, menu.text), .entries_hash = menu.entries_hash }
+    else
+        null;
+    errdefer if (toolbox_menu) |menu| alloc.free(menu.text);
     const model_calls = try dupeModelCallRecords(alloc, memory.model_calls);
     errdefer freeModelCallRecords(alloc, model_calls);
     const bridge_calls = try dupeBridgeCallRecords(alloc, memory.bridge_calls);
@@ -3566,6 +3826,10 @@ pub fn dupeExecutionMemory(alloc: std.mem.Allocator, memory: ExecutionMemory) !E
         .steering = steering,
         .context_notes = context_notes,
         .runtime_context = runtime_context,
+        .toolbox_menu = toolbox_menu,
+        .toolbox_noted = memory.toolbox_noted,
+        .turn_effort = memory.turn_effort,
+        .effort_update = memory.effort_update,
         .turn_summary = memory.turn_summary,
         .model_calls = model_calls,
         .bridge_calls = bridge_calls,
@@ -3580,6 +3844,7 @@ pub fn freeExecutionMemory(alloc: std.mem.Allocator, memory: ExecutionMemory) vo
     freePersistedSteering(alloc, memory.steering);
     freePersistedContextNotes(alloc, memory.context_notes);
     if (memory.runtime_context) |texts| freeRuntimeContext(alloc, texts);
+    if (memory.toolbox_menu) |menu| alloc.free(menu.text);
 }
 
 /// Caller owns the result; free it with `freeRuntimeContext`.
@@ -3906,6 +4171,8 @@ fn dupePersistedToolResult(alloc: std.mem.Allocator, result: PersistedToolResult
     errdefer if (command_output_replay) |replay| freeCommandOutputReplay(alloc, replay);
     const tool_image_handle = if (result.tool_image_handle) |handle| try alloc.dupe(u8, handle) else null;
     errdefer if (tool_image_handle) |handle| alloc.free(handle);
+    const opened_record = try dupeOpenedRecord(alloc, result.opened_record);
+    errdefer freeOpenedRecord(alloc, opened_record);
     const tool_images = try dupeToolImages(alloc, result.tool_images);
     return .{
         .tool_images = tool_images,
@@ -3928,6 +4195,7 @@ fn dupePersistedToolResult(alloc: std.mem.Allocator, result: PersistedToolResult
         .command_process_presentation = result.command_process_presentation,
         .terminal_action_presentation = result.terminal_action_presentation,
         .subagent_started = result.subagent_started,
+        .opened_record = opened_record,
     };
 }
 
@@ -3944,6 +4212,7 @@ pub fn freePersistedToolResult(alloc: std.mem.Allocator, result: PersistedToolRe
         freeCommittedFilePresentation(alloc, presentation);
     }
     if (result.command_output_replay) |replay| freeCommandOutputReplay(alloc, replay);
+    freeOpenedRecord(alloc, result.opened_record);
 }
 
 pub fn dupeCommandOutputReplay(
@@ -4114,11 +4383,13 @@ test "dupeToolCall drops action scoped bindings" {
         .arguments_json = "{\"open\":\"/skills/workflow\"}",
         .toolbox_lookup = .{ .permission = "skill", .target = "workflow" },
         .resolved_display_target = "more output from zig build test",
+        .command_placement = .remote,
     };
     const copy = try dupeToolCall(std.testing.allocator, source);
     defer freeToolCall(std.testing.allocator, copy);
     try std.testing.expect(copy.toolbox_lookup == null);
     try std.testing.expect(copy.resolved_display_target == null);
+    try std.testing.expect(copy.command_placement == null);
     try std.testing.expectEqualStrings(source.arguments_json, copy.arguments_json);
 }
 
@@ -4390,6 +4661,7 @@ pub fn dupePermissionGrantSlice(alloc: std.mem.Allocator, grants: []const Permis
         copy[i] = .{
             .tool_name = tool_name,
             .target_path = target_path,
+            .shell_epoch = grant.shell_epoch,
         };
         copied += 1;
     }
@@ -4733,6 +5005,7 @@ test "Permission helpers duplicate and free grants rules and rule sets" {
     const alloc = std.testing.allocator;
 
     const grants = [_]PermissionGrant{.{
+        .shell_epoch = 0,
         .tool_name = @constCast("run_command"),
         .target_path = @constCast("/tmp/workspace"),
     }};
@@ -4847,4 +5120,12 @@ test "dupePersistedContextNotes leaves nothing behind when a later note fails to
         dupeThenFreeContextNotes,
         .{@as([]const PersistedContextNote, &notes)},
     );
+}
+
+test "copying permission grants keeps each shell epoch" {
+    const alloc = std.testing.allocator;
+    var grants = [_]PermissionGrant{.{ .tool_name = @constCast("bash"), .target_path = @constCast("echo x"), .shell_epoch = 3 }};
+    const copy = try dupePermissionGrantSlice(alloc, &grants);
+    defer freePermissionGrantSlice(alloc, copy);
+    try std.testing.expectEqual(@as(u64, 3), copy[0].shell_epoch);
 }

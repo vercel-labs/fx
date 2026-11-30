@@ -53,7 +53,7 @@ pub fn describeToolTitle(registry: tool_dispatch.Registry, arena: Allocator, cal
             .call = call,
         });
     }
-    if (tool_dispatch.toolCallPresentation(arena, registry, call)) |presentation| {
+    if (tool_dispatch.toolCallPresentation(registry, call)) |presentation| {
         return arena.print("{s}", .{presentation.action_label});
     }
     return arena.print("{s}", .{call.name});
@@ -102,7 +102,7 @@ pub fn describeToolCall(
 pub fn activeToolSet(state: *const server.ServerState) tool_set_contract.ToolSet {
     if (state.host_tools.tools.len > 0) return state.host_tools.toolSet();
     if (comptime host_target.is_wasm) return tool_set_contract.empty;
-    return if (state.cfg.allow_native_tools) builtin_tools.advertisement_set else tool_set_contract.empty;
+    return if (state.cfg.allowsNativeTools()) builtin_tools.advertisement_set else tool_set_contract.empty;
 }
 
 pub fn activeToolRegistry(state: *const server.ServerState) tool_dispatch.Registry {

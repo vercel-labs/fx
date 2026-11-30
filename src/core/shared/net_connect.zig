@@ -16,12 +16,17 @@
 //! cancelation between them, reads the result with SO_ERROR, and returns a
 //! blocking socket, as std's own connect does.
 //!
+//! A connect that fails with `error.Unexpected` notes its errno in
+//! `os_errors.zig` for `/trace`.
+//!
 //! Remove this file and its use in `io.zig` once fx builds with a Zig whose
 //! `posixConnect` no longer calls connect(2) after EINTR
-//! (https://codeberg.org/ziglang/zig/issues/31391).
+//! (https://codeberg.org/ziglang/zig/issues/31391), and let `os_errors.wrap`
+//! note failed connects instead.
 const std = @import("std");
 const builtin = @import("builtin");
 const debug_trace = @import("debug_trace.zig");
+const os_errors = @import("os_errors.zig");
 
 const posix = std.posix;
 const net = std.Io.net;
@@ -59,9 +64,24 @@ fn netConnectIp(
     options: net.IpAddress.ConnectOptions,
 ) net.IpAddress.ConnectError!net.Socket {
     const inner = wrapped_inner.?;
+    const io: std.Io = .{ .userdata = userdata, .vtable = inner };
     // std doesn't implement connect timeouts yet; those stay with std.
     if (options.timeout != .none or !std.options.networking) return inner.netConnectIp(userdata, address, options);
-    return connect(.{ .userdata = userdata, .vtable = inner }, address, options);
+    unexpected_errno = 0;
+    return connect(io, address, options) catch |err| {
+        if (err == error.Unexpected) os_errors.note(io, .connect, unexpected_errno);
+        return err;
+    };
+}
+
+/// The errno behind the newest `error.Unexpected` this thread's connect
+/// returned. A failed connect's errno comes from SO_ERROR, not libc's
+/// `errno`, so the connect keeps it here for `os_errors`.
+threadlocal var unexpected_errno: u16 = 0;
+
+fn unexpected(err: posix.E) error{Unexpected} {
+    unexpected_errno = @backingInt(err);
+    return posix.unexpectedErrno(err);
 }
 
 /// Connects a new socket to `address`. Waits until the connection is made,
@@ -93,11 +113,11 @@ fn connectWith(
     const socket = connectOpened(start, io, fd, address) catch |err| {
         // The line comes before the close: a closed descriptor's number can go to
         // another thread's connect, whose lines would then mix with these.
-        traceConnect(io, fd, "done", resultName(err));
+        traceConnect(fd, "done", resultName(err));
         Threaded.closeFd(fd);
         return err;
     };
-    traceConnect(io, fd, "done", "ok");
+    traceConnect(fd, "done", "ok");
     return socket;
 }
 
@@ -113,12 +133,12 @@ fn connectOpened(
     const length = Threaded.addressToPosix(address, &storage);
     // One `start` line for each call of the kernel's connect, so a second call on a socket
     // shows as a second line before its `done`, and everything that can fail after it ends in a `done`.
-    traceConnect(io, fd, "start", null);
+    traceConnect(fd, "start", null);
     switch (start(fd, &storage.any, length)) {
         .SUCCESS => {},
         // Interrupted or not, the connection goes on in the kernel.
         .INTR => {
-            traceConnect(io, fd, "intr", null);
+            traceConnect(fd, "intr", null);
             try awaitConnected(io, fd);
         },
         .INPROGRESS => try awaitConnected(io, fd),
@@ -131,14 +151,7 @@ fn connectOpened(
 /// One FX_TRACE line per event under the scope `net`: the descriptor and the
 /// outcome, never an address. tests/tla/drivers/mcp_host/connect.test.ts reads
 /// them and has TLC check each socket against tests/tla/mcp_host/Connect.tla.
-///
-/// `debug_trace` writes its file with an Io call that is a cancelation point,
-/// and drops the line when that call ends `error.Canceled`. That would take the
-/// cancel that this connect is waiting for, so the write runs with cancelation
-/// blocked and the cancel stays for the next `io.checkCancel`.
-fn traceConnect(io: std.Io, fd: posix.fd_t, comptime event: []const u8, result: ?[]const u8) void {
-    const before = io.swapCancelProtection(.blocked);
-    defer _ = io.swapCancelProtection(before);
+fn traceConnect(fd: posix.fd_t, comptime event: []const u8, result: ?[]const u8) void {
     if (result) |name| {
         debug_trace.logf("net", "connect fd={d} event=" ++ event ++ " result={s}", .{ fd, name });
     } else {
@@ -160,9 +173,9 @@ fn awaitConnected(io: std.Io, fd: posix.fd_t) net.IpAddress.ConnectError!void {
         const ready = posix.system.poll(&fds, fds.len, cancel_check_ms);
         switch (posix.errno(ready)) {
             .SUCCESS => if (ready > 0) return socketError(fd),
-            .INTR => traceConnect(io, fd, "intr", null),
+            .INTR => traceConnect(fd, "intr", null),
             .AGAIN, .NOMEM => return error.SystemResources,
-            else => |err| return posix.unexpectedErrno(err),
+            else => |err| return unexpected(err),
         }
         try io.checkCancel();
     }
@@ -174,7 +187,7 @@ fn socketError(fd: posix.fd_t) net.IpAddress.ConnectError!void {
     var length: posix.socklen_t = @sizeOf(c_int);
     switch (posix.errno(posix.system.getsockopt(fd, posix.SOL.SOCKET, posix.SO.ERROR, @ptrCast(&value), &length))) {
         .SUCCESS => {},
-        else => |err| return posix.unexpectedErrno(err),
+        else => |err| return unexpected(err),
     }
     if (value == 0) return;
     return connectError(@fromBackingInt(@intCast(value)));
@@ -195,7 +208,7 @@ fn connectError(err: posix.E) net.IpAddress.ConnectError {
         .ACCES, .PERM => error.AccessDenied,
         .NETDOWN => error.NetworkDown,
         .NOBUFS, .NOMEM => error.SystemResources,
-        else => posix.unexpectedErrno(err),
+        else => unexpected(err),
     };
 }
 
@@ -221,7 +234,7 @@ fn openSocket(family: posix.sa_family_t, options: net.IpAddress.ConnectOptions) 
             .NOBUFS, .NOMEM => return error.SystemResources,
             .PROTONOSUPPORT => return error.ProtocolUnsupportedByAddressFamily,
             .PROTOTYPE => return error.SocketModeUnsupported,
-            else => |err| return posix.unexpectedErrno(err),
+            else => |err| return unexpected(err),
         }
     }
 }
@@ -252,7 +265,7 @@ fn fcntl(fd: posix.fd_t, command: c_int, arg: usize) error{Unexpected}!usize {
         switch (posix.errno(rc)) {
             .SUCCESS => return @intCast(rc),
             .INTR => continue,
-            else => |err| return posix.unexpectedErrno(err),
+            else => |err| return unexpected(err),
         }
     }
 }
@@ -263,7 +276,7 @@ fn localAddress(fd: posix.fd_t) error{Unexpected}!net.IpAddress {
     while (true) switch (posix.errno(posix.system.getsockname(fd, &storage.any, &length))) {
         .SUCCESS => return Threaded.addressFromPosix(&storage),
         .INTR => continue,
-        else => |err| return posix.unexpectedErrno(err),
+        else => |err| return unexpected(err),
     };
 }
 
@@ -418,6 +431,12 @@ test "connect reports a port nobody listens on as refused" {
     try testing.expectError(error.ConnectionRefused, connect(io, &closed, .{ .mode = .stream }));
 }
 
+test "a connect errno that std has no name for is kept for os_errors" {
+    unexpected_errno = 0;
+    try testing.expectEqual(error.Unexpected, connectError(.HOSTDOWN));
+    try testing.expectEqual(@as(u16, @backingInt(posix.E.HOSTDOWN)), unexpected_errno);
+}
+
 test "a connect that SIGIO interrupts while it waits still connects" {
     const io = testing.io;
     const pair = try StalledPair.open();
@@ -497,16 +516,24 @@ test "connects on worker threads all succeed while another thread sends SIGIO" {
     var acceptor: Acceptor = .{ .server = &server };
     try acceptor.start();
     var threads: [workers]std.Thread = undefined;
-    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Shared.work, .{&shared});
-
     var signals: usize = 0;
-    while (shared.connected.load(.monotonic) + shared.failed.load(.monotonic) < workers * connects_per_worker) {
-        for (threads) |t| _ = std.c.pthread_kill(t.getHandle(), .IO);
-        signals += 1;
-        try io.sleep(.fromMicroseconds(50), .awake);
+    // The acceptor's thread runs until this block ends: the workers join first,
+    // then it stops once, on every path, before an assertion fails or the
+    // server is freed.
+    {
+        defer acceptor.stop();
+        var started: usize = 0;
+        defer for (threads[0..started]) |t| t.join();
+        for (&threads) |*t| {
+            t.* = try std.Thread.spawn(.{}, Shared.work, .{&shared});
+            started += 1;
+        }
+        while (shared.connected.load(.monotonic) + shared.failed.load(.monotonic) < workers * connects_per_worker) {
+            for (threads) |t| _ = std.c.pthread_kill(t.getHandle(), .IO);
+            signals += 1;
+            try io.sleep(.fromMicroseconds(50), .awake);
+        }
     }
-    for (threads) |t| t.join();
-    acceptor.stop();
 
     try testing.expect(signals > 0);
     const first_error = shared.first_error.load(.monotonic);
@@ -625,23 +652,18 @@ test "a cancel while a connect waits closes its socket and ends within 100 ms" {
     try testing.expect(!looksLeaked(fd));
 }
 
-var gate_ready: std.atomic.Value(bool) = .init(false);
-var gate_open: std.atomic.Value(bool) = .init(false);
-
-/// Waits, without any Io call, until the test has asked this task to cancel,
-/// then writes a trace line and checks for the cancel.
+/// Waits for the test's cancel, which is the only thing that ends the wait, then takes that cancel again and writes
+/// a trace line with it pending. The line must leave it for the task's own check.
 fn traceWhileCancelRequested(io: std.Io) error{Canceled}!void {
-    gate_ready.store(true, .release);
-    // A failed yield only makes this spin tighter; the loop still ends when the gate opens.
-    while (!gate_open.load(.acquire)) std.Thread.yield() catch {};
-    traceConnect(io, 3, "start", null);
-    try io.checkCancel();
-}
-
-fn openGateSoon(io: std.Io) void {
-    // Nothing cancels this task, and a sleep that failed would only open the gate sooner, which the test then reports.
-    io.sleep(.fromMilliseconds(100), .awake) catch {};
-    gate_open.store(true, .release);
+    var never_set: std.Io.Event = .unset;
+    never_set.wait(io) catch |err| switch (err) {
+        error.Canceled => {
+            io.recancel();
+            traceConnect(3, "start", null);
+            return io.checkCancel();
+        },
+    };
+    unreachable; // nothing sets `never_set`
 }
 
 test "a trace line does not swallow the cancel that a connect is waiting for" {
@@ -657,17 +679,9 @@ test "a trace line does not swallow the cancel that a connect is waiting for" {
     defer debug_trace.resetForTest();
     try debug_trace.configureForTestWithScopes(alloc, path, "net");
 
-    gate_ready.store(false, .release);
-    gate_open.store(false, .release);
     var task = try io.concurrent(traceWhileCancelRequested, .{io});
-    while (!gate_ready.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
-    // The timer starts once the task is waiting: a task that took more than its 100 ms to start would find the gate
-    // open before the cancel was asked for, and end without one.
-    var opener = try io.concurrent(openGateSoon, .{io});
-    // The cancel is requested while the task is still between Io calls: it is
-    // delivered at the task's next cancelation point.
+    // A task that has not started yet meets the cancel at its first wait, so the order of the two needs no help.
     const result = task.cancel(io);
-    opener.await(io);
     try testing.expectError(error.Canceled, result);
 }
 

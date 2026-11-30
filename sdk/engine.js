@@ -4,12 +4,15 @@
 import { maxCoreMessageBytes } from "./core-output.js";
 import { codexSubscription } from "./chatgpt.js";
 import { customProviderDefinition, customProviderSpec } from "./custom-provider.js";
+import { googleApiKeySpec } from "./google.js";
 import { grokSubscription } from "./grok.js";
 import { createSubscriptionAuthorizer, credentialMemory } from "./subscription.js";
 import { toolObservation } from "./tool-observation.js";
 
 // Providers that run on a user's plan, authorized by the host's credentials.
 const subscriptionProviders = new Set(["codex", "grok"]);
+// Built-in providers authorized by a host-supplied API key.
+const apiKeyProviders = new Set(["google"]);
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -143,30 +146,46 @@ export function normalizeModelChoice(options) {
   };
 }
 
+// Checks the observer given as `observe`, or as `hooks` (its deprecated name), and returns it
+// normalized, or undefined when neither is given. Error texts name the option the caller used.
+function normalizeObserve(options) {
+  if (options.observe !== undefined && options.hooks !== undefined) {
+    throw new TypeError("pass observe or hooks, not both; hooks is the old name of observe");
+  }
+  const name = options.observe === undefined ? "hooks" : "observe";
+  const observer = options.observe === undefined ? options.hooks : options.observe;
+  if (observer === undefined) return undefined;
+  if (!observer || typeof observer !== "object" || Array.isArray(observer) || typeof observer.onEvent !== "function") {
+    throw new TypeError(`${name} must be an object with onEvent()`);
+  }
+  if (observer.onError !== undefined && typeof observer.onError !== "function") throw new TypeError(`${name}.onError must be a function`);
+  if (observer.captureContent !== undefined && typeof observer.captureContent !== "boolean") throw new TypeError(`${name}.captureContent must be a boolean`);
+  const normalized = {
+    captureContent: observer.captureContent === true,
+    onEvent: observer.onEvent.bind(observer),
+    ...(observer.onError === undefined ? {} : { onError: observer.onError.bind(observer) }),
+    ...(observer.parent === undefined ? {} : { parent: { ...observer.parent } }),
+  };
+  if (normalized.parent !== undefined) {
+    for (const field of ["rootSessionId", "sessionId", "turnId", "callId"]) {
+      const id = normalized.parent[field];
+      if (typeof id !== "string" || id.length === 0 || id.length > 1024) throw new TypeError(`${name}.parent.${field} must be a bounded identity`);
+    }
+  }
+  return normalized;
+}
+
 export function normalizeAgentOptions(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new TypeError("createFxEngine() options must be an object");
   }
   const options = { ...value };
-  if (options.hooks !== undefined) {
-    const hooks = options.hooks;
-    if (!hooks || typeof hooks !== "object" || Array.isArray(hooks) || typeof hooks.onEvent !== "function") {
-      throw new TypeError("hooks must be an object with onEvent()");
-    }
-    if (hooks.onError !== undefined && typeof hooks.onError !== "function") throw new TypeError("hooks.onError must be a function");
-    if (hooks.captureContent !== undefined && typeof hooks.captureContent !== "boolean") throw new TypeError("hooks.captureContent must be a boolean");
-    options.hooks = {
-      captureContent: hooks.captureContent === true,
-      onEvent: hooks.onEvent.bind(hooks),
-      ...(hooks.onError === undefined ? {} : { onError: hooks.onError.bind(hooks) }),
-      ...(hooks.parent === undefined ? {} : { parent: { ...hooks.parent } }),
-    };
-    if (options.hooks.parent !== undefined) {
-      for (const name of ["rootSessionId", "sessionId", "turnId", "callId"]) {
-        if (typeof options.hooks.parent[name] !== "string" || options.hooks.parent[name].length === 0 || options.hooks.parent[name].length > 1024) throw new TypeError(`hooks.parent.${name} must be a bounded identity`);
-      }
-    }
-  }
+  // `observe` is the option's name. Both names normalize into the one `options.hooks` that the
+  // wire code reads, so the protocol with the core keeps its existing names.
+  const observer = normalizeObserve(options);
+  delete options.observe;
+  if (observer === undefined) delete options.hooks;
+  else options.hooks = observer;
   if (Object.hasOwn(options, "env")) {
     throw new TypeError("createFxEngine() does not accept env; pass apiKey and model directly");
   }
@@ -174,21 +193,22 @@ export function normalizeAgentOptions(value) {
   const custom = options.provider !== null && typeof options.provider === "object"
     ? customProviderDefinition(options.provider)
     : undefined;
-  if (!custom && options.provider !== undefined && options.provider !== "gateway" && !subscriptionProviders.has(options.provider)) {
-    throw new TypeError("provider must be \"gateway\", \"codex\", \"grok\" or a custom provider { name, baseUrl }");
+  if (!custom && options.provider !== undefined && options.provider !== "gateway" && !subscriptionProviders.has(options.provider) && !apiKeyProviders.has(options.provider)) {
+    throw new TypeError("provider must be \"gateway\", \"codex\", \"grok\", \"google\" or a custom provider { name, baseUrl }");
   }
   options.customProvider = custom;
   options.providerName = custom ? custom.name : options.provider;
   const subscription = subscriptionProviders.has(options.provider);
+  const hostKeyProvider = apiKeyProviders.has(options.provider);
   // Gateway needs its key; every other provider runs on the host's credentials.
-  options.apiKey = boundedString(options.apiKey, "apiKey", maxApiKeyBytes, !subscription && !custom);
-  if (subscription && typeof options.credentials !== "function") {
+  options.apiKey = boundedString(options.apiKey, "apiKey", maxApiKeyBytes, !subscription && !hostKeyProvider && !custom);
+  if ((subscription || hostKeyProvider) && typeof options.credentials !== "function") {
     throw new TypeError(`provider "${options.provider}" needs a credentials() function`);
   }
-  if (!subscription && !custom && options.credentials !== undefined) {
-    throw new TypeError("credentials needs provider \"codex\", \"grok\" or a custom provider");
+  if (!subscription && !hostKeyProvider && !custom && options.credentials !== undefined) {
+    throw new TypeError("credentials needs provider \"codex\", \"grok\", \"google\" or a custom provider");
   }
-  // A custom provider's key is never refreshed, so it has no onCredentials or refreshLock.
+  // An API key is never refreshed, so it has no onCredentials or refreshLock.
   for (const name of ["onCredentials", "refreshLock"]) {
     if (!subscription && options[name] !== undefined) throw new TypeError(`${name} needs provider "codex" or "grok"`);
   }
@@ -196,10 +216,10 @@ export function normalizeAgentOptions(value) {
     if (options[name] !== undefined && typeof options[name] !== "function") throw new TypeError(`${name} must be a function`);
   }
   Object.assign(options, normalizeModelChoice(options));
-  // fx's default model is a Gateway id. Codex, Grok, and a custom provider
+  // fx's default model is a Gateway id. Codex, Grok, Google, and a custom provider
   // name their own models, so each needs one, as the fx CLI asks for.
   if (custom && options.model === undefined) throw new TypeError("a custom provider needs a model");
-  if (subscription && options.model === undefined) {
+  if ((subscription || hostKeyProvider) && options.model === undefined) {
     throw new TypeError(`provider "${options.provider}" needs a model; fx's default model is an AI Gateway id`);
   }
   validateGatewayChatUrl(options.gatewayChatUrl);
@@ -1459,9 +1479,11 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   // Adds the host's credentials to the provider's own requests.
   const providerAuth = subscriptionProviders.has(options.provider)
     ? createSubscriptionAuthorizer([codexSubscription, grokSubscription], { credentials: options.credentials, onCredentials: options.onCredentials, refreshLock: options.refreshLock, fetch: hostFetch, memory: options[credentialMemory] })
-    : options.customProvider && options.credentials
-      ? createSubscriptionAuthorizer([customProviderSpec(options.customProvider, () => sessionId)], { credentials: options.credentials, fetch: hostFetch })
-      : null;
+    : options.provider === "google"
+      ? createSubscriptionAuthorizer([googleApiKeySpec(() => sessionId)], { credentials: options.credentials, fetch: hostFetch })
+      : options.customProvider && options.credentials
+        ? createSubscriptionAuthorizer([customProviderSpec(options.customProvider, () => sessionId)], { credentials: options.credentials, fetch: hostFetch })
+        : null;
   const transportFetch = async (input, init = {}) => {
     const method = String(init.method ?? input?.method ?? "GET").toUpperCase();
     let endpoint = String(input?.url ?? input);

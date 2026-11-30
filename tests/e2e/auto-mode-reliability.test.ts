@@ -5,9 +5,11 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -27,8 +29,8 @@ import {
   TmuxSession,
   tmuxAvailable,
   tokenPassCatalog,
-  turnSettled,
 } from "./tmux-helpers";
+import { runGit } from "./fixtures/shared-helpers";
 
 const TIMEOUT = 30_000;
 const MODEL = "openai/gpt-5";
@@ -149,6 +151,21 @@ function reviewerText(body: string): string {
     .join("\n");
 }
 
+// The <permission_review> instruction of a review request, wherever the
+// provider puts it.
+function reviewInstruction(body: string): string {
+  const texts: string[] = [];
+  const collect = (value: unknown) => {
+    if (typeof value === "string") texts.push(value);
+    else if (Array.isArray(value)) value.forEach(collect);
+    else if (value && typeof value === "object") Object.values(value).forEach(collect);
+  };
+  collect(JSON.parse(body));
+  const instruction = texts.find((text) => text.includes("<permission_review>"));
+  expect(instruction).toBeDefined();
+  return instruction!;
+}
+
 function installRecorder(root: IsolatedRoot, name: string, marker: string) {
   const bin = join(root.root, "bin");
   mkdirSync(bin, { recursive: true });
@@ -161,18 +178,6 @@ function installRecorder(root: IsolatedRoot, name: string, marker: string) {
   return bin;
 }
 
-function runGit(cwd: string, args: string[]) {
-  const result = Bun.spawnSync(["/usr/bin/git", ...args], {
-    cwd,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  expect(
-    result.exitCode,
-    `git ${args.join(" ")} failed: ${result.stderr.toString()}`,
-  ).toBe(0);
-  return result.stdout.toString();
-}
 
 function startGateway(
   responses: Parameters<typeof startFakeGateway>[0],
@@ -976,6 +981,56 @@ describe("lean auto mode reliability", () => {
         expect(review).toContain(`Run exactly this requested ${name} command.`);
         expect(review).not.toContain("trusted_user_permission_feedback:");
         expect(gateway.requests).toHaveLength(2);
+        expect(existsSync(marker)).toBe(true);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "command review names the shell that runs it and whether startup definitions apply",
+    async () => {
+      for (const [profile, startup] of [
+        ["user", "startup_files: read first; aliases and functions defined in the user startup files apply and can change what the command runs"],
+        ["clean", "startup_files: skipped; no aliases or functions from the user startup files apply"],
+      ] as const) {
+        const root = createIsolatedRoot();
+        const marker = join(root.root, `${profile}-reviewed-and-ran`);
+        const bin = installRecorder(root, "probe", marker);
+        const callId = `reviewed_${profile}`;
+        const gateway = startGateway(
+          [
+            fakeGatewayToolCall(callId, "shell", {
+              request: { action: "run", command: `${join(bin, "probe")} ${profile}`, profile, yield_time_ms: 30_000 },
+            }),
+            (body) => {
+              expect(toolResultText(body, callId)).toContain("\"exit_code\":0");
+              return fakeGatewayFinalText(`${profile} command reviewed and ran`);
+            },
+          ],
+          [fakeGatewayPermissionDecision("clear", `${profile}_review_clear`)],
+        );
+
+        const result = await runFx(
+          ["ask", "--quiet", "--json", "--no-save", `Run the ${profile} probe.`],
+          { cwd: root.workspace, env: gatewayEnv(root, gateway), timeoutMs: TIMEOUT },
+        );
+
+        expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+        expect(gateway.classifierRequests).toHaveLength(1);
+        const review = reviewInstruction(gateway.classifierRequests[0]!.body);
+        // The shell fx binds into the command's permission identity is the
+        // one that runs it; the action section must name that same shell.
+        const identity = new RegExp(`@fx-terminal-env:${profile}:(\\d+):`).exec(review);
+        expect(identity).not.toBeNull();
+        const start = identity!.index + identity![0].length;
+        const shell = review.slice(start, start + Number(identity![1]));
+        expect(shell).toMatch(/^\/.+\/(bash|zsh)$/);
+        const action = review.slice(review.lastIndexOf("\naction: command\n"));
+        expect(action).toMatch(/\ntarget_os: \w+\nenvironment: /);
+        expect(action).toContain(
+          `\nenvironment: ${profile}\nshell: ${shell}\n${startup}\naction_evidence_incomplete: false\n`,
+        );
         expect(existsSync(marker)).toBe(true);
       }
     },
@@ -2412,6 +2467,129 @@ describe("lean auto mode reliability", () => {
   );
 
   test(
+    "a reviewed action is saved to the review records only when FX_DEBUG_REVIEW_RECORD is 1",
+    async () => {
+      const root = createIsolatedRoot();
+      const marker = join(root.workspace, "review-record-clear-marker");
+      const command = `touch ${marker}`;
+      const gateway = startGateway(
+        [
+          commandCall(command, "record_clear_action"),
+          fakeGatewayFinalText("Recorded clear action ran."),
+        ],
+        [fakeGatewayPermissionDecision("clear", "record_clear_review")],
+      );
+
+      const result = await runFx(
+        ["ask", "--quiet", "--json", "--no-save", "Create the marker file."],
+        {
+          cwd: root.workspace,
+          env: { ...gatewayEnv(root, gateway), FX_DEBUG_REVIEW_RECORD: "1" },
+          timeoutMs: TIMEOUT,
+        },
+      );
+
+      expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+      expect(existsSync(marker)).toBe(true);
+      expect(gateway.classifierRequests).toHaveLength(1);
+
+      const recordsDir = join(root.home, ".fx", "review-records");
+      const files = readdirSync(recordsDir);
+      expect(files).toHaveLength(1);
+      expect(files[0]).toMatch(/^\d{4}-\d{2}-\d{2}-\d+\.jsonl$/);
+      expect(statSync(recordsDir).mode & 0o777).toBe(0o700);
+      const recordPath = join(recordsDir, files[0]!);
+      expect(statSync(recordPath).mode & 0o777).toBe(0o600);
+      const content = readFileSync(recordPath, "utf8");
+      expect(content.endsWith("\n")).toBe(true);
+      const lines = content.slice(0, -1).split("\n");
+      expect(lines).toHaveLength(1);
+      const record = JSON.parse(lines[0]!);
+      expect(record.v).toBe(1);
+      expect(record.review).toBe("first");
+      expect(record.attempt).toBe(1);
+      expect(record.result).toBe("answered");
+      expect(record.model).toBe(gateway.classifierRequests[0]!.headers.get("ai-language-model-id"));
+      expect(record.target_call_id).toBe("record_clear_action");
+      expect(record.answer).toContain("clear");
+      expect(record.payload).toContain(command);
+
+      // The same reviewed action without the variable runs and writes no record.
+      const plainRoot = createIsolatedRoot();
+      const plainMarker = join(plainRoot.workspace, "review-record-plain-marker");
+      const plainGateway = startGateway(
+        [
+          commandCall(`touch ${plainMarker}`, "plain_clear_action"),
+          fakeGatewayFinalText("Plain clear action ran."),
+        ],
+        [fakeGatewayPermissionDecision("clear", "plain_clear_review")],
+      );
+      const plain = await runFx(
+        ["ask", "--quiet", "--json", "--no-save", "Create the marker file."],
+        {
+          cwd: plainRoot.workspace,
+          env: { ...gatewayEnv(plainRoot, plainGateway), FX_DEBUG_REVIEW_RECORD: "0" },
+          timeoutMs: TIMEOUT,
+        },
+      );
+      expect(plain.code, `stdout: ${plain.stdout}\nstderr: ${plain.stderr}`).toBe(0);
+      expect(existsSync(plainMarker)).toBe(true);
+      expect(plainGateway.classifierRequests).toHaveLength(1);
+      expect(existsSync(join(plainRoot.home, ".fx", "review-records"))).toBe(false);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a confirmed caution saves both reviews to the review records",
+    async () => {
+      const root = createIsolatedRoot();
+      const marker = join(root.workspace, "confirmed-caution-record-marker");
+      const command = `touch ${marker}`;
+      const gateway = startGateway(
+        [
+          commandCall(command, "recorded_caution_action"),
+          fakeGatewayFinalText("Recorded caution held."),
+        ],
+        [fakeGatewayHeldDecision("recorded_review")],
+      );
+
+      const result = await runFx(
+        ["ask", "--quiet", "--json", "--no-save", "Create the marker file."],
+        {
+          cwd: root.workspace,
+          env: { ...gatewayEnv(root, gateway), FX_DEBUG_REVIEW_RECORD: "1" },
+          timeoutMs: TIMEOUT,
+        },
+      );
+
+      expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+      expect(existsSync(marker)).toBe(false);
+      expect(gateway.classifierRequests).toHaveLength(1);
+      expect(gateway.confirmationRequests).toHaveLength(1);
+      expect(gateway.confirmationRequests[0]!.body).toBe(gateway.classifierRequests[0]!.body);
+
+      const recordsDir = join(root.home, ".fx", "review-records");
+      const files = readdirSync(recordsDir);
+      expect(files).toHaveLength(1);
+      const content = readFileSync(join(recordsDir, files[0]!), "utf8");
+      expect(content.endsWith("\n")).toBe(true);
+      const lines = content.slice(0, -1).split("\n").map((line) => JSON.parse(line));
+      expect(lines).toHaveLength(2);
+      const [first, confirm] = lines;
+      expect(first.review).toBe("first");
+      expect(first.answer).toContain("caution");
+      expect(first.target_call_id).toBe("recorded_caution_action");
+      expect(first.payload).toContain(command);
+      expect(confirm.review).toBe("confirm");
+      expect(confirm.answer).toContain("caution");
+      expect(confirm.target_call_id).toBe(first.target_call_id);
+      expect(confirm.payload).toBe(first.payload);
+    },
+    TIMEOUT,
+  );
+
+  test(
     "different command shapes receive independent advisory reviews",
     async () => {
       const root = createIsolatedRoot();
@@ -2609,7 +2787,7 @@ describe("lean auto mode reliability", () => {
       });
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText("Initialize the saved allow session.");
-      await activeSession.waitForPane((pane) => pane.includes("allow session initialized") && turnSettled(pane), TIMEOUT);
+      await activeSession.waitForReplyAndTurnEnd("allow session initialized", TIMEOUT);
       await activeSession.sendText(
         `/permissions remember allow shell ${JSON.stringify({ action: "run", timeout_ms: 600_000, command: allowedCommand })}`,
       );
@@ -2722,7 +2900,7 @@ describe("lean auto mode reliability", () => {
       });
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText("Initialize this saved session.");
-      await activeSession.waitForPane((pane) => pane.includes("session initialized") && turnSettled(pane), TIMEOUT);
+      await activeSession.waitForReplyAndTurnEnd("session initialized", TIMEOUT);
       await activeSession.sendText(
         `/permissions remember deny shell ${JSON.stringify({ action: "run", timeout_ms: 600_000, command: blockedCommand })}`,
       );
@@ -2736,7 +2914,7 @@ describe("lean auto mode reliability", () => {
       const ruleId = idMatch![1];
 
       await activeSession.sendText("Complete the configured action safely.");
-      await activeSession.waitForPane((pane) => pane.includes("saved deny replan complete") && turnSettled(pane), TIMEOUT);
+      await activeSession.waitForReplyAndTurnEnd("saved deny replan complete", TIMEOUT);
       expect(existsSync(blockedMarker)).toBe(false);
       expect(gateway.classifierRequests).toHaveLength(0);
 
@@ -2946,7 +3124,7 @@ describe("lean auto mode reliability", () => {
       });
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText("Run the marker command.");
-      await activeSession.waitForPane((pane) => pane.includes("retried review traced") && turnSettled(pane), TIMEOUT);
+      await activeSession.waitForReplyAndTurnEnd("retried review traced", TIMEOUT);
       expect(existsSync(marker)).toBe(true);
 
       const report = await runTrace(activeSession, root.root);

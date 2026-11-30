@@ -1,6 +1,7 @@
 const std = @import("std");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
+const host_target = @import("../hosts/target.zig");
 const command_admission = @import("../permissions/command_admission.zig");
 const command_contract = @import("command_contract.zig");
 const command_environment = @import("command_environment.zig");
@@ -8,7 +9,9 @@ const command_runner = @import("command_runner.zig");
 const contract = @import("managed_execution_contract.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const execution_router = @import("router.zig");
+const sandbox_launch = @import("../runner/runner.zig");
 const io_mod = @import("../shared/io.zig");
+const process_tree = @import("process_tree.zig");
 const types = @import("../shared/types.zig");
 const command_replay_store = @import("../session/command_replay_store.zig");
 const quiet_notice = @import("quiet_notice.zig");
@@ -99,6 +102,9 @@ pub const StartCapturedInput = struct {
     cwd: []const u8,
     environment: command_environment.Environment,
     authority: command_admission.CommandExecutionAuthority,
+    /// The provider launch of a placed command, from the policy. Borrowed for
+    /// the call; the entry keeps its own copy. Null for a local command.
+    sandbox: ?*const sandbox_launch.Launch = null,
     max_output_bytes: usize,
     timeout_ms: ?usize,
     command_artifact_dir: ?[]const u8,
@@ -175,6 +181,7 @@ pub const Snapshot = struct {
     running_ms: ?u64 = null,
     quiet_ms: ?u64 = null,
     quiet_notice: bool = false,
+    quiet_activity: quiet_notice.Activity = .{},
     /// Set when a wait ends with the command still running past the quiet
     /// limit after seeing it under the limit (`quiet_notice.crossedAt`). A
     /// spell crosses once, so a later wait in it leaves this false
@@ -191,6 +198,62 @@ pub const Snapshot = struct {
         self.* = undefined;
     }
 };
+
+/// Why the host ended a placed command itself: its timeout (N7, with the timeout in ms) or a
+/// force stop (N6). A local command leaves none.
+pub const HostNote = union(enum) {
+    timed_out: usize,
+    force_stopped,
+};
+
+/// The note a timeout leaves: only a placed command has one, and only with a timeout set.
+fn timeoutNote(placement: command_environment.Placement, timeout_ms: ?usize) ?HostNote {
+    if (comptime host_target.is_wasm) return null;
+    if (placement == .local) return null;
+    return .{ .timed_out = timeout_ms orelse return null };
+}
+
+/// The note a force stop leaves: only a placed command has one.
+fn forceStopNote(placement: command_environment.Placement) ?HostNote {
+    if (comptime host_target.is_wasm) return null;
+    return if (placement == .local) null else .force_stopped;
+}
+
+test "only a placed command leaves the host's timeout and force-stop notes" {
+    try std.testing.expectEqual(@as(?HostNote, null), timeoutNote(.local, 1000));
+    try std.testing.expectEqual(@as(?HostNote, null), forceStopNote(.local));
+    try std.testing.expectEqual(@as(?HostNote, null), timeoutNote(.remote, null));
+    try std.testing.expectEqual(HostNote{ .timed_out = 1000 }, timeoutNote(.remote, 1000).?);
+    try std.testing.expectEqual(HostNote.force_stopped, forceStopNote(.isolated).?);
+}
+
+test "a host note goes only to a result that reports the command's end" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+    var input = StartCapturedInput{
+        .execution_id = "host-note-at-end",
+        .command = "sleep 1; printf done",
+        .cwd = "/tmp",
+        .environment = .legacy,
+        .authority = undefined,
+        .max_output_bytes = 4096,
+        .timeout_ms = 10_000,
+        .command_artifact_dir = null,
+        .yield_time_ms = 0,
+    };
+    input.authority = testAuthority(input);
+    var started = try runtime.startCaptured(alloc, input);
+    defer started.deinit(alloc);
+    try runtime.commitDelivery(started.snapshot.execution_id, started.reservation_id);
+    const entry = runtime.acquireEntry(input.execution_id).?;
+    defer runtime.releaseEntry(entry);
+    entry.host_note = .force_stopped;
+    try std.testing.expectEqual(@as(?HostNote, null), runtime.takeHostNoteAtEnd(input.execution_id, .running));
+    try std.testing.expectEqual(HostNote.force_stopped, runtime.takeHostNoteAtEnd(input.execution_id, .lost).?);
+    try std.testing.expectEqual(@as(?HostNote, null), runtime.takeHostNote(input.execution_id));
+}
 
 pub const PreparedSnapshot = struct {
     snapshot: Snapshot,
@@ -294,6 +357,13 @@ const Entry = struct {
     /// start until then. Guarded by `mutex`.
     started_ms: i64 = 0,
     last_output_ms: i64 = 0,
+    /// Live child root PID and last sampled process-tree activity for quiet
+    /// checks. Guarded by `mutex`.
+    process_pid: ?std.posix.pid_t = null,
+    process_include_root: bool = true,
+    activity_tracker: ?process_tree.Tracker = null,
+    activity_sample: ?process_tree.ActivitySample = null,
+    activity_sampled_output_ms: ?i64 = null,
     delivery: contract.DeliveryState = .{},
     active_waiter: ?u64 = null,
     preempted_waiter: ?u64 = null,
@@ -315,6 +385,12 @@ const Entry = struct {
     tombstone_sequence: std.atomic.Value(u32) = .init(0),
     active_operations: usize = 0,
     pending_delete: bool = false,
+    /// Where the command runs (spec A1). A placed command's timeout and force stop leave a
+    /// `host_note` for its result.
+    placement: command_environment.Placement = .local,
+    /// The host's note for the placed command's end. The first result that reports the end takes
+    /// it (`Runtime.takeHostNote`), so a note is delivered once. Guarded by `mutex`.
+    host_note: ?HostNote = null,
 
     fn init(runtime: *Runtime, input: StartCapturedInput) !*Entry {
         const entry = try runtime.alloc.create(Entry);
@@ -338,12 +414,7 @@ const Entry = struct {
             try owned.dupe(u8, path)
         else
             null;
-        const command_ctx = command_admission.CommandContext{
-            .command = command,
-            .resolved_cwd = cwd,
-            .target_os = builtin.target.os.tag,
-            .environment = environment,
-        };
+        const command_ctx = try entryCommandContext(owned, input, command, cwd, environment);
         const authority = rebindAuthority(input.authority, command_ctx);
         var route = try execution_router.prepareAuthorizedRoute(
             owned,
@@ -384,6 +455,7 @@ const Entry = struct {
             .backend_kind = .captured,
             .persistence_kind = .process,
             .backend_state = .{ .captured = .{ .route = route } },
+            .placement = command_ctx.placement,
             .replay_capture = replay_capture,
             .replay_capability = replay_capability,
             .output_chunk_lifecycle_id = output_chunk_lifecycle_id,
@@ -471,6 +543,7 @@ const Entry = struct {
         if (self.replay_capture) |capture| {
             capture.releaseRetained(self.arena.allocator());
         }
+        if (self.activity_tracker) |*tracker| tracker.deinit();
         deinitReplayCapability(self.runtime, self.replay_capability);
         self.output.deinit(self.runtime.alloc);
         self.arena.deinit();
@@ -640,17 +713,21 @@ const Entry = struct {
             .timeout_started_ms = started_ms,
             .command_artifact_dir = self.command_artifact_dir,
             .extra_environment = self.extra_environment,
+            .process_observer_ctx = self,
+            .on_process_started = onProcessStarted,
+            .on_process_exited = onProcessExited,
         }, self.arena.allocator(), captured.route) catch |err| {
             const zio = io_mod.getIo();
             self.mutex.lockUncancelable(zio);
             self.finalizeReplayLocked();
             self.error_name = @errorName(err);
+            if (err == error.TimeoutExpired) self.host_note = timeoutNote(self.placement, self.timeout_ms);
+            self.state = state_for_worker_error(err, self.state);
             debug_trace.logf(
                 "core",
-                "managed execution became lost boundary=worker_route execution_id={s} err={s}",
-                .{ self.execution_id, @errorName(err) },
+                "managed execution worker failed boundary=worker_route execution_id={s} err={s} state={s}",
+                .{ self.execution_id, @errorName(err), @tagName(self.state) },
             );
-            self.state = state_for_worker_error(err);
             self.barrier.output_drained = true;
             self.mutex.unlock(zio);
             self.worker_done.set(zio);
@@ -702,6 +779,63 @@ const Entry = struct {
             .unavailable => {},
         }
         capture.releaseRetained(self.arena.allocator());
+    }
+
+    fn onProcessStarted(raw: ?*anyopaque, pid: std.posix.pid_t, include_root: bool) void {
+        const self: *Entry = @ptrCast(@alignCast(raw orelse return));
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        defer self.mutex.unlock(zio);
+        if (self.activity_tracker) |*tracker| {
+            tracker.deinit();
+            self.activity_tracker = null;
+        }
+        self.process_pid = pid;
+        self.process_include_root = include_root;
+        self.activity_sample = null;
+        self.activity_sampled_output_ms = null;
+    }
+
+    fn onProcessExited(raw: ?*anyopaque) void {
+        const self: *Entry = @ptrCast(@alignCast(raw orelse return));
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        defer self.mutex.unlock(zio);
+        self.process_pid = null;
+    }
+
+    fn sampleProcessActivityLocked(self: *Entry) ?process_tree.ActivitySample {
+        const pid = self.process_pid orelse return null;
+        if (self.isTerminal()) return null;
+        if (self.activity_tracker == null) {
+            self.activity_tracker = process_tree.Tracker.init(self.runtime.alloc) catch return null;
+        }
+        return self.activity_tracker.?.sampleActivity(pid, self.process_include_root);
+    }
+
+    fn refreshActivityBaselineLocked(self: *Entry, output_ms: i64) void {
+        const sample = self.sampleProcessActivityLocked() orelse return;
+        self.activity_sample = sample;
+        self.activity_sampled_output_ms = output_ms;
+    }
+
+    fn maybeRefreshActivityBaselineLocked(self: *Entry, active: bool, now_ms: i64, limit_ms: u64) void {
+        if (active and self.process_pid != null and
+            self.activity_sampled_output_ms != self.last_output_ms and
+            quiet_notice.quietMs(now_ms, self.last_output_ms) >= limit_ms / 2)
+        {
+            self.refreshActivityBaselineLocked(self.last_output_ms);
+        }
+    }
+
+    fn sampleQuietActivityLocked(self: *Entry, output_ms: i64) quiet_notice.Activity {
+        const current = self.sampleProcessActivityLocked() orelse return .{};
+        const previous = self.activity_sample;
+        self.activity_sample = current;
+        self.activity_sampled_output_ms = output_ms;
+        const prev = previous orelse return .{};
+        const growth = process_tree.compareActivity(prev, current);
+        return .{ .cpu = growth.cpu, .writes = growth.writes };
     }
 };
 
@@ -807,12 +941,16 @@ pub const Runtime = struct {
         const limit_ms = quietLimitMs();
         entry.mutex.lockUncancelable(zio);
         var quiet_wait = quiet_notice.beginWait(started_ms, entry.last_output_ms, input.yield_time_ms, limit_ms);
+        if (!quiet_wait.armed and entry.activity_sampled_output_ms != entry.last_output_ms) {
+            entry.refreshActivityBaselineLocked(entry.last_output_ms);
+        }
         entry.mutex.unlock(zio);
         var quiet_crossed = false;
         while (true) {
             entry.mutex.lockUncancelable(zio);
             const terminal = entry.isTerminal();
             const last_output_ms = entry.last_output_ms;
+            entry.maybeRefreshActivityBaselineLocked(!terminal, io_mod.milliTimestamp(), limit_ms);
             entry.mutex.unlock(zio);
             if (terminal) break;
             if (input.cancel_flag) |flag| {
@@ -1158,6 +1296,9 @@ pub const Runtime = struct {
         const wait_started_ms = io_mod.milliTimestamp();
         const yield_grace_ms = if (tool_yield_flag != null) steerYieldGraceMs() else 0;
         var quiet_wait = quiet_notice.beginWait(wait_started_ms, entry.last_output_ms, wait_ceiling_ms, limit_ms);
+        if (!quiet_wait.armed and entry.activity_sampled_output_ms != entry.last_output_ms) {
+            entry.refreshActivityBaselineLocked(entry.last_output_ms);
+        }
         entry.mutex.unlock(zio);
         defer self.clearActiveWaiter(entry, waiter_id);
         const poll_ms = capturedWaitPollMs();
@@ -1167,6 +1308,7 @@ pub const Runtime = struct {
             const terminal = entry.isTerminal();
             const preempted = entry.preempted_waiter == waiter_id;
             const last_output_ms = entry.last_output_ms;
+            entry.maybeRefreshActivityBaselineLocked(!terminal and !preempted, io_mod.milliTimestamp(), limit_ms);
             entry.mutex.unlock(zio);
             if (preempted) {
                 traceDroppedCrossing(
@@ -1213,6 +1355,27 @@ pub const Runtime = struct {
         return prepared;
     }
 
+    /// The host's note for a placed command (N6, N7), taken once. The first result that reports
+    /// the command's end takes it, and later results get none.
+    pub fn takeHostNote(self: *Runtime, execution_id: []const u8) ?HostNote {
+        const entry = self.acquireEntry(execution_id) orelse return null;
+        defer self.releaseEntry(entry);
+        const zio = io_mod.getIo();
+        entry.mutex.lockUncancelable(zio);
+        defer entry.mutex.unlock(zio);
+        const note = entry.host_note;
+        entry.host_note = null;
+        return note;
+    }
+
+    /// The host's note for a placed command (N6, N7), handed out once like `takeHostNote`, but only
+    /// to a result that reports the command's end. A running result leaves the note in place for
+    /// the later call that reports the end.
+    pub fn takeHostNoteAtEnd(self: *Runtime, execution_id: []const u8, state: SnapshotState) ?HostNote {
+        if (std.meta.activeTag(state) == .running) return null;
+        return self.takeHostNote(execution_id);
+    }
+
     pub fn stop(
         self: *Runtime,
         alloc: Allocator,
@@ -1246,6 +1409,8 @@ pub const Runtime = struct {
             const next = contract.transition(entry.state, entry.barrier, .stop_requested);
             entry.state = next.state;
             entry.barrier = next.barrier;
+            // Only the first force stop leaves the note, so a second one adds none.
+            if (force and !entry.force_cancel.load(.seq_cst)) entry.host_note = forceStopNote(entry.placement);
             // Force only escalates: a later cooperative stop must not undo a
             // force-kill already requested, such as the one at process exit.
             if (force) entry.force_cancel.store(true, .seq_cst);
@@ -1497,6 +1662,23 @@ pub const Runtime = struct {
         return self.background_cancel.load(.acquire);
     }
 
+    /// Whether any captured background shell or registered TTY command is
+    /// still starting, running, or stopping on this runtime.
+    pub fn hasRunningExecution(self: *Runtime) bool {
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        defer self.mutex.unlock(zio);
+        if (self.pending_admissions > 0) return true;
+        for (self.entries) |candidate| {
+            const entry = candidate orelse continue;
+            entry.mutex.lockUncancelable(zio);
+            const running = !entry.isTerminal();
+            entry.mutex.unlock(zio);
+            if (running) return true;
+        }
+        return false;
+    }
+
     fn stopAllAndJoin(self: *Runtime, mode: StopMode) void {
         const zio = io_mod.getIo();
         self.mutex.lockUncancelable(zio);
@@ -1637,6 +1819,10 @@ pub const Runtime = struct {
             )
         else
             null;
+        const quiet_activity: quiet_notice.Activity = if (times) |value|
+            if (value.notice) entry.sampleQuietActivityLocked(entry.last_output_ms) else .{}
+        else
+            .{};
         return .{
             .reservation_id = reservation_id,
             .snapshot = .{
@@ -1667,6 +1853,7 @@ pub const Runtime = struct {
                 .running_ms = if (times) |value| value.running_ms else null,
                 .quiet_ms = if (times) |value| value.quiet_ms else null,
                 .quiet_notice = if (times) |value| value.notice else false,
+                .quiet_activity = quiet_activity,
             },
         };
     }
@@ -1959,6 +2146,52 @@ fn dupeEnvironment(
     };
 }
 
+/// The fingerprint that an admitted command authority approved.
+pub fn admittedFingerprint(
+    authority: command_admission.CommandExecutionAuthority,
+) command_admission.AdmissionFingerprint {
+    return switch (authority) {
+        .direct_only => |fingerprint| fingerprint,
+        .shell_allowed => |shell| shell.fingerprint,
+    };
+}
+
+/// The context an entry runs with. A placed command keeps the placement that
+/// admission approved, and its launch is copied into `owned`, because the entry
+/// outlives the request that admitted it. A placed command without a launch
+/// keeps its placement, so the router refuses it instead of running it here.
+fn entryCommandContext(
+    owned: Allocator,
+    input: StartCapturedInput,
+    command: []const u8,
+    cwd: []const u8,
+    environment: command_environment.Environment,
+) !command_admission.CommandContext {
+    var command_ctx: command_admission.CommandContext = .{
+        .command = command,
+        .resolved_cwd = cwd,
+        .target_os = builtin.target.os.tag,
+        .environment = environment,
+    };
+    command_ctx.timeout_ms = input.timeout_ms;
+    const approved = admittedFingerprint(input.authority);
+    if (approved.placement == .local) return command_ctx;
+    command_ctx.placement = approved.placement;
+    if (approved.placement_profile) |name| {
+        command_ctx.placement_profile = try owned.dupe(u8, name);
+    }
+    if (comptime !host_target.is_wasm) {
+        if (input.sandbox) |source| command_ctx.sandbox = try dupeLaunch(owned, source);
+    }
+    return command_ctx;
+}
+
+fn dupeLaunch(alloc: Allocator, source: *const sandbox_launch.Launch) !*const sandbox_launch.Launch {
+    const copy = try alloc.create(sandbox_launch.Launch);
+    copy.* = try sandbox_launch.duplicateLaunch(source, alloc);
+    return copy;
+}
+
 fn rebindAuthority(
     authority: command_admission.CommandExecutionAuthority,
     command_ctx: command_admission.CommandContext,
@@ -1998,26 +2231,156 @@ fn statusFromResult(
     return .finished;
 }
 
-fn state_for_worker_error(err: anyerror) contract.State {
-    return if (err == error.TimeoutExpired)
-        .{ .stopped = null }
-    else
-        .lost;
+/// The state a worker error ends the entry in, from the state it was in.
+/// `CancelledBeforeExecution` comes only before anything ran: before the script
+/// reaches a shell, or before a direct command's first stage starts. So when a
+/// requested stop (`.stopping`) caused it, the command surely ended.
+/// A plain `Cancelled` can come after the command started, so its end is
+/// unknown.
+fn state_for_worker_error(err: anyerror, current: contract.State) contract.State {
+    if (err == error.TimeoutExpired) return .{ .stopped = null };
+    if (err == error.CancelledBeforeExecution and current == .stopping) return .{ .stopped = null };
+    return .lost;
 }
 
 test "worker errors do not turn ambiguous cancellation into success" {
     try std.testing.expectEqual(
         contract.State.lost,
-        state_for_worker_error(error.Cancelled),
+        state_for_worker_error(error.Cancelled, .stopping),
     );
     try std.testing.expectEqual(
         contract.State{ .stopped = null },
-        state_for_worker_error(error.TimeoutExpired),
+        state_for_worker_error(error.TimeoutExpired, .running),
     );
     try std.testing.expectEqual(
         contract.State.lost,
-        state_for_worker_error(error.Unexpected),
+        state_for_worker_error(error.Unexpected, .stopping),
     );
+    try std.testing.expectEqual(
+        contract.State{ .stopped = null },
+        state_for_worker_error(error.CancelledBeforeExecution, .stopping),
+    );
+    try std.testing.expectEqual(
+        contract.State.lost,
+        state_for_worker_error(error.CancelledBeforeExecution, .running),
+    );
+}
+
+const gated_execution_id = "cancel-before-start";
+
+/// The route a gated test command takes, and a command that takes it.
+const GatedRoute = enum {
+    shell,
+    direct,
+
+    fn command(route: GatedRoute) []const u8 {
+        return switch (route) {
+            // `trap` keeps it on the shell route, as in
+            // `tests/e2e/tui-terminal-tool.test.ts` "force stop settles a
+            // stubborn captured command and permits later work".
+            .shell => "trap '' TERM; printf ran",
+            // A bare `printf` takes the direct read-only route
+            // (`src/core/permissions/direct_command.zig`).
+            .direct => "printf ran",
+        };
+    }
+};
+
+/// Admits the command for `route`, published as a zero-yield run is, whose
+/// worker waits at the closed start gate, in front of its first cancel point,
+/// until the test opens the gate: the order a slow supervisor start gives on
+/// macOS.
+fn admitBehindClosedGate(runtime: *Runtime, route: GatedRoute) !*Entry {
+    var input = StartCapturedInput{
+        .execution_id = gated_execution_id,
+        .command = route.command(),
+        .cwd = "/tmp",
+        .environment = .legacy,
+        .authority = undefined,
+        .max_output_bytes = 4096,
+        .timeout_ms = 10_000,
+        .command_artifact_dir = null,
+        .yield_time_ms = 0,
+    };
+    input.authority = testAuthority(input);
+    const entry = (try runtime.admitCaptured(input)).entry;
+    const zio = io_mod.getIo();
+    entry.mutex.lockUncancelable(zio);
+    entry.published_running = true;
+    entry.mutex.unlock(zio);
+    try std.testing.expectEqual(
+        route == .direct,
+        entry.backend_state.captured.route == .direct_read_only,
+    );
+    return entry;
+}
+
+fn expectStopBeforeStartReportsStopped(route: GatedRoute, mode: Runtime.StopMode) !void {
+    const alloc = std.testing.allocator;
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+    const entry = try admitBehindClosedGate(&runtime, route);
+
+    // A zero settle ceiling requests the stop and returns at once, while the
+    // worker still waits at the gate. That unsettled answer is not under test.
+    var requested = try runtime.stop_with_ceiling(alloc, gated_execution_id, mode == .force, 0);
+    defer requested.deinit(alloc);
+    try runtime.commitDelivery(requested.snapshot.execution_id, requested.reservation_id);
+    entry.start_gate.set(io_mod.getIo());
+    var settled = try runtime.wait(alloc, gated_execution_id, 5_000, null);
+    defer settled.deinit(alloc);
+    try runtime.commitDelivery(settled.snapshot.execution_id, settled.reservation_id);
+
+    try std.testing.expectEqualStrings("CancelledBeforeExecution", settled.snapshot.error_name.?);
+    try std.testing.expectEqual(SnapshotState{ .stopped = null }, settled.snapshot.state);
+    try std.testing.expectEqual(@as(usize, 0), settled.snapshot.output_delta.len);
+}
+
+test "a force stop that lands before its command starts reports it stopped" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    try expectStopBeforeStartReportsStopped(.shell, .force);
+}
+
+test "a cooperative stop that lands before its command starts reports it stopped" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    try expectStopBeforeStartReportsStopped(.shell, .cooperative);
+}
+
+test "a stop that lands before a direct command starts reports it stopped" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    try expectStopBeforeStartReportsStopped(.direct, .force);
+}
+
+test "a cooperative stop that lands before a direct command starts reports it stopped" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    try expectStopBeforeStartReportsStopped(.direct, .cooperative);
+}
+
+fn expectNoStopCancelBeforeStartLeavesLost(route: GatedRoute) !void {
+    const alloc = std.testing.allocator;
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+    _ = try admitBehindClosedGate(&runtime, route);
+
+    // Shutdown sets `cancel` with no stop request, then opens the gate and
+    // joins the worker.
+    runtime.shutdown();
+    var settled = try runtime.prepareSnapshot(alloc, gated_execution_id);
+    defer settled.deinit(alloc);
+    try runtime.commitDelivery(settled.snapshot.execution_id, settled.reservation_id);
+
+    try std.testing.expectEqualStrings("CancelledBeforeExecution", settled.snapshot.error_name.?);
+    try std.testing.expectEqual(SnapshotState.lost, settled.snapshot.state);
+}
+
+test "a cancel with no stop before its command starts leaves it lost" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    try expectNoStopCancelBeforeStartLeavesLost(.shell);
+}
+
+test "a cancel with no stop before a direct command starts leaves it lost" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    try expectNoStopCancelBeforeStartLeavesLost(.direct);
 }
 
 fn stop_wait_expired(started_ms: i64, now_ms: i64, settle_timeout_ms: i64) bool {
@@ -3463,4 +3826,248 @@ test "terminal output keeps its head and tail through restore, refresh, and deli
     try std.testing.expectEqualStrings("gh", next.snapshot.output_delta);
     try std.testing.expect(!next.snapshot.output_truncated);
     try runtime.commitDelivery(next.snapshot.execution_id, next.reservation_id);
+}
+
+test "caller defer releases reserved TTY admission once and concurrent reservation stays valid on failure" {
+    const alloc = std.testing.allocator;
+    {
+        var runtime = Runtime.init(alloc);
+        defer runtime.deinit();
+
+        try runtime.reserveTtyCapacity();
+        var capacity_reserved = true;
+        defer if (capacity_reserved) runtime.releaseTtyCapacity();
+        try std.testing.expectEqual(@as(usize, 1), runtime.pending_admissions);
+        try std.testing.expect(runtime.hasRunningExecution());
+
+        if (runtime.registerTty(alloc, .{
+            .execution_id = "tty-reserved-init-fail",
+            .command = "interactive",
+            .state = .running,
+            .max_output_bytes = 64,
+            .published_running = true,
+            .capacity_reserved = true,
+            .next_cursor = .{ .segment = 0, .offset = 0 },
+        })) |prepared_value| {
+            var prepared = prepared_value;
+            prepared.deinit(alloc);
+            capacity_reserved = false;
+            return error.TestExpectedEqual;
+        } else |err| {
+            try std.testing.expectEqual(error.InvalidTtyCursor, err);
+        }
+
+        // Caller's defer (as in src/tools/shell/shell.zig) must release the
+        // reservation once, leaving pending_admissions at 0 and idle false.
+        if (capacity_reserved) {
+            runtime.releaseTtyCapacity();
+            capacity_reserved = false;
+        }
+        try std.testing.expectEqual(@as(usize, 0), runtime.pending_admissions);
+        try std.testing.expect(!runtime.hasRunningExecution());
+    }
+
+    {
+        var runtime = Runtime.init(alloc);
+        defer runtime.deinit();
+
+        try runtime.reserveTtyCapacity();
+        var first_reserved = true;
+        defer if (first_reserved) runtime.releaseTtyCapacity();
+
+        try runtime.reserveTtyCapacity();
+        var second_reserved = true;
+        defer if (second_reserved) runtime.releaseTtyCapacity();
+        try std.testing.expectEqual(@as(usize, 2), runtime.pending_admissions);
+
+        // First caller fails in registerTty and releases its own reservation once.
+        try std.testing.expectError(
+            error.InvalidTtyCursor,
+            runtime.registerTty(alloc, .{
+                .execution_id = "tty-first-fail",
+                .command = "interactive",
+                .state = .running,
+                .max_output_bytes = 64,
+                .published_running = true,
+                .capacity_reserved = true,
+                .next_cursor = .{ .segment = 0, .offset = 0 },
+            }),
+        );
+        if (first_reserved) {
+            runtime.releaseTtyCapacity();
+            first_reserved = false;
+        }
+        try std.testing.expectEqual(@as(usize, 1), runtime.pending_admissions);
+
+        // Second concurrent start must still hold its reservation and register.
+        var second = try runtime.registerTty(alloc, .{
+            .execution_id = "tty-second-ok",
+            .command = "interactive",
+            .state = .running,
+            .max_output_bytes = 64,
+            .published_running = true,
+            .capacity_reserved = true,
+        });
+        second_reserved = false;
+        defer second.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 0), runtime.pending_admissions);
+        try std.testing.expect(runtime.hasRunningExecution());
+    }
+}
+
+test "a managed rebuild keeps a placed command's placement, profile, and launch" {
+    var owned_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer owned_state.deinit();
+    const owned = owned_state.allocator();
+
+    const provider = [_][]const u8{"/opt/fx/vercel.sh"};
+    const provider_args = [_][]const u8{ "--scope", "team" };
+    const env = [_][]const u8{"CI_TOKEN_1"};
+    const media_args = [_][]const u8{"--gpu"};
+    const profiles = [_]sandbox_launch.Profile{.{ .name = "media", .args = &media_args }};
+    const launch_value: sandbox_launch.Launch = .{
+        .provider = &provider,
+        .provider_args = &provider_args,
+        .state_dir = "/Users/example/.fx/sandbox/state",
+        .workspace_root = "/Users/example/repo",
+        .env = &env,
+        .profiles = &profiles,
+        .grace_ms = 2500,
+    };
+    const admitted: command_admission.CommandContext = .{
+        .command = "convert a b",
+        .resolved_cwd = "/Users/example/repo",
+        .target_os = builtin.target.os.tag,
+        .placement = .isolated,
+        .placement_profile = "media",
+        .sandbox = &launch_value,
+    };
+    const authority: command_admission.CommandExecutionAuthority = .{ .shell_allowed = .{
+        .fingerprint = .init(admitted),
+        .source = .yolo,
+    } };
+    const input: StartCapturedInput = .{
+        .execution_id = "placed",
+        .command = "convert a b",
+        .cwd = "/Users/example/repo",
+        .environment = .legacy,
+        .authority = authority,
+        .sandbox = &launch_value,
+        .max_output_bytes = 1024,
+        .timeout_ms = null,
+        .command_artifact_dir = null,
+    };
+
+    const rebuilt = try entryCommandContext(owned, input, input.command, input.cwd, input.environment);
+    try std.testing.expectEqual(command_environment.Placement.isolated, rebuilt.placement);
+    try std.testing.expectEqualStrings("media", rebuilt.placement_profile.?);
+    const run = rebuilt.sandbox orelse return error.TestExpectedLaunch;
+    try std.testing.expect(run != &launch_value);
+    try std.testing.expectEqualStrings("/opt/fx/vercel.sh", run.provider[0]);
+    try std.testing.expectEqualStrings("team", run.provider_args[1]);
+    try std.testing.expectEqualStrings("/Users/example/.fx/sandbox/state", run.state_dir);
+    try std.testing.expectEqualStrings("/Users/example/repo", run.workspace_root);
+    try std.testing.expectEqualStrings("CI_TOKEN_1", run.env[0]);
+    try std.testing.expectEqualStrings("media", run.profiles[0].name);
+    try std.testing.expectEqualStrings("--gpu", run.profiles[0].args[0]);
+    try std.testing.expectEqual(@as(u32, 2500), run.grace_ms);
+
+    // The rebuilt context matches the admitted fingerprint, so the route keeps the
+    // placement and runs the provider invocation.
+    try std.testing.expect(admittedFingerprint(authority).matches(rebuilt));
+    const route = try execution_router.prepareAuthorizedRoute(owned, rebuilt, rebindAuthority(authority, rebuilt));
+    try std.testing.expect(route == .approved_shell);
+    const run_command = route.approved_shell.run_command orelse return error.TestExpectedInvocation;
+    try std.testing.expect(std.mem.find(u8, run_command, "--profile media --gpu -- 'convert a b'") != null);
+}
+
+test "a managed rebuild without a launch refuses a placed command instead of running it here" {
+    var owned_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer owned_state.deinit();
+    const owned = owned_state.allocator();
+    const admitted: command_admission.CommandContext = .{
+        .command = "zig build test",
+        .resolved_cwd = "/Users/example/repo",
+        .target_os = builtin.target.os.tag,
+        .placement = .remote,
+    };
+    const authority: command_admission.CommandExecutionAuthority = .{ .shell_allowed = .{
+        .fingerprint = .init(admitted),
+        .source = .yolo,
+    } };
+    const input: StartCapturedInput = .{
+        .execution_id = "placed-no-launch",
+        .command = "zig build test",
+        .cwd = "/Users/example/repo",
+        .environment = .legacy,
+        .authority = authority,
+        .max_output_bytes = 1024,
+        .timeout_ms = null,
+        .command_artifact_dir = null,
+    };
+    const rebuilt = try entryCommandContext(owned, input, input.command, input.cwd, input.environment);
+    try std.testing.expectEqual(command_environment.Placement.remote, rebuilt.placement);
+    try std.testing.expect(rebuilt.sandbox == null);
+    try std.testing.expectError(
+        error.SandboxUnavailable,
+        execution_router.prepareAuthorizedRoute(owned, rebuilt, rebindAuthority(authority, rebuilt)),
+    );
+}
+
+test "Entry.onProcessStarted resets activity_tracker so a rerun samples the new root" {
+    if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+
+    var input = StartCapturedInput{
+        .execution_id = "entry-rerun-tracker-reset",
+        .command = "true",
+        .cwd = "/tmp",
+        .environment = .legacy,
+        .authority = undefined,
+        .max_output_bytes = 4096,
+        .timeout_ms = 10_000,
+        .command_artifact_dir = null,
+        .yield_time_ms = 0,
+    };
+    input.authority = testAuthority(input);
+    const entry = try Entry.init(&runtime, input);
+    defer entry.deinit();
+
+    var first = try std.process.spawn(io, .{
+        .argv = &.{ "sh", "-c", "printf R; exec sleep 30" },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    defer _ = first.kill(io);
+    var second = try std.process.spawn(io, .{
+        .argv = &.{ "sh", "-c", "printf R; exec sleep 30" },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    defer _ = second.kill(io);
+    var ready: [1]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 1), try first.stdout.?.readStreaming(io, &.{&ready}));
+    try std.testing.expectEqual(@as(usize, 1), try second.stdout.?.readStreaming(io, &.{&ready}));
+
+    Entry.onProcessStarted(entry, first.id.?, true);
+    {
+        entry.mutex.lockUncancelable(io);
+        defer entry.mutex.unlock(io);
+        _ = entry.sampleProcessActivityLocked() orelse return error.TestExpectedEqual;
+        try std.testing.expectEqual(first.id.?, entry.activity_tracker.?.root.?.pid);
+    }
+
+    Entry.onProcessStarted(entry, second.id.?, true);
+    {
+        entry.mutex.lockUncancelable(io);
+        defer entry.mutex.unlock(io);
+        try std.testing.expect(entry.activity_tracker == null);
+        _ = entry.sampleProcessActivityLocked() orelse return error.TestExpectedEqual;
+        try std.testing.expectEqual(second.id.?, entry.activity_tracker.?.root.?.pid);
+    }
 }

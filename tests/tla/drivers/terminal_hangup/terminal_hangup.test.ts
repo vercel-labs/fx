@@ -242,13 +242,22 @@ def preexec():
 proc = subprocess.Popen([fx_bin], cwd=cwd, preexec_fn=preexec, close_fds=False)
 os.close(slave)
 
+def kill_process_group(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+
 def wait_bytes(needle):
     buf = bytearray()
     deadline = time.monotonic() + 15.0
     while True:
         rem = deadline - time.monotonic()
         if rem <= 0:
-            proc.kill()
+            kill_process_group(proc)
             proc.wait(timeout=4)
             raise TimeoutError(f"timeout waiting for {needle!r} in mode={mode}")
         r, _, _ = select.select([master], [], [], min(rem, 0.2))
@@ -289,7 +298,7 @@ elif mode in ("turn_close_no_sighup", "turn_close_with_sighup", "turn_sighup_dir
     deadline = time.monotonic() + 15.0
     while not os.path.exists(ready_path):
         if time.monotonic() > deadline:
-            proc.kill()
+            kill_process_group(proc)
             proc.wait(timeout=4)
             raise TimeoutError("timeout waiting for fake gateway request")
         r, _, _ = select.select([master], [], [], 0.02)
@@ -320,7 +329,12 @@ if master >= 0:
     os.close(master)
     master = -1
 
-rc = proc.wait(timeout=10)
+try:
+    rc = proc.wait(timeout=10)
+except subprocess.TimeoutExpired:
+    kill_process_group(proc)
+    proc.wait(timeout=4)
+    raise
 sig = -rc if rc < 0 else (rc - 128 if rc >= 128 else None)
 print(json.dumps({"exitCode": rc, "signal": sig}))
 `;
@@ -357,6 +371,12 @@ print(json.dumps({"exitCode": rc, "signal": sig}))
     turnSaved,
   };
 }
+
+// macOS 15 revokes a terminal so that it polls readable and every read fails
+// with EIO. Linux cannot revoke a PTY, so this state runs only on macOS: the
+// paste-wait case is in tests/e2e/mcp-auth.test.ts, and the rule is pinned by
+// the goneFromEvidence tests in src/ui/terminal/terminal.zig.
+const READABLE_REVOKED_REASON = "macOS 15 readable-only revoke cannot be forced on a Linux PTY; covered by the macOS e2e test and goneFromEvidence unit tests";
 
 // Explicit reason for model states that require an unimplemented FX_TEST_*
 // fault hook or a kernel-internal scheduling race that cannot be forced from
@@ -419,6 +439,20 @@ const OUT_OF_REACH: Record<string, string> = {
   "EnterOrLeaveAltScreen|turn_running|orphaned|turn=true|hup=true|openEio=false": "orphaned-pgrp write EIO on alt-screen write is covered by terminalGone unit test",
   "HandleSighup|frame_write|open|turn=false|hup=true|openEio=false": "direct SIGHUP during an unblocked idle frame write cannot be synchronized externally without a block hook",
   "HandleSighup|frame_write|open|turn=true|hup=true|openEio=false": "direct SIGHUP during a frame write gives no sync signal without a block hook; covered by HandleSighup on turn_running",
+  "StartupLifecycleWrite|startup|readable_revoked|turn=false|hup=false|openEio=false": READABLE_REVOKED_REASON,
+  "StartupLifecycleWrite|startup|readable_revoked|turn=false|hup=true|openEio=false": READABLE_REVOKED_REASON,
+  "PollAndReadInput|idle|readable_revoked|turn=false|hup=false|openEio=false": READABLE_REVOKED_REASON,
+  "PollAndReadInput|idle|readable_revoked|turn=false|hup=true|openEio=false": READABLE_REVOKED_REASON,
+  "PollAndReadInput|turn_running|readable_revoked|turn=true|hup=false|openEio=false": READABLE_REVOKED_REASON,
+  "PollAndReadInput|turn_running|readable_revoked|turn=true|hup=true|openEio=false": READABLE_REVOKED_REASON,
+  "FinishFrameWrite|frame_write|readable_revoked|turn=false|hup=false|openEio=false": READABLE_REVOKED_REASON,
+  "FinishFrameWrite|frame_write|readable_revoked|turn=false|hup=true|openEio=false": READABLE_REVOKED_REASON,
+  "FinishFrameWrite|frame_write|readable_revoked|turn=true|hup=false|openEio=false": READABLE_REVOKED_REASON,
+  "FinishFrameWrite|frame_write|readable_revoked|turn=true|hup=true|openEio=false": READABLE_REVOKED_REASON,
+  "EnterOrLeaveAltScreen|idle|readable_revoked|turn=false|hup=false|openEio=false": READABLE_REVOKED_REASON,
+  "EnterOrLeaveAltScreen|idle|readable_revoked|turn=false|hup=true|openEio=false": READABLE_REVOKED_REASON,
+  "EnterOrLeaveAltScreen|turn_running|readable_revoked|turn=true|hup=false|openEio=false": READABLE_REVOKED_REASON,
+  "EnterOrLeaveAltScreen|turn_running|readable_revoked|turn=true|hup=true|openEio=false": READABLE_REVOKED_REASON,
 };
 
 const SCENARIO_FOR_KEY: Record<string, { name: string; mode: PtyMode; needsTurn?: boolean }> = {

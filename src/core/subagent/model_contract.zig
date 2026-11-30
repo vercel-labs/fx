@@ -1,9 +1,12 @@
 const std = @import("std");
 const domain = @import("domain.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const types = @import("../shared/types.zig");
 const profiles = @import("../profiles/profiles.zig");
 const reports = @import("reports.zig");
+const child_state = @import("child_state.zig");
 const session_commands = @import("../session/session_commands.zig");
+const tool_projection = @import("../tooling/tool_projection.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -104,7 +107,7 @@ fn collectScoredMatches(
     return out.toOwnedSlice(alloc);
 }
 
-pub const Action = enum { message, wait, status, stop, close };
+pub const Action = enum { message, wait, status, stop, close, approve, deny };
 
 /// The name a subagent gives its own parent in `message{agent}`. No child
 /// can be named it.
@@ -119,12 +122,24 @@ pub const MessageInput = struct {
     effort: ?[]const u8 = null,
     profile: ?[]const u8 = null,
 };
+const CloseInput = struct {
+    agent: ?[]const u8 = null,
+    agents: ?[]const []const u8 = null,
+};
+
+pub const CloseRequest = union(enum) {
+    one: []u8,
+    many: [][]u8,
+};
+
 pub const RequestInput = union(Action) {
     message: MessageInput,
     wait,
     status: struct { agent: ?[]const u8 = null },
     stop: struct { agent: []const u8 },
-    close: struct { agent: []const u8 },
+    close: CloseInput,
+    approve: struct { agent: []const u8 },
+    deny: struct { agent: []const u8, message: ?[]const u8 = null },
 };
 
 /// Creation-time overrides carried by a request. Model and effort default to
@@ -160,8 +175,12 @@ pub const Request = union(Action) {
     status: struct { agent: ?[]u8 = null },
     /// Ends a subagent's running turn and drops what waits for it.
     stop: struct { agent: []u8 },
-    /// Stops a subagent and removes it for good, with its conversation.
-    close: struct { agent: []u8 },
+    /// Stops one or several subagents and removes them for good, with their conversations.
+    close: CloseRequest,
+    /// Allows the approval request the subagent waits on, once.
+    approve: struct { agent: []u8 },
+    /// Refuses the approval request the subagent waits on; `message` tells it why.
+    deny: struct { agent: []u8, message: ?[]u8 = null },
 
     pub fn deinit(self: *Request, alloc: Allocator) void {
         switch (self.*) {
@@ -175,7 +194,18 @@ pub const Request = union(Action) {
             .wait => {},
             .status => |value| if (value.agent) |agent| alloc.free(agent),
             .stop => |value| alloc.free(value.agent),
-            .close => |value| alloc.free(value.agent),
+            .close => |value| switch (value) {
+                .one => |agent| alloc.free(agent),
+                .many => |agents| {
+                    for (agents) |agent| alloc.free(agent);
+                    alloc.free(agents);
+                },
+            },
+            .approve => |value| alloc.free(value.agent),
+            .deny => |value| {
+                alloc.free(value.agent);
+                if (value.message) |message| alloc.free(message);
+            },
         }
         self.* = undefined;
     }
@@ -190,7 +220,12 @@ pub const Request = union(Action) {
             .wait => null,
             .status => |value| value.agent,
             .stop => |value| value.agent,
-            .close => |value| value.agent,
+            .close => |value| switch (value) {
+                .one => |agent| agent,
+                .many => null,
+            },
+            .approve => |value| value.agent,
+            .deny => |value| value.agent,
         };
     }
 
@@ -203,7 +238,7 @@ pub const Request = union(Action) {
     pub fn override(self: Request) Override {
         return switch (self) {
             .message => |value| .{ .model = value.model, .effort = value.effort, .profile = value.profile },
-            .wait, .status, .stop, .close => .{},
+            .wait, .status, .stop, .close, .approve, .deny => .{},
         };
     }
 };
@@ -211,7 +246,11 @@ pub const Request = union(Action) {
 pub const ValidationError = error{
     OutOfMemory,
     InvalidAgent,
-    /// `stop` or `close` named "parent", which is no subagent of the caller's.
+    /// `close` with `agents: []` or without `agent`/`agents`.
+    EmptyAgentList,
+    /// `close` with `agents` longer than `child_state.max_children`.
+    TooManyAgents,
+    /// `stop`, `close`, `approve` or `deny` named "parent", which is no subagent of the caller's.
     InvalidParentTarget,
     InvalidInstructions,
     InvalidMessage,
@@ -281,9 +320,29 @@ pub fn validateRequest(
             break :blk .{ .stop = .{ .agent = try alloc.dupe(u8, value.agent) } };
         },
         .close => |value| blk: {
+            if (value.agent != null and value.agents != null) return error.InvalidAgent;
+            if (value.agents) |raw_agents| {
+                break :blk .{ .close = .{ .many = try validateUniqueCloseAgents(alloc, raw_agents) } };
+            }
+            const agent = value.agent orelse return error.EmptyAgentList;
+            try validateChildTarget(agent);
+            break :blk .{ .close = .{ .one = try alloc.dupe(u8, agent) } };
+        },
+        .approve => |value| blk: {
             if (!domain.validAgentName(value.agent)) return error.InvalidAgent;
             if (std.mem.eql(u8, value.agent, parent_agent)) return error.InvalidParentTarget;
-            break :blk .{ .close = .{ .agent = try alloc.dupe(u8, value.agent) } };
+            break :blk .{ .approve = .{ .agent = try alloc.dupe(u8, value.agent) } };
+        },
+        .deny => |value| blk: {
+            if (!domain.validAgentName(value.agent)) return error.InvalidAgent;
+            if (std.mem.eql(u8, value.agent, parent_agent)) return error.InvalidParentTarget;
+            if (value.message) |message| try validateText(message, domain.max_message_bytes, error.InvalidMessage);
+            const agent = try alloc.dupe(u8, value.agent);
+            errdefer alloc.free(agent);
+            break :blk .{ .deny = .{
+                .agent = agent,
+                .message = try dupeOptional(alloc, value.message),
+            } };
         },
     };
 }
@@ -302,6 +361,29 @@ fn validateOverrideText(
 
 fn validateProfile(profile: ?[]const u8) ValidationError!void {
     if (profile) |name| if (!profiles.validName(name)) return error.InvalidProfile;
+}
+
+fn validateChildTarget(agent: []const u8) ValidationError!void {
+    if (!domain.validAgentName(agent)) return error.InvalidAgent;
+    if (std.mem.eql(u8, agent, parent_agent)) return error.InvalidParentTarget;
+}
+
+fn validateUniqueCloseAgents(alloc: Allocator, raw_agents: []const []const u8) ValidationError![][]u8 {
+    if (raw_agents.len == 0) return error.EmptyAgentList;
+    if (raw_agents.len > child_state.max_children) return error.TooManyAgents;
+    var unique: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (unique.items) |item| alloc.free(item);
+        unique.deinit(alloc);
+    }
+    for (raw_agents) |agent| {
+        try validateChildTarget(agent);
+        if (tool_projection.containsName(@ptrCast(unique.items), agent)) continue;
+        const copy = try alloc.dupe(u8, agent);
+        errdefer alloc.free(copy);
+        try unique.append(alloc, copy);
+    }
+    return try unique.toOwnedSlice(alloc);
 }
 
 /// Returns an owned copy the caller frees, or null. Never fails on null.
@@ -368,7 +450,7 @@ pub fn requestFingerprint(request: Request) [32]u8 {
     hash.update(@tagName(request.action()));
     hash.update("\x00");
     switch (request) {
-        .wait, .status, .stop, .close => return hash.finalResult(),
+        .wait, .status, .stop, .close, .approve, .deny => return hash.finalResult(),
         .message => |value| {
             hash.update(value.agent);
             hash.update("\x00");
@@ -443,30 +525,35 @@ pub fn feedbackResult(delivery: types.SteeringDelivery) Result {
     };
 }
 
-pub fn encodeResultAlloc(alloc: Allocator, result: Result) ![]u8 {
+pub fn encodeResultAlloc(alloc: Allocator, result: Result) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    try out.writer.print("{{\"ok\":{s},\"result\":", .{
+    // An allocating writer fails only when it cannot grow.
+    encodeResultWriter(&out.writer, result) catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
+fn encodeResultWriter(writer: *std.Io.Writer, result: Result) std.Io.Writer.Error!void {
+    try writer.print("{{\"ok\":{s},\"result\":", .{
         if (result.ok) "true" else "false",
     });
-    try writeOptionalString(&out.writer, result.result);
-    try out.writer.writeAll(",\"error_code\":");
+    try writeOptionalString(writer, result.result);
+    try writer.writeAll(",\"error_code\":");
     try writeOptionalString(
-        &out.writer,
+        writer,
         if (result.error_code) |code| code[0..@min(code.len, max_error_code_bytes)] else null,
     );
-    if (result.pending) try out.writer.writeAll(",\"pending\":true");
-    if (result.delivery) |delivery| try out.writer.print(",\"delivery\":\"{s}\"", .{@tagName(delivery)});
+    if (result.pending) try writer.writeAll(",\"pending\":true");
+    if (result.delivery) |delivery| try writer.print(",\"delivery\":\"{s}\"", .{@tagName(delivery)});
     if (result.subagents) |names| if (names.len > 0) {
-        try out.writer.writeAll(",\"subagents\":[");
+        try writer.writeAll(",\"subagents\":[");
         for (names, 0..) |name, index| {
-            if (index > 0) try out.writer.writeByte(',');
-            try std.json.Stringify.value(name, .{}, &out.writer);
+            if (index > 0) try writer.writeByte(',');
+            try std.json.Stringify.value(name, .{}, writer);
         }
-        try out.writer.writeByte(']');
+        try writer.writeByte(']');
     };
-    try out.writer.writeByte('}');
-    return out.toOwnedSlice();
+    try writer.writeByte('}');
 }
 
 fn writeOptionalString(writer: *std.Io.Writer, value: ?[]const u8) !void {
@@ -479,7 +566,7 @@ fn writeOptionalString(writer: *std.Io.Writer, value: ?[]const u8) !void {
 
 test "minimal request validation owns each action's intent" {
     const alloc = std.testing.allocator;
-    try std.testing.expectEqual(@as(usize, 5), @typeInfo(Action).@"enum".field_names.len);
+    try std.testing.expectEqual(@as(usize, 7), @typeInfo(Action).@"enum".field_names.len);
     var wait = try validateRequest(alloc, .wait);
     defer wait.deinit(alloc);
     try std.testing.expectEqual(Action.wait, wait.action());
@@ -494,6 +581,15 @@ test "minimal request validation owns each action's intent" {
     defer close.deinit(alloc);
     try std.testing.expectEqualStrings("reviewer", close.agentName().?);
     try std.testing.expectError(error.InvalidParentTarget, validateRequest(alloc, .{ .close = .{ .agent = "parent" } }));
+    try std.testing.expectError(error.EmptyAgentList, validateRequest(alloc, .{ .close = .{ .agents = &.{} } }));
+    try std.testing.expectError(error.InvalidAgent, validateRequest(alloc, .{ .close = .{ .agent = "a", .agents = &.{"b"} } }));
+    try std.testing.expectError(error.InvalidParentTarget, validateRequest(alloc, .{ .close = .{ .agents = &.{ "alpha", "parent" } } }));
+    var batch = try validateRequest(alloc, .{ .close = .{ .agents = &.{ "alpha", "beta", "alpha" } } });
+    defer batch.deinit(alloc);
+    try std.testing.expect(batch.agentName() == null);
+    try std.testing.expectEqual(@as(usize, 2), batch.close.many.len);
+    try std.testing.expectEqualStrings("alpha", batch.close.many[0]);
+    try std.testing.expectEqualStrings("beta", batch.close.many[1]);
     try std.testing.expectError(error.InvalidAgent, validateRequest(alloc, .{ .status = .{ .agent = "Bad Name" } }));
 
     var message = try validateRequest(alloc, .{ .message = .{
@@ -515,6 +611,14 @@ test "minimal request validation owns each action's intent" {
             .instructions = "",
             .message = "review this",
         } }),
+    );
+}
+
+test "validateRequest frees duplicated batch close names when list append fails" {
+    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 1 });
+    try std.testing.expectError(
+        error.OutOfMemory,
+        validateRequest(failing.allocator(), .{ .close = .{ .agents = &.{"alpha"} } }),
     );
 }
 
@@ -786,4 +890,28 @@ test "a subagent request's profile is checked and changes its fingerprint only w
     try std.testing.expectEqualStrings("reviewer", profiled.override().profile.?);
     try std.testing.expectEqualStrings("reviewer", named.override().profile.?);
     try std.testing.expect(!std.mem.eql(u8, &requestFingerprint(plain), &requestFingerprint(profiled)));
+}
+
+test "FXC-1882: encodeResultAlloc returns OutOfMemory instead of WriteFailed on writer OOM" {
+    const alloc = testing_allocator.no_resize;
+    var saw_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 16) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        if (encodeResultAlloc(failing.allocator(), .{
+            .ok = true,
+            .result = "done",
+            .error_code = "none",
+            .pending = true,
+            .delivery = .queued,
+            .subagents = &.{ "alpha", "beta" },
+        })) |encoded| {
+            alloc.free(encoded);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            saw_oom = true;
+        }
+    }
+    try std.testing.expect(saw_oom);
 }
