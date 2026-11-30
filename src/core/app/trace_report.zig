@@ -163,7 +163,11 @@
 //!   gateway's ID for the generation), `served_by` (the provider that served
 //!   it), and `effort` (the reasoning effort the request sent). The first two
 //!   are cut to 256 bytes and `effort` to 64; each is left out when unknown or
-//!   unsent.
+//!   unsent. A call whose reply reported prompt cache use has
+//!   `cache_read_tokens` and `cache_write_tokens`, and a gateway call that
+//!   streamed reasoning, text, or a tool call's start has `first_output_ms`,
+//!   the time from its start to that output, even when it then failed or was
+//!   cancelled. Web search calls have none of the three.
 //!   The `network` record also has `kept_failures`, the failed calls kept
 //!   apart from the ring, at most 32, which later successful calls never
 //!   push out (0 when none failed); `session.errors` counts every failed
@@ -1789,6 +1793,9 @@ fn writeNetworkCallFields(r: *Records, call: *const diagnostics.NetworkCall) !vo
     try r.number("response_bytes", call.response_bytes);
     try r.number("input_tokens", call.input_tokens);
     try r.number("output_tokens", call.output_tokens);
+    if (call.cache_read_tokens) |tokens| try r.number("cache_read_tokens", tokens);
+    if (call.cache_write_tokens) |tokens| try r.number("cache_write_tokens", tokens);
+    if (call.first_output_ms) |ms| try r.number("first_output_ms", ms);
     if (call.is_web_search) try r.number("web_search_requests", call.web_search_requests);
     try r.optionalText("stop_reason", call.terminalStopReason());
     try r.optionalText("provider_stop_reason", call.providerStopReason());
@@ -6235,7 +6242,7 @@ test "trace network calls keep web search counts, stop reasons, and schema diagn
     search.setModel("gateway/native-search-worker");
     search.setTerminalStopReason("max_tokens");
     diagnostics.recordNetworkCall(search);
-    var stopped: diagnostics.NetworkCall = .{ .started_at_ms = 3500, .duration_ms = 9, .status = 200 };
+    var stopped: diagnostics.NetworkCall = .{ .started_at_ms = 3500, .duration_ms = 9, .status = 200, .cache_read_tokens = 7_000, .cache_write_tokens = 0, .first_output_ms = 6 };
     stopped.setModel("google/gemini-4-argon");
     stopped.setTerminalStopReason("other");
     stopped.setProviderStopReason("UNEXPECTED_TOOL_CALL");
@@ -6284,6 +6291,13 @@ test "trace network calls keep web search counts, stop reasons, and schema diagn
     try std.testing.expectEqualStrings("other", try testString(second, "stop_reason"));
     try std.testing.expectEqualStrings("UNEXPECTED_TOOL_CALL", try testString(second, "provider_stop_reason"));
     try expectAbsent(second, "web_search_requests");
+    try std.testing.expectEqual(@as(i64, 7_000), try testInt(second, "cache_read_tokens"));
+    try std.testing.expectEqual(@as(i64, 0), try testInt(second, "cache_write_tokens"));
+    try std.testing.expectEqual(@as(i64, 6), try testInt(second, "first_output_ms"));
+    // A call whose reply reported no cache use and streamed nothing leaves
+    // the three fields out.
+    try expectAbsent(first, "cache_read_tokens");
+    try expectAbsent(first, "first_output_ms");
     const third = try trace.nth("network_call", 2);
     try std.testing.expectEqual(@as(i64, 400), try testInt(third, "status"));
     try std.testing.expectEqualStrings("GatewayBadRequest", try testString(third, "error"));

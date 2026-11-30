@@ -57,6 +57,9 @@ pub const GatewayCallFacts = struct {
     generation_id: []const u8 = "",
     served_by: []const u8 = "",
     effort: []const u8 = "",
+    cache_read_tokens: ?u32 = null,
+    cache_write_tokens: ?u32 = null,
+    first_output_ms: ?u32 = null,
 };
 
 /// `provider` is the stream provider's `trace_name`; empty leaves it out of
@@ -105,6 +108,9 @@ pub fn recordGatewayCallMetricWithDiagnostics(
     if (facts.generation_id.len > 0) call.setGenerationId(facts.generation_id);
     if (facts.served_by.len > 0) call.setServedBy(facts.served_by);
     if (facts.effort.len > 0) call.setEffort(facts.effort);
+    call.cache_read_tokens = facts.cache_read_tokens;
+    call.cache_write_tokens = facts.cache_write_tokens;
+    call.first_output_ms = facts.first_output_ms;
     diagnostics.recordNetworkCall(call);
 }
 

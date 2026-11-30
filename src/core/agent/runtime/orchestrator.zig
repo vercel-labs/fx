@@ -10017,7 +10017,11 @@ fn processQueuedPromptLoop(
                 else
                     false;
                 // Its name says nothing; /trace has the errno (`os_errors.zig`).
-                const failure_diagnostic = types.ModelFailureDiagnostic.init(if (unnamed_os_error) "OS error, see /trace" else @errorName(err));
+                const named_wait = if (gateway_attempt_evidence.expired_wait) |expired| agent_stream_provider.expiredWaitDiagnostic(expired) else null;
+                const failure_diagnostic = named_wait orelse types.ModelFailureDiagnostic.init(if (unnamed_os_error) "OS error, see /trace" else @errorName(err));
+                // The retry status names the wait in the same words.
+                var cause_text_buf: [runtime_request_recovery.max_cause_text_bytes]u8 = undefined;
+                const cause_text = if (gateway_attempt_evidence.expired_wait) |expired| agent_stream_provider.expiredWaitCause(&cause_text_buf, expired) else null;
                 const failure_tool_evidence = settledAttemptToolEvidence(
                     deps.tool_registry,
                     preserved_tool_evidence,
@@ -10093,7 +10097,7 @@ fn processQueuedPromptLoop(
                 );
                 var delay_completed = true;
                 if (will_auto_retry) {
-                    _ = try request_recovery.failed(.{ .kind = failure_kind.? });
+                    _ = try request_recovery.failed(.{ .kind = failure_kind.?, .cause_text = cause_text });
                     if (!request_recovery.budgetExhausted()) {
                         delay_completed = try request_recovery.waitForSend() != null;
                     }
