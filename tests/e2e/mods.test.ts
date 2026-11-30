@@ -1869,7 +1869,6 @@ describe("mod MCP servers in the install screen and update question", () => {
   }, 60000);
 });
 
-/** The pids whose parent is `pid`. */
 /** Holds an exclusive `flock` on each file from another process until `release`. */
 async function holdExclusiveLocks(files: string[]): Promise<{ release: () => void }> {
   const script = [
@@ -1885,6 +1884,7 @@ async function holdExclusiveLocks(files: string[]): Promise<{ release: () => voi
   return { release: () => proc.kill("SIGKILL") };
 }
 
+/** The pids whose parent is `pid`. */
 function childPids(pid: number): number[] {
   const out = spawnSync("pgrep", ["-P", String(pid)], { encoding: "utf8" }).stdout ?? "";
   return out.split("\n").map(line => Number(line.trim())).filter(value => Number.isInteger(value) && value > 0);
