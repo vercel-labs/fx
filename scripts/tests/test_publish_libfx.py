@@ -361,6 +361,7 @@ class WaitForPublishedPackagesTests(unittest.TestCase):
         after_the_job = {
             "a job header": "  later-job:\n    env:\n      " + setting,
             "a job header with a trailing space": "  later-job: \n    env:\n      " + setting,
+            "a job header with a comment": "  later-job:  # note\n    env:\n      " + setting,
             "a top-level key": "concurrency:\n  group: npm_config_prefer_offline\n",
         }
         for kind, text in after_the_job.items():

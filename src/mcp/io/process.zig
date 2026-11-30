@@ -1318,12 +1318,15 @@ test "the helper kills the groups it still lists 2 s after its stdin closes, and
     defer listed.stderr.?.close(testing.io);
     var gone = try stubbornGroup();
     defer gone.stderr.?.close(testing.io);
-    defer if (!endsWithin(gone.id.?, 10)) {
+    // A group the test already reaped is not signalled again: its id may be reused.
+    var listed_reaped = false;
+    var gone_reaped = false;
+    defer if (!gone_reaped and !endsWithin(gone.id.?, 10)) {
         std.posix.kill(-gone.id.?, .KILL) catch {};
         var system: SystemWaiter = .{};
         reapKilled(gone.id.?, &system);
     };
-    defer if (!endsWithin(listed.id.?, 10)) {
+    defer if (!listed_reaped and !endsWithin(listed.id.?, 10)) {
         std.posix.kill(-listed.id.?, .KILL) catch {};
         var system: SystemWaiter = .{};
         reapKilled(listed.id.?, &system);
@@ -1337,8 +1340,10 @@ test "the helper kills the groups it still lists 2 s after its stdin closes, and
     try testing.expect(endsWithin(reaper.id.?, 6_000));
     const waited = std.Io.Clock.awake.now(testing.io).toMilliseconds() - closed;
     try testing.expect(waited >= 1_900);
-    try testing.expect(endsWithin(listed.id.?, 1_000));
-    try testing.expect(!endsWithin(gone.id.?, 100));
+    listed_reaped = endsWithin(listed.id.?, 1_000);
+    try testing.expect(listed_reaped);
+    gone_reaped = endsWithin(gone.id.?, 100);
+    try testing.expect(!gone_reaped);
 }
 
 /// How many descriptors are open in this process.

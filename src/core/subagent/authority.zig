@@ -1029,11 +1029,82 @@ test "FXC-2119: decideToolAuthority maps shell run to run_command and shell inte
             case.expected_terminal,
             try decideToolAuthority(alloc, live, workspace, "shell", "", .none),
         );
-        try std.testing.expectEqual(
-            case.expected_terminal,
-            try decideToolAuthority(alloc, live, workspace, "shell", "", .none),
-        );
     }
+}
+
+test "FXC-2262: decideToolAuthority separates run_command and terminal grants and maps renamed command tools" {
+    const shell_snapshot = @import("../terminal/shell_snapshot.zig");
+    const alloc = std.testing.allocator;
+    const workspace = "/tmp/workspace";
+    const run_target = "/tmp/workspace::echo hi";
+    const epoch = shell_snapshot.processOwner().approvalEpoch();
+
+    const run_grant = [_]types.PermissionGrant{
+        .{ .tool_name = @constCast("run_command"), .target_path = @constCast("echo hi"), .shell_epoch = epoch },
+    };
+    const live_run_grant = LiveAuthority{
+        .generation = 1,
+        .root_id = "root",
+        .tools = &.{"shell"},
+        .integrations = &.{},
+        .rules = .{},
+        .grants = &run_grant,
+        .permission_mode = .ask,
+    };
+    try std.testing.expectEqual(
+        ToolAuthorityDecision.allow,
+        try decideToolAuthority(alloc, live_run_grant, workspace, "shell", run_target, .command_cwd),
+    );
+    try std.testing.expectEqual(
+        ToolAuthorityDecision.ask,
+        try decideToolAuthority(alloc, live_run_grant, workspace, "shell", "", .none),
+    );
+
+    const terminal_grant = [_]types.PermissionGrant{
+        .{ .tool_name = @constCast("terminal"), .target_path = @constCast("*"), .shell_epoch = epoch },
+    };
+    const live_terminal_grant = LiveAuthority{
+        .generation = 1,
+        .root_id = "root",
+        .tools = &.{"shell"},
+        .integrations = &.{},
+        .rules = .{},
+        .grants = &terminal_grant,
+        .permission_mode = .ask,
+    };
+    try std.testing.expectEqual(
+        ToolAuthorityDecision.ask,
+        try decideToolAuthority(alloc, live_terminal_grant, workspace, "shell", run_target, .command_cwd),
+    );
+    try std.testing.expectEqual(
+        ToolAuthorityDecision.allow,
+        try decideToolAuthority(alloc, live_terminal_grant, workspace, "shell", "", .none),
+    );
+
+    // A renamed command-authority tool with .command_cwd maps to run_command/bash,
+    // not to its tool name or terminal; with .none it uses its own name.
+    var renamed_rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("terminal"), .pattern = @constCast("*"), .action = .allow },
+        .{ .permission = @constCast("custom_exec"), .pattern = @constCast("*"), .action = .allow },
+        .{ .permission = @constCast("run_command"), .pattern = @constCast("*"), .action = .deny },
+    };
+    const live_renamed = LiveAuthority{
+        .generation = 1,
+        .root_id = "root",
+        .tools = &.{"custom_exec"},
+        .integrations = &.{},
+        .rules = .{ .rules = &renamed_rules },
+        .grants = &.{},
+        .permission_mode = .ask,
+    };
+    try std.testing.expectEqual(
+        ToolAuthorityDecision.deny,
+        try decideToolAuthority(alloc, live_renamed, workspace, "custom_exec", run_target, .command_cwd),
+    );
+    try std.testing.expectEqual(
+        ToolAuthorityDecision.allow,
+        try decideToolAuthority(alloc, live_renamed, workspace, "custom_exec", "", .none),
+    );
 }
 
 test "narrowing an MCP view to a profile's servers leaves it whole when an allocation fails" {

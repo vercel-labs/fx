@@ -86,7 +86,7 @@ pub fn validate(
     erased: tool_dispatch.ToolInput,
 ) tool_dispatch.DispatchError!?[]u8 {
     const input = erased.as(Input);
-    if (try hasLegacyPermissionRequestId(ctx.allocator, input.args_json)) {
+    if (try hasLegacyPermissionRequestId(ctx.scratch_allocator, input.args_json)) {
         return try ctx.allocator.dupe(u8, legacy_permission_request_sentinel);
     }
     return null;
@@ -218,6 +218,27 @@ test "a question batch is parsed in the scratch allocator and leaves only the an
     // The turn keeps the answer. The parsed batch, with its 32 KiB
     // description, went back when the call returned.
     try std.testing.expect(turn.requested_bytes < 4096);
+}
+
+test "validate looks for a legacy permission request in the scratch allocator, not in the turn" {
+    const note = text_utils.repeat("a long note\\n", 2730);
+    const batch = "{\"questions\":[{\"question\":\"Continue?\",\"options\":[{\"label\":\"Yes\",\"description\":\"" ++ note ++ "\"},{\"label\":\"No\"}]}]";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const ctx: tool_dispatch.DispatchContext = .{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator };
+    for ([_]struct { args: []const u8, refused: bool }{
+        .{ .args = batch ++ "}", .refused = false },
+        .{ .args = batch ++ ",\"permission_request_id\":\"p1\"}", .refused = true },
+    }) |case| {
+        const input = (try decode(.{ .allocator = std.testing.allocator }, case.args)).input;
+        defer input.deinit(std.testing.allocator);
+        const reason = try validate(ctx, input);
+        try std.testing.expectEqual(case.refused, reason != null);
+        if (reason) |text| try std.testing.expectEqualStrings(legacy_permission_request_sentinel, text);
+    }
+    // The turn keeps only the refusal. Each parse of the 32 KiB batch went
+    // back when validate returned.
+    try std.testing.expect(turn.requested_bytes < legacy_permission_request_sentinel.len + 1024);
 }
 
 /// Parses the batch into `arena`. On a question or option error, `position`

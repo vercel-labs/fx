@@ -11,6 +11,7 @@ const runtime_telemetry = @import("telemetry.zig");
 const diagnostics = @import("../../workspace/diagnostics.zig");
 const runtime_tool_contracts = @import("tool_contracts.zig");
 const observation = @import("observation.zig");
+const testing_allocator = @import("../../shared/testing_allocator.zig");
 
 const Allocator = std.mem.Allocator;
 const TraceContext = debug_trace.TraceContext;
@@ -667,20 +668,31 @@ pub fn gatewayHttpErrorDetail(
     detail: []const u8,
     model: []const u8,
     capabilities: model_capabilities.Capabilities,
-) ![]const u8 {
+) Allocator.Error![]const u8 {
     if (@backingInt(status) != 413) return detail;
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    if (detail.len > 0) try out.writer.print("{s}\n\n", .{detail});
-    try out.writer.print("prompt_too_long=true\nmodel={s}\n", .{model});
+    writeGatewayHttpErrorDetail(&out.writer, detail, model, capabilities) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    return out.toOwnedSlice();
+}
+
+fn writeGatewayHttpErrorDetail(
+    writer: *std.Io.Writer,
+    detail: []const u8,
+    model: []const u8,
+    capabilities: model_capabilities.Capabilities,
+) std.Io.Writer.Error!void {
+    if (detail.len > 0) try writer.print("{s}\n\n", .{detail});
+    try writer.print("prompt_too_long=true\nmodel={s}\n", .{model});
     if (capabilities.context_window) |context_window| {
-        try out.writer.print("context_window_tokens={d}\n", .{context_window});
+        try writer.print("context_window_tokens={d}\n", .{context_window});
     }
     if (capabilities.max_output_tokens) |max_output_tokens| {
-        try out.writer.print("max_output_tokens={d}\n", .{max_output_tokens});
+        try writer.print("max_output_tokens={d}\n", .{max_output_tokens});
     }
-    try out.writer.writeAll("Provider rejected the prompt as too large. Latest local tool evidence remains in session history/result handles; no local tool actions were replayed.");
-    return out.toOwnedSlice();
+    try writer.writeAll("Provider rejected the prompt as too large. Latest local tool evidence remains in session history/result handles; no local tool actions were replayed.");
 }
 
 test "gateway 413 detail reports selected model and only known limits" {
@@ -899,4 +911,24 @@ test "selected MCP schemas replace old definitions without duplicate names" {
     const properties = tools.items[0].input_schema.object.get("properties").?.object;
     try std.testing.expect(properties.contains("new_value"));
     try std.testing.expect(!properties.contains("old_value"));
+}
+
+test "FXC-2296: gatewayHttpErrorDetail allocation sweep returns OutOfMemory and never WriteFailed" {
+    const Sweep = struct {
+        fn run(alloc: Allocator) !void {
+            const detail = gatewayHttpErrorDetail(
+                alloc,
+                .payload_too_large,
+                "provider detail",
+                "provider/large-model",
+                .{ .context_window = 1_000_000, .max_output_tokens = 128_000 },
+            ) catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                return err;
+            };
+            defer alloc.free(@constCast(detail));
+            try std.testing.expect(std.mem.find(u8, detail, "prompt_too_long=true") != null);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
 }

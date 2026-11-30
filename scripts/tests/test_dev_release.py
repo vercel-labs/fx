@@ -123,7 +123,7 @@ def top_level_block(workflow: str, key: str) -> str:
 
 def jobs(workflow: str) -> dict[str, str]:
     body = top_level_block(workflow, "jobs")
-    parts = re.split(r"^  ([A-Za-z0-9_-]+):\n", body, flags=re.MULTILINE)
+    parts = re.split(r"^  ([A-Za-z0-9_-]+):(?: .*)?\n", body, flags=re.MULTILINE)
     return dict(zip(parts[1::2], parts[2::2]))
 
 
@@ -152,6 +152,23 @@ def artifact_names(workflow: str, action: str) -> list[str]:
         rf"uses: {re.escape(action)}\n\s+with:\n\s+name: (\S+)",
         workflow,
     )
+
+
+class WorkflowJobsTests(unittest.TestCase):
+    def test_jobs_reads_headers_with_a_trailing_space_or_a_comment(self) -> None:
+        workflow = (
+            "jobs:\n"
+            "  plain:\n"
+            "    runs-on: a\n"
+            "  spaced: \n"
+            "    runs-on: b\n"
+            "  commented:  # the last job\n"
+            "    runs-on: c\n"
+        )
+        self.assertEqual(
+            {"plain": "    runs-on: a\n", "spaced": "    runs-on: b\n", "commented": "    runs-on: c\n"},
+            jobs(workflow),
+        )
 
 
 class DevReleaseScheduleTests(unittest.TestCase):

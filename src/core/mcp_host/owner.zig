@@ -19,6 +19,7 @@ const io_mod = @import("../shared/io.zig");
 const child_wait = @import("../shared/child_wait.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const tls_roots = @import("../shared/tls_roots.zig");
+const net_proxy = @import("../shared/net_proxy.zig");
 const mcp = @import("../../mcp/mcp.zig");
 const core = @import("owner_core.zig");
 const owner_test_controls = @import("owner_test_controls.zig");
@@ -44,12 +45,6 @@ const poll_ms = 20;
 /// frames faster than the loop takes them loses its own connection rather
 /// than growing this list without a limit.
 const max_pending_events: usize = 4096;
-
-/// Test seam: where the owner loop reports how many engine configs it holds,
-/// so a test can see that a freed key's config left the list. A test sets it
-/// before it starts a served owner and clears it after the thread joins;
-/// empty in the owner itself.
-var held_configs: ?*std.atomic.Value(usize) = null;
 
 pub fn isModeRaw(raw_args: []const [*:0]const u8) bool {
     return raw_args.len == 3 and std.mem.eql(u8, std.mem.sliceTo(raw_args[1], 0), mode);
@@ -969,7 +964,8 @@ fn ownerLoop(owner: *Owner) void {
     const io = owner.io;
     const gpa = owner.gpa;
     var engine_value: engine.Engine = undefined;
-    engine_value.init(io, gpa, .{ .context = owner, .prepare_tls = &tls_roots.prepareAnyClient, .allow = allowAll, .log = logStderr }, .{
+    const proxies = net_proxy.proxies();
+    engine_value.init(io, gpa, .{ .context = owner, .prepare_tls = &tls_roots.prepareAnyClient, .allow = allowAll, .log = logStderr, .proxy = .{ .http = proxies.http, .https = proxies.https, .request = net_proxy.open } }, .{
         .client = .{ .info = .{ .name = "fx", .version = owner.client_version }, .capabilities = "{\"elicitation\":{\"form\":{},\"url\":{}}}" },
         .gate = mcp.core.engine.limitsFor(idle_control.idleMs()),
         .judge = dropped_tools.judge(&owner.gpa),
@@ -1030,7 +1026,9 @@ fn ownerLoop(owner: *Owner) void {
         owner.reapConnections();
         // A test that watches the list reads it between iterations, after the
         // step that changed it.
-        if (held_configs) |watch| watch.store(owner.engine_configs.items.len, .release);
+        if (comptime builtin.is_test) {
+            if (owner_test_controls.held_configs) |watch| watch.store(owner.engine_configs.items.len, .release);
+        }
         owner.mutex.lockUncancelable(io);
         const open = owner.open;
         const last = owner.last_open_ms;
@@ -1773,6 +1771,18 @@ test "an owner takes 300 connections in turn and still serves a new one" {
     try fixture.init();
     defer fixture.deinit();
     const reap_timeout_ms: i64 = 5_000;
+    const ListeningSignal = struct {
+        var mutex: std.Io.Mutex = .init;
+        var cond: std.Io.Condition = .init;
+        var ready: bool = false;
+
+        fn onListening(io: std.Io) void {
+            mutex.lockUncancelable(io);
+            ready = true;
+            cond.broadcast(io);
+            mutex.unlock(io);
+        }
+    };
     const ReapSignal = struct {
         var mutex: std.Io.Mutex = .init;
         var cond: std.Io.Condition = .init;
@@ -1785,27 +1795,61 @@ test "an owner takes 300 connections in turn and still serves a new one" {
             mutex.unlock(io);
         }
     };
+    ListeningSignal.mutex.lockUncancelable(testing.io);
+    ListeningSignal.ready = false;
+    ListeningSignal.mutex.unlock(testing.io);
     ReapSignal.mutex.lockUncancelable(testing.io);
     ReapSignal.reaped_total = 0;
     ReapSignal.mutex.unlock(testing.io);
-    // Set hooks before starting the owner thread and clear them only after join.
+    // Register hook cleanup before spawn so a spawn failure still clears the
+    // globals, while keeping the thread-join defer after spawn so LIFO joins
+    // before clearing hooks on every post-spawn exit.
+    owner_test_controls.on_listening_hook = ListeningSignal.onListening;
     owner_test_controls.on_connections_reaped = ReapSignal.onReaped;
     owner_test_controls.poll_ms_override = 1;
+    defer {
+        owner_test_controls.on_listening_hook = null;
+        owner_test_controls.on_connections_reaped = null;
+        owner_test_controls.poll_ms_override = null;
+    }
 
     var stop = std.atomic.Value(bool).init(false);
     const thread = try std.Thread.spawn(.{}, serveThread, .{ testing.io, alloc, home, &stop });
     var joined = false;
-    defer {
-        if (!joined) {
-            stop.store(true, .release);
-            thread.join();
-        }
-        owner_test_controls.on_connections_reaped = null;
-        owner_test_controls.poll_ms_override = null;
-    }
+    defer if (!joined) {
+        stop.store(true, .release);
+        thread.join();
+    };
     const path = try socketPath(alloc, home);
     defer alloc.free(path);
-    try waitForSocket(path);
+    const listen_deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + reap_timeout_ms;
+    ListeningSignal.mutex.lockUncancelable(testing.io);
+    while (!ListeningSignal.ready) {
+        const now_ms = std.Io.Clock.awake.now(testing.io).toMilliseconds();
+        if (now_ms >= listen_deadline) {
+            ListeningSignal.mutex.unlock(testing.io);
+            return error.SocketNeverAppeared;
+        }
+        ListeningSignal.cond.waitTimeout(testing.io, &ListeningSignal.mutex, .{ .duration = .{
+            .raw = .fromMilliseconds(listen_deadline - now_ms),
+            .clock = .awake,
+        } }) catch |err| switch (err) {
+            error.Timeout => {
+                ListeningSignal.mutex.unlock(testing.io);
+                return error.SocketNeverAppeared;
+            },
+            error.Canceled => {
+                ListeningSignal.mutex.unlock(testing.io);
+                return err;
+            },
+        };
+    }
+    ListeningSignal.mutex.unlock(testing.io);
+
+    ReapSignal.mutex.lockUncancelable(testing.io);
+    const reaped_before_loop = ReapSignal.reaped_total;
+    ReapSignal.mutex.unlock(testing.io);
+    try testing.expectEqual(@as(usize, 0), reaped_before_loop);
 
     // More connections than the table holds: each one's state is freed and
     // its id used again once both its tasks ended and the leave was applied.
@@ -1832,6 +1876,11 @@ test "an owner takes 300 connections in turn and still serves a new one" {
         }
     }
 
+    ReapSignal.mutex.lockUncancelable(testing.io);
+    const reaped_after_loop = ReapSignal.reaped_total;
+    ReapSignal.mutex.unlock(testing.io);
+    try testing.expectEqual(@as(usize, 300), reaped_after_loop);
+
     var client = try TestClient.connect(path);
     defer client.close();
     try registerFor(&client, fixture.server);
@@ -1846,6 +1895,26 @@ test "an owner takes 300 connections in turn and still serves a new one" {
     stop.store(true, .release);
     thread.join();
     joined = true;
+}
+
+test "reapConnections with nothing to reap does not invoke on_connections_reaped" {
+    const alloc = testing.allocator;
+    const Counter = struct {
+        var calls: usize = 0;
+
+        fn onReaped(_: std.Io, _: usize) void {
+            calls += 1;
+        }
+    };
+    Counter.calls = 0;
+    owner_test_controls.on_connections_reaped = Counter.onReaped;
+    defer owner_test_controls.on_connections_reaped = null;
+
+    var stop = std.atomic.Value(bool).init(false);
+    var owner: Owner = .{ .io = testing.io, .gpa = alloc, .stop = &stop, .client_version = test_client_version };
+    defer owner.deinit();
+    owner.reapConnections();
+    try testing.expectEqual(@as(usize, 0), Counter.calls);
 }
 
 test "the event list's cap drops the frame and still takes the connection's leave" {
@@ -2054,12 +2123,12 @@ test "every key a session leaves is free for the next one, past the slot limit" 
     // The owner loop reports how many engine configs it holds, so the test can
     // see each key's entry leave when the session leaves that key.
     var held = std.atomic.Value(usize).init(std.math.maxInt(usize));
-    held_configs = &held;
+    owner_test_controls.held_configs = &held;
+    defer owner_test_controls.held_configs = null;
     const thread = try std.Thread.spawn(.{}, serveThread, .{ testing.io, alloc, home, &stop });
     defer {
         stop.store(true, .release);
         thread.join();
-        held_configs = null;
     }
     const path = try socketPath(alloc, home);
     defer alloc.free(path);
