@@ -51,15 +51,17 @@ pub const LoadFn = *const fn (
 ) anyerror!?*Host;
 
 /// Test only: `destroy` of `host` waits on `release` after its runtime is torn down and before it frees the host, and
-/// sets `reached` when it gets there.
-pub const DestroyHold = struct {
+/// sets `reached` when it gets there. It sets `done` as its last step, so a test that owns the hold can wait for the
+/// destroying thread to stop using it.
+const DestroyHold = struct {
     host: *const Host,
     io: std.Io,
     reached: std.Io.Event = .unset,
     release: std.Io.Event = .unset,
+    done: std.Io.Event = .unset,
 };
 
-pub var destroy_hold: if (builtin.is_test) ?*DestroyHold else void = if (builtin.is_test) null else {};
+var destroy_hold: if (builtin.is_test) ?*DestroyHold else void = if (builtin.is_test) null else {};
 
 pub const Host = struct {
     gpa: Allocator,
@@ -105,12 +107,14 @@ pub const Host = struct {
         freeNotes(gpa, h.notes);
         h.catalog.deinit();
         const was_retired = h.runtime.teardown();
-        if (builtin.is_test) if (destroy_hold) |hold| if (hold.host == h) {
-            hold.reached.set(hold.io);
-            hold.release.waitUncancelable(hold.io);
-        };
+        const hold: ?*DestroyHold = if (builtin.is_test) if (destroy_hold) |d| if (d.host == h) d else null else null else null;
+        if (hold) |d| {
+            d.reached.set(d.io);
+            d.release.waitUncancelable(d.io);
+        }
         gpa.destroy(h);
         if (was_retired) runtime_mod.retireEnded();
+        if (hold) |d| d.done.set(d.io);
     }
 
     /// Takes a changed config in place: only a server whose config changed
@@ -182,11 +186,15 @@ test "a retired host is counted as gone only after it is freed" {
     var hold: DestroyHold = .{ .host = h, .io = io };
     destroy_hold = &hold;
     defer destroy_hold = null;
-    // Whatever way the test ends, the destroy thread is let go before the allocator checks for a leak.
+    // Whatever way the test ends, the destroy thread is let go, and has finished with `hold` and the host, before the
+    // test returns: its stack goes away and the allocator checks for a leak.
+    var stopped = false;
+    defer if (stopped) hold.done.waitUncancelable(io);
     var released = false;
     defer if (!released) hold.release.set(io);
 
     h.stop();
+    stopped = true;
     // The runtime is torn down and the host is still allocated: the host is not gone.
     hold.reached.waitUncancelable(io);
     try std.testing.expect(!retiredGoneWithin(0));

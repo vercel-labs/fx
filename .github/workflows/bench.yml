@@ -153,13 +153,14 @@ jobs:
             echo "run=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # The pull request's merge commit, like a merge queue commit, has the
-          # base branch as its first parent.
+          # The merge commit's first parent on a pull request, the queue's
+          # base on a merge queue run.
+          base="$(scripts/ci-diff-base.sh)"
           # --no-renames lists a moved file's old path too, and -z prints every
           # path unquoted. git writes to a file first, so a git failure stops
           # the step instead of hiding behind a pipe.
           names="$RUNNER_TEMP/changed-files"
-          git diff --name-only --no-renames -z HEAD^1 HEAD > "$names"
+          git diff --name-only --no-renames -z "$base" HEAD > "$names"
           changed="$(tr '\0' '\n' < "$names")"
           pattern='^(src/tools/shell/|src/core/execution/|src/core/shell_command/|src/core/tooling/|src/core/mcp_host/mcp_call|benchmarks/shell_command_overhead|\.github/workflows/bench\.yml$|build\.zig$|build\.zig\.zon$)'
           if grep -Eq "$pattern" <<<"$changed"; then

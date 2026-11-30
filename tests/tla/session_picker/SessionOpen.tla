@@ -22,10 +22,10 @@
 (* task and shows in the opened session at the install. A theme change    *)
 (* waits while a transcript is replayed or finalized, since the finalize   *)
 (* reads the theme. Teardown joins the worker before it frees the screen.  *)
-(* A failed open marks its own row only while that row is selected. With  *)
-(* the picker closed, another instance may show: this one is then hidden *)
-(* and never polled, so an open abandoned there holds the theme only while *)
-(* its finalize runs.                                                     *)
+(* A failed open marks its own row only while that row is selected.      *)
+(* Ctrl+X may show another instance: it closes the picker and drops its   *)
+(* open first, and this hidden instance is never polled, so an open        *)
+(* abandoned there holds the theme only while its finalize runs.          *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -44,7 +44,8 @@ CONSTANTS
     BugThemeDuringFinalize, \* a theme change lands while the worker finalizes
     BugShellFreedBeforeJoin,\* teardown frees the screen before the worker ends
     BugFailOnSelection,     \* a failure marks whatever row is selected
-    BugHoldUntilPolled      \* an abandoned open holds the theme until a poll frees it
+    BugHoldUntilPolled,     \* an abandoned open holds the theme until a poll frees it
+    BugSwitchKeepsPicker    \* Ctrl+X shows another instance and leaves the picker's open running
 
 None == "none"
 
@@ -121,7 +122,7 @@ Init ==
     /\ shellFreed = FALSE
     /\ hidden = FALSE
 
-KeysTaken == ui = "free" /\ ~exited /\ ~quitting
+KeysTaken == ui = "free" /\ ~exited /\ ~quitting /\ ~hidden
 
 StartTask(r) == task' = [stage |-> "read", req |-> r, done |-> FALSE, abandoned |-> FALSE, told |-> FALSE]
 
@@ -316,6 +317,7 @@ ReplaySlice ==
     /\ phase = "replaying"
     /\ req # 0
     /\ ~quitting
+    /\ ~hidden
     /\ task.stage = "none"
     /\ owner[req] = "ui"
     /\ \/ UNCHANGED <<phase, task, owner>>      \* another slice to go
@@ -326,9 +328,9 @@ ReplaySlice ==
     /\ UNCHANGED extra
 
 (* Esc while a row opens: cancel it, keep the picker. *)
-CancelOpen ==
-    /\ KeysTaken
-    /\ phase # "idle"
+(* What dropping the open the picker shows does: Esc, or the picker      *)
+(* closing under it.                                                      *)
+DropOpen ==
     /\ cancelled' = cancelled \cup {req}
     /\ phase' = "idle"
     /\ req' = 0
@@ -342,6 +344,11 @@ CancelOpen ==
                      ELSE UNCHANGED <<owner, locks>>
            ELSE \* The UI holds the replay: free it now.
                 /\ Free(req) /\ UNCHANGED <<task, pending>>
+
+CancelOpen ==
+    /\ KeysTaken
+    /\ phase # "idle"
+    /\ DropOpen
     /\ UNCHANGED <<ui, reqRow, nextReq, installed, oldOpen, pickerOpen, quitting, exited>>
     /\ UNCHANGED extra
 
@@ -411,16 +418,20 @@ ThemeChange ==
     /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, task, pending, owner, locks, cancelled,
                    installed, oldOpen, pickerOpen, quitting, exited, sel, failMark, oldTold, shellFreed, hidden>>
 
-(* With the picker closed, the person shows another instance, and later  *)
-(* this one again.                                                        *)
+(* The person shows another instance, and later this one again.        *)
+(* Ctrl+X opens the agents list over whatever shows, the picker too, and *)
+(* the person shows another instance. The list closes the picker and    *)
+(* drops its open first, as two Esc presses do (`closeSessionMenu`).     *)
 SwitchAway ==
-    /\ ui = "free"
-    /\ ~exited
-    /\ ~pickerOpen
-    /\ ~hidden
+    /\ KeysTaken
     /\ hidden' = TRUE
-    /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, task, pending, owner, locks, cancelled,
-                   installed, oldOpen, pickerOpen, quitting, exited, sel, failMark, workerRace, oldTold, shellFreed>>
+    /\ IF pickerOpen /\ ~BugSwitchKeepsPicker
+         THEN /\ pickerOpen' = FALSE
+              /\ IF phase # "idle"
+                   THEN DropOpen
+                   ELSE UNCHANGED <<cancelled, phase, req, pending, task, owner, locks>>
+         ELSE UNCHANGED <<pickerOpen, cancelled, phase, req, pending, task, owner, locks>>
+    /\ UNCHANGED <<ui, reqRow, nextReq, installed, oldOpen, quitting, exited, sel, failMark, workerRace, oldTold, shellFreed>>
 
 SwitchBack ==
     /\ ~exited

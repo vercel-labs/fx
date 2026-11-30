@@ -13,6 +13,7 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const observation = @import("../agent/runtime/observation.zig");
 const mcp = @import("../../mcp/mcp.zig");
+const tls_roots = @import("../shared/tls_roots.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
 const io_mod = @import("../shared/io.zig");
 const host_target = @import("../hosts/target.zig");
@@ -71,10 +72,10 @@ pub fn signalServersForExit() void {
 }
 
 /// Retired runtimes, in the whole program, from when they were replaced until
-/// their servers are gone: still in use by calls that began on them, or
-/// stopping on a thread of their own (`Host.stop`). Until then, no other
-/// runtime takes a request that could start a server, so one never runs
-/// twice.
+/// their servers are gone and the host that holds them is freed: still in use by
+/// calls that began on them, or stopping on a thread of their own (`Host.stop`).
+/// Until then, no other runtime takes a request that could start a server, so one
+/// never runs twice.
 var retiring: std.atomic.Value(u32) = .init(0);
 /// How often a held runtime looks again.
 const retiring_wait_ms: u32 = 50;
@@ -88,20 +89,22 @@ pub fn retireEnded() void {
     _ = retiring.fetchSub(1, .acq_rel);
 }
 
-/// Waits until every retired runtime's servers are gone.
+/// How often a wait for the retired runtimes looks again, in milliseconds.
+const retire_poll_ms: u32 = 5;
+
+/// Waits until every retired runtime's servers are gone and its host is freed.
 pub fn waitRetired() void {
-    while (retiring.load(.acquire) != 0) io_mod.sleep(5 * std.time.ns_per_ms);
+    while (retiring.load(.acquire) != 0) io_mod.sleep(@as(u64, retire_poll_ms) * std.time.ns_per_ms);
 }
 
-/// `waitRetired` for a test that must fail instead of hang: whether every retired runtime's servers are gone within
-/// `limit_ms`. Not in any other build.
+/// `waitRetired` for a test that must fail instead of hang: whether every retired runtime's servers are gone and its
+/// host is freed within `limit_ms`. Not in any other build.
 pub fn retiredGoneWithin(limit_ms: u32) bool {
     if (!builtin.is_test) @compileError("retiredGoneWithin is for tests");
-    const poll_ms: u32 = 5;
     var waited: u32 = 0;
-    while (retiring.load(.acquire) != 0) : (waited += poll_ms) {
+    while (retiring.load(.acquire) != 0) : (waited += retire_poll_ms) {
         if (waited >= limit_ms) return false;
-        io_mod.sleep(@as(u64, poll_ms) * std.time.ns_per_ms);
+        io_mod.sleep(@as(u64, retire_poll_ms) * std.time.ns_per_ms);
     }
     return true;
 }
@@ -941,7 +944,7 @@ pub const Runtime = struct {
         }
         try r.pin_tracker.prepare(gpa, io, options.mod_pins, options.mods_root, local_engine.items, r.resolved.engine_server, r.resolved.servers, null);
         errdefer r.pin_tracker.deinit(gpa);
-        try r.engine.init(io, gpa, .{ .context = r, .allow = allow, .log = log, .slot_destroyed = onSlotDestroyed }, .{
+        try r.engine.init(io, gpa, .{ .context = r, .prepare_tls = &tls_roots.prepareAnyClient, .allow = allow, .log = log, .slot_destroyed = onSlotDestroyed }, .{
             .client = .{ .info = .{ .name = "fx", .version = options.client_version }, .capabilities = declaredCapabilities(options.questions) },
             .gate = mcp.core.engine.limitsFor(options.idle_ms),
             .judge = dropped_tools.judge(&r.gpa),
@@ -952,7 +955,7 @@ pub const Runtime = struct {
         if (owner_thread) r.thread = try std.Thread.spawn(.{}, run, .{r});
     }
 
-    /// Replaced: from now until `deinit`, no other runtime starts a server.
+    /// Replaced: from now until the end of the retired count (`retireEnded`), no other runtime starts a server.
     /// This one still takes every request, so calls that began here finish.
     pub fn retire(r: *Runtime) void {
         if (!r.retired.swap(true, .acq_rel)) retireStarted();
@@ -3572,6 +3575,8 @@ fn describeFailure(why: []const u8) []const u8 {
         .{ "process", "its process exited" },
         .{ "FileNotFound", "its command was not found" },
         .{ "AccessDenied", "its command could not be run (permission denied)" },
+        .{ "SslCertFileUnusable", tls_roots.unusable_file_text },
+        .{ "CertificateBundleLoadFailure", tls_roots.load_failed_text },
     };
     for (known) |entry| if (std.mem.eql(u8, entry[0], why)) return entry[1];
     return why;
@@ -4275,6 +4280,23 @@ test "a cancelled call ends, and stopping ends a call that never answers" {
     try testing.expectEqual(@as(?Error, error.Stopped), got);
 }
 
+test "retiredGoneWithin is true when no runtime is counted, and false at its limit while one still is" {
+    // An earlier test's host may still be ending: wait for it, within a limit.
+    try testing.expect(retiredGoneWithin(30_000));
+    try testing.expect(retiredGoneWithin(0));
+
+    retireStarted();
+    var counted = true;
+    defer if (counted) retireEnded();
+    try testing.expect(!retiredGoneWithin(0));
+    try testing.expect(!retiredGoneWithin(1));
+    try testing.expect(!retiredGoneWithin(2 * retire_poll_ms));
+
+    retireEnded();
+    counted = false;
+    try testing.expect(retiredGoneWithin(0));
+}
+
 test "while a retired host's servers stop, nothing starts a server, and a cancel still gets through" {
     waitRetired();
     var f: Fixture = undefined;
@@ -4748,6 +4770,16 @@ test "a failure says how the process ended, what it wrote instead of MCP, and it
     w = .fixed(&buf);
     try writeFailure(&w, "FileNotFound", null, null, null);
     try testing.expectEqualStrings("its command was not found", w.buffered());
+}
+
+test "a server whose trusted roots did not load says why in the words fx uses for a model request" {
+    var buf: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try writeFailure(&w, "SslCertFileUnusable", null, null, null);
+    try testing.expectEqualStrings("SSL_CERT_FILE is set but could not be read or has no certificate", w.buffered());
+    w = .fixed(&buf);
+    try writeFailure(&w, "CertificateBundleLoadFailure", null, null, null);
+    try testing.expectEqualStrings("couldn't load trusted certificates", w.buffered());
 }
 
 test "a question no call can show is answered cancel, and the server goes on" {

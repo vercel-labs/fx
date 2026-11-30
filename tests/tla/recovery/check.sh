@@ -155,6 +155,7 @@ RestartWait restart-wait-mutation-cancel-while-releasing NoStopWhileCancellable
 RestartWait restart-wait-idle -
 RestartWait restart-wait-mutation-submit-keeps-asks IdleWaitHoldsNothing
 RestartWait restart-wait-mutation-idle-exit-early ExitOnlyWhenStopped
+RestartWait restart-wait-mutation-busy-ctrl-g-asks IdleWaitHoldsNothing
 RestartWait restart-wait-mutation-release-early NoUncancellableWait
 RestartWait restart-wait-mutation-cancel-skips-subagents HeldOnlyWhileRestartWaits
 RestartWait restart-wait-mutation-auto-ignores-draft AutoRestartOnlyWhenIdle

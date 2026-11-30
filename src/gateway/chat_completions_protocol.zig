@@ -10,6 +10,7 @@ const sse = @import("sse.zig");
 const function_tools = @import("function_tools.zig");
 const json_depth = @import("../core/shared/json_depth.zig");
 const configured_provider = @import("../core/config/configured_provider.zig");
+const served_model = @import("../core/config/served_model.zig");
 const request_fragment = @import("../core/config/request_fragment.zig");
 const model_provider = @import("../core/config/model_provider.zig");
 const io_mod = @import("../core/shared/io.zig");
@@ -967,10 +968,12 @@ pub const Reducer = struct {
         const generation_id = self.generation_id;
         self.generation_id = null;
         errdefer if (generation_id) |id| self.alloc.free(id);
+        const served = try served_model.fromReply(self.alloc, self.response_model);
+        errdefer if (served) |model| self.alloc.free(model);
         const owned_calls = try calls.toOwnedSlice(self.alloc);
         self.phase = .closed;
         return .{ .completed = .{
-            .completion = .{ .content = content, .tool_calls = owned_calls, .generation_id = generation_id, .finish_reason = reason, .usage = self.usage, .provider_state_json = provider_state },
+            .completion = .{ .content = content, .tool_calls = owned_calls, .generation_id = generation_id, .served_model = served, .finish_reason = reason, .usage = self.usage, .provider_state_json = provider_state },
             .ownership = .owned,
         } };
     }
@@ -2818,6 +2821,18 @@ test "chat completions empty models carry no identity" {
         try std.testing.expectEqual(@as(?u64, 12), result.completed.completion.usage.input_tokens);
         try std.testing.expectEqual(@as(?u64, 3), result.completed.completion.usage.output_tokens);
     }
+}
+
+test "chat completions reply model reaches the completion as a bounded, safe served_model" {
+    const alloc = std.testing.allocator;
+    var reducer = try Reducer.init(alloc, test_request(), .{});
+    defer reducer.deinit();
+    var result = try test_finish(&reducer, "{\"id\":\"a\",\"model\":\"llama3\\u001b[2J\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}");
+    defer result.deinit(alloc);
+    const served = result.completed.completion.served_model.?;
+    try std.testing.expect(std.mem.startsWith(u8, served, "llama3"));
+    try std.testing.expect(std.mem.findScalar(u8, served, 0x1b) == null);
+    try std.testing.expect(types.validModelCallText(served));
 }
 
 test "chat completions empty models keep identity validation" {

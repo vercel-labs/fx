@@ -863,7 +863,8 @@ test "a form callback gives back no block that still holds the authorization cod
     // decoded code shrinks by realloc, which shows in every mode.
     const oauth = @import("oauth.zig");
     var listener = try bindTestListener();
-    defer listener.deinit(io_mod.getIo());
+    var listener_open = true;
+    defer if (listener_open) listener.deinit(io_mod.getIo());
     const port = listener.socket.address.getPort();
     const origin = "https://fx.sh";
     const body = "state=S1&code=AUTH_CODE_MARK%2Bplus";
@@ -873,7 +874,14 @@ test "a form callback gives back no block that still holds the authorization cod
     const requests = [_][]const u8{request};
     const probe = CallbackProbe{ .port = port, .requests = &requests };
     const thread = try std.Thread.spawn(.{}, CallbackProbe.run, .{probe});
-    defer thread.join();
+    // A probe that connects after `await_form` gave up waits for an answer
+    // forever. Closing the listener first refuses or resets that connection,
+    // so the join ends.
+    defer {
+        listener.deinit(io_mod.getIo());
+        listener_open = false;
+        thread.join();
+    }
 
     var scan: testing_allocator.ReleaseScan = .{ .needle = "AUTH_CODE_MARK" };
     const alloc = scan.allocator();
@@ -882,11 +890,13 @@ test "a form callback gives back no block that still holds the authorization cod
         .invalid_error = error.InvalidTestFormCallback,
         .max_value_bytes = 256,
     };
-    var accepted = (try await_form(oauth.FormCallback, oauth.parseFormCallback, alloc, &listener, &context, null, null, origin)) orelse
-        return error.CallbackNeverArrived;
-    defer accepted.deinit();
-    try accepted.respond(.ok);
-    try std.testing.expectEqualStrings("AUTH_CODE_MARK+plus", accepted.callback.code.?);
-    accepted.callback.deinit(alloc);
+    {
+        var accepted = (try await_form(oauth.FormCallback, oauth.parseFormCallback, alloc, &listener, &context, null, null, origin)) orelse
+            return error.CallbackNeverArrived;
+        defer accepted.deinit();
+        defer accepted.callback.deinit(alloc);
+        try accepted.respond(.ok);
+        try std.testing.expectEqualStrings("AUTH_CODE_MARK+plus", accepted.callback.code.?);
+    }
     try scan.expectWiped();
 }
