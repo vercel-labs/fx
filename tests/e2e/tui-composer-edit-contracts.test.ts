@@ -23,6 +23,7 @@ import {
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
+  turnSettled,
 } from "./tmux-helpers";
 
 const HAS_TMUX = tmuxAvailable();
@@ -211,7 +212,7 @@ async function waitForCompletedTurn(active: TmuxSession, count: number): Promise
       pane.includes(`edit contract complete ${count}`) &&
       hasEmptyComposer(pane) &&
       !pane.includes("esc interrupt") &&
-      !pane.includes("Thinking"),
+      turnSettled(pane),
     TIMEOUT,
   );
 }
@@ -1135,7 +1136,7 @@ tmuxTest(
       (pane) =>
         pane.includes("edit contract complete") &&
         pane.includes("┃") &&
-        !pane.includes("Thinking"),
+        turnSettled(pane),
       TIMEOUT,
     );
 
@@ -1166,7 +1167,7 @@ tmuxTest(
       (pane) =>
         pane.includes("edit contract complete") &&
         pane.includes("┃") &&
-        !pane.includes("Thinking"),
+        turnSettled(pane),
       TIMEOUT,
     );
 
@@ -1231,7 +1232,7 @@ for (
         (pane) =>
           pane.includes("edit contract complete") &&
           pane.includes("┃") &&
-          !pane.includes("Thinking"),
+          turnSettled(pane),
         TIMEOUT,
       );
 
@@ -1271,7 +1272,7 @@ tmuxTest(
       (pane) =>
         pane.includes("edit contract complete") &&
         pane.includes("┃") &&
-        !pane.includes("Thinking"),
+        turnSettled(pane),
       TIMEOUT,
     );
 

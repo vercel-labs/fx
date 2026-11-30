@@ -1014,6 +1014,21 @@ test "a catalog request still out at the deadline is cancelled and joined before
     try std.testing.expectEqualStrings("could not reach AI Gateway in 1 s", checks.items[0].detail);
 }
 
+fn groupProbeSettled(err: std.posix.KillError) !bool {
+    return switch (err) {
+        error.ProcessNotFound => true,
+        // On macOS, kill(-pgid, 0) can return EPERM briefly right after the
+        // group leader is reaped while the kernel finishes tearing down the group.
+        error.PermissionDenied => false,
+        else => err,
+    };
+}
+
+test "FXC-2261: doctor group probe retries PermissionDenied and settles on ProcessNotFound" {
+    try std.testing.expectEqual(false, try groupProbeSettled(error.PermissionDenied));
+    try std.testing.expectEqual(true, try groupProbeSettled(error.ProcessNotFound));
+}
+
 test "a child still running at the deadline is killed with its group and its waiter joined" {
     if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.heap.c_allocator;
@@ -1034,9 +1049,12 @@ test "a child still running at the deadline is killed with its group and its wai
     var left = true;
     for (0..200) |_| {
         std.posix.kill(-probe.pid, @fromBackingInt(@intCast(0))) catch |err| {
-            try std.testing.expectEqual(error.ProcessNotFound, err);
-            left = false;
-            break;
+            if (try groupProbeSettled(err)) {
+                left = false;
+                break;
+            }
+            io_mod.sleep(5 * std.time.ns_per_ms);
+            continue;
         };
         io_mod.sleep(5 * std.time.ns_per_ms);
     }

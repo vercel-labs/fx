@@ -11,11 +11,13 @@ const host = @import("../hosts/host.zig");
 const host_target = @import("../hosts/target.zig");
 const io_mod = @import("../shared/io.zig");
 const jwt_claims = @import("jwt_claims.zig");
+const leased_lock = @import("../shared/leased_lock.zig");
 const login_flow = @import("login_flow.zig");
 const oauth = @import("oauth.zig");
 const oauth_transport = @import("oauth_transport.zig");
 const pending_revocation = @import("pending_revocation.zig");
 const secret = @import("secret.zig");
+const testing_event = @import("../shared/testing_event.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 const ui_terminal = @import("../../ui/terminal/terminal.zig");
@@ -910,7 +912,8 @@ fn validateIdTokenClaims(
     expected_nonce: []const u8,
     now_s: i64,
 ) !IdTokenClaims {
-    var parsed = jwt_claims.parse(alloc, id_token) catch return error.InvalidGoogleIdToken;
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = jwt_claims.parse(&wiping, id_token) catch return error.InvalidGoogleIdToken;
     defer parsed.deinit();
     const obj = parsed.value.object;
 
@@ -1447,7 +1450,8 @@ fn buildBrowserAuthorizationUrl(
     errdefer out.deinit();
     const sep: []const u8 = if (std.mem.findScalar(u8, auth_base_url, '?') != null) "&" else "?";
     try out.writer.print("{s}{s}", .{ auth_base_url, sep });
-    try appendFormFields(&out.writer, &.{
+    var form: FormBody = .{};
+    const base_fields = [_][2][]const u8{
         .{ "client_id", client_id_arg },
         .{ "redirect_uri", redirect_uri },
         .{ "response_type", "code" },
@@ -1456,11 +1460,14 @@ fn buildBrowserAuthorizationUrl(
         .{ "code_challenge_method", "S256" },
         .{ "state", state },
         .{ "nonce", nonce },
-    });
+    };
+    for (base_fields) |field| {
+        try form.append(&out.writer, field[0], field[1]);
+    }
     if (options.force_consent) {
-        try appendFormFields(&out.writer, &.{.{ "prompt", "consent" }});
+        try form.append(&out.writer, "prompt", "consent");
         if (options.login_hint) |hint| {
-            try appendFormFields(&out.writer, &.{.{ "login_hint", hint }});
+            try form.append(&out.writer, "login_hint", hint);
         }
     }
     return out.toOwnedSlice();
@@ -1801,12 +1808,14 @@ const AuthQueryParams = struct {
     }
 };
 
-fn waitSignInTransition(alloc: Allocator, runtime: *login_flow.SignInRuntime) login_flow.SignInTransition {
-    while (true) {
-        const next = runtime.pollTransition(alloc);
-        if (next != .none) return next;
-        io_mod.sleep(5 * std.time.ns_per_ms);
-    }
+fn waitSignInTransition(
+    alloc: Allocator,
+    runtime: *login_flow.SignInRuntime,
+) error{TimedOutWaitingForSignInTransition}!login_flow.SignInTransition {
+    return runtime.waitTransitionForTest(alloc, 5_000) catch {
+        std.debug.print("timed out after 5000 ms waiting for a Google sign-in transition\n", .{});
+        return error.TimedOutWaitingForSignInTransition;
+    };
 }
 
 fn buildTestIdToken(
@@ -1942,7 +1951,40 @@ test "Google authorize URL includes required PKCE, state, and nonce fields and o
         .{ .force_consent = true },
     );
     defer alloc.free(retry_url);
-    try testing.expect(std.mem.find(u8, retry_url, "prompt=consent") != null);
+    const retry_q_idx = std.mem.findScalar(u8, retry_url, '?') orelse return error.MissingQuery;
+    const retry_prompt = try oauth.queryValueAlloc(alloc, retry_url[retry_q_idx + 1 ..], "prompt");
+    defer alloc.free(retry_prompt);
+    try testing.expectEqualStrings("consent", retry_prompt);
+}
+
+test "Google consent retry authorization URL separates prompt=consent, nonce, and login_hint query params" {
+    const alloc = testing.allocator;
+    const retry_url = try buildBrowserAuthorizationUrl(
+        alloc,
+        authorize_url,
+        "client-123",
+        "http://127.0.0.1:53682/oauth2callback",
+        "challenge-abc",
+        "state-xyz",
+        "nonce-999",
+        .{ .force_consent = true, .login_hint = "user@example.com" },
+    );
+    defer alloc.free(retry_url);
+
+    const q_idx = std.mem.findScalar(u8, retry_url, '?') orelse return error.MissingQuery;
+    const query = retry_url[q_idx + 1 ..];
+
+    const nonce = try oauth.queryValueAlloc(alloc, query, "nonce");
+    defer alloc.free(nonce);
+    try testing.expectEqualStrings("nonce-999", nonce);
+
+    const prompt = try oauth.queryValueAlloc(alloc, query, "prompt");
+    defer alloc.free(prompt);
+    try testing.expectEqualStrings("consent", prompt);
+
+    const login_hint = try oauth.queryValueAlloc(alloc, query, "login_hint");
+    defer alloc.free(login_hint);
+    try testing.expectEqualStrings("user@example.com", login_hint);
 }
 
 test "Google callback rejects state mismatch and cancels neutrally on access_denied while keeping saved accounts" {
@@ -1978,7 +2020,7 @@ test "Google callback rejects state mismatch and cancels neutrally on access_den
     defer alloc.free(denied_url);
     try testing.expect(try runtime.submitManualCode(alloc, denied_url));
 
-    try testing.expectEqual(login_flow.SignInTransition.cancelled, waitSignInTransition(alloc, &runtime));
+    try testing.expectEqual(login_flow.SignInTransition.cancelled, try waitSignInTransition(alloc, &runtime));
     try testing.expectEqual(@as(usize, 0), probe.calls);
 
     var saved = (try google_session.loadActiveAccount(alloc)).?;
@@ -2018,7 +2060,8 @@ test "Google sign-in runtime saves account through pasted callback URL and refus
             const payload = request.payload orelse "";
             self.saw_client_secret = std.mem.find(u8, payload, "client_secret=test-client-secret") != null;
             if (request.dpop) |proof| {
-                var claims = try jwt_claims.parse(a, proof);
+                var wiping: secret.Wiping = .init(a);
+                var claims = try jwt_claims.parse(&wiping, proof);
                 defer claims.deinit();
                 const expected_jti = try dpop.codeExchangeJtiAlloc(a, "4/encoded-code");
                 defer a.free(expected_jti);
@@ -2049,7 +2092,7 @@ test "Google sign-in runtime saves account through pasted callback URL and refus
     defer alloc.free(full_url);
     try testing.expect(try runtime.submitManualCode(alloc, full_url));
 
-    switch (waitSignInTransition(alloc, &runtime)) {
+    switch (try waitSignInTransition(alloc, &runtime)) {
         .succeeded => |completion| {
             var owned = completion;
             defer owned.deinit(alloc);
@@ -2080,7 +2123,8 @@ test "Google code exchange uses SHA-256 of decoded code as jti and never retries
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             self.calls += 1;
             if (request.dpop) |proof| {
-                var claims = try jwt_claims.parse(a, proof);
+                var wiping: secret.Wiping = .init(a);
+                var claims = try jwt_claims.parse(&wiping, proof);
                 defer claims.deinit();
                 const expected_jti = try dpop.codeExchangeJtiAlloc(a, "4/decoded_code");
                 defer a.free(expected_jti);
@@ -2166,6 +2210,28 @@ test "Google token response checks required scope and id_token claims" {
     try testing.expectError(error.GoogleIdTokenInvalidNonce, validateIdTokenClaims(alloc, bad_nonce, "cid", "n1", now_s));
 }
 
+test "checking a Google ID token gives back no block that still holds its claims" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    const now_s: i64 = 1_700_000_000;
+    const id_token = try buildTestIdToken(testing.allocator, accepted_issuer_https, "cid", now_s + 3600, "SECRET_MARK_nonce", "sub1", "a@b.com");
+    defer testing.allocator.free(id_token);
+    {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        const alloc = scan.allocator();
+        {
+            var claims = try validateIdTokenClaims(alloc, id_token, "cid", "SECRET_MARK_nonce", now_s);
+            defer claims.deinit(alloc);
+            try testing.expectEqualStrings("a@b.com", claims.email);
+        }
+        try scan.expectWiped();
+    }
+    {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        try testing.expectError(error.GoogleIdTokenInvalidAudience, validateIdTokenClaims(scan.allocator(), id_token, "other-cid", "SECRET_MARK_nonce", now_s));
+        try scan.expectWiped();
+    }
+}
+
 test "Google refresh retries once on use_dpop_nonce, saves rotated nonce, clears on invalid_grant, and keeps on 503" {
     const alloc = testing.allocator;
     var home = try TestHome.initDefaultClient(alloc);
@@ -2187,7 +2253,8 @@ test "Google refresh retries once on use_dpop_nonce, saves rotated nonce, clears
                     .dpop_nonce = try a.dupe(u8, "nonce-step-1"),
                 };
             }
-            var claims = try jwt_claims.parse(a, request.dpop.?);
+            var wiping: secret.Wiping = .init(a);
+            var claims = try jwt_claims.parse(&wiping, request.dpop.?);
             defer claims.deinit();
             self.saw_nonce_on_second = std.mem.eql(u8, claims.value.object.get("nonce").?.string, "nonce-step-1");
             return .{
@@ -2255,7 +2322,8 @@ test "Google refresh retries once on use_dpop_nonce, saves rotated nonce, clears
                     .date_header = try a.dupe(u8, "Tue, 29 Feb 2000 12:34:56 GMT"),
                 };
             }
-            var claims = try jwt_claims.parse(a, request.dpop.?);
+            var wiping: secret.Wiping = .init(a);
+            var claims = try jwt_claims.parse(&wiping, request.dpop.?);
             defer claims.deinit();
             self.saw_server_iat = claims.value.object.get("iat").?.integer == 951827696;
             return .{
@@ -2283,17 +2351,14 @@ test "Google concurrent loadAccess calls refresh only once" {
 
     const ConcurrentProbe = struct {
         calls: std.atomic.Value(usize) = .init(0),
-        entered: std.atomic.Value(bool) = .init(false),
-        release: std.atomic.Value(bool) = .init(false),
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
 
         fn execute(raw: ?*anyopaque, a: Allocator, _: oauth_transport.Request) !oauth_transport.Response {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             _ = self.calls.fetchAdd(1, .seq_cst);
-            self.entered.store(true, .seq_cst);
-            while (!self.release.load(.seq_cst)) {
-                // A failed yield only spins once more (FXC-1302).
-                std.Thread.yield() catch {};
-            }
+            self.entered.set(io_mod.getIo());
+            if (!testing_event.setInTime(&self.release)) return error.TimedOut;
             return .{
                 .disposition = .accepted,
                 .status = 200,
@@ -2326,11 +2391,25 @@ test "Google concurrent loadAccess calls refresh only once" {
     var w2 = Worker{ .transport = transport };
 
     const t1 = try std.Thread.spawn(.{}, Worker.run, .{&w1});
-    // A failed yield only spins once more (FXC-1302).
-    while (!probe.entered.load(.seq_cst)) std.Thread.yield() catch {};
+    var waiter_busy: std.Io.Event = .unset;
+    errdefer {
+        leased_lock.test_busy_event.store(null, .release);
+        probe.release.set(io_mod.getIo());
+        t1.join();
+    }
+    try testing.expect(testing_event.setInTime(&probe.entered));
+    leased_lock.test_busy_event.store(&waiter_busy, .release);
     const t2 = try std.Thread.spawn(.{}, Worker.run, .{&w2});
-    io_mod.sleep(10 * std.time.ns_per_ms);
-    probe.release.store(true, .seq_cst);
+    {
+        errdefer {
+            leased_lock.test_busy_event.store(null, .release);
+            probe.release.set(io_mod.getIo());
+            t2.join();
+        }
+        try testing.expect(testing_event.setInTime(&waiter_busy));
+    }
+    leased_lock.test_busy_event.store(null, .release);
+    probe.release.set(io_mod.getIo());
 
     t1.join();
     t2.join();
@@ -2675,6 +2754,9 @@ test "Google wrong-state paste drops paste, keeps listener open, and allows brow
 
     var second_poll: oauth.PollResult = .pending;
     while (second_poll == .pending) {
+        if (std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake).durationTo(deadline).raw.nanoseconds <= 0) {
+            return error.TimedOutWaitingForBrowserCallback;
+        }
         second_poll = try pollBrowserToken(
             browser.context,
             alloc,
@@ -2712,7 +2794,7 @@ test "Google wrong-state paste drops paste, keeps listener open, and allows brow
     defer alloc.free(good_runtime_paste);
     try testing.expect(try runtime.submitManualCode(alloc, good_runtime_paste));
 
-    switch (waitSignInTransition(alloc, &runtime)) {
+    switch (try waitSignInTransition(alloc, &runtime)) {
         .succeeded => |completion| {
             var owned = completion;
             defer owned.deinit(alloc);
@@ -2772,17 +2854,27 @@ test "Google browser callback classifier ignores state mismatch as unrelated" {
 
     var sender = ClientSender{ .port = port };
     const thread = try std.Thread.spawn(.{}, ClientSender.send, .{&sender});
-    defer thread.join();
+    var thread_joined = false;
+    defer if (!thread_joined) thread.join();
 
     var cancel_flag = std.atomic.Value(bool).init(false);
+    const accept_deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
+        .clock = .awake,
+        .raw = .fromSeconds(5),
+    });
     var accepted: ?browser_callback.Accepted(BrowserCallback) = null;
     while (accepted == null) {
+        if (std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake).durationTo(accept_deadline).raw.nanoseconds <= 0) {
+            return error.TimedOutWaitingForBrowserCallback;
+        }
         accepted = try awaitBrowserCallback(alloc, &listener, "expected-state", &cancel_flag);
     }
     defer {
         accepted.?.callback.deinit(alloc);
         accepted.?.deinit();
     }
+    thread.join();
+    thread_joined = true;
     try testing.expectEqualStrings("good-code", accepted.?.callback.code);
     try testing.expect(std.mem.startsWith(u8, sender.first_status_line[0..sender.first_status_len], "HTTP/1.1 404 "));
 }

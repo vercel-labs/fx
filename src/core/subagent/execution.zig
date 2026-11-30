@@ -861,8 +861,6 @@ test "FXC-2119: resolveLiveToolActionFor distinguishes subagent shell run from i
     try parent.init(alloc);
     defer parent.deinit();
     const home = parent.home;
-    var child_registry = try child_state.Registry.init(alloc, parent.parent.id());
-    defer child_registry.deinit(alloc);
     const store = parent.stateStore();
     {
         var lock = store.acquireLock();
@@ -927,6 +925,45 @@ test "FXC-2119: resolveLiveToolActionFor distinguishes subagent shell run from i
         .none,
     );
     try std.testing.expectEqual(runtime_deps.LiveToolAuthorityDecision.allow, stop_allowed.decision);
+
+    var rules_deny_term_allow_cmd = [_]types.PermissionRule{
+        .{ .permission = @constCast("terminal"), .pattern = @constCast("*"), .action = .deny },
+        .{ .permission = @constCast("run_command"), .pattern = @constCast("*"), .action = .allow },
+    };
+    Host.current_rules = &rules_deny_term_allow_cmd;
+    const run_allowed = try resolveLiveToolActionFor(
+        &resolver,
+        "shell-child",
+        null,
+        arena.allocator(),
+        .{ .id = "c-run-2", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"echo hi\"}" },
+        home,
+        run_target,
+        .command_cwd,
+    );
+    try std.testing.expectEqual(runtime_deps.LiveToolAuthorityDecision.allow, run_allowed.decision);
+    const interact_denied = try resolveLiveToolActionFor(
+        &resolver,
+        "shell-child",
+        null,
+        arena.allocator(),
+        .{ .id = "c-int-2", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"s1\",\"chars\":\"x\\n\"}" },
+        home,
+        "",
+        .none,
+    );
+    try std.testing.expectEqual(runtime_deps.LiveToolAuthorityDecision.deny, interact_denied.decision);
+    const stop_denied = try resolveLiveToolActionFor(
+        &resolver,
+        "shell-child",
+        null,
+        arena.allocator(),
+        .{ .id = "c-stop-2", .name = "shell", .arguments_json = "{\"action\":\"stop\",\"session_id\":\"s1\"}" },
+        home,
+        "",
+        .none,
+    );
+    try std.testing.expectEqual(runtime_deps.LiveToolAuthorityDecision.deny, stop_denied.decision);
 }
 
 test "a request whose note cannot be posted is refused at once and withdrawn" {

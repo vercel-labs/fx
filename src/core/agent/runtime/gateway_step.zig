@@ -11,6 +11,7 @@ const runtime_telemetry = @import("telemetry.zig");
 const diagnostics = @import("../../workspace/diagnostics.zig");
 const runtime_tool_contracts = @import("tool_contracts.zig");
 const observation = @import("observation.zig");
+const testing_allocator = @import("../../shared/testing_allocator.zig");
 
 const Allocator = std.mem.Allocator;
 const TraceContext = debug_trace.TraceContext;
@@ -82,7 +83,7 @@ pub fn streamModelCompletion(
         if (observed) |call| call.emit(.{ .model_end = .{ .id = call.id, .error_name = @errorName(err), .cancelled = err == error.Cancelled or request.cancel_flag.load(.seq_cst) } });
         // A call cancelled or timed out after it streamed output keeps when
         // that output arrived.
-        runtime_telemetry.recordGatewayCallMetricWithDiagnostics(request.model, started_at_ms, 0, 0, 0, 0, request.trace_ctx.turn_id, request.trace_ctx.step_id, request.trace_ctx.subagent_id, @errorName(err), "", .{}, .{
+        runtime_telemetry.recordGatewayCallMetricWithDiagnostics(request.model, provider.trace_name, started_at_ms, 0, 0, 0, 0, request.trace_ctx.turn_id, request.trace_ctx.step_id, request.trace_ctx.subagent_id, @errorName(err), "", .{}, .{
             .first_output_ms = firstOutputMs(started_at_ms, observed_events.first_output_at_ms),
         });
         return err;
@@ -97,7 +98,7 @@ pub fn streamModelCompletion(
         .failed => |value| .{ .id = call.id, .error_name = @tagName(value.kind), .cancelled = request.cancel_flag.load(.seq_cst) },
     } });
 
-    recordProviderResultMetric(request.model, started_at_ms, result, request.trace_ctx, request.credential.secret(), request.provider_options.reasoning, observed_events.first_output_at_ms);
+    recordProviderResultMetric(request.model, provider.trace_name, started_at_ms, result, request.trace_ctx, request.credential.secret(), request.provider_options.reasoning, observed_events.first_output_at_ms);
     return switch (result) {
         .completed => |value| if (value.ownership == .borrowed) result else try result.dupe(alloc),
         .failed => |value| if (value.ownership == .borrowed) result else try result.dupe(alloc),
@@ -147,6 +148,7 @@ fn checkedText(text: ?[]const u8) []const u8 {
 
 fn recordProviderResultMetric(
     model: []const u8,
+    provider_name: []const u8,
     started_at_ms: i64,
     result: agent_stream_provider.Result,
     trace_ctx: TraceContext,
@@ -184,6 +186,7 @@ fn recordProviderResultMetric(
 
     runtime_telemetry.recordGatewayCallMetricWithDiagnostics(
         model,
+        provider_name,
         started_at_ms,
         if (failure) |value| if (value.http_status) |status| @backingInt(status) else failureMetricCode(value.kind) else 200,
         truncated_bytes,
@@ -311,8 +314,8 @@ test "a reply's generation ID and served-by reach the trace only as valid text" 
         .generation_id = "gen_01JC7P5XQ2M8VZ000000000001",
         .resolved_provider = "bedrock",
     } } };
-    recordProviderResultMetric("test/model", 0, forged, .{}, null, null, null);
-    recordProviderResultMetric("test/model", 0, valid, .{}, null, null, null);
+    recordProviderResultMetric("test/model", "", 0, forged, .{}, null, null, null);
+    recordProviderResultMetric("test/model", "", 0, valid, .{}, null, null, null);
 
     var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;
     const count = diagnostics.snapshotNetworkCalls(&calls);
@@ -439,6 +442,60 @@ test "the trace's error message masks the credential a provider quotes back" {
     const message = calls[0].gatewayErrorMessage();
     try std.testing.expect(std.mem.find(u8, message, "is not valid") != null);
     try std.testing.expect(std.mem.find(u8, message, "fixture-secret-key") == null);
+}
+
+test "the trace names the provider of a finished and a failed call" {
+    const network_metrics = @import("../../workspace/network_metrics.zig");
+    const Fake = struct {
+        fail: bool = false,
+
+        fn stream(raw: ?*anyopaque, _: Allocator, request: agent_stream_provider.ModelRequest) !StreamResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            if (self.fail) return error.ConnectionResetByPeer;
+            return .{ .completed = .{ .completion = .{ .content = "ok" } } };
+        }
+
+        fn emit(_: *anyopaque, _: agent_stream_provider.Event) void {}
+    };
+    network_metrics.resetForTest();
+    defer network_metrics.resetForTest();
+    var turn = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer turn.deinit();
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{};
+    const provider: agent_stream_provider.Provider = .{ .context = &fake, .stream_fn = Fake.stream, .trace_name = "google" };
+    for ([_]bool{ false, true }) |fail| {
+        fake.fail = fail;
+        var delivery = DeliveryCertainty.init();
+        var evidence: AttemptEvidence = .{};
+        const request: agent_stream_provider.ModelRequest = .{
+            .credential = .{ .direct = .{ .secret_bytes = "fixture-key", .source = .gemini_api_key } },
+            .model = "gemini-4-hydrogen",
+            .retry_count = 1,
+            .messages = &.{},
+            .tool_choice = .auto,
+            .provider_options = .{},
+            .trace_ctx = .{},
+            .content_capture_limit = null,
+            .delivery = &delivery,
+            .attempt_evidence = &evidence,
+            .events = .{ .context = &fake, .emit_fn = Fake.emit },
+            .cancel_flag = &cancel,
+            .provider_attempt_owner = .agent,
+        };
+        if (streamModelCompletion(provider, turn.allocator(), request)) |result| {
+            var owned = result;
+            owned.deinit(turn.allocator());
+        } else |err| try std.testing.expectEqual(error.ConnectionResetByPeer, err);
+    }
+    var calls: [2]network_metrics.NetworkCall = undefined;
+    try std.testing.expectEqual(@as(usize, 2), network_metrics.snapshot(&calls));
+    for (calls) |call| {
+        try std.testing.expectEqualStrings("google", call.providerName());
+        try std.testing.expectEqual(network_metrics.NetworkCallKind.gateway, call.kind);
+    }
+    try std.testing.expect(calls[1].isError());
 }
 
 /// The provider's words for `/trace`, clipped the way fx shows them, with
@@ -667,20 +724,31 @@ pub fn gatewayHttpErrorDetail(
     detail: []const u8,
     model: []const u8,
     capabilities: model_capabilities.Capabilities,
-) ![]const u8 {
+) Allocator.Error![]const u8 {
     if (@backingInt(status) != 413) return detail;
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    if (detail.len > 0) try out.writer.print("{s}\n\n", .{detail});
-    try out.writer.print("prompt_too_long=true\nmodel={s}\n", .{model});
+    writeGatewayHttpErrorDetail(&out.writer, detail, model, capabilities) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    return out.toOwnedSlice();
+}
+
+fn writeGatewayHttpErrorDetail(
+    writer: *std.Io.Writer,
+    detail: []const u8,
+    model: []const u8,
+    capabilities: model_capabilities.Capabilities,
+) std.Io.Writer.Error!void {
+    if (detail.len > 0) try writer.print("{s}\n\n", .{detail});
+    try writer.print("prompt_too_long=true\nmodel={s}\n", .{model});
     if (capabilities.context_window) |context_window| {
-        try out.writer.print("context_window_tokens={d}\n", .{context_window});
+        try writer.print("context_window_tokens={d}\n", .{context_window});
     }
     if (capabilities.max_output_tokens) |max_output_tokens| {
-        try out.writer.print("max_output_tokens={d}\n", .{max_output_tokens});
+        try writer.print("max_output_tokens={d}\n", .{max_output_tokens});
     }
-    try out.writer.writeAll("Provider rejected the prompt as too large. Latest local tool evidence remains in session history/result handles; no local tool actions were replayed.");
-    return out.toOwnedSlice();
+    try writer.writeAll("Provider rejected the prompt as too large. Latest local tool evidence remains in session history/result handles; no local tool actions were replayed.");
 }
 
 test "gateway 413 detail reports selected model and only known limits" {
@@ -899,4 +967,24 @@ test "selected MCP schemas replace old definitions without duplicate names" {
     const properties = tools.items[0].input_schema.object.get("properties").?.object;
     try std.testing.expect(properties.contains("new_value"));
     try std.testing.expect(!properties.contains("old_value"));
+}
+
+test "FXC-2296: gatewayHttpErrorDetail allocation sweep returns OutOfMemory and never WriteFailed" {
+    const Sweep = struct {
+        fn run(alloc: Allocator) !void {
+            const detail = gatewayHttpErrorDetail(
+                alloc,
+                .payload_too_large,
+                "provider detail",
+                "provider/large-model",
+                .{ .context_window = 1_000_000, .max_output_tokens = 128_000 },
+            ) catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                return err;
+            };
+            defer alloc.free(@constCast(detail));
+            try std.testing.expect(std.mem.find(u8, detail, "prompt_too_long=true") != null);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
 }

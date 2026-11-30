@@ -47,7 +47,7 @@ pub const entries = [_]Entry{
         .slug = "google",
         .name = "Google",
         .route_name = "Google",
-        .description = "Google AI Pro or Ultra plan, or Gemini API key",
+        .description = "Google AI Ultra plan or Gemini API key",
         .subscription = false,
         .login_source = .gemini_api_key,
     },
@@ -97,7 +97,7 @@ test "auth provider catalog uses the model provider identity and explicit aliase
     try std.testing.expectEqualStrings("google", google.slug);
     try std.testing.expectEqualStrings("Google", google.name);
     try std.testing.expectEqualStrings("Google", google.route_name);
-    try std.testing.expectEqualStrings("Google AI Pro or Ultra plan, or Gemini API key", google.description);
+    try std.testing.expectEqualStrings("Google AI Ultra plan or Gemini API key", google.description);
     try std.testing.expect(!google.subscription);
     try std.testing.expectEqual(types.CredentialSource.gemini_api_key, google.login_source);
 }

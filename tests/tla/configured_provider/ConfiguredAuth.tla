@@ -171,11 +171,14 @@ Begin(r) == phase[r] = "idle" /\ Acquire(r)
 \* The agent sends a request the server refused once more, as a new attempt.
 Replay(r) == phase[r] = "replay" /\ Acquire(r)
 
-\* A woken request takes the token its connection holds now. When another
-\* request's 401 has dropped that token since the run printed it, the request
-\* asks again as a new request does: it joins a run or starts one. The planted
-\* defects stale_collect (the request fails with "lost") and rejoin_no_run (it
-\* waits with no run to answer it) are the two ways to get this wrong.
+\* A woken request takes the token its connection holds now. When a refusal or
+\* an expiry has dropped that token since the run printed it, the request asks
+\* again as a new request does: it joins a run or starts one, and when its
+\* connection's stopped run is still winding down it takes the same Awaits
+\* window as Acquire (command_auth.zig's loop re-plans through startRunLocked,
+\* which awaits the old task). The planted defects stale_collect (the request
+\* fails with "lost") and rejoin_no_run (it waits with no run to answer it) are
+\* the two ways to get this wrong.
 Collect(r) ==
     /\ phase[r] = "woken"
     /\ IF CollectUsable(r)
@@ -187,6 +190,10 @@ Collect(r) ==
           THEN /\ phase' = [phase EXCEPT ![r] = "failed"]
                /\ reason' = [reason EXCEPT ![r] = "lost"]
                /\ UNCHANGED <<used, runs, sent_expired>>
+          ELSE IF Awaits /\ Design = "b" /\ runs[Owner(r)] = 0 /\ winding[ConnOf(r)] /\ Bug # "rejoin_no_run"
+          THEN /\ phase' = [phase EXCEPT ![r] = "starting"]
+               /\ runs' = WithRun(Owner(r))
+               /\ UNCHANGED <<used, reason, sent_expired>>
           ELSE /\ phase' = [phase EXCEPT ![r] = "waiting"]
                /\ runs' = IF Bug = "rejoin_no_run" THEN runs ELSE WithRun(Owner(r))
                /\ UNCHANGED <<used, reason, sent_expired>>
