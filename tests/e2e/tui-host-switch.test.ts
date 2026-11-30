@@ -7432,9 +7432,12 @@ describe("a subagent's wait shows in the view the person is on", () => {
     "S5e: Ctrl+K and Ctrl+J while a subagent's card holds the keys leave main's slash menu where it was",
     async () => {
       const childWaits = held();
+      // A key that answered the card would retry the subagent's request.
+      let childCalls = 0;
       await withFx(
         async (body) => {
           if (!isMainRequest(body)) {
+            childCalls += 1;
             await childWaits.promise;
             return refused();
           }
@@ -7453,11 +7456,14 @@ describe("a subagent's wait shows in the view the person is on", () => {
           const card = await session.waitForPane((pane) => pane.includes("mover: The provider rejected this request") && pane.includes("Stop mover"), 30_000);
           // Keys are handled in order, so once Stop closes the card, these were handled too.
           for (const key of ["C-k", "C-k", "C-j", "C-k"]) await session.sendKeys(key);
+          // Ctrl+J as the Kitty keyboard protocol sends it.
+          await session.sendLiteralText("\x1b[106;5u");
           await session.sendKeys(cardDigit(card, "Stop mover"));
           await session.waitForPane((pane) => !pane.includes("Stop mover") && /^┃ \/\s*$/m.test(pane), 20_000);
           await session.sendKeys("Tab");
           const after = await session.waitForPane((pane) => /^┃ \/\S+/m.test(pane), 10_000);
           expect(after).toMatch(/^┃ \/help\s*$/m);
+          expect(childCalls).toBe(1);
         },
       );
     },
