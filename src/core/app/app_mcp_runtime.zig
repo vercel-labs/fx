@@ -1408,7 +1408,21 @@ fn swapServerStaysUp(f: *const fake_server.Fixture) bool {
 fn swapServerPid(f: *const fake_server.Fixture) ?std.posix.pid_t {
     const text = f.tmp.dir.readFileAlloc(std.testing.io, "server.pid", std.testing.allocator, .limited(32)) catch return null;
     defer std.testing.allocator.free(text);
-    return std.fmt.parseInt(std.posix.pid_t, text, 10) catch null;
+    return onePid(text);
+}
+
+/// The process id in `text` when it names one process. 0 names the test's own process group and -1 every process of
+/// the user, so a damaged pid file gives null and nothing is signalled.
+fn onePid(text: []const u8) ?std.posix.pid_t {
+    const pid = std.fmt.parseInt(std.posix.pid_t, text, 10) catch return null;
+    return if (pid > 0) pid else null;
+}
+
+test "a swap test signals only a pid file that names one process" {
+    try std.testing.expectEqual(@as(?std.posix.pid_t, 4242), onePid("4242"));
+    for ([_][]const u8{ "0", "-1", "-4242", "", "pid", "4242\n" }) |text| {
+        try std.testing.expectEqual(@as(?std.posix.pid_t, null), onePid(text));
+    }
 }
 
 /// Ends the fake server by the process id it wrote, for a server that did not leave when its host stopped it. Whether
@@ -1562,13 +1576,14 @@ test "a swap test whose retired host is not gone in time ends its server by its 
     try t.init();
     var hosts_ended = false;
     errdefer if (!hosts_ended) t.deinit();
-    // A stopped process reads nothing, so its host's stop waits for the engine's own kill, two seconds on.
+    // A stopped process reads nothing, so its host's stop waits for the engine's own kill, three seconds on: a 1.5 s
+    // grace, then SIGTERM, which a stopped process does not act on, then 1.5 s more and SIGKILL.
     try std.posix.kill(swapServerPid(&t.f) orelse return error.TestServerWroteNoPid, .STOP);
     t.stop_limit_ms = 100;
 
     const ended = t.endHosts();
     hosts_ended = true;
-    // The server is ended now, so the stop finishes at once instead of two seconds on.
+    // The server is ended now, so the stop finishes at once instead of three seconds on.
     const gone = mcp_host.retiredGoneWithin(swap_killed_limit_ms);
     t.f.deinit();
     try std.testing.expectEqual(SwapTest.Ended.server_ended, ended);
