@@ -2071,7 +2071,7 @@ test "surface footer places the cursor after the Vercel team query" {
     try std.testing.expect(frame.composed.cursor_visible);
 }
 
-fn expectHiddenCursorOnHintRow(
+fn expectHiddenCursorOnLastFooterRow(
     alloc: Allocator,
     rows: u16,
     cols: u16,
@@ -2094,12 +2094,25 @@ fn expectHiddenCursorOnHintRow(
     );
     defer frame.deinit(alloc);
 
+    // A short terminal can plan the hint row below the screen; the cursor
+    // waits on the footer's last row that is on screen.
+    const last_footer_row = @min(frame.paint.footer.hint, rows);
     try std.testing.expect(!frame.composed.cursor_visible);
-    try std.testing.expectEqual(frame.paint.footer.hint, frame.composed.cursor.row);
+    try std.testing.expectEqual(last_footer_row, frame.composed.cursor.row);
     try std.testing.expectEqual(@as(u16, 1), frame.composed.cursor.col);
     const target = frame.paint.cursor_target.?;
-    try std.testing.expectEqual(frame.paint.footer.hint, target.row);
+    try std.testing.expectEqual(last_footer_row, target.row);
     try std.testing.expect(!target.visible);
+
+    // The live frame checks a hidden cursor's bounds too, which
+    // `PaintPlan.validate` does not.
+    const vt_emulator = @import("../../core/terminal/engine.zig");
+    var shadow = try vt_emulator.Grid.init(alloc, cols, rows);
+    defer shadow.deinit();
+    var surface = try render_engine.frame_surface.FrameSurface.initFromShadow(alloc, frame.paint, shadow);
+    defer surface.deinit();
+    _ = try footer_viewport.paintFooterIntoSurface(&surface, &frame.composed);
+    try surface.validate();
 }
 
 test "surface footer parks the hidden cursor on the hint row under a prompt" {
@@ -2151,7 +2164,8 @@ test "surface footer parks the hidden cursor on the hint row under a prompt" {
         .{.{ .question = "Which way?", .options = &short_options, .markdown = true }},
         .{.{ .question = tall_question, .options = &tall_options, .markdown = true }},
     };
-    const sizes = [_][2]u16{ .{ 24, 80 }, .{ 12, 60 }, .{ 40, 120 } };
+    // fx refuses to start below 5 rows (`error.TerminalTooSmall`).
+    const sizes = [_][2]u16{ .{ 24, 80 }, .{ 12, 60 }, .{ 40, 120 }, .{ 7, 80 }, .{ 6, 60 }, .{ 5, 40 } };
 
     for (&batches) |*batch| {
         var prompt = question_prompt.QuestionPrompt{};
@@ -2160,14 +2174,14 @@ test "surface footer parks the hidden cursor on the hint row under a prompt" {
         var ctx = surfaceTestContext(&input);
         for (sizes) |size| {
             ctx.question = prompt.projection();
-            try expectHiddenCursorOnHintRow(alloc, size[0], size[1], no_approval.projection(), ctx);
+            try expectHiddenCursorOnLastFooterRow(alloc, size[0], size[1], no_approval.projection(), ctx);
         }
         // The type-your-own slot draws its own cursor cell.
         prompt.moveChoice(-1);
         ctx.question = prompt.projection();
         try std.testing.expect(prompt.isFreeformSelected());
         for (sizes) |size| {
-            try expectHiddenCursorOnHintRow(alloc, size[0], size[1], no_approval.projection(), ctx);
+            try expectHiddenCursorOnLastFooterRow(alloc, size[0], size[1], no_approval.projection(), ctx);
         }
     }
 
@@ -2175,7 +2189,7 @@ test "surface footer parks the hidden cursor on the hint row under a prompt" {
     defer approval.deinit(alloc);
     try std.testing.expect(try approval.syncRequest(alloc, .{ .label = "shell.run echo hidden cursor" }));
     for (sizes) |size| {
-        try expectHiddenCursorOnHintRow(alloc, size[0], size[1], approval.projection(), surfaceTestContext(&input));
+        try expectHiddenCursorOnLastFooterRow(alloc, size[0], size[1], approval.projection(), surfaceTestContext(&input));
     }
 }
 
