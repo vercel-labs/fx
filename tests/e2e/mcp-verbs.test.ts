@@ -1238,7 +1238,7 @@ describe("/mcp in the shell", () => {
   test.skipIf(!tmuxAvailable())("a prompt sent while a turn runs keeps the current servers, and the next prompt after the turn loads the change", async () => {
     // Only SIGTERM ends it: it never reads stdin, and never answers.
     const root = createRoot({
-      mcpServers: { slow: { command: "/bin/sh", args: ["-c", "echo $$ > slow.pid; trap 'exit 0' TERM; while :; do sleep 0.05; done"] } },
+      mcpServers: { slow: { command: "/bin/sh", args: ["-c", "echo $$ > slow.pid.tmp && mv slow.pid.tmp slow.pid; trap 'exit 0' TERM; while :; do sleep 0.05; done"] } },
     });
     const held = heldFakeGatewayFinalText();
     gateway = startFakeGateway([held.response, fakeGatewayFinalText("second done"), fakeGatewayFinalText("third done")], {
@@ -1255,6 +1255,8 @@ describe("/mcp in the shell", () => {
     const pidPath = join(root.home, "slow.pid");
     for (let i = 0; i < 200 && !existsSync(pidPath); i++) await Bun.sleep(25);
     const pid = Number(readFileSync(pidPath, "utf8").trim());
+    // pid 0 would name the test runner's own process group.
+    expect(Number.isSafeInteger(pid) && pid > 0).toBe(true);
     try {
       expect(isRunning(pid)).toBe(true);
       await tui.sendText("first prompt");
@@ -1278,7 +1280,7 @@ describe("/mcp in the shell", () => {
       expect(isRunning(pid)).toBe(false);
     } finally {
       held.dispose();
-      if (isRunning(pid)) process.kill(pid, "SIGKILL");
+      if (pid > 0 && isRunning(pid)) process.kill(pid, "SIGKILL");
     }
   }, 90_000);
 
@@ -1342,7 +1344,7 @@ describe("/mcp in the shell", () => {
   test.skipIf(!tmuxAvailable())("quitting waits for no server: each gets SIGTERM", async () => {
     // Only SIGTERM ends it: it never reads stdin, and never answers.
     const root = createRoot({
-      mcpServers: { slow: { command: "/bin/sh", args: ["-c", "echo $$ > slow.pid; trap 'exit 0' TERM; while :; do sleep 0.05; done"] } },
+      mcpServers: { slow: { command: "/bin/sh", args: ["-c", "echo $$ > slow.pid.tmp && mv slow.pid.tmp slow.pid; trap 'exit 0' TERM; while :; do sleep 0.05; done"] } },
     });
     gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
     tui = await TmuxSession.create({
@@ -1357,6 +1359,8 @@ describe("/mcp in the shell", () => {
     const pidPath = join(root.home, "slow.pid");
     for (let i = 0; i < 200 && !existsSync(pidPath); i++) await Bun.sleep(25);
     const pid = Number(readFileSync(pidPath, "utf8").trim());
+    // pid 0 would name the test runner's own process group.
+    expect(Number.isSafeInteger(pid) && pid > 0).toBe(true);
     try {
       expect(isRunning(pid)).toBe(true);
       await tui.sendKeys("C-c");
@@ -1372,7 +1376,7 @@ describe("/mcp in the shell", () => {
       for (let i = 0; i < 250 && isRunning(pid); i++) await Bun.sleep(20);
       expect(isRunning(pid)).toBe(false);
     } finally {
-      if (isRunning(pid)) process.kill(pid, "SIGKILL");
+      if (pid > 0 && isRunning(pid)) process.kill(pid, "SIGKILL");
     }
   }, 60_000);
 

@@ -8818,7 +8818,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     const pidPath = join(root.workspace, "active-command.pid");
     const command = [
       'trap "" TERM',
-      `printf "%s %s" "$$" "$PPID" > ${JSON.stringify(pidPath)}`,
+      // Written whole, so the poll below never reads an empty file.
+      `printf "%s %s" "$$" "$PPID" > ${JSON.stringify(`${pidPath}.tmp`)} && mv ${JSON.stringify(`${pidPath}.tmp`)} ${JSON.stringify(pidPath)}`,
       "while :; do sleep 1; done",
     ].join("; ");
     const gateway = startGateway(() =>
