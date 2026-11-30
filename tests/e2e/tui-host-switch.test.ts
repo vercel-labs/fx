@@ -6181,12 +6181,20 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   test(
     "\u2191 takes back the user's own queued message, never a subagent's report waiting behind a tool",
     async () => {
-      // Full access runs main's waiting command without a review.
-      const env: Record<string, string> = { FX_PERMISSION_MODE: "full-access" };
+      // Full access runs main's waiting command without a review. The
+      // command must run until the gate opens, so MY_STEER is still queued
+      // when ↑ takes it back: hold steering behind it instead of the 1 s
+      // default.
+      const env: Record<string, string> = { FX_PERMISSION_MODE: "full-access", FX_TEST_STEER_YIELD_GRACE_MS: "600000" };
       let tapePath = "";
       let tracePath = "";
       let started = "";
       let gate = "";
+      // Main's next request before the gate means its command yielded early.
+      let mainWentOnEarly = false;
+      const noEarlyYield = () => {
+        if (mainWentOnEarly) throw new Error("main's command yielded before its gate opened");
+      };
       let releaseSolo = () => {};
       const soloReleased = new Promise<void>((resolve) => { releaseSolo = resolve; });
       await withFx(async (body) => {
@@ -6194,6 +6202,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           await soloReleased;
           return text("solo_reply", "SOLO_DONE");
         }
+        if (body.includes('"main_solo"') && gate !== "" && !existsSync(gate)) mainWentOnEarly = true;
         if (latestUserText(body).includes('"child_id"')) return text("main_report", "MAIN_SAW_REPORT");
         if (!body.includes('"main_solo"')) {
           // A step's tools run in order: the message, then a command that
@@ -6216,10 +6225,12 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.waitForPane((pane) => pane.includes("\u250b MY_STEER"), 10_000);
         releaseSolo();
         await until("the report to reach main", () => traceHas(tracePath, "event=child_delivery_posted"), 30_000);
+        noEarlyYield();
         // The report is now the newest steering, but ↑ brings back the
         // user's: MY_STEER's 8 bytes, not the report's.
         await session.sendKeys("Up");
-        await until("\u2191 to take a message back", () => traceHas(tracePath, "event=queued_steer_restored"), 10_000);
+        await until("\u2191 to take a message back", () => mainWentOnEarly || traceHas(tracePath, "event=queued_steer_restored"), 10_000);
+        noEarlyYield();
         expect(readFileSync(tracePath, "utf8")).toMatch(/event=queued_steer_restored bytes=8\b/);
         const restored = await session.waitForPane((pane) => composerContains(pane, "MY_STEER"), 10_000);
         expect(restored).not.toContain("Subagent report");
