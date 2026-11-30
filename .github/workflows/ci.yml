@@ -187,7 +187,7 @@ jobs:
         run: python3 -m scripts.check_cli_shape
 
       - name: Check that every required check runs in the merge queue
-        run: python3 -m unittest scripts.tests.test_merge_group
+        run: python3 -m unittest scripts.tests.test_merge_group scripts.tests.test_merge_group_base
 
       - name: Test CI and release scripts
         run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_workflow_temp_paths scripts.tests.test_dev_release scripts.tests.test_pgso_concurrency scripts.tests.test_cdn_backfill
@@ -357,8 +357,11 @@ jobs:
         id: detect
         env:
           CI_NEED_REQUESTED: ${{ github.event_name == 'push' && 'push to main' || (github.event_name == 'workflow_dispatch' && 'manual dispatch' || '') }}
-        # A pull request's merge commit has the base branch as its first parent.
-        run: scripts/detect-ci-need.sh HEAD^1 HEAD
+        # scripts/ci-diff-base.sh names the base: the merge commit's first
+        # parent on a pull request, the queue's base on a merge queue run.
+        run: |
+          base="$(scripts/ci-diff-base.sh)"
+          scripts/detect-ci-need.sh "$base" HEAD
 
   sdk-wasm:
     name: SDK build (WASM)
