@@ -6310,7 +6310,9 @@ describe("cli: credits", () => {
         cleanupIsolatedTestHome(home);
       }
     },
-    TIMEOUT,
+    // Longer than runFx's own TIMEOUT, so the finally block always releases
+    // the held credits answer, even when fx never sends a chat request.
+    2 * TIMEOUT,
   );
 
   test.skipIf(!HAS_API_KEY)(
