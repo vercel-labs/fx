@@ -4562,6 +4562,80 @@ test("cancelling stream(cursor) while it reads the cursor's line cancels that re
   }
 });
 
+// A World whose reads open only when the test lets them, and that records
+// each read it opens and each one a reader cancels.
+function gatedWorld() {
+  const opened = [];
+  const cancelled = [];
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  return {
+    opened,
+    cancelled,
+    release: () => release(),
+    world: {
+      createRunId: () => "01TESTRUN00000000000000000",
+      createQueueHandler: () => async () => {},
+      queue: async () => ({ messageId: "m1" }),
+      streams: {
+        async get(_runId, _stream, from = 0) {
+          await gate;
+          opened.push(from);
+          return new ReadableStream({
+            start(controller) { controller.enqueue(encoder.encode('{"type":"legacy_note"')); },
+            cancel() { cancelled.push(from); },
+          });
+        },
+      },
+    },
+  };
+}
+
+const settle = async (turns) => { for (let turn = 0; turn < turns; turn += 1) await new Promise((resolve) => setImmediate(resolve)); };
+
+test("cancelling a stream while the World still opens its read cancels the read once it opens", async () => {
+  const gated = gatedWorld();
+  const agent = createDurableAgentFactory({
+    harness: () => ({ open: async () => { throw new Error("unused"); } }),
+    defaultDurability: () => world(gated.world),
+  })();
+  try {
+    const reader = agent.session("wrun_01TESTRUN00000000000000000").stream(0).getReader();
+    const pending = reader.read();
+    await settle(20);
+    await reader.cancel();
+    assert.deepEqual(await pending, { value: undefined, done: true });
+    gated.release();
+    await settle(20);
+    assert.deepEqual(gated.cancelled, gated.opened, "each read that opens after the cancel is cancelled");
+  } finally {
+    await agent.close();
+  }
+});
+
+test("a cancel at any point while stream(cursor) opens leaves no World read open", async () => {
+  for (const cursor of [0, 2]) {
+    for (let wait = 0; wait <= 60; wait += 1) {
+      const held = holdingWorld();
+      const agent = createDurableAgentFactory({
+        harness: () => ({ open: async () => { throw new Error("unused"); } }),
+        defaultDurability: () => world(held.world),
+      })();
+      try {
+        const reader = agent.session("wrun_01TESTRUN00000000000000000").stream(cursor).getReader();
+        const pending = reader.read();
+        for (let tick = 0; tick < wait; tick += 1) await Promise.resolve();
+        await reader.cancel();
+        await pending;
+        await settle(20);
+        assert.deepEqual(held.cancelled, held.opened, `cursor ${cursor}, cancel after ${wait} microtasks`);
+      } finally {
+        await agent.close();
+      }
+    }
+  }
+});
+
 // A stream that hands out one byte per read, each after a turn of the event
 // loop, so a character arrives in pieces and two readers that read at once
 // take turns byte by byte.

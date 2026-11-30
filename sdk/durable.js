@@ -1482,6 +1482,11 @@ function createWorldBackend(world, durability) {
                     delay = missing && Date.now() - opened < missingStreamFastMs ? missingStreamPollMs : Math.min(delay * 2, 1000);
                   }
                 }
+                // A cancel that came while the read opened found no reader.
+                if (cancelled) {
+                  void reader.cancel().catch(() => {});
+                  return;
+                }
                 const { value, done } = await reader.read();
                 if (done) controller.close();
                 else controller.enqueue(typeof value === "string" ? encoder.encode(value) : value);
@@ -3376,6 +3381,11 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
                 const { created, id: sessionId } = await resolved;
                 reader = await open((await created.session(sessionId)).ui);
                 if (!reader) return;
+                // A cancel that came as open() returned found neither reader.
+                if (cancelled) {
+                  void reader.cancel().catch(() => {});
+                  return;
+                }
               }
               for (;;) {
                 const index = buffered.indexOf("\n");
