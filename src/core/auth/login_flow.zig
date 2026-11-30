@@ -1767,14 +1767,19 @@ fn requireTerminals(in_fd: std.posix.fd_t, out_fd: std.posix.fd_t) error{ NotATe
 
 const TeamPickerRawMode = struct {
     original: std.posix.termios = undefined,
+    stdin_fd: std.posix.fd_t = std.posix.STDIN_FILENO,
     active: bool = false,
 
     fn enable() !TeamPickerRawMode {
-        try requireTerminals(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+        return enableFds(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+    }
 
-        var self = TeamPickerRawMode{};
-        self.original = io_mod.tcgetattr(std.posix.STDIN_FILENO) catch |err| {
-            if (ui_terminal.terminalInputGone(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
+    fn enableFds(in_fd: std.posix.fd_t, out_fd: std.posix.fd_t) !TeamPickerRawMode {
+        try requireTerminals(in_fd, out_fd);
+
+        var self = TeamPickerRawMode{ .stdin_fd = in_fd };
+        self.original = io_mod.tcgetattr(in_fd) catch |err| {
+            if (ui_terminal.terminalInputGone(in_fd)) return error.TerminalHungUp;
             return err;
         };
         var raw = self.original;
@@ -1800,14 +1805,21 @@ const TeamPickerRawMode = struct {
             raw.cc[vtime_idx] = 0;
         }
 
-        try io_mod.tcsetattr(std.posix.STDIN_FILENO, .FLUSH, raw);
+        try applyRawTermios(in_fd, raw);
         self.active = true;
         return self;
     }
 
+    fn applyRawTermios(in_fd: std.posix.fd_t, raw: std.posix.termios) !void {
+        io_mod.tcsetattr(in_fd, .FLUSH, raw) catch |err| {
+            if (ui_terminal.terminalInputGone(in_fd)) return error.TerminalHungUp;
+            return err;
+        };
+    }
+
     fn disable(self: *TeamPickerRawMode) void {
         if (!self.active) return;
-        io_mod.tcsetattr(std.posix.STDIN_FILENO, .FLUSH, self.original) catch {};
+        io_mod.tcsetattr(self.stdin_fd, .FLUSH, self.original) catch {};
         self.active = false;
     }
 };
@@ -3305,4 +3317,33 @@ test "login team picker readLineFromFile and readTeamPickerKeyFromFd return Term
 
     try std.testing.expectError(error.TerminalHungUp, readLineFromFile(std.testing.allocator, slave));
     try std.testing.expectError(error.TerminalHungUp, readTeamPickerKeyFromFd(slave.handle));
+}
+
+test "FXC-2271: TeamPickerRawMode.enableFds returns TerminalHungUp on a closed Linux pty and NotATerminal on a pipe" {
+    const shell_runtime = @import("../../ui/shell_runtime.zig");
+    // macOS keeps a closed pty a terminal until the read, so this pre-enable race exists only on Linux.
+    if (comptime builtin.target.os.tag != .linux or !builtin.link_libc) return error.SkipZigTest;
+    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
+
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer _ = std.c.close(pipe[0]);
+    defer _ = std.c.close(pipe[1]);
+    try std.testing.expectError(error.NotATerminal, TeamPickerRawMode.enableFds(pipe[0], pipe[1]));
+
+    const pty = try shell_runtime.TestPty.open();
+    defer _ = std.c.close(pty.slave);
+    _ = std.c.close(pty.master);
+    try std.testing.expectError(error.TerminalHungUp, TeamPickerRawMode.enableFds(pty.slave, pty.slave));
+}
+
+test "FXC-2271: TeamPickerRawMode.applyRawTermios returns TerminalHungUp when pty closes before tcsetattr" {
+    const shell_runtime = @import("../../ui/shell_runtime.zig");
+    if (comptime builtin.target.os.tag != .linux or !builtin.link_libc) return error.SkipZigTest;
+    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
+
+    const pty = try shell_runtime.TestPty.open();
+    defer _ = std.c.close(pty.slave);
+    const original = try io_mod.tcgetattr(pty.slave);
+    _ = std.c.close(pty.master);
+    try std.testing.expectError(error.TerminalHungUp, TeamPickerRawMode.applyRawTermios(pty.slave, original));
 }
