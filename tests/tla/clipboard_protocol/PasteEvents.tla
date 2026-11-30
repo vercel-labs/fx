@@ -32,6 +32,8 @@
 (*   "listing_while_busy_accepted" accepts listing while read is open      *)
 (*   "no_reply_deadline"           no timeout on stalled reply             *)
 (*   "rearm_after_denial"          re-arm or resume re-enables after EPERM *)
+(*   "overlap_fails_listing"       a second listing fails the open one         *)
+(*   "dup_ok_busy"                 a repeat of the open listing's OK is busy  *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -43,7 +45,8 @@ ASSUME MaxCtrlV \in Nat
 ASSUME Mutation \in {"none", "current_today", "paste_uses_current_owner",
                      "no_exit_mode_reset", "paste_attach_in_modal",
                      "listing_while_busy_accepted", "no_reply_deadline",
-                     "rearm_after_denial", "ctrl_v_always_asks"}
+                     "rearm_after_denial", "ctrl_v_always_asks",
+                     "overlap_fails_listing", "dup_ok_busy"}
 
 Owners == {"composer", "modal", "decision"}
 MimeLists == {"png_only", "png_text", "text", "unknown", "empty"}
@@ -95,7 +98,7 @@ Tokens ==
     {<<"key", o>> : o \in Owners}
     \cup {<<"list_ok", p, m>> : p \in 1..MaxPastes, m \in MimeLists}
     \cup {<<"bracketed_paste", p>> : p \in 1..MaxPastes}
-    \cup {<<"list_data">>, <<"list_done">>,
+    \cup {<<"list_ok_dup">>, <<"list_data">>, <<"list_done">>,
           <<"reply_ok">>, <<"reply_data">>, <<"reply_done">>, <<"reply_eperm">>}
 
 TypeOK ==
@@ -413,6 +416,19 @@ Read ==
                                       imgCompPaste, pngTextCompPaste,
                                       attachedPaste, failedPaste,
                                       lastSettlement, textOwner, lastAttachOwner, proven, askedUnproven>>
+                       ELSE IF phase = "listing" /\ Mutation = "overlap_fails_listing"
+                       THEN \* Mutant: a second listing fails the open one as malformed,
+                            \* and its own packets are discarded without a busy notice.
+                            /\ discardListing' = TRUE
+                            /\ phase' = "idle"
+                            /\ pasteOwner' = "none"
+                            /\ listingMimes' = "none"
+                            /\ readKind' = "none"
+                            /\ openReads' = IF openReads > 0 THEN openReads - 1 ELSE 0
+                            /\ failedPaste' = [failedPaste EXCEPT ![activePaste] = TRUE]
+                            /\ Settle(activePaste, "notice", "none")
+                            /\ activePaste' = 0
+                            /\ UNCHANGED <<recordedOwner, imgCompPaste, pngTextCompPaste>>
                        ELSE IF (ctrlVOpen \/ phase # "idle")
                                /\ Mutation # "listing_while_busy_accepted"
                        THEN \* Busy: drop incoming listing with a busy notice.
@@ -434,6 +450,35 @@ Read ==
                                            pngTextCompPaste, attachedPaste,
                                            failedPaste, lastSettlement,
                                            textOwner, lastAttachOwner, proven, askedUnproven>>)
+            [] tok[1] = "list_ok_dup" ->
+                /\ UNCHANGED <<mode5522, pasteEventsDenied, activeOwner, proven, askedUnproven>>
+                /\ (IF phase # "listing"
+                    THEN UNCHANGED <<pasteOwner, recordedOwner, phase, discardListing,
+                                   openReads, listingMimes, readKind, activePaste,
+                                   settledCount, imgCompPaste, pngTextCompPaste,
+                                   attachedPaste, failedPaste, lastSettlement,
+                                   textOwner, lastAttachOwner>>
+                    ELSE IF Mutation = "dup_ok_busy"
+                    THEN \* Mutant: the repeat is busy, so the open listing keeps
+                         \* waiting while its own DATA and DONE are discarded.
+                         /\ discardListing' = TRUE
+                         /\ failedPaste' = [failedPaste EXCEPT ![activePaste] = TRUE]
+                         /\ Settle(activePaste, "notice", "none")
+                         /\ UNCHANGED <<pasteOwner, recordedOwner, phase, openReads,
+                                        listingMimes, readKind, activePaste,
+                                        imgCompPaste, pngTextCompPaste>>
+                    ELSE \* The repeat fails the open listing once. Its remaining
+                         \* packets are discarded until DONE.
+                         /\ discardListing' = TRUE
+                         /\ phase' = "idle"
+                         /\ pasteOwner' = "none"
+                         /\ listingMimes' = "none"
+                         /\ readKind' = "none"
+                         /\ openReads' = IF openReads > 0 THEN openReads - 1 ELSE 0
+                         /\ failedPaste' = [failedPaste EXCEPT ![activePaste] = TRUE]
+                         /\ Settle(activePaste, "notice", "none")
+                         /\ activePaste' = 0
+                         /\ UNCHANGED <<recordedOwner, imgCompPaste, pngTextCompPaste>>)
             [] tok[1] = "list_data" ->
                 UNCHANGED <<mode5522, pasteEventsDenied, activeOwner, pasteOwner,
                                recordedOwner, phase, discardListing, openReads,
@@ -552,6 +597,28 @@ Read ==
     /\ UNCHANGED <<lifecycle, ctrlVOpen, pwState, term, leaked, pastesStarted,
                    postDenialPaste, keys, ctrlVs, suspends, rearms, askedUnproven>>
 
+(* While a listing is open and its packets are still to come, the terminal may
+   start another listing: a new paste with its own password, or a repeat of the
+   open listing's password. Its three packets come before the open listing's
+   rest, so fx reads them while the open listing is still open. *)
+TerminalOverlap ==
+    /\ lifecycle = "running"
+    /\ phase = "listing"
+    /\ wire = <<>>
+    /\ term # <<>>
+    /\ \/ /\ pastesStarted < MaxPastes
+          /\ wire' = <<<<"list_ok", pastesStarted + 1, "text">>, <<"list_data">>, <<"list_done">>>>
+          /\ pastesStarted' = pastesStarted + 1
+       \/ /\ wire' = <<<<"list_ok_dup">>, <<"list_data">>, <<"list_done">>>>
+          /\ UNCHANGED pastesStarted
+    /\ UNCHANGED <<mode5522, pasteEventsDenied, lifecycle, activeOwner,
+                   pasteOwner, recordedOwner, phase, discardListing, ctrlVOpen,
+                   openReads, listingMimes, readKind, pwState, term, leaked,
+                   activePaste, settledCount, imgCompPaste, pngTextCompPaste,
+                   postDenialPaste, attachedPaste, failedPaste, lastSettlement,
+                   textOwner, lastAttachOwner, keys, ctrlVs, suspends, rearms,
+                   proven, askedUnproven>>
+
 ReplyTimeout ==
     /\ lifecycle = "running"
     /\ Mutation # "no_reply_deadline"
@@ -577,6 +644,7 @@ Next ==
     \/ TypeKey \/ StartCtrlV \/ FinishCtrlV \/ PersonPaste
     \/ ExitNormal \/ ExitSignalOrHangup \/ Suspend \/ Resume \/ RearmOrResetMode
     \/ TerminalSendPacket \/ TerminalPrepareReply \/ Read \/ ReplyTimeout
+    \/ TerminalOverlap
 
 Fairness ==
     /\ WF_vars(TerminalSendPacket)

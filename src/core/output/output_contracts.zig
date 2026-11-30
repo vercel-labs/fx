@@ -3273,19 +3273,22 @@ pub const SessionConvertSnapshot = struct {
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
         try out.writer.print("converted {d}, busy {d}, unreadable {d}\n", .{ self.converted, self.busy, self.unreadable });
+        // Ids, file names, and reasons come from v1 session folders, which
+        // are outside text: each field shows as one terminal-safe line (R4.6).
+        const safe = text_utils.terminalSafeTextLine;
         for (self.skipped) |skipped| {
             if (skipped.reason) |reason| {
-                try out.writer.print("{s}: unreadable: {s}\n", .{ skipped.id, reason });
+                try out.writer.print("{f}: unreadable: {f}\n", .{ safe(skipped.id), safe(reason) });
             } else if (std.mem.eql(u8, skipped.code, "SessionBusy")) {
-                try out.writer.print("{s}: busy, open in another fx\n", .{skipped.id});
-            } else try out.writer.print("{s}: unreadable\n", .{skipped.id});
+                try out.writer.print("{f}: busy, open in another fx\n", .{safe(skipped.id)});
+            } else try out.writer.print("{f}: unreadable\n", .{safe(skipped.id)});
         }
         for (self.left_out) |left| {
-            try out.writer.print("{s}: converted without {s}", .{ left.id, left.file });
-            if (!std.mem.eql(u8, left.member, left.id)) try out.writer.print(" of its subagent {s}", .{left.member});
-            try out.writer.print(" because {s}; ~/.fx/sessions/{s} keeps it\n", .{ left.reason, left.member });
+            try out.writer.print("{f}: converted without {f}", .{ safe(left.id), safe(left.file) });
+            if (!std.mem.eql(u8, left.member, left.id)) try out.writer.print(" of its subagent {f}", .{safe(left.member)});
+            try out.writer.print(" because {f}; ~/.fx/sessions/{f} keeps it\n", .{ safe(left.reason), safe(left.member) });
         }
-        for (self.kept) |kept| try out.writer.print("{s}: kept as it is: {s}\n", .{ kept.id, kept.reason });
+        for (self.kept) |kept| try out.writer.print("{f}: kept as it is: {f}\n", .{ safe(kept.id), safe(kept.reason) });
         return out.toOwnedSlice();
     }
 
@@ -3322,6 +3325,35 @@ pub const SessionConvertSnapshot = struct {
         return out.toOwnedSlice();
     }
 };
+
+test "fx sessions convert shows a v1 file name's escape bytes as text, and JSON keeps the name" {
+    const alloc = std.testing.allocator;
+    const file = "terminal/bad\x1b[31m\x1b]999;owned\x07\nroot: converted without forged \u{1f469}\u{200d}\u{1f4bb}";
+    const snapshot: SessionConvertSnapshot = .{ .converted = 1, .busy = 0, .unreadable = 1, .skipped = &.{
+        .{ .id = "img", .code = "InvalidSessionFormat", .reason = "images/bad\x1b[31mimg.png can't be read (DurablePathUnsafe)" },
+    }, .left_out = &.{
+        .{ .id = "root", .member = "root", .file = file, .cause = "not_regular", .reason = "it is not a file or folder", .bytes = 0, .limit = 512 },
+    }, .kept = &.{
+        .{ .id = "kid", .reason = "fx converted it already without bad\x1b[2Jname, so this folder keeps it" },
+    } };
+    const text = try snapshot.render(alloc, .text);
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.findScalar(u8, text, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, text, 0x07) == null);
+    // A line break in a name cannot start a line of its own.
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, text, "\n"));
+    try std.testing.expect(std.mem.find(u8, text, "root: converted without terminal/bad\\x1b[31m\\x1b]999;owned\\x07\\x0aroot: converted without forged \u{1f469}\u{200d}\u{1f4bb} because") != null);
+    try std.testing.expect(std.mem.find(u8, text, "img: unreadable: images/bad\\x1b[31mimg.png can't be read") != null);
+    try std.testing.expect(std.mem.find(u8, text, "kid: kept as it is: fx converted it already without bad\\x1b[2Jname") != null);
+
+    const json = try snapshot.render(alloc, .json);
+    defer alloc.free(json);
+    try std.testing.expect(std.mem.findScalar(u8, json, 0x1b) == null);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+    defer parsed.deinit();
+    const left = parsed.value.object.get("left_out").?.array.items[0].object;
+    try std.testing.expectEqualStrings(file, left.get("file").?.string);
+}
 
 test "fx sessions convert names each file it left out, in text and JSON" {
     const alloc = std.testing.allocator;

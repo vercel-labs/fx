@@ -844,6 +844,18 @@ pub const Reader = struct {
 
     fn applyListingPacket(self: *Reader, alloc: Allocator, packet: Packet, continues: bool, now_ms: i64) void {
         const status = packet.status;
+        if (self.listing_has_pw and std.mem.eql(u8, status, "OK")) {
+            // An OK while this listing is open starts another listing, unless
+            // it repeats this listing's password. A repeat fails this listing
+            // once; any other OK is busy and leaves this listing intact.
+            const repeats_listing = if (packet.pw) |pw_b64| self.listingMatchesPassword(pw_b64) else false;
+            if (repeats_listing) {
+                self.failListing(alloc, .malformed, now_ms);
+            } else {
+                self.busy_listing = .{ .confirmed = io_mod.addMillis(now_ms, transfer_idle_timeout_ms) };
+            }
+            return;
+        }
         if (packet.pw) |pw_b64| {
             if (!self.listingMatchesPassword(pw_b64)) {
                 if (continues) {
@@ -2293,6 +2305,50 @@ test "reader beginPasteImage skips mode query and reads png or denial" {
         reader.cancel();
         try testing.expect(!reader.pending());
     }
+}
+
+test "reader reports a listing that overlaps an open one as busy and keeps the open one" {
+    // Another password, and no password, while listing 1 is open.
+    const overlapping_oks = [_][]const u8{
+        "type=read:status=OK:pw=c2VjcmV0NDU2",
+        "type=read:status=OK",
+    };
+    for (overlapping_oks) |overlap_ok| {
+        var reader: Reader = .{};
+        defer reader.deinit(testing.allocator);
+
+        deliverPacket(&reader, "type=read:status=OK:pw=c2VjcmV0MTIz", "\x1b\\", 0);
+        try deliverMimeData(&reader, "Lg==", "text/plain", "", "\x1b\\", 1);
+        deliverPacket(&reader, overlap_ok, "\x1b\\", 2);
+        try deliverMimeData(&reader, "Lg==", "text/plain", "", "\x1b\\", 3);
+        deliverPacket(&reader, "type=read:status=DONE", "\x1b\\", 4);
+        try expectPasteEventOutcome(&reader, .busy);
+        try testing.expect(reader.takePasteEventOutcome() == null);
+        try testing.expect(reader.pending());
+
+        deliverPacket(&reader, "type=read:status=DONE", "\x1b\\", 5);
+        var first = reader.takePasteEventOutcome().?;
+        defer first.deinit(testing.allocator);
+        try testing.expectEqual(PasteEventOutcome.paste_event, std.meta.activeTag(first));
+        try testing.expectEqualStrings("secret123", first.paste_event.password.items);
+        try testing.expect(!reader.pending());
+    }
+}
+
+test "reader fails the open listing once on a duplicate OK with its password" {
+    var reader: Reader = .{};
+    defer reader.deinit(testing.allocator);
+
+    deliverPacket(&reader, "type=read:status=OK:pw=c2VjcmV0MTIz", "\x1b\\", 0);
+    try deliverMimeData(&reader, "Lg==", "text/plain", "", "\x1b\\", 1);
+    deliverPacket(&reader, "type=read:status=OK:pw=c2VjcmV0MTIz", "\x1b\\", 2);
+    try expectPasteEventOutcome(&reader, .malformed);
+    try testing.expect(reader.pending());
+
+    try deliverMimeData(&reader, "Lg==", "text/plain", "", "\x1b\\", 3);
+    deliverPacket(&reader, "type=read:status=DONE", "\x1b\\", 4);
+    try testing.expect(reader.takePasteEventOutcome() == null);
+    try testing.expect(!reader.pending());
 }
 
 test "reader queues busy outcome when two paste-event listings arrive back to back" {

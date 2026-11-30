@@ -13,6 +13,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # The merge queue runs the required checks on each pull request on top of
+  # the newest main before it merges.
+  merge_group:
   # Dev Release calls CI as the gate for a dev build. With dev_gate, only the
   # build, the unit tests, the checks and models, the model drivers, the E2E
   # shards, the MCP conformance baseline, and the SDK WASM, N-API, Node, and
@@ -35,18 +38,32 @@ concurrency:
   group: ${{ inputs.dev_gate && format('ci-dev-gate-{0}', github.run_id) || format('ci-{0}{1}', github.event_name == 'workflow_dispatch' && 'dispatch-' || '', github.ref) }}
   cancel-in-progress: ${{ !inputs.dev_gate && github.event_name == 'pull_request' }}
 
+env:
+  # The number of unit test shards; each runs in its own zig_mode job.
+  UNIT_SHARD_COUNT: 3
+
 jobs:
+  # fx's own unit tests run in shards: scripts/unit_test_shards.py splits them
+  # by test name, and each shard compiles only its own tests. The first shard
+  # also runs the session manager, fuzz seed, and benchmark tests.
   zig_mode:
-    name: Build & Test (${{ matrix.optimize }})
+    name: Build & Test (ReleaseSafe, unit ${{ matrix.label }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         include:
-          - optimize: ReleaseSafe
-            # Passing runs take 950 to 1400 seconds, most of it compiling the
-            # test binary, so this limit catches a hang, not a slow runner.
-            test_timeout_seconds: 2100
+          - shard: 0
+            label: "1/3"
+          - shard: 1
+            label: "2/3"
+          - shard: 2
+            label: "3/3"
+    env:
+      UNIT_SHARD: ${{ matrix.shard }}
+      # The whole suite in one job took 940 to 1720 seconds, so this limit
+      # catches a hang, not a slow runner, for a shard of about a third.
+      TEST_TIMEOUT_SECONDS: 2100
     steps:
       - uses: actions/checkout@v4
 
@@ -55,8 +72,7 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          cache-key: ci-unit-${{ matrix.optimize }}
-
+          cache-key: ci-unit-ReleaseSafe-${{ matrix.shard }}
 
       - name: Check formatting
         run: zig fmt --check src/
@@ -74,14 +90,25 @@ jobs:
 
       - name: Test
         env:
-          TEST_TIMEOUT_SECONDS: ${{ matrix.test_timeout_seconds }}
           # Ubuntu has sh, dash, and bash, and the step above adds zsh, so the
           # shell parity tests fail here if any of them is missing.
           FX_TEST_SHELL_PARITY_ALL_SHELLS: "1"
         run: |
           started_at=$SECONDS
           trap 'printf "Unit tests elapsed: %ss\n" "$((SECONDS - started_at))"' EXIT
-          timeout "${TEST_TIMEOUT_SECONDS}s" zig build test -Doptimize=${{ matrix.optimize }} --summary all
+          # The list of every test file, so each shard compiles all of its
+          # tests; see scripts/unit_test_shards.py.
+          python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig
+          filters_file="$RUNNER_TEMP/unit-test-filters"
+          python3 -m scripts.unit_test_shards filters "$UNIT_SHARD" "$UNIT_SHARD_COUNT" > "$filters_file"
+          mapfile -t filters < "$filters_file"
+          test "${#filters[@]}" -gt 0
+          step="test-fx"
+          if [ "$UNIT_SHARD" = 0 ]; then
+            step="test"
+          fi
+          printf 'Unit test shard %s/%s: zig build %s with %s filters\n' "$((UNIT_SHARD + 1))" "$UNIT_SHARD_COUNT" "$step" "${#filters[@]}"
+          timeout "${TEST_TIMEOUT_SECONDS}s" zig build "$step" -Doptimize=ReleaseSafe "${filters[@]}" --summary all
 
       - name: Save Zig cache
         uses: ./.github/actions/save-zig-cache
@@ -183,8 +210,14 @@ jobs:
       - name: Check CLI shape
         run: python3 -m scripts.check_cli_shape
 
+      - name: Check that every unit test is in exactly one shard
+        run: python3 -m scripts.unit_test_shards check "$UNIT_SHARD_COUNT"
+
+      - name: Check that every required check runs in the merge queue
+        run: python3 -m unittest scripts.tests.test_merge_group
+
       - name: Test CI and release scripts
-        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_workflow_temp_paths scripts.tests.test_dev_release scripts.tests.test_pgso_concurrency scripts.tests.test_cdn_backfill
+        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_workflow_temp_paths scripts.tests.test_dev_release scripts.tests.test_pgso_concurrency scripts.tests.test_cdn_backfill scripts.tests.test_unit_test_shards
 
       - name: Test benchmark scripts
         run: python3 -m unittest benchmarks.shell_command_overhead_test benchmarks.mcp_tools_ready_test benchmarks.first_frame_test
@@ -1312,6 +1345,31 @@ jobs:
           printf 'Running E2E shard %s/%s (%s files):\n' "$((SHARD_INDEX + 1))" "$SHARD_COUNT" "${#selected[@]}"
           printf '  %s\n' "${selected[@]}"
           ./ci-run-files.sh "${selected[@]}"
+
+      - name: Run deterministic eval helper and A/B harness tests
+        if: matrix.shard.index == 0
+        working-directory: tests/evals
+        env:
+          FX_SOUND: "0"
+          FX_AB_BASELINE_BIN: ""
+          FX_AB_CANDIDATE_BIN: ""
+          FX_AB_MODEL: ""
+          FX_CACHE_AB_BASELINE_BIN: ""
+          FX_CACHE_AB_CANDIDATE_BIN: ""
+          FX_CACHE_AB_MODELS: ""
+          FX_TOOLBOX_AB_BASELINE_BIN: ""
+          FX_TOOLBOX_AB_CANDIDATE_BIN: ""
+          FX_TOOLBOX_AB_MODELS: ""
+        run: |
+          bun test \
+            ./agent-quality-ab.test.ts \
+            ./agent-quality-matrix.test.ts \
+            ./auto-permission-reliability.test.ts \
+            ./eval-helpers.test.ts \
+            ./prompt-cache-ab.test.ts \
+            ./shell-path-ab.test.ts \
+            ./tool-schema-ab.test.ts \
+            ./toolbox-ab.test.ts
 
       - name: Save Zig cache
         if: matrix.shard.index == 0

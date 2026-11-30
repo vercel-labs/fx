@@ -14,8 +14,10 @@ cd "$repo_root"
 
 folder="src/core/recovery"
 
+# src/unit_test_files.zig imports every file with tests for the unit test
+# shards; it is a generated, test-only list, not a dependency.
 reaching_in="$({
-  git grep --untracked -n -E '@import\("[^"]*recovery/[a-z_]+\.zig"\)' -- src ":(exclude)$folder" || true
+  git grep --untracked -n -E '@import\("[^"]*recovery/[a-z_]+\.zig"\)' -- src ":(exclude)$folder" ":(exclude)src/unit_test_files.zig" || true
 } | grep -v 'recovery/recovery\.zig")' || true)"
 if [[ -n "$reaching_in" ]]; then
   printf 'Only %s/recovery.zig may be imported from outside the recovery module:\n%s\n' "$folder" "$reaching_in" >&2

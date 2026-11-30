@@ -13,6 +13,7 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const observation = @import("../agent/runtime/observation.zig");
 const mcp = @import("../../mcp/mcp.zig");
+const tls_roots = @import("../shared/tls_roots.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
 const io_mod = @import("../shared/io.zig");
 const host_target = @import("../hosts/target.zig");
@@ -83,7 +84,8 @@ fn retireStarted() void {
     _ = retiring.fetchAdd(1, .acq_rel);
 }
 
-fn retireEnded() void {
+/// A retired runtime's servers are gone and its memory is freed: the others may start theirs.
+pub fn retireEnded() void {
     _ = retiring.fetchSub(1, .acq_rel);
 }
 
@@ -940,7 +942,7 @@ pub const Runtime = struct {
         }
         try r.pin_tracker.prepare(gpa, io, options.mod_pins, options.mods_root, local_engine.items, r.resolved.engine_server, r.resolved.servers, null);
         errdefer r.pin_tracker.deinit(gpa);
-        try r.engine.init(io, gpa, .{ .context = r, .allow = allow, .log = log, .slot_destroyed = onSlotDestroyed }, .{
+        try r.engine.init(io, gpa, .{ .context = r, .prepare_tls = &tls_roots.prepareAnyClient, .allow = allow, .log = log, .slot_destroyed = onSlotDestroyed }, .{
             .client = .{ .info = .{ .name = "fx", .version = options.client_version }, .capabilities = declaredCapabilities(options.questions) },
             .gate = mcp.core.engine.limitsFor(options.idle_ms),
             .judge = dropped_tools.judge(&r.gpa),
@@ -963,8 +965,16 @@ pub const Runtime = struct {
         return !r.retired.load(.acquire) and retiring.load(.acquire) != 0;
     }
 
-    /// Ends every waiting request, stops the servers, and joins the owner.
+    /// `teardown`, then the end of the retired count, for a runtime that does not live inside something that is
+    /// freed after it.
     pub fn deinit(r: *Runtime) void {
+        if (r.teardown()) retireEnded();
+    }
+
+    /// Ends every waiting request, stops the servers, and joins the owner. Returns whether the runtime was retired:
+    /// then the caller frees the memory it lives in and calls `retireEnded`, so that nothing counts it as gone while
+    /// that memory is still allocated.
+    pub fn teardown(r: *Runtime) bool {
         r.mutex.lockUncancelable(r.io);
         r.stopping = true;
         r.mutex.unlock(r.io);
@@ -995,8 +1005,7 @@ pub const Runtime = struct {
         r.pin_tracker.deinit(r.gpa);
         const was_retired = r.retired.load(.acquire);
         r.* = undefined;
-        // Its servers are down: the others may start theirs.
-        if (was_retired) retireEnded();
+        return was_retired;
     }
 
     /// Every configured server's status, copied into `alloc`. Waits for the
@@ -3564,6 +3573,8 @@ fn describeFailure(why: []const u8) []const u8 {
         .{ "process", "its process exited" },
         .{ "FileNotFound", "its command was not found" },
         .{ "AccessDenied", "its command could not be run (permission denied)" },
+        .{ "SslCertFileUnusable", tls_roots.unusable_file_text },
+        .{ "CertificateBundleLoadFailure", tls_roots.load_failed_text },
     };
     for (known) |entry| if (std.mem.eql(u8, entry[0], why)) return entry[1];
     return why;
@@ -4740,6 +4751,16 @@ test "a failure says how the process ended, what it wrote instead of MCP, and it
     w = .fixed(&buf);
     try writeFailure(&w, "FileNotFound", null, null, null);
     try testing.expectEqualStrings("its command was not found", w.buffered());
+}
+
+test "a server whose trusted roots did not load says why in the words fx uses for a model request" {
+    var buf: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try writeFailure(&w, "SslCertFileUnusable", null, null, null);
+    try testing.expectEqualStrings("SSL_CERT_FILE is set but could not be read or has no certificate", w.buffered());
+    w = .fixed(&buf);
+    try writeFailure(&w, "CertificateBundleLoadFailure", null, null, null);
+    try testing.expectEqualStrings("couldn't load trusted certificates", w.buffered());
 }
 
 test "a question no call can show is answered cancel, and the server goes on" {

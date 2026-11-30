@@ -14,6 +14,7 @@ const gemini_interactions_protocol = @import("gemini_interactions_protocol.zig")
 const google_gemini_models = @import("google_gemini_models.zig");
 const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
+const vercel_model_policy = @import("vercel_model_policy.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -44,7 +45,21 @@ pub const agent_stream_provider = stream_provider.Provider{
     .stream_fn = streamCompletion,
     .build_request_fn = buildRequestForProvider,
     .project_replay_fn = gemini_interactions_protocol.project_replay,
+    // Gemini's own replies bind nothing, but a session can keep Claude's or
+    // GPT's from before a switch, and fx's own summary here keeps none of them.
+    .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
 };
+
+test "Gemini replies bind no reasoning, but the kept replies of Claude 4.6 and GPT-6 on do" {
+    // A session can hold replies other routes wrote before a switch to Gemini.
+    for ([_][]const u8{ "gemini-4-hydrogen", "gemini-3.5-flash-lite", "google/gemini-3-pro", "grok-4.20", "claude-sonnet-4-5-20250929", "gpt-5.4-mini" }) |model| {
+        try std.testing.expect(!agent_stream_provider.bindsReasoning(model));
+    }
+    for ([_][]const u8{ "anthropic/claude-opus-4.6", "claude-opus-4-6", "claude-sonnet-4.6", "openai/gpt-6.1-sol", "gpt-6.1-sol" }) |model| {
+        try std.testing.expect(agent_stream_provider.bindsReasoning(model));
+    }
+    try std.testing.expect(agent_stream_provider.providerCompaction("anthropic/claude-opus-4.6") == null);
+}
 
 pub fn validApiKey(key: []const u8) bool {
     if (key.len == 0) return false;

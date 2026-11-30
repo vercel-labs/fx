@@ -1511,7 +1511,7 @@ pub fn Bindings(comptime App: type) type {
                 }),
                 // The same text, marked once it shows, so the main screen
                 // draws the turn's later calls below it.
-                .operational => |text| {
+                .operational, .turn_failure, .saved_reply => |text| {
                     try app_worker_runtime.Runtime(App).pushText(app, agent, text);
                     try app_worker_runtime.Runtime(App).pushEvent(app, agent, .{
                         .assistant_presentation = .operational_text_shown,
@@ -1914,15 +1914,8 @@ pub fn Bindings(comptime App: type) type {
                 }
                 // The picker borrows the composer as its query box; the
                 // person's draft goes back when the pick or the close is done.
-                // An open `/effort` or `/usage` menu or agent list closes
-                // first and gives its draft back, so its query is not kept as
-                // the draft.
-                if (comptime @hasField(App, "input_runtime")) {
-                    if (comptime @hasDecl(InputRuntime, "cancelEffortMenu")) _ = app.input_runtime.cancelEffortMenu(app.alloc, "worker_model_picker");
-                    if (comptime @hasField(InputRuntime, "usage_menu")) app_commands.Handlers(App).closeUsageMenu(app, "worker_model_picker");
-                    if (comptime @hasDecl(App, "openAgentsMenu")) _ = app_agents_runtime.Runtime(App).closeMenu(app);
-                    app.input_runtime.stashModelPickerDraft();
-                }
+                input_completion_runtime.CompletionRuntime(App).closeComposerMenusForPicker(app, "worker_model_picker");
+                app.input_runtime.stashModelPickerDraft();
                 try input_completion_runtime.CompletionRuntime(App).openCurrentModelPicker(app);
             }
         }
@@ -1938,6 +1931,7 @@ pub fn Bindings(comptime App: type) type {
                 if (comptime @hasField(InputRuntime, "model_picker_draft")) {
                     if (app.input_runtime.model_picker_draft != null or app.input_runtime.card_model_picker_draft != null) return;
                 }
+                input_completion_runtime.CompletionRuntime(App).closeComposerMenusForPicker(app, "worker_google_api_key_prompt");
                 try provider_picker_runtime.Runtime(App).openGoogleApiKeyPrompt(app);
             }
         }
