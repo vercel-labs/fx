@@ -16,6 +16,7 @@ import {
   cleanupIsolatedTestHome,
   createIsolatedTestHome,
   FX_BIN,
+  shellQuote,
 } from "../evals/eval-helpers";
 import {
   composerContains,
@@ -371,7 +372,7 @@ describe.skipIf(SKIP_TMUX)("tui: workspace trust", () => {
       writeFileSync(stderrPath, "");
       const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("LAUNCH_TRUST_OK"));
       activeGateway = gateway;
-      const quotedFx = `'${FX_BIN.replaceAll("'", "'\\''")}'`;
+      const quotedFx = shellQuote(FX_BIN);
 
       activeSession = await TmuxSession.create({
         cmd: `${quotedFx} "say hi"`,

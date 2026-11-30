@@ -3676,9 +3676,8 @@ describe("a placed run's result through the host: the runner's lines pass throug
 // `fx ask` as a person runs it in a terminal: its exit code is printed on a line of its
 // own, and the pane stays after fx exits, so the scrollback can be read at the end.
 function askInTerminal(): string {
-  const quote = (value: string): string => `'${value.replace(/'/g, "'\\''")}'`;
-  const script = `${quote(FX_BIN)} ask --permission-mode full-access ${quote("Run it.")}; code=$?; printf '\\n__FX_EXIT_%s__\\n' "$code"; exit "$code"`;
-  return `/bin/sh -c ${quote(script)}`;
+  const script = `${shellQuote(FX_BIN)} ask --permission-mode full-access ${shellQuote("Run it.")}; code=$?; printf '\\n__FX_EXIT_%s__\\n' "$code"; exit "$code"`;
+  return `/bin/sh -c ${shellQuote(script)}`;
 }
 
 describe("the notice of a shell run reaches the person in the TUI and in plain fx ask (D7)", () => {

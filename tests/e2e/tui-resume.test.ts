@@ -6539,11 +6539,10 @@ test.skipIf(!tmuxAvailable())(
 
     let session: TmuxSession | null = null;
     try {
-      const sq = (v: string) => `'${v.replaceAll("'", "'\\''")}'`;
-      const cmd = `${sq(installedFx)} upgrade --channel stable; code=$?; printf '\\n__FX_EXIT_%s__\\n' "$code"; exit "$code"`;
+      const cmd = `${shellQuote(installedFx)} upgrade --channel stable; code=$?; printf '\\n__FX_EXIT_%s__\\n' "$code"; exit "$code"`;
       session = await TmuxSession.create({
         isolated: true,
-        cmd: `/bin/sh -c ${sq(cmd)}`,
+        cmd: `/bin/sh -c ${shellQuote(cmd)}`,
         cwd: root,
         env: fxChildEnv({
           HOME: home,

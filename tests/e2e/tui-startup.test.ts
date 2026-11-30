@@ -926,7 +926,7 @@ describe.skipIf(SKIP_TMUX)("tui: startup errors", () => {
       mkdirSync(join(home, ".fx", "sessions"), { recursive: true });
       writeFileSync(join(home, ".fx", "sessions", "v2"), "not a folder\n");
       writeFileSync(stderrPath, "");
-      const quotedFx = `'${FX_BIN.replaceAll("'", "'\\''")}'`;
+      const quotedFx = shellQuote(FX_BIN);
 
       try {
         session = await TmuxSession.create({
@@ -975,7 +975,7 @@ describe.skipIf(SKIP_TMUX)("tui: startup errors", () => {
       mkdirSync(home, { recursive: true });
       writeFileSync(
         limited,
-        `#!/bin/sh\ntrap '' XFSZ\nLLVM_PROFILE_FILE='${join(root, "limited-%p.profraw").replaceAll("'", "'\\''")}'\nexport LLVM_PROFILE_FILE\nulimit -f 0\nexec '${FX_BIN.replaceAll("'", "'\\''")}'\n`,
+        `#!/bin/sh\ntrap '' XFSZ\nLLVM_PROFILE_FILE=${shellQuote(join(root, "limited-%p.profraw"))}\nexport LLVM_PROFILE_FILE\nulimit -f 0\nexec ${shellQuote(FX_BIN)}\n`,
         { mode: 0o700 },
       );
 
