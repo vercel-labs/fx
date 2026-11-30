@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const server = @import("server.zig");
+const host_target = @import("../core/hosts/target.zig");
 const app_runtime_setup = @import("../core/app/app_runtime_setup.zig");
 const builtin_skills = @import("../builtins/skills.zig");
 const config_runtime = @import("../core/config/config_runtime.zig");
@@ -124,12 +125,17 @@ fn loadAccess(state: *const server.ServerState, alloc: Allocator, root: []const 
 /// because it borrows the server's workspace root.
 pub fn commit(state: *server.ServerState, binding: *Binding) Allocator.Error!void {
     std.debug.assert(state.active_session == null);
-    try state.skills.replaceLoaded(state.alloc, binding.skills.dir, binding.skills.skills, binding.skills.diagnostics);
+    try state.skills.replaceLoadedWithMods(state.alloc, binding.skills.dir, binding.skills.skills, binding.skills.diagnostics, binding.skills.mod_pins);
     binding.skills = .{};
     debug_trace.logf("acp", "session workspace rebound bytes={d}", .{binding.root.len});
     if (state.workspace_root.len > 0) state.alloc.free(state.workspace_root);
     state.workspace_root = binding.root;
     binding.root = &.{};
+    if (comptime !host_target.is_wasm) {
+        if (state.user_hooks) |*rt| rt.setWorkspace(state.workspace_root) catch |err| {
+            debug_trace.logf("hooks", "could not move hooks to the new workspace: {s}", .{@errorName(err)});
+        };
+    }
     state.workspace_access.deinit(state.alloc);
     state.workspace_access = binding.access;
     binding.access = .{};

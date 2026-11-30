@@ -302,11 +302,6 @@ fn nextImageIdForResume(alloc: Allocator, history: []const types.HistoryTurn) !u
     return (try image_attachments.calculate_next_image_id(restored_catalog)).next_id;
 }
 
-pub const HistoryAppendOutcome = enum {
-    uncommitted,
-    committed,
-};
-
 const UpgradeNotice = struct {
     version: []const u8,
     channel: update_target.Channel,
@@ -713,22 +708,29 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// The v2 store's notice that converting a v1 session is slow, as a
-        /// dim line (D61).
+        /// dim line (D61), or what it left out. It names files of the v1
+        /// folder, which is outside text (R4.6).
         fn conversionNotice(context: ?*anyopaque, text: []const u8) void {
             if (comptime !@hasDecl(App, "writeDomainNotice")) return;
             const app: *App = @ptrCast(@alignCast(context.?));
-            app.writeDomainNotice(.{ .topic = "session", .tone = .information, .body = text }, true) catch |err|
+            const safe = text_utils.dupeTerminalSafeText(app.alloc, text) catch |err| {
+                debug_trace.logf("convert", "action=NoticeDropped err={s}", .{@errorName(err)});
+                return;
+            };
+            defer app.alloc.free(safe);
+            app.writeDomainNotice(.{ .topic = "session", .tone = .information, .body = safe }, true) catch |err|
                 debug_trace.logf("convert", "action=NoticeDropped err={s}", .{@errorName(err)});
         }
 
         /// The reason a v1 session the startup resume refused with `err`
         /// can't be converted (D61), for the launch's exit message, or null.
+        /// It names a file of the v1 folder, so it is terminal-safe (R4.6).
         /// Caller owns it.
         pub fn conversionRefusal(agent: *AppAgent, alloc: Allocator, err: anyerror) ?[]u8 {
             if (err != error.InvalidSessionFormat) return null;
             const store = agent.session_persistence.v2_store orelse return null;
             const problem = store.conversionProblem() orelse return null;
-            return alloc.dupe(u8, problem) catch null;
+            return text_utils.dupeTerminalSafeText(alloc, problem) catch null;
         }
 
         /// Says in a notice why a session v1 holds can't be converted (D61),
@@ -738,7 +740,8 @@ pub fn Runtime(comptime App: type) type {
             if (err != error.InvalidSessionFormat) return;
             const problem = store.conversionProblem() orelse return;
             var buffer: [640]u8 = undefined;
-            const body = std.mem.print(&buffer, "This session can't be converted (InvalidSessionFormat): {s}", .{problem}) catch problem;
+            // It names a file of the v1 folder, which is outside text (R4.6).
+            const body = std.mem.print(&buffer, "This session can't be converted (InvalidSessionFormat): {f}", .{text_utils.terminalSafeText(problem)}) catch "This session can't be converted (InvalidSessionFormat).";
             app.writeDomainNotice(.{ .topic = "session", .tone = .@"error", .body = body }, true) catch |write_err|
                 debug_trace.logf("convert", "action=NoticeDropped err={s}", .{@errorName(write_err)});
         }
@@ -1510,7 +1513,8 @@ pub fn Runtime(comptime App: type) type {
             const v2_target: session_adapter.Target = switch (target) {
                 .pick => return openSessionPicker(app, agent),
                 .last => .last,
-                // The manager records the session each host last opened.
+                // The manager records the session each host last worked in
+                // (D104).
                 .remembered => .last_opened,
                 .id => |session_id| .{ .id = session_id },
                 // The launch turns a folder into its ID before the app starts.
@@ -1731,7 +1735,10 @@ pub fn Runtime(comptime App: type) type {
             const selected_id = picker.selectedId() orelse return false;
             const v2_store = agent.session_persistence.v2_store orelse return false;
             const open = &agent.session_persistence.session_picker_open;
-            if (open.openingId() != null) return true;
+            if (open.openingId() != null) {
+                debug_trace.logf("session", "event=picker_open_ignored reason=open_in_flight session={s}", .{selected_id});
+                return true;
+            }
             picker.selection_failure = null;
             const request = try session_persistence.SessionPickerOpen.Request.init(selected_id, app.workspace_root);
             _ = try open.enter(v2_store, request);
@@ -1740,7 +1747,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// The session the picker shows as opening, for its row.
-        pub fn openingSessionId(agent: *const AppAgent) ?[]const u8 {
+        fn openingSessionId(agent: *const AppAgent) ?[]const u8 {
             return agent.session_persistence.session_picker_open.openingId();
         }
 
@@ -1814,21 +1821,40 @@ pub fn Runtime(comptime App: type) type {
             finishPickerOpen(app, agent);
         }
 
-        /// The row says why the open failed, or, once the install closed
-        /// the picker, a notice does.
+        /// The row says why the open failed while it is still the selected
+        /// row. Once the selection moved, a notice that names the session
+        /// says it; once the install closed the picker, a notice does too.
         fn reportPickerOpenFailure(app: *App, agent: *AppAgent, task: *const session_persistence.SessionPickerOpen.Task, err: anyerror) void {
             debug_trace.logf("session", "event=picker_open_failed stage={s} session={s} err={s}", .{ @tagName(task.stage), task.request.session_id, @errorName(err) });
             noteConversionProblem(app, task.store, err);
             const picker = &agent.session_persistence.session_picker;
-            if (picker.active) {
-                picker.selection_failure = session_catalog.classifyResumeFailure(err);
-            } else if (comptime @hasDecl(App, "writeDomainNotice")) {
-                app.writeDomainNotice(.{
-                    .topic = "session",
-                    .tone = .@"error",
-                    .body = config_runtime.sessionConnectionNotice(err) orelse "Unable to resume selected session.",
-                }, true) catch |write_err| debug_trace.logf("session", "event=picker_open_notice_dropped err={s}", .{@errorName(write_err)});
+            const failure = session_catalog.classifyResumeFailure(err);
+            const still_selected = if (picker.selectedId()) |selected| std.mem.eql(u8, selected, task.request.session_id) else false;
+            if (still_selected) {
+                picker.selection_failure = failure;
+                return;
             }
+            if (comptime !@hasDecl(App, "writeDomainNotice")) return;
+            const moved: ?[]u8 = if (picker.active) movedSelectionFailureNotice(app.alloc, picker, task.request.session_id, failure) catch null else null;
+            defer if (moved) |text| app.alloc.free(text);
+            const body = if (picker.active)
+                moved orelse session_catalog.resumeFailureText(failure)
+            else
+                config_runtime.sessionConnectionNotice(err) orelse "Unable to resume selected session.";
+            app.writeDomainNotice(.{ .topic = "session", .tone = .@"error", .body = body }, true) catch |write_err|
+                debug_trace.logf("session", "event=picker_open_notice_dropped err={s}", .{@errorName(write_err)});
+        }
+
+        /// The failure of an open whose row is no longer selected, naming
+        /// the session by its title while the picker lists it. Caller owns it.
+        fn movedSelectionFailureNotice(alloc: Allocator, picker: *const session_persistence.SessionPicker, session_id: []const u8, failure: session_catalog.ResumeFailure) ![]u8 {
+            const title = for (picker.summaries.items) |summary| {
+                if (std.mem.eql(u8, summary.id, session_id)) break session_catalog.displayTitle(summary);
+            } else session_id;
+            // A saved title is outside text (R4.6).
+            const safe_title = try text_utils.dupeTerminalSafeText(alloc, title);
+            defer alloc.free(safe_title);
+            return alloc.print("{s}: {s}", .{ safe_title, session_catalog.resumeFailureText(failure) });
         }
 
         /// The picker's replay of the opening session's newest cycle into a
@@ -1905,6 +1931,11 @@ pub fn Runtime(comptime App: type) type {
             const slice_started_ns = io_mod.nanoTimestamp();
             if (!replay.notice_written) {
                 try writeResumeNotice(app, &sink, &replay.display, .session);
+                // What the conversion said goes out with the install, in
+                // the one history write: a notice appended after it would
+                // write a large session's history again.
+                for (task.notices.items) |text| try sink.appendNotice(.{ .topic = "session", .tone = .information, .body = text });
+                task.clearNotices();
                 replay.notice_written = true;
             }
             const turns = task.cycle.items;
@@ -1981,6 +2012,10 @@ pub fn Runtime(comptime App: type) type {
             try app.finishLiveSessionResume();
             try noteStoppedSubagentTasks(app, agent);
             try noteKeptQueuedPrompts(app, agent);
+            // What the conversion said shows in the session it opened, never
+            // the one open before (`SessionOpen.tla` OldKeptUntilInstall). A
+            // replay into a detached transcript has written it already.
+            task.showNotices(.{ .context = app, .emit = conversionNotice });
             startPendingResume(app, agent);
             if (startup_pick) {
                 if (comptime @hasDecl(App, "restoreStartupPickerGroup")) app.restoreStartupPickerGroup();
@@ -3115,7 +3150,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn appendHistoryTurn(app: *App, agent: *AppAgent, turn: types.HistoryTurn) !void {
-            _ = try appendHistoryTurnWithPendingPresentation(app, agent, turn, .strict, null, 0);
+            _ = try appendHistoryTurnWithPendingPresentation(app, agent, turn, .strict, null, 0, false);
         }
 
         /// Tells the agent's worker that a finished turn is committed, or
@@ -3150,64 +3185,75 @@ pub fn Runtime(comptime App: type) type {
             agent: *AppAgent,
             finished: types.FinishedPrompt,
         ) !void {
+            _ = try appendFinishedPromptWithNoticeMode(app, agent, finished, false);
+        }
+
+        pub fn appendFinishedPromptDeferringNotice(
+            app: *App,
+            agent: *AppAgent,
+            finished: types.FinishedPrompt,
+        ) !?anyerror {
+            return appendFinishedPromptWithNoticeMode(app, agent, finished, true);
+        }
+
+        fn appendFinishedPromptWithNoticeMode(
+            app: *App,
+            agent: *AppAgent,
+            finished: types.FinishedPrompt,
+            defer_save_notice: bool,
+        ) !?anyerror {
             var committed: ?types.HistoryTurn = null;
             defer acknowledgeFinishCommitted(agent, committed, finished.snapshot_file_ownership);
             var turn = finished.turn;
             if (finished.summary) |summary| {
                 types.setHistoryTurnSummary(&turn, summary);
             }
-            if (try appendHistoryTurnWithPendingPresentation(
+            const save_failure = try appendHistoryTurnWithPendingPresentation(
                 app,
                 agent,
                 turn,
                 .finished_prompt,
                 finished.snapshot_file_ownership,
                 finished.capture_turn,
-            ) == .committed) committed = turn;
+                defer_save_notice,
+            );
+            committed = turn;
             if (comptime agents.hasAgentField(App, "child_run")) {
                 @import("app_agents_runtime.zig").Runtime(App).commitChildTurn(app, agent, finished);
             }
+            return save_failure;
         }
 
-        pub fn appendHistoryTurnForVisualEpoch(
-            app: *App,
-            agent: *AppAgent,
-            turn: types.HistoryTurn,
-        ) !HistoryAppendOutcome {
-            return appendHistoryTurnWithPendingPresentation(
-                app,
-                agent,
-                turn,
-                .visual_epoch,
-                null,
-                0,
-            );
-        }
-
-        pub fn appendFinishedPromptForVisualEpoch(
-            app: *App,
-            agent: *AppAgent,
-            finished: types.FinishedPrompt,
-        ) !HistoryAppendOutcome {
-            const outcome = try appendHistoryTurnWithPendingPresentation(
-                app,
-                agent,
-                finished.turn,
-                .visual_epoch,
-                finished.snapshot_file_ownership,
-                finished.capture_turn,
-            );
-            // An uncommitted turn stays with the pacer, which commits it later
-            // through `appendFinishedPrompt`.
-            if (outcome == .committed) {
-                acknowledgeFinishCommitted(agent, finished.turn, finished.snapshot_file_ownership);
+        pub fn writeSaveFailureNotice(app: *App, failure: anyerror) !void {
+            if (comptime @hasDecl(App, "writeDomainNotice")) {
+                var plain_buf: [96]u8 = undefined;
+                const body = try app.alloc.print(
+                    "Couldn't save this turn: {s}. It may be missing when you reopen this session.",
+                    .{types.plainErrorText(@errorName(failure), &plain_buf)},
+                );
+                defer app.alloc.free(body);
+                app.writeDomainNotice(.{ .topic = "session", .tone = .@"error", .body = body }, true) catch |err| {
+                    debug_trace.logf(
+                        "session",
+                        "save failure notice dropped kind=semantic_notice size=1 reason=write_failed err={s} save_err={s}",
+                        .{ @errorName(err), @errorName(failure) },
+                    );
+                };
             }
-            return outcome;
+        }
+
+        pub fn writeDroppedSaveFailureNotice(app: *App, failure: anyerror, reason: []const u8) void {
+            writeSaveFailureNotice(app, failure) catch |err| {
+                debug_trace.logf(
+                    "session",
+                    "save failure notice dropped kind=semantic_notice size=1 reason={s} err={s} save_err={s}",
+                    .{ reason, @errorName(err), @errorName(failure) },
+                );
+            };
         }
 
         const AppendHistoryMode = enum {
             strict,
-            visual_epoch,
             /// A rendered, user-visible finished turn. A validation or commit
             /// failure must not take the session down: commit in memory, warn,
             /// and keep the process alive.
@@ -3223,21 +3269,22 @@ pub fn Runtime(comptime App: type) type {
             /// The turn's workspace capture token from its finished prompt
             /// (`types.FinishedPrompt.capture_turn`); 0 commits no captures.
             capture_turn: u64,
-        ) !HistoryAppendOutcome {
+            defer_save_notice: bool,
+        ) !?anyerror {
             if (comptime !agents.hasAgentField(App, "session_persistence")) {
-                return appendHistoryTurnWithOutcome(app, agent, turn, mode, snapshot_file_ownership, capture_turn);
+                return appendHistoryTurnWithOutcome(app, agent, turn, mode, snapshot_file_ownership, capture_turn, defer_save_notice);
             }
             const interrupted = switch (turn) {
                 .interrupted => |entry| entry,
-                else => return appendHistoryTurnWithOutcome(app, agent, turn, mode, snapshot_file_ownership, capture_turn),
+                else => return appendHistoryTurnWithOutcome(app, agent, turn, mode, snapshot_file_ownership, capture_turn, defer_save_notice),
             };
             var pending = agent.session_persistence.pending_cancelled_command orelse {
-                return appendHistoryTurnWithOutcome(app, agent, turn, mode, snapshot_file_ownership, capture_turn);
+                return appendHistoryTurnWithOutcome(app, agent, turn, mode, snapshot_file_ownership, capture_turn, defer_save_notice);
             };
             agent.session_persistence.pending_cancelled_command = null;
             const call = interrupted.tool_call orelse {
                 pending.discard(app.alloc);
-                return appendHistoryTurnWithOutcome(app, agent, turn, mode, snapshot_file_ownership, capture_turn);
+                return appendHistoryTurnWithOutcome(app, agent, turn, mode, snapshot_file_ownership, capture_turn, defer_save_notice);
             };
             const is_command = try captured_command.isToolCall(
                 app.alloc,
@@ -3248,7 +3295,7 @@ pub fn Runtime(comptime App: type) type {
                 !std.mem.eql(u8, call.id, pending.lifecycle_id.call_id))
             {
                 pending.discard(app.alloc);
-                return appendHistoryTurnWithOutcome(app, agent, turn, mode, snapshot_file_ownership, capture_turn);
+                return appendHistoryTurnWithOutcome(app, agent, turn, mode, snapshot_file_ownership, capture_turn, defer_save_notice);
             }
             defer pending.discard(app.alloc);
 
@@ -3267,6 +3314,7 @@ pub fn Runtime(comptime App: type) type {
                     mode,
                     snapshot_file_ownership,
                     capture_turn,
+                    defer_save_notice,
                 );
             }
 
@@ -3275,7 +3323,7 @@ pub fn Runtime(comptime App: type) type {
                 .command_artifact_handle = pending.command_artifact_handle,
             };
             const enriched: types.HistoryTurn = .{ .interrupted = enriched_interrupted };
-            return appendHistoryTurnWithOutcome(app, agent, enriched, mode, snapshot_file_ownership, capture_turn);
+            return appendHistoryTurnWithOutcome(app, agent, enriched, mode, snapshot_file_ownership, capture_turn, defer_save_notice);
         }
 
         fn ensurePendingCancelledCommand(
@@ -3340,18 +3388,12 @@ pub fn Runtime(comptime App: type) type {
             mode: AppendHistoryMode,
             snapshot_file_ownership: ?types.SnapshotFileOwnership,
             capture_turn: u64,
-        ) !HistoryAppendOutcome {
-            var prepared = (if (comptime @hasDecl(@TypeOf(agent.session), "prepareHistoryEntry"))
+            defer_save_notice: bool,
+        ) !?anyerror {
+            var prepared = try (if (comptime @hasDecl(@TypeOf(agent.session), "prepareHistoryEntry"))
                 agent.session.prepareHistoryEntry(app.alloc, turn)
             else
-                types.dupeHistoryTurn(app.alloc, turn)) catch |err| {
-                return switch (mode) {
-                    // In-memory preparation failure (out of memory) cannot be
-                    // degraded: the in-memory commit needs the prepared copy.
-                    .strict, .finished_prompt => err,
-                    .visual_epoch => .uncommitted,
-                };
-            };
+                types.dupeHistoryTurn(app.alloc, turn));
             var prepared_owned = true;
             defer if (prepared_owned) types.freeHistoryTurn(app.alloc, prepared);
             if (comptime !agents.hasAgentField(App, "session_persistence")) {
@@ -3364,7 +3406,7 @@ pub fn Runtime(comptime App: type) type {
                 if (snapshot_file_ownership) |ownership| ownership.transfer();
                 ensureCachedSessionTitle(app, agent) catch {};
                 commitJsHostSnapshot(app, agent, "history_turn", .clear);
-                return .committed;
+                return null;
             }
             // The turn's end capture was taken on its worker as the turn
             // finished (`endWorkspaceCapture`); this commit, which may run on
@@ -3372,7 +3414,7 @@ pub fn Runtime(comptime App: type) type {
             agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
             if (agent.session_persistence.v2) |v2| {
                 defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
-                if (try commitV2HistoryTurn(app, agent, v2, &prepared, mode, capture_turn)) |outcome| return outcome;
+                const save_failure = try commitV2HistoryTurn(app, agent, v2, &prepared, mode, capture_turn, defer_save_notice);
                 if (comptime @hasDecl(@TypeOf(agent.session), "commitPreparedHistoryEntry")) {
                     agent.session.commitPreparedHistoryEntry(app.alloc, prepared);
                     prepared_owned = false;
@@ -3381,7 +3423,7 @@ pub fn Runtime(comptime App: type) type {
                 }
                 if (snapshot_file_ownership) |ownership| ownership.transfer();
                 ensureCachedSessionTitle(app, agent) catch {};
-                return .committed;
+                return save_failure;
             }
             agent.session_persistence.write_mutex.unlock(io_mod.getIo());
             if (comptime @hasDecl(@TypeOf(agent.session), "commitPreparedHistoryEntry")) {
@@ -3393,12 +3435,12 @@ pub fn Runtime(comptime App: type) type {
             if (snapshot_file_ownership) |ownership| ownership.transfer();
             ensureCachedSessionTitle(app, agent) catch {};
             commitJsHostSnapshot(app, agent, "history_turn", .clear);
-            return .committed;
+            return null;
         }
 
-        /// Saves a finished turn to v2 with v1's failure modes. Null means the
-        /// caller commits the turn in memory: it was saved, or its failure
-        /// was recorded and shown.
+        /// Saves a finished turn to v2 with v1's failure modes. Returning
+        /// cleanly means the caller commits the turn in memory: it was saved,
+        /// or its failure was recorded and shown.
         fn commitV2HistoryTurn(
             app: *App,
             agent: *AppAgent,
@@ -3406,7 +3448,8 @@ pub fn Runtime(comptime App: type) type {
             prepared: *types.HistoryTurn,
             mode: AppendHistoryMode,
             capture_turn: u64,
-        ) !?HistoryAppendOutcome {
+            defer_save_notice: bool,
+        ) !?anyerror {
             const failure: anyerror = saved: {
                 v2.prepareTurn(prepared) catch |err| break :saved err;
                 const captures = &agent.session_persistence.turn_capture;
@@ -3428,22 +3471,12 @@ pub fn Runtime(comptime App: type) type {
             };
             switch (mode) {
                 .strict => return failure,
-                .visual_epoch => {
-                    debug_trace.logf("session", "visual epoch history not committed err={s}", .{@errorName(failure)});
-                    return .uncommitted;
-                },
                 .finished_prompt => {
                     recordShutdownFailure(agent, failure);
-                    if (comptime @hasDecl(App, "writeDomainNotice")) {
-                        var plain_buf: [96]u8 = undefined;
-                        const body = try app.alloc.print(
-                            "Couldn't save this turn: {s}. It may be missing when you reopen this session.",
-                            .{types.plainErrorText(@errorName(failure), &plain_buf)},
-                        );
-                        defer app.alloc.free(body);
-                        app.writeDomainNotice(.{ .topic = "session", .tone = .@"error", .body = body }, true) catch {};
+                    if (!defer_save_notice) {
+                        try writeSaveFailureNotice(app, failure);
                     }
-                    return null;
+                    return @as(?anyerror, failure);
                 },
             }
         }
@@ -4165,6 +4198,10 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn finalizePersistence(app: *App, agent: *AppAgent) void {
+            // The picker's open ends before the screen it serves goes, which
+            // `App.deinit` frees next (`tests/tla/session_picker/SessionOpen.tla`
+            // ShellOutlivesWorker).
+            agent.session_persistence.session_picker_open.deinit();
             closeWritableSession(app, agent);
         }
 
@@ -4176,6 +4213,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn finalizePersistenceWithResumeHandoff(app: *App, agent: *AppAgent) ?ResumeHandoff {
+            endHookedSession(app, agent);
             return closeWritableSessionWithResumeHandoff(app, agent);
         }
 
@@ -4200,11 +4238,16 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn suspendToJobControl(app: *App, footer_rows: u16) !void {
+            const paste_events_enabled = if (comptime @hasField(App, "terminal_input_runtime"))
+                app.terminal_input_runtime.paste_events_enabled
+            else
+                true;
             return app_lifecycle.suspendToJobControl(
                 &app.terminal,
                 &app.shell,
                 &app.metrics,
                 footer_rows,
+                paste_events_enabled,
             );
         }
 
@@ -4473,7 +4516,6 @@ pub fn Runtime(comptime App: type) type {
                     defer mem_utils.deinit_arena(scratch_state);
                     const scratch = scratch_state.allocator();
                     const label = tooling_presentation.terminalSessionCompletedActionLabel(
-                        scratch,
                         self.app.toolRegistry(agents.screenAgentOf(self.app)),
                         call,
                     ) catch |err| {
@@ -5229,11 +5271,16 @@ pub fn Runtime(comptime App: type) type {
             notice: ResumeNotice,
         ) !void {
             switch (notice) {
-                .session => try sink.appendNotice(.{
-                    .topic = "session resumed",
-                    .tone = .neutral,
-                    .body = display.title,
-                }),
+                .session => {
+                    // A saved title is outside text (R4.6).
+                    const title = try text_utils.dupeTerminalSafeText(app.alloc, display.title);
+                    defer app.alloc.free(title);
+                    try sink.appendNotice(.{
+                        .topic = "session resumed",
+                        .tone = .neutral,
+                        .body = title,
+                    });
+                },
                 .upgrade => |upgrade| {
                     var body: std.Io.Writer.Allocating = .init(app.alloc);
                     defer body.deinit();
@@ -5247,10 +5294,12 @@ pub fn Runtime(comptime App: type) type {
                     });
                 },
                 .fork => |source_id| {
+                    const title = try text_utils.dupeTerminalSafeText(app.alloc, display.title);
+                    defer app.alloc.free(title);
                     try sink.appendNotice(.{
                         .topic = "session forked",
                         .tone = .neutral,
-                        .body = display.title,
+                        .body = title,
                     });
                     // Plain lines, and the command alone on its own, so
                     // selecting that line copies only the command. The blank
@@ -6359,7 +6408,20 @@ pub fn Runtime(comptime App: type) type {
             try sink.appendAssistantText("\n");
         }
 
+        /// Ends the writable session in the user's hooks runtime before it closes. Every close goes through
+        /// this or `finalizePersistenceWithResumeHandoff`, so each session ends once.
+        fn endHookedSession(app: *App, agent: *AppAgent) void {
+            if (comptime !host_target.is_wasm and @hasField(App, "user_hooks")) {
+                if (agent.session_persistence.v2) |v2| {
+                    // A close while fx exits reports exit; any other close reports other.
+                    const exiting = if (comptime @hasField(App, "should_exit")) app.should_exit else false;
+                    if (app.user_hooks) |*rt| rt.endSession(v2.id(), if (exiting) "exit" else "other");
+                }
+            }
+        }
+
         fn closeWritableSession(app: *App, agent: *AppAgent) void {
+            endHookedSession(app, agent);
             agent.session_persistence.resume_handoff_intent = .none;
             _ = closeWritableSessionWithResumeHandoff(app, agent);
         }
@@ -7113,6 +7175,9 @@ test "session transition retires queued and running compaction only after worker
         } = .{},
         pacer: struct {
             pub fn clear(_: *@This(), _: Allocator) void {}
+            pub fn takeDeferredSaveFailure(_: *@This()) ?anyerror {
+                return null;
+            }
         } = .{},
 
         pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
@@ -7416,8 +7481,8 @@ const TestApp = struct {
         return builtin_tools.advertisement_set.registry;
     }
 
-    fn historicalToolActivityKind(self: *TestApp, _: anytype, call: types.ToolCall) types.ToolActivityKind {
-        return tool_dispatch.toolActivityKindForCall(self.alloc, builtin_tools.advertisement_set.registry, call);
+    fn historicalToolActivityKind(_: *TestApp, _: anytype, call: types.ToolCall) types.ToolActivityKind {
+        return tool_dispatch.toolActivityKindForCall(builtin_tools.advertisement_set.registry, call);
     }
 
     pub fn snapshotMcpToolNames(self: *TestApp, alloc: Allocator) ![][]u8 {
@@ -11021,6 +11086,182 @@ test "Esc while a picked session opens keeps the open session, frees the pick, a
     try std.testing.expect(!picker.active);
 }
 
+test "a failed open shows on its row while that row is selected, and in a notice once the selection moved" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    const history = [_]types.HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("saved prompt") },
+        .assistant = @constCast("saved response"),
+    } }};
+    for (0..2) |_| alloc.free(try writeSessionFixture(&app, &history));
+    try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
+    try Runtime(TestApp).openSessionPicker(&app, (&app).agent());
+    try waitForSessionPickerLoad(&app);
+    const picker = &app.agent().session_persistence.session_picker;
+
+    // Another holder has the selected session open, so opening it fails.
+    const busy_id = try alloc.dupe(u8, picker.selectedId().?);
+    defer alloc.free(busy_id);
+    const store = app.agent().session_persistence.v2_store.?;
+    const holder = try session_adapter.Session.resumeSessionWithoutWaiting(std.heap.c_allocator, store, .{ .id = busy_id }, paths.workspace, .app);
+    defer holder.close();
+
+    try std.testing.expect(try Runtime(TestApp).resumeSelectedSession(&app, (&app).agent()));
+    try std.testing.expect(picker.moveVisibleItems(1, 5));
+    const notices_before = app.notices.items.len;
+    try waitForSessionPickerOpen(&app);
+    try std.testing.expect(picker.active);
+    // The selected row is another session, which did not fail.
+    try std.testing.expectEqual(@as(?session_catalog.ResumeFailure, null), picker.selection_failure);
+    try std.testing.expectEqual(notices_before + 1, app.notices.items.len);
+    try std.testing.expect(std.mem.find(u8, app.notices.items[notices_before], "This session is open in another fx") != null);
+
+    try std.testing.expect(picker.moveVisibleItems(-1, 5));
+    try std.testing.expect(try Runtime(TestApp).resumeSelectedSession(&app, (&app).agent()));
+    try waitForSessionPickerOpen(&app);
+    try std.testing.expectEqual(session_catalog.ResumeFailure.open_elsewhere, picker.selection_failure.?);
+    try std.testing.expectEqual(notices_before + 1, app.notices.items.len);
+}
+
+test "a failure notice that names a moved-from session shows its saved title as terminal-safe text" {
+    const alloc = std.testing.allocator;
+    var picker: SessionPicker = .{ .active = true, .load_state = .ready };
+    defer picker.deinit(alloc);
+    var summary = session_store.SessionSummary{
+        .id = try alloc.dupe(u8, "titled"),
+        .title = try alloc.dupe(u8, "\x1b]999;owned\x07\x1b[31mInjectedTitle \u{1f469}\u{200d}\u{1f4bb}"),
+        .created_at_ms = 0,
+        .updated_at_ms = 0,
+        .conversation_language = session_runtime.ConversationLanguage.literal("en"),
+        .history_len = 1,
+    };
+    defer summary.deinit(alloc);
+    try picker.appendSummary(alloc, &summary);
+
+    const body = try Runtime(TestApp).movedSelectionFailureNotice(alloc, &picker, "titled", .open_elsewhere);
+    defer alloc.free(body);
+    try std.testing.expect(std.mem.findScalar(u8, body, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, body, 0x07) == null);
+    // A joined emoji keeps its joiner.
+    try std.testing.expect(std.mem.find(u8, body, "InjectedTitle \u{1f469}\u{200d}\u{1f4bb}: This session is open in another fx") != null);
+}
+
+test "a conversion's notices, problem, and exit reason show v1 file names as terminal-safe text" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    const store = app.agent().session_persistence.v2_store.?;
+
+    const before = app.notices.items.len;
+    store.notice.?.emit(store.notice.?.context, "This session was converted without terminal/bad\x1b[31m\x1b]999;owned\x07link \u{1f469}\u{200d}\u{1f4bb} because it is not a file or folder.");
+    try std.testing.expectEqual(error.InvalidSessionFormat, store.problem.set("images/bad\x1b[31mimg.png can't be read (DurablePathUnsafe)", .{}));
+    Runtime(TestApp).noteConversionProblem(&app, store, error.InvalidSessionFormat);
+    try std.testing.expectEqual(before + 2, app.notices.items.len);
+    for (app.notices.items[before..]) |notice| {
+        try std.testing.expect(std.mem.findScalar(u8, notice, 0x1b) == null);
+        try std.testing.expect(std.mem.findScalar(u8, notice, 0x07) == null);
+    }
+    try std.testing.expect(std.mem.find(u8, app.notices.items[before], "terminal/bad\\x1b[31m\\x1b]999;owned\\x07link \u{1f469}\u{200d}\u{1f4bb}") != null);
+    try std.testing.expect(std.mem.find(u8, app.notices.items[before + 1], "images/bad\\x1b[31mimg.png can't be read") != null);
+
+    const refusal = Runtime(TestApp).conversionRefusal(app.agent(), alloc, error.InvalidSessionFormat).?;
+    defer alloc.free(refusal);
+    try std.testing.expectEqualStrings("images/bad\\x1b[31mimg.png can't be read (DurablePathUnsafe)", refusal);
+}
+
+test "the resume and fork lines show a saved title as terminal-safe text" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+
+    const Sink = struct {
+        bodies: std.ArrayList(u8) = .empty,
+
+        pub fn appendNotice(self: *@This(), notice: types.SemanticNotice) !void {
+            try self.bodies.appendSlice(std.testing.allocator, notice.body);
+            try self.bodies.append(std.testing.allocator, '\n');
+        }
+
+        pub fn appendRaw(_: *@This(), _: []const u8) !void {}
+    };
+    var sink: Sink = .{};
+    defer sink.bodies.deinit(alloc);
+    const display: session_display_metadata.DisplayMetadata = .{ .present = true, .title = @constCast("\x1b]0;owned\x07\x1b[31mInjectedTitle") };
+    try Runtime(TestApp).writeResumeNotice(&app, &sink, &display, .session);
+    try Runtime(TestApp).writeResumeNotice(&app, &sink, &display, .{ .fork = "source" });
+    try std.testing.expect(std.mem.findScalar(u8, sink.bodies.items, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, sink.bodies.items, 0x07) == null);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, sink.bodies.items, "InjectedTitle"));
+}
+
+test "the app's teardown ends the picker's open before the screen the open serves goes" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    const history = [_]types.HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("saved prompt") },
+        .assistant = @constCast("saved response"),
+    } }};
+    alloc.free(try writeSessionFixture(&app, &history));
+    try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
+    try Runtime(TestApp).openSessionPicker(&app, (&app).agent());
+    try waitForSessionPickerLoad(&app);
+
+    try std.testing.expect(try Runtime(TestApp).resumeSelectedSession(&app, (&app).agent()));
+    // `App.deinit` frees the screen right after this, and only later the
+    // rest of the persistence (`tests/tla/session_picker/SessionOpen.tla`
+    // ShellOutlivesWorker).
+    Runtime(TestApp).finalizePersistence(&app, (&app).agent());
+    try std.testing.expect(!app.agent().session_persistence.session_picker_open.busy());
+}
+
 test "resumeRequestedSession replays persisted model Markdown without parsing generated summaries" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -12139,29 +12380,6 @@ test "appendFinishedPrompt acknowledges a turn it could not commit without the t
     try std.testing.expectEqual(@as(usize, 1), worker.acknowledgements_without_turn);
 }
 
-test "a visual epoch commit acknowledges with its turn, and one that did not commit acknowledges nothing" {
-    const alloc = testing_allocator.no_resize;
-    var app = try TestApp.init(alloc, "/tmp/workspace");
-    defer app.deinit();
-    const finished: types.FinishedPrompt = .{ .turn = .{ .assistant = .{
-        .user = .{ .text = @constCast("inspect") },
-        .assistant = @constCast("done"),
-    } } };
-
-    try std.testing.expectEqual(HistoryAppendOutcome.committed, try Runtime(TestApp).appendFinishedPromptForVisualEpoch(&app, (&app).agent(), finished));
-    const worker = &app.agent().worker;
-    try std.testing.expectEqual(@as(usize, 1), worker.acknowledgements_with_turn);
-    try std.testing.expectEqualStrings("done", worker.acknowledged_answer.?);
-
-    // The pacer keeps a turn that did not commit, and commits it later.
-    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
-    app.alloc = failing.allocator();
-    defer app.alloc = alloc;
-    try std.testing.expectEqual(HistoryAppendOutcome.uncommitted, try Runtime(TestApp).appendFinishedPromptForVisualEpoch(&app, (&app).agent(), finished));
-    try std.testing.expectEqual(@as(usize, 1), worker.acknowledgements_with_turn);
-    try std.testing.expectEqual(@as(usize, 0), worker.acknowledgements_without_turn);
-}
-
 test "appendFinishedPrompt does not transfer snapshot ownership when history insertion fails" {
     const alloc = testing_allocator.no_resize;
     var app = try TestApp.init(alloc, "/tmp/workspace");
@@ -12370,25 +12588,6 @@ test "an app agent's captures stop for its cancel, not for a steer that interrup
     worker.requestInteractiveCancel();
     try std.testing.expect(flag.load(.seq_cst));
     worker.finishProcessing();
-}
-
-test "visual epoch history append reports committed without persistence" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(workspace);
-
-    var app = try TestApp.init(alloc, workspace);
-    defer app.deinit();
-    const turn = try session_runtime.makeAssistantTurn(alloc, "question", "answer");
-    defer session_runtime.freeHistoryTurn(alloc, turn);
-
-    try std.testing.expectEqual(
-        HistoryAppendOutcome.committed,
-        try Runtime(TestApp).appendHistoryTurnForVisualEpoch(&app, (&app).agent(), turn),
-    );
-    try std.testing.expectEqual(@as(usize, 1), app.agent().session.historyLen());
 }
 
 test "appendHistoryTurn preserves canonical turns above the context limit" {
@@ -13877,20 +14076,23 @@ test "a live session switch drops the finishes it holds, so a later report is no
     const worker = &app.agent().worker;
     worker.enableCommitGate();
 
-    // Turn A's finish is in the pacer, and turn B's finish is still queued.
+    // Turn A's finish was committed and acknowledged at drain while its
+    // presentation stayed in the pacer; turn B's finish is still queued.
     const turn: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("prompt") }, .assistant = @constCast("answer") } };
     try worker.pushEvent(alloc, .{ .finish_prompt = .{ .turn = turn } });
     var taken = worker.takeEvents();
     for (taken.items) |event| worker_runtime.freeWorkerEvent(alloc, event);
     taken.deinit(alloc);
+    worker.acknowledgeFinishCommitted();
     try app.pacer.enqueue(app.alloc, "still showing");
-    try std.testing.expect(try app.pacer.deferFinish(app.alloc, .{ .turn = turn }));
+    try std.testing.expect(app.pacer.deferFinish(@import("../../ui/assistant/pacer.zig").DeferredPresentation.fromFinishedPrompt(.{ .turn = turn })));
     try worker.pushEvent(alloc, .{ .finish_prompt = .{ .turn = turn } });
-    try std.testing.expectEqual(@as(u32, 2), worker.unacknowledged_finishes);
+    try std.testing.expectEqual(@as(u32, 1), worker.unacknowledged_finishes);
 
-    // The switch cancels (and clears the pacer), then drops the queued events.
+    // The switch cancels and clears the pacer's presentation without touching the
+    // commit gate, then drops only the queued events.
     Runtime(App).beginLiveSessionCancellation(&app, (&app).agent());
-    try std.testing.expect(app.pacer.deferred_turn == null);
+    try std.testing.expect(app.pacer.deferred_presentation == null);
     try std.testing.expectEqual(@as(u32, 1), worker.unacknowledged_finishes);
     worker.discardEvents(alloc);
     try std.testing.expectEqual(@as(u32, 0), worker.unacknowledged_finishes);
@@ -14034,8 +14236,8 @@ const Eb03SwitchApp = struct {
     fn toolRegistry(_: *const Eb03SwitchApp, _: anytype) tool_dispatch.Registry {
         return builtin_tools.advertisement_set.registry;
     }
-    fn historicalToolActivityKind(self: *Eb03SwitchApp, _: anytype, call: types.ToolCall) types.ToolActivityKind {
-        return tool_dispatch.toolActivityKindForCall(self.alloc, builtin_tools.advertisement_set.registry, call);
+    fn historicalToolActivityKind(_: *Eb03SwitchApp, _: anytype, call: types.ToolCall) types.ToolActivityKind {
+        return tool_dispatch.toolActivityKindForCall(builtin_tools.advertisement_set.registry, call);
     }
 };
 

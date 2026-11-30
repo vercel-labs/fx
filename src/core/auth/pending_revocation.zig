@@ -287,7 +287,9 @@ const List = struct {
 /// earlier is skipped, and past `max_entries` the oldest are dropped.
 fn parse(alloc: Allocator, bytes: []const u8) !List {
     if (bytes.len > max_record_bytes) return error.InvalidKeptSignOuts;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch |err| switch (err) {
+    // The parse's arena holds the tokens, so every block it gives back is wiped.
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidKeptSignOuts,
     };
@@ -336,7 +338,10 @@ fn field(object: std.json.ObjectMap, name: []const u8, presence: enum { required
 /// The record's text. The caller owns it and releases it with
 /// `secret.zeroAndFree`.
 fn stringify(alloc: Allocator, list: List) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(alloc);
+    // Every block the writer outgrows holds the tokens written so far. Its
+    // result comes straight from `alloc`.
+    var wiping: secret.Wiping = .init(alloc);
+    var out: std.Io.Writer.Allocating = .init(wiping.allocator());
     errdefer out.deinit();
     try out.writer.print("{{\"version\":{d},\"entries\":[", .{schema_version});
     for (list.entries.items, 0..) |entry, index| {
@@ -539,7 +544,10 @@ const Mutation = struct {
         defer current.file.close(io_mod.getIo());
         const stat = current.stat;
         if (stat.kind != .file or stat.nlink != 1 or stat.permissions.toMode() & 0o077 != 0) return error.InsecureKeptSignOuts;
-        return try io_mod.readFileToEnd(alloc, &current.file, max_record_bytes + 1);
+        // The read buffer grows and shrinks around the tokens. Its result
+        // comes straight from `alloc`.
+        var wiping: secret.Wiping = .init(alloc);
+        return try io_mod.readFileToEnd(wiping.allocator(), &current.file, max_record_bytes + 1);
     }
 
     /// Writes `list`, or removes the record when it is empty.
@@ -1393,6 +1401,25 @@ test "the retry notice runs once and only when something is kept" {
     try keepAt(testing.allocator, place, .{ .refresh_token = "b" }, 1, null);
     _ = try retryAt(testing.allocator, place, 1, fake.revoker(), notice);
     try testing.expectEqual(@as(usize, 1), Counter.runs);
+}
+
+test "keeping and forgetting a sign-out gives back no block that still holds its tokens" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    // A short token, and one long enough to outgrow a buffer that grows.
+    var long: [1200]u8 = @splat('x');
+    @memcpy(long[0.."SECRET_MARK".len], "SECRET_MARK");
+    for ([_][]const u8{ "SECRET_MARK", &long }) |token| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        const alloc = scan.allocator();
+        const place = testPlace(&tmp, .fx_login);
+        // Keeping writes the record; forgetting reads and parses it back.
+        try keepAt(alloc, place, .{ .refresh_token = token, .access_token = token, .issuer = "https://vercel.com", .client_id = "cl_test" }, 1, null);
+        try forgetAt(alloc, place, token);
+        try expectKept(place, &.{});
+        try scan.expectWiped();
+    }
 }
 
 fn fuzzRecord(_: void, smith: *testing.Smith) !void {

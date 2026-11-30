@@ -5,6 +5,7 @@ import {
   buildEvalArgs,
   buildEvalProcessEnv,
   FX_BIN,
+  fxChildEnv,
   runEval,
   shouldLoadDotEnv,
 } from "./eval-helpers";
@@ -66,6 +67,16 @@ describe("eval helpers", () => {
     }
   });
 
+  test("fxChildEnv strips an inherited FX_DEBUG_REVIEW_RECORD and FX_DEBUG_RECORD", () => {
+    const env = fxChildEnv(
+      {},
+      { inherited: { FX_DEBUG_REVIEW_RECORD: "1", FX_DEBUG_RECORD: "1" } },
+    );
+
+    expect(env).not.toHaveProperty("FX_DEBUG_REVIEW_RECORD");
+    expect(env).not.toHaveProperty("FX_DEBUG_RECORD");
+  });
+
   test("passes the eval budget to fx --timeout in seconds", () => {
     const args = buildEvalArgs("hello", 150);
     const flag = args.indexOf("--timeout");
@@ -83,13 +94,20 @@ describe("eval helpers", () => {
         port: 0,
         idleTimeout: 0,
         fetch(req) {
-          if (new URL(req.url).pathname === "/coding-agent/v1/models") {
+          const { pathname } = new URL(req.url);
+          if (pathname === "/coding-agent/v1/models") {
             return Response.json({
               data: [{ id: "fake/model", type: "language", tags: ["tool-use"] }],
             });
           }
-          if (req.method === "POST") modelRequests += 1;
-          return new Promise<Response>(() => {});
+          if (pathname === "/coding-agent/v1/credits") {
+            return Response.json({ balance: "5.00", token_pass: null });
+          }
+          if (req.method === "POST") {
+            modelRequests += 1;
+            return new Promise<Response>(() => {});
+          }
+          return new Response("not found", { status: 404 });
         },
       });
       const overrides: Record<string, string> = {
