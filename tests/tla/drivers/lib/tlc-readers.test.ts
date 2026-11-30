@@ -4,9 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runTlc } from "../mcp_host/tlc";
 import { runChecks } from "../usage/model/model";
+import { resetTlcToolchainForTests, shellQuote } from "./tlc";
 
-const root = mkdtempSync(join(tmpdir(), "tlc-readers-"));
-const tlcOutput = join(root, "tlc-output.txt");
+// Made in beforeAll, not at load, so a filtered run that selects no test leaves nothing behind.
+let root = "";
+let tlcOutput = "";
+const envKeys = ["JAVA_HOME", "TLA2TOOLS_JAR"] as const;
+const savedEnv: Record<string, string | undefined> = {};
 const BARE_COMMA = ", states generated, , distinct states found, , states left on queue.";
 
 function summary(generated: string, distinct: string, queued: string): string {
@@ -14,12 +18,16 @@ function summary(generated: string, distinct: string, queued: string): string {
 }
 
 beforeAll(() => {
+  resetTlcToolchainForTests();
+  for (const key of envKeys) savedEnv[key] = process.env[key];
+  root = mkdtempSync(join(tmpdir(), "tlc-readers-"));
+  tlcOutput = join(root, "tlc-output.txt");
   const binDir = join(root, "java-home", "bin");
   mkdirSync(binDir, { recursive: true });
   const java = join(binDir, "java");
   writeFileSync(
     java,
-    `#!/bin/sh\nif [ "$1" = "-version" ]; then echo "openjdk version fake" >&2; exit 0; fi\ncat '${tlcOutput}'\n`,
+    `#!/bin/sh\nif [ "$1" = "-version" ]; then echo "openjdk version fake" >&2; exit 0; fi\ncat ${shellQuote(tlcOutput)}\n`,
   );
   chmodSync(java, 0o755);
   const jar = join(root, "tla2tools.jar");
@@ -29,7 +37,12 @@ beforeAll(() => {
 });
 
 afterAll(() => {
-  rmSync(root, { recursive: true, force: true });
+  for (const key of envKeys) {
+    if (savedEnv[key] === undefined) delete process.env[key];
+    else process.env[key] = savedEnv[key];
+  }
+  resetTlcToolchainForTests();
+  if (root !== "") rmSync(root, { recursive: true, force: true });
 });
 
 async function mcpHostCounts(label: string, output: string) {
