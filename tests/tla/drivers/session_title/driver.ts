@@ -129,6 +129,10 @@ function isSurface(name: string): name is Surface {
 function onlySurfaces(value: string | null): Surface[] {
   if (value === null) return [...SURFACES];
   const names = value.split(",");
+  if (names.some((name) => name === "")) {
+    console.error(`--only ${value} has an empty name: a comma has no surface name before or after it.`);
+    process.exit(2);
+  }
   const unknown = names.filter((name) => !isSurface(name));
   if (unknown.length > 0) {
     console.error(`--only ${value} names no surface: ${unknown.join(", ")}. The surfaces are ${SURFACES.join(", ")}.`);
