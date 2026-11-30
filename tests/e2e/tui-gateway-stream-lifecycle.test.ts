@@ -11061,10 +11061,18 @@ for (const variant of [
     writeFileSync(gate, "");
     await waitForCondition(() => heldArrived, "the held request after the tool");
     await session.waitForPane((pane) => pane.includes("Thinking") && variant.seen.every((text) => pane.includes(text)), 10_000);
-    // Pacing only: the frames after the resize, not these waits, prove the rows.
-    await Bun.sleep(150);
+    // Hold the reply until fx has painted a frame after the resize, so the
+    // frames checked below include the reset.
+    const tapeResizes = () => readTapeFrames(tape, { ignoreTruncatedTail: true }).filter((frame) => frame.kind === 3).length;
+    const resizesBefore = tapeResizes();
     await session.resizeWindow(76, 24);
-    await Bun.sleep(300);
+    await waitForCondition(() => {
+      const recorded = readTapeFrames(tape, { ignoreTruncatedTail: true });
+      const resizes = recorded.filter((frame) => frame.kind === 3);
+      if (resizes.length <= resizesBefore) return false;
+      const resized = resizes[resizes.length - 1]!.index;
+      return recorded.some((frame) => frame.kind === 1 && frame.index > resized);
+    }, "a frame painted after the resize");
     held.release("RESET_REPLY");
     const last = `RESET_TURN_DONE_${2 + variant.queued.length}`;
     await session.waitForPane(
