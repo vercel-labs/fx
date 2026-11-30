@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const darwin_process_spawn = @import("darwin_process_spawn.zig");
 const net_connect = @import("net_connect.zig");
+const os_errors = @import("os_errors.zig");
 const profile_paths = @import("profile_paths.zig");
 
 pub const RawEnviron = [*:null]const ?[*:0]const u8;
@@ -12,6 +13,16 @@ var real_io: ?std.Io = null;
 // Fallback used by non-test code only when setIo was not called. The real
 // application installs `real_io` from main before spawning threads.
 var fallback_threaded: std.Io.Threaded = .init_single_threaded;
+
+// The fallback is built once, by the first thread that needs it, because
+// building it installs process storage: the Darwin process adapter,
+// `net_connect.wrap`, and `os_errors.wrap` each write one vtable there before
+// returning it, so a second builder would race with the first. The other
+// threads read the finished value after `fallback_phase` turns `ready`.
+var fallback_io: std.Io = undefined;
+
+const FallbackPhase = enum(u8) { empty, building, ready };
+var fallback_phase: std.atomic.Value(FallbackPhase) = .init(.empty);
 
 var global_environ: ?*const std.process.Environ.Map = null;
 var global_environ_block: ?std.process.Environ.Block = null;
@@ -25,9 +36,11 @@ pub fn setIo(zio: std.Io) void {
     real_io = processIo(zio);
 }
 
-/// `zio` with fx's process spawn on Darwin and fx's TCP connect.
+/// `zio` with fx's process spawn on Darwin and fx's TCP connect, and with the
+/// errno kept for `/trace` when a network read, write, receive, send, or DNS
+/// lookup returns `error.Unexpected`.
 fn processIo(zio: std.Io) std.Io {
-    return net_connect.wrap(process_io_for(builtin.target.os.tag, zio));
+    return os_errors.wrap(net_connect.wrap(process_io_for(builtin.target.os.tag, zio)));
 }
 
 /// Tests only: `getIo` returns `zio`, as given, until `restoreIoForTest`
@@ -45,6 +58,13 @@ pub fn restoreIoForTest(previous: ?std.Io) void {
     real_io = previous;
 }
 
+/// Tests only: forgets the fallback Io, so the next `getIo` call builds it
+/// again. A test starts several threads on that first call with it.
+fn forgetFallbackIoForTest() void {
+    comptime std.debug.assert(builtin.is_test);
+    fallback_phase.store(.empty, .monotonic);
+}
+
 fn process_io_for(comptime os_tag: std.Target.Os.Tag, zio: std.Io) std.Io {
     return if (os_tag == .macos) darwin_process_spawn.wrap(zio) else zio;
 }
@@ -58,6 +78,25 @@ pub noinline fn getIo() std.Io {
 }
 
 noinline fn fallbackIo() std.Io {
+    while (true) {
+        switch (fallback_phase.load(.acquire)) {
+            .ready => return fallback_io,
+            // Building installs one vtable and keeps no lock, so a waiter spins
+            // for a few stores. It cannot wait on `std.Io.Mutex` here: the
+            // fallback Io is that mutex's own `Io` parameter.
+            .building => std.atomic.spinLoopHint(),
+            .empty => {
+                if (fallback_phase.cmpxchgStrong(.empty, .building, .acquire, .acquire) != null) continue;
+                const io = buildFallbackIo();
+                fallback_io = io;
+                fallback_phase.store(.ready, .release);
+                return io;
+            },
+        }
+    }
+}
+
+fn buildFallbackIo() std.Io {
     if (comptime builtin.is_test) return processIo(std.testing.io);
     return processIo(fallback_threaded.io());
 }
@@ -146,20 +185,107 @@ test "getIo Darwin test fallback runs a child through the selected backend" {
     try std.testing.expectEqualStrings("", result.stderr);
 }
 
-test "process I/O connects TCP through net_connect and keeps every other entry" {
+test "every thread on the first fallback getIo call gets the same complete vtable" {
+    const Caller = struct {
+        const thread_count = 4;
+
+        const Result = struct {
+            io: std.Io,
+            vtable: std.Io.VTable,
+        };
+
+        fn run(start: *std.atomic.Value(bool), results: *[thread_count]Result, index: usize) void {
+            while (!start.load(.acquire)) std.atomic.spinLoopHint();
+            const io = getIo();
+            // The copy is taken on the calling thread, so a caller that read a
+            // half-written vtable records it here.
+            results[index] = .{ .io = io, .vtable = io.vtable.* };
+        }
+    };
+
+    const previous = real_io;
+    real_io = null;
+    defer real_io = previous;
+    forgetFallbackIoForTest();
+
+    var results: [Caller.thread_count]Caller.Result = undefined;
+    var threads: [Caller.thread_count]std.Thread = undefined;
+    var start = std.atomic.Value(bool).init(false);
+    // Every thread joins once when this block ends, so a failing assertion
+    // below cannot join one twice.
+    {
+        var spawned: usize = 0;
+        defer {
+            // A failed spawn must not leave the threads already started waiting.
+            start.store(true, .release);
+            for (threads[0..spawned]) |*thread| thread.join();
+        }
+        for (&threads, 0..) |*thread, index| {
+            thread.* = try std.Thread.spawn(.{}, Caller.run, .{ &start, &results, index });
+            spawned += 1;
+        }
+        start.store(true, .release);
+    }
+
+    const expected = getIo();
+    for (results) |result| {
+        try std.testing.expectEqual(std.testing.io.userdata, result.io.userdata);
+        try std.testing.expectEqual(expected.vtable, result.io.vtable);
+        try std.testing.expectEqualDeep(expected.vtable.*, result.vtable);
+    }
+}
+
+test "process I/O connects TCP through net_connect, checks network errors, and keeps every other entry" {
     const original = std.testing.io;
     const selected = processIo(original);
     const spawn_selected = process_io_for(builtin.target.os.tag, original);
 
     try std.testing.expect(selected.userdata == original.userdata);
     try std.testing.expect(selected.vtable == processIo(original).vtable);
+    const replaced = builtin.target.os.tag == .macos or builtin.target.os.tag == .linux;
     inline for (@typeInfo(std.Io.VTable).@"struct".field_names) |field_name| {
-        if (comptime std.mem.eql(u8, field_name, "netConnectIp")) {
-            const replaced = builtin.target.os.tag == .macos or builtin.target.os.tag == .linux;
+        if (comptime std.mem.eql(u8, field_name, "netConnectIp") or
+            std.mem.eql(u8, field_name, "operate") or
+            std.mem.eql(u8, field_name, "netLookup"))
+        {
             try std.testing.expectEqual(replaced, @field(selected.vtable, field_name) != @field(original.vtable, field_name));
         } else {
             try std.testing.expectEqual(@field(spawn_selected.vtable, field_name), @field(selected.vtable, field_name));
         }
+    }
+}
+
+test "process I/O keeps the errno behind a network read that std reports as Unexpected" {
+    if (builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) return error.SkipZigTest;
+    const io = processIo(std.testing.io);
+    os_errors.reset(io);
+    defer os_errors.reset(io);
+
+    // recvmsg on a pipe fails with ENOTSOCK, which std's socket read has no
+    // name for, so it returns error.Unexpected.
+    var fds: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(std.c.pipe(&fds)));
+    defer for (fds) |fd| {
+        _ = std.c.close(fd);
+    };
+    const stream: std.Io.net.Stream = .{ .socket = .{ .handle = fds[0], .address = .{ .ip4 = .loopback(0) } } };
+    var buffer: [16]u8 = undefined;
+    var data = [_][]u8{&buffer};
+    // Zig 0.17's `Stream.read` does not compile, so this reads through
+    // `readWithControl`, which issues the same `net_read`.
+    try std.testing.expectError(error.Unexpected, stream.readWithControl(io, &data, &.{}));
+
+    var notes: [os_errors.capacity]os_errors.Note = undefined;
+    try std.testing.expectEqual(@as(usize, 1), os_errors.snapshot(io, &notes));
+    try std.testing.expectEqual(os_errors.Call.read, notes[0].call);
+    if (std.options.unexpected_error_tracing) {
+        // Debug builds cannot check the errno. Before std returns, it prints
+        // the code and a stack trace, which can change errno, so
+        // `errnoAfterUnexpected` gives 0 here on purpose. CI's unit tests
+        // build ReleaseSafe on Linux and macOS, where this checks NOTSOCK.
+        try std.testing.expectEqual(@as(u16, 0), notes[0].errno);
+    } else {
+        try std.testing.expectEqualStrings("NOTSOCK", notes[0].errnoName().?);
     }
 }
 
@@ -216,6 +342,24 @@ pub fn openExistingRegularFile(
         .final_symlink = .no_follow,
         .hardlinks = .reject,
     });
+}
+
+/// Opens a regular file for appending, creating it with `mode` when it is missing. A symbolic link
+/// at that name is refused, never followed, and every write goes to the end of the file.
+pub fn openAppendNoFollow(dir: std.Io.Dir, sub_path: []const u8, mode: std.posix.mode_t) !std.Io.File {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.Unsupported;
+    var flags: std.posix.O = .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .APPEND = true,
+        .NOFOLLOW = true,
+    };
+    if (@hasField(std.posix.O, "CLOEXEC")) flags.CLOEXEC = true;
+    const fd = std.posix.openat(dir.handle, sub_path, flags, mode) catch |err| switch (err) {
+        error.SymLinkLoop => return error.DurablePathUnsafe,
+        else => return err,
+    };
+    return .{ .handle = fd, .flags = .{ .nonblocking = false } };
 }
 
 /// Opens an existing read-only regular file according to `final_symlink`.
@@ -352,6 +496,189 @@ fn makeFileBlocking(file: *std.Io.File) !void {
         }
     }
     file.flags.nonblocking = false;
+}
+
+/// Owner-only: a trace log can carry request details.
+const append_file_mode = 0o600;
+
+/// Opens `sub_path` for appending, creating it when missing, and returns it only
+/// when it is a regular file. A relative path is taken from `dir`. The open never
+/// waits: `O_NONBLOCK` makes a FIFO with no reader fail with `ENXIO`, and a FIFO
+/// with a reader opens and is then refused by the descriptor check. Every other
+/// non-regular file is refused by that check too.
+fn openRegularFileForAppend(
+    dir: std.Io.Dir,
+    sub_path: []const u8,
+    final_symlink: FinalSymlinkPolicy,
+) !std.Io.File {
+    const zio = getIo();
+    const policy: RegularFileOpenPolicy = .{
+        .mode = .write_only,
+        .final_symlink = final_symlink,
+        .hardlinks = .allow,
+    };
+
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
+        if (final_symlink == .no_follow) {
+            const link = dir.statFile(zio, sub_path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => null,
+                else => return err,
+            };
+            if (link) |stat| {
+                if (stat.kind == .sym_link) return error.DurablePathUnsafe;
+            }
+        }
+        // Windows and WASI have no POSIX mode bits, so the default permissions apply.
+        var file = try dir.createFile(zio, sub_path, .{ .truncate = false });
+        errdefer file.close(zio);
+        try verifyOpenedRegularFileWithPolicy(try file.stat(zio), policy);
+        return file;
+    }
+
+    var flags: std.posix.O = .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .APPEND = true,
+        .NOFOLLOW = final_symlink == .no_follow,
+        .NONBLOCK = true,
+    };
+    if (@hasField(std.posix.O, "CLOEXEC")) flags.CLOEXEC = true;
+    if (@hasField(std.posix.O, "LARGEFILE")) flags.LARGEFILE = true;
+    if (@hasField(std.posix.O, "NOCTTY")) flags.NOCTTY = true;
+
+    const fd = std.posix.openat(dir.handle, sub_path, flags, append_file_mode) catch |err| switch (err) {
+        error.NoDevice, error.SymLinkLoop, error.NotDir, error.IsDir => return error.DurablePathUnsafe,
+        else => return err,
+    };
+    var file = std.Io.File{
+        .handle = fd,
+        .flags = .{ .nonblocking = true },
+    };
+    errdefer file.close(zio);
+    try verifyOpenedRegularFileWithPolicy(try file.stat(zio), policy);
+    try makeFileBlocking(&file);
+    return file;
+}
+
+/// `openRegularFileForAppend` for a path taken from the current directory. The
+/// path may be absolute or relative to it.
+pub fn openRegularFileForAppendAbsolute(path: []const u8, final_symlink: FinalSymlinkPolicy) !std.Io.File {
+    return openRegularFileForAppend(std.Io.Dir.cwd(), path, final_symlink);
+}
+
+test "append open creates a missing regular file and appends to an existing one" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const alloc = std.testing.allocator;
+
+    var first = try openRegularFileForAppend(tmp.dir, "trace.log", .follow);
+    try first.writeStreamingAll(getIo(), "one ");
+    first.close(getIo());
+
+    var second = try openRegularFileForAppend(tmp.dir, "trace.log", .follow);
+    try second.writeStreamingAll(getIo(), "two");
+    second.close(getIo());
+
+    var read = try tmp.dir.openFile(getIo(), "trace.log", .{});
+    defer read.close(getIo());
+    const bytes = try readFileToEnd(alloc, &read, 64);
+    defer alloc.free(bytes);
+    try std.testing.expectEqualStrings("one two", bytes);
+}
+
+test "append open refuses a FIFO with no reader without blocking" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
+        return error.SkipZigTest;
+    }
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const fifo = try std.Io.Dir.path.join(alloc, &.{ root, "trace.fifo" });
+    defer alloc.free(fifo);
+    const fifo_z = try alloc.allocSentinel(u8, fifo.len, 0);
+    defer alloc.free(fifo_z);
+    @memcpy(fifo_z, fifo);
+    try std.testing.expectEqual(@as(c_int, 0), fifo_c.mkfifo(fifo_z, 0o600));
+
+    try std.testing.expectError(error.DurablePathUnsafe, openRegularFileForAppendAbsolute(fifo, .follow));
+}
+
+test "append open refuses a FIFO that has a reader, after the open" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
+        return error.SkipZigTest;
+    }
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const fifo = try std.Io.Dir.path.join(alloc, &.{ root, "trace.fifo" });
+    defer alloc.free(fifo);
+    const fifo_z = try alloc.allocSentinel(u8, fifo.len, 0);
+    defer alloc.free(fifo_z);
+    @memcpy(fifo_z, fifo);
+    try std.testing.expectEqual(@as(c_int, 0), fifo_c.mkfifo(fifo_z, 0o600));
+
+    // A reader is open, so the write open succeeds and the descriptor check decides.
+    const reader_fd = try std.posix.openat(std.Io.Dir.cwd().handle, fifo, .{ .ACCMODE = .RDONLY, .NONBLOCK = true }, 0);
+    var reader: std.Io.File = .{ .handle = reader_fd, .flags = .{ .nonblocking = true } };
+    defer reader.close(getIo());
+    try std.testing.expectError(error.DurablePathUnsafe, openRegularFileForAppendAbsolute(fifo, .follow));
+}
+
+test "append open refuses a symlink to a FIFO under either policy, and refuses a directory" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
+        return error.SkipZigTest;
+    }
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const fifo = try std.Io.Dir.path.join(alloc, &.{ root, "trace.fifo" });
+    defer alloc.free(fifo);
+    const fifo_z = try alloc.allocSentinel(u8, fifo.len, 0);
+    defer alloc.free(fifo_z);
+    @memcpy(fifo_z, fifo);
+    try std.testing.expectEqual(@as(c_int, 0), fifo_c.mkfifo(fifo_z, 0o600));
+    try tmp.dir.symLink(std.testing.io, fifo, "trace-link", .{});
+    const link = try std.Io.Dir.path.join(alloc, &.{ root, "trace-link" });
+    defer alloc.free(link);
+
+    try std.testing.expectError(error.DurablePathUnsafe, openRegularFileForAppendAbsolute(link, .follow));
+    try std.testing.expectError(error.DurablePathUnsafe, openRegularFileForAppendAbsolute(link, .no_follow));
+    try tmp.dir.createDirPath(getIo(), "trace-dir");
+    const dir_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace-dir" });
+    defer alloc.free(dir_path);
+    try std.testing.expectError(error.DurablePathUnsafe, openRegularFileForAppendAbsolute(dir_path, .follow));
+}
+
+test "append open follows a symlink to a regular file, but not under no_follow" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
+        return error.SkipZigTest;
+    }
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    try tmp.dir.writeFile(getIo(), .{ .sub_path = "target.log", .data = "" });
+    try tmp.dir.symLink(std.testing.io, "target.log", "link.log", .{});
+    const link = try std.Io.Dir.path.join(alloc, &.{ root, "link.log" });
+    defer alloc.free(link);
+
+    var file = try openRegularFileForAppendAbsolute(link, .follow);
+    try file.writeStreamingAll(getIo(), "through link");
+    file.close(getIo());
+    try std.testing.expectError(error.DurablePathUnsafe, openRegularFileForAppendAbsolute(link, .no_follow));
+
+    var target = try tmp.dir.openFile(getIo(), "target.log", .{});
+    defer target.close(getIo());
+    const bytes = try readFileToEnd(alloc, &target, 64);
+    defer alloc.free(bytes);
+    try std.testing.expectEqualStrings("through link", bytes);
 }
 
 test "read-only regular files remain valid when atomic replacement unlinks the descriptor" {
@@ -675,6 +1002,12 @@ pub noinline fn milliTimestamp() i64 {
 pub noinline fn nanoTimestamp() i128 {
     const ts = std.Io.Timestamp.now(getIo(), .real);
     return @intCast(ts.nanoseconds);
+}
+
+/// The deadline `duration_ms` after `now_ms`, held at the largest time
+/// instead of overflowing.
+pub fn addMillis(now_ms: i64, duration_ms: i64) i64 {
+    return std.math.add(i64, now_ms, duration_ms) catch std.math.maxInt(i64);
 }
 
 /// Milliseconds on the awake clock, which every process on the machine shares
@@ -1279,7 +1612,11 @@ pub fn makeDirRecursive(path: []const u8) !void {
             error.PathAlreadyExists => {},
             else => {
                 if (std.Io.Dir.path.dirname(path)) |parent| try makeDirRecursive(parent);
-                try std.Io.Dir.createDirAbsolute(zio, path, .default_dir);
+                // Another thread or process may have created it since the first attempt.
+                std.Io.Dir.createDirAbsolute(zio, path, .default_dir) catch |retry_err| switch (retry_err) {
+                    error.PathAlreadyExists => {},
+                    else => return retry_err,
+                };
             },
         };
     } else {
@@ -1287,6 +1624,62 @@ pub fn makeDirRecursive(path: []const u8) !void {
             error.PathAlreadyExists => {},
             else => return err,
         };
+    }
+}
+
+const folder_race_threads = 8;
+const folder_race_rounds = 200;
+
+const FolderRacer = struct {
+    path: []const u8,
+    go: *const std.atomic.Value(bool),
+    err: ?anyerror = null,
+
+    fn run(self: *FolderRacer) void {
+        while (!self.go.load(.acquire)) std.atomic.spinLoopHint();
+        makeDirRecursive(self.path) catch |err| {
+            self.err = err;
+        };
+    }
+};
+
+/// Runs `makeDirRecursive(path)` on several threads at once. Every thread is
+/// joined before this returns, and the first error any thread got is returned.
+fn makeDirRecursiveRace(path: []const u8) !void {
+    var go = std.atomic.Value(bool).init(false);
+    var racers: [folder_race_threads]FolderRacer = undefined;
+    var threads: [folder_race_threads]std.Thread = undefined;
+    var started: usize = 0;
+    defer {
+        go.store(true, .release);
+        for (threads[0..started]) |thread| thread.join();
+    }
+    for (&racers, &threads) |*racer, *thread| {
+        racer.* = .{ .path = path, .go = &go };
+        thread.* = try std.Thread.spawn(.{}, FolderRacer.run, .{racer});
+        started += 1;
+    }
+    go.store(true, .release);
+    for (threads[0..started]) |thread| thread.join();
+    started = 0;
+    for (racers) |racer| {
+        if (racer.err) |err| return err;
+    }
+}
+
+test "makeDirRecursive: threads that create one deep folder at once all succeed" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+
+    for (0..folder_race_rounds) |round| {
+        const deep = try alloc.print("{s}/round-{d}/a/b/c/d", .{ root, round });
+        defer alloc.free(deep);
+        try makeDirRecursiveRace(deep);
+        var dir = try std.Io.Dir.openDirAbsolute(getIo(), deep, .{});
+        dir.close(getIo());
     }
 }
 

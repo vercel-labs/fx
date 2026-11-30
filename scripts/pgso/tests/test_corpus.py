@@ -60,9 +60,13 @@ VERIFICATION_E2E_TESTS = (
     "sessions.test.ts",
     "review-model-override.test.ts",
     "configured-providers.test.ts",
+    "mods.test.ts",
     "oauth-keychain-migration.test.ts",
     "mcp-verbs.test.ts",
     "mcp-subagent-bridge.test.ts",
+    "hooks-cli.test.ts",
+    "hooks-ask.test.ts",
+    "tui-hooks.test.ts",
     "tui-auth-source-selection.test.ts",
     "tui-compaction-activity.test.ts",
     "tui-transcript-window.test.ts",
@@ -84,6 +88,10 @@ VERIFICATION_E2E_TESTS = (
     "tui-mcp-http-many-servers.test.ts",
     "tui-render-replay.test.ts",
     "tui-resume.test.ts",
+    "tui-resume-open.test.ts",
+    "tui-program-resume.test.ts",
+    "tui-rex-resume-rule.test.ts",
+    "tui-rex-session-rename.test.ts",
     "tui-slash-commands.test.ts",
     "tui-slash-extra.test.ts",
     "tui-slash-menu.test.ts",
@@ -94,7 +102,11 @@ VERIFICATION_E2E_TESTS = (
     "yolo-permission-mode.test.ts",
     "doctor.test.ts",
     "tui-custom-connection-errors.test.ts",
+    "sandbox-provider.test.ts",
+    "runner.test.ts",
     "mcp-shared.test.ts",
+    "google-provider.test.ts",
+    "google-sign-in.test.ts",
 )
 
 EXCLUDED_E2E_TESTS = (
@@ -428,7 +440,7 @@ class PgsoCorpusTests(unittest.TestCase):
             tuple(test_file for test_file, _ in corpus.intentional_exclusions),
         )
         self.assertEqual(37, len(corpus.scenarios))
-        self.assertEqual(77, len(corpus.candidate_scenarios))
+        self.assertEqual(89, len(corpus.candidate_scenarios))
         self.assertEqual(
             {
                 "direct-help": 100,

@@ -8,6 +8,7 @@ const builtin = @import("builtin");
 const model_provider = @import("../config/model_provider.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const host_target = @import("../hosts/target.zig");
+const runtime_profile = @import("../hosts/runtime_profile.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const io_mod = @import("../shared/io.zig");
 const list_window = @import("../shared/list_window.zig");
@@ -15,6 +16,7 @@ const session_catalog = @import("../session/session_catalog.zig");
 const session_codec = @import("../session/session_codec.zig");
 const js_host_session_store = @import("../session/js_host_session_store.zig");
 const session_title_generation = @import("../session/session_title_generation.zig");
+const session_open_test_controls = @import("session_open_test_controls.zig");
 const session_adapter = @import("../session/session_adapter.zig");
 const tool_call_identities = @import("../mcp/tool_call_identities.zig");
 const turn_capture = @import("../workspace/turn_capture.zig");
@@ -23,6 +25,7 @@ const session_catalog_cache = @import("../session/session_catalog_cache.zig");
 const session_summary_codec = @import("../session/session_summary_codec.zig");
 const subagent_tool_host = @import("../subagent/tool_host.zig");
 const subagent_child_state = @import("../subagent/child_state.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
@@ -246,6 +249,9 @@ test "the fork menu's question keeps the chosen prompt, and closing frees it (D9
 
 pub const SessionPickerCatalogCache = struct {
     ready: bool = false,
+    /// False while it holds only v2's sessions, which a listing shows
+    /// before v1's folders are read: it is never fresh then.
+    complete: bool = true,
     loaded_at_ns: i128 = 0,
     active_id: ?[]u8 = null,
     catalog: session_catalog_cache.ActionableSessionCatalog = .{},
@@ -266,7 +272,7 @@ pub const SessionPickerCatalogCache = struct {
 
     pub fn isFresh(self: *const SessionPickerCatalogCache) bool {
         const now_ns = io_mod.nanoTimestamp();
-        return self.ready and now_ns >= self.loaded_at_ns and
+        return self.ready and self.complete and now_ns >= self.loaded_at_ns and
             now_ns - self.loaded_at_ns <= 5 * std.time.ns_per_s;
     }
 
@@ -276,6 +282,17 @@ pub const SessionPickerCatalogCache = struct {
         active_id: ?[]const u8,
     ) !void {
         return self.installAt(source, active_id, io_mod.nanoTimestamp());
+    }
+
+    /// Installs a listing's first part, v2's sessions alone, until the
+    /// whole listing replaces it.
+    pub fn installFirstPart(
+        self: *SessionPickerCatalogCache,
+        source: *session_catalog_cache.ActionableSessionCatalog,
+        active_id: ?[]const u8,
+    ) !void {
+        try self.installAt(source, active_id, io_mod.nanoTimestamp());
+        self.complete = false;
     }
 
     fn installAt(
@@ -444,6 +461,13 @@ pub const SessionPickerLoad = struct {
         abandoned: bool = false,
         request: PageRequest,
         catalog: ?session_catalog_cache.ActionableSessionCatalog = null,
+        /// v2's sessions alone, newest first, which the worker sets before
+        /// it reads v1's folders, so the first rows show meanwhile. The
+        /// worker never touches it after `first_part_ready`.
+        first_part: ?session_catalog_cache.ActionableSessionCatalog = null,
+        first_part_ready: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        /// Main-loop-owned: `takeFirstPart` took it.
+        first_part_taken: bool = false,
         /// Shared with the app, which joins this thread before freeing it.
         store: *session_adapter.Store,
         failure: ?anyerror = null,
@@ -464,6 +488,7 @@ pub const SessionPickerLoad = struct {
             self.requestStop();
             if (self.thread) |thread| thread.join();
             if (self.catalog) |*catalog| catalog.deinit(std.heap.c_allocator);
+            if (self.first_part) |*part| part.deinit(std.heap.c_allocator);
             self.request.deinit();
             std.heap.c_allocator.destroy(self);
         }
@@ -602,6 +627,14 @@ pub const SessionPickerLoad = struct {
         self.task = task;
     }
 
+    /// The running listing's first part, once the worker has it; taken once.
+    pub fn takeFirstPart(self: *SessionPickerLoad) ?*Task {
+        const task = self.task orelse return null;
+        if (task.first_part_taken or !task.first_part_ready.load(.acquire)) return null;
+        task.first_part_taken = true;
+        return task;
+    }
+
     pub fn takeCompleted(self: *SessionPickerLoad) ?*Task {
         const task = self.task orelse return null;
         if (!task.done.load(.acquire)) return null;
@@ -612,11 +645,35 @@ pub const SessionPickerLoad = struct {
     fn threadMain(task: *Task) void {
         defer task.done.store(true, .release);
         const started = io_mod.nanoTimestamp();
-        const summaries = session_adapter.listSummaries(
+        const FirstPart = struct {
+            task: *Task,
+
+            pub fn v2Listed(first: @This(), listed: []const session_store.SessionSummary) void {
+                const alloc = std.heap.c_allocator;
+                var part: session_catalog_cache.ActionableSessionCatalog = .{};
+                part.summaries.ensureTotalCapacity(alloc, listed.len) catch |err| {
+                    // The rows then show with the whole listing.
+                    debug_trace.logf("core", "session picker first part dropped err={s}", .{@errorName(err)});
+                    return;
+                };
+                for (listed) |summary| {
+                    part.summaries.appendAssumeCapacity(session_summary_codec.cloneSessionSummary(alloc, summary) catch |err| {
+                        debug_trace.logf("core", "session picker first part dropped err={s}", .{@errorName(err)});
+                        part.deinit(alloc);
+                        return;
+                    });
+                }
+                first.task.first_part = part;
+                first.task.first_part_ready.store(true, .release);
+                debug_trace.logf("core", "session picker first part listed sessions={d}", .{listed.len});
+            }
+        };
+        const summaries = session_adapter.listSummariesWith(
             task.store,
             std.heap.c_allocator,
             task.request.active_id,
             &task.cancel_requested,
+            FirstPart{ .task = task },
         ) catch |err| {
             debug_trace.logf("core", "session picker catalog stopped err={s}", .{@errorName(err)});
             task.failure = err;
@@ -624,6 +681,393 @@ pub const SessionPickerLoad = struct {
         };
         task.catalog = .{ .summaries = summaries };
         debug_trace.logf("core", "session picker catalog loaded sessions={d} elapsed_us={d}", .{ summaries.items.len, @divTrunc(io_mod.nanoTimestamp() - started, std.time.ns_per_us) });
+    }
+};
+
+/// Opens the session the picker chose without the UI thread waiting on it
+/// (R2.1): a worker opens it, converting a v1 session first, decodes its
+/// state, and reads its newest compaction cycle; the UI thread replays that
+/// cycle into a detached transcript a slice per loop turn; the worker
+/// finalizes the transcript; the UI thread installs it all in one step.
+/// Until that step the open session stays as it was, so Esc drops the open
+/// whole (`tests/tla/session_picker/SessionOpen.tla`).
+pub const SessionPickerOpen = struct {
+    /// Which thread holds the task: the worker during `read` and
+    /// `finalize` until `done`, the UI thread otherwise.
+    pub const Stage = enum { read, replay, finalize };
+
+    /// The session an open is for. Owns its strings.
+    pub const Request = struct {
+        session_id: []u8,
+        workspace_root: []u8,
+
+        pub fn init(session_id: []const u8, workspace_root: []const u8) !Request {
+            const id = try Task.alloc.dupe(u8, session_id);
+            errdefer Task.alloc.free(id);
+            return .{ .session_id = id, .workspace_root = try Task.alloc.dupe(u8, workspace_root) };
+        }
+
+        pub fn deinit(self: *Request) void {
+            Task.alloc.free(self.session_id);
+            Task.alloc.free(self.workspace_root);
+            self.* = undefined;
+        }
+    };
+
+    /// The UI's replay, which the worker finalizes. The app owns its state
+    /// and frees it through `deinit_fn`; it imports the screen, which this
+    /// file does not.
+    pub const Replay = struct {
+        state: *anyopaque,
+        finalize_fn: *const fn (*anyopaque) anyerror!void,
+        deinit_fn: *const fn (*anyopaque) void,
+    };
+
+    pub const Task = struct {
+        future: ?std.Io.Future(void) = null,
+        done: std.atomic.Value(bool) = .init(false),
+        cancel_requested: std.atomic.Value(bool) = .init(false),
+        /// UI thread only: Esc, a picker close, or quit gave the open up.
+        abandoned: bool = false,
+        stage: Stage = .read,
+        request: Request,
+        /// Shared with the app, which awaits this task before freeing it.
+        store: *session_adapter.Store,
+        /// What the read made; the task owns each until the install takes it.
+        session: ?*session_adapter.Session = null,
+        resumed: ?session_adapter.Resumed = null,
+        /// The newest compaction cycle's turns, oldest first, which the
+        /// screen holds after the resume (`Session.visitHistorySinceCompaction`).
+        cycle: std.ArrayList(types.HistoryTurn) = .empty,
+        /// The cycle is the one before the newest compaction, which has no
+        /// turn yet.
+        holds_previous_cycle: bool = false,
+        /// The session never ran in another workspace, so a saved call's
+        /// relative path names a file here.
+        ran_only_here: bool = false,
+        replay: ?Replay = null,
+        /// What the session's conversion said, such as a file it left out,
+        /// which the install shows in the opened session. The worker
+        /// appends; the UI thread reads only once the task is done.
+        notices: std.ArrayList([]u8) = .empty,
+        failure: ?anyerror = null,
+        started_ns: i128,
+        read_ns: i128 = 0,
+        finalize_ns: i128 = 0,
+
+        const alloc = std.heap.c_allocator;
+
+        fn cancelled(self: *const Task) bool {
+            return self.cancel_requested.load(.acquire);
+        }
+
+        fn run(self: *Task) void {
+            defer self.done.store(true, .release);
+            switch (self.stage) {
+                .read => {
+                    const started = io_mod.nanoTimestamp();
+                    defer self.read_ns = io_mod.nanoTimestamp() - started;
+                    self.read() catch |err| {
+                        self.failure = err;
+                    };
+                },
+                .finalize => {
+                    session_open_test_controls.holdFinalize();
+                    const started = io_mod.nanoTimestamp();
+                    defer self.finalize_ns = io_mod.nanoTimestamp() - started;
+                    const replay = self.replay orelse {
+                        self.failure = error.SessionPersistenceUnavailable;
+                        return;
+                    };
+                    replay.finalize_fn(replay.state) catch |err| {
+                        self.failure = err;
+                    };
+                },
+                .replay => unreachable,
+            }
+        }
+
+        fn read(self: *Task) !void {
+            if (self.cancelled()) return error.Cancelled;
+            const id = self.request.session_id;
+            const workspace = self.request.workspace_root;
+            // A session open in another fx shows as busy at once (D38). A
+            // conversion tells this task, never the store's hook, which
+            // writes to the screen the UI thread draws.
+            const notice: session_adapter.Store.Notice = .{ .context = self, .emit = keepNotice };
+            self.session = try session_adapter.Session.resumeSessionOffThread(alloc, self.store, .{ .id = id }, workspace, .app, notice);
+            const session = self.session.?;
+            self.resumed = try session.durableState(alloc, workspace);
+            self.ran_only_here = try session.ranOnlyIn(workspace);
+            session_open_test_controls.holdOpen(&self.cancel_requested);
+            if (self.cancelled()) return error.Cancelled;
+            const Visitor = struct {
+                task: *Task,
+
+                pub fn append(visitor: *@This(), turn: types.HistoryTurn) !void {
+                    if (visitor.task.cancelled()) return error.Cancelled;
+                    try visitor.task.cycle.ensureUnusedCapacity(alloc, 1);
+                    visitor.task.cycle.appendAssumeCapacity(try types.dupeHistoryTurn(alloc, turn));
+                }
+            };
+            var visitor = Visitor{ .task = self };
+            self.holds_previous_cycle = try session.visitHistorySinceCompaction(alloc, &visitor);
+        }
+
+        /// Keeps a line the conversion says for the install. The line that
+        /// the open is slow is not kept: the row shows the open meanwhile.
+        fn keepNotice(context: ?*anyopaque, text: []const u8) void {
+            const self: *Task = @ptrCast(@alignCast(context.?));
+            if (std.mem.eql(u8, text, session_adapter.slow_conversion_text)) return;
+            // It names files of the v1 folder, which is outside text (R4.6).
+            const owned = text_utils.dupeTerminalSafeText(alloc, text) catch {
+                debug_trace.logf("session", "event=picker_open_notice_dropped reason=out_of_memory bytes={d}", .{text.len});
+                return;
+            };
+            self.notices.append(alloc, owned) catch {
+                alloc.free(owned);
+                debug_trace.logf("session", "event=picker_open_notice_dropped reason=out_of_memory bytes={d}", .{text.len});
+            };
+        }
+
+        /// Shows `notice` each line the conversion said, on the UI thread at
+        /// the install, and frees them.
+        pub fn showNotices(self: *Task, notice: session_adapter.Store.Notice) void {
+            for (self.notices.items) |text| notice.emit(notice.context, text);
+            self.clearNotices();
+        }
+
+        /// Frees the lines the conversion said, once they are shown.
+        pub fn clearNotices(self: *Task) void {
+            for (self.notices.items) |text| alloc.free(text);
+            self.notices.clearAndFree(alloc);
+        }
+
+        /// Takes the session; the caller closes it.
+        pub fn takeSession(self: *Task) *session_adapter.Session {
+            const session = self.session.?;
+            self.session = null;
+            return session;
+        }
+
+        /// Frees the task and all it still owns. Closing the session gives
+        /// its writer lock back (R3.9).
+        pub fn destroy(self: *Task) void {
+            std.debug.assert(self.future == null);
+            if (self.notices.items.len > 0) {
+                debug_trace.logf("session", "event=picker_open_notices_dropped reason=not_installed count={d} session={s}", .{ self.notices.items.len, self.request.session_id });
+            }
+            for (self.notices.items) |text| alloc.free(text);
+            self.notices.deinit(alloc);
+            if (self.replay) |replay| replay.deinit_fn(replay.state);
+            for (self.cycle.items) |turn| types.freeHistoryTurn(alloc, turn);
+            self.cycle.deinit(alloc);
+            if (self.resumed) |*resumed| resumed.deinit(alloc);
+            if (self.session) |session| session.close();
+            self.request.deinit();
+            alloc.destroy(self);
+        }
+
+        fn await(self: *Task) void {
+            if (self.future) |*future| future.await(io_mod.getIo());
+            self.future = null;
+        }
+
+        /// Runs the current stage on the worker; without threads, here. On
+        /// a failed spawn the task is done, with the failure.
+        fn launch(self: *Task) !void {
+            self.done.store(false, .release);
+            if (comptime builtin.single_threaded or host_target.is_wasm) {
+                self.run();
+                return;
+            }
+            self.future = io_mod.getIo().concurrent(run, .{self}) catch |err| {
+                self.failure = err;
+                self.done.store(true, .release);
+                return err;
+            };
+        }
+    };
+
+    /// What Enter does to the open in flight. Pure, for the planning tests.
+    const EnterPlan = enum { start, queue, ignore };
+
+    /// What the UI does with a task its worker finished. Pure.
+    pub const DonePlan = enum { drop, fail, replay, install };
+
+    task: ?*Task = null,
+    /// An open Enter asked for while an abandoned one still ran: it starts
+    /// once that one is freed, so the process never opens a session twice
+    /// at once (R3.6).
+    pending: ?Request = null,
+
+    fn planEnter(task_running: bool, task_abandoned: bool, pending: bool) EnterPlan {
+        if (pending) return .ignore;
+        if (!task_running) return .start;
+        return if (task_abandoned) .queue else .ignore;
+    }
+
+    pub fn planDone(abandoned: bool, stage: Stage, failure: ?anyerror) DonePlan {
+        if (abandoned) return .drop;
+        if (failure != null) return .fail;
+        return switch (stage) {
+            .read => .replay,
+            .finalize => .install,
+            .replay => unreachable,
+        };
+    }
+
+    /// The session the picker shows as opening, or null.
+    pub fn openingId(self: *const SessionPickerOpen) ?[]const u8 {
+        if (self.pending) |request| return request.session_id;
+        const task = self.task orelse return null;
+        return if (task.abandoned) null else task.request.session_id;
+    }
+
+    pub fn busy(self: *const SessionPickerOpen) bool {
+        return self.task != null or self.pending != null;
+    }
+
+    /// Whether a theme change waits: the UI replays, or the worker
+    /// finalizes, a transcript in the current theme, and the finalize
+    /// reads the theme (`tests/tla/session_picker/SessionOpen.tla`
+    /// NoWorkerReadsAppState). An abandoned open never installs, so it
+    /// holds the theme only while its finalize runs: its instance may be
+    /// hidden, where no poll frees it (ThemeNotWedged).
+    pub fn holdsTheme(self: *const SessionPickerOpen) bool {
+        const task = self.task orelse return false;
+        if (task.abandoned) return task.stage == .finalize and !task.done.load(.acquire);
+        return task.stage != .read;
+    }
+
+    /// Starts opening `request`, or queues it behind an abandoned open.
+    /// Returns false, freeing `request`, when an open already runs: a
+    /// second Enter does nothing.
+    pub fn enter(self: *SessionPickerOpen, store: *session_adapter.Store, request: Request) !bool {
+        var owned = request;
+        const plan = planEnter(self.task != null, if (self.task) |task| task.abandoned else false, self.pending != null);
+        switch (plan) {
+            .ignore => {
+                debug_trace.logf("session", "event=picker_open_ignored reason=open_in_flight session={s}", .{owned.session_id});
+                owned.deinit();
+                return false;
+            },
+            .queue => {
+                self.pending = owned;
+                return true;
+            },
+            .start => {
+                try self.startRead(store, owned);
+                return true;
+            },
+        }
+    }
+
+    fn startRead(self: *SessionPickerOpen, store: *session_adapter.Store, request: Request) !void {
+        std.debug.assert(self.task == null);
+        var owned = request;
+        const task = Task.alloc.create(Task) catch |err| {
+            owned.deinit();
+            return err;
+        };
+        task.* = .{ .request = owned, .store = store, .started_ns = io_mod.nanoTimestamp() };
+        self.task = task;
+        try task.launch();
+    }
+
+    /// The UI's replay stage begins: the task stays here, held by the UI
+    /// thread, which keeps its replay state in it (`setReplay`).
+    pub fn beginReplay(self: *SessionPickerOpen) *Task {
+        const task = self.task.?;
+        std.debug.assert(task.stage == .read and task.done.load(.acquire));
+        task.stage = .replay;
+        return task;
+    }
+
+    /// Hands the UI's finished replay to the worker to finalize.
+    pub fn startFinalize(self: *SessionPickerOpen) !void {
+        const task = self.task.?;
+        std.debug.assert(task.stage == .replay and task.replay != null);
+        task.stage = .finalize;
+        try task.launch();
+    }
+
+    /// The task whose worker finished, still owned here; null while it
+    /// runs or while the UI replays.
+    pub fn completed(self: *SessionPickerOpen) ?*Task {
+        const task = self.task orelse return null;
+        if (task.stage == .replay) return null;
+        if (!task.done.load(.acquire)) return null;
+        task.await();
+        return task;
+    }
+
+    /// Takes the finished task out for its install, which switches
+    /// sessions and so cancels the picker's open: the caller owns it then
+    /// and frees it with `Task.destroy`.
+    pub fn detach(self: *SessionPickerOpen) *Task {
+        const task = self.task.?;
+        std.debug.assert(task.future == null and self.pending == null);
+        self.task = null;
+        return task;
+    }
+
+    /// Whether the UI thread has a replay slice to run: the loop then turns
+    /// again without waiting, still reading input first.
+    pub fn replayDue(self: *const SessionPickerOpen) bool {
+        const task = self.task orelse return false;
+        return task.stage == .replay;
+    }
+
+    /// The task the UI replays into, or null.
+    pub fn replaying(self: *SessionPickerOpen) ?*Task {
+        const task = self.task orelse return null;
+        return if (task.stage == .replay) task else null;
+    }
+
+    /// Frees the task `completed` or `replaying` returned, then starts the
+    /// open queued behind it, which then shows as opening.
+    pub fn finish(self: *SessionPickerOpen) !void {
+        const task = self.task orelse return;
+        const store = task.store;
+        self.task = null;
+        task.destroy();
+        const request = self.pending orelse return;
+        self.pending = null;
+        try self.startRead(store, request);
+    }
+
+    /// Esc, a picker close, or quit: gives the open up without waiting on
+    /// its worker. A finished or replaying open is freed now; a running one
+    /// is freed by the poll that finds it done.
+    pub fn cancel(self: *SessionPickerOpen, reason: []const u8) void {
+        if (self.pending) |*request| {
+            debug_trace.logf("session", "event=picker_open_cancelled reason={s} stage=queued session={s}", .{ reason, request.session_id });
+            request.deinit();
+            self.pending = null;
+            return;
+        }
+        const task = self.task orelse return;
+        if (task.abandoned) return;
+        task.abandoned = true;
+        task.cancel_requested.store(true, .release);
+        debug_trace.logf("session", "event=picker_open_cancelled reason={s} stage={s} session={s}", .{ reason, @tagName(task.stage), task.request.session_id });
+        if (task.stage == .replay or task.done.load(.acquire)) {
+            task.await();
+            self.task = null;
+            task.destroy();
+        }
+    }
+
+    /// Teardown: stops the open and waits for its worker, whose last step
+    /// may be one it cannot stop midway, such as a v1 conversion.
+    pub fn deinit(self: *SessionPickerOpen) void {
+        self.cancel("shutdown");
+        if (self.task) |task| {
+            task.await();
+            task.destroy();
+        }
+        self.* = .{};
     }
 };
 
@@ -823,9 +1267,34 @@ pub const JsHostSessionStore = struct {
     }
 };
 
+/// How much of the in-flight turn a saved checkpoint holds: its finished tool
+/// steps, steering messages, and context notes.
+pub const SavedTurnKey = struct {
+    tool_steps: usize,
+    steering: usize,
+    context_notes: usize,
+
+    pub fn of(execution: types.ExecutionMemory) SavedTurnKey {
+        return .{
+            .tool_steps = execution.tool_steps.len,
+            .steering = execution.steering.len,
+            .context_notes = execution.context_notes.len,
+        };
+    }
+
+    pub fn eql(self: SavedTurnKey, other: SavedTurnKey) bool {
+        return self.tool_steps == other.tool_steps and
+            self.steering == other.steering and
+            self.context_notes == other.context_notes;
+    }
+};
+
 const JsHostSessionOwner = struct {
     state: session_codec.DurableSessionState,
     revision: ?[]u8,
+    /// The in-flight turn as the stored checkpoint holds it. Null when no
+    /// checkpoint is stored; a session change starts it null.
+    saved_turn: ?SavedTurnKey = null,
 
     pub fn deinit(self: *JsHostSessionOwner, alloc: Allocator) void {
         self.state.deinit(alloc);
@@ -1028,6 +1497,264 @@ pub const TranscriptArchiveRead = struct {
     }
 };
 
+/// Scans a resumed session's log for undelivered `input_accepted` records and
+/// verifies their snapshot files off the main thread; the main loop owns
+/// applying the result and withdrawing the records. Uses `std.heap.c_allocator`
+/// so either thread can free.
+pub const PendingInputRestore = struct {
+    pub const Queued = struct {
+        session_id: []u8,
+        reader: session_adapter.PendingInputsReader,
+
+        pub fn deinit(self: *Queued) void {
+            alloc.free(self.session_id);
+            self.reader.deinit();
+            self.* = undefined;
+        }
+    };
+
+    pub const Task = struct {
+        future: ?std.Io.Future(void) = null,
+        done: std.atomic.Value(bool) = .init(false),
+        cancel_requested: std.atomic.Value(bool) = .init(false),
+        session_id: []u8,
+        reader: session_adapter.PendingInputsReader,
+        pending: ?session_adapter.Session.PendingAcceptedInputs = null,
+        image_verified: [][]bool = &.{},
+        failure: ?anyerror = null,
+        next: ?*Task = null,
+
+        fn run(self: *Task) void {
+            defer self.done.store(true, .release);
+            var pending = self.reader.read(alloc, &self.cancel_requested) catch |err| {
+                self.failure = err;
+                return;
+            };
+            errdefer pending.deinit(alloc);
+            const verified = verifyAcceptedImages(pending.images, &self.cancel_requested) catch |err| {
+                self.failure = err;
+                return;
+            };
+            self.image_verified = verified;
+            self.pending = pending;
+        }
+
+        pub fn deinit(self: *Task) void {
+            freeVerifiedImages(self.image_verified);
+            if (self.pending) |*pending| pending.deinit(alloc);
+            self.reader.deinit();
+            alloc.free(self.session_id);
+            alloc.destroy(self);
+        }
+    };
+
+    pub const State = union(enum) {
+        idle,
+        queued: Queued,
+        running: *Task,
+    };
+
+    state: State = .idle,
+    retired_head: ?*Task = null,
+
+    const alloc = std.heap.c_allocator;
+
+    pub fn isActive(self: *const PendingInputRestore) bool {
+        if (comptime !runtime_profile.host.durable_sessions) return false;
+        return self.state != .idle;
+    }
+
+    pub fn needsFastPoll(self: *const PendingInputRestore) bool {
+        if (comptime !runtime_profile.host.durable_sessions) return false;
+        return switch (self.state) {
+            .idle => false,
+            .queued => true,
+            .running => |task| !task.done.load(.acquire),
+        };
+    }
+
+    pub fn readySessionId(self: *const PendingInputRestore) ?[]const u8 {
+        if (comptime !runtime_profile.host.durable_sessions) return null;
+        const task = switch (self.state) {
+            .running => |t| t,
+            .idle, .queued => return null,
+        };
+        if (!task.done.load(.acquire)) return null;
+        return task.session_id;
+    }
+
+    /// Takes ownership of `reader`, freeing it even on allocation error.
+    pub fn queue(
+        self: *PendingInputRestore,
+        session_id: []const u8,
+        reader: session_adapter.PendingInputsReader,
+    ) !void {
+        if (comptime !runtime_profile.host.durable_sessions) return;
+        var owned_reader = reader;
+        self.abandonActive("session_changed");
+        const id_copy = alloc.dupe(u8, session_id) catch |err| {
+            owned_reader.deinit();
+            return err;
+        };
+        self.state = .{ .queued = .{ .session_id = id_copy, .reader = owned_reader } };
+    }
+
+    pub fn startQueued(self: *PendingInputRestore) !void {
+        if (comptime !runtime_profile.host.durable_sessions) return;
+        var queued = switch (self.state) {
+            .queued => |q| q,
+            .idle, .running => return,
+        };
+        self.state = .idle;
+        const task = alloc.create(Task) catch |err| {
+            queued.deinit();
+            return err;
+        };
+        task.* = .{ .session_id = queued.session_id, .reader = queued.reader };
+        if (comptime builtin.single_threaded or host_target.is_wasm) {
+            task.run();
+        } else {
+            task.future = io_mod.getIo().concurrent(Task.run, .{task}) catch |err| {
+                task.deinit();
+                return err;
+            };
+        }
+        self.state = .{ .running = task };
+    }
+
+    pub fn onSessionClosed(self: *PendingInputRestore) void {
+        if (comptime !runtime_profile.host.durable_sessions) return;
+        switch (self.state) {
+            .idle => {},
+            .queued => self.abandonActive("session_changed"),
+            .running => |task| task.cancel_requested.store(true, .release),
+        }
+    }
+
+    pub fn abandonActive(self: *PendingInputRestore, reason: []const u8) void {
+        if (comptime !runtime_profile.host.durable_sessions) return;
+        switch (self.state) {
+            .idle => return,
+            .queued => |*queued| {
+                debug_trace.logf("session", "event=pending_input_restore_dropped reason={s} session={s}", .{ reason, queued.session_id });
+                queued.deinit();
+                self.state = .idle;
+            },
+            .running => |task| {
+                task.cancel_requested.store(true, .release);
+                task.next = self.retired_head;
+                self.retired_head = task;
+                self.state = .idle;
+                debug_trace.logf("session", "event=pending_input_restore_dropped reason={s} session={s}", .{ reason, task.session_id });
+            },
+        }
+    }
+
+    pub fn reapRetired(self: *PendingInputRestore) void {
+        if (comptime !runtime_profile.host.durable_sessions) return;
+        var prev: ?*Task = null;
+        var curr = self.retired_head;
+        while (curr) |task| {
+            const next = task.next;
+            if (task.done.load(.acquire)) {
+                if (prev) |p| p.next = next else self.retired_head = next;
+                if (task.future) |*future| future.await(io_mod.getIo());
+                task.deinit();
+            } else {
+                prev = task;
+            }
+            curr = next;
+        }
+    }
+
+    /// Caller owns the returned `Task` and must call `task.deinit()`.
+    pub fn takeCompleted(self: *PendingInputRestore) ?*Task {
+        if (comptime !runtime_profile.host.durable_sessions) return null;
+        self.reapRetired();
+        const task = switch (self.state) {
+            .running => |t| t,
+            .idle, .queued => return null,
+        };
+        if (!task.done.load(.acquire)) return null;
+        if (task.future) |*future| future.await(io_mod.getIo());
+        task.future = null;
+        self.state = .idle;
+        return task;
+    }
+
+    pub fn deinit(self: *PendingInputRestore) void {
+        if (comptime !runtime_profile.host.durable_sessions) return;
+        switch (self.state) {
+            .idle => {},
+            .queued => |*queued| {
+                debug_trace.logf("session", "event=pending_input_restore_dropped reason=deinit session={s}", .{queued.session_id});
+                queued.deinit();
+            },
+            .running => |task| {
+                if (!task.done.load(.acquire)) {
+                    debug_trace.logf("session", "event=pending_input_restore_dropped reason=deinit session={s}", .{task.session_id});
+                }
+                task.cancel_requested.store(true, .release);
+                if (task.future) |*future| future.await(io_mod.getIo());
+                task.deinit();
+            },
+        }
+        self.state = .idle;
+        while (self.retired_head) |task| {
+            self.retired_head = task.next;
+            task.cancel_requested.store(true, .release);
+            if (task.future) |*future| future.await(io_mod.getIo());
+            task.deinit();
+        }
+    }
+
+    fn verifyAcceptedImages(
+        images: []const []const session_adapter.Session.PendingAcceptedImage,
+        cancel_requested: *const std.atomic.Value(bool),
+    ) ![][]bool {
+        if (images.len == 0) return &.{};
+        const out = try alloc.alloc([]bool, images.len);
+        var built: usize = 0;
+        errdefer {
+            for (out[0..built]) |row| {
+                if (row.len > 0) alloc.free(row);
+            }
+            alloc.free(out);
+        }
+        for (images) |prompt_images| {
+            if (prompt_images.len == 0) {
+                out[built] = &.{};
+                built += 1;
+                continue;
+            }
+            const row = try alloc.alloc(bool, prompt_images.len);
+            out[built] = row;
+            built += 1;
+            for (prompt_images, row) |img, *ok| {
+                if (cancel_requested.load(.acquire)) return error.PendingInputRestoreCancelled;
+                const valid = image_attachments.verifySnapshotFile(
+                    img.snapshot_path,
+                    img.snapshot_sha256,
+                    img.media_type,
+                );
+                if (!valid) {
+                    debug_trace.logf("session", "event=accepted_image_restore_skipped id={d} reason=missing_or_mismatch", .{img.id});
+                }
+                ok.* = valid;
+            }
+        }
+        return out;
+    }
+
+    fn freeVerifiedImages(verified: [][]bool) void {
+        if (verified.len == 0) return;
+        for (verified) |row| {
+            if (row.len > 0) alloc.free(row);
+        }
+        alloc.free(verified);
+    }
+};
+
 pub const Persistence = struct {
     // Serializes event-log mutations with worker usage callbacks. Usage takes
     // its checkpoint mutex first, so callers must not checkpoint while held.
@@ -1058,19 +1785,29 @@ pub const Persistence = struct {
     process_ultrafast_override: ?bool = null,
     session_picker: SessionPicker = .{},
     session_picker_load: SessionPickerLoad = .{},
+    /// The picker's open of the session Enter chose, off the UI thread.
+    session_picker_open: SessionPickerOpen = .{},
     session_picker_cache: SessionPickerCatalogCache = .{},
     fork_menu: ForkMenu = .{},
     /// How many subagent tasks the last switch stopped, for its notice in
     /// the session it opens (D97).
     switch_stopped_tasks: usize = 0,
+    /// How many accepted user prompts stayed queued in the previous session
+    /// across `/new` or session switch, for its notice in the opened session.
+    switch_kept_queued_prompts: usize = 0,
     title_generation: TitleGenerationLoad = .{},
     degraded_warning_emitted: bool = false,
     pending_cancelled_command: ?PendingCancelledCommand = null,
     /// Where the older compaction cycles Ctrl+O read start in the session log
     /// (`loadTranscriptArchive`).
     transcript_archive_boundaries: TranscriptArchiveBoundaries = .{},
+    /// The cursor where the resumed session's in-memory replay began, or null
+    /// when the entire current session is held in memory.
+    resumed_archive_boundary: ?session_adapter.LogCursor = null,
     /// The background read of the cycle Ctrl+O asked for.
     transcript_archive_read: TranscriptArchiveRead = .{},
+    /// The deferred, off-main-thread restore of undelivered accepted prompts.
+    pending_input_restore: PendingInputRestore = .{},
     image_snapshot_temp_dir: ?[]u8 = null,
     resume_handoff_intent: ResumeHandoffIntent = .none,
     pending_live_session_policy: ?BackgroundSessionPolicy = null,
@@ -1078,6 +1815,9 @@ pub const Persistence = struct {
     /// The request the resumed session's newest turn left unfinished, which
     /// `startPendingResume` sends again once the worker runs.
     pending_request_resume: ?types.RecoveryResume = null,
+    /// The noted request's turn stopped between steps for an upgrade's
+    /// restart: `startPendingResume` continues it as the same turn.
+    pending_resume_yielded: bool = false,
     /// Plain `fx` checks, once its first frame is on screen, whether the
     /// session `fx -c` opens left a turn unfinished.
     interrupted_turn_hint_pending: bool = false,
@@ -1095,7 +1835,7 @@ pub const Persistence = struct {
     /// in a static release-binary template.
     pub fn initInto(storage: *Persistence) void {
         comptime {
-            if (@typeInfo(Persistence).@"struct".field_names.len != 37) {
+            if (@typeInfo(Persistence).@"struct".field_names.len != 42) {
                 @compileError("update Persistence.initInto for the changed field set");
             }
         }
@@ -1119,19 +1859,24 @@ pub const Persistence = struct {
         storage.process_ultrafast_override = null;
         storage.session_picker = .{};
         storage.session_picker_load = .{};
+        storage.session_picker_open = .{};
         storage.session_picker_cache = .{};
         storage.fork_menu = .{};
         storage.switch_stopped_tasks = 0;
+        storage.switch_kept_queued_prompts = 0;
         storage.title_generation = .{};
         storage.degraded_warning_emitted = false;
         storage.pending_cancelled_command = null;
         storage.transcript_archive_boundaries = .{};
+        storage.resumed_archive_boundary = null;
         storage.transcript_archive_read = .{};
+        storage.pending_input_restore = .{};
         storage.image_snapshot_temp_dir = null;
         storage.resume_handoff_intent = .none;
         storage.pending_live_session_policy = null;
         storage.pending_live_session_wait = null;
         storage.pending_request_resume = null;
+        storage.pending_resume_yielded = false;
         storage.interrupted_turn_hint_pending = false;
         storage.shutdown_failure = null;
         storage.v2_store = null;
@@ -1203,11 +1948,13 @@ pub const Persistence = struct {
         if (self.process_model_override) |model| alloc.free(model);
         self.session_picker.deinit(alloc);
         self.session_picker_load.deinit();
+        self.session_picker_open.deinit();
         if (catalog == .free) self.session_picker_cache.deinit();
         self.fork_menu.close(alloc);
         self.title_generation.deinit();
-        // Before the store, which the read's reader reads through.
+        // Before the store, which the readers read through.
         self.transcript_archive_read.cancel();
+        self.pending_input_restore.deinit();
         self.transcript_archive_boundaries.deinit(alloc);
         // After the picker thread, which lists through it, has joined.
         if (self.v2_store) |store| {
@@ -1215,6 +1962,14 @@ pub const Persistence = struct {
             alloc.destroy(store);
         }
         self.* = undefined;
+    }
+
+    /// Whether the picker shows a listing's first part, v2's sessions,
+    /// while the listing still reads v1's: a search with no match yet may
+    /// match once those arrive.
+    pub fn pickerListingRest(self: *const Persistence) bool {
+        const cache = &self.session_picker_cache;
+        return self.session_picker.active and cache.ready and !cache.complete and self.session_picker_load.task != null;
     }
 
     /// Takes `store` and keeps it at a stable address. Sessions point at
@@ -1336,4 +2091,429 @@ test "cancelling a running Ctrl+O archive read stops it, and the next read finis
     try std.testing.expectEqual(@as(usize, 300), task.turns.items.len);
     read.finish();
     try std.testing.expect(!read.busy());
+}
+
+test "Enter starts an open only when none is in flight, and queues one behind an abandoned open" {
+    const Plan = SessionPickerOpen.EnterPlan;
+    try std.testing.expectEqual(Plan.start, SessionPickerOpen.planEnter(false, false, false));
+    // A second Enter does nothing (`SessionOpen.tla` OneOpen).
+    try std.testing.expectEqual(Plan.ignore, SessionPickerOpen.planEnter(true, false, false));
+    try std.testing.expectEqual(Plan.ignore, SessionPickerOpen.planEnter(true, true, true));
+    // Never beside the abandoned open, which may still hold the session's
+    // lock (`SessionOpen.tla` NoUseAfterFree, OneLockPerSession).
+    try std.testing.expectEqual(Plan.queue, SessionPickerOpen.planEnter(true, true, false));
+}
+
+test "a finished open stage is dropped once abandoned, else fails, replays, or installs" {
+    const Plan = SessionPickerOpen.DonePlan;
+    // `SessionOpen.tla` NoHalfOpen: abandoned wins over every outcome.
+    try std.testing.expectEqual(Plan.drop, SessionPickerOpen.planDone(true, .read, null));
+    try std.testing.expectEqual(Plan.drop, SessionPickerOpen.planDone(true, .finalize, null));
+    try std.testing.expectEqual(Plan.drop, SessionPickerOpen.planDone(true, .read, error.SessionBusy));
+    try std.testing.expectEqual(Plan.fail, SessionPickerOpen.planDone(false, .read, error.SessionBusy));
+    try std.testing.expectEqual(Plan.fail, SessionPickerOpen.planDone(false, .finalize, error.OutOfMemory));
+    try std.testing.expectEqual(Plan.replay, SessionPickerOpen.planDone(false, .read, null));
+    try std.testing.expectEqual(Plan.install, SessionPickerOpen.planDone(false, .finalize, null));
+}
+
+/// A saved session with `turns` turns, closed so an open can take it.
+const OpenTestHome = struct {
+    tmp: std.testing.TmpDir,
+    home: []u8,
+    store: session_adapter.Store,
+    id: []u8,
+    model: [1]u8 = "m".*,
+
+    fn init(self: *OpenTestHome, turns: usize) !void {
+        const alloc = std.testing.allocator;
+        self.* = .{ .tmp = std.testing.tmpDir(.{ .iterate = true }), .home = undefined, .store = undefined, .id = undefined };
+        errdefer self.tmp.cleanup();
+        self.home = try io_mod.dirRealpathAlloc(alloc, self.tmp.dir, ".");
+        errdefer alloc.free(self.home);
+        self.store = try session_adapter.Store.open(alloc, self.home);
+        errdefer self.store.deinit(alloc);
+        const session = try session_adapter.Session.create(alloc, &self.store, "/w", .app, .{
+            .preferences = .{ .model = &self.model, .effort = .auto, .fast_mode = false },
+            .language = types.ConversationLanguage.default(),
+            .permission_state = .{},
+        });
+        defer session.close();
+        for (0..turns) |_| {
+            try session.commitTurn(.{ .assistant = .{
+                .user = .{ .text = @constCast("question") },
+                .assistant = @constCast("answer"),
+            } }, types.ConversationLanguage.default());
+        }
+        self.id = try alloc.dupe(u8, session.id());
+    }
+
+    fn deinit(self: *OpenTestHome) void {
+        const alloc = std.testing.allocator;
+        alloc.free(self.id);
+        self.store.deinit(alloc);
+        alloc.free(self.home);
+        self.tmp.cleanup();
+    }
+
+    fn request(self: *OpenTestHome) !SessionPickerOpen.Request {
+        return SessionPickerOpen.Request.init(self.id, "/w");
+    }
+
+    /// Whether another open of the session can take its writer lock now.
+    fn lockFree(self: *OpenTestHome) !bool {
+        const session = session_adapter.Session.resumeSessionWithoutWaiting(std.heap.c_allocator, &self.store, .{ .id = self.id }, "/w", .app) catch |err| switch (err) {
+            error.SessionBusy => return false,
+            else => return err,
+        };
+        session.close();
+        return true;
+    }
+};
+
+fn waitForOpenStage(open: *SessionPickerOpen) !*SessionPickerOpen.Task {
+    for (0..5000) |_| {
+        if (open.completed()) |task| return task;
+        io_mod.sleep(std.time.ns_per_ms);
+    }
+    return error.TestSessionOpenTimedOut;
+}
+
+/// A replay that counts its finalize and its free.
+const CountingReplay = struct {
+    finalized: usize = 0,
+    freed: usize = 0,
+
+    fn finalize(state: *anyopaque) anyerror!void {
+        const self: *CountingReplay = @ptrCast(@alignCast(state));
+        self.finalized += 1;
+    }
+
+    fn free(state: *anyopaque) void {
+        const self: *CountingReplay = @ptrCast(@alignCast(state));
+        self.freed += 1;
+    }
+
+    fn replay(self: *CountingReplay) SessionPickerOpen.Replay {
+        return .{ .state = self, .finalize_fn = finalize, .deinit_fn = free };
+    }
+};
+
+test "an open reads the session off the calling thread, then the replay is finalized there too, and the install takes the session" {
+    var home: OpenTestHome = undefined;
+    try home.init(2);
+    defer home.deinit();
+    var open: SessionPickerOpen = .{};
+    defer open.deinit();
+
+    try std.testing.expect(try open.enter(&home.store, try home.request()));
+    try std.testing.expectEqualStrings(home.id, open.openingId().?);
+    // A second Enter while it runs opens nothing extra.
+    try std.testing.expect(!try open.enter(&home.store, try home.request()));
+
+    const read = try waitForOpenStage(&open);
+    try std.testing.expectEqual(SessionPickerOpen.DonePlan.replay, SessionPickerOpen.planDone(read.abandoned, read.stage, read.failure));
+    try std.testing.expectEqual(@as(usize, 2), read.cycle.items.len);
+    try std.testing.expect(read.resumed != null and read.ran_only_here);
+    // The read holds the session open: no other open can take it.
+    try std.testing.expect(!try home.lockFree());
+
+    var counting: CountingReplay = .{};
+    const replaying = open.beginReplay();
+    replaying.replay = counting.replay();
+    try std.testing.expect(open.completed() == null);
+    try open.startFinalize();
+    const finalized = try waitForOpenStage(&open);
+    try std.testing.expectEqual(SessionPickerOpen.DonePlan.install, SessionPickerOpen.planDone(finalized.abandoned, finalized.stage, finalized.failure));
+    try std.testing.expectEqual(@as(usize, 1), counting.finalized);
+
+    const session = finalized.takeSession();
+    try open.finish();
+    try std.testing.expectEqual(@as(usize, 1), counting.freed);
+    try std.testing.expect(open.openingId() == null and !open.busy());
+    session.close();
+    try std.testing.expect(try home.lockFree());
+}
+
+test "Esc during the replay frees the open at once and gives the session's lock back" {
+    var home: OpenTestHome = undefined;
+    try home.init(1);
+    defer home.deinit();
+    var open: SessionPickerOpen = .{};
+    defer open.deinit();
+
+    try std.testing.expect(try open.enter(&home.store, try home.request()));
+    _ = try waitForOpenStage(&open);
+    var counting: CountingReplay = .{};
+    open.beginReplay().replay = counting.replay();
+    open.cancel("test");
+    try std.testing.expect(!open.busy());
+    try std.testing.expectEqual(@as(usize, 1), counting.freed);
+    try std.testing.expectEqual(@as(usize, 0), counting.finalized);
+    try std.testing.expect(try home.lockFree());
+}
+
+test "Esc while the worker runs leaves its result to the poll, and an Enter meanwhile waits for that result to be freed" {
+    var home: OpenTestHome = undefined;
+    try home.init(1);
+    defer home.deinit();
+    var open: SessionPickerOpen = .{};
+    defer open.deinit();
+
+    try std.testing.expect(try open.enter(&home.store, try home.request()));
+    open.cancel("test");
+    // Abandoned: the row no longer shows it as opening.
+    try std.testing.expect(open.openingId() == null and open.busy());
+    try std.testing.expect(try open.enter(&home.store, try home.request()));
+    try std.testing.expectEqualStrings(home.id, open.openingId().?);
+
+    const abandoned = try waitForOpenStage(&open);
+    try std.testing.expectEqual(SessionPickerOpen.DonePlan.drop, SessionPickerOpen.planDone(abandoned.abandoned, abandoned.stage, abandoned.failure));
+    try open.finish();
+    // The queued open starts only now, and reads the session whole.
+    const read = try waitForOpenStage(&open);
+    try std.testing.expectEqual(@as(?anyerror, null), read.failure);
+    try std.testing.expect(!read.abandoned);
+    try open.finish();
+    try std.testing.expect(try home.lockFree());
+}
+
+test "an open of a session that is gone fails with its reason and holds nothing" {
+    var home: OpenTestHome = undefined;
+    try home.init(1);
+    defer home.deinit();
+    var open: SessionPickerOpen = .{};
+    defer open.deinit();
+
+    try std.testing.expect(try open.enter(&home.store, try SessionPickerOpen.Request.init("missing", "/w")));
+    const task = try waitForOpenStage(&open);
+    try std.testing.expect(task.failure != null);
+    try std.testing.expectEqual(SessionPickerOpen.DonePlan.fail, SessionPickerOpen.planDone(task.abandoned, task.stage, task.failure));
+    try std.testing.expect(task.session == null);
+    try open.finish();
+    try std.testing.expect(!open.busy());
+}
+
+/// Copies the first "plain" session of `tests/fixtures/v1-sessions` into the
+/// home's `~/.fx/sessions`, unconverted, with a symlink in its `terminal/`
+/// folder that a conversion leaves out and tells about. Caller owns the id.
+fn addV1SessionWithLeftOutFile(home: *OpenTestHome) ![]u8 {
+    return addV1SessionLeavingOut(home, "badlink");
+}
+
+/// As `addV1SessionWithLeftOutFile`, with the symlink named `link_name`.
+fn addV1SessionLeavingOut(home: *OpenTestHome, link_name: []const u8) ![]u8 {
+    const io = io_mod.getIo();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fixtures_path = try std.Io.Dir.path.join(a, &.{ @import("test_paths").source_root, "..", "tests", "fixtures", "v1-sessions" });
+    var fixtures = try std.Io.Dir.cwd().openDir(io, fixtures_path, .{});
+    defer fixtures.close(io);
+    const manifest = try fixtures.readFileAlloc(io, "manifest.json", a, .limited(1 << 16));
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, manifest, .{});
+    const id = parsed.object.get("kinds").?.object.get("plain").?.array.items[0].string;
+
+    var source = try fixtures.openDir(io, try std.Io.Dir.path.join(a, &.{ "plain", "sessions", id }), .{ .iterate = true });
+    defer source.close(io);
+    var fx_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(home.tmp.dir, ".fx");
+    defer fx_dir.close();
+    var sessions = try io_mod.openOrCreateVerifiedPrivateDir(&fx_dir, "sessions");
+    defer sessions.close();
+    var target = try io_mod.openOrCreateVerifiedPrivateDir(&sessions, id);
+    defer target.close();
+    var walker = try source.walk(a);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| switch (entry.kind) {
+        .directory => try target.dir.createDir(io, entry.path, .fromMode(0o700)),
+        .file => try target.dir.writeFile(io, .{
+            .sub_path = entry.path,
+            .data = try source.readFileAlloc(io, entry.path, a, .limited(1 << 24)),
+            .flags = .{ .permissions = .fromMode(0o600) },
+        }),
+        else => return error.UnexpectedFixtureEntry,
+    };
+    target.dir.createDir(io, "terminal", .fromMode(0o700)) catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => return err,
+    };
+    try target.dir.symLink(io, "/etc/hosts", try std.Io.Dir.path.join(a, &.{ "terminal", link_name }), .{});
+    return std.testing.allocator.dupe(u8, id);
+}
+
+test "a converting open keeps what it left out for the install, and never tells the store's hook, which writes to the screen the UI thread draws" {
+    var home: OpenTestHome = undefined;
+    try home.init(0);
+    defer home.deinit();
+    const id = try addV1SessionWithLeftOutFile(&home);
+    defer std.testing.allocator.free(id);
+    var hooked = std.atomic.Value(usize).init(0);
+    home.store.notice = .{ .context = &hooked, .emit = struct {
+        fn emit(context: ?*anyopaque, text: []const u8) void {
+            _ = text;
+            const count: *std.atomic.Value(usize) = @ptrCast(@alignCast(context.?));
+            _ = count.fetchAdd(1, .seq_cst);
+        }
+    }.emit };
+    var open: SessionPickerOpen = .{};
+    defer open.deinit();
+
+    try std.testing.expect(try open.enter(&home.store, try SessionPickerOpen.Request.init(id, "/w")));
+    const task = try waitForOpenStage(&open);
+    try std.testing.expectEqual(@as(?anyerror, null), task.failure);
+    try std.testing.expectEqual(@as(usize, 0), hooked.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 1), task.notices.items.len);
+    try std.testing.expect(std.mem.find(u8, task.notices.items[0], "converted without terminal/badlink") != null);
+
+    var shown: std.ArrayList(u8) = .empty;
+    defer shown.deinit(std.testing.allocator);
+    task.showNotices(.{
+        .context = &shown,
+        .emit = struct {
+            fn emit(context: ?*anyopaque, text: []const u8) void {
+                const out: *std.ArrayList(u8) = @ptrCast(@alignCast(context.?));
+                // A line lost here fails the check that follows.
+                out.appendSlice(std.testing.allocator, text) catch {};
+            }
+        }.emit,
+    });
+    try std.testing.expect(std.mem.find(u8, shown.items, "converted without terminal/badlink") != null);
+    try std.testing.expectEqual(@as(usize, 0), task.notices.items.len);
+    try open.finish();
+}
+
+test "a left-out file whose name holds escape bytes is kept as terminal-safe text" {
+    var home: OpenTestHome = undefined;
+    try home.init(0);
+    defer home.deinit();
+    const id = try addV1SessionLeavingOut(&home, "bad\x1b[31m\x1b]0;owned\x07link");
+    defer std.testing.allocator.free(id);
+    var open: SessionPickerOpen = .{};
+    defer open.deinit();
+
+    try std.testing.expect(try open.enter(&home.store, try SessionPickerOpen.Request.init(id, "/w")));
+    const task = try waitForOpenStage(&open);
+    try std.testing.expectEqual(@as(?anyerror, null), task.failure);
+    try std.testing.expectEqual(@as(usize, 1), task.notices.items.len);
+    const line = task.notices.items[0];
+    try std.testing.expect(std.mem.findScalar(u8, line, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, line, 0x07) == null);
+    try std.testing.expect(std.mem.find(u8, line, "converted without terminal/bad") != null);
+    try open.finish();
+}
+
+test "a theme change waits while the UI replays or the worker finalizes an open, even an abandoned one" {
+    var home: OpenTestHome = undefined;
+    try home.init(1);
+    defer home.deinit();
+    var open: SessionPickerOpen = .{};
+    defer open.deinit();
+    try std.testing.expect(!open.holdsTheme());
+
+    try std.testing.expect(try open.enter(&home.store, try home.request()));
+    // The read touches no theme.
+    try std.testing.expect(!open.holdsTheme());
+    _ = try waitForOpenStage(&open);
+    try std.testing.expect(!open.holdsTheme());
+
+    const HeldReplay = struct {
+        release: std.atomic.Value(bool) = .init(false),
+
+        fn finalize(state: *anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(state));
+            while (!self.release.load(.acquire)) io_mod.sleep(std.time.ns_per_ms);
+        }
+
+        fn free(_: *anyopaque) void {}
+    };
+    var held: HeldReplay = .{};
+    open.beginReplay().replay = .{ .state = &held, .finalize_fn = HeldReplay.finalize, .deinit_fn = HeldReplay.free };
+    try std.testing.expect(open.holdsTheme());
+    try open.startFinalize();
+    try std.testing.expect(open.holdsTheme());
+    // Esc gives the finalize up, but its worker still reads the theme
+    // until it ends and the poll frees it.
+    open.cancel("test");
+    try std.testing.expect(open.holdsTheme());
+    held.release.store(true, .release);
+    _ = try waitForOpenStage(&open);
+    // Its worker ended, and it never installs: the theme is free before any
+    // poll, which an open on a hidden instance never gets.
+    try std.testing.expect(!open.holdsTheme());
+    try open.finish();
+    try std.testing.expect(!open.holdsTheme());
+}
+
+test "the theme hold ends on every path: an abandoned read at once, a failed finalize at its poll, and teardown" {
+    var home: OpenTestHome = undefined;
+    try home.init(1);
+    defer home.deinit();
+    var open: SessionPickerOpen = .{};
+    defer open.deinit();
+
+    try std.testing.expect(try open.enter(&home.store, try home.request()));
+    open.cancel("test");
+    try std.testing.expect(!open.holdsTheme());
+    if (open.task != null) {
+        _ = try waitForOpenStage(&open);
+        try open.finish();
+    }
+
+    const FailingReplay = struct {
+        fn finalize(_: *anyopaque) anyerror!void {
+            return error.TestFinalizeFailed;
+        }
+
+        fn free(_: *anyopaque) void {}
+    };
+    var state: u8 = 0;
+    try std.testing.expect(try open.enter(&home.store, try home.request()));
+    _ = try waitForOpenStage(&open);
+    open.beginReplay().replay = .{ .state = &state, .finalize_fn = FailingReplay.finalize, .deinit_fn = FailingReplay.free };
+    try open.startFinalize();
+    const failed = try waitForOpenStage(&open);
+    try std.testing.expectEqual(SessionPickerOpen.DonePlan.fail, SessionPickerOpen.planDone(failed.abandoned, failed.stage, failed.failure));
+    // The poll that shows the failure frees it, and the hold with it.
+    try std.testing.expect(open.holdsTheme());
+    try open.finish();
+    try std.testing.expect(!open.holdsTheme());
+
+    try std.testing.expect(try open.enter(&home.store, try home.request()));
+    _ = try waitForOpenStage(&open);
+    var counting: CountingReplay = .{};
+    open.beginReplay().replay = counting.replay();
+    try std.testing.expect(open.holdsTheme());
+    open.deinit();
+    try std.testing.expect(!open.holdsTheme());
+}
+
+test "a listing's first part shows from the cache but is never fresh, and the whole listing replaces it" {
+    const alloc = std.heap.c_allocator;
+    var cache: SessionPickerCatalogCache = .{};
+    defer cache.deinit();
+    var part: session_catalog_cache.ActionableSessionCatalog = .{};
+    try part.summaries.append(alloc, .{
+        .id = try alloc.dupe(u8, "v2"),
+        .created_at_ms = 1,
+        .updated_at_ms = 2,
+        .conversation_language = types.ConversationLanguage.default(),
+        .history_len = 1,
+    });
+    try cache.installFirstPart(&part, null);
+    try std.testing.expect(cache.matches(null));
+    // A reopen shows these rows and lists again for v1's.
+    try std.testing.expect(!cache.isFresh());
+
+    var whole: session_catalog_cache.ActionableSessionCatalog = .{};
+    for ([_][]const u8{ "v1", "v2" }) |id| {
+        try whole.summaries.append(alloc, .{
+            .id = try alloc.dupe(u8, id),
+            .created_at_ms = 1,
+            .updated_at_ms = 2,
+            .conversation_language = types.ConversationLanguage.default(),
+            .history_len = 1,
+        });
+    }
+    try cache.install(&whole, null);
+    try std.testing.expect(cache.isFresh());
+    try std.testing.expectEqual(@as(usize, 2), cache.catalog.summaries.items.len);
 }

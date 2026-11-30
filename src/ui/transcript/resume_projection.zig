@@ -8,6 +8,7 @@ const command_output_runtime = @import("command_output_runtime.zig");
 const source_preparation = @import("source_preparation.zig");
 const transcript_runtime = @import("runtime.zig");
 const transcript_store = @import("store.zig");
+const question_resolution = @import("../render_engine/question_resolution.zig");
 
 const Allocator = std.mem.Allocator;
 const TranscriptRuntime = transcript_runtime.TranscriptRuntime;
@@ -84,6 +85,7 @@ pub const ResumeProjection = struct {
             .body = owned.body,
             .visibility = owned.visibility,
             .detail = owned.detail,
+            .detail_visibility = owned.detail_visibility,
         } });
     }
 
@@ -122,12 +124,6 @@ pub const ResumeProjection = struct {
             .bytes = owned,
             .class = class,
         } });
-    }
-
-    pub fn appendReplaceableLine(self: *ResumeProjection, text: []const u8) !u32 {
-        const entry_id = try self.appendRawClassified(text, .unknown_raw);
-        if (entry_id != 0) self.runtime.notebook.replaceable_last_line = true;
-        return entry_id;
     }
 
     pub fn appendToolStatus(
@@ -178,6 +174,17 @@ pub const ResumeProjection = struct {
             .id = self.runtime.notebook.next_entry_id,
             .created_at_ms = self.created_at_ms,
             .block = block,
+        } });
+    }
+
+    /// Copies `answers`; the caller keeps its own.
+    pub fn appendQuestionAnswers(self: *ResumeProjection, answers: []const types.QuestionAnswer) !u32 {
+        const owned = try question_resolution.dupeAnswers(self.alloc, answers);
+        errdefer question_resolution.freeAnswers(self.alloc, owned);
+        return self.appendEntry(.{ .question_answers = .{
+            .id = self.runtime.notebook.next_entry_id,
+            .created_at_ms = self.created_at_ms,
+            .answers = owned,
         } });
     }
 
@@ -783,6 +790,41 @@ test "resume projection preserves turn timestamps and usage rows" {
         transcript_runtime.RawEntryClass.turn_summary,
         projection.runtime.notebook.entries.items[2].raw_bytes.class,
     );
+}
+
+test "resume projection stores the turn recap on the turn summary entry" {
+    const alloc = std.testing.allocator;
+    var source: TranscriptRuntime = .{};
+    source.layout.cols = 120;
+    defer source.deinit(alloc);
+
+    var projection = try ResumeProjection.initEmpty(alloc, &source, 42, 1);
+    defer projection.deinit();
+    _ = try projection.appendUserTurn(.{ .text = @constCast("prompt") });
+    const entry_id = try projection.appendToolStatus(.completed, "Read a.txt");
+    try projection.attachHistoricalToolDetail(entry_id, .{
+        .id = "read-a",
+        .name = "read_file",
+        .arguments_json = "{\"path\":\"a.txt\"}",
+    }, .read, .{
+        .tool_call_id = @constCast("read-a"),
+        .tool_name = @constCast("read_file"),
+        .status = .success,
+        .output = @constCast("contents\n"),
+        .output_bytes = 9,
+        .stored_output_bytes = 9,
+        .created_at_ms = 42,
+    });
+    try projection.appendAssistantText("response");
+    try projection.appendTurnSummary(.{ .turn_duration_ms = 1200 });
+
+    const summary_entry = projection.runtime.notebook.entries.items[projection.runtime.notebook.entries.items.len - 1].raw_bytes;
+    try std.testing.expectEqual(transcript_runtime.RawEntryClass.turn_summary, summary_entry.class);
+    try std.testing.expectEqualStrings("Explored 1 file · ", summary_entry.turn_recap.text);
+
+    var prepared = try source_preparation.prepareTranscriptSource(&projection.runtime, alloc, null);
+    defer prepared.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, prepared.bytes, "Explored 1 file") != null);
 }
 
 test "live resume projection preserves an incomplete command block" {

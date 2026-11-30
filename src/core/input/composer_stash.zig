@@ -58,6 +58,49 @@ pub const State = struct {
         self.* = .{};
     }
 
+    /// True when the stash holds something the person typed or attached,
+    /// including a draft that history browsing set aside behind an empty
+    /// composer, which Down would bring back.
+    pub fn holdsInput(self: *const State) bool {
+        return inputHeld(&self.edit, &self.entities, self.history_nav.draftView());
+    }
+
+    /// The same rule as `holdsInput`, for the live composer.
+    pub fn composerHoldsInput(
+        edit: *const editor_state.State,
+        entities: *const registered_entities.State,
+        history: *const composer_history.State,
+    ) bool {
+        return inputHeld(edit, entities, history.draftView());
+    }
+
+    fn inputHeld(
+        edit: *const editor_state.State,
+        entities: *const registered_entities.State,
+        browsed_draft: ?composer_history.EntryView,
+    ) bool {
+        if (edit.input.items.len > 0) return true;
+        if (entities.pasted_blocks.items.len > 0 or
+            entities.image_tokens.items.len > 0 or
+            entities.skill_tokens.items.len > 0) return true;
+        const browsed = browsed_draft orelse return false;
+        return browsed.text.len > 0 or
+            browsed.pasted_blocks.len > 0 or
+            browsed.images.len > 0 or
+            browsed.image_tokens.len > 0 or
+            browsed.skill_tokens.len > 0;
+    }
+
+    /// Puts `text` into a stash that holds no input as one fresh edit: Undo,
+    /// Down, and the next typed key find nothing from before it.
+    pub fn fillEmpty(self: *State, alloc: Allocator, text: []const u8) Allocator.Error!void {
+        try self.edit.setText(alloc, text);
+        self.edit_history.reset(alloc);
+        self.vertical_navigation.reset();
+        self.history_nav.deinit(alloc);
+        self.entities.discardPendingAutoSeparator();
+    }
+
     pub fn deinit(self: *State, alloc: Allocator) void {
         self.edit.deinit(alloc);
         self.entities.deinit(alloc);
@@ -218,4 +261,136 @@ test "composer stash round trip preserves undo history and drops flow edits" {
 
     try std.testing.expectEqualStrings("ab", edit.input.items);
     try std.testing.expectEqual(@as(usize, 1), history.undo_stack.items.len);
+}
+
+test "composer stash holds input for typed text and for each registered entity" {
+    const alloc = std.testing.allocator;
+
+    var empty: State = .{};
+    defer empty.deinit(alloc);
+    try std.testing.expect(!empty.holdsInput());
+
+    var typed: State = .{};
+    defer typed.deinit(alloc);
+    try typed.edit.input.appendSlice(alloc, "draft");
+    try std.testing.expect(typed.holdsInput());
+
+    var pasted: State = .{};
+    defer pasted.deinit(alloc);
+    try pasted.entities.pasted_blocks.append(alloc, .{
+        .id = 1,
+        .text = try alloc.dupe(u8, "block"),
+        .line_count = 1,
+        .span = .{ .raw_start = 0, .raw_end = 5 },
+    });
+    try std.testing.expect(pasted.holdsInput());
+
+    var image: State = .{};
+    defer image.deinit(alloc);
+    try image.entities.image_tokens.append(alloc, .{
+        .span = .{ .raw_start = 0, .raw_end = 5 },
+        .id = 7,
+    });
+    try std.testing.expect(image.holdsInput());
+
+    var skill: State = .{};
+    defer skill.deinit(alloc);
+    try skill.entities.skill_tokens.append(alloc, .{
+        .raw_start = 0,
+        .raw_end = 5,
+        .name = try alloc.dupe(u8, "skill"),
+        .path = try alloc.dupe(u8, "/tmp/s.md"),
+    });
+    try std.testing.expect(skill.holdsInput());
+}
+
+test "composer stash holds a draft that history browsing set aside behind an empty composer" {
+    const alloc = std.testing.allocator;
+
+    // Browsing that started from an empty composer sets aside nothing.
+    var browsed_empty: State = .{};
+    defer browsed_empty.deinit(alloc);
+    browsed_empty.history_nav = .{ .draft = .{}, .index = 0 };
+    try std.testing.expect(!browsed_empty.holdsInput());
+
+    var browsed_text: State = .{};
+    defer browsed_text.deinit(alloc);
+    browsed_text.history_nav = .{ .draft = .{}, .index = 0 };
+    try browsed_text.history_nav.draft.?.text.appendSlice(alloc, "kept draft");
+    try std.testing.expect(browsed_text.holdsInput());
+
+    var browsed_image: State = .{};
+    defer browsed_image.deinit(alloc);
+    browsed_image.history_nav = .{ .draft = .{}, .index = 0 };
+    try browsed_image.history_nav.draft.?.images.append(alloc, .{
+        .path = try alloc.dupe(u8, "/tmp/a.png"),
+        .media_type = try alloc.dupe(u8, "image/png"),
+    });
+    try std.testing.expect(browsed_image.holdsInput());
+
+    var browsed_skill: State = .{};
+    defer browsed_skill.deinit(alloc);
+    browsed_skill.history_nav = .{ .draft = .{}, .index = 0 };
+    try browsed_skill.history_nav.draft.?.skill_tokens.append(alloc, .{
+        .raw_start = 0,
+        .raw_end = 5,
+        .name = try alloc.dupe(u8, "skill"),
+        .path = try alloc.dupe(u8, "/tmp/s.md"),
+    });
+    try std.testing.expect(browsed_skill.holdsInput());
+}
+
+test "composer stash and live composer hold a browsed draft's pasted blocks and image tokens" {
+    const alloc = std.testing.allocator;
+
+    var browsed_paste: State = .{};
+    defer browsed_paste.deinit(alloc);
+    browsed_paste.history_nav = .{ .draft = .{}, .index = 0 };
+    try browsed_paste.history_nav.draft.?.pasted_blocks.append(alloc, .{
+        .id = 1,
+        .text = try alloc.dupe(u8, "block"),
+        .line_count = 1,
+        .span = .{ .raw_start = 0, .raw_end = 5 },
+    });
+    try std.testing.expect(browsed_paste.holdsInput());
+
+    var browsed_image_token: State = .{};
+    defer browsed_image_token.deinit(alloc);
+    browsed_image_token.history_nav = .{ .draft = .{}, .index = 0 };
+    try browsed_image_token.history_nav.draft.?.image_tokens.append(alloc, .{
+        .span = .{ .raw_start = 0, .raw_end = 5 },
+        .id = 7,
+    });
+    try std.testing.expect(browsed_image_token.holdsInput());
+
+    // The live composer reads the same rule through its history.
+    const edit: editor_state.State = .{};
+    const entities: registered_entities.State = .{};
+    var history: composer_history.State = .{};
+    defer history.deinit(alloc);
+    try std.testing.expect(!State.composerHoldsInput(&edit, &entities, &history));
+    history.restoreNavigation(alloc, &browsed_paste.history_nav);
+    try std.testing.expect(State.composerHoldsInput(&edit, &entities, &history));
+}
+
+test "filling an empty composer stash clears column intent, a pending separator, history browsing, and undo" {
+    const alloc = std.testing.allocator;
+    var stash: State = .{};
+    defer stash.deinit(alloc);
+
+    stash.vertical_navigation.preferred_column = 4;
+    stash.entities.pending_auto_separator = .{ .raw_offset = 0, .owner = .file };
+    stash.history_nav = .{ .draft = .{}, .index = 0 };
+    var prepared = try stash.edit_history.prepare(alloc, 0, "", "ab", 0, 2);
+    stash.edit_history.commit(alloc, &prepared);
+    try std.testing.expect(!stash.holdsInput());
+
+    try stash.fillEmpty(alloc, "failed prompt");
+
+    try std.testing.expectEqualStrings("failed prompt", stash.edit.input.items);
+    try std.testing.expectEqual(@as(?usize, null), stash.vertical_navigation.preferred_column);
+    try std.testing.expect(stash.entities.pending_auto_separator == null);
+    try std.testing.expect(stash.history_nav.draft == null);
+    try std.testing.expectEqual(@as(?usize, null), stash.history_nav.index);
+    try std.testing.expectEqual(@as(usize, 0), stash.edit_history.undo_stack.items.len);
 }

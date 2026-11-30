@@ -17,6 +17,7 @@ const result_store = @import("../../session/result_store.zig");
 const diff = @import("../../output/diff.zig");
 const file_mutation_contract = @import("../../tooling/file_mutation_contract.zig");
 const tool_result_errors = @import("../../tooling/tool_result_errors.zig");
+const tool_result_notice = @import("../../tooling/shell_result_notice.zig");
 const tool_result_display = @import("../../tooling/tool_result_display.zig");
 const read_result_presentation = @import("../../tooling/read_tool_result_presentation.zig");
 const command_result_mapping = if (@import("builtin").is_test)
@@ -588,6 +589,31 @@ pub const ProvisionalToolStatuses = struct {
         turn_id: u64,
         recovered_calls: []const ToolCall,
     ) !void {
+        try self.finishUnmatchedStarts(hooks, alloc, arena, turn_id, recovered_calls, "Connection interrupted before {s} ran");
+    }
+
+    /// Settles the row of each streamed start that none of `calls` finished:
+    /// the reply was cut off at its output limit, so the call never runs.
+    pub fn finishCutStarts(
+        self: *ProvisionalToolStatuses,
+        hooks: *const AgentRuntimeDeps,
+        alloc: Allocator,
+        arena: Allocator,
+        turn_id: u64,
+        complete_calls: []const ToolCall,
+    ) !void {
+        try self.finishUnmatchedStarts(hooks, alloc, arena, turn_id, complete_calls, "Cut off at the output limit before {s} ran");
+    }
+
+    fn finishUnmatchedStarts(
+        self: *ProvisionalToolStatuses,
+        hooks: *const AgentRuntimeDeps,
+        alloc: Allocator,
+        arena: Allocator,
+        turn_id: u64,
+        recovered_calls: []const ToolCall,
+        comptime summary_format: []const u8,
+    ) !void {
         var index = self.tracked.items.len;
         while (index > 0) {
             index -= 1;
@@ -615,10 +641,7 @@ pub const ProvisionalToolStatuses = struct {
                 detail,
                 diff.max_encoded_label_bytes,
             );
-            const summary = try arena.print(
-                "Connection interrupted before {s} ran",
-                .{encoded.bytes},
-            );
+            const summary = try arena.print(summary_format, .{encoded.bytes});
             try hooks.push_tool_lifecycle(hooks.ctx, .{ .terminal = .{
                 .id = .{ .turn_id = turn_id, .call_id = status.id },
                 .outcome = .{ .kind = .failed, .summary = summary },
@@ -837,13 +860,58 @@ pub fn activityKind(registry: tool_dispatch.Registry, tool_name: []const u8) typ
     return tool_dispatch.toolActivityKind(registry, tool_name);
 }
 
+/// What a call does, as its rows show it. A toolbox run of a built-in tool
+/// does what the call fx runs for it does (`toolbox.shownBuiltinRun`), so a
+/// question asked through toolbox is a question, as a direct one is.
 pub fn activityKindForCall(
     alloc: Allocator,
     registry: tool_dispatch.Registry,
     call: ToolCall,
 ) types.ToolActivityKind {
     if (tooling_presentation.isProviderSearchAlias(call.name)) return .read;
-    return tool_dispatch.toolActivityKindForCall(alloc, registry, call);
+    var scratch_state = std.heap.ArenaAllocator.init(alloc);
+    defer scratch_state.deinit();
+    const shown = toolbox.shownBuiltinRun(scratch_state.allocator(), registry, call) catch |err| blk: {
+        // Out of memory keeps the toolbox call's own kind, as a call whose
+        // arguments don't parse keeps its tool's static kind.
+        debug_trace.logf("tool", "toolbox run kind not resolved call={s} err={s}", .{ call.id, @errorName(err) });
+        break :blk null;
+    };
+    return tool_dispatch.toolActivityKindForCall(registry, shown orelse call);
+}
+
+test "a call's kind is read without keeping a parse of its arguments in the turn" {
+    var arguments: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer arguments.deinit();
+    try arguments.writer.writeAll("{\"path\":\"notes.txt\",\"note\":\"");
+    for (0..32 * 1024 / "a line\\n".len) |_| try arguments.writer.writeAll("a line\\n");
+    try arguments.writer.writeAll("\"}");
+    const read: ToolCall = .{ .id = "r", .name = "read_file", .arguments_json = arguments.written() };
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    // The agent loop asks this with its turn's arena several times a call.
+    try std.testing.expectEqual(types.ToolActivityKind.read, activityKindForCall(turn.allocator(), test_builtin_tools.advertisement_set.registry, read));
+    try std.testing.expectEqual(@as(usize, 0), turn.requested_bytes);
+}
+
+test "a toolbox run of a built-in tool does what that tool does" {
+    const registry = test_builtin_tools.advertisement_set.registry;
+    const cases = [_]struct { arguments: []const u8, kind: types.ToolActivityKind }{
+        .{ .arguments = "{\"run\":\"ask_user_question\",\"arguments\":{\"questions\":[]}}", .kind = .ask },
+        .{ .arguments = "{\"run\":\"ask_user_question\",\"arguments\":\"{\\\"questions\\\":[]}\"}", .kind = .ask },
+        .{ .arguments = "{\"run\":\"read_file\",\"arguments\":{\"path\":\"a\"}}", .kind = .read },
+        // Toolbox's own kinds: a run of an MCP tool, a search, and a run that
+        // also opens, which toolbox refuses.
+        .{ .arguments = "{\"run\":\"mcp_fixture_echo\",\"arguments\":{}}", .kind = .mcp },
+        .{ .arguments = "{\"search\":\"files\"}", .kind = .read },
+        .{ .arguments = "{\"run\":\"ask_user_question\",\"open\":\"skill\"}", .kind = .write },
+    };
+    for (cases) |case| {
+        const call: ToolCall = .{ .id = "t", .name = toolbox.tool_name, .arguments_json = case.arguments };
+        try std.testing.expectEqual(case.kind, activityKindForCall(std.testing.allocator, registry, call));
+    }
+    const carried: ToolCall = .{ .id = "t", .name = "ask_user_question", .arguments_json = "{\"questions\":[]}", .carried_by = toolbox.tool_name };
+    try std.testing.expectEqual(types.ToolActivityKind.ask, activityKindForCall(std.testing.allocator, registry, carried));
 }
 
 /// How a streaming toolbox call's row reads when it runs a built-in tool.
@@ -1133,6 +1201,21 @@ test "read_tool_result rows name the earlier call whose output they read" {
     try std.testing.expect(try readToolResultDisplayTarget(arena, registry, other, sources) == null);
 }
 
+/// The command placement that admission approved for `authority`, or null when
+/// `authority` is not a command authority.
+pub fn commandPlacementFromAuthority(
+    authority: ?command_admission.ToolExecutionAuthority,
+) ?types.CommandPlacement {
+    const value = authority orelse return null;
+    return switch (value) {
+        .run_command => |command_auth| switch (command_auth) {
+            .direct_only => |fingerprint| fingerprint.placement,
+            .shell_allowed => |allowed| allowed.fingerprint.placement,
+        },
+        .ordinary, .file_mutation, .vision_paths => null,
+    };
+}
+
 pub noinline fn startToolVisibleLifecycle(
     hooks: *const AgentRuntimeDeps,
     arena: Allocator,
@@ -1161,6 +1244,7 @@ pub noinline fn startToolVisibleLifecycle(
         .arguments_json = redacted_arguments,
         .place_after_current_transcript = false,
         .resolved_display_target = call.resolved_display_target,
+        .command_placement = call.command_placement,
     } });
     if (activity_line) |line| {
         try hooks.push_tool_lifecycle(hooks.ctx, .{ .progress = .{
@@ -1246,6 +1330,11 @@ fn finishDeniedToolStatusInternal(
         try commandArtifactHandle(arena, command_result_json)
     else
         null;
+    const presentation_memory: ?types.ToolResultMemory = if (result_memory != null or call.command_placement != null) blk: {
+        var memory = result_memory orelse types.ToolResultMemory{};
+        if (call.command_placement) |placement| memory.command_placement = placement;
+        break :blk memory;
+    } else null;
     try hooks.push_tool_lifecycle(hooks.ctx, .{
         .terminal = .{
             .id = .{ .turn_id = turn_id, .call_id = call.id },
@@ -1259,7 +1348,7 @@ fn finishDeniedToolStatusInternal(
                 .summary = denied_line,
             },
             .result = safe_result,
-            .result_memory = result_memory,
+            .result_memory = presentation_memory,
             .command_artifact_handle = command_artifact_handle,
         },
     });
@@ -1301,13 +1390,18 @@ pub fn finishCancelledToolStatus(
         }
     else
         null;
+    const cancelled_memory: ?types.ToolResultMemory = if (result.tool_result_memory != null or call.command_placement != null) blk: {
+        var memory = result.tool_result_memory orelse types.ToolResultMemory{};
+        if (call.command_placement) |placement| memory.command_placement = placement;
+        break :blk memory;
+    } else null;
     try hooks.push_tool_lifecycle(hooks.ctx, .{ .terminal = .{
         .id = .{ .turn_id = turn_id, .call_id = call.id },
         .outcome = .{
             .kind = .cancelled,
             .summary = line,
         },
-        .result_memory = result.tool_result_memory,
+        .result_memory = cancelled_memory,
         .command_artifact_handle = command_artifact_handle,
     } });
 }
@@ -1495,6 +1589,10 @@ pub fn finishExecutedToolStatus(
     if (shell_command) {
         presentation_memory.output_handle = null;
         presentation_memory.preview = presentation_result;
+        presentation_memory.notice = try tool_result_notice.visibleNotice(arena, result.model_output);
+    }
+    if (call.command_placement) |placement| {
+        presentation_memory.command_placement = placement;
     }
     const command_artifact_handle = if (activity_kind == .command and
         !shell_command)
@@ -1550,6 +1648,40 @@ test "a finished read tells the transcript the file core read" {
     const search = ToolCall{ .id = "search", .name = "grep_files", .arguments_json = "{\"pattern\":\"a\"}" };
     try finishExecutedToolStatus(&hooks, arena_state.allocator(), 4, search, true, null, .{ .status = .success, .model_output = output }, output, .{}, null, &.{});
     try std.testing.expect(capture.events.items[2].terminal.resolved_path == null);
+}
+
+test "shell lifecycle start and end carry command placement" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    const call = ToolCall{
+        .id = "shell-remote",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"uname -a\"}",
+        .command_placement = .remote,
+    };
+    try std.testing.expect(try startToolVisibleLifecycle(&hooks, arena, 5, null, call, null, &.{}));
+    try std.testing.expectEqual(@as(?types.CommandPlacement, .remote), capture.events.items[0].authoritative_started.command_placement);
+
+    const out = "{\"state\":\"completed\",\"exit_code\":0,\"output_delta\":\"Linux\\n\"}";
+    try finishExecutedToolStatus(
+        &hooks,
+        arena,
+        5,
+        call,
+        true,
+        null,
+        .{ .status = .success, .model_output = out },
+        out,
+        .{ .command_process_presentation = .{ .exit_code = 0 } },
+        null,
+        &.{},
+    );
+    try std.testing.expectEqual(@as(?types.CommandPlacement, .remote), capture.events.items[2].terminal.result_memory.?.command_placement);
 }
 
 fn presentedToolResult(
@@ -2140,7 +2272,7 @@ const ProvisionalStatusTestCapture = struct {
         };
     }
 
-    fn noopAppendRuntimeContext(_: *anyopaque, _: Allocator, _: *std.ArrayList(types.ChatMessage)) !void {}
+    fn noopAppendRuntimeContext(_: *anyopaque, _: Allocator, _: []const u8, _: *std.ArrayList(types.ChatMessage)) !void {}
     fn noopRequestPermission(_: *anyopaque, _: Allocator, _: ToolCall, _: permission_auto_classifier.ReviewTurnContext, _: types.PermissionMode, _: []const types.PermissionGrant, _: ?runtime_tool_contracts.LiveToolAuthority, _: ?runtime_tool_contracts.LivePermissionRevalidation, _: []const []const u8, _: ?[]const u8) !command_admission.PermissionOutcome {
         return .{ .decision = .once, .execution_authority = .ordinary };
     }
@@ -2160,7 +2292,7 @@ const ProvisionalStatusTestCapture = struct {
         return .{ .diff = .skipped, .tracker = .skipped };
     }
     fn noopPropagateHistoryTurn(_: *anyopaque, _: types.HistoryTurn) !void {}
-    fn noopPropagateGrant(_: *anyopaque, _: []const u8, _: []const u8) !void {}
+    fn noopPropagateGrant(_: *anyopaque, _: []const u8, _: []const u8, _: u64) !void {}
     fn noopPushEvent(_: *anyopaque, _: @import("../worker_runtime.zig").WorkerEvent) !void {}
     fn noopPushText(_: *anyopaque, _: runtime_deps.TextEmission) !void {}
     fn noopPushDiffBlock(_: *anyopaque, _: DiffEntryPayload) !void {}

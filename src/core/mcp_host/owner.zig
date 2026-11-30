@@ -14,12 +14,17 @@
 //! and the `stop` flag end it the same way, and the engine's deinit stops
 //! every server it still runs.
 const std = @import("std");
+const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
+const child_wait = @import("../shared/child_wait.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const tls_roots = @import("../shared/tls_roots.zig");
 const mcp = @import("../../mcp/mcp.zig");
 const core = @import("owner_core.zig");
+const owner_test_controls = @import("owner_test_controls.zig");
 const wire = @import("owner_wire.zig");
 const idle_control = @import("idle_control.zig");
+const dropped_tools = @import("dropped_tools.zig");
 
 const Allocator = std.mem.Allocator;
 const engine = mcp.engine;
@@ -74,7 +79,7 @@ pub fn run(alloc: Allocator, fx_home: []const u8, client_version: []const u8) !v
     _ = std.c.chdir("/");
     installSignals();
     var stop = std.atomic.Value(bool).init(false);
-    serve(io_mod.getIo(), alloc, fx_home, &stop, client_version) catch |err| switch (err) {
+    serveInternal(io_mod.getIo(), alloc, fx_home, &stop, client_version, true) catch |err| switch (err) {
         // Another owner is alive, or still exiting and holding the lock.
         error.LockBusy => return,
         else => return err,
@@ -419,6 +424,11 @@ const Owner = struct {
             conn.stream.close(o.io);
             o.gpa.destroy(conn);
         }
+        if (comptime builtin.is_test) {
+            if (count > 0) {
+                if (owner_test_controls.on_connections_reaped) |hook| hook(o.io, count);
+            }
+        }
     }
 
     /// Marks the route table's part of this client's leave as applied, and ends
@@ -754,9 +764,79 @@ fn forgetConfig(owner: *Owner, key: core.Key) void {
     stored.deinit(owner.gpa);
 }
 
+const ready_byte = [_]u8{1};
+
+/// Writes one ready byte to `fd` only when `fd` is a FIFO, then points `fd`
+/// at `/dev/null` so the client's pipe closes cleanly.
+fn signalReadyOnFd(io: std.Io, fd: std.posix.fd_t) void {
+    const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    const stat = file.stat(io) catch |err| {
+        debug_trace.logf("mcp-owner", "event=owner_ready_skipped reason=stat err={s}", .{@errorName(err)});
+        return;
+    };
+    if (stat.kind != .named_pipe) return;
+    // Ignore SIGPIPE only around this single ready write, before any server
+    // thread or child starts, so an abandoned read end yields EPIPE without
+    // letting MCP server subprocesses inherit SIG_IGN across exec.
+    var saved_pipe: std.posix.Sigaction = undefined;
+    const ignore_pipe: std.posix.Sigaction = .{
+        .handler = .{ .handler = std.posix.SIG.IGN },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(std.posix.SIG.PIPE, &ignore_pipe, &saved_pipe);
+    {
+        defer std.posix.sigaction(std.posix.SIG.PIPE, &saved_pipe, null);
+        while (true) {
+            const rc = std.c.write(fd, &ready_byte, 1);
+            if (rc == 1) break;
+            const err = std.c.errno(rc);
+            if (rc < 0 and err == .INTR) continue;
+            if (rc < 0 and err == .PIPE) {
+                debug_trace.logf("mcp-owner", "event=owner_ready_dropped reason=reader gone", .{});
+            } else {
+                debug_trace.logf(
+                    "mcp-owner",
+                    "event=owner_ready_signal_failed reason=write errno={d}",
+                    .{if (rc < 0) @backingInt(err) else 0},
+                );
+            }
+            break;
+        }
+    }
+    const dev_null = std.c.open("/dev/null", .{ .ACCMODE = .WRONLY });
+    if (dev_null < 0) {
+        debug_trace.logf("mcp-owner", "event=owner_stdout_redirect_failed reason=open errno={d}", .{@backingInt(std.c.errno(dev_null))});
+        return;
+    }
+    defer if (dev_null != fd) {
+        _ = std.c.close(dev_null);
+    };
+    if (dev_null != fd) {
+        while (true) {
+            const rc = std.c.dup2(dev_null, fd);
+            if (rc >= 0) break;
+            if (std.c.errno(rc) == .INTR) continue;
+            debug_trace.logf("mcp-owner", "event=owner_stdout_redirect_failed reason=dup2 errno={d}", .{@backingInt(std.c.errno(rc))});
+            return;
+        }
+    }
+}
+
 /// Serves until the last client has been gone for `exit_grace_ms` or `stop`
 /// is set. `error.LockBusy` means another owner holds the lock.
 pub fn serve(io: std.Io, gpa: Allocator, fx_home: []const u8, stop: *std.atomic.Value(bool), client_version: []const u8) !void {
+    return serveInternal(io, gpa, fx_home, stop, client_version, false);
+}
+
+fn serveInternal(
+    io: std.Io,
+    gpa: Allocator,
+    fx_home: []const u8,
+    stop: *std.atomic.Value(bool),
+    client_version: []const u8,
+    signal_stdout: bool,
+) !void {
     const run_dir = try std.Io.Dir.path.join(gpa, &.{ fx_home, run_dir_name });
     defer gpa.free(run_dir);
     std.Io.Dir.cwd().createDir(io, run_dir, .fromMode(0o700)) catch |err| switch (err) {
@@ -785,6 +865,10 @@ pub fn serve(io: std.Io, gpa: Allocator, fx_home: []const u8, stop: *std.atomic.
     std.Io.Dir.cwd().setFilePermissions(io, socket_path, .fromMode(0o600), .{ .follow_symlinks = false }) catch |err| {
         debug_trace.logf("mcp-owner", "owner socket not private reason=set mode err={s}", .{@errorName(err)});
     };
+    if (comptime builtin.is_test) {
+        if (owner_test_controls.on_listening_hook) |hook| hook(io);
+    }
+    if (signal_stdout) signalReadyOnFd(io, std.posix.STDOUT_FILENO);
 
     var owner: Owner = .{ .io = io, .gpa = gpa, .stop = stop, .client_version = client_version };
     owner.last_open_ms = owner.now();
@@ -885,9 +969,10 @@ fn ownerLoop(owner: *Owner) void {
     const io = owner.io;
     const gpa = owner.gpa;
     var engine_value: engine.Engine = undefined;
-    engine_value.init(io, gpa, .{ .context = owner, .allow = allowAll, .log = logStderr }, .{
+    engine_value.init(io, gpa, .{ .context = owner, .prepare_tls = &tls_roots.prepareAnyClient, .allow = allowAll, .log = logStderr }, .{
         .client = .{ .info = .{ .name = "fx", .version = owner.client_version }, .capabilities = "{\"elicitation\":{\"form\":{},\"url\":{}}}" },
         .gate = mcp.core.engine.limitsFor(idle_control.idleMs()),
+        .judge = dropped_tools.judge(&owner.gpa),
     }, &.{}) catch |err| {
         debug_trace.logf("mcp-owner", "owner engine did not start err={s}", .{@errorName(err)});
         owner.stop.store(true, .release);
@@ -934,7 +1019,8 @@ fn ownerLoop(owner: *Owner) void {
                 holdEvent(owner, &held, shell_event.*);
             }
         }
-        if (engine_value.next(poll_ms)) |maybe| {
+        const loop_poll_ms: u32 = if (comptime builtin.is_test) owner_test_controls.poll_ms_override orelse poll_ms else poll_ms;
+        if (engine_value.next(loop_poll_ms)) |maybe| {
             if (maybe) |event| {
                 stepEngineEvent(owner, &state, &engine_value, &scratch, event);
             }
@@ -1052,7 +1138,15 @@ fn apply(owner: *Owner, state: *core.State, engine_value: *engine.Engine, scratc
         .need => |need| {
             engine_value.needTools(&need.key) catch |err| {
                 debug_trace.logf("mcp-owner", "owner tool list not started err={s}", .{@errorName(err)});
+                continue;
             };
+            // A ready server that lists its first tools again (its first list
+            // was refused) makes no engine event, so its clients hear the
+            // pending list only from this status. The list's end sends the
+            // next one (test "a need that lists a ready server's tools again
+            // tells its clients the list is pending, and its end clears it").
+            const index = liveSlotOf(owner, engine_value, need.key) orelse continue;
+            if (engine_value.status(index).tools_pending) owner.push(.{ .core = .{ .engine_status = .{ .key = need.key } } });
         },
         .call => |call| {
             const handle = engine_value.call(&call.key, call.tool, call.arguments) catch |err| {
@@ -1127,6 +1221,7 @@ fn broadcastMessage(owner: *Owner, engine_value: *engine.Engine, a: Allocator, k
                 // The engine lends the words until its next refusal; the frame
                 // copies them, as it copies the list.
                 .list_refusal = refusalMessage(owner, engine_value, a, key),
+                .dropped = droppedMessage(owner, engine_value, key),
                 .tools = toolsJson(owner, engine_value, a, key),
             },
         },
@@ -1165,6 +1260,7 @@ fn statusMessage(owner: *Owner, engine_value: *engine.Engine, a: Allocator, key:
         }) else null,
         .stray_line = if (status.stray_line) |line| a.dupe(u8, line) catch null else null,
         .list_refusal = if (status.list_refusal) |words| a.dupe(u8, words) catch null else null,
+        .tools_pending = status.tools_pending,
     } };
 }
 
@@ -1174,6 +1270,12 @@ fn refusalMessage(owner: *Owner, engine_value: *engine.Engine, a: Allocator, key
     const index = liveSlotOf(owner, engine_value, key) orelse return null;
     const words = engine_value.status(index).list_refusal orelse return null;
     return a.dupe(u8, words) catch null;
+}
+
+/// How many tools of this server's list its engine left out, by reason, for the frame that carries the list.
+fn droppedMessage(owner: *Owner, engine_value: *engine.Engine, key: core.Key) mcp.tools.Dropped {
+    const index = liveSlotOf(owner, engine_value, key) orelse return .{};
+    return engine_value.status(index).dropped;
 }
 
 fn toolsJson(owner: *Owner, engine_value: *engine.Engine, a: Allocator, key: core.Key) []const u8 {
@@ -1670,26 +1772,64 @@ test "an owner takes 300 connections in turn and still serves a new one" {
     var fixture: fake_server.Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
+    const reap_timeout_ms: i64 = 5_000;
+    const ReapSignal = struct {
+        var mutex: std.Io.Mutex = .init;
+        var cond: std.Io.Condition = .init;
+        var reaped_total: usize = 0;
+
+        fn onReaped(io: std.Io, reaped: usize) void {
+            mutex.lockUncancelable(io);
+            reaped_total += reaped;
+            cond.broadcast(io);
+            mutex.unlock(io);
+        }
+    };
+    ReapSignal.mutex.lockUncancelable(testing.io);
+    ReapSignal.reaped_total = 0;
+    ReapSignal.mutex.unlock(testing.io);
+    // Set hooks before starting the owner thread and clear them only after join.
+    owner_test_controls.on_connections_reaped = ReapSignal.onReaped;
+    owner_test_controls.poll_ms_override = 1;
+
     var stop = std.atomic.Value(bool).init(false);
     const thread = try std.Thread.spawn(.{}, serveThread, .{ testing.io, alloc, home, &stop });
     var joined = false;
-    defer if (!joined) {
-        stop.store(true, .release);
-        thread.join();
-    };
+    defer {
+        if (!joined) {
+            stop.store(true, .release);
+            thread.join();
+        }
+        owner_test_controls.on_connections_reaped = null;
+        owner_test_controls.poll_ms_override = null;
+    }
     const path = try socketPath(alloc, home);
     defer alloc.free(path);
     try waitForSocket(path);
 
     // More connections than the table holds: each one's state is freed and
     // its id used again once both its tasks ended and the leave was applied.
-    for (0..300) |_| {
+    for (0..300) |i| {
         var client = try TestClient.connect(path);
         defer client.close();
         try registerFor(&client, fixture.server);
         try client.send(.bye);
-        // The owner loop ends the tasks and applies the leave on its next turn.
-        try testing.io.sleep(.fromMilliseconds(30), .awake);
+        // Wait until the owner loop has ended both tasks, applied the leave, and freed the slot.
+        const expected = i + 1;
+        const reap_deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + reap_timeout_ms;
+        ReapSignal.mutex.lockUncancelable(testing.io);
+        defer ReapSignal.mutex.unlock(testing.io);
+        while (ReapSignal.reaped_total < expected) {
+            const now_ms = std.Io.Clock.awake.now(testing.io).toMilliseconds();
+            if (now_ms >= reap_deadline) return error.ConnectionNeverReaped;
+            ReapSignal.cond.waitTimeout(testing.io, &ReapSignal.mutex, .{ .duration = .{
+                .raw = .fromMilliseconds(reap_deadline - now_ms),
+                .clock = .awake,
+            } }) catch |err| switch (err) {
+                error.Timeout => return error.ConnectionNeverReaped,
+                error.Canceled => return err,
+            };
+        }
     }
 
     var client = try TestClient.connect(path);
@@ -2340,6 +2480,163 @@ test "a registered client hears connecting and ready before the tool list" {
     return error.NoToolsFrame;
 }
 
+/// A 2025 server in sh that refuses its first tool list and answers the next
+/// one only once the file `<script>.go` exists.
+const refuse_then_gate_script =
+    \\#!/bin/sh
+    \\lists=0
+    \\while IFS= read -r line; do
+    \\  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+    \\  case "$line" in
+    \\    *'"method":"server/discover"'*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"Method not found"}}\n' "$id" ;;
+    \\    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"refuser","version":"1"}}}\n' "$id" ;;
+    \\    *'"method":"tools/list"'*)
+    \\      lists=$((lists + 1))
+    \\      if [ "$lists" = 1 ]; then
+    \\        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"no list yet"}}\n' "$id"
+    \\      else
+    \\        while [ ! -e "$0.go" ]; do sleep 0.02; done
+    \\        printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"echo","description":"Echoes","inputSchema":{"type":"object"}}]}}\n' "$id"
+    \\      fi ;;
+    \\  esac
+    \\done
+    \\
+;
+
+test "a need that lists a ready server's tools again tells its clients the list is pending, and its end clears it" {
+    // A server whose first list was refused stays ready while a later need
+    // lists again, so no engine event says so: the owner sends the status
+    // itself, or a session shows no loading marker for that list.
+    const alloc = testing.allocator;
+    const home = try shortHome(alloc);
+    defer removeHome(alloc, home);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "server", .data = refuse_then_gate_script, .flags = .{ .permissions = .executable_file } });
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const server = try std.Io.Dir.path.join(alloc, &.{ dir, "server" });
+    defer alloc.free(server);
+
+    var stop = std.atomic.Value(bool).init(false);
+    const thread = try std.Thread.spawn(.{}, serveThread, .{ testing.io, alloc, home, &stop });
+    var joined = false;
+    defer if (!joined) {
+        stop.store(true, .release);
+        thread.join();
+    };
+    const path = try socketPath(alloc, home);
+    defer alloc.free(path);
+    try waitForSocket(path);
+    var client = try TestClient.connect(path);
+    defer client.close();
+    try registerFor(&client, server);
+    var arena: std.heap.ArenaAllocator = .init(alloc);
+    defer arena.deinit();
+
+    // The first list is refused.
+    try client.send(.{ .need = .{ .key = test_key } });
+    const refused = try nextOwnerFrame(&client, arena.allocator(), .tools);
+    try testing.expect(!refused.tools.ok);
+
+    // A second need lists again: a status says the list is on its way.
+    try client.send(.{ .need = .{ .key = test_key } });
+    while (true) {
+        switch (try nextOwnerFrame(&client, arena.allocator(), null)) {
+            .status => |status| if (status.tools_pending) break,
+            .tools => return error.ListEndedBeforePendingStatus,
+            else => {},
+        }
+    }
+
+    // The list comes: a status that says nothing waits arrives before it.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "server.go", .data = "" });
+    var cleared = false;
+    while (true) {
+        switch (try nextOwnerFrame(&client, arena.allocator(), null)) {
+            .status => |status| cleared = !status.tools_pending,
+            .tools => |tools| {
+                try testing.expect(tools.ok);
+                try testing.expect(cleared);
+                break;
+            },
+            else => {},
+        }
+    }
+    client.close();
+    stop.store(true, .release);
+    thread.join();
+    joined = true;
+}
+
+/// The next frame the owner sends, of `kind` when one is given, within 10 s.
+fn nextOwnerFrame(client: *TestClient, a: Allocator, kind: ?std.meta.Tag(wire.OwnerMessage)) !wire.OwnerMessage {
+    const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 10_000;
+    while (std.Io.Clock.awake.now(testing.io).toMilliseconds() < deadline) {
+        const message = client.receive(a, 200) catch |err| switch (err) {
+            error.Timeout => continue,
+            else => return err,
+        };
+        const owner = switch (message) {
+            .owner => |owner| owner,
+            .client => continue,
+        };
+        if (kind == null or std.meta.activeTag(owner) == kind.?) return owner;
+    }
+    return error.NoOwnerFrame;
+}
+
+test "the owner's list holds the first tool that passes both checks, and its count has the tool the reading refused" {
+    const alloc = testing.allocator;
+    const home = try shortHome(alloc);
+    defer removeHome(alloc, home);
+    var fixture: fake_server.Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    // The server lists a tool named `echo` that the host's reading refuses, then a good `echo`.
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "server", .data = fake_server.meaningless_first_script, .flags = .{ .permissions = .executable_file } });
+    var stop = std.atomic.Value(bool).init(false);
+    const thread = try std.Thread.spawn(.{}, serveThread, .{ testing.io, alloc, home, &stop });
+    defer {
+        stop.store(true, .release);
+        thread.join();
+    }
+    const path = try socketPath(alloc, home);
+    defer alloc.free(path);
+    try waitForSocket(path);
+
+    var client = try TestClient.connect(path);
+    defer client.close();
+    try registerFor(&client, fixture.server);
+    try client.send(.{ .need = .{ .key = test_key } });
+    var arena: std.heap.ArenaAllocator = .init(alloc);
+    defer arena.deinit();
+    const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 10_000;
+    while (std.Io.Clock.awake.now(testing.io).toMilliseconds() < deadline) {
+        const message = client.receive(arena.allocator(), 200) catch |err| switch (err) {
+            error.Timeout => continue,
+            else => return err,
+        };
+        switch (message) {
+            .owner => |owner| switch (owner) {
+                .tools => |page| {
+                    // The frame has the one tool the session lists, and the other is counted by its own reason, so a
+                    // session of an older build that reads this frame lists and counts the same.
+                    try testing.expect(page.ok);
+                    try testing.expect(std.mem.find(u8, page.tools, "Echoes") != null);
+                    try testing.expect(std.mem.find(u8, page.tools, "meaningless") == null);
+                    try testing.expectEqual(@as(u32, 1), page.dropped.total());
+                    try testing.expectEqual(@as(u32, 1), page.dropped.counts[@backingInt(mcp.tools.Drop.unusable)]);
+                    return;
+                },
+                else => {},
+            },
+            .client => {},
+        }
+    }
+    return error.NoToolsFrame;
+}
+
 test "a call's end that cannot be built is replaced by one that ends the call" {
     // The answer did not fit a frame, so the session gets a small end instead
     // of waiting out the call's deadline.
@@ -2413,4 +2710,184 @@ test "a failing server's status reaches a client before the phase frame that end
         }
     }
     return error.NoFailedPhaseFrame;
+}
+
+test "a spawned owner writes the ready byte when stdout is a FIFO, then points stdout at /dev/null" {
+    const alloc = testing.allocator;
+    const home = try shortHome(alloc);
+    defer removeHome(alloc, home);
+    const exe = try @import("../shared/self_exe.zig").pathForPeerReexec(alloc);
+    defer alloc.free(exe);
+
+    var argv = [_][]const u8{ exe, mode, home };
+    const child = try std.process.spawn(testing.io, .{
+        .argv = &argv,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+        .pgid = 0,
+    });
+    defer {
+        if (child.id) |pid| {
+            _ = std.c.kill(@intCast(pid), std.posix.SIG.TERM);
+            child_wait.reapBlocking(@intCast(pid));
+        }
+    }
+    const out = child.stdout orelse return error.MissingStdoutPipe;
+    defer out.close(testing.io);
+
+    // The owner writes 1 ready byte while still serving, then redirects stdout
+    // to /dev/null so the pipe sees EOF immediately after that byte.
+    var fds = [_]std.posix.pollfd{.{ .fd = out.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    const ready = try std.posix.poll(&fds, 1_500);
+    try testing.expect(ready > 0);
+    var byte: [1]u8 = undefined;
+    try testing.expectEqual(@as(isize, 1), std.c.read(out.handle, &byte, 1));
+    var eof_fds = [_]std.posix.pollfd{.{ .fd = out.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    try testing.expect((try std.posix.poll(&eof_fds, 500)) > 0);
+    try testing.expectEqual(@as(isize, 0), std.c.read(out.handle, &byte, 1));
+}
+
+test "signalReadyOnFd skips a regular file and redirects a FIFO to /dev/null" {
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const regular = try tmp.dir.createFile(testing.io, "regular.txt", .{ .read = true });
+    defer regular.close(testing.io);
+    signalReadyOnFd(testing.io, regular.handle);
+    const written = try tmp.dir.readFileAlloc(testing.io, "regular.txt", alloc, .limited(64));
+    defer alloc.free(written);
+    try testing.expectEqual(@as(usize, 0), written.len);
+
+    var fds: [2]std.c.fd_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+    defer _ = std.c.close(fds[0]);
+    defer _ = std.c.close(fds[1]);
+    signalReadyOnFd(testing.io, fds[1]);
+
+    var byte: [1]u8 = undefined;
+    try testing.expectEqual(@as(isize, 1), std.c.read(fds[0], &byte, 1));
+    try testing.expectEqual(@as(isize, 0), std.c.read(fds[0], &byte, 1));
+    const redirected: std.Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = false } };
+    const stat = try redirected.stat(testing.io);
+    try testing.expect(stat.kind != .named_pipe);
+}
+
+test "signalReadyOnFd restores SIGPIPE disposition and returns cleanly when the pipe reader already closed" {
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(tmp_path);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ tmp_path, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "mcp-owner");
+    defer debug_trace.resetForTest();
+    defer debug_trace.shutdown();
+
+    var before: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.PIPE, null, &before);
+
+    var fds: [2]std.c.fd_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+    _ = std.c.close(fds[0]);
+    defer _ = std.c.close(fds[1]);
+
+    signalReadyOnFd(testing.io, fds[1]);
+
+    var after: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.PIPE, null, &after);
+    try testing.expectEqual(before.handler.handler, after.handler.handler);
+
+    const redirected: std.Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = false } };
+    const stat = try redirected.stat(testing.io);
+    try testing.expect(stat.kind != .named_pipe);
+
+    var trace_file = try std.Io.Dir.openFileAbsolute(testing.io, trace_path, .{});
+    defer trace_file.close(testing.io);
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 16 * 1024);
+    defer alloc.free(trace);
+    try testing.expect(std.mem.find(u8, trace, "event=owner_ready_dropped reason=reader gone") != null);
+}
+
+test "a server process spawned by the owner starts with the default SIGPIPE disposition" {
+    if (comptime @import("builtin").target.os.tag != .linux) return;
+    const alloc = testing.allocator;
+    const home = try shortHome(alloc);
+    defer removeHome(alloc, home);
+    const sig_path = try std.Io.Dir.path.join(alloc, &.{ home, "sigign.txt" });
+    defer alloc.free(sig_path);
+
+    const exe = try @import("../shared/self_exe.zig").pathForPeerReexec(alloc);
+    defer alloc.free(exe);
+    var argv = [_][]const u8{ exe, mode, home };
+    const child = try std.process.spawn(testing.io, .{
+        .argv = &argv,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+        .pgid = 0,
+    });
+    defer {
+        if (child.id) |pid| {
+            _ = std.c.kill(@intCast(pid), std.posix.SIG.TERM);
+            child_wait.reapBlocking(@intCast(pid));
+        }
+    }
+    const out = child.stdout orelse return error.MissingStdoutPipe;
+    defer out.close(testing.io);
+
+    var fds = [_]std.posix.pollfd{.{ .fd = out.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    try testing.expect((try std.posix.poll(&fds, 2_000)) > 0);
+    var byte: [1]u8 = undefined;
+    try testing.expectEqual(@as(isize, 1), std.c.read(out.handle, &byte, 1));
+
+    const path = try socketPath(alloc, home);
+    defer alloc.free(path);
+    var client = try TestClient.connect(path);
+    defer client.close();
+    try client.send(.{ .hello = .{ .pid = 1 } });
+    try client.send(.{
+        .register = .{
+            .key = test_key,
+            .config = .{
+                .argv = &.{ "sh", "-c", "grep '^SigIgn:' /proc/self/status > \"$1\"; exit 7", "sh", sig_path },
+                .timeouts = .{ .start_ms = 15_000 },
+            },
+            .ask_form = false,
+            .ask_url = false,
+        },
+    });
+    try client.send(.{ .need = .{ .key = test_key } });
+
+    var arena: std.heap.ArenaAllocator = .init(alloc);
+    defer arena.deinit();
+    const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 10_000;
+    while (std.Io.Clock.awake.now(testing.io).toMilliseconds() < deadline) {
+        const message = client.receive(arena.allocator(), 500) catch |err| switch (err) {
+            error.Timeout => continue,
+            else => return err,
+        };
+        switch (message) {
+            .owner => |owner_msg| switch (owner_msg) {
+                .phase => |phase| {
+                    if (phase.phase == .backoff or phase.phase == .failed) break;
+                },
+                else => {},
+            },
+            .client => {},
+        }
+    }
+
+    var sig_file = try std.Io.Dir.openFileAbsolute(testing.io, sig_path, .{});
+    defer sig_file.close(testing.io);
+    const sig_text = try io_mod.readFileToEnd(alloc, &sig_file, 1024);
+    defer alloc.free(sig_text);
+    const trimmed = std.mem.trim(u8, sig_text, " \t\r\n");
+    const colon = std.mem.findScalar(u8, trimmed, ':') orelse return error.MissingSigIgnField;
+    const hex = std.mem.trim(u8, trimmed[colon + 1 ..], " \t");
+    const mask = try std.fmt.parseInt(u64, hex, 16);
+    // SIGPIPE is signal 13 (bit 12 in Linux /proc/<pid>/status SigIgn).
+    try testing.expectEqual(@as(u64, 0), mask & (@as(u64, 1) << (13 - 1)));
 }

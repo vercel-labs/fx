@@ -27,9 +27,12 @@
 //! from the main thread. One fx process runs main, its subagents and other
 //! instances, and each can have a request in flight.
 //!
-//! The module retries every transient failure for as long as it lasts, and fx
-//! adds no limit of its own: only Esc ends a request whose failures keep
-//! coming.
+//! Without a retry budget (`retry_budget_ms == null`), the module retries every
+//! transient failure for as long as it lasts, except for unreadable replies and
+//! OS errors that Zig has no name for: only Esc ends a request whose other
+//! failures keep coming. `fx ask` sets `retry_budget_ms` (5 minutes from the
+//! request's first failure), after which transient failures end the request on
+//! its error.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -42,6 +45,8 @@ const runtime_deps = @import("deps.zig");
 
 pub const Failure = recovery.Failure;
 pub const Send = recovery.Send;
+/// The longest `Failure.cause_text` the status line shows.
+pub const max_cause_text_bytes = recovery.max_cause_text_bytes;
 
 /// The module expects `tick` at least once a second from `start` until
 /// `finish`; a send on the wire ticks this often.
@@ -78,6 +83,12 @@ pub fn failureKind(cause: types.ModelRecoveryCause) ?Failure.Kind {
 /// that sends one every time is broken, not having a bad moment.
 const max_unreadable_replies = 3;
 
+/// The OS errors that Zig has no name for one request takes before its turn
+/// ends. Their cause is not known, so one that comes back every time is taken
+/// as a defect, not a bad moment on the network. Other network failures in
+/// between do not count.
+const max_unnamed_os_errors = 3;
+
 /// Whether the store now holds a login the waiting request can send, other
 /// than the one the provider refused, as another fx process that signs in
 /// saves.
@@ -94,6 +105,9 @@ pub const RequestRecovery = struct {
     /// for example with Enter. Null on hosts that cannot ask the user, which
     /// end the turn instead (`canAskUser`).
     continue_flag: ?*std.atomic.Value(bool) = null,
+    /// Optional retry budget in milliseconds from a request's first failure.
+    /// Only `fx ask` sets this; null keeps retrying without a time cap.
+    retry_budget_ms: ?u64 = null,
     /// Set by the same host when the sign-in it opened for this request
     /// closes without a new login (`recovery.Event.sign_in_closed`).
     sign_in_closed_flag: ?*std.atomic.Value(bool) = null,
@@ -105,6 +119,9 @@ pub const RequestRecovery = struct {
     /// Replies this request could not read. Touched only by the request's
     /// own thread.
     unreadable_replies: u8 = 0,
+    /// Sends that failed with an OS error Zig has no name for. Touched only
+    /// by the request's own thread.
+    unnamed_os_errors: u8 = 0,
     /// Links the request into `registry` while it is registered. Guarded by
     /// `registry_mutex`, not `mutex`.
     registry_node: std.DoublyLinkedList.Node = .{},
@@ -142,6 +159,11 @@ pub const RequestRecovery = struct {
     /// `closeActive` saved the record marked clean: fx is exiting, and
     /// nothing after that may replace it.
     closed: bool = false,
+    /// What `closeForYield` replaced, so a cancelled restart can put the
+    /// request back (`reopenAfterYield`).
+    before_yield: ?BeforeYield = null,
+    /// The module ended this request because its `retry_budget_ms` passed.
+    budget_exhausted: bool = false,
     next_beat_ms: u64 = 0,
     /// Tests run on this virtual boot clock, so a 30-second wait takes no
     /// real time.
@@ -169,6 +191,8 @@ pub const RequestRecovery = struct {
 
     pub const Resume = types.RecoveryResume;
 
+    const BeforeYield = struct { state: recovery.State, record: ?recovery.Record };
+
     /// A new request, or one resumed. `fast` is the request's Fast
     /// selection, which makes "retrying without Fast" a real option.
     /// Returns the first send, or null when the module asks the user first;
@@ -176,8 +200,23 @@ pub const RequestRecovery = struct {
     pub fn start(self: *RequestRecovery, fast: bool, resumed: ?Resume) !?Send {
         if (self.deps.begin_route_recovery_request) |begin| begin(self.deps.ctx);
         if (self.deps.save_recovery_record != null) register(self);
+        // A continue or a closed sign-in from before this request answers none
+        // of its questions. Both are cleared before the step, which may ask,
+        // to keep a quick answer.
+        if (self.continue_flag) |flag| if (flag.swap(false, .seq_cst)) {
+            debug_trace.eventf("recovery", "answer_dropped", self.trace_ctx, "event=user_continue origin=start reason=nothing_waits_for_it", .{});
+        };
+        if (self.sign_in_closed_flag) |flag| if (flag.swap(false, .seq_cst)) {
+            debug_trace.eventf("recovery", "answer_dropped", self.trace_ctx, "event=sign_in_closed origin=start reason=nothing_waits_for_it", .{});
+        };
         const from = resumed orelse Resume{};
-        return self.event(.{ .start = .{ .fast = fast, .resume_from = from.record, .stale = from.stale } });
+        return self.event(.{ .start = .{
+            .fast = fast,
+            .resume_from = from.record,
+            .stale = from.stale,
+            .continues = from.continues,
+            .retry_budget_ms = self.retry_budget_ms,
+        } });
     }
 
     /// The record for the write just before a send: the module's save for
@@ -258,9 +297,87 @@ pub const RequestRecovery = struct {
         return written;
     }
 
+    /// The turn stops before this request's send, between steps, for an
+    /// upgrade's restart: saves the clean record `closing` returns, as
+    /// SIGTERM does, so the next launch continues the request without
+    /// counting a death (`tests/tla/recovery/Resume.tla` Hold,
+    /// NoFalseCrashQuestion). Only a cancelled restart replaces that record
+    /// afterwards (`reopenAfterYield`).
+    /// When the clean record does not land, the request stays as it was,
+    /// open and with its send's record, so the turn goes on and its next
+    /// boundary asks again (`Resume.tla` YieldSaveFails). Returns whether
+    /// this call saved the clean record: a request that SIGTERM already
+    /// closed returns false and keeps the record that close wrote, and its
+    /// turn ends with the process. Called on the request's own thread.
+    pub fn closeForYield(self: *RequestRecovery) bool {
+        const io = io_mod.getIo();
+        if (!lockWithin(&self.mutex, close_wait_ms)) {
+            debug_trace.eventf("recovery", "closing_skipped", self.trace_ctx, "reason=request_busy", .{});
+            return false;
+        }
+        defer self.mutex.unlock(io);
+        if (self.closed) return false;
+        const state_before = self.state;
+        const record_before = self.record;
+        const written_before = self.record_written;
+        _ = self.stepLocked(.closing) catch |err| {
+            debug_trace.logf("recovery", "closing status publication failed err={s}", .{@errorName(err)});
+        };
+        if (!self.record_written) {
+            self.state = state_before;
+            self.record = record_before;
+            self.record_written = written_before;
+            debug_trace.eventf("recovery", "yield_close_failed", self.trace_ctx, "reason=clean_record_not_saved", .{});
+            return false;
+        }
+        self.before_yield = .{ .state = state_before, .record = record_before };
+        self.closed = true;
+        debug_trace.eventf("recovery", "closed", self.trace_ctx, "record_written=true", .{});
+        return true;
+    }
+
+    pub const ReopenError = error{ NotYielded, RecordNotSaved };
+
+    /// The restart this request's turn stopped for was cancelled: the request
+    /// goes back to how it was before `closeForYield`, and its send's record
+    /// is saved again before the send, so a death during that send counts
+    /// (`tests/tla/recovery/Resume.tla` CancelRestart, CrashLoopAsks). When
+    /// the record does not land, the request stays closed with its clean
+    /// record and this fails, so no send goes out without its record.
+    /// Called on the request's own thread.
+    pub fn reopenAfterYield(self: *RequestRecovery) ReopenError!void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const before = self.before_yield orelse return error.NotYielded;
+        self.before_yield = null;
+        self.state = before.state;
+        self.record = before.record;
+        self.record_written = false;
+        self.closed = false;
+        self.writeRecordLocked();
+        if (!self.record_written) {
+            self.closed = true;
+            debug_trace.eventf("recovery", "yield_reopen_failed", self.trace_ctx, "reason=send_record_not_saved", .{});
+            return error.RecordNotSaved;
+        }
+        debug_trace.eventf("recovery", "reopened", self.trace_ctx, "reason=restart_cancelled", .{});
+    }
+
+    /// Whether this request's record is in the session log, so a turn
+    /// stopped before its send can be resumed from it after a restart.
+    /// False on hosts that keep no record. Called on the request's own
+    /// thread.
+    pub fn recordSaved(self: *RequestRecovery) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return !self.closed and self.record_live;
+    }
+
     /// Reports a failed send. Returns the send the module asks for at once,
-    /// which only compaction and a sign-in failure the user already answered
-    /// do. Any other kind makes the module wait or ask the user; the caller
+    /// which only compaction, a sign-in failure the user already answered, a
+    /// blocked reply, and a refusal of the send's effort updates do. Any other kind makes the module wait or ask the user; the caller
     /// then calls `waitForSend`.
     pub fn failed(self: *RequestRecovery, failure: Failure) !?Send {
         // An answer given before this failure answers nothing, except a
@@ -291,16 +408,26 @@ pub const RequestRecovery = struct {
         return self.deliverAnswer(.user_continue, "host");
     }
 
+    /// Whether the request ended because its `retry_budget_ms` passed.
+    pub fn budgetExhausted(self: *RequestRecovery) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.budget_exhausted;
+    }
+
     /// Waits for the module's next send, delivering `tick` every
     /// `wait_tick_ms`, `user_continue` when the continue flag is set or
     /// `sign_in_renewed` finds a new login, and `sign_in_closed` when the
-    /// sign-in closed flag is set. Returns null when the cancel flag is set;
-    /// the caller then runs its cancel path, which calls `cancel`.
+    /// sign-in closed flag is set. Returns null when the cancel flag is set
+    /// or the retry budget already ended the request; the caller checks
+    /// `budgetExhausted` before running its cancel path.
     pub fn waitForSend(self: *RequestRecovery) !?Send {
         var next_tick_ms = self.nowMs() +| wait_tick_ms;
         var next_sign_in_check_ms = self.nowMs() +| sign_in_check_ms;
         while (true) {
             if (self.cancel_flag.load(.seq_cst)) return null;
+            if (self.budgetExhausted()) return null;
             if (self.continue_flag) |flag| if (flag.swap(false, .seq_cst)) {
                 if (try self.deliverAnswer(.user_continue, "wait")) |send| return send;
             };
@@ -311,7 +438,10 @@ pub const RequestRecovery = struct {
             if (self.sign_in_renewed) |renewed| if (now_ms >= next_sign_in_check_ms) {
                 next_sign_in_check_ms = now_ms +| sign_in_check_ms;
                 if (renewed.check(renewed.ctx)) {
-                    if (try self.deliverAnswer(.user_continue, "stored_sign_in")) |send| return send;
+                    if (try self.deliverAnswer(.user_continue, "stored_sign_in")) |send| {
+                        if (self.deps.stored_sign_in_resumed) |resumed| resumed(self.deps.ctx);
+                        return send;
+                    }
                 }
             };
             if (now_ms < next_tick_ms) {
@@ -428,6 +558,14 @@ pub const RequestRecovery = struct {
     pub fn unreadableReplyEndsRequest(self: *RequestRecovery) bool {
         self.unreadable_replies +|= 1;
         return self.unreadable_replies >= max_unreadable_replies;
+    }
+
+    /// Counts a send that failed with an OS error Zig has no name for, and
+    /// says whether it is the last one: at `max_unnamed_os_errors` the turn
+    /// ends with the error instead of another resend.
+    pub fn unnamedOsErrorEndsRequest(self: *RequestRecovery) bool {
+        self.unnamed_os_errors +|= 1;
+        return self.unnamed_os_errors >= max_unnamed_os_errors;
     }
 
     pub fn attempt(self: *RequestRecovery) u16 {
@@ -560,6 +698,7 @@ pub const RequestRecovery = struct {
     /// the plan's send, which the caller carries out.
     fn stepLocked(self: *RequestRecovery, value: recovery.Event) !?Send {
         switch (value) {
+            .start => self.budget_exhausted = false,
             .failed => |failure| self.last_failure = failure.kind,
             else => {},
         }
@@ -573,12 +712,13 @@ pub const RequestRecovery = struct {
             self.responded = false;
         }
         if (plan.send != null or plan.status != null or plan.finish != null) {
-            debug_trace.eventf("recovery", "step", self.trace_ctx, "event={s} now_ms={d} attempt={d} send={s} no_fast={} status={s} finish={s}", .{
+            debug_trace.eventf("recovery", "step", self.trace_ctx, "event={s} now_ms={d} attempt={d} send={s} no_fast={} no_effort_updates={} status={s} finish={s}", .{
                 @tagName(value),
                 now_ms,
                 self.attempts,
                 if (plan.send != null) "true" else "false",
                 self.send.no_fast,
+                self.send.no_effort_updates,
                 if (plan.status) |status| @tagName(status.kind) else "none",
                 if (plan.finish) |finish| @tagName(finish) else "none",
             });
@@ -597,6 +737,25 @@ pub const RequestRecovery = struct {
             },
             // The turn ends cancelled, which ends its record too.
             .cancelled => self.recovery_shown = false,
+            // The retry budget passed (`fx ask`): drop any saved record and
+            // keep `recovery_shown` set so `endWithError` emits `failed` even
+            // when the first failure exceeded the budget.
+            .failed => {
+                if (self.record_live) {
+                    debug_trace.eventf("recovery", "record_dropped", self.trace_ctx, "reason=retry_budget_exhausted cause={s} attempt={d}", .{
+                        if (self.last_failure) |cause| @tagName(cause) else "none",
+                        self.attempts,
+                    });
+                    _ = self.saveLocked(.clear);
+                }
+                self.recovery_shown = true;
+                self.budget_exhausted = true;
+                debug_trace.eventf("recovery", "retry_budget_exhausted", self.trace_ctx, "cause={s} attempt={d} budget_ms={d}", .{
+                    if (self.last_failure) |cause| @tagName(cause) else "none",
+                    self.attempts,
+                    self.retry_budget_ms orelse 0,
+                });
+            },
         };
         return plan.send;
     }
@@ -744,6 +903,19 @@ test "a transient failure waits with the module's status, then resends" {
     const retrying = fake.route_recovery_statuses.items[fake.route_recovery_statuses.items.len - 1];
     try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.retrying, retrying.kind);
     try std.testing.expect(std.mem.startsWith(u8, retrying.text.slice(), "Connection lost · retrying · attempt 2"));
+}
+
+test "a custom connection's longest words for a first response that ran out fit the status line" {
+    const configured_provider = @import("../../config/configured_provider.zig");
+    const text_utils = @import("../../shared/text_utils.zig");
+    var buf: [max_cause_text_bytes]u8 = undefined;
+    const longest = agent_stream_provider.expiredWaitCause(&buf, .{
+        .wait = .awaiting_head,
+        .connection = text_utils.repeat("a", configured_provider.max_id_bytes),
+        // The longest bound that is not whole seconds.
+        .bound_ms = configured_provider.max_timeout_ms - 1,
+    }) orelse return error.TestExpectedNamedWait;
+    try std.testing.expectEqual(@as(usize, 147), longest.len);
 }
 
 test "the first output clears the status and success reports the recovery" {
@@ -937,7 +1109,16 @@ const StoredSignInProbe = struct {
 test "a request waiting for a sign-in resends once another fx process saves a login" {
     var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
     defer fake.deinit();
-    const deps = fake.deps();
+    var deps = fake.deps();
+    // The host hears of the resend, which no answer of its own started.
+    const Host = struct {
+        var resumed: usize = 0;
+        fn storedSignInResumed(_: *anyopaque) void {
+            resumed += 1;
+        }
+    };
+    Host.resumed = 0;
+    deps.stored_sign_in_resumed = Host.storedSignInResumed;
     var cancel_flag = std.atomic.Value(bool).init(false);
     var continue_flag = std.atomic.Value(bool).init(false);
     var request = RequestRecovery.init(&deps, &cancel_flag, .{});
@@ -951,6 +1132,7 @@ test "a request waiting for a sign-in resends once another fx process saves a lo
     const waited_from_ms = request.nowMs();
     try std.testing.expectEqual(Send{}, (try request.waitForSend()).?);
     try std.testing.expectEqual(@as(usize, 3), probe.checks);
+    try std.testing.expectEqual(@as(usize, 1), Host.resumed);
     try std.testing.expectEqual(@as(u16, 2), request.attempt());
     // About a second apart, and long before the wait's own next try.
     const waited_ms = request.nowMs() - waited_from_ms;
@@ -1299,6 +1481,144 @@ test "closing saves a clean record that resumes without a death, and nothing rep
     try std.testing.expectEqual(@as(u8, 0), probe.abrupt_deaths);
 }
 
+test "a yield saves a clean record that resumes without a death" {
+    var fake = recordingFake();
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    {
+        var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+        defer request.deinit();
+        _ = (try request.start(false, null)).?;
+        // The write before the send carries the send's record.
+        try std.testing.expect(request.sendRecord() == .save);
+        try std.testing.expect(request.closeForYield());
+        const saved = fake.recovery_record.?;
+        // Once closed, nothing writes over the clean record.
+        try std.testing.expect(!request.closeForYield());
+        try std.testing.expect(request.sendRecord() == .keep);
+        try std.testing.expectEqual(@as(usize, 0), RequestRecovery.closeActive());
+        try std.testing.expectEqual(saved, fake.recovery_record.?);
+    }
+    var probe: recovery.State = .{};
+    const plan = recovery.step(&probe, .{ .start = .{ .resume_from = fake.recovery_record.? } }, 0);
+    try std.testing.expect(plan.send != null);
+    try std.testing.expectEqual(@as(u8, 0), probe.abrupt_deaths);
+}
+
+test "a request reports its record saved from its send until it is closed" {
+    var fake = recordingFake();
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    {
+        var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+        defer request.deinit();
+        _ = (try request.start(false, null)).?;
+        try std.testing.expect(!request.recordSaved());
+        try std.testing.expect(request.sendRecord() == .save);
+        try std.testing.expect(request.recordSaved());
+        try std.testing.expect(request.closeForYield());
+        try std.testing.expect(!request.recordSaved());
+    }
+
+    // A host that keeps no record saves nothing with the send.
+    var no_record = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer no_record.deinit();
+    const no_record_deps = no_record.deps();
+    var no_record_request = RequestRecovery.init(&no_record_deps, &cancel_flag, .{});
+    defer no_record_request.deinit();
+    _ = (try no_record_request.start(false, null)).?;
+    try std.testing.expect(no_record_request.sendRecord() == .keep);
+    try std.testing.expect(!no_record_request.recordSaved());
+}
+
+test "a yield whose clean record does not land leaves the request open with its send's record" {
+    var fake = recordingFake();
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    defer request.deinit();
+
+    _ = (try request.start(false, null)).?;
+    const send_write = request.sendRecord();
+    try std.testing.expect(send_write == .save);
+    // The write before the send stores the send's record.
+    const sent = send_write.save;
+    fake.recovery_record = sent;
+    fake.recovery_record_save_failures = 1;
+
+    // The clean record does not land: the request stays open with the send's record.
+    try std.testing.expect(!request.closeForYield());
+    try std.testing.expect(request.recordSaved());
+    try std.testing.expectEqual(sent, fake.recovery_record.?);
+
+    // The next boundary asks again, and the clean record lands.
+    try std.testing.expect(request.closeForYield());
+    try std.testing.expect(!request.recordSaved());
+
+    var probe: recovery.State = .{};
+    const plan = recovery.step(&probe, .{ .start = .{ .resume_from = fake.recovery_record.? } }, 0);
+    try std.testing.expect(plan.send != null);
+    try std.testing.expectEqual(@as(u8, 0), probe.abrupt_deaths);
+}
+
+test "a cancelled restart reopens the request and saves its send's record again" {
+    var fake = recordingFake();
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    defer request.deinit();
+
+    _ = (try request.start(false, null)).?;
+    const send_write = request.sendRecord();
+    try std.testing.expect(send_write == .save);
+    const sent = send_write.save;
+    fake.recovery_record = sent;
+    try std.testing.expect(request.closeForYield());
+    const clean = fake.recovery_record.?;
+
+    try request.reopenAfterYield();
+    try std.testing.expect(!std.mem.eql(u8, &clean, &fake.recovery_record.?));
+    try std.testing.expectEqual(sent, fake.recovery_record.?);
+    try std.testing.expect(request.recordSaved());
+}
+
+test "a reopen whose send record does not land fails and keeps the request closed" {
+    var fake = recordingFake();
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    defer request.deinit();
+
+    _ = (try request.start(false, null)).?;
+    const send_write = request.sendRecord();
+    try std.testing.expect(send_write == .save);
+    fake.recovery_record = send_write.save;
+    try std.testing.expect(request.closeForYield());
+    const clean = fake.recovery_record.?;
+
+    fake.recovery_record_save_failures = 1;
+    try std.testing.expectError(error.RecordNotSaved, request.reopenAfterYield());
+    try std.testing.expect(!request.recordSaved());
+    try std.testing.expectEqual(clean, fake.recovery_record.?);
+}
+
+test "a request that never yielded cannot be reopened" {
+    var fake = recordingFake();
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    defer request.deinit();
+
+    _ = (try request.start(false, null)).?;
+    try std.testing.expectError(error.NotYielded, request.reopenAfterYield());
+}
+
 test "closing saves a clean record for every request in flight" {
     var main_fake = recordingFake();
     defer main_fake.deinit();
@@ -1365,6 +1685,94 @@ test "a resumed start that must ask first sends nothing" {
     }
 }
 
+test "a continue from before a request does not answer the question it starts with" {
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var continue_flag = std.atomic.Value(bool).init(false);
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    request.continue_flag = &continue_flag;
+    defer request.deinit();
+
+    // An Enter that reached no waiting request, such as one typed just
+    // after the out-of-credits picker's retry.
+    continue_flag.store(true, .seq_cst);
+    try std.testing.expectEqual(@as(?Send, null), try request.start(false, .{ .stale = true }));
+    try std.testing.expect(!continue_flag.load(.seq_cst));
+    try std.testing.expect(recovery.usesAnswer(&request.state, .user_continue));
+    try std.testing.expectEqual(@as(u16, 0), request.attempt());
+    // The user's own Enter answers it.
+    continue_flag.store(true, .seq_cst);
+    try std.testing.expectEqual(Send{}, (try request.waitForSend()).?);
+    try std.testing.expectEqual(@as(u16, 1), request.attempt());
+}
+
+test "an Enter as soon as a request's first question shows answers it" {
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    var continue_flag = std.atomic.Value(bool).init(false);
+    fake.continue_on_need_user = &continue_flag;
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    request.continue_flag = &continue_flag;
+    defer request.deinit();
+
+    try std.testing.expectEqual(@as(?Send, null), try request.start(false, .{ .stale = true }));
+    try std.testing.expect(continue_flag.load(.seq_cst));
+    try std.testing.expectEqual(Send{}, (try request.waitForSend()).?);
+    try std.testing.expectEqual(@as(u16, 1), request.attempt());
+}
+
+/// The record a request saves while it waits for a sign-in.
+fn signInWaitRecord() recovery.Record {
+    var probe: recovery.State = .{};
+    _ = recovery.step(&probe, .{ .start = .{} }, 0);
+    return recovery.step(&probe, .{ .failed = .{ .kind = .sign_in } }, 0).save.?;
+}
+
+test "a sign-in closed before a request does not end the sign-in wait it resumes" {
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var closed_flag = std.atomic.Value(bool).init(false);
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    request.sign_in_closed_flag = &closed_flag;
+    defer request.deinit();
+
+    // The sign-in of an earlier request closed while that request's resend
+    // was on the wire, and the resend went through.
+    closed_flag.store(true, .seq_cst);
+    try std.testing.expectEqual(@as(?Send, null), try request.start(false, .{ .record = signInWaitRecord() }));
+    try std.testing.expect(!closed_flag.load(.seq_cst));
+    try std.testing.expect(recovery.usesAnswer(&request.state, .sign_in_closed));
+    try std.testing.expectEqual(@as(u16, 0), request.attempt());
+    // The sign-in fx opens for this wait closes, and the request tries its
+    // saved login.
+    closed_flag.store(true, .seq_cst);
+    try std.testing.expectEqual(Send{}, (try request.waitForSend()).?);
+    try std.testing.expectEqual(@as(u16, 1), request.attempt());
+}
+
+test "a sign-in that closes as soon as a resumed sign-in wait shows ends that wait" {
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    var closed_flag = std.atomic.Value(bool).init(false);
+    fake.sign_in_closed_on_sign_in_wait = &closed_flag;
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    request.sign_in_closed_flag = &closed_flag;
+    defer request.deinit();
+
+    try std.testing.expectEqual(@as(?Send, null), try request.start(false, .{ .record = signInWaitRecord() }));
+    try std.testing.expect(closed_flag.load(.seq_cst));
+    try std.testing.expectEqual(Send{}, (try request.waitForSend()).?);
+    try std.testing.expectEqual(@as(u16, 1), request.attempt());
+}
+
 test "a resend leaves within one wait tick of its jittered deadline" {
     var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
     defer fake.deinit();
@@ -1412,4 +1820,39 @@ test "ten thousand failures in a row keep every wait within its cap and never st
     }
     try std.testing.expect(longest >= 24_000);
     _ = try request.cancel();
+}
+
+test "a retry budget ends transient retries and emits failed status even on the first failure" {
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    request.retry_budget_ms = 1_500;
+    defer request.deinit();
+
+    _ = try request.start(false, null);
+    _ = try request.failed(.{ .kind = .server });
+    try std.testing.expect(!request.budgetExhausted());
+    _ = (try request.waitForSend()) orelse return error.TestExpectedSend;
+    _ = try request.failed(.{ .kind = .server });
+    try std.testing.expect(request.budgetExhausted());
+    try std.testing.expectEqual(@as(?Send, null), try request.waitForSend());
+    request.endWithError();
+    const last = fake.route_recovery_statuses.items[fake.route_recovery_statuses.items.len - 1];
+    try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.failed, last.kind);
+    try std.testing.expectEqual(@as(?Failure.Kind, .server), last.failure);
+
+    // An oversized Retry-After on attempt 1 ends at once with cause rate_limited.
+    var immediate = RequestRecovery.init(&deps, &cancel_flag, .{});
+    immediate.retry_budget_ms = 300_000;
+    defer immediate.deinit();
+    _ = try immediate.start(false, null);
+    _ = try immediate.failed(.{ .kind = .rate_limited, .retry_after_ms = 300_001 });
+    try std.testing.expect(immediate.budgetExhausted());
+    immediate.endWithError();
+    const ended = fake.route_recovery_statuses.items[fake.route_recovery_statuses.items.len - 1];
+    try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.failed, ended.kind);
+    try std.testing.expectEqual(@as(?Failure.Kind, .rate_limited), ended.failure);
+    try std.testing.expectEqual(@as(usize, 1), ended.attempt);
 }
