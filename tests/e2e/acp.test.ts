@@ -2994,6 +2994,88 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "ACP session/new on AI Gateway after a Codex or Grok chat sends only AI Gateway's key",
+    async () => {
+      const outcomes: Array<Record<string, unknown>> = [];
+      for (const chatOn of ["codex", "grok"] as const) {
+        const root = createIsolatedRoot("fx-acp-new-after-subscription-");
+        const gateway = startDynamicFakeGateway(_raw => finalText("ACP_GATEWAY_AFTER_SUBSCRIPTION_OK"));
+        const codex = startAcpFakeCodex();
+        const grok = startAcpFakeGrok();
+        writeSeededAcpChatGptLogin(root.home, codex.accessToken);
+        writeSeededAcpGrokLogin(root.home, grok.accessToken);
+        try {
+          client = await AcpClient.create({
+            cwd: root.workspace,
+            env: {
+              ...fakeGatewayEnv(root, gateway),
+              FX_DISABLE_KEYCHAIN: "1",
+              FX_TEST_OPENAI_CODEX_RESPONSES_URL: codex.responsesUrl,
+              FX_TEST_OPENAI_CODEX_MODELS_URL: codex.modelsUrl,
+              FX_TEST_CHATGPT_TOKEN_URL: codex.tokenUrl,
+              FX_TEST_XAI_GROK_RESPONSES_URL: grok.responsesUrl,
+              FX_TEST_XAI_GROK_MODELS_URL: grok.modelsUrl,
+              FX_TEST_XAI_GROK_MODALITIES_URL: grok.modalitiesUrl,
+              FX_TEST_GROK_TOKEN_URL: grok.tokenUrl,
+              FX_TEST_GROK_USERINFO_URL: grok.userinfoUrl,
+            },
+          });
+          await client.request("initialize", { protocolVersion: 1 }, 1);
+          await client.request("session/new", { mcpServers: [] }, 2);
+          const switched = await client.request("session/set_config_option", { configId: "provider", value: chatOn }, 3) as any;
+          const chat = await runPrompt(client, "Chat on the subscription.", TIMEOUT);
+          const subscription = chatOn === "codex" ? codex : grok;
+          const catalogBefore = gateway.modelRequests.length;
+          const second = await client.request("session/new", { mcpServers: [] }, 4) as any;
+          const catalogAfter = gateway.modelRequests.length;
+          const prompted = await runPrompt(client, "First prompt on AI Gateway.", TIMEOUT);
+          // Every request AI Gateway got, its catalogs, reviews and titles included.
+          const gatewayAuths = [
+            ...gateway.modelRequests.map((request) => request.headers),
+            ...gateway.requests.map((request) => request.headers),
+            ...gateway.classifierRequests.map((request) => request.headers),
+            ...gateway.titleRequests.map((request) => request.headers),
+          ].map((headers) => headers.get("authorization"));
+          outcomes.push({
+            chatOn,
+            switchError: switched.error?.message ?? null,
+            chat: chat.promptResult.result?.stopReason ?? chat.promptResult.error?.message,
+            // The subscription's own token, named so the expected value can say it.
+            subscriptionAuths: [...new Set(subscription.requests.map((request) => request.authorization === `Bearer ${subscription.accessToken}` ? "own token" : request.authorization))],
+            newSessionError: second.error?.message ?? null,
+            newSessionCatalogAuths: [...new Set(gateway.modelRequests.slice(catalogBefore, catalogAfter).map((request) => request.headers.get("authorization")))],
+            prompt: prompted.promptResult.result?.stopReason ?? prompted.promptResult.error?.message,
+            promptAuths: [...new Set(gateway.requests.map((request) => request.headers.get("authorization")))],
+            subscriptionTokenToGateway: gatewayAuths.some((auth) =>
+              [subscription.accessToken, subscription.refreshedAccessToken].some((token) => auth?.includes(token) ?? false)),
+            stderr: client.stderr,
+          });
+        } finally {
+          await client?.close();
+          client = undefined;
+          codex.stop();
+          grok.stop();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      }
+      expect(outcomes).toEqual(["codex", "grok"].map((chatOn) => ({
+        chatOn,
+        switchError: null,
+        chat: "end_turn",
+        subscriptionAuths: ["own token"],
+        newSessionError: null,
+        newSessionCatalogAuths: ["Bearer fake-acp-file-key"],
+        prompt: "end_turn",
+        promptAuths: ["Bearer fake-acp-file-key"],
+        subscriptionTokenToGateway: false,
+        stderr: "",
+      })));
+    },
+    TIMEOUT,
+  );
+
+  test(
     "ACP session/new that fails after it staged a credential leaves the active chat's credential in place",
     async () => {
       // The active chat is on AI Gateway with an fx login, which the client
