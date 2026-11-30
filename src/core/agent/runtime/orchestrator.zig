@@ -9804,6 +9804,18 @@ fn processQueuedPromptLoop(
                         deps.pushHookNotice(.warning, notice) catch |err| {
                             debug_trace.logf("hooks", "compaction block notice dropped: {s}", .{@errorName(err)});
                         };
+                        // Without the new summary the request sends kept
+                        // reasoning the model refuses after fx's old one, and
+                        // no reasoning is dropped to get around that: the
+                        // turn ends before anything is sent.
+                        if (refold_kept) |model| {
+                            debug_trace.logf("context_compaction", "turn stopped before its first request: a PreCompact hook blocked the summary that kept turns need model={s}", .{model});
+                            const reason = try arena.print("This session needs a new summary before {s} can continue; a PreCompact hook blocked it.", .{model});
+                            deps.pushWarningNotice(reason) catch |err| {
+                                debug_trace.logf("hooks", "blocked summary notice dropped: {s}", .{@errorName(err)});
+                            };
+                            return error.CompactionBlockedByHook;
+                        }
                     }
                     const compaction_started_ms = io_mod.milliTimestamp();
                     // A blocked compaction takes the path a null result takes: no summary, then the turn goes on, or fails when the overflow needed it.

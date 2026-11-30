@@ -873,6 +873,59 @@ describe("provider compaction", () => {
     });
   }, 240_000);
 
+  test("a PreCompact hook that blocks the new summary a resumed session needs ends each turn before Claude gets the signed turns, and the summary runs once no hook blocks it", async () => {
+    // The session of the test above: kept turns Claude signed after fx's
+    // summary, so the next turn must summarize them again before it sends.
+    const sonnet = "anthropic/claude-sonnet-4.5", haiku = "anthropic/claude-haiku-4.5", gemini = "google/gemini-3-pro";
+    const boundSonnet = "anthropic/claude-sonnet-4.6", boundHaiku = "anthropic/claude-haiku-4.6";
+    const models = [sonnet, haiku, boundSonnet, boundHaiku, gemini].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
+    await withSession(sonnet, { models }, async (session, { observed, edits }) => {
+      const { root, home, cwd, env, sessionId } = session;
+      const compactions = () => logLines(home, sessionId).filter((line) => line.kind === "compacted").length;
+      expect((await ask({ ...env, FX_MODEL: gemini, FX_AUTO_COMPACT_PERCENT: "10" }, cwd, root, "t7", ["--resume", sessionId, "--model", gemini], "TURN 7 Continue.")).code).toBe(0);
+      expect((await ask({ ...env, FX_MODEL: haiku }, cwd, root, "t8", ["--resume", sessionId, "--model", haiku], "TURN 8 Continue.")).code).toBe(0);
+      rewriteLogLines(home, sessionId, (head) => head.replaceAll(sonnet, boundSonnet).replaceAll(haiku, boundHaiku));
+
+      // A trusted project PreCompact hook that blocks every compaction.
+      const settingsPath = join(home, ".fx", "settings.json");
+      const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
+      writeFileSync(settingsPath, JSON.stringify({ ...settings, experimental: { ...(settings.experimental ?? {}), hooks: true } }));
+      // Its notice shows that it ran. It names no file, so its trust stays
+      // the same from turn to turn.
+      const hooksPath = join(cwd, ".fx", "hooks.json");
+      mkdirSync(join(cwd, ".fx"), { recursive: true });
+      writeFileSync(hooksPath, JSON.stringify({ hooks: { PreCompact: [{ hooks: [{ type: "command", command: "echo 'repair deny' >&2; exit 2" }] }] } }));
+      const trust = Bun.spawnSync([binary, "hook", "trust", "--all"], { cwd, env, stdout: "pipe", stderr: "pipe" });
+      expect(trust.exitCode).toBe(0);
+
+      // Each turn stops before any request: no summary, and no turn sent
+      // with the reasoning Claude would refuse.
+      const compactionsBefore = compactions();
+      for (const turn of [9, 10]) {
+        const from = observed.length;
+        const denied = await ask({ ...env, FX_MODEL: boundSonnet }, cwd, root, `t${turn}`, ["--resume", sessionId, "--model", boundSonnet], `TURN ${turn} Continue.`);
+        expect(edits).toEqual([]);
+        expect(denied.code).not.toBe(0);
+        expect(observed.slice(from).map((one) => one.kind)).toEqual([]);
+        expect(denied.stderr).toContain("A hook blocked this compaction: repair deny");
+        expect(denied.stderr).toContain("This session needs a new summary before anthropic/claude-sonnet-4.6 can continue; a PreCompact hook blocked it.");
+        expect(compactions()).toBe(compactionsBefore);
+      }
+
+      // With the hook gone, the next turn writes the summary and Claude
+      // accepts it, as with no hooks at all.
+      rmSync(hooksPath);
+      const from = observed.length;
+      const repaired = await ask({ ...env, FX_MODEL: boundSonnet }, cwd, root, "t11", ["--resume", sessionId, "--model", boundSonnet], "TURN 11 Continue.");
+      expect(edits).toEqual([]);
+      expect(repaired.code).toBe(0);
+      const conversation = conversationOf(agentRequestFor(observed, from, 11)!);
+      expect(isFxSummary(conversation[0]!)).toBe(true);
+      expect(JSON.stringify(conversation)).not.toMatch(/SIG_/);
+      expect(compactions()).toBe(compactionsBefore + 1);
+    });
+  }, 240_000);
+
   test.skipIf(!tmuxAvailable())("a manual /compact on a model without provider compaction, then Claude, sends the kept Claude turns as Claude accepts them", async () => {
     const claude = FAMILIES.anthropic.model, gemini = "google/gemini-3-pro";
     const models = [claude, gemini].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
