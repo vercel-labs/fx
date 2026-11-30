@@ -343,11 +343,11 @@ fn finish(alloc: Allocator, request: Request, sent: Sent) !Outcome {
 fn ignoreEvent(_: *anyopaque, _: stream_provider.Event) void {}
 
 /// One background title generation call with owned inputs. The model call is
-/// bounded by `default_timeout_ms`, and a read of the shared sign-in can also
-/// wait for another fx process that holds the store's lock, which cancelling
-/// does not interrupt. `destroy` cancels, joins, and frees, so it is safe
-/// before `spawn` returns and after completion. All fields are written before
-/// `done` is published and read after it (or after join).
+/// bounded by `default_timeout_ms`, and a read of the shared sign-in never
+/// waits for another fx process that holds the store's lock. `destroy`
+/// cancels, joins, and frees, so it is safe before `spawn` returns and after
+/// completion. All fields are written before `done` is published and read
+/// after it (or after join).
 pub const Task = struct {
     /// Terminal state of the attempt, readable once `done` is set.
     pub const Status = enum { pending, generated, unavailable };

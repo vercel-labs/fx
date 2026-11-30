@@ -74,6 +74,35 @@ test "an empty Keychain read returns nothing and holds nothing" {
     try std.testing.expectEqual(@as(usize, 0), scan.holding);
 }
 
+test "a Keychain read that runs out of memory as it trims the newline frees the reply" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
+        return error.SkipZigTest;
+    }
+    // With a trailing newline the read copies the key out of the reply. That
+    // copy is its last allocation, and the only one whose failure returns
+    // error.OutOfMemory: the read reports any failure of the child's run as
+    // error.KeychainReadFailed.
+    const argv: []const []const u8 = &.{ "/bin/sh", "-c", "printf 'KEYCHAIN_OOM_MARK\\n'" };
+    const max_read_allocations = 256;
+    var copy_failures: usize = 0;
+    for (0..max_read_allocations) |fail_index| {
+        var failing: std.testing.FailingAllocator = .init(testing_allocator.no_resize, .{ .fail_index = fail_index });
+        const alloc = failing.allocator();
+        if (native_keychain.loadFromChild(alloc, argv)) |maybe_key| {
+            const key = maybe_key orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings("KEYCHAIN_OOM_MARK", key);
+            secret.zeroAndFree(alloc, key);
+            if (!failing.has_induced_failure) break;
+        } else |err| switch (err) {
+            error.OutOfMemory => copy_failures += 1,
+            error.KeychainReadFailed => {},
+            else => return err,
+        }
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    } else return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 1), copy_failures);
+}
+
 test "the Keychain runner gives back no block that holds the reply it grew" {
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
         return error.SkipZigTest;

@@ -345,6 +345,16 @@ fn unreadable(summary: []const u8, reason: []const u8) ?Payload {
 
 /// What the model reads for a payload checkpoint. Caller owns it.
 pub fn render(alloc: Allocator, payload: Payload) Allocator.Error![]u8 {
+    return renderWith(alloc, payload, true);
+}
+
+/// What `render` writes for `payload` except the text of its turns
+/// (`renderTurn`), which goes after a line break inside it. Caller owns it.
+pub fn renderFrame(alloc: Allocator, payload: Payload) Allocator.Error![]u8 {
+    return renderWith(alloc, payload, false);
+}
+
+fn renderWith(alloc: Allocator, payload: Payload, with_turns: bool) Allocator.Error![]u8 {
     var text: std.ArrayList(u8) = .empty;
     errdefer text.deinit(alloc);
     try text.appendSlice(alloc, "<compacted_conversation>\nThis is the earlier part of this conversation, compacted. The user's messages and the assistant's final replies shown here are exact. " ++
@@ -358,7 +368,7 @@ pub fn render(alloc: Allocator, payload: Payload) Allocator.Error![]u8 {
     } else if (payload.earlier.len > 0) {
         try text.print(alloc, "Earlier summary:\n{s}\n\n", .{payload.earlier});
     }
-    for (payload.turns) |turn| try renderTurn(alloc, &text, turn);
+    if (with_turns) for (payload.turns) |turn| try renderTurn(alloc, &text, turn);
     if (payload.open) |open| {
         try text.appendSlice(alloc, "Turn in progress, whose first user message follows this:\n");
         for (open.users) |user| try text.print(alloc, "User, added while the assistant worked:\n{s}\n\n", .{user});
@@ -373,7 +383,8 @@ pub fn render(alloc: Allocator, payload: Payload) Allocator.Error![]u8 {
     return text.toOwnedSlice(alloc);
 }
 
-fn renderTurn(alloc: Allocator, text: *std.ArrayList(u8), turn: Turn) Allocator.Error!void {
+/// Appends what `render` writes for `turn`, which ends at a line break.
+pub fn renderTurn(alloc: Allocator, text: *std.ArrayList(u8), turn: Turn) Allocator.Error!void {
     if (turn.number > 0) try text.print(alloc, "Turn {d}\n", .{turn.number});
     for (turn.users, 0..) |user, index| {
         try appendLabel(alloc, text, "User", turn.number);

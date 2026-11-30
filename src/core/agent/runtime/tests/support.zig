@@ -188,6 +188,7 @@ fn testExecutionAuthority(call: ToolCall) command_admission.ToolExecutionAuthori
 pub const FakeCompletion = struct {
     status: std.http.Status = .ok,
     daily_limit: bool = false,
+    needs_account_change: bool = false,
     err_body: ?[]const u8 = null,
     failure_schema: ?[]const u8 = null,
     failure_request_shape: ?[]const u8 = null,
@@ -196,6 +197,9 @@ pub const FakeCompletion = struct {
     pre_admission_error: ?anyerror = null,
     pre_send_error: ?anyerror = null,
     stream_error: ?anyerror = null,
+    /// Recorded with `stream_error`, as a custom connection records the
+    /// wait its own bound ended.
+    expired_wait: ?agent_stream_provider.ExpiredWait = null,
     stream_error_after_chunks: ?anyerror = null,
     stream_error_after_tool_starts: ?anyerror = null,
     chunks: []const []const u8 = &.{},
@@ -321,6 +325,7 @@ pub const FakeGateway = struct {
 
         if (completion.stream_error) |err| {
             recordNetworkFailureEvidence(request, err);
+            request.attempt_evidence.expired_wait = completion.expired_wait;
             return err;
         }
 
@@ -358,6 +363,7 @@ pub const FakeGateway = struct {
             return .{ .failed = .{
                 .kind = gateway_client.httpFailureKind(alloc, .fromHttpStatus(completion.status), err_body),
                 .daily_limit = completion.daily_limit,
+                .needs_account_change = completion.needs_account_change,
                 .http_status = completion.status,
                 .detail = err_body,
                 .retry_after_seconds = completion.retry_after_seconds,

@@ -290,15 +290,16 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// What the composer holds that exiting would lose, as the notice
-        /// that names it, or null: a paste, typed text, images, a draft set
-        /// aside by a menu or on another screen, or a prompt sent but not yet
-        /// started. Ctrl+G then waits for idle (`restartBlocked`), and a
-        /// waiting restart holds its exit while one is there (`draftPending`).
+        /// that names it, or null: a paste, typed text or a draft history
+        /// browsing set aside, images, a draft set aside by a menu or on
+        /// another screen, or a prompt sent but not yet started. Ctrl+G then
+        /// waits for idle (`restartBlocked`), and a waiting restart holds its
+        /// exit while one is there (`draftPending`).
         fn draftNotice(app: *App, agent: *AppAgent) ?[]const u8 {
             const other_screen_draft_notice = "submit or clear the prompt on another screen before updating";
             if (comptime @hasField(App, "input_runtime")) {
                 if (app.input_runtime.paste.active()) return "finish the paste before updating";
-                if (app.input_runtime.edit_state.input.items.len > 0) return "submit or clear the current prompt before updating";
+                if (app.input_runtime.composerHoldsInput()) return "submit or clear the current prompt before updating";
             }
             if (comptime agents.hasAgentField(App, "pending_images")) {
                 if (pendingImagesAnyAgent(app) or agent.pending_images.items.len > 0) {
@@ -2044,15 +2045,21 @@ fn captureStashText(alloc: std.mem.Allocator, text: []const u8) !composer_stash.
     return composer_stash.State.capture(temp.composerStashView());
 }
 
+/// Leaves `input`'s composer empty while history browsing keeps `text` set
+/// aside, which Down would bring back.
+fn setBrowsedDraft(alloc: std.mem.Allocator, input: *core_input_runtime.Runtime, text: []const u8) !void {
+    try input.composer_history.installTextEntries(alloc, &.{"history entry"});
+    input.composer_history.index = 0;
+    input.composer_history.draft = .{};
+    try input.composer_history.draft.?.text.appendSlice(alloc, text);
+}
+
 /// A stash whose composer is empty while history browsing keeps `text` set
 /// aside, which Down would bring back.
 fn captureStashBrowsedDraft(alloc: std.mem.Allocator, text: []const u8) !composer_stash.State {
     var temp = core_input_runtime.Runtime{};
     defer temp.deinit(alloc);
-    try temp.composer_history.installTextEntries(alloc, &.{"history entry"});
-    temp.composer_history.index = 0;
-    temp.composer_history.draft = .{};
-    try temp.composer_history.draft.?.text.appendSlice(alloc, text);
+    try setBrowsedDraft(alloc, &temp, text);
     return composer_stash.State.capture(temp.composerStashView());
 }
 
@@ -2432,6 +2439,76 @@ test "app_upgrade_runtime ctrl+g waits for idle while input_runtime keeps a stas
     app.input_runtime.card_model_picker_draft = null;
     Runtime(TestApp).collectUpgradeFacts(&app);
     try std.testing.expect(app.should_exit);
+}
+
+test "app_upgrade_runtime ctrl+g waits for idle while history browsing holds a draft behind the empty composer on screen" {
+    const alloc = std.testing.allocator;
+    var app = TestApp{ .alloc = alloc };
+    defer app.deinit();
+    app.upgrader.state = .ready;
+    try setBrowsedDraft(alloc, &app.input_runtime, "browsed-away draft");
+
+    // Ctrl+G never refuses: the browsed-away draft holds the restart until it is cleared.
+    var deps_state = TestDepsState{};
+    const outcome = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, agents.screenAgentOf(&app), deps_state.deps());
+    try std.testing.expectEqual(ApplyOutcome.waiting, outcome);
+    try std.testing.expectEqual(auto_upgrade.RestartWait.when_idle, app.upgrader.restart);
+    try std.testing.expectEqualStrings(restart_when_idle_notice, app.notices.items);
+    Runtime(TestApp).collectUpgradeFacts(&app);
+    try std.testing.expect(!app.should_exit);
+
+    app.input_runtime.composer_history.resetNavigation(alloc);
+    Runtime(TestApp).collectUpgradeFacts(&app);
+    try std.testing.expect(app.should_exit);
+}
+
+test "app_upgrade_runtime waiting restart holds while history browsing holds a draft behind the empty composer on screen" {
+    const alloc = std.testing.allocator;
+    var app = TestApp{ .alloc = alloc };
+    defer app.deinit();
+    app.upgrader.state = .ready;
+    app.turn_running = true;
+    var deps_state = TestDepsState{};
+    const outcome = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, (&app).agent(), deps_state.deps());
+    try std.testing.expectEqual(ApplyOutcome.waiting, outcome);
+
+    // The turn holds for the restart while the person browses history over a draft.
+    app.turn_held = true;
+    try setBrowsedDraft(alloc, &app.input_runtime, "browsed-away draft");
+    Runtime(TestApp).collectUpgradeFacts(&app);
+    try std.testing.expectEqual(@as(usize, 0), app.release_count);
+    try std.testing.expect(!app.should_exit);
+
+    // The held turn is let go once the draft is gone.
+    app.input_runtime.composer_history.resetNavigation(alloc);
+    Runtime(TestApp).collectUpgradeFacts(&app);
+    try std.testing.expectEqual(@as(usize, 1), app.release_count);
+    try std.testing.expectEqual(auto_upgrade.RestartWait.releasing, app.upgrader.restart);
+
+    // The turn returns, but a draft set aside again holds the exit.
+    app.turn_running = false;
+    app.turn_held = false;
+    try setBrowsedDraft(alloc, &app.input_runtime, "browsed-away draft");
+    Runtime(TestApp).collectUpgradeFacts(&app);
+    try std.testing.expect(!app.should_exit);
+
+    app.input_runtime.composer_history.resetNavigation(alloc);
+    Runtime(TestApp).collectUpgradeFacts(&app);
+    try std.testing.expect(app.should_exit);
+}
+
+test "app_upgrade_runtime auto-restart holds while history browsing holds a draft behind the empty composer on screen" {
+    const alloc = std.testing.allocator;
+    var app = TestApp{ .alloc = alloc };
+    defer app.deinit();
+    app.upgrader.state = .ready;
+    try setBrowsedDraft(alloc, &app.input_runtime, "browsed-away draft");
+
+    try expectAutoRestartHeldUntilCleared(&app, struct {
+        fn clear(target: *TestApp) void {
+            target.input_runtime.composer_history.resetNavigation(target.alloc);
+        }
+    }.clear);
 }
 
 test "app_upgrade_runtime ctrl+g waits for idle while a child agent has pending images" {

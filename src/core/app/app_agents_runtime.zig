@@ -41,6 +41,7 @@ const worker_runtime = @import("../agent/worker_runtime.zig");
 const permission_request = @import("../permissions/permission_request.zig");
 const io_mod = @import("../shared/io.zig");
 const testing_event = @import("../shared/testing_event.zig");
+const testing_threads = @import("../shared/testing_threads.zig");
 const activity_status = @import("../output/activity_status.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const shared_theme = @import("../shared/theme.zig");
@@ -1082,6 +1083,40 @@ pub fn Runtime(comptime App: type) type {
                 app.screen_owner = previous;
             }
             try body(context, app, agent);
+        }
+
+        /// Runs `body` with `agent` in context and where its draft lives:
+        /// null for the composer while `agent` is on screen, or its stashed
+        /// draft while it is hidden, with its transcript on the screen as
+        /// `visitScreen` puts it. Returns false, running nothing, when no
+        /// open agent is at `agent`, which is compared by address only.
+        pub fn withAgentDraft(
+            app: *App,
+            agent: *const anyopaque,
+            context: anytype,
+            comptime body: fn (@TypeOf(context), *App, ?*composer_stash.State) anyerror!void,
+        ) !bool {
+            if (agent == @as(*const anyopaque, agents.screenAgentOf(app))) {
+                try body(context, app, null);
+                return true;
+            }
+            if (comptime !@hasField(App, "screen_owner")) return false;
+            const Target = struct { agent: *agents.Agent, screen: *ScreenSlot };
+            const target: Target = if (agent == @as(*const anyopaque, &app.main_agent))
+                .{ .agent = &app.main_agent, .screen = &app.main_screen }
+            else for (app.child_agents.items) |child| {
+                if (agent == @as(*const anyopaque, &child.agent)) break .{ .agent = &child.agent, .screen = &child.screen };
+            } else return false;
+            const Visit = struct {
+                context: @TypeOf(context),
+                draft: *composer_stash.State,
+
+                fn run(self: @This(), visited: *App, _: *agents.Agent) anyerror!void {
+                    try body(self.context, visited, self.draft);
+                }
+            };
+            try visitScreen(app, target.agent, target.screen, Visit{ .context = context, .draft = &target.screen.draft }, Visit.run);
+            return true;
         }
 
         /// True when the hidden `child` has events for the loop to handle or
@@ -4070,6 +4105,9 @@ pub fn Runtime(comptime App: type) type {
                 if (menu.highlight == .agent and menu.highlight.agent == child) menu.highlight = .on_screen;
                 if (menu.origin == .agent and menu.origin.agent == child) menu.origin = .on_screen;
             }
+            // A clipboard read it started finishes without it, before a new
+            // agent can take its address.
+            if (comptime @hasField(App, "clipboard_read")) app.clipboard_read.forget(&child.agent);
             if (!released) return;
             child.screen.deinit(app.alloc);
             if (child.name.len > 0) app.alloc.free(child.name);
@@ -4455,9 +4493,10 @@ test "a slot thread's hand-off returns once the main loop takes it" {
     var cancel = std.atomic.Value(bool).init(false);
     // The loop side never runs here, so the turn is never read.
     var post = Post{ .turn = undefined };
+    var stopping = std.atomic.Value(bool).init(false);
     const Loop = struct {
-        fn take(box: *Handoffs) void {
-            while (true) {
+        fn take(box: *Handoffs, stop: *std.atomic.Value(bool)) void {
+            while (!stop.load(.acquire)) {
                 box.mutex.lockUncancelable(io_mod.getIo());
                 if (box.posts.pop()) |taken| {
                     taken.settle(.taken);
@@ -4469,9 +4508,15 @@ test "a slot thread's hand-off returns once the main loop takes it" {
             }
         }
     };
-    const thread = try std.Thread.spawn(.{}, Loop.take, .{&handoffs});
-    try postAndWait(&handoffs, &post, &cancel);
-    thread.join();
+    // The loop thread joins once when this block ends, so a failing step below
+    // cannot leave it running; the loop waits for a post, so a failed post stops
+    // it before the join.
+    {
+        const thread = try std.Thread.spawn(.{}, Loop.take, .{ &handoffs, &stopping });
+        defer thread.join();
+        errdefer stopping.store(true, .release);
+        try postAndWait(&handoffs, &post, &cancel);
+    }
     try std.testing.expectEqual(Post.State.taken, post.state.load(.acquire));
 }
 
@@ -4500,7 +4545,9 @@ test "a hand-off whose cancel is already set is never queued for the main loop" 
     try std.testing.expectEqual(@as(usize, 0), handoffs.posts.capacity);
 }
 
-test "the cancel a run's wait repeats ends the question that run waits on" {
+/// Runs a question beside the cancel of the run that waits on it; `starter`
+/// starts the asker and the waiter.
+fn cancelBesideQuestion(starter: *testing_threads.Starter) !void {
     const alloc = std.testing.allocator;
     var worker = worker_runtime.WorkerRuntime{};
     defer worker.deinit(alloc);
@@ -4555,9 +4602,12 @@ test "the cancel a run's wait repeats ends the question that run waits on" {
     // Both threads join once when this block ends, so a failing assertion below
     // cannot join one twice.
     {
-        const asker = try std.Thread.spawn(.{}, Side.ask, .{ &worker, &entries, &answered, &returned });
+        const asker = try starter.spawn(Side.ask, .{ &worker, &entries, &answered, &returned });
         defer asker.join();
-        const waiter = try std.Thread.spawn(.{}, Side.wait, .{ &completion, &cancel, &worker, &outcome });
+        // The asker waits until an answer or a stop, so a failed waiter start
+        // must stop it before its join.
+        errdefer worker.requestStop();
+        const waiter = try starter.spawn(Side.wait, .{ &completion, &cancel, &worker, &outcome });
         defer waiter.join();
         opened = Side.questionOpens(&worker);
         cancel.store(true, .seq_cst);
@@ -4570,6 +4620,18 @@ test "the cancel a run's wait repeats ends the question that run waits on" {
     try std.testing.expect(ended);
     try std.testing.expect(!answered.load(.acquire));
     try std.testing.expectEqual(agents.ChildRunCompletion.Outcome.cancelled, outcome);
+}
+
+test "the cancel a run's wait repeats ends the question that run waits on" {
+    var starter: testing_threads.Starter = .{};
+    try cancelBesideQuestion(&starter);
+}
+
+test "a waiter that cannot start still ends the asker's question" {
+    // The asker blocks until an answer or a stop, so the failed waiter start
+    // must stop it, or the asker's join never returns.
+    var starter: testing_threads.Starter = .{ .fail_at = 1 };
+    try std.testing.expectError(error.SystemResources, cancelBesideQuestion(&starter));
 }
 
 test "the switch list follows the registry's start order, with an unlisted agent kept after it" {
