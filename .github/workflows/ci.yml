@@ -814,6 +814,13 @@ jobs:
         with:
           node-version: "24"
 
+      # test-package-size.mjs reads Zig's standard library for the TLS marker.
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: ci-sdk-package-guards
+
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
