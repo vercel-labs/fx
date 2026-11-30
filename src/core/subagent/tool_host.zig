@@ -1726,8 +1726,8 @@ pub const Runtime = struct {
 
     /// The leftovers of an ended work that could not be queued again, by
     /// their index in `WorkEnd.leftovers`. Filled under the lock with no
-    /// allocation: records the error from the unqueued drop (defaulting to
-    /// out-of-memory).
+    /// allocation: records the error of the first drop the mask holds
+    /// (defaulting to out-of-memory), since only those drops are reported.
     const LeftoverDrops = struct {
         mask: u64 = 0,
         /// Drops at an index the mask cannot hold. They are logged, not reported.
@@ -1743,8 +1743,12 @@ pub const Runtime = struct {
         }
 
         fn note(self: *LeftoverDrops, index: usize, err: anyerror) void {
-            if (self.mask == 0 and self.beyond == 0) self.err = err;
-            if (index < mask_bits) self.mask |= @as(u64, 1) << @intCast(index) else self.beyond += 1;
+            if (index >= mask_bits) {
+                self.beyond += 1;
+                return;
+            }
+            if (self.mask == 0) self.err = err;
+            self.mask |= @as(u64, 1) << @intCast(index);
         }
         fn any(self: LeftoverDrops) bool {
             return self.mask != 0 or self.beyond != 0 or self.lost != 0;
@@ -15161,4 +15165,18 @@ test "FXC-2246: reportDroppedLeftovers reports non-OOM childName error instead o
     const report = fixture.reports.items[fixture.reports.items.len - 1];
     try std.testing.expect(std.mem.find(u8, report, "InvalidState") != null);
     try std.testing.expect(std.mem.find(u8, report, "fx ran out of memory") == null);
+}
+
+test "FXC-2246: a drop past the mask does not name the error of the reported drops" {
+    var past_first: Runtime.LeftoverDrops = .{};
+    past_first.note(Runtime.LeftoverDrops.mask_bits, error.InvalidState);
+    past_first.note(0, error.OutOfMemory);
+    try std.testing.expectEqual(@as(anyerror, error.OutOfMemory), past_first.err);
+    try std.testing.expectEqual(@as(usize, 1), past_first.beyond);
+    try std.testing.expect(past_first.has(0));
+
+    var in_mask: Runtime.LeftoverDrops = .{};
+    in_mask.note(0, error.InvalidState);
+    in_mask.note(1, error.OutOfMemory);
+    try std.testing.expectEqual(@as(anyerror, error.InvalidState), in_mask.err);
 }
