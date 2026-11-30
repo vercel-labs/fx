@@ -258,24 +258,28 @@ fn ultrafastPromptAllowed(
     );
     return ultrafastCapabilityAllowed(
         session.provider,
+        session.model,
         catalog_ready,
-        capabilities.supports_ultrafast_mode,
+        capabilities,
     );
 }
 
 fn ultrafastCapabilityAllowed(
     provider: model_provider.ProviderId,
+    model: []const u8,
     catalog_ready: bool,
-    supports_ultrafast: bool,
+    capabilities: model_capabilities.Capabilities,
 ) bool {
-    return provider == .gateway and catalog_ready and supports_ultrafast;
+    return catalog_ready and model_capabilities.ultrafastSupported(capabilities, provider, model);
 }
 
-test "ultrafastPromptAllowed requires a verified Gateway capability" {
-    try std.testing.expect(ultrafastCapabilityAllowed(.gateway, true, true));
-    try std.testing.expect(!ultrafastCapabilityAllowed(.codex, true, true));
-    try std.testing.expect(!ultrafastCapabilityAllowed(.gateway, false, true));
-    try std.testing.expect(!ultrafastCapabilityAllowed(.gateway, true, false));
+test "ultrafastPromptAllowed requires a verified Gateway capability on the Ultrafast route" {
+    const priced = model_capabilities.Capabilities{ .supports_ultrafast_mode = true };
+    try std.testing.expect(ultrafastCapabilityAllowed(.gateway, "openai/gpt-6-astra", true, priced));
+    try std.testing.expect(!ultrafastCapabilityAllowed(.codex, "openai/gpt-6-astra", true, priced));
+    try std.testing.expect(!ultrafastCapabilityAllowed(.gateway, "openai/gpt-6-astra", false, priced));
+    try std.testing.expect(!ultrafastCapabilityAllowed(.gateway, "openai/gpt-6-astra", true, .{}));
+    try std.testing.expect(!ultrafastCapabilityAllowed(.gateway, "partner/gpt-6-astra", true, priced));
 }
 
 const NoticeSeverity = enum { info, warning };

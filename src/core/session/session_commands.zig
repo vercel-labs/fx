@@ -812,16 +812,14 @@ pub fn Commands(comptime App: type) type {
 
         const ultrafast_unavailable_notice = "This model does not come with an Ultrafast mode.";
 
-        /// What fx knows about the agent's model's Ultrafast mode. An app with no catalog to ask counts the model's
-        /// capabilities as loaded.
+        /// What fx knows about the agent's model's Ultrafast mode, from one read of its capabilities. A command
+        /// takes this once and both decides and explains from it.
         fn ultrafastAvailabilityOf(app: *App, agent: *AppAgent) model_capabilities.UltrafastAvailability {
             const model = provider_runtime.modelOf(app, agent);
-            const entry_loaded = if (comptime @hasDecl(App, "modelCatalogEntryLoaded")) app.modelCatalogEntryLoaded(model) else true;
             return model_capabilities.ultrafastAvailability(
                 model_capabilities.resolveForApp(App, app, model),
                 provider_runtime.providerOf(app, agent),
                 model,
-                entry_loaded,
             );
         }
 
@@ -840,19 +838,23 @@ pub fn Commands(comptime App: type) type {
             }, true);
         }
 
-        /// Says why `/ultrafast on` left Ultrafast off on a model without verified support. Only a model fx knows has
-        /// none gets the "does not come with" line; before its catalog entry loads, fx says it cannot tell yet.
-        fn writeUltrafastOnRefused(app: *App, agent: *AppAgent) !void {
+        /// Says why `/ultrafast on` left Ultrafast off, from the availability the refusal was decided on. Only a
+        /// model fx knows has none gets the "does not come with" line; before its catalog entry loads, fx says it
+        /// cannot tell yet.
+        fn writeUltrafastOnRefused(app: *App, refused: UltrafastRefusal) !void {
             const loading = if (comptime @hasDecl(App, "isModelCacheLoading")) app.isModelCacheLoading() else false;
-            const body = switch (ultrafastAvailabilityOf(app, agent)) {
+            const body = switch (refused) {
+                .missing => ultrafast_unavailable_notice,
                 .unknown => if (loading)
                     "Ultrafast availability for this model is still loading; try /ultrafast on again in a moment."
                 else
                     "fx cannot confirm that this model has an Ultrafast mode, so Ultrafast stays off.",
-                .missing, .available => ultrafast_unavailable_notice,
             };
             try app.writeDomainNotice(.{ .topic = "ultrafast", .tone = .neutral, .body = body }, true);
         }
+
+        /// Why Ultrafast cannot turn on: the availability values that refuse it.
+        const UltrafastRefusal = enum { missing, unknown };
 
         /// Sets fast mode as `/fast` does. A change asks ConfigChange first (R2.1), and turning fast mode on needs a model
         /// that supports it. A value that already matches applies at once, as before.
@@ -901,7 +903,7 @@ pub fn Commands(comptime App: type) type {
 
         fn ultrafastReachable(app: *App, agent: *AppAgent, enabled: bool) bool {
             if (!enabled) return true;
-            return model_capabilities.resolveForApp(App, app, provider_runtime.modelOf(app, agent)).supports_ultrafast_mode;
+            return ultrafastAvailabilityOf(app, agent) == .available;
         }
 
         /// `agent`'s fast mode: the app's for the agent in context, else the
@@ -972,14 +974,19 @@ pub fn Commands(comptime App: type) type {
         }
 
         fn applyUltrafastMode(app: *App, agent: *AppAgent, enabled: bool, announce: bool, persist: bool) !void {
-            const capabilities = model_capabilities.resolveForApp(App, app, provider_runtime.modelOf(app, agent));
-            if (enabled and !capabilities.supports_ultrafast_mode) {
+            const availability = ultrafastAvailabilityOf(app, agent);
+            const refused: ?UltrafastRefusal = switch (availability) {
+                .available => null,
+                .missing => .missing,
+                .unknown => .unknown,
+            };
+            if (enabled and refused != null) {
                 // A request that is already on stays on, so it is reported as `/ultrafast status` reports it.
                 if (announce) {
                     if (agent.worker.agent_turn_settings.ultrafast_mode) {
                         try app.writeDomainNotice(.{ .topic = "ultrafast", .tone = .neutral, .body = "requested on" }, true);
                     } else {
-                        try writeUltrafastOnRefused(app, agent);
+                        try writeUltrafastOnRefused(app, refused.?);
                     }
                 }
                 app.shell.render_requests.request(.footer);
@@ -997,14 +1004,14 @@ pub fn Commands(comptime App: type) type {
             if (previous_fast != fastModeOf(app, agent)) agent.worker.syncQueuedPromptFastMode(fastModeOf(app, agent));
             debug_trace.logf(
                 "session",
-                "ultrafast mode changed old={s} new={s} fast_old={s} fast_new={s} model={s} supports_ultrafast={s}",
+                "ultrafast mode changed old={s} new={s} fast_old={s} fast_new={s} model={s} availability={s}",
                 .{
                     if (previous_ultrafast) "true" else "false",
                     if (agent.worker.agent_turn_settings.ultrafast_mode) "true" else "false",
                     if (previous_fast) "true" else "false",
                     if (fastModeOf(app, agent)) "true" else "false",
                     provider_runtime.modelOf(app, agent),
-                    if (capabilities.supports_ultrafast_mode) "true" else "false",
+                    @tagName(availability),
                 },
             );
 
@@ -1216,9 +1223,9 @@ pub fn Commands(comptime App: type) type {
 
         /// The speed a picker pick sets, as `finishPickerChoice` applies it: ultrafast wins over fast, and only a model that
         /// offers a speed gets it.
-        fn pickedSpeed(app: *App, model: []const u8, fast_mode: bool, ultrafast_mode: bool) struct { fast: bool, ultrafast: bool } {
+        fn pickedSpeed(app: *App, agent: *AppAgent, model: []const u8, fast_mode: bool, ultrafast_mode: bool) struct { fast: bool, ultrafast: bool } {
             const capabilities = model_capabilities.resolveForApp(App, app, model);
-            const ultrafast = capabilities.supports_ultrafast_mode and ultrafast_mode;
+            const ultrafast = ultrafast_mode and model_capabilities.ultrafastSupported(capabilities, provider_runtime.providerOf(app, agent), model);
             return .{ .fast = capabilities.supports_fast_mode and fast_mode and !ultrafast, .ultrafast = ultrafast };
         }
 
@@ -1227,7 +1234,7 @@ pub fn Commands(comptime App: type) type {
         const PickedSpeedChange = struct { setting: settings_catalog.SettingId, enabled: bool };
 
         fn pickedSpeedChange(app: *App, agent: *AppAgent, pick: app_hook_gate_runtime.PickedModel) ?PickedSpeedChange {
-            const speed = pickedSpeed(app, pick.model, pick.fast_mode, pick.ultrafast_mode);
+            const speed = pickedSpeed(app, agent, pick.model, pick.fast_mode, pick.ultrafast_mode);
             const ultrafast_now = agent.worker.agent_turn_settings.ultrafast_mode;
             const fast_now = fastModeOf(app, agent);
             if (speed.ultrafast and !ultrafast_now) return .{ .setting = .ultrafast_mode, .enabled = true };
@@ -1627,7 +1634,7 @@ pub fn Commands(comptime App: type) type {
                 try applyEffort(app, agent, choice.effort, .none, false);
                 patch.effort = choice.effort;
             }
-            const speed = pickedSpeed(app, model, choice.fast_mode, choice.ultrafast_mode);
+            const speed = pickedSpeed(app, agent, model, choice.fast_mode, choice.ultrafast_mode);
             if (speed.fast != fastModeOf(app, agent)) {
                 try applyFastMode(app, agent, speed.fast, false, false);
             }
@@ -2360,6 +2367,7 @@ const FakeApp = struct {
     fail_fetch: bool = false,
     last_tone: ?types.NoticeTone = null,
     model_cache_loading: bool = false,
+    catalog_misses_left: usize = 0,
     preference_commit_count: usize = 0,
     last_preference_model: std.ArrayList(u8) = .empty,
     last_preference_provider: ?model_provider.ProviderId = null,
@@ -2466,6 +2474,11 @@ const FakeApp = struct {
     }
 
     pub fn resolvedModelCapabilities(self: *FakeApp, model: []const u8) model_capabilities.Capabilities {
+        // A catalog that lands while a command runs: the first reads still miss the entry.
+        if (self.catalog_misses_left > 0) {
+            self.catalog_misses_left -= 1;
+            return model_capabilities.capabilitiesForModel(model);
+        }
         if (self.gateway_metadata_model) |metadata_model| {
             if (std.mem.eql(u8, metadata_model, model)) {
                 return model_capabilities.resolveCapabilities(model, self.gateway_metadata);
@@ -2476,11 +2489,6 @@ const FakeApp = struct {
 
     pub fn isModelCacheLoading(self: *const FakeApp) bool {
         return self.model_cache_loading;
-    }
-
-    pub fn modelCatalogEntryLoaded(self: *const FakeApp, model: []const u8) bool {
-        const loaded = self.gateway_metadata_model orelse return false;
-        return std.mem.eql(u8, loaded, model);
     }
 
     fn setGatewayControls(
@@ -3442,6 +3450,48 @@ test "session_commands /ultrafast on an OpenAI model whose loaded catalog entry 
         try std.testing.expect(!app.agent().worker.agent_turn_settings.ultrafast_mode);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.text(), "* ultrafast: This model does not come with an Ultrafast mode."));
     }
+}
+
+test "session_commands /ultrafast on refuses a model off the Ultrafast route even when its catalog entry has the tier" {
+    const alloc = std.testing.allocator;
+    // The Gateway catalog marks an OpenAI-owned model with an Ultrafast price, but fx sends Ultrafast only to
+    // `openai/` models, so the request would fail every prompt.
+    for ([_][]const u8{ "on", "status" }) |payload| {
+        var app = try FakeApp.init(alloc, "/tmp/workspace", "partner/gpt-6-astra");
+        defer app.deinit();
+        app.setGatewayControls("partner/gpt-6-astra", &.{}, false);
+        app.gateway_metadata.supports_ultrafast_mode = true;
+
+        try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), payload);
+
+        try std.testing.expect(!app.agent().worker.agent_turn_settings.ultrafast_mode);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.text(), "* ultrafast: This model does not come with an Ultrafast mode."));
+        try std.testing.expect(std.mem.find(u8, app.text(), "requested") == null);
+        try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
+    }
+}
+
+test "session_commands /ultrafast on decides and explains from one read of the catalog" {
+    const alloc = std.testing.allocator;
+    // The catalog entry lands while the command runs: its first reads miss the entry, later ones find it. The
+    // refusal must explain the read it decided on, never call the model one without Ultrafast.
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
+    defer app.deinit();
+    app.setGatewayControls("openai/gpt-6-astra", &.{}, false);
+    app.gateway_metadata.supports_ultrafast_mode = true;
+    app.model_cache_loading = true;
+    app.catalog_misses_left = 2;
+
+    try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), "on");
+
+    try std.testing.expect(!app.agent().worker.agent_turn_settings.ultrafast_mode);
+    try std.testing.expect(std.mem.find(u8, app.text(), "does not come with") == null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(
+        u8,
+        app.text(),
+        "* ultrafast: Ultrafast availability for this model is still loading; try /ultrafast on again in a moment.",
+    ));
+    try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
 }
 
 test "session_commands /ultrafast off on a model without Ultrafast still turns an active request off" {

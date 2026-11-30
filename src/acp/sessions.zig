@@ -2431,17 +2431,16 @@ test "writeFastConfigOption produces an off/on select with the current value" {
     try std.testing.expectEqualStrings("true", choices[1].object.get("value").?.string);
 }
 
-/// Active-session ultrafast selector state. The option is exposed only for a
-/// verified Gateway catalog model with the explicit capability.
+/// Active-session ultrafast selector state. The option is exposed only where
+/// `model_capabilities.ultrafastSupported` allows Ultrafast.
 pub fn ultrafastConfigState(state: *server.ServerState) ?bool {
     const active = if (state.active_session) |*session| session else return null;
-    if (active.provider != .gateway) return null;
     const bundle = state.cfg.provider_set.select(active.provider);
     const capabilities = state.capability_resolver.available(
         active.model,
         bundle.fallbackModelCapabilities(active.model),
     );
-    if (!capabilities.supports_ultrafast_mode) return null;
+    if (!model_capabilities.ultrafastSupported(capabilities, active.provider, active.model)) return null;
     return active.ultrafast_mode;
 }
 

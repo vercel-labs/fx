@@ -4031,7 +4031,7 @@ fn permissionRulesForSnapshot(alloc: Allocator, active_rules: anytype) !types.Pe
 }
 
 /// One detail per id when the provider described its models, by the same capability merge a
-/// session uses for its effort and speed options; Ultrafast is a Gateway-only lane. Empty when
+/// session uses for its effort and speed options; Ultrafast follows `model_capabilities.ultrafastSupported`. Empty when
 /// there are no entries. Names borrow from `entries`. Caller frees the returned slice.
 fn modelDetails(
     alloc: Allocator,
@@ -4054,7 +4054,7 @@ fn modelDetails(
             .name = if (entry) |found| found.name else null,
             .efforts = capabilities.reasoning_efforts,
             .fast = capabilities.supports_fast_mode,
-            .ultrafast = provider == .gateway and capabilities.supports_ultrafast_mode,
+            .ultrafast = model_capabilities.ultrafastSupported(capabilities, provider, id),
         };
     }
     return details;
@@ -8388,10 +8388,11 @@ test "runIfRequested models json describes each model from its catalog entry" {
 
     const result = try runIfRequestedWithDeps(std.testing.allocator, &.{ @constCast("models"), @constCast("--json") }, cfg, deps);
     try std.testing.expectEqual(RunResult.handled_success, result);
+    // The entry has the Ultrafast tier, but fx sends Ultrafast only to `openai/` models, so it is not offered.
     try std.testing.expectEqualStrings(
         "{\"kind\":\"models\",\"count\":1,\"shown_count\":1,\"more_count\":0,\"private_models_hidden\":false," ++
             "\"ids\":[\"private/blue-hornbill\"],\"models\":[{\"id\":\"private/blue-hornbill\",\"name\":\"Blue Hornbill\"," ++
-            "\"efforts\":[\"low\",\"high\"],\"fast\":true,\"ultrafast\":true}]}\n",
+            "\"efforts\":[\"low\",\"high\"],\"fast\":true,\"ultrafast\":false}]}\n",
         capture.stdout.written(),
     );
 }
@@ -8428,6 +8429,17 @@ test "modelDetails lets the catalog entry decide and keeps Ultrafast to the Gate
     const codex = try modelDetails(std.testing.allocator, &ids, &entries, bundle, .codex);
     defer std.testing.allocator.free(codex);
     try std.testing.expect(!codex[0].ultrafast);
+
+    // fx sends Ultrafast only to `openai/` models, so another catalog entry with the tier does not offer it.
+    const off_route_entries = [_]model_catalog.ModelCatalogEntry{.{
+        .id = @constCast("partner/gpt-6-astra"),
+        .model_type = @constCast("language"),
+        .supports_ultrafast_mode = true,
+    }};
+    const off_route_ids = [_][]const u8{"partner/gpt-6-astra"};
+    const off_route = try modelDetails(std.testing.allocator, &off_route_ids, &off_route_entries, bundle, .gateway);
+    defer std.testing.allocator.free(off_route);
+    try std.testing.expect(!off_route[0].ultrafast);
 
     const undescribed = try modelDetails(std.testing.allocator, &ids, &.{}, bundle, .gateway);
     try std.testing.expectEqual(@as(usize, 0), undescribed.len);

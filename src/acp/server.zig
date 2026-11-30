@@ -4338,7 +4338,7 @@ fn ultrafastOverrideRejection(
     capabilities: model_capabilities.Capabilities,
     model: []const u8,
 ) Allocator.Error!?[]u8 {
-    if (provider == .gateway and capabilities.supports_ultrafast_mode) return null;
+    if (model_capabilities.ultrafastSupported(capabilities, provider, model)) return null;
     return try alloc.print("Ultrafast mode is not available for model \"{s}\"", .{model});
 }
 
@@ -4350,6 +4350,10 @@ test "ultrafastOverrideRejection accepts only Gateway models with the catalog ca
     try std.testing.expect(std.mem.find(u8, rejection, "openai/model") != null);
     const unavailable = (try ultrafastOverrideRejection(alloc, .gateway, .{}, "openai/model")).?;
     defer alloc.free(unavailable);
+    // A catalog entry with the tier off the `openai/` route would fail every prompt.
+    const off_route = try ultrafastOverrideRejection(alloc, .gateway, .{ .supports_ultrafast_mode = true }, "partner/model");
+    defer if (off_route) |message| alloc.free(message);
+    try std.testing.expect(off_route != null);
 }
 
 test "ACP answers an ultrafast override without waiting out a model catalog that cannot connect" {
@@ -5229,16 +5233,17 @@ const SessionSpeed = struct {
     ultrafast: bool,
 };
 
-/// Pure policy: the lanes a session keeps after switching to a model with
-/// `capabilities` under `provider`. Ultrafast is a Gateway-only lane.
+/// Pure policy: the lanes a session keeps after switching to `model` with
+/// `capabilities` under `provider`. Ultrafast follows `model_capabilities.ultrafastSupported`.
 fn speedSupportedBy(
     speed: SessionSpeed,
     provider: model_provider.ProviderId,
+    model: []const u8,
     capabilities: model_capabilities.Capabilities,
 ) SessionSpeed {
     return .{
         .fast = speed.fast and capabilities.supports_fast_mode,
-        .ultrafast = speed.ultrafast and provider == .gateway and capabilities.supports_ultrafast_mode,
+        .ultrafast = speed.ultrafast and model_capabilities.ultrafastSupported(capabilities, provider, model),
     };
 }
 
@@ -5248,12 +5253,15 @@ test "speedSupportedBy keeps only the lanes the new model offers" {
     const plain = model_capabilities.Capabilities{};
     const on: SessionSpeed = .{ .fast = true, .ultrafast = true };
 
-    try std.testing.expectEqual(on, speedSupportedBy(on, .gateway, both));
-    try std.testing.expectEqual(SessionSpeed{ .fast = true, .ultrafast = false }, speedSupportedBy(on, .gateway, fast_only));
-    try std.testing.expectEqual(SessionSpeed{ .fast = false, .ultrafast = false }, speedSupportedBy(on, .gateway, plain));
-    try std.testing.expectEqual(SessionSpeed{ .fast = true, .ultrafast = false }, speedSupportedBy(on, .codex, both));
+    const model = "openai/gpt-6-astra";
+    try std.testing.expectEqual(on, speedSupportedBy(on, .gateway, model, both));
+    try std.testing.expectEqual(SessionSpeed{ .fast = true, .ultrafast = false }, speedSupportedBy(on, .gateway, model, fast_only));
+    try std.testing.expectEqual(SessionSpeed{ .fast = false, .ultrafast = false }, speedSupportedBy(on, .gateway, model, plain));
+    try std.testing.expectEqual(SessionSpeed{ .fast = true, .ultrafast = false }, speedSupportedBy(on, .codex, model, both));
+    // A catalog entry with the tier off the `openai/` route keeps Fast but not Ultrafast.
+    try std.testing.expectEqual(SessionSpeed{ .fast = true, .ultrafast = false }, speedSupportedBy(on, .gateway, "partner/gpt-6-astra", both));
     const standard: SessionSpeed = .{ .fast = false, .ultrafast = false };
-    try std.testing.expectEqual(standard, speedSupportedBy(standard, .gateway, both));
+    try std.testing.expectEqual(standard, speedSupportedBy(standard, .gateway, model, both));
 }
 
 /// After a model or provider switch, turns off any lane the new model lacks,
@@ -5270,6 +5278,7 @@ fn dropUnsupportedSpeeds(
     const kept = speedSupportedBy(
         .{ .fast = session.fast_mode, .ultrafast = session.ultrafast_mode },
         session.provider,
+        session.model,
         activeSessionCapabilities(state, session),
     );
     if (session.ultrafast_mode and !kept.ultrafast) {
