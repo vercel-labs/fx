@@ -5009,7 +5009,6 @@ fn expectTailMatchesCommit(alloc: Allocator, source: []const u8, cut: usize, tal
     var tail: std.ArrayList(Event) = .empty;
     defer deinitEvents(alloc, &tail);
     const result = try held.renderProvisional(alloc, &tail);
-    if (result.table_header_completed) try expectGuessedDelimiterComesNext(source, cut, &held);
     if (result.open_end_applied) {
         tally.skipped_open_end += 1;
         return;
@@ -5038,9 +5037,21 @@ fn expectTailMatchesCommit(alloc: Allocator, source: []const u8, cut: usize, tal
 
 /// The commit check above adds the same delimiter row the preview adds, so it
 /// cannot see a wrong guess. This checks the guess against the whole reply: the
-/// line after the guessed header is a real delimiter row, so the preview never
-/// shows a table that the final reply does not have.
-fn expectGuessedDelimiterComesNext(source: []const u8, cut: usize, held: *const MarkdownProcessor) !void {
+/// line after a guessed header is a real delimiter row, so the preview never
+/// shows a table that the final reply does not have. It holds for real replies
+/// such as `commit_documents`, not for fuzzed text, where a header row may be
+/// followed by anything and the preview cannot know that yet.
+fn expectGuessedDelimiterComesNext(alloc: Allocator, source: []const u8, cut: usize) !void {
+    link_id_counter = 1;
+    var held = MarkdownProcessor{};
+    defer held.deinit(alloc);
+    var pushed: std.ArrayList(Event) = .empty;
+    defer deinitEvents(alloc, &pushed);
+    try commitCollect(alloc, &held, source[0..cut], &pushed);
+    var tail: std.ArrayList(Event) = .empty;
+    defer deinitEvents(alloc, &tail);
+    const result = try held.renderProvisional(alloc, &tail);
+    if (!result.table_header_completed) return;
     const held_header_bytes = if (held.in_pipe_block) held.pipe_buf.items.len else 0;
     const header_start = cut - held.line_buf.items.len - held_header_bytes;
     const header_end = std.mem.findScalarPos(u8, source, header_start, '\n') orelse return error.GuessedTableNotInReply;
@@ -5063,6 +5074,7 @@ test "preview equals commit at every cut point" {
     for (commit_documents) |doc| {
         for (1..doc.source.len + 1) |cut| {
             try expectTailMatchesCommit(alloc, doc.source, cut, &tally);
+            try expectGuessedDelimiterComesNext(alloc, doc.source, cut);
         }
     }
 }
