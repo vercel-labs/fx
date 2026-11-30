@@ -628,7 +628,7 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
     for (entries[earlier.entries.len..], written.entries) |*slot, entry| slot.* = .{ .id = try kept.dupe(u8, entry.id), .text = try kept.dupe(u8, entry.text) };
     const compacted: Compacted = .{
         .entries = entries,
-        .used = try ledger.addUsed(lists, earlier.used, try toolCalls(scratch, turns)),
+        .used = try ledger.addUsed(lists, scratch, earlier.used, try toolCalls(scratch, turns)),
         .earlier = if (fold) |folded| try kept.dupe(u8, foldSummary(folded, written)) else earlier.earlier,
         .ledger_count = earlier.ledger_count,
         .highest = checkpoint.highestIds(.{ .entries = entries, .highest = earlier.highest }),
@@ -2886,9 +2886,29 @@ fn writeFileTurn(comptime content: []const u8) Turn {
 const write_64k_turn = writeFileTurn(text_utils.repeat("a line of the file\\n", 64 * 1024 / 20));
 const write_128k_turn = writeFileTurn(text_utils.repeat("a line of the file\\n", 128 * 1024 / 20));
 
-/// The bytes the parts of a compaction of `turn_count` copies of `turn`, one
-/// turn per part, keep for the next part. Follows `compact`'s part loop.
-fn keptAfterParts(turn: Turn, turn_count: usize) !usize {
+/// A turn whose one tool call runs an MCP tool through `toolbox` with
+/// `content`, a JSON string with escapes, so parsing the arguments copies all
+/// of it.
+fn toolboxTurn(comptime content: []const u8) Turn {
+    return .{ .user = "Write the file.", .items = &.{
+        .{ .tool_call = .{ .id = "call", .name = "toolbox", .arguments = "{\"run\":\"mcp_files_write_file\",\"arguments\":{\"path\":\"out.txt\",\"content\":\"" ++ content ++ "\"}}" } },
+        .{ .tool_result = .{ .call_id = "call", .name = "toolbox", .output = "ok" } },
+        .{ .assistant = "Wrote the file." },
+    } };
+}
+
+const toolbox_64k_turn = toolboxTurn(text_utils.repeat("a line of the file\\n", 64 * 1024 / 20));
+const toolbox_128k_turn = toolboxTurn(text_utils.repeat("a line of the file\\n", 128 * 1024 / 20));
+
+/// What the parts of a compaction hold for the parts after them: `kept`,
+/// and the two arenas of lists, each kept with its capacity for the part
+/// after the next. `used_calls` counts the calls the last part's list of
+/// skills and MCP tools records.
+const HeldAfterParts = struct { kept: usize, lists: usize, used_calls: usize };
+
+/// What the parts of a compaction of `turn_count` copies of `turn`, one turn
+/// per part, hold. Follows `compact`'s part loop.
+fn heldAfterParts(turn: Turn, turn_count: usize) !HeldAfterParts {
     const turns = try testing.allocator.alloc(Turn, turn_count);
     defer testing.allocator.free(turns);
     @memset(turns, turn);
@@ -2896,10 +2916,11 @@ fn keptAfterParts(turn: Turn, turn_count: usize) !usize {
     defer model.deinit();
     var store = MemoryStore{ .alloc = testing.allocator };
     defer store.deinit();
-    var counted: testing_allocator.LiveBytes = .{ .child = testing_allocator.no_resize };
-    var kept_state: std.heap.ArenaAllocator = .init(counted.allocator());
+    var kept_counted: testing_allocator.LiveBytes = .{ .child = testing_allocator.no_resize };
+    var kept_state: std.heap.ArenaAllocator = .init(kept_counted.allocator());
     defer kept_state.deinit();
-    var lists: [2]std.heap.ArenaAllocator = .{ .init(testing.allocator), .init(testing.allocator) };
+    var lists_counted: testing_allocator.LiveBytes = .{ .child = testing_allocator.no_resize };
+    var lists: [2]std.heap.ArenaAllocator = .{ .init(lists_counted.allocator()), .init(lists_counted.allocator()) };
     defer for (&lists) |*part_lists| part_lists.deinit();
     const request: Request = .{ .model = "m", .turns = turns };
     const users = try userMessages(testing.allocator, request);
@@ -2914,17 +2935,30 @@ fn keptAfterParts(turn: Turn, turn_count: usize) !usize {
         earlier = try compactPart(testing.allocator, kept_state.allocator(), lists[index % 2].allocator(), part, users, model.model(), store.store(), null);
     }
     try testing.expectEqual(turn_count, earlier.?.turns.len);
-    return counted.live;
+    var used_calls: usize = 0;
+    for (earlier.?.used) |used| used_calls += used.calls;
+    return .{ .kept = kept_counted.live, .lists = lists_counted.live, .used_calls = used_calls };
 }
 
 test "the parts of a compaction keep a short line for a tool call, however long its arguments" {
     const parts = 24;
-    const kept_64k = try keptAfterParts(write_64k_turn, parts);
-    const kept_128k = try keptAfterParts(write_128k_turn, parts);
+    const kept_64k = (try heldAfterParts(write_64k_turn, parts)).kept;
+    const kept_128k = (try heldAfterParts(write_128k_turn, parts)).kept;
     const allowed = parts * 4 * 1024;
     errdefer std.debug.print("kept after {d} parts: {d} bytes with 64 KiB arguments, {d} with 128 KiB; allowed {d}\n", .{ parts, kept_64k, kept_128k, allowed });
     try testing.expect(kept_64k <= allowed);
     try testing.expect(kept_128k <= kept_64k + 4 * 1024);
+}
+
+test "the lists a compaction's parts keep hold a tool's name, not the arguments of the call that used it" {
+    const parts = 24;
+    const held_64k = try heldAfterParts(toolbox_64k_turn, parts);
+    const held_128k = try heldAfterParts(toolbox_128k_turn, parts);
+    const allowed = parts * 2 * 1024;
+    errdefer std.debug.print("lists after {d} parts: {d} bytes with 64 KiB arguments, {d} with 128 KiB; allowed {d}\n", .{ parts, held_64k.lists, held_128k.lists, allowed });
+    try testing.expectEqual(parts, held_128k.used_calls);
+    try testing.expect(held_64k.lists <= allowed);
+    try testing.expect(held_128k.lists <= held_64k.lists + 4 * 1024);
 }
 
 test "the compacted text counted one turn at a time has the count of the whole text" {

@@ -841,20 +841,21 @@ pub const Call = struct {
 };
 
 /// `earlier` with the skills and MCP tools that `calls` used added, each
-/// counted, in the order first used. `arena` owns the result.
-pub fn addUsed(arena: Allocator, earlier: []const checkpoint.Used, calls: []const Call) Allocator.Error![]const checkpoint.Used {
+/// counted, in the order first used. `lists` owns the result; each call's
+/// arguments are read in `scratch`, which holds their parse.
+pub fn addUsed(lists: Allocator, scratch: Allocator, earlier: []const checkpoint.Used, calls: []const Call) Allocator.Error![]const checkpoint.Used {
     var list: std.ArrayList(checkpoint.Used) = .empty;
     for (earlier) |entry| {
         var copy = entry;
-        copy.name = try arena.dupe(u8, entry.name);
-        try list.append(arena, copy);
+        copy.name = try lists.dupe(u8, entry.name);
+        try list.append(lists, copy);
     }
     for (calls) |call| {
-        const found = try usedBy(arena, call) orelse continue;
+        const found = try usedBy(scratch, call) orelse continue;
         const entry = for (list.items) |*existing| {
             if (existing.kind == found.kind and std.mem.eql(u8, existing.name, found.name)) break existing;
         } else {
-            try list.append(arena, .{ .kind = found.kind, .name = found.name, .first_tool = call.number, .last_tool = call.number });
+            try list.append(lists, .{ .kind = found.kind, .name = try lists.dupe(u8, found.name), .first_tool = call.number, .last_tool = call.number });
             continue;
         };
         entry.calls += 1;
@@ -867,7 +868,8 @@ const Found = struct { kind: checkpoint.Used.Kind, name: []const u8 };
 
 /// The skill or MCP tool a call used: a `skill` call's location (and
 /// resource), an MCP tool by its name, an `mcp_features` call by its server
-/// and action, or what a `toolbox` call opened or ran.
+/// and action, or what a `toolbox` call opened or ran. `arena` holds the
+/// parse of the call's arguments and the name.
 fn usedBy(arena: Allocator, call: Call) Allocator.Error!?Found {
     if (std.mem.eql(u8, call.name, "toolbox")) {
         if (try stringArgument(arena, call.arguments, "run")) |tool| {
@@ -1095,7 +1097,7 @@ test "skills and MCP tools are listed from their calls, counted in the order fir
         .{ .number = 13, .name = "skill", .arguments = "{\"location\":\"skill:ab:4/zig\",\"resource\":\"references/io.md\"}" },
         .{ .number = 14, .name = "skill", .arguments = "not json" },
     };
-    const used = try addUsed(arena, &earlier, &calls);
+    const used = try addUsed(arena, arena, &earlier, &calls);
     try testing.expectEqual(@as(usize, 4), used.len);
     try testing.expectEqual(@as(usize, 2), used[0].calls);
     try testing.expectEqual(@as(usize, 9), used[0].last_tool);
