@@ -5854,6 +5854,46 @@ describe("acp: model-independent", () => {
     LIVE_TIMEOUT,
   );
 
+  test(
+    "an editor that shows notices gets the third output limit cut in a row as a warning notice and the saved reply as an agent message",
+    async () => {
+      // The third cut ends the turn. The warning sits beside the
+      // max_output_tokens stop reason, and the reply fx saves stays in the
+      // conversation (`tests/tla/acp/AcpNotices.tla` ConversationStaysMessages).
+      const root = createIsolatedRoot("fx-acp-length-three-notices-");
+      const gateway = startFakeGateway([1, 2, 3].map((n) => fakeGatewaySse([
+        { type: "tool-call", toolCallId: `cut_${n}`, toolName: "glob_files", input: { pattern: "*" } },
+        { type: "finish", finishReason: { unified: "length", raw: "length" } },
+      ])));
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startNoticeSession(client, root.workspace, { session: { notices: {} } });
+
+        const cut = await noticeTurn(client, "Answer past the output limit three times.");
+        expect(cut.stopReason).toBe("max_output_tokens");
+        // Two notes that fx goes on, then the warning.
+        expect(cut.notices.map((notice) => notice.severity)).toEqual(["info", "info", "warning"]);
+        expect(cut.notices[0]!.title).toStartWith("The reply reached its output limit before its tool call was complete.");
+        expect(cut.notices[1]!.title).toStartWith("The reply reached the output limit of 32000 tokens before its tool call was complete.");
+        expect(cut.notices[2]).toEqual({
+          severity: "warning",
+          title: "The response hit the provider's length limit and may be incomplete.",
+        });
+        expect(cut.messages.map((message) => message.text).join("").trim()).toBe(
+          "The reply reached the output limit of 32000 tokens 3 times in a row before its tool calls were complete, so fx did not run them. Continue with a follow-up prompt if needed.",
+        );
+
+        expect(gateway.requests).toHaveLength(3);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
   // A provider error event and a response-language failure end the turn on an
   // error, so the prompt answers with a JSON-RPC error and the text fx shows
   // is the only reason. ACP v1 says an agent must not rely on a notice for
