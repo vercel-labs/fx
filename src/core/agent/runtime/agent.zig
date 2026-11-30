@@ -595,8 +595,8 @@ test "a resumed Agent takes no calibration from a request its turn sent before c
     const estimate = runtime_prompt_context.estimateOf(.{ .serialized_bytes = 400, .text_tokens = 100, .estimated_input_tokens = 100 });
     // The turn compacted before its second request without asking a model,
     // so no compaction call follows the first one, and the second failed.
-    // A process that goes on after a compaction holds the same shape for
-    // the turns it kept: only a restore from the log counts `kept_turns`.
+    // A process that goes on after the compaction holds this shape: its
+    // summary counts only the turns before this one as kept.
     var calls = [_]types.ModelCallRecord{
         .{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .finish = "tool_calls", .input_tokens = 90, .request_estimate = estimate },
         .{ .at_ms = 2, .provider = "gateway", .model = "fixture/model", .outcome = .failed, .failure = "BadRequest", .after_tool_step_count = 1 },
