@@ -5,9 +5,20 @@ import { join, resolve } from "node:path";
 import { compactionRecordPath, logLines, sessionDir } from "./saved-sessions";
 
 process.env.FX_E2E_DISABLE_DOTENV = "1";
-const { fakeGatewayFinalText, fakeGatewayToolCall, startDynamicFakeGateway } = await import("./tmux-helpers");
+const { fakeGatewayFinalText, fakeGatewaySse, fakeGatewayToolCall, startDynamicFakeGateway } = await import("./tmux-helpers");
 const binary = resolve(import.meta.dir, "../../zig-out/bin/fx");
 const checkpointMarker = "fx-compactor-v1\n";
+
+// A final reply with no usage. fakeGatewayFinalText reports 3 input tokens,
+// and a resumed fx scales its size estimates by the last usage the session
+// saved, so a large reply that reported it would never look large enough to
+// compact.
+function finalTextWithoutUsage(text: string) {
+  return fakeGatewaySse([
+    { type: "text-delta", id: "answer_1", delta: text },
+    { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+  ]);
+}
 
 for (const userHeavy of [false, true]) test(`automatic compaction ${userHeavy ? "clips a user message too large for the room, whole in its saved turn" : "keeps user messages exact and clips only a reply too large for the room"}`, async () => {
   const root = mkdtempSync(join(tmpdir(), "fx-policy-")), home = join(root, "home"), cwd = join(root, "workspace");
@@ -28,7 +39,7 @@ for (const userHeavy of [false, true]) test(`automatic compaction ${userHeavy ? 
       summaryCalls++;
       return fakeGatewayFinalText("Turn 1\nIn between: none");
     }
-    return fakeGatewayFinalText(phase === "seed" ? assistant : "CONTINUED_FROM_COMMITTED_MEMORY");
+    return phase === "seed" ? finalTextWithoutUsage(assistant) : fakeGatewayFinalText("CONTINUED_FROM_COMMITTED_MEMORY");
   }, { models: [{ id: model, type: "language", tags: ["tool-use"], context_window: userHeavy ? 256000 : 128000, max_tokens: 8192 }] });
   const env = {
     PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
@@ -198,7 +209,7 @@ for (const model of ["anthropic/claude-sonnet-5.5", "openai/gpt-6.1-sol", "fixtu
     { phase: "after", prompt: "One more turn.", resume: true },
   ], (_request, _raw, phase) => {
     if (phase === "summary") return fakeGatewayFinalText("Turn 1\nIn between: none");
-    return fakeGatewayFinalText(phase === "seed" ? `SEED_DONE\n${BIG_REPLY}` : `${phase.toUpperCase()}_DONE`);
+    return phase === "seed" ? finalTextWithoutUsage(`SEED_DONE\n${BIG_REPLY}`) : fakeGatewayFinalText(`${phase.toUpperCase()}_DONE`);
   });
   expect(run.compactions).toBe(1);
   // Claude 4.6 and later and GPT-6 and later first ask the provider for its
@@ -220,7 +231,7 @@ test("two automatic compactions in one session keep the toolbox menu the convers
     { phase: "after", prompt: "One more turn.", resume: true },
   ], (_request, _raw, phase) => {
     if (phase === "summary") return fakeGatewayFinalText("Turn 1\nIn between: none");
-    return fakeGatewayFinalText(phase === "after" ? "AFTER_DONE" : `${phase.toUpperCase()}_DONE\n${BIG_REPLY}`);
+    return phase === "after" ? fakeGatewayFinalText("AFTER_DONE") : finalTextWithoutUsage(`${phase.toUpperCase()}_DONE\n${BIG_REPLY}`);
   });
   expect(run.compactions).toBe(2);
   expectMenuKept(run);
@@ -246,7 +257,7 @@ test("a resume after a compaction sends the toolbox menu the conversation sent f
     { phase: "last", prompt: "Last turn.", resume: true },
   ], (_request, _raw, phase) => {
     if (phase === "summary") return fakeGatewayFinalText("Turn 1\nIn between: none");
-    return fakeGatewayFinalText(phase === "seed" ? `SEED_DONE\n${BIG_REPLY}` : `${phase.toUpperCase()}_DONE`);
+    return phase === "seed" ? finalTextWithoutUsage(`SEED_DONE\n${BIG_REPLY}`) : fakeGatewayFinalText(`${phase.toUpperCase()}_DONE`);
   });
   expect(run.compactions).toBe(1);
   expect(run.bodies.length).toBe(4);

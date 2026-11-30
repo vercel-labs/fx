@@ -823,35 +823,18 @@ test "host-managed Grok catalog auth carries no local headers" {
     try std.testing.expect(!auth.include_subscription_headers);
 }
 
-const CatalogEndpointEnvironment = struct {
+const raw_answer_testing = @import("raw_answer_testing.zig");
+
+fn installCatalogEndpoints(
     alloc: std.mem.Allocator,
-    map: std.process.Environ.Map,
-
-    fn install(
-        alloc: std.mem.Allocator,
-        models_url: []const u8,
-        modalities_url: []const u8,
-    ) !*@This() {
-        const self = try alloc.create(@This());
-        errdefer alloc.destroy(self);
-        self.* = .{
-            .alloc = alloc,
-            .map = std.process.Environ.Map.init(alloc),
-        };
-        errdefer self.map.deinit();
-        try self.map.put(e2e_models_endpoint_env, models_url);
-        try self.map.put(e2e_modalities_endpoint_env, modalities_url);
-        io_mod.setEnvironMap(&self.map);
-        return self;
-    }
-
-    fn deinit(self: *@This()) void {
-        io_mod.resetEnvironForTest();
-        self.map.deinit();
-        const alloc = self.alloc;
-        alloc.destroy(self);
-    }
-};
+    models_url: []const u8,
+    modalities_url: []const u8,
+) !*raw_answer_testing.Env {
+    return raw_answer_testing.Env.install(alloc, &.{
+        .{ e2e_models_endpoint_env, models_url },
+        .{ e2e_modalities_endpoint_env, modalities_url },
+    });
+}
 
 fn catalogFixtureUrl(alloc: std.mem.Allocator, fixture: *CatalogBodyFixture, path: []const u8) ![]u8 {
     return alloc.print("http://127.0.0.1:{d}/{s}", .{ fixture.port(), path });
@@ -948,7 +931,7 @@ test "Grok catalog adapter rejects oversized subscription bodies but tolerates u
         .account_id = "acct_grok",
     } };
     {
-        const environment = try CatalogEndpointEnvironment.install(
+        const environment = try installCatalogEndpoints(
             alloc,
             subscription_url,
             "http://127.0.0.1:1/modalities",
@@ -977,7 +960,7 @@ test "Grok catalog adapter rejects oversized subscription bodies but tolerates u
     defer alloc.free(valid_url);
     const modalities_url = try catalogFixtureUrl(alloc, &modalities_fixture, "modalities");
     defer alloc.free(modalities_url);
-    const modalities_environment = try CatalogEndpointEnvironment.install(alloc, valid_url, modalities_url);
+    const modalities_environment = try installCatalogEndpoints(alloc, valid_url, modalities_url);
     defer modalities_environment.deinit();
     const enriched_result = try model_catalog_provider.fetch(alloc, .{ .access = access, .endpoint = "" });
     switch (enriched_result) {
@@ -1007,7 +990,7 @@ fn expectGrokModelListFailure(fixture: *CatalogBodyFixture, expected: model_cata
     try fixture.start();
     const models_url = try catalogFixtureUrl(alloc, fixture, "models");
     defer alloc.free(models_url);
-    const environment = try CatalogEndpointEnvironment.install(alloc, models_url, "http://127.0.0.1:1/modalities");
+    const environment = try installCatalogEndpoints(alloc, models_url, "http://127.0.0.1:1/modalities");
     defer environment.deinit();
     const result = try model_catalog_provider.fetch(alloc, .{ .access = grok_subscription_test_access, .endpoint = "" });
     fixture.deinit();
@@ -1097,7 +1080,7 @@ test "Grok model list reset inside a chunk is a retryable transport failure" {
 
 test "Grok model list refused before it connects is a retryable transport failure" {
     const alloc = std.testing.allocator;
-    const environment = try CatalogEndpointEnvironment.install(alloc, "http://127.0.0.1:1/models", "http://127.0.0.1:1/modalities");
+    const environment = try installCatalogEndpoints(alloc, "http://127.0.0.1:1/models", "http://127.0.0.1:1/modalities");
     defer environment.deinit();
     const result = try model_catalog_provider.fetch(alloc, .{ .access = grok_subscription_test_access, .endpoint = "" });
     switch (result) {

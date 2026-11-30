@@ -803,7 +803,7 @@ describe("cli: closed output pipe", () => {
 
 describe("cli: closed terminal", () => {
   const PTY_HELPER = [
-    "import fcntl, json, os, pty, select, struct, subprocess, sys, termios, time",
+    "import fcntl, json, os, pty, select, signal, struct, subprocess, sys, termios, time",
     "ctty = sys.argv[1].endswith('+ctty')",
     "mode = sys.argv[1].split('+')[0]",
     "fx_bin = sys.argv[2]",
@@ -894,7 +894,13 @@ describe("cli: closed terminal", () => {
     "try:",
     "    rc = proc.wait(timeout=2.0)",
     "except subprocess.TimeoutExpired:",
-    "    proc.kill()",
+    "    try:",
+    "        os.killpg(proc.pid, signal.SIGKILL)",
+    "    except (ProcessLookupError, PermissionError):",
+    "        try:",
+    "            proc.kill()",
+    "        except ProcessLookupError:",
+    "            pass",
     "    rc = proc.wait(timeout=2.0)",
     "if err_master is not None:",
     "    stderr_txt = drain(err_master).decode('utf-8', 'replace')",
@@ -2792,6 +2798,73 @@ describe("cli: status", () => {
       }
     },
     TIMEOUT,
+  );
+});
+
+describe("cli: resumed token calibration", () => {
+  // Each `fx ask` is its own process, so a resumed one starts without the
+  // calibration the first one measured. It must take that calibration from the
+  // saved model call, or it compacts on fx's raw estimate.
+  test(
+    "fx ask --resume calibrates its first request from the saved calls and does not compact early",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = join(home, "workspace");
+      mkdirSync(workspace);
+      // The reply is about 153 KB of words, which fx estimates at about one
+      // token per 3.6 bytes. The fake reports one input token per 16 request
+      // bytes, so the measured count is far below the raw estimate.
+      const reply = "calibration words ".repeat(8_500);
+      const gateway = startDynamicFakeGateway(
+        (body) =>
+          fakeGatewaySse([
+            { type: "text-delta", id: "answer_1", delta: reply },
+            {
+              type: "finish",
+              finishReason: { unified: "stop", raw: "stop" },
+              usage: { inputTokens: { total: Math.ceil(body.length / 16) }, outputTokens: { total: 10 } },
+            },
+          ]),
+        { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 200_000 }] },
+      );
+      const env = fxChildEnv({
+        HOME: home,
+        AI_GATEWAY_API_KEY: "resume-calibration-key",
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_AUTO_COMPACT_PERCENT: "20",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      });
+      const ask = async (args: string[], prompt: string) => {
+        const proc = Bun.spawn([FX_BIN, "ask", "--json", "--auto", ...args, prompt], {
+          cwd: workspace,
+          env,
+          stdin: "ignore",
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+        expect(await proc.exited, stderr).toBe(0);
+        return JSON.parse(stdout) as { session_id: string };
+      };
+      try {
+        const first = await ask([], "CALIBRATION_FIRST Write the long reply.");
+        const beforeResume = gateway.requestCount();
+        await ask(["--resume", first.session_id], "CALIBRATION_SECOND Continue.");
+        expect(gateway.requestCount() - beforeResume).toBe(1);
+        // A compacted request carries its summary block. A plain turn compacts
+        // without a model call, so the resumed request is what shows it.
+        expect(gateway.requests.at(-1)!.body).not.toContain("compacted_conversation");
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    60_000,
   );
 });
 
@@ -5796,10 +5869,15 @@ describe("cli: credits", () => {
     async () => {
       const home = createIsolatedTestHome();
       const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
+      let creditsResponded = false;
+      let creditsRespondedAtFirstRequest: boolean | null = null;
       let startedAt = 0;
       let firstRequestMs: number | null = null;
       const gateway = startDynamicFakeGateway(() => {
-        if (firstRequestMs === null) firstRequestMs = performance.now() - startedAt;
+        if (firstRequestMs === null) {
+          firstRequestMs = performance.now() - startedAt;
+          creditsRespondedAtFirstRequest = creditsResponded;
+        }
         return fakeGatewayFinalText("FAST_CREDITS_ASK");
       }, {
         usage: (url) => {
@@ -5807,6 +5885,7 @@ describe("cli: credits", () => {
           return new Promise<Response>((resolve) => {
             const timer = setTimeout(() => {
               pendingTimers.delete(timer);
+              creditsResponded = true;
               resolve(Response.json({ balance: "5.00", token_pass: { remaining: "79.92906" } }));
             }, 1_500);
             pendingTimers.add(timer);
@@ -5832,8 +5911,9 @@ describe("cli: credits", () => {
         );
         expect(result.code, result.stderr).toBe(0);
         expect(result.stdout).toContain("FAST_CREDITS_ASK");
+        expect(creditsRespondedAtFirstRequest).toBe(false);
         expect(firstRequestMs).not.toBeNull();
-        expect(firstRequestMs!).toBeLessThan(200);
+        expect(firstRequestMs!).toBeLessThan(1_200);
       } finally {
         for (const timer of pendingTimers) clearTimeout(timer);
         gateway.stop();

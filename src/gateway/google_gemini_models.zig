@@ -1063,6 +1063,9 @@ test "a redirected list is not followed and falls back to the fixed table" {
         .{server.server.socket.address.getPort()},
     );
     defer alloc.free(redirect);
+    // The server thread reads `redirect`, so join it before the free above
+    // runs on every exit path. `deinit` is safe to call again.
+    defer server.deinit();
     answers[0] = redirect;
     var catalog = try expectCatalog(try fetchFromServer(&server, credentials.catalogAccessForCredential(.gemini_api_key, "test-gemini-key", null)));
     defer model_catalog.freeModelCatalog(alloc, &catalog);

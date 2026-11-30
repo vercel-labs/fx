@@ -286,6 +286,17 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
             "head_repo": "vercel-labs/fx",
             "repository": "vercel-labs/fx",
         },
+        {
+            "name": "merge_group",
+            "event_name": "merge_group",
+            "action": None,
+            "label": None,
+            "pr_number": None,
+            "ref": "refs/heads/gh-readonly-queue/main/pr-42-abc123",
+            "run_id": "9009",
+            "head_repo": "vercel-labs/fx",
+            "repository": "vercel-labs/fx",
+        },
     )
 
     LABEL_CASES = (
@@ -606,6 +617,7 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
         lines = self._workflow_lines("macos.yml")
         self.assertIn("    types: [opened, synchronize, reopened]", lines)
         self.assertNotIn("    types: [opened, synchronize, reopened, labeled]", lines)
+        self.assertIn("  merge_group:", lines)
 
     def test_f_label_workflow_dispatches_only_for_ci_macos_on_same_repo(self) -> None:
         lines = self._workflow_lines("macos-label.yml")

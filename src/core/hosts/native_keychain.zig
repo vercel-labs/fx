@@ -276,9 +276,8 @@ pub fn loadFromChild(alloc: std.mem.Allocator, argv: []const []const u8) !?[]u8 
     }
     if (trimmed.len == result.stdout.len) return result.stdout;
 
-    const key = try alloc.dupe(u8, trimmed);
-    secret.zeroAndFree(alloc, result.stdout);
-    return key;
+    defer secret.zeroAndFree(alloc, result.stdout);
+    return try alloc.dupe(u8, trimmed);
 }
 
 fn storeArgv(account: []const u8) [8][]const u8 {
