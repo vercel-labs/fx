@@ -1258,14 +1258,7 @@ pub fn runWithTransport(
         };
         defer alloc.free(line);
 
-        var msg = jsonrpc.parseMessage(alloc, line) catch |err| {
-            const code = switch (err) {
-                error.ParseError => ErrorCode.parse_error,
-                else => ErrorCode.invalid_request,
-            };
-            state.writer.writeError(alloc, null, .{ .code = code, .message = "Parse error" }) catch break;
-            continue;
-        };
+        var msg = (readMessage(&state, alloc, line) catch break) orelse continue;
         defer jsonrpc.freeMessage(alloc, &msg);
 
         if (msg.isResponse()) {
@@ -1289,6 +1282,25 @@ pub fn runWithTransport(
         if (state.terminate_connection) break;
     }
     endOfInput(&state);
+}
+
+/// Reads one line as a JSON-RPC message, or answers the client why it cannot
+/// and returns null. Fails only when that answer cannot be written.
+fn readMessage(state: *ServerState, alloc: Allocator, line: []const u8) !?jsonrpc.Message {
+    return jsonrpc.parseMessage(alloc, line) catch |err| {
+        const answer: jsonrpc.RpcError = switch (err) {
+            error.ParseError => .{ .code = ErrorCode.parse_error, .message = "Parse error" },
+            error.InvalidRequest => .{ .code = ErrorCode.invalid_request, .message = "Parse error" },
+            // The message is lost, so the trace says so (R3.8), and the
+            // client gets the answer of a request that ran out of memory.
+            error.OutOfMemory => answer: {
+                debug_trace.logf("acp", "event=message_unread bytes={d} err=OutOfMemory", .{line.len});
+                break :answer .{ .code = ErrorCode.internal_error, .message = "OutOfMemory" };
+            },
+        };
+        try state.writer.writeError(alloc, null, answer);
+        return null;
+    };
 }
 
 /// The reader's last step, once the client's input ends.
