@@ -17,6 +17,12 @@ pub const LoadError = Bundle.RescanError || error{SslCertFileUnusable};
 /// What `prepareClient` returns, matching std's own TLS preamble errors.
 pub const PrepareError = error{ Canceled, CertificateBundleLoadFailure, SslCertFileUnusable };
 
+/// The words every surface shows for `error.SslCertFileUnusable`.
+pub const unusable_file_text = "SSL_CERT_FILE is set but could not be read or has no certificate";
+
+/// The words every surface shows for `error.CertificateBundleLoadFailure`.
+pub const load_failed_text = "couldn't load trusted certificates";
+
 /// The system-store scan that `load` runs. `Bundle.rescan` in production.
 pub const Scan = *const fn (*Bundle, std.mem.Allocator, std.Io, std.Io.Timestamp) Bundle.RescanError!void;
 

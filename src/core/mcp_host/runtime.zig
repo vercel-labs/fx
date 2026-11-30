@@ -3567,6 +3567,8 @@ fn describeFailure(why: []const u8) []const u8 {
         .{ "process", "its process exited" },
         .{ "FileNotFound", "its command was not found" },
         .{ "AccessDenied", "its command could not be run (permission denied)" },
+        .{ "SslCertFileUnusable", tls_roots.unusable_file_text },
+        .{ "CertificateBundleLoadFailure", tls_roots.load_failed_text },
     };
     for (known) |entry| if (std.mem.eql(u8, entry[0], why)) return entry[1];
     return why;
@@ -4743,6 +4745,16 @@ test "a failure says how the process ended, what it wrote instead of MCP, and it
     w = .fixed(&buf);
     try writeFailure(&w, "FileNotFound", null, null, null);
     try testing.expectEqualStrings("its command was not found", w.buffered());
+}
+
+test "a server whose trusted roots did not load says why in the words fx uses for a model request" {
+    var buf: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try writeFailure(&w, "SslCertFileUnusable", null, null, null);
+    try testing.expectEqualStrings("SSL_CERT_FILE is set but could not be read or has no certificate", w.buffered());
+    w = .fixed(&buf);
+    try writeFailure(&w, "CertificateBundleLoadFailure", null, null, null);
+    try testing.expectEqualStrings("couldn't load trusted certificates", w.buffered());
 }
 
 test "a question no call can show is answered cancel, and the server goes on" {
