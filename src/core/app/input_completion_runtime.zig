@@ -1420,14 +1420,6 @@ pub fn CompletionRuntime(comptime App: type) type {
             if (comptime @hasField(App, "skills")) {
                 if (app.skills.menu.active) app.skills.closeMenu();
             }
-            // The session picker, `/fork`, and a prompt that waits for a
-            // sign-in are the composer's agent's. A hidden subagent's events
-            // run with that subagent as the screen's owner (`visitScreen`), so
-            // `screenAgentOf` would name it.
-            const composer_agent: *AppAgent = if (comptime @hasField(App, "agent_on_screen"))
-                (if (app.agent_on_screen) |child| &child.agent else &app.main_agent)
-            else
-                agents.screenAgentOf(app);
             if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "pickerView")) {
                 const auth_picker = app.auth.pickerView();
                 if (auth_picker.active) {
@@ -1435,11 +1427,12 @@ pub fn CompletionRuntime(comptime App: type) type {
                     // and clears a half-typed code or key, and a prompt that
                     // waited for the sign-in is not sent; Up brings it back.
                     debug_trace.logf("input", "auth picker closed reason={s} stage={s}", .{ reason, @tagName(auth_picker.stage) });
-                    if (comptime @hasDecl(App, "cancelPromptRetryAfterAuth")) app.cancelPromptRetryAfterAuth(composer_agent);
+                    if (comptime @hasDecl(App, "cancelPromptRetryAfterAuth")) app.cancelPromptRetryAfterAuth(composerAgentOf(app));
                     app.auth.closePicker(app.alloc);
                 }
             }
             if (comptime agents.hasAgentField(App, "session_persistence")) {
+                const composer_agent = composerAgentOf(app);
                 if (composer_agent.session_persistence.session_picker.active) {
                     app_session_runtime.Runtime(App).cancelSessionPickerToComposer(app, composer_agent);
                 }
@@ -1448,6 +1441,17 @@ pub fn CompletionRuntime(comptime App: type) type {
                 }
             }
             if (comptime @hasDecl(App, "openAgentsMenu")) _ = app_agents_runtime.Runtime(App).closeMenu(app);
+        }
+
+        /// The agent whose composer is on screen. The session picker, `/fork`,
+        /// and a prompt that waits for a sign-in are its own. A hidden
+        /// subagent's events run with that subagent as the screen's owner
+        /// (`visitScreen`), so `screenAgentOf` would name it.
+        fn composerAgentOf(app: *App) *AppAgent {
+            if (comptime @hasField(App, "agent_on_screen")) {
+                return if (app.agent_on_screen) |child| &child.agent else &app.main_agent;
+            }
+            return agents.screenAgentOf(app);
         }
 
         pub fn openCurrentModelPicker(app: *App) !void {
