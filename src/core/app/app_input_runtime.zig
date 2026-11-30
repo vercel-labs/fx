@@ -182,7 +182,7 @@ test "chord unregistered command text is unknown and never routed" {
 
 /// What a keystroke means while the wait card holds the keys. The card's own
 /// keys arrive as question actions; every other control byte belongs to its
-/// own handler (Ctrl+O, Ctrl+P, Ctrl+X, Esc), and typed text, Ctrl+V, Ctrl+D,
+/// own handler (Ctrl+O, Ctrl+X, Esc), and typed text, Ctrl+V, Ctrl+D,
 /// and Tab are ignored so they never reach the view's agent. Composer
 /// shortcuts and pastes are dropped where they are routed.
 pub const WaitCardKey = union(enum) {
@@ -1284,11 +1284,6 @@ pub fn Runtime(comptime App: type) type {
                 return .done;
             }
 
-            if (activeCompactCommandMenu(app)) |menu| {
-                try routeCompactCommandMenuEscapeAction(app, menu, resolved);
-                return .done;
-            }
-
             if ((resolved == .cursor_left or resolved == .cursor_right) and
                 waitCardHoldsKeys(app, agents.screenAgentOf(app)))
             {
@@ -1298,6 +1293,11 @@ pub fn Runtime(comptime App: type) type {
                     "wait card dropped key action={s} reason=card_holds_keys",
                     .{@tagName(resolved)},
                 );
+                return .done;
+            }
+
+            if (activeCompactCommandMenu(app)) |menu| {
+                try routeCompactCommandMenuEscapeAction(app, menu, resolved);
                 return .done;
             }
 
@@ -1557,7 +1557,7 @@ pub fn Runtime(comptime App: type) type {
                         // The card keeps the keys, as a lent question does, and
                         // says what it dropped (R3.8; the trace carries no text).
                         .ignore => debug_trace.logf("input", "wait card dropped key reason=card_holds_keys", .{}),
-                        // Ctrl+O, Ctrl+P, Ctrl+X and the rest keep their own
+                        // Ctrl+O, Ctrl+X and the rest keep their own
                         // meanings while the card shows.
                         .pass_through => return false,
                     }
@@ -11357,7 +11357,7 @@ test "FXC-2133: wait card blocks Shift+Tab, Ctrl+R, Ctrl+P, Ctrl+T, and Shift/Al
         try std.testing.expect(app.agent().wait_card_prompt.isActive());
     }
 
-    // Ctrl+R (.open_all_sessions) with an empty draft must not open the session picker behind the card.
+    // Super+R (.open_all_sessions) with an empty draft must not open the session picker behind the card.
     {
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
@@ -11653,6 +11653,124 @@ test "FXC-2247: wait card holds Ctrl+R before hidden usage menu reload" {
     const trace = try readTraceFileForTest(alloc, trace_path);
     defer alloc.free(trace);
     try std.testing.expect(std.mem.find(u8, trace, "wait card dropped key byte=0x12 reason=card_holds_keys") != null);
+}
+
+test "FXC-2247: wait card holds Left and Right before hidden /statusline menu while full transcript stays first" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "wait-card-statusline.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.input_runtime.statusline_menu.open();
+        app.agent().wait_card_prompt.active = true;
+
+        try feedRoutingBytes(&app, "\x1b[D");
+        try feedRoutingBytes(&app, "\x1b[C");
+        try std.testing.expect(app.input_runtime.statusline_menu.active);
+        try std.testing.expectEqual(@as(usize, 0), app.input_runtime.statusline_menu.selected_index);
+        try std.testing.expect(!app.statusline_context);
+        try std.testing.expect(!app.shell.render_requests.hasReason(.footer));
+        try std.testing.expect(app.agent().wait_card_prompt.isActive());
+    }
+
+    // Full-transcript overlay still owns Left before the wait-card guard.
+    {
+        var sink = try tmp.dir.createFile(std.testing.io, "wait-card-full-transcript.out", .{ .read = true });
+        defer sink.close(io_mod.getIo());
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.shell.stdout_file = sink;
+        try Runtime(RoutingFakeApp).handleByte(&app, 15, 4096, 100);
+        try std.testing.expect(app.terminal.fullTranscriptScreenActive());
+        app.input_runtime.statusline_menu.open();
+        app.agent().wait_card_prompt.active = true;
+
+        try feedRoutingBytes(&app, "\x1b[D");
+        try feedRoutingBytes(&app, "\x1b[C");
+        try std.testing.expect(app.terminal.fullTranscriptScreenActive());
+        try std.testing.expect(app.input_runtime.statusline_menu.active);
+        try std.testing.expect(app.agent().wait_card_prompt.isActive());
+    }
+
+    debug_trace.shutdown();
+    const trace = try readTraceFileForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "wait card dropped key action=cursor_left reason=card_holds_keys"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "wait card dropped key action=cursor_right reason=card_holds_keys"));
+}
+
+test "FXC-2247: wait card holds Left and Right before hidden /info panel" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "wait-card-info-panel.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.input_runtime.info_panel.active = true;
+    app.agent().wait_card_prompt.active = true;
+
+    try feedRoutingBytes(&app, "\x1b[D");
+    try feedRoutingBytes(&app, "\x1b[C");
+    try std.testing.expect(app.input_runtime.info_panel.active);
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.info_panel.scroll);
+    try std.testing.expect(!app.shell.render_requests.hasReason(.footer));
+    try std.testing.expect(app.agent().wait_card_prompt.isActive());
+
+    debug_trace.shutdown();
+    const trace = try readTraceFileForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "wait card dropped key action=cursor_left reason=card_holds_keys") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "wait card dropped key action=cursor_right reason=card_holds_keys") != null);
+}
+
+test "FXC-2247: wait card holds Left and Right before hidden /workspace menu" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "wait-card-workspace.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.input_runtime.workspace_menu.open();
+    app.agent().wait_card_prompt.active = true;
+
+    try feedRoutingBytes(&app, "\x1b[D");
+    try feedRoutingBytes(&app, "\x1b[C");
+    try std.testing.expect(app.input_runtime.workspace_menu.active);
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.workspace_menu.selected_index);
+    try std.testing.expect(!app.shell.render_requests.hasReason(.footer));
+    try std.testing.expect(app.agent().wait_card_prompt.isActive());
+
+    debug_trace.shutdown();
+    const trace = try readTraceFileForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "wait card dropped key action=cursor_left reason=card_holds_keys") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "wait card dropped key action=cursor_right reason=card_holds_keys") != null);
 }
 
 test "app_input_runtime typing over the open effort menu filters it, and Enter with no match sends nothing" {
