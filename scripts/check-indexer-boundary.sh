@@ -15,8 +15,10 @@ cd "$repo_root"
 
 folder="src/core/indexer"
 
+# src/unit_test_files.zig imports every file with tests for the unit test
+# shards; it is a generated, test-only list, not a dependency.
 reaching_in="$({
-  git grep --untracked -n -E '@import\("[^"]*indexer/[a-z_]+\.zig"\)' -- src ":(exclude)$folder" || true
+  git grep --untracked -n -E '@import\("[^"]*indexer/[a-z_]+\.zig"\)' -- src ":(exclude)$folder" ":(exclude)src/unit_test_files.zig" || true
 } | grep -v 'indexer/indexer\.zig")' || true)"
 if [[ -n "$reaching_in" ]]; then
   printf 'Only %s/indexer.zig may be imported from outside the indexer:\n%s\n' "$folder" "$reaching_in" >&2

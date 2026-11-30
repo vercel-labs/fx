@@ -277,7 +277,8 @@ fn readRequest(
         const length = std.fmt.parseInt(usize, length_header, 10) catch return error.InvalidOAuthCallbackRequest;
         if (length == 0 or length > 8192) return error.OAuthCallbackRequestTooLarge;
         const body = try alloc.alloc(u8, length);
-        defer alloc.free(body);
+        // The body holds the authorization code.
+        defer secret.zeroAndFree(alloc, body);
         for (body) |*byte| {
             if (reader.interface.bufferedLen() == 0 and !try requestReadable(stream.socket.handle, cancel_flag, deadline_ms)) return null;
             byte.* = reader.interface.takeByte() catch return error.InvalidOAuthCallbackRequest;
@@ -853,5 +854,49 @@ test "a callback request gives its target back without the authorization code" {
         .target = try alloc.dupe(u8, "/callback?code=AUTH_CODE_MARK&state=s"),
     };
     request.deinit(alloc);
+    try scan.expectWiped();
+}
+
+test "a form callback gives back no block that still holds the authorization code" {
+    // Safe build modes overwrite every block `free` gives back, so the request
+    // body's wipe shows only in ReleaseFast and ReleaseSmall builds. The
+    // decoded code shrinks by realloc, which shows in every mode.
+    const oauth = @import("oauth.zig");
+    var listener = try bindTestListener();
+    var listener_open = true;
+    defer if (listener_open) listener.deinit(io_mod.getIo());
+    const port = listener.socket.address.getPort();
+    const origin = "https://fx.sh";
+    const body = "state=S1&code=AUTH_CODE_MARK%2Bplus";
+    var request_buf: [512]u8 = undefined;
+    const request = try std.mem.print(&request_buf, "POST /slack/oauth/callback HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: {s}\r\n" ++
+        "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {d}\r\n\r\n{s}", .{ port, origin, body.len, body });
+    const requests = [_][]const u8{request};
+    const probe = CallbackProbe{ .port = port, .requests = &requests };
+    const thread = try std.Thread.spawn(.{}, CallbackProbe.run, .{probe});
+    // A probe that connects after `await_form` gave up waits for an answer
+    // forever. Closing the listener first refuses or resets that connection,
+    // so the join ends.
+    defer {
+        listener.deinit(io_mod.getIo());
+        listener_open = false;
+        thread.join();
+    }
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "AUTH_CODE_MARK" };
+    const alloc = scan.allocator();
+    var context: oauth.FormCallbackContext = .{
+        .expected_state = "S1",
+        .invalid_error = error.InvalidTestFormCallback,
+        .max_value_bytes = 256,
+    };
+    {
+        var accepted = (try await_form(oauth.FormCallback, oauth.parseFormCallback, alloc, &listener, &context, null, null, origin)) orelse
+            return error.CallbackNeverArrived;
+        defer accepted.deinit();
+        defer accepted.callback.deinit(alloc);
+        try accepted.respond(.ok);
+        try std.testing.expectEqualStrings("AUTH_CODE_MARK+plus", accepted.callback.code.?);
+    }
     try scan.expectWiped();
 }

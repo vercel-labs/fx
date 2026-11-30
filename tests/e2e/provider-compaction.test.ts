@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Body, Message, ProviderGatewayOptions } from "./provider-compaction-gateway";
-import { compactionRecordPath, logLines, rewriteLogLines, savedText } from "./saved-sessions";
+import { compactionRecordPath, logLines, rebuildLog, rewriteLogLines, savedText, sessionDir } from "./saved-sessions";
 
 process.env.FX_E2E_DISABLE_DOTENV = "1";
 const { FAMILIES, isCompactionRequest, isFxSummaryRequest, lastUserText, leadingSystem, startProviderGateway, withoutCacheMarkers, blockKeyOf } = await import("./provider-compaction-gateway");
@@ -79,7 +79,7 @@ function step(request: { body: Body }) {
  * A session of six turns on `model` through the fake gateway, then `body`
  * with it. The gateway's evidence is kept when `body` fails.
  */
-async function withSession(model: string, options: Partial<ProviderGatewayOptions>, body: (session: Session, gateway: Gateway) => Promise<void>) {
+async function withSession(model: string, options: Partial<ProviderGatewayOptions>, body: (session: Session, gateway: Gateway) => Promise<void>, turnArgs: (turn: number) => string[] = () => []) {
   const { root, home, cwd } = fixture(model);
   const started = startProviderGateway({
     models: [{ id: model, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }],
@@ -99,11 +99,11 @@ async function withSession(model: string, options: Partial<ProviderGatewayOption
   };
   let passed = false;
   try {
-    const first = await ask(env, cwd, root, "t1", [], "TURN 1 Start the work.");
+    const first = await ask(env, cwd, root, "t1", turnArgs(1), "TURN 1 Start the work.");
     expect(first.code).toBe(0);
     const sessionId: string = first.json.session_id;
     for (let turn = 2; turn <= 6; turn += 1) {
-      const next = await ask(env, cwd, root, `t${turn}`, ["--resume", sessionId], `TURN ${turn} Continue.`);
+      const next = await ask(env, cwd, root, `t${turn}`, ["--resume", sessionId, ...turnArgs(turn)], `TURN ${turn} Continue.`);
       expect(next.code).toBe(0);
     }
     const sixth = observed.at(-1)!.body;
@@ -207,6 +207,78 @@ async function switchModel(terminal: InstanceType<typeof TmuxSession>, model: st
   await terminal.waitForStableComposer(10_000);
 }
 
+/** The turn the newest `TURN N` in a request names, or 0. */
+function turnOf(raw: string): number {
+  return Number([...raw.matchAll(/TURN (\d+)/g)].at(-1)?.[1] ?? 0);
+}
+
+/**
+ * A fake direct Google Gemini or Grok subscription route: a summary request
+ * gets notes, and every other request answers its turn. `env` points
+ * fx at it; the Grok login it reads goes in the profile `home` names.
+ */
+function startDirectRoute(route: "google" | "grok") {
+  const requests: string[] = [];
+  let replies = 0;
+  const reply = (raw: string) => {
+    if (raw.includes("You write compaction notes")) return "Turn 1\nIn between: none";
+    requests.push(raw);
+    return `Turn ${turnOf(raw)} done.`;
+  };
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      const path = new URL(request.url).pathname;
+      if (path === "/v1beta/models") return Response.json({ models: [{ name: "models/gemini-4-hydrogen", displayName: "Gemini 4 Hydrogen", inputTokenLimit: 400_000, outputTokenLimit: 8192, supportedGenerationMethods: ["generateContent"], thinking: true }] });
+      if (path === "/models") return Response.json({ data: [{ id: "grok-4.20", model: "grok-4.20", api_backend: "responses", context_window: 400_000, supports_reasoning_effort: false, reasoning_efforts: [] }] });
+      if (path === "/modalities") return Response.json({ models: [{ id: "grok-4.20", input_modalities: ["text"], output_modalities: ["text"] }] });
+      if (path === "/userinfo") return Response.json({ sub: "acct_direct_route" });
+      const text = reply(await request.text());
+      if (route === "grok") {
+        return new Response(
+          `data: ${JSON.stringify({ type: "response.output_text.delta", output_index: 0, delta: text })}\n\n` +
+            `data: ${JSON.stringify({ type: "response.completed", response: { status: "completed", usage: { input_tokens: 40, output_tokens: 5 } } })}\n\n`,
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      replies += 1;
+      const id = `int_${replies}`;
+      const events: [string, unknown][] = [
+        ["interaction.created", { event_type: "interaction.created", interaction: { id, status: "in_progress", object: "interaction", model: "gemini-4-hydrogen" } }],
+        ["step.start", { event_type: "step.start", index: 0, step: { type: "model_output" } }],
+        ["step.delta", { event_type: "step.delta", index: 0, delta: { type: "text", text } }],
+        ["step.stop", { event_type: "step.stop", index: 0 }],
+        ["interaction.completed", { event_type: "interaction.completed", interaction: { id, status: "completed", usage: { total_input_tokens: 40, total_output_tokens: 5 } } }],
+        ["done", "[DONE]"],
+      ];
+      return new Response(events.map(([name, data]) => `event: ${name}\ndata: ${typeof data === "string" ? data : JSON.stringify(data)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+  const base = `http://127.0.0.1:${server.port}`;
+  const env: Record<string, string> = route === "google"
+    ? { GEMINI_API_KEY: "AIza-fake-gemini-key-for-e2e-tests", FX_TEST_GEMINI_BASE_URL: base }
+    : {
+      FX_TEST_XAI_GROK_RESPONSES_URL: `${base}/responses`,
+      FX_TEST_XAI_GROK_MODELS_URL: `${base}/models`,
+      FX_TEST_XAI_GROK_MODALITIES_URL: `${base}/modalities`,
+      FX_TEST_GROK_TOKEN_URL: `${base}/token`,
+      FX_TEST_GROK_USERINFO_URL: `${base}/userinfo`,
+    };
+  return {
+    model: route === "google" ? "gemini-4-hydrogen" : "grok-4.20",
+    env,
+    /** Whether a turn's request on this route followed fx's summary. */
+    sentSummary: () => requests.some((raw) => raw.includes("<compacted_conversation>")),
+    stop: () => server.stop(true),
+  };
+}
+
+/** A Grok subscription login that stays fresh for the whole test. */
+function writeGrokLogin(home: string) {
+  writeFileSync(join(home, ".fx/grok-auth.json"), JSON.stringify({ version: 1, access_token: "grok-direct-route", refresh_token: "grok-refresh", expires_at_ms: Date.now() + 3_600_000, account_id: "acct_direct_route" }) + "\n", { mode: 0o600 });
+}
+
 function trace(root: string): string {
   return existsSync(join(root, "trace.log")) ? readFileSync(join(root, "trace.log"), "utf8") : "";
 }
@@ -299,6 +371,355 @@ describe("provider compaction", () => {
       });
     }, 240_000);
   });
+
+  // After a provider's block, GPT-6 runs at the request's own effort plus
+  // the updates sent after the block, not at the effort the replaced turns
+  // set (measured live). Each turn saves the update it sent, so the kept
+  // turns keep their bytes, and a new turn decides against that (D106).
+  const effortModels = (contextWindow: () => number) => (() => [{ id: FAMILIES.openai.model, type: "language", tags: ["tool-use", "reasoning"], context_window: contextWindow(), max_tokens: 8192, reasoning_options: [{ type: "effort", values: ["low", "medium", "high", "xhigh"] }] }]) as any;
+  const effortUpdates = (body: Body) => body.prompt.flatMap((message, index) => {
+    const value = (message.providerOptions as any)?.openai?.reasoningEffortUpdate;
+    return value === undefined ? [] : [`${value} before ${lastUserText({ prompt: [body.prompt[index + 1]!] }).match(/TURN \d+/)?.[0]}`];
+  });
+  /** The effort the model runs at for the request's last user message: the
+   * request's own, then each update in the prompt. */
+  const runsAt = (body: Body & { reasoning?: string }) => {
+    let effort = body.reasoning ?? "default";
+    const last = body.prompt.map((message) => message.role).lastIndexOf("user");
+    for (const message of body.prompt.slice(0, last)) {
+      const value = (message.providerOptions as any)?.openai?.reasoningEffortUpdate;
+      if (value !== undefined) effort = value;
+    }
+    return effort;
+  };
+
+  test("a GPT-6 block keeps the session's first effort, and the turn after its kept turns sets its own (D106)", async () => {
+    // Turn 1 asks for high and turns 2 to 6 for low. The block replaces
+    // turns 1 to 3 and keeps 4 to 6, which went out with no update.
+    const model = FAMILIES.openai.model;
+    await withSession(model, { models: effortModels(() => 400_000) }, async (session, { observed, counts, edits }) => {
+      const { root, cwd, env, sessionId, sixthTurns, before } = session;
+      const sixth = observed.at(-1)!.body as Body & { reasoning?: string };
+      expect(sixth.reasoning).toBe("high");
+      expect(effortUpdates(sixth)).toEqual(["low before TURN 2"]);
+      const seventh = await ask({ ...env, FX_AUTO_COMPACT_PERCENT: "10" }, cwd, root, "t7", ["--resume", sessionId, "--effort", "low"], "TURN 7 What did the first turns cover?");
+      expect(seventh.code).toBe(0);
+      expect(counts.provider).toBe(1);
+
+      const compaction = observed.slice(before).find((request) => request.kind === "compaction")!.body as Body & { reasoning?: string };
+      expect(compaction.reasoning).toBe("high");
+      expect(effortUpdates(compaction)).toEqual(["low before TURN 2"]);
+      // After the block: the anchor, the kept turns exactly as sent, and the
+      // new turn's own update, so it runs at low.
+      const after = agentRequestFor(observed, before, 7)! as Body & { reasoning?: string };
+      expect(after.reasoning).toBe("high");
+      expect(conversationOf(after).slice(1, 1 + sixthTurns.length).map(withoutCacheMarkers)).toEqual(sixthTurns.map(withoutCacheMarkers));
+      expect(effortUpdates(after)).toEqual(["low before TURN 7"]);
+      expect(runsAt(after)).toBe("low");
+
+      const eighth = await ask(env, cwd, root, "t8", ["--resume", sessionId, "--effort", "low"], "TURN 8 Thanks.");
+      expect(eighth.code).toBe(0);
+      const next = agentRequestFor(observed, before, 8)! as Body & { reasoning?: string };
+      expect(next.reasoning).toBe("high");
+      expect(next.prompt.slice(0, after.prompt.length)).toEqual(after.prompt);
+      expect(effortUpdates(next)).toEqual(["low before TURN 7"]);
+      expect(runsAt(next)).toBe("low");
+      expect(edits).toEqual([]);
+    }, (turn) => ["--effort", turn === 1 ? "high" : "low"]);
+  }, 240_000);
+
+  test("a GPT-6 compaction whose effort update the Gateway's fallback refuses goes again once without it and still writes the block (D106)", async () => {
+    // As above, but the provider is down and the Gateway's fallback refuses
+    // a request with an effort update. The compaction request goes again
+    // with the same reasoning and no update, so the block saves the effort
+    // that request named and the kept turns follow it unchanged.
+    const model = FAMILIES.openai.model;
+    const carriesUpdate = (body: Body) => JSON.stringify(body.prompt).includes("reasoningEffortUpdate");
+    await withSession(model, {
+      models: effortModels(() => 400_000),
+      compaction: (request) => (carriesUpdate(request.body) ? { kind: "refuses_updates" } : { kind: "block" }),
+    }, async (session, { observed, counts, edits }) => {
+      const { root, cwd, env, sessionId, sixthTurns, before } = session;
+      const seventh = await ask({ ...env, FX_AUTO_COMPACT_PERCENT: "10" }, cwd, root, "t7", ["--resume", sessionId, "--effort", "low"], "TURN 7 What did the first turns cover?");
+      expect(seventh.code).toBe(0);
+      expect({ provider: counts.provider, blocks: counts.blocks, fx: counts.fx }).toEqual({ provider: 2, blocks: 1, fx: 0 });
+
+      const [refused, resent] = observed.slice(before).filter((request) => request.kind === "compaction").map((request) => request.body as Body & { reasoning?: string });
+      expect(refused!.reasoning).toBe("high");
+      expect(effortUpdates(refused!)).toEqual(["low before TURN 2"]);
+      // The request sent again is the refused one without the update.
+      expect(resent!.reasoning).toBe("high");
+      expect(effortUpdates(resent!)).toEqual([]);
+      expect(resent!.prompt).toEqual(refused!.prompt.filter((message) => (message.providerOptions as any)?.openai?.reasoningEffortUpdate === undefined));
+      expect(trace(root)).toContain("effort updates dropped count=1 efforts=low");
+
+      // After the block: the anchor the block saved, which the request that
+      // wrote it named, the kept turns exactly as sent, and the new turn's
+      // own update right before its message.
+      const after = agentRequestFor(observed, before, 7)! as Body & { reasoning?: string };
+      expect(after.reasoning).toBe("high");
+      const conversation = conversationOf(after);
+      expect(blockKeyOf(conversation[0]!)).not.toBeNull();
+      expect(conversation.slice(1, 1 + sixthTurns.length).map(withoutCacheMarkers)).toEqual(sixthTurns.map(withoutCacheMarkers));
+      expect(effortUpdates(after)).toEqual(["low before TURN 7"]);
+      expect(runsAt(after)).toBe("low");
+
+      const eighth = await ask(env, cwd, root, "t8", ["--resume", sessionId, "--effort", "low"], "TURN 8 Thanks.");
+      expect(eighth.code).toBe(0);
+      const next = agentRequestFor(observed, before, 8)! as Body & { reasoning?: string };
+      expect(next.prompt.slice(0, after.prompt.length)).toEqual(after.prompt);
+      expect(edits).toEqual([]);
+    }, (turn) => ["--effort", turn === 1 ? "high" : "low"]);
+  }, 240_000);
+
+  test("a GPT-6 agent request whose effort update the Gateway's fallback refuses goes again once without it, and its earlier turns' reasoning still counts (D106)", async () => {
+    // Turn 1 asks for high and the rest for low. While the provider is down,
+    // the fallback refuses turn 7's request for its update before turn 2.
+    // fx sends it again without the update and with the step's own effort;
+    // turn 2's signed reasoning, written after that update, still holds,
+    // since an update binds no reasoning (measured live, round 12).
+    const model = FAMILIES.openai.model;
+    const carriesUpdate = (body: Body) => JSON.stringify(body.prompt).includes("reasoningEffortUpdate");
+    let outage = false;
+    await withSession(model, {
+      models: effortModels(() => 400_000),
+      step: (request) => (outage && carriesUpdate(request.body) ? { kind: "refuses_updates" } : step(request)),
+    }, async (session, { observed, counts, edits }) => {
+      const { root, cwd, env, sessionId, before } = session;
+      outage = true;
+      const seventh = await ask(env, cwd, root, "t7", ["--resume", sessionId, "--effort", "low"], "TURN 7 What did the first turns cover?");
+      outage = false;
+      expect(seventh.code).toBe(0);
+      expect(seventh.stderr).toContain("Retrying without the effort change");
+      expect(counts.provider).toBe(0);
+
+      const [refused, resent] = observed.slice(before).filter((request) => request.kind === "agent").map((request) => request.body as Body & { reasoning?: string });
+      expect(refused!.reasoning).toBe("high");
+      expect(effortUpdates(refused!)).toEqual(["low before TURN 2"]);
+      expect(resent!.reasoning).toBe("low");
+      expect(effortUpdates(resent!)).toEqual([]);
+      expect(resent!.prompt).toEqual(refused!.prompt.filter((message) => (message.providerOptions as any)?.openai?.reasoningEffortUpdate === undefined));
+
+      // The next turn sends the anchor and the saved update again.
+      const eighth = await ask(env, cwd, root, "t8", ["--resume", sessionId, "--effort", "low"], "TURN 8 Thanks.");
+      expect(eighth.code).toBe(0);
+      const next = agentRequestFor(observed, before, 8)! as Body & { reasoning?: string };
+      expect(next.reasoning).toBe("high");
+      expect(effortUpdates(next)).toEqual(["low before TURN 2"]);
+      expect(edits).toEqual([]);
+    }, (turn) => ["--effort", turn === 1 ? "high" : "low"]);
+  }, 240_000);
+
+  test("a second GPT-6 block keeps turns with and without their own update unchanged (D106)", async () => {
+    // Block 1 replaces turns 1 and 2 and keeps 3 to 5, which went out with no
+    // update; turn 6 is new after it and sends `low`. A smaller context window
+    // makes turn 7 compact again, keeping turns from both kinds.
+    const model = FAMILIES.openai.model;
+    let contextWindow = 400_000;
+    const { root, home, cwd } = fixture(model);
+    const turnOf = (request: { body: Body }) => Number(lastUserText(request.body).match(/TURN (\d+)/)?.[1] ?? 0);
+    const started = startProviderGateway({
+      models: effortModels(() => contextWindow),
+      defaultModel: model,
+      step: (request) => ({ kind: "final" as const, text: turnOf(request) === 2 ? `Turn 2 done. ${OLDER_TEXT}` : `Turn ${turnOf(request)} done.` }),
+      compaction: () => ({ kind: "block" }),
+    });
+    const { gateway, edits, observed, counts } = started;
+    const env: Record<string, string> = {
+      PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
+      AI_GATEWAY_API_KEY: "synthetic-provider-compaction", FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1",
+      FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_MODEL: model, FX_TRACE_LOG: join(root, "trace.log"),
+      FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    };
+    let passed = false;
+    try {
+      const first = await ask(env, cwd, root, "t1", ["--effort", "high"], "TURN 1 Start the work.");
+      expect(first.code).toBe(0);
+      const sessionId: string = first.json.session_id;
+      for (let turn = 2; turn <= 7; turn += 1) {
+        if (turn === 7) contextWindow = 60_000;
+        const compact = turn >= 6 ? { FX_AUTO_COMPACT_PERCENT: "10" } : {};
+        const next = await ask({ ...env, ...compact }, cwd, root, `t${turn}`, ["--resume", sessionId, "--effort", "low"], `TURN ${turn} Continue.`);
+        expect(next.code).toBe(0);
+      }
+      expect(counts.provider).toBe(2);
+      // Every turn runs at the effort it asked for, and every request names
+      // the session's first effort.
+      for (const request of observed.filter((request) => request.kind === "agent")) {
+        const body = request.body as Body & { reasoning?: string };
+        expect(body.reasoning).toBe("high");
+        expect(runsAt(body)).toBe(turnOf(request) === 1 ? "high" : "low");
+      }
+      // The second block keeps turns from block 1's kept ones, which have no
+      // update, and turn 6, which has its own, each as it was first sent.
+      const last = observed.filter((request) => request.kind === "agent").at(-1)!.body;
+      const kept = effortUpdates(last);
+      expect(kept).toEqual(["low before TURN 6"]);
+      expect(conversationOf(last).some((message) => message.role === "user" && JSON.stringify(message.content).includes("TURN 5"))).toBe(true);
+      expect(edits).toEqual([]);
+      passed = true;
+    } finally {
+      gateway.stop();
+      if (passed) rmSync(root, { recursive: true, force: true });
+      else {
+        writeFileSync(join(root, "requests.json"), JSON.stringify(observed.map((request) => request.body), null, 1));
+        console.error(`provider compaction evidence retained: ${root} edits=${JSON.stringify(edits)} counts=${JSON.stringify(counts)}`);
+      }
+    }
+  }, 240_000);
+
+  // Turns 1 to 4 ask for high and turns 5 and 6 for low; turn 4's long reply
+  // makes the block replace turns 1 to 4 and keep 5 and 6. Turn 5's update
+  // rides after the block, so the model runs at low there, and turn 7, which
+  // asks for high, must send its own update (D106).
+  async function effortAfterKeptUpdate(compactAt: number) {
+    const model = FAMILIES.openai.model;
+    const { root, home, cwd } = fixture(model);
+    const turnOf = (request: { body: Body }) => Number(lastUserText(request.body).match(/TURN (\d+)/)?.[1] ?? 0);
+    const started = startProviderGateway({
+      models: effortModels(() => 400_000),
+      defaultModel: model,
+      step: (request) => ({ kind: "final" as const, text: turnOf(request) === 4 ? `Turn 4 done. ${OLDER_TEXT}` : `Turn ${turnOf(request)} done.` }),
+      compaction: () => ({ kind: "block" }),
+    });
+    const { gateway, edits, observed, counts } = started;
+    const env: Record<string, string> = {
+      PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
+      AI_GATEWAY_API_KEY: "synthetic-provider-compaction", FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1",
+      FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_MODEL: model, FX_TRACE_LOG: join(root, "trace.log"),
+      FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    };
+    const effortOf = (turn: number) => (turn <= 4 || turn >= 7 ? "high" : "low");
+    let passed = false;
+    try {
+      const first = await ask(env, cwd, root, "t1", ["--effort", "high"], "TURN 1 Start the work.");
+      expect(first.code).toBe(0);
+      const sessionId: string = first.json.session_id;
+      for (let turn = 2; turn <= 8; turn += 1) {
+        const compact = turn === compactAt ? { FX_AUTO_COMPACT_PERCENT: "10" } : {};
+        const next = await ask({ ...env, ...compact }, cwd, root, `t${turn}`, ["--resume", sessionId, "--effort", effortOf(turn)], `TURN ${turn} Continue.`);
+        expect(next.code).toBe(0);
+        if (turn === compactAt) expect(counts.provider).toBe(1);
+      }
+      expect(counts.provider).toBe(1);
+      const agent = observed.filter((request) => request.kind === "agent");
+      const seventh = agent.filter((request) => turnOf(request) === 7)[0]!.body as Body & { reasoning?: string };
+      const users = conversationOf(seventh).filter((message) => message.role === "user").map((message) => JSON.stringify(message.content));
+      // The block took turns 1 to 4 and kept 5 and 6.
+      expect(users.some((text) => text.includes("TURN 4"))).toBe(false);
+      expect(users.some((text) => text.includes("TURN 5"))).toBe(true);
+      expect(seventh.reasoning).toBe("high");
+      expect(effortUpdates(seventh)).toEqual(["low before TURN 5", "high before TURN 7"]);
+      expect(runsAt(seventh)).toBe("high");
+      // The next turn sends turn 7 as it was sent, and asks for high again,
+      // so it adds nothing.
+      const eighth = agent.filter((request) => turnOf(request) === 8)[0]!.body as Body & { reasoning?: string };
+      expect(eighth.prompt.slice(0, seventh.prompt.length)).toEqual(seventh.prompt);
+      expect(effortUpdates(eighth)).toEqual(["low before TURN 5", "high before TURN 7"]);
+      expect(runsAt(eighth)).toBe("high");
+      for (const request of agent) expect(runsAt(request.body as Body & { reasoning?: string })).toBe(effortOf(turnOf(request)));
+      expect(edits).toEqual([]);
+      passed = true;
+    } finally {
+      gateway.stop();
+      if (passed) rmSync(root, { recursive: true, force: true });
+      else {
+        writeFileSync(join(root, "requests.json"), JSON.stringify(observed.map((request) => request.body), null, 1));
+        console.error(`provider compaction evidence retained: ${root} edits=${JSON.stringify(edits)} counts=${JSON.stringify(counts)}`);
+      }
+    }
+  }
+
+  test("a GPT-6 turn after a resumed block counts the update a kept turn saved (D106)", async () => {
+    // Turn 6 compacts at its first request; turn 7 is a new process.
+    await effortAfterKeptUpdate(6);
+  }, 240_000);
+
+  test("a GPT-6 turn that compacts at its first request counts the update a kept turn saved (D106)", async () => {
+    // Turn 7 compacts at its first request and decides again in the same process.
+    await effortAfterKeptUpdate(7);
+  }, 240_000);
+
+  test("a GPT-6 block that keeps the running turn's steps leaves the rest of that turn at the anchor, and the next turn decides again (D106)", async () => {
+    // Turn 1 asks for high and turns 2 and 3 for low; turns 1 and 2 have long
+    // replies. Turn 3 runs at low through turn 2's update and sends none of
+    // its own. Its first step's text takes its second request past the
+    // compaction point, so fx compacts inside it: the block takes turns 1 and
+    // 2, with turn 2's update, and keeps turn 3 with its step, which fits the
+    // room for kept turns. Accepted for now: the rest of turn 3 runs at the
+    // anchor.
+    const model = FAMILIES.openai.model;
+    const { root, home, cwd } = fixture(model);
+    const turnOf = (request: { body: Body }) => Number(lastUserText(request.body).match(/TURN (\d+)/)?.[1] ?? 0);
+    let turnThreeRequests = 0;
+    const started = startProviderGateway({
+      models: effortModels(() => 400_000),
+      defaultModel: model,
+      step: (request) => {
+        const turn = turnOf(request);
+        if (turn === 3) {
+          turnThreeRequests += 1;
+          if (turnThreeRequests === 1) return { kind: "tool" as const, text: "Step detail kept with its turn. ".repeat(2_000) };
+        }
+        return { kind: "final" as const, text: turn <= 2 ? `Turn ${turn} done. ${OLDER_TEXT}` : `Turn ${turn} done.` };
+      },
+      compaction: () => ({ kind: "block" }),
+    });
+    const { gateway, edits, observed, counts } = started;
+    const env: Record<string, string> = {
+      PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
+      AI_GATEWAY_API_KEY: "synthetic-provider-compaction", FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1",
+      FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_MODEL: model, FX_TRACE_LOG: join(root, "trace.log"),
+      FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    };
+    let passed = false;
+    try {
+      const first = await ask(env, cwd, root, "t1", ["--effort", "high"], "TURN 1 Start the work.");
+      expect(first.code).toBe(0);
+      const sessionId: string = first.json.session_id;
+      for (let turn = 2; turn <= 4; turn += 1) {
+        const compact = turn === 3 ? { FX_AUTO_COMPACT_PERCENT: "30" } : {};
+        const next = await ask({ ...env, ...compact }, cwd, root, `t${turn}`, ["--resume", sessionId, "--effort", "low"], `TURN ${turn} Continue.`);
+        expect(next.code).toBe(0);
+      }
+      expect(counts.provider).toBe(1);
+      const agent = observed.filter((request) => request.kind === "agent");
+      const third = agent.filter((request) => turnOf(request) === 3).map((request) => request.body as Body & { reasoning?: string });
+      expect(third.length).toBe(2);
+      // Before the block: the anchor, turn 2's update, so turn 3 runs at low.
+      expect(third[0]!.reasoning).toBe("high");
+      expect(effortUpdates(third[0]!)).toEqual(["low before TURN 2"]);
+      expect(runsAt(third[0]!)).toBe("low");
+      // After it: turn 3 and its step, kept as sent, and no update left.
+      const afterBlock = third[1]!;
+      const users = conversationOf(afterBlock).filter((message) => message.role === "user").map((message) => JSON.stringify(message.content));
+      expect(users.some((text) => text.includes("TURN 2"))).toBe(false);
+      expect(users.some((text) => text.includes("TURN 3"))).toBe(true);
+      expect(conversationOf(afterBlock).some((message) => message.role === "tool")).toBe(true);
+      expect(afterBlock.reasoning).toBe("high");
+      expect(effortUpdates(afterBlock)).toEqual([]);
+      expect(runsAt(afterBlock)).toBe("high");
+      // The next turn decides against the block and the kept turn, and sends
+      // its own update.
+      const fourth = agent.filter((request) => turnOf(request) === 4)[0]!.body as Body & { reasoning?: string };
+      expect(fourth.prompt.slice(0, afterBlock.prompt.length)).toEqual(afterBlock.prompt);
+      expect(fourth.reasoning).toBe("high");
+      expect(effortUpdates(fourth)).toEqual(["low before TURN 4"]);
+      expect(runsAt(fourth)).toBe("low");
+      expect(edits).toEqual([]);
+      passed = true;
+    } finally {
+      gateway.stop();
+      if (passed) rmSync(root, { recursive: true, force: true });
+      else {
+        writeFileSync(join(root, "requests.json"), JSON.stringify(observed.map((request) => request.body), null, 1));
+        console.error(`provider compaction evidence retained: ${root} edits=${JSON.stringify(edits)} counts=${JSON.stringify(counts)}`);
+      }
+    }
+  }, 240_000);
 
   test("a block written after a model switch keeps the other model's steps as their text", async () => {
     const models = Object.values(FAMILIES).map((family) => ({ id: family.model, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
@@ -475,6 +896,33 @@ describe("provider compaction", () => {
     });
   }, 240_000);
 
+  for (const route of ["google", "grok"] as const) {
+    test(`a Gateway Claude turn after fx's summary on the direct ${route} route sends the kept Claude turns as Claude accepts them`, async () => {
+      // Gateway Claude turns 1 to 6, then the direct route, whose stream says
+      // which replies bind their reasoning for every model id it may hold.
+      // Its fx summary must keep none of the Claude turns, or Gateway Claude
+      // refuses their signatures after it.
+      const claude = "anthropic/claude-opus-4.6";
+      const models = [{ id: claude, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }];
+      const direct = startDirectRoute(route);
+      try {
+        await withSession(claude, { models }, async (session, { observed, edits }) => {
+          const { root, home, cwd, env, sessionId } = session;
+          if (route === "grok") writeGrokLogin(home);
+          const seventh = await ask({ ...env, ...direct.env, FX_AUTO_COMPACT_PERCENT: "10" }, cwd, root, "t7", ["--resume", sessionId, "--provider", route, "--model", direct.model], "TURN 7 Continue.");
+          expect(seventh.code, seventh.stderr).toBe(0);
+          expect(direct.sentSummary()).toBe(true);
+          const eighth = await ask(env, cwd, root, "t8", ["--resume", sessionId, "--provider", "gateway", "--model", claude], "TURN 8 Continue.");
+          expect(edits).toEqual([]);
+          expect(eighth.code, eighth.stderr).toBe(0);
+          expect(isFxSummary(conversationOf(agentRequestFor(observed, 0, 8)!)[0]!)).toBe(true);
+        });
+      } finally {
+        direct.stop();
+      }
+    }, 240_000);
+  }
+
   test("a session saved with turns kept raw after fx's summary that a binding Claude signed writes a new summary first on resume, and Claude accepts the turn", async () => {
     // fx counts Claude 4.5 as not binding, so a Gemini summary keeps its
     // turns raw, and a later turn on another 4.5 model reads them as text.
@@ -521,6 +969,145 @@ describe("provider compaction", () => {
       for (const one of summaries) expect(JSON.stringify(one.body.prompt)).not.toMatch(/SIG_/);
       expect(compactions()).toBe(compactionsAfterSummary + 1);
       for (const signature of laterSignatures) expect(savedText(home, sessionId)).toContain(signature);
+    });
+  }, 240_000);
+
+  /**
+   * A session on `model` through the fake gateway with no turn yet, then
+   * `body` with it. The gateway's evidence is kept when `body` fails.
+   */
+  async function withEmptySession(model: string, options: Partial<ProviderGatewayOptions>, body: (session: Omit<Session, "sessionId" | "sixthConversation" | "sixthTurns" | "before">, gateway: Gateway) => Promise<void>) {
+    const { root, home, cwd } = fixture(model);
+    const started = startProviderGateway({ models: [], defaultModel: model, step, compaction: () => ({ kind: "block" }), ...options });
+    const { gateway, edits, observed, counts } = started;
+    const env: Record<string, string> = {
+      PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
+      AI_GATEWAY_API_KEY: "synthetic-provider-compaction", FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1",
+      ...sanitizerOptions(),
+      FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_MODEL: model, FX_TRACE_LOG: join(root, "trace.log"),
+      FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    };
+    let passed = false;
+    try {
+      await body({ root, home, cwd, env }, started);
+      passed = true;
+    } finally {
+      gateway.stop();
+      if (passed) rmSync(root, { recursive: true, force: true });
+      else {
+        writeFileSync(join(root, "requests.json"), JSON.stringify(observed.map((request) => request.body), null, 1));
+        console.error(`provider compaction evidence retained: ${root} edits=${JSON.stringify(edits)} counts=${JSON.stringify(counts)}`);
+      }
+    }
+  }
+
+  /** The repair after a resume on `model`: the first request of `turn` starts
+   * with fx's new summary and sends no signed turn, no provider block was
+   * asked for, and the log gained one compaction after what it held. */
+  async function expectRefoldedResume(session: { root: string; home: string; cwd: string; env: Record<string, string> }, gateway: Gateway, sessionId: string, model: string, turn: number) {
+    const { root, home, cwd, env } = session;
+    const { observed, counts, edits } = gateway;
+    const log = join(sessionDir(home, sessionId), "log.jsonl");
+    const saved = readFileSync(log, "utf8");
+    const compactions = () => logLines(home, sessionId).filter((line) => line.kind === "compacted").length;
+    const compactionsBefore = compactions(), from = observed.length, providerBefore = counts.provider;
+    const resumed = await ask({ ...env, FX_MODEL: model }, cwd, root, `t${turn}`, ["--resume", sessionId, "--model", model], `TURN ${turn} Continue.`);
+    expect(edits).toEqual([]);
+    expect(resumed.code).toBe(0);
+    const conversation = conversationOf(agentRequestFor(observed, from, turn)!);
+    expect(isFxSummary(conversation[0]!)).toBe(true);
+    expect(JSON.stringify(conversation)).not.toMatch(/SIG_/);
+    expect(counts.provider).toBe(providerBefore);
+    const summaries = observed.slice(from).filter((one) => one.kind === "fx_summary");
+    expect(summaries.length).toBeGreaterThan(0);
+    for (const one of summaries) expect(JSON.stringify(one.body.prompt)).not.toMatch(/SIG_/);
+    expect(compactions()).toBe(compactionsBefore + 1);
+    // Nothing saved before is rewritten (RULES R3.5).
+    expect(readFileSync(log, "utf8").startsWith(saved)).toBe(true);
+  }
+
+  /** `head` with every reply `from` wrote named as `to`'s, the same length.
+   * The turn context fx saved keeps naming `from`: fx sends that text again
+   * after a resume, and the reasoning was written after it. */
+  function renameReplies(head: string, from: string, to: string): string {
+    return head.replaceAll(new RegExp(`(?<!model: )${from.replaceAll(".", "\\.")}`, "g"), to);
+  }
+
+  test("a session whose compaction kept steps Claude signed in the turn it cut inside writes a new summary first on resume, and Claude accepts the turn", async () => {
+    // fx counts Claude 4.5 as not binding. Turn 2's third request overflows,
+    // and the compaction that recovers it summarizes turn 1 and keeps turn
+    // 2's two steps raw: they were signed before the summary. Rewritten to
+    // 4.6, the log is what an older fx saved inside a 4.6 turn.
+    const sonnet = "anthropic/claude-sonnet-4.5", boundSonnet = "anthropic/claude-sonnet-4.6";
+    const models = [sonnet, boundSonnet].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
+    let secondTurnRequests = 0;
+    // The older fx sent the kept steps after its summary in turn 2 itself;
+    // only the resume is checked.
+    let checking = false;
+    const cutStep = (request: { body: Body }) => {
+      const turn = Number(lastUserText(request.body).match(/TURN (\d+)/)?.[1] ?? 0);
+      if (turn !== 2) return { kind: "final" as const, text: turn === 1 ? `Turn 1 done. ${OLDER_TEXT}` : `Turn ${turn} done.` };
+      secondTurnRequests += 1;
+      if (secondTurnRequests <= 2) return { kind: "tool" as const, text: `Step ${secondTurnRequests}.` };
+      if (secondTurnRequests === 3) return { kind: "overflow" as const };
+      return { kind: "final" as const, text: "Turn 2 done." };
+    };
+    await withEmptySession(sonnet, { models, step: cutStep, checksSignatures: () => checking }, async (session, gateway) => {
+      const { root, home, cwd, env } = session;
+      const first = await ask(env, cwd, root, "t1", [], "TURN 1 Start the work.");
+      expect(first.code).toBe(0);
+      const sessionId: string = first.json.session_id;
+      const second = await ask(env, cwd, root, "t2", ["--resume", sessionId], "TURN 2 Work in steps.");
+      expect(second.code).toBe(0);
+      // The compaction cuts inside turn 2 and covers none of its steps,
+      // both of which were saved before it.
+      const lines = logLines(home, sessionId) as any[];
+      const compactedAt = lines.findIndex((line) => line.kind === "compacted");
+      expect(lines.filter((line) => line.kind === "compacted").length).toBe(1);
+      const cut = typeof lines[compactedAt].data === "string" ? JSON.parse(lines[compactedAt].data) : lines[compactedAt].data;
+      expect([cut.keep_from_turn, cut.keep_tool_steps]).toEqual([2, 0]);
+      expect(lines.slice(0, compactedAt).filter((line) => line.turn === 2 && line.type === "tool_result").length).toBe(2);
+      expect(lines.slice(compactedAt).some((line) => line.turn === 2 && line.kind === "turn_committed")).toBe(true);
+
+      rewriteLogLines(home, sessionId, (head) => renameReplies(head, sonnet, boundSonnet));
+      checking = true;
+      await expectRefoldedResume(session, gateway, sessionId, boundSonnet, 3);
+    });
+  }, 240_000);
+
+  test("a session whose compaction kept a turn Claude signed that yielded right before it writes a new summary first on resume, and Claude accepts the turn", async () => {
+    // Turn 2 runs a tool on Claude 4.5; Gemini's compaction at turn 3 keeps
+    // it raw. Rebuilt with turn 2 stopped for an upgrade's restart and
+    // rewritten to 4.6, the log is what an older fx saved when a turn yielded
+    // right before its compaction.
+    const sonnet = "anthropic/claude-sonnet-4.5", boundSonnet = "anthropic/claude-sonnet-4.6", gemini = "google/gemini-3-pro";
+    const models = [sonnet, boundSonnet, gemini].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
+    const yieldStep = (request: { body: Body }) => {
+      const turn = Number(lastUserText(request.body).match(/TURN (\d+)/)?.[1] ?? 0);
+      if (turn === 2 && request.body.prompt.at(-1)?.role !== "tool") return { kind: "tool" as const, text: "Step before the yield." };
+      return { kind: "final" as const, text: turn === 1 ? `Turn 1 done. ${OLDER_TEXT}` : `Turn ${turn} done.` };
+    };
+    await withEmptySession(sonnet, { models, step: yieldStep }, async (session, gateway) => {
+      const { root, home, cwd, env } = session;
+      const first = await ask(env, cwd, root, "t1", [], "TURN 1 Start the work.");
+      expect(first.code).toBe(0);
+      const sessionId: string = first.json.session_id;
+      expect((await ask(env, cwd, root, "t2", ["--resume", sessionId], "TURN 2 Run a tool.")).code).toBe(0);
+      const third = await ask({ ...env, FX_MODEL: gemini, FX_AUTO_COMPACT_PERCENT: "10" }, cwd, root, "t3", ["--resume", sessionId, "--model", gemini], "TURN 3 Continue.");
+      expect(third.code).toBe(0);
+
+      rebuildLog(home, sessionId, (line) => {
+        if (line.turn === 2 && line.kind === "item" && line.type === "turn_end") return { ...line, type: "turn_yielded", data: "{}" };
+        if (line.turn === 2 && line.kind === "turn_committed") return { ...line, kind: "turn_interrupted", reason: "closed" };
+        return JSON.parse(renameReplies(JSON.stringify(line), sonnet, boundSonnet));
+      });
+      // Turn 2's end, its yield, is the last turn end before the compaction.
+      const lines = logLines(home, sessionId) as any[];
+      const compactedAt = lines.findIndex((line) => line.kind === "compacted");
+      const lastEnd = lines.slice(0, compactedAt).filter((line) => line.kind === "turn_committed" || line.kind === "turn_interrupted").at(-1);
+      expect([lastEnd.turn, lastEnd.kind, lastEnd.reason]).toEqual([2, "turn_interrupted", "closed"]);
+      await expectRefoldedResume(session, gateway, sessionId, boundSonnet, 4);
     });
   }, 240_000);
 

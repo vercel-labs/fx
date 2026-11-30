@@ -125,11 +125,11 @@ def shell_job_problems(workflow: str) -> list[str]:
     checkout = steps[0]
     # The step diffs the merge commit against its first parent, which a
     # depth-1 checkout leaves out.
-    if not re.match(r"uses: actions/checkout@v4[ \t]*(?:#.*)?$", checkout.splitlines()[0]):
+    if not re.match(r"uses: actions/checkout@v4(?:[ \t]+(?:#.*)?)?$", checkout.splitlines()[0]):
         problems.append("the first step is not the checkout")
     if not sets_fetch_depth_2(checkout):
         problems.append("the checkout does not set fetch-depth: 2")
-    if not re.search(r"^        id: need[ \t]*(?:#.*)?$", steps[1], re.MULTILINE):
+    if not re.search(r"^        id: need(?:[ \t]+(?:#.*)?)?$", steps[1], re.MULTILINE):
         problems.append("the second step is not the need step")
     later = steps[2:]
     if len(later) <= 5:
@@ -281,6 +281,10 @@ class ShellBenchmarkFilterTests(unittest.TestCase):
             with self.subTest(name):
                 self.assert_decision(self.write(f"src/tools/shell/{name}"), run=True)
 
+    def test_a_merge_queue_run_decides_like_its_pull_request(self) -> None:
+        self.assert_decision(self.write("docs/guide.md"), run=False, event="merge_group")
+        self.assert_decision(self.write("src/tools/shell/shell.zig"), run=True, event="merge_group")
+
     def test_events_other_than_pull_request_always_run(self) -> None:
         for event in ("push", "schedule", "workflow_dispatch"):
             with self.subTest(event):
@@ -321,6 +325,22 @@ class ShellBenchmarkFilterTests(unittest.TestCase):
             "the second step is not the need step",
             shell_job_problems(self.edited_job("id: need", "# id: need")),
         )
+
+    def test_the_step_checks_need_a_space_before_a_comment(self) -> None:
+        # YAML reads "#" glued to a value as part of the value, not a comment.
+        self.assertIn(
+            "the first step is not the checkout",
+            shell_job_problems(self.edited_job("uses: actions/checkout@v4", "uses: actions/checkout@v4#nospace")),
+        )
+        self.assertIn(
+            "the second step is not the need step",
+            shell_job_problems(self.edited_job("id: need", "id: need#nospace")),
+        )
+        self.assertEqual(
+            [],
+            shell_job_problems(self.edited_job("uses: actions/checkout@v4", "uses: actions/checkout@v4  # merge base")),
+        )
+        self.assertEqual([], shell_job_problems(self.edited_job("id: need", "id: need # decides the run")))
 
     @staticmethod
     def edited_job(old: str, new: str) -> str:

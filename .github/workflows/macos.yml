@@ -7,7 +7,10 @@ name: macOS
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
+    types: [opened, synchronize, reopened]
+  # The merge queue runs the required checks on each pull request on top of
+  # the newest main before it merges.
+  merge_group:
   workflow_dispatch:
     inputs:
       sdk_native:
@@ -15,11 +18,11 @@ on:
         type: boolean
         default: false
 
-# A label other than ci:macos starts no macOS work and no "macOS arm64" check; ci:macos requests the checks,
-# and giving ignored label runs their own group keeps opening a labeled PR from cancelling its real run.
+# Dispatched ci:macos runs use refs/heads/<branch>, so they stay out of the
+# pull request's concurrency group and never cancel a running PR check.
 concurrency:
-  group: ${{ (github.event.action == 'labeled' && github.event.label.name != 'ci:macos') && format('macos-label-{0}', github.run_id) || format('macos-{0}', github.event.pull_request.number || github.ref) }}
-  cancel-in-progress: ${{ github.event.action != 'labeled' }}
+  group: macos-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -27,7 +30,6 @@ permissions:
 jobs:
   detect:
     name: Detect macOS need
-    if: ${{ !(github.event.action == 'labeled' && github.event.label.name != 'ci:macos') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -51,7 +53,8 @@ jobs:
             base="$(git merge-base origin/main HEAD)"
             scripts/detect-macos-need.sh "$base" HEAD
           else
-            # The pull request merge commit's first parent is the base branch.
+            # A pull request's merge commit, like a merge queue commit, has the
+            # base branch as its first parent.
             scripts/detect-macos-need.sh HEAD^1 HEAD
           fi
 
@@ -176,9 +179,12 @@ jobs:
           HOMEBREW_NO_AUTO_UPDATE: "1"
         run: brew install --quiet bash coreutils findutils
 
+      # A failing session fault grid row writes what it saw here (tests/e2e/sessions.test.ts, keepGridEvidence).
       - name: Run this shard of the macOS platform E2E files
         working-directory: tests/e2e
         shell: bash
+        env:
+          FX_E2E_ARTIFACT_DIR: ${{ runner.temp }}/fx-e2e-evidence
         run: |
           bun ci-shards.ts --shard-count 2 --shard-index "$SHARD_INDEX" \
             --only macos-platform-tests.json --weights macos-shard-weights.json > "$RUNNER_TEMP/fx-macos-shard.txt"
@@ -190,6 +196,18 @@ jobs:
           printf 'Running %s macOS platform E2E files:\n' "${#files[@]}"
           printf '  %s\n' "${files[@]}"
           ./ci-run-files.sh "${files[@]}"
+
+      # A file that fails and then passes on its retry leaves the job green, so this runs whatever the job's result.
+      # The folder holds files only when a row failed, and nothing is uploaded when it is empty. The name carries the
+      # attempt, because a rerun of the job cannot upload under a name the run already has.
+      - name: Keep what a failing E2E row saw
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fx-e2e-evidence-shard-${{ matrix.shard.index }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fx-e2e-evidence
+          retention-days: 7
+          if-no-files-found: ignore
 
       - name: Setup Node
         if: needs.detect.outputs.sdk_native == 'true' && matrix.shard.index == 0
@@ -249,8 +267,8 @@ jobs:
           bun test ./tests/tla/drivers/mcp_host/store-lock-budget.test.ts
 
   macos:
-    name: ${{ (github.event.action == 'labeled' && github.event.label.name != 'ci:macos') && 'macOS arm64 (label event, not required)' || 'macOS arm64' }}
-    if: ${{ always() && !(github.event.action == 'labeled' && github.event.label.name != 'ci:macos') }}
+    name: macOS arm64
+    if: ${{ always() }}
     needs: [detect, unit, build, e2e, store-lock]
     runs-on: ubuntu-24.04
     timeout-minutes: 5

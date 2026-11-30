@@ -7,7 +7,7 @@ import { FX_BIN, fxChildEnv, REPO_ROOT, runFx } from "../evals/eval-helpers";
 import { completion, neverAnswers, stallsAfterFirstChunk, toolCompletion, createConfiguredProviderFixture as fixture } from "./fixtures/chat-completions";
 import * as messagesFake from "./fixtures/anthropic-messages";
 import * as responsesFake from "./fixtures/responses";
-import { holdChildAnswer, logLines, rootSessionIds } from "./saved-sessions";
+import { holdChildAnswer, logLines, rootSessionIds, savedText } from "./saved-sessions";
 import { TmuxSession, reviewedActionEvidence, tmuxAvailable } from "./tmux-helpers";
 import { collectFiles, installCommandHelper, waitForCondition } from "./fixtures/shared-helpers";
 import { waitForNewTraceReport } from "./trace-report";
@@ -1426,14 +1426,12 @@ describe.each(OTHER_PROTOCOLS)("custom connection on $protocol", ({ protocol, fa
   }, 45000);
 });
 
-// The bytes a real server sent, unedited (`fixtures/custom-endpoint-captures/`):
-// a tool call, then text, for each protocol.
 describe("fx's own summary on a connection whose model binds its reasoning", () => {
   // Claude signs its thinking for the exact messages it was written after.
   // The fake refuses a signed block sent after other messages, as Claude does,
-  // so no turn Claude signed may stay after fx's own summary unchanged.
-  test("an anthropic-messages connection keeps no turn whose thinking Claude signed after fx's summary", async () => {
-    const model = "claude-opus-4-6";
+  // so no turn Claude signed may stay after fx's own summary unchanged. Vertex,
+  // OpenRouter and the 1M context window name Claude 4.6 with a suffix.
+  for (const model of ["claude-opus-4-6", "claude-opus-4-6@20260115", "claude-opus-4-6:thinking", "claude-opus-4-6[1m]"]) test(`an anthropic-messages connection on ${model} keeps no turn whose thinking Claude signed after fx's summary`, async () => {
     const signature = /signature-t\d+/g;
     const firstPrefix = new Map<string, string>();
     const refused: string[] = [];
@@ -1486,6 +1484,8 @@ describe("fx's own summary on a connection whose model binds its reasoning", () 
   }, 240000);
 });
 
+// The bytes a real server sent, unedited (`fixtures/custom-endpoint-captures/`):
+// a tool call, then text, for each protocol.
 describe("replay: fx reads the replies a real local server sent", () => {
   const capture = (name: string) => new Response(readFileSync(join(REPO_ROOT, "tests/e2e/fixtures/custom-endpoint-captures", name)), { headers: { "content-type": "text/event-stream" } });
   test.each([
@@ -1845,6 +1845,91 @@ describe("custom connection errors name the setting", () => {
   }, 30000);
 });
 
+/** A private CA and a 127.0.0.1 server certificate it signs, made with openssl. */
+function makePrivateCa(dir: string) {
+  const run = (args: string[]) => {
+    const result = Bun.spawnSync(["openssl", ...args], { cwd: dir, stderr: "pipe" });
+    if (result.exitCode !== 0) throw new Error(`openssl ${args[0]} failed: ${result.stderr.toString()}`);
+  };
+  writeFileSync(join(dir, "san.cnf"), "subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\n");
+  run(["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", "ca.key", "-days", "2", "-subj", "/CN=fx e2e private CA", "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-out", "ca.pem"]);
+  run(["req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", "server.key", "-subj", "/CN=127.0.0.1", "-out", "server.csr"]);
+  run(["x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-days", "2", "-extfile", "san.cnf", "-out", "server.pem"]);
+  return { caPath: join(dir, "ca.pem"), cert: readFileSync(join(dir, "server.pem"), "utf8"), key: readFileSync(join(dir, "server.key"), "utf8") };
+}
+
+describe("custom connection behind a private CA", () => {
+  test("reaches an HTTPS server only through the CA in SSL_CERT_FILE", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fx-private-ca-"));
+    const pki = makePrivateCa(dir);
+    const served: string[] = [];
+    const tls = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      tls: { cert: pki.cert, key: pki.key },
+      async fetch(request) {
+        const body = await request.json();
+        served.push(new URL(request.url).pathname);
+        return completion(body.model, "private CA reply");
+      },
+    });
+    const f = fixture();
+    f.settings.providers.local.base_url = `https://127.0.0.1:${tls.port}/v1`;
+    f.save();
+    const ask = (env: Record<string, string | undefined>, timeoutMs = 60000) =>
+      runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: { ...f.env, ...env }, timeoutMs });
+    try {
+      // Without the CA the handshake never completes, so fx retries until the
+      // run is stopped, and the server never receives a request.
+      const untrusted = await ask({ SSL_CERT_FILE: undefined }, 10000);
+      expect(untrusted.code).not.toBe(0);
+      expect(served).toEqual([]);
+      const trusted = await ask({ SSL_CERT_FILE: pki.caPath });
+      if (trusted.code !== 0) throw new Error(trusted.stdout + trusted.stderr);
+      expect(JSON.parse(trusted.stdout).output).toBe("private CA reply");
+      expect(served).toEqual(["/v1/chat/completions"]);
+    } finally {
+      tls.stop(true);
+      f.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 150000);
+
+  test.each([
+    ["is missing", (dir: string) => join(dir, "missing.pem")],
+    ["holds no certificate", (dir: string) => { writeFileSync(join(dir, "notes.pem"), "not a certificate\n"); return join(dir, "notes.pem"); }],
+  ])("an SSL_CERT_FILE that %s fails the request once with its message", async (_what, makeFile) => {
+    const dir = mkdtempSync(join(tmpdir(), "fx-bad-ca-"));
+    const pki = makePrivateCa(dir);
+    const served: string[] = [];
+    const tls = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      tls: { cert: pki.cert, key: pki.key },
+      fetch(request) {
+        served.push(new URL(request.url).pathname);
+        return new Response("unexpected request", { status: 500 });
+      },
+    });
+    const f = fixture();
+    f.settings.providers.local.base_url = `https://127.0.0.1:${tls.port}/v1`;
+    f.save();
+    try {
+      // A retry would wait out its backoff and try again until the run is
+      // stopped, so the run ending by itself shows the request failed once.
+      const run = await runFx(["ask", "--no-save", "say hello"], { cwd: f.workspace, env: { ...f.env, SSL_CERT_FILE: makeFile(dir) }, timeoutMs: 20000 });
+      expect(run.timedOut).toBe(false);
+      expect(run.code).toBe(1);
+      expect(run.stderr).toContain("SSL_CERT_FILE is set but could not be read or has no certificate");
+      expect(run.stdout + run.stderr).not.toContain("retrying");
+      expect(served).toEqual([]);
+    } finally {
+      tls.stop(true);
+      f.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60000);
+});
 
 describe("custom connection command auth", () => {
   test("1. helper token and header go out and helper runs once across tool call and answer", async () => {
@@ -2385,3 +2470,118 @@ function processRuns(pid: number): boolean {
   const stat = (ps.stdout ?? "").trim();
   return stat.length > 0 && !stat.startsWith("Z");
 }
+
+// A custom connection's reply can name a model other than the one requested.
+// fx notices it once per session, and JSON and the saved session name the
+// model that answered.
+const servedNotice = (requested: string, served: string) => `requested model "${requested}", but the server answered with "${served}"`;
+
+describe("served model on openai-chat-completions", () => {
+  test("the notice shows once per session, and the JSON and the saved session name the model that answered", async () => {
+    const f = fixture(body => completion("served-model-AAA", `asked=${body.model}`));
+    try {
+      const first = await runFx(["ask", "--json", "say hello"], { cwd: f.workspace, env: f.env });
+      if (first.code !== 0) throw new Error(first.stdout + first.stderr);
+      const json = JSON.parse(first.stdout);
+      expect(json.model).toBe("local-model");
+      expect(json.served_model).toBe("served-model-AAA");
+      expect(occurrences(first.stderr, servedNotice("local-model", "served-model-AAA"))).toBe(1);
+      expect(savedText(f.home, json.session_id)).toContain("\"served_model\":\"served-model-AAA\"");
+
+      const second = await runFx(["ask", "--json", "--resume", json.session_id, "say again"], { cwd: f.workspace, env: f.env });
+      if (second.code !== 0) throw new Error(second.stdout + second.stderr);
+      expect(JSON.parse(second.stdout).served_model).toBe("served-model-AAA");
+      expect(second.stderr).not.toContain("but the server answered with");
+    } finally { f.close(); }
+  }, 30000);
+
+  test.each([
+    ["the requested model", (model: string) => model],
+    ["the requested model in other case", (model: string) => model.toUpperCase()],
+    ["a dated snapshot of the requested model", (model: string) => `${model}-2024-08-06`],
+  ])("a reply naming %s shows no notice and no served model", async (_label, answer) => {
+    const f = fixture(body => completion(answer(body.model), "local reply"));
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: f.env });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(JSON.parse(result.stdout).served_model).toBeUndefined();
+      expect(result.stderr).not.toContain("but the server answered with");
+    } finally { f.close(); }
+  });
+
+  test("a reply that names no model shows no notice and no served model", async () => {
+    const f = fixture(() => new Response(
+      `data: ${JSON.stringify({ id: "chat-none", choices: [{ index: 0, delta: { role: "assistant", content: "local reply" }, finish_reason: null }] })}\n\n` +
+        `data: ${JSON.stringify({ id: "chat-none", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`,
+      { headers: { "content-type": "text/event-stream" } },
+    ));
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: f.env });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(JSON.parse(result.stdout).served_model).toBeUndefined();
+      expect(result.stderr).not.toContain("but the server answered with");
+    } finally { f.close(); }
+  });
+
+  test("a served model name is bounded and shown terminal-safe", async () => {
+    const f = fixture(() => completion("evil\u001b[2Jname", "local reply"));
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: f.env });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      const json = JSON.parse(result.stdout);
+      expect(json.served_model).toContain("evil");
+      expect(json.served_model).not.toContain("\u001b");
+      expect(result.stderr).toContain("but the server answered with");
+      expect(result.stderr).not.toContain("\u001b");
+    } finally { f.close(); }
+  });
+
+  test("a reply naming another model of the same family is noticed", async () => {
+    const f = fixture(body => completion(`${body.model}-mini`, "local reply"));
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: f.env });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(JSON.parse(result.stdout).served_model).toBe("local-model-mini");
+      expect(occurrences(result.stderr, servedNotice("local-model", "local-model-mini"))).toBe(1);
+    } finally { f.close(); }
+  });
+
+  // The JSON names the model of the run's last model call only.
+  test.each([
+    ["a matching last call clears an earlier mismatch", "served-model-AAA", undefined],
+    ["a mismatched last call is reported after a matching one", undefined, "served-model-AAA"],
+  ])("served_model follows the last model call of a run: %s", async (_label, firstAnswer, lastAnswer) => {
+    let calls = 0;
+    const f = fixture(body => {
+      calls++;
+      const answer = calls === 1 ? firstAnswer ?? body.model : lastAnswer ?? body.model;
+      return calls === 1
+        ? toolCompletion(answer, "read_file", { path: "note.txt" })
+        : completion(answer, "read complete");
+    });
+    try {
+      writeFileSync(join(f.workspace, "note.txt"), "fixture contents");
+      const result = await runFx(["ask", "--json", "--no-save", "Read note.txt"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(f.requests).toHaveLength(2);
+      expect(JSON.parse(result.stdout).served_model).toBe(lastAnswer);
+      expect(occurrences(result.stderr, servedNotice("local-model", "served-model-AAA"))).toBe(1);
+    } finally { f.close(); }
+  }, 30000);
+});
+
+describe.each(OTHER_PROTOCOLS)("served model on $protocol", ({ protocol, fake }) => {
+  test("a reply naming another model is noticed once and reported in the JSON", async () => {
+    const f = fixture(undefined, { [fake.path]: () => fake.completion("served-model-CCC", "local reply") });
+    for (const name of ["local", "remote"] as const) connection(f, name).protocol = protocol;
+    f.save();
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: f.env });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      const json = JSON.parse(result.stdout);
+      expect(json.model).toBe("local-model");
+      expect(json.served_model).toBe("served-model-CCC");
+      expect(occurrences(result.stderr, servedNotice("local-model", "served-model-CCC"))).toBe(1);
+    } finally { f.close(); }
+  });
+});

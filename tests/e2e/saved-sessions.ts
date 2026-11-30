@@ -95,6 +95,26 @@ export function rewriteLogLines(home: string, id: string, edit: (head: string) =
   writeFileSync(path, sealed.join(""));
 }
 
+/// Writes session `id`'s log again from `edit`'s lines: each line, parsed and
+/// without its checksum, becomes what `edit` returns, or goes when it returns
+/// null. Snapshots go first, since they record byte offsets into the log, and
+/// fx folds the state from the lines again. The lines are numbered again in
+/// order and each is sealed with its CRC32C.
+export function rebuildLog(home: string, id: string, edit: (line: any) => any | null) {
+  const path = join(sessionDir(home, id), "log.jsonl");
+  const kept = readFileSync(path, "utf8").split("\n").filter(Boolean).flatMap((text) => {
+    const { crc: _crc, ...line } = JSON.parse(text);
+    if (line.kind === "snapshot") return [];
+    const edited = edit(line);
+    return edited === null ? [] : [edited];
+  });
+  const sealed = kept.map((line, index) => {
+    const head = JSON.stringify({ ...line, seq: index + 1 }).slice(0, -1);
+    return `${head},"crc":"${crc32c(Buffer.from(head)).toString(16).padStart(8, "0")}"}\n`;
+  });
+  writeFileSync(path, sealed.join(""));
+}
+
 /// Every saved session's id, children included.
 export function savedSessionIds(home: string): string[] {
   return readdirSync(storeRoot(home)).filter((name) => !name.startsWith(".") && !name.startsWith("index"));

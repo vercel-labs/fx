@@ -2,8 +2,13 @@
 //! the host does it does through the engine's API and events: showing input
 //! forms, opening sign-in URLs, and rendering status.
 
+const http = @import("io/http.zig");
+
 pub const Host = struct {
     context: *anyopaque,
+    /// Loads the trusted roots a server's client needs before a TLS
+    /// request. Null uses the system store alone.
+    prepare_tls: ?http.PrepareTls = null,
     /// Whether this exact tool call may run. Asked once per call,
     /// before anything about it is sent or any server starts for it. The
     /// tool's description and annotations are the server's, untrusted.
