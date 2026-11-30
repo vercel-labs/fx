@@ -502,6 +502,13 @@ test "registration, and the client authentication it leads to" {
     try testing.expectEqual(Method.none, chooseMethod(null, false, "[\"client_secret_basic\"]"));
     try testing.expectEqual(Method.client_secret_basic, chooseMethod(null, true, null));
     try testing.expectEqual(Method.client_secret_post, chooseMethod(null, true, "[\"none\",\"client_secret_post\"]"));
+    // A method the server writes with an escape is listed all the same; one with a broken escape lists nothing.
+    try testing.expectEqual(Method.client_secret_post, chooseMethod(null, true, "[\"none\",\"client_secret_p\\u006fst\"]"));
+    try testing.expectEqual(Method.client_secret_basic, chooseMethod(null, true, "[\"client_secret_p\\u006fst\",\"client_secret_b\\u0061sic\"]"));
+    try testing.expectEqual(Method.client_secret_basic, chooseMethod(null, true, "[\"client_secret_p\\u006fst\",\"client_secret_basic\"]"));
+    try testing.expectEqual(Method.client_secret_basic, chooseMethod(null, true, "[\"n\\u006fne\"]"));
+    try testing.expectEqual(Method.client_secret_basic, chooseMethod(null, true, "[\"client_secret_p\\u00zzst\"]"));
+    try testing.expectEqual(Method.none, chooseMethod(null, false, "[\"client_secret_p\\u006fst\"]"));
     try testing.expectError(error.Malformed, parseRegistration(a, "{\"client_secret\":\"s\"}"));
     try testing.expectError(error.Malformed, parseRegistration(a, "{\"client_id\":\"c\",\"token_endpoint_auth_method\":\"private_key_jwt\"}"));
 }

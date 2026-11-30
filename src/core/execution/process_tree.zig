@@ -1256,6 +1256,48 @@ fn listMacOSProcessIds(alloc: Allocator, out: *std.ArrayList(std.posix.pid_t)) !
     }
 }
 
+fn darwinGroupMemberIsLive(read: PidInfoRead, pbi_status: u32) bool {
+    if (read.len <= 0) return read.errno != .SRCH;
+    if (read.len != @as(c_int, @sizeOf(Darwin.ProcBsdInfo))) return true;
+    return pbi_status != Darwin.process_status_zombie;
+}
+
+/// Returns how many live (non-zombie) processes currently belong to macOS
+/// process group `pgid`, or null when the kernel group query fails.
+pub fn darwinProcessGroupLiveMemberCount(pgid: std.posix.pid_t) ?usize {
+    if (comptime builtin.target.os.tag != .macos) return null;
+    if (pgid <= 0) return null;
+    var pids: [64]c_int = undefined;
+    const bytes = Darwin.proc_listpids(
+        Darwin.proc_pgrp_only,
+        @intCast(pgid),
+        &pids,
+        @intCast(@sizeOf(@TypeOf(pids))),
+    );
+    if (bytes < 0) return null;
+    const count: usize = @intCast(@divTrunc(bytes, @sizeOf(c_int)));
+    if (count == 0) return 0;
+    const filled = @min(count, pids.len);
+    var live: usize = 0;
+    for (pids[0..filled]) |raw_pid| {
+        if (raw_pid <= 0) continue;
+        var info: Darwin.ProcBsdInfo = std.mem.zeroes(Darwin.ProcBsdInfo);
+        const read = SystemLibproc.pidInfoArg(raw_pid, Darwin.proc_pid_bsd_info, 1, std.mem.asBytes(&info));
+        if (darwinGroupMemberIsLive(read, info.pbi_status)) live += 1;
+    }
+    if (live == 0 and count > pids.len) return 1;
+    return live;
+}
+
+test "FXC-2150: darwinGroupMemberIsLive treats EPERM and running as live and ESRCH and zombie as not live" {
+    const full: c_int = @sizeOf(Darwin.ProcBsdInfo);
+    try std.testing.expect(!darwinGroupMemberIsLive(.{ .len = 0, .errno = .SRCH }, 0));
+    try std.testing.expect(darwinGroupMemberIsLive(.{ .len = 0, .errno = .PERM }, 0));
+    try std.testing.expect(darwinGroupMemberIsLive(.{ .len = 0, .errno = .NOMEM }, 0));
+    try std.testing.expect(!darwinGroupMemberIsLive(.{ .len = full, .errno = .SUCCESS }, Darwin.process_status_zombie));
+    try std.testing.expect(darwinGroupMemberIsLive(.{ .len = full, .errno = .SUCCESS }, 2));
+}
+
 /// True when `pid` has exited, its parent has not collected it yet, and it
 /// started at the time the macOS identity token `token` names. The lookup that
 /// makes those tokens does not see an exited process that is still waiting to
@@ -2904,8 +2946,8 @@ const PidInfoRead = struct {
 /// The libc calls under `SystemLibproc`. A test swaps them for fakes that
 /// leave errno stale or out of range.
 const LibcPidInfo = struct {
-    fn call(pid: std.posix.pid_t, flavor: c_int, buffer: []u8) c_int {
-        return Darwin.proc_pidinfo(pid, flavor, 0, buffer.ptr, @intCast(buffer.len));
+    fn call(pid: std.posix.pid_t, flavor: c_int, arg: u64, buffer: []u8) c_int {
+        return Darwin.proc_pidinfo(pid, flavor, arg, buffer.ptr, @intCast(buffer.len));
     }
 
     fn clearErrno() void {
@@ -2919,22 +2961,36 @@ const LibcPidInfo = struct {
 
 const SystemLibproc = struct {
     fn pidInfo(pid: std.posix.pid_t, flavor: c_int, buffer: []u8) PidInfoRead {
-        return pidInfoWith(LibcPidInfo, pid, flavor, buffer);
+        return pidInfoArgWith(LibcPidInfo, pid, flavor, 0, buffer);
+    }
+
+    fn pidInfoArg(pid: std.posix.pid_t, flavor: c_int, arg: u64, buffer: []u8) PidInfoRead {
+        return pidInfoArgWith(LibcPidInfo, pid, flavor, arg, buffer);
     }
 };
 
-/// Reads errno only when the call returned 0. errno is cleared first, so a
-/// value that an earlier call left behind is never taken for this call's.
+/// Reads errno only when the call returned 0 or less. errno is cleared first,
+/// so a value that an earlier call left behind is never taken for this call's.
 fn pidInfoWith(
     comptime Raw: type,
     pid: std.posix.pid_t,
     flavor: c_int,
     buffer: []u8,
 ) PidInfoRead {
+    return pidInfoArgWith(Raw, pid, flavor, 0, buffer);
+}
+
+fn pidInfoArgWith(
+    comptime Raw: type,
+    pid: std.posix.pid_t,
+    flavor: c_int,
+    arg: u64,
+    buffer: []u8,
+) PidInfoRead {
     Raw.clearErrno();
-    const len = Raw.call(pid, flavor, buffer);
+    const len = Raw.call(pid, flavor, arg, buffer);
     // Read at once: nothing else may run between the call and this read.
-    const errno: std.c.E = if (len == 0) errnoFromCode(Raw.readErrno()) else .SUCCESS;
+    const errno: std.c.E = if (len <= 0) errnoFromCode(Raw.readErrno()) else .SUCCESS;
     return .{ .len = len, .errno = errno };
 }
 
@@ -3138,7 +3194,7 @@ const ErrnoLibproc = struct {
         code_after_call = null;
     }
 
-    fn call(_: std.posix.pid_t, _: c_int, _: []u8) c_int {
+    fn call(_: std.posix.pid_t, _: c_int, _: u64, _: []u8) c_int {
         if (code_after_call) |code| errno = code;
         return 0;
     }
@@ -3222,6 +3278,7 @@ const Darwin = struct {
     const proc_pid_bsd_info: c_int = 3;
     const proc_pid_fd_pipe_info: c_int = 6;
     const proc_pid_task_info: c_int = 4;
+    const proc_pgrp_only: u32 = 2;
     const rusage_info_v2: c_int = 2;
     const process_status_stopped: u32 = 4;
     const process_status_zombie: u32 = 5;
@@ -3356,6 +3413,13 @@ const Darwin = struct {
     ) c_int;
 
     extern "c" fn proc_listallpids(
+        buffer: ?*anyopaque,
+        buffersize: c_int,
+    ) c_int;
+
+    extern "c" fn proc_listpids(
+        @"type": u32,
+        typeinfo: u32,
         buffer: ?*anyopaque,
         buffersize: c_int,
     ) c_int;

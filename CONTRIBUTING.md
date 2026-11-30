@@ -248,6 +248,7 @@ The `TLA+ MCP engine models and driver`, `TLA+ MCP host SignIn model`, `TLA+ MCP
 - The models in `tests/tla/mcp/` or `tests/tla/mcp_host/`, or their drivers in `tests/tla/drivers/mcp/`, `tests/tla/drivers/mcp_host/`, or `tests/tla/drivers/lib/`
 - The shared TLC code in `tests/tla/lib/`, which the MCP driver's bridge runs
 - The `tests/e2e/fixtures/mcp-*` servers, or the helpers those drivers load: `tests/e2e/tmux-helpers.ts`, `tests/evals/eval-helpers.ts`, and `tests/e2e/render-lab/tape.ts`
+- `src/core/app/app_mcp_runtime.zig` or `src/builtins/mcp.zig`, which the host models check
 
 The `TLA+ transcript window model` job takes about 4 minutes and runs its checks when the change touches:
 

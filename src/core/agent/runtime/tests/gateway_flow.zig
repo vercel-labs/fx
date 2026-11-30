@@ -5370,6 +5370,7 @@ test "processQueuedPrompt traces why stale controls are omitted" {
         "Effort stale-tier is not available for provider/no-live-controls, so it is not sent.",
         hooks.session_notices.items[0],
     );
+    try std.testing.expectEqualStrings("effort", hooks.session_notice_topics.items[0]);
 
     // A reachable catalog that simply lacks fast metadata stays quiet; the
     // notice is reserved for a catalog that failed outright.
@@ -6293,6 +6294,41 @@ test "explicit skill loads publish one interactive summary without extra tool ca
     try std.testing.expectEqual(@as(usize, 4), gateway.request_bodies.items.len);
     try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
     try std.testing.expectEqualStrings("read_file", hooks.executed_names.items[0]);
+}
+
+test "a custom connection's reply naming another model reaches the session notice path" {
+    const alloc = std.testing.allocator;
+    var gateway = FakeGateway.init(alloc, &.{.{ .content = "Plain answer", .served_model = "llama3" }});
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.provider = model_provider.parse("local") orelse return error.TestUnexpectedResult;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try std.testing.expectEqual(@as(usize, 1), hooks.session_notices.items.len);
+    try std.testing.expectEqualStrings(
+        "requested model \"anthropic/claude-opus-4.6\", but the server answered with \"llama3\"",
+        hooks.session_notices.items[0],
+    );
+    try std.testing.expectEqualStrings("served model", hooks.session_notice_topics.items[0]);
+    try std.testing.expectEqualStrings("llama3", hooks.model_calls.items[0].served_model.?);
+}
+
+test "a gateway reply naming another model shows no session notice" {
+    const alloc = std.testing.allocator;
+    var gateway = FakeGateway.init(alloc, &.{.{ .content = "Plain answer", .served_model = "llama3" }});
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 0), hooks.session_notices.items.len);
+    try std.testing.expect(hooks.model_calls.items[0].served_model == null);
 }
 
 test "processQueuedPrompt shows and saves one call record per settled provider request" {

@@ -10,6 +10,7 @@ const agent_steps = @import("../../config/agent_steps.zig");
 const context_limits = @import("../../config/context_limits.zig");
 const model_capabilities = @import("../../config/model_capabilities.zig");
 const model_provider = @import("../../config/model_provider.zig");
+const served_model = @import("../../config/served_model.zig");
 const model_catalog = @import("../../gateway/model_catalog.zig");
 const types = @import("../../shared/types.zig");
 const history_range = @import("../../shared/history_range.zig");
@@ -5317,6 +5318,23 @@ fn noteSettledCall(
     };
 }
 
+/// Tells the person that a custom connection's reply named another model,
+/// through the session notice path every host wires. Each host shows a
+/// notice once per session, so the same pair is not repeated. Runs before the
+/// record goes to the event queue, which may free it.
+fn noteServedModel(deps: *const AgentRuntimeDeps, record: types.ModelCallRecord) void {
+    const served = record.served_model orelse return;
+    const push = deps.push_session_notice orelse return;
+    const text = served_model.notice(std.heap.c_allocator, record.model, served) catch |err| {
+        debug_trace.logf("agent", "served model notice dropped err={s}", .{@errorName(err)});
+        return;
+    };
+    defer std.heap.c_allocator.free(text);
+    push(deps.ctx, served_model.notice_topic, text) catch |err| {
+        debug_trace.logf("agent", "served model notice dropped err={s}", .{@errorName(err)});
+    };
+}
+
 fn publishModelCall(deps: *const AgentRuntimeDeps, record: types.ModelCallRecord) void {
     const owned = types.dupeModelCallRecord(std.heap.c_allocator, record) catch |err| {
         debug_trace.logf("agent", "model call record dropped err={s} dropped=live_call_record", .{@errorName(err)});
@@ -5327,6 +5345,7 @@ fn publishModelCall(deps: *const AgentRuntimeDeps, record: types.ModelCallRecord
 
 /// Shows an owned call record in Ctrl+O, giving it to the event queue.
 fn publishHeldModelCall(deps: *const AgentRuntimeDeps, owned: types.ModelCallRecord) void {
+    noteServedModel(deps, owned);
     deps.push_event(deps.ctx, .{ .model_call = owned }) catch |err| {
         types.freeModelCallRecordStrings(std.heap.c_allocator, owned);
         debug_trace.logf("agent", "model call record publication failed err={s} dropped=live_call_record", .{@errorName(err)});
@@ -5337,14 +5356,15 @@ fn publishHeldModelCall(deps: *const AgentRuntimeDeps, owned: types.ModelCallRec
 /// stop was asked for while it streamed. It keeps the estimate of the request
 /// it measured, which a resumed process calibrates from.
 fn settledCallRecord(
-    provider: []const u8,
+    provider: *const model_provider.ProviderId,
     model: []const u8,
     started_ms: i64,
     result: *const runtime_gateway_step.StreamResult,
     cancel_flag: *const std.atomic.Value(bool),
     request_cost: ?runtime_prompt_context.RequestCost,
 ) types.ModelCallRecord {
-    var record = model_call_record.ofResult(provider, model, .turn, started_ms, io_mod.milliTimestamp(), result, cancel_flag.load(.seq_cst));
+    var record = model_call_record.ofResult(provider.label(), model, .turn, started_ms, io_mod.milliTimestamp(), result, cancel_flag.load(.seq_cst));
+    model_call_record.gateServedModel(&record, std.meta.activeTag(provider.*) == .configured);
     if (request_cost) |cost| record.request_estimate = runtime_prompt_context.estimateOf(cost);
     return record;
 }
@@ -5355,8 +5375,13 @@ const TurnModelCalls = struct {
     deps: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
 
-    fn sink(self: *TurnModelCalls, provider: []const u8) model_call_record.Sink {
-        return .{ .context = self, .record_fn = record, .provider = provider };
+    fn sink(self: *TurnModelCalls, provider: *const model_provider.ProviderId) model_call_record.Sink {
+        return .{
+            .context = self,
+            .record_fn = record,
+            .provider = provider.label(),
+            .custom_connection = std.meta.activeTag(provider.*) == .configured,
+        };
     }
 
     fn record(context: *anyopaque, value: types.ModelCallRecord) void {
@@ -7700,6 +7725,24 @@ fn processQueuedPromptInner(
                 if (deps.compaction_failure) |out| out.* = null;
                 return secondary_err;
             };
+        } else if (err == error.CompactionBlockedByHook and
+            !stop_state.terminal_materializing and
+            finalization.state == .open)
+        {
+            runtime_finalization.finishFailureKeepingPrompt(
+                deps,
+                finalization,
+                arena,
+                job,
+                within_turn_suffix.items,
+                &summary_accumulator,
+                &finish_trace,
+                &stop_state.terminal_materializing,
+                "error",
+            ) catch |secondary_err| {
+                if (deps.compaction_failure) |out| out.* = null;
+                return secondary_err;
+            };
         } else if (!stop_state.terminal_materializing and
             finalization.state == .open)
         {
@@ -9626,7 +9669,7 @@ fn processQueuedPromptLoop(
                         try overlay_arena.print("{s}{s}", .{ sentence, custom_effort_hint })
                     else
                         sentence;
-                    try push(deps.ctx, notice);
+                    try push(deps.ctx, "effort", notice);
                 }
             }
             // Fast drops silently when the catalog cannot confirm support.
@@ -9828,7 +9871,7 @@ fn processQueuedPromptLoop(
                     var turn_model_calls: TurnModelCalls = .{ .deps = deps, .finalization = finalization };
                     var summary_model: runtime_text_completion.CompactorCaller = .{
                         .observer = deps.observer,
-                        .model_calls = turn_model_calls.sink(job.provider.label()),
+                        .model_calls = turn_model_calls.sink(&job.provider),
                         .stream_provider = deps.agent_stream_provider,
                         .cooperative_transport_pulse = deps.cooperative_transport_pulse,
                         .provider = job.provider,
@@ -9857,6 +9900,18 @@ fn processQueuedPromptLoop(
                         deps.pushHookNotice(.warning, notice) catch |err| {
                             debug_trace.logf("hooks", "compaction block notice dropped: {s}", .{@errorName(err)});
                         };
+                        // Without the new summary the request sends kept
+                        // reasoning the model refuses after fx's old one, and
+                        // no reasoning is dropped to get around that: the
+                        // turn ends before anything is sent.
+                        if (refold_kept) |model| {
+                            debug_trace.logf("context_compaction", "turn stopped before its first request: a PreCompact hook blocked the summary that kept turns need model={s}", .{model});
+                            const reason = try arena.print("This session needs a new summary before {s} can continue; a PreCompact hook blocked it.", .{model});
+                            deps.pushWarningNotice(reason) catch |err| {
+                                debug_trace.logf("hooks", "blocked summary notice dropped: {s}", .{@errorName(err)});
+                            };
+                            return error.CompactionBlockedByHook;
+                        }
                     }
                     const compaction_started_ms = io_mod.milliTimestamp();
                     // A blocked compaction takes the path a null result takes: no summary, then the turn goes on, or fails when the overflow needed it.
@@ -10371,7 +10426,7 @@ fn processQueuedPromptLoop(
                 return err;
             };
             stream_result_set = true;
-            noteSettledCall(deps, finalization, &held_live_call, stream_ctx.raw_text.items.len > 0, settledCallRecord(job.provider.label(), gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt));
+            noteSettledCall(deps, finalization, &held_live_call, stream_ctx.raw_text.items.len > 0, settledCallRecord(&job.provider, gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt));
             const first_failure = streamFailure(stream_result);
             const renews_on_replay = first_failure != null and first_failure.?.renews_credential_on_replay;
             const auth_replay = auth_transition.decideAuthReplay(.{
@@ -10405,7 +10460,7 @@ fn processQueuedPromptLoop(
                     request_started_ms = replay_wait_started_ms;
                     var replay_hooks = modelRequestHooks(&user_hooks, job.permission_mode, deps);
                     stream_result = try streamMainCompletion(deps, arena, model_request, if (replay_hooks) |*turn_hooks| turn_hooks else null);
-                    noteSettledCall(deps, finalization, &held_live_call, stream_ctx.raw_text.items.len > 0, settledCallRecord(job.provider.label(), gateway_model, replay_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt));
+                    noteSettledCall(deps, finalization, &held_live_call, stream_ctx.raw_text.items.len > 0, settledCallRecord(&job.provider, gateway_model, replay_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt));
                     debug_trace.eventf(
                         "auth",
                         "authenticated_request_replayed",
@@ -14342,7 +14397,7 @@ fn processQueuedPromptLoop(
                 // A wait has no result to name whom it waited for, so the turn
                 // keeps the names its row showed (D102).
                 const cancelled_wait: ?types.CancelledWaitPresentation = if (!execution_is_command and
-                    try tooling_presentation.subagentRoster(arena, identity_call) == .working)
+                    try tooling_presentation.subagentRoster(identity_call) == .working)
                     .{ .waited_for = tool_display_target }
                 else
                     null;

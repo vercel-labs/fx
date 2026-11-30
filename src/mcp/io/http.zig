@@ -32,7 +32,12 @@ pub const Options = struct {
     /// sat idle without either end hearing of it, and a request sent on it
     /// would wait out its timeout.
     max_idle_ms: u32 = 60_000,
+    /// Loads the client's trusted roots before a TLS request, supplied by
+    /// the host. Null uses std's system store alone.
+    prepare_tls: ?PrepareTls = null,
 };
+
+pub const PrepareTls = *const fn (*std.http.Client, std.Uri) anyerror!void;
 
 pub const Method = enum { post, get, delete };
 
@@ -154,6 +159,9 @@ pub const Client = struct {
     /// When a request last started or ended, in the awake clock's
     /// milliseconds; under `used_lock`.
     last_used_ms: i64 = 0,
+    /// Why the last request could not load its trusted roots
+    /// (`Options.prepare_tls`), or null when it loaded them; under `used_lock`.
+    roots_error: ?anyerror = null,
     used_lock: Io.Mutex = .init,
 
     /// `options.url` must outlive the client.
@@ -507,6 +515,15 @@ pub const Client = struct {
     /// connection it failed on is closed, where `std.http` would keep it for
     /// the next request to fail on too. Null when it couldn't go out.
     fn openSent(c: *Client, method: Method, uri: std.Uri, options: std.http.Client.RequestOptions, body: ?[]u8) Io.Cancelable!?std.http.Client.Request {
+        // Before any kept connection is taken, so a failure leaves none to release.
+        if (c.options.prepare_tls) |prepare| {
+            prepare(&c.http, uri) catch |err| {
+                if (err == error.Canceled) return error.Canceled;
+                c.setRootsError(err);
+                return null;
+            };
+            c.setRootsError(null);
+        }
         var fresh = false;
         while (true) {
             var with = options;
@@ -567,6 +584,20 @@ pub const Client = struct {
         var host: [Io.net.HostName.max_len]u8 = undefined;
         const to = criteriaOf(uri, &host) orelse return null;
         return try c.http.connectTcp(to.host, to.port, to.protocol);
+    }
+
+    /// Why the last request never went out because its trusted roots did not
+    /// load, or null when they loaded. The host shows it as the server's reason.
+    pub fn rootsError(c: *Client) ?anyerror {
+        c.used_lock.lockUncancelable(c.io);
+        defer c.used_lock.unlock(c.io);
+        return c.roots_error;
+    }
+
+    fn setRootsError(c: *Client, err: ?anyerror) void {
+        c.used_lock.lockUncancelable(c.io);
+        defer c.used_lock.unlock(c.io);
+        c.roots_error = err;
     }
 
     /// Notes that a request starts or ends now, and returns how long none
@@ -748,7 +779,10 @@ fn closedByServer(kept: *std.http.Client.Connection) bool {
 /// `[` and anything but a port follows the `]` (`elicitation_url`'s rule):
 /// `std.Uri.parse` drops that part, so it reads `http://[::1].evil.example/`
 /// as `[::1]`. A request to a URL with no host fails before it connects.
+/// A space or control character is refused: the request line holds the
+/// path as written, so a CR or LF in it would add a header.
 fn parseUrl(url: []const u8) error{InvalidUrl}!std.Uri {
+    if (elicitation_url.hasSpaceOrControl(url)) return error.InvalidUrl;
     var uri = std.Uri.parse(url) catch return error.InvalidUrl;
     if (elicitation_url.bracketedAuthorityIsBad(url)) uri.host = null;
     return uri;
@@ -815,6 +849,27 @@ test "a header that can't go out as it is never does, and the request ends refus
     // A sign-in request is refused too: there, CR LF would abort in `std.http`.
     try c.fetch(4, .post, "http://127.0.0.1:1/token", "x", "text/plain", &.{.{ .name = "X-Team", .value = "a\r\nb" }});
     try testing.expectEqual(@as(u16, 0), (try c.next(10_000)).fetched.status);
+}
+
+test "a request whose trusted roots don't load never goes out, and the client says why until they load" {
+    const Roots = struct {
+        var fail = true;
+        fn prepare(_: *std.http.Client, _: std.Uri) anyerror!void {
+            if (fail) return error.SslCertFileUnusable;
+        }
+    };
+    // Nothing listens on port 1, so a request that does go out breaks.
+    var c: Client = undefined;
+    try c.init(testing.io, testing.allocator, .{ .url = "http://127.0.0.1:1/mcp", .prepare_tls = &Roots.prepare });
+    defer c.deinit();
+    try testing.expectEqual(@as(?anyerror, null), c.rootsError());
+    try c.send(1, .post, "{}", &.{});
+    try testing.expectEqual(Ending.broken, (try c.next(10_000)).ended.how);
+    try testing.expectEqual(@as(?anyerror, error.SslCertFileUnusable), c.rootsError());
+    Roots.fail = false;
+    try c.send(2, .post, "{}", &.{});
+    try testing.expectEqual(Ending.broken, (try c.next(10_000)).ended.how);
+    try testing.expectEqual(@as(?anyerror, null), c.rootsError());
 }
 
 test "a request past the slots waits for one, oldest first, and one cancelled while it waits never goes out" {
@@ -1378,6 +1433,31 @@ test "a kept connection is used again, unless the client sat idle past max_idle_
         try testing.expectEqual(connections, kept.connections.load(.monotonic));
         try testing.expectEqual(@as(u32, 2), kept.requests.load(.monotonic));
     }
+}
+
+test "a URL with a space or control character is refused before it connects, as the server's URL and in a fetch" {
+    var kept: Kept = undefined;
+    try kept.start(.keep);
+    defer kept.stop();
+    var bytes: [0x22]u8 = undefined;
+    for (bytes[0..0x21], 0..) |*byte, b| byte.* = @intCast(b);
+    bytes[0x21] = 0x7f;
+    var c: Client = undefined;
+    try c.init(testing.io, testing.allocator, .{ .url = kept.url });
+    defer c.deinit();
+    for (bytes) |byte| {
+        var url_buffer: [96]u8 = undefined;
+        const url = try std.mem.print(&url_buffer, "{s}{c}X-Injected:1", .{ kept.url, byte });
+        var refused: Client = undefined;
+        try testing.expectError(error.InvalidUrl, refused.init(testing.io, testing.allocator, .{ .url = url }));
+        try testing.expectError(error.InvalidUrl, c.fetch(byte, .post, url, "{}", "application/json", &.{}));
+    }
+    // The server accepts connections in order, so had any of those reached
+    // it, this one would not be its first.
+    try c.send(1, .post, "{}", &.{});
+    try testing.expectEqual(Ending.complete, try endingOf(&c));
+    try testing.expectEqual(@as(u32, 1), kept.connections.load(.monotonic));
+    try testing.expectEqual(@as(u32, 1), kept.requests.load(.monotonic));
 }
 
 /// A server on the IPv6 loopback address, or `error.SkipZigTest` on a host

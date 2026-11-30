@@ -196,10 +196,9 @@ pub const WaitCardKey = union(enum) {
 pub fn waitCardKey(byte: u8, action: ?question_prompt.Action) WaitCardKey {
     if (action) |typed| switch (typed) {
         .cancel => return .cancel,
-        // The decoder reads Ctrl+J (raw and Kitty) as a question's submit,
-        // but only Enter runs the card's choice: Ctrl+J is an edit, so it
-        // passes through to be dropped with the other composer edits.
-        .submit => return if (byte == '\n') .pass_through else .run,
+        // The decoder submits only on Enter; Ctrl+J has no action, so it
+        // passes through below and is dropped with the other composer edits.
+        .submit => return .run,
         .select_ordinal => |index| return .{ .choose = index },
         else => {},
     };
@@ -996,11 +995,15 @@ pub fn Runtime(comptime App: type) type {
         /// closes (`tests/tla/clipboard_read/ClipboardRead.tla`
         /// PickerComposerUntouched). It also waits for a bracketed paste
         /// that is still arriving, which owns the paste buffer the text
-        /// goes through.
+        /// goes through, and for a scrollback handoff: a hidden agent's
+        /// transcript must not be swapped onto the screen its rows still
+        /// own, as `tickChildren` waits (`ClipboardRead.tla`
+        /// NoSwapDuringHandoff).
         pub fn collectClipboardImageFacts(app: *App) !void {
             if (comptime !@hasField(App, "clipboard_read")) return;
             if (paste_rt.composerBorrowedAsQuery(app)) return;
             if (app.input_runtime.paste.owner != .none) return;
+            if (app.shell.sessionScrollbackHandoffPending()) return;
             var finished = app.clipboard_read.take() orelse return;
             defer finished.outcome.deinit(app.alloc);
             const images = image_commands.Commands(App);
@@ -1026,21 +1029,52 @@ pub fn Runtime(comptime App: type) type {
                 std.math.maxInt(usize);
         }
 
+        /// The input state besides the draft that a composer paste resets:
+        /// `openPasteCapture` clears the gestures, the input limit notice,
+        /// a character half typed, and the terminal's escape decoder, and
+        /// the insertion reconciles the picker. All of it belongs to the
+        /// agent on screen, so a paste into a hidden agent's draft runs on
+        /// this scratch state instead, as `DraftComposer` in
+        /// `image_commands.zig` keeps a scratch picker.
+        const HiddenPasteScratch = struct {
+            const EscapeDecoder = @FieldType(@FieldType(App, "terminal_input_runtime"), "terminal_action_decoder");
+
+            picker: picker_state.State = .{},
+            gestures: gesture_state.State = .{},
+            input_limit_rejection: input_limit_rejection.State = .{},
+            text_scalar: text_scalar.State = .{},
+            escape_decoder: EscapeDecoder = .{},
+
+            /// Puts this state in the place of the screen's, or back.
+            fn swap(self: *HiddenPasteScratch, app: *App) void {
+                std.mem.swap(picker_state.State, &app.input_runtime.picker, &self.picker);
+                std.mem.swap(gesture_state.State, &app.input_runtime.gestures, &self.gestures);
+                std.mem.swap(input_limit_rejection.State, &app.input_runtime.input_limit_rejection, &self.input_limit_rejection);
+                std.mem.swap(text_scalar.State, &app.input_runtime.text_scalar, &self.text_scalar);
+                std.mem.swap(EscapeDecoder, &app.terminal_input_runtime.terminal_action_decoder, &self.escape_decoder);
+            }
+        };
+
         /// Ctrl+V's read found no image: pastes the clipboard text where the
         /// agent in context keeps its draft. A hidden agent's stashed draft
         /// takes the composer's place for the paste, as an agent switch
-        /// moves it, so the text lands by the same paste rules.
+        /// moves it, so the text lands by the same paste rules, and the
+        /// rest of the state the paste touches is scratch.
         fn pasteClipboardTextInto(app: *App, draft: ?*composer_stash.State) !void {
             const agent = agents.screenAgentOf(app);
             const max_input_len = composerByteLimit();
             const hidden = draft orelse return pasteClipboardTextOrNotice(app, agent, max_input_len);
 
             const skill_menu_was_open = if (comptime @hasField(App, "skills")) app.skills.menu.active else false;
+            var scratch: HiddenPasteScratch = .{};
+            scratch.swap(app);
             var shown = composer_stash.State.capture(app.input_runtime.composerStashView());
             hidden.restore(app.alloc, app.input_runtime.composerStashView());
             defer {
                 hidden.* = composer_stash.State.capture(app.input_runtime.composerStashView());
                 shown.restore(app.alloc, app.input_runtime.composerStashView());
+                scratch.swap(app);
+                scratch.picker.deinit(app.alloc);
                 // A `$name` pasted into a hidden draft opens no skill menu over the composer on screen.
                 if (comptime @hasField(App, "skills")) {
                     if (!skill_menu_was_open and app.skills.menu.active) app.skills.closeMenu();
@@ -1159,6 +1193,13 @@ pub fn Runtime(comptime App: type) type {
                 .remapped_byte, .paste_start, .paste_end, .ignore, .escape => {},
                 else => _ = disarmEscapeInterrupt(app, "semantic_action"),
             }
+            // A key such as an arrow, Home, or Ctrl+T ends an armed double-Esc
+            // clear too, as a typed key does, so Esc, Left, Esc keeps the
+            // draft. Mouse reports are not keys.
+            switch (resolved) {
+                .remapped_byte, .paste_start, .paste_end, .ignore, .escape, .mouse_wheel, .mouse_pointer => {},
+                else => if (disarmEscapeClear(app)) app.shell.render_requests.request(.footer),
+            }
 
             if (resolved == .escape) {
                 if (try full_transcript_rt.routeAction(app, agents.screenAgentOf(app), resolved)) {
@@ -1176,10 +1217,11 @@ pub fn Runtime(comptime App: type) type {
             }
 
             if (try full_transcript_rt.routeAction(app, agents.screenAgentOf(app), resolved)) {
-                // A Kitty Ctrl+C arrives as its byte, which the transcript
-                // takes as its own key.
+                // A Kitty Ctrl+C or Ctrl+L arrives as its byte, which the
+                // transcript takes as its own key. Either ends an armed exit,
+                // as the raw byte does.
                 switch (resolved) {
-                    .remapped_byte => |byte| endArmedExitOnCtrlC(app, byte),
+                    .remapped_byte => |byte| if (byte == 3) endArmedExitOnCtrlC(app, byte) else disarmCtrlCExit(app, "raw_input"),
                     else => {},
                 }
                 return .done;
@@ -2046,7 +2088,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
             if (exitUsageMenuIfActive(app)) return;
-            if (agent.stream.active and draftHasState(app, agent)) {
+            if (agent.stream.active and composerShowsDraft(app, agent)) {
                 clearDraftState(app, agent, "ctrl_c");
                 app.shell.render_requests.request(.footer);
                 return;
@@ -2077,11 +2119,23 @@ pub fn Runtime(comptime App: type) type {
                 if (App.cancelPendingSubmission(app, agent)) return;
             }
 
-            if (draftHasState(app, agent)) clearDraftState(app, agent, "ctrl_c");
+            if (composerShowsDraft(app, agent)) clearDraftState(app, agent, "ctrl_c");
             app.shell.render_requests.request(.footer);
         }
 
+        /// True when the composer holds input or attached images, including a
+        /// draft that history browsing set aside behind it, which Down brings
+        /// back. A session switch or a bound command refuses over it, and
+        /// double Esc clears it.
         fn draftHasState(app: *App, agent: *AppAgent) bool {
+            return app.input_runtime.composerHoldsInput() or
+                agent.pending_images.items.len > 0;
+        }
+
+        /// Only the draft the composer shows. Ctrl+C also stops a turn and
+        /// arms exit, so over an empty composer it does that and leaves a
+        /// draft that history browsing set aside for Down.
+        fn composerShowsDraft(app: *App, agent: *AppAgent) bool {
             return app.input_runtime.edit_state.input.items.len > 0 or
                 app.input_runtime.entities.pasted_blocks.items.len > 0 or
                 agent.pending_images.items.len > 0;
@@ -2098,14 +2152,19 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn clearDraftState(app: *App, agent: *AppAgent, reason: []const u8) void {
+            // Clearing also ends history browsing, which drops the draft it set aside.
+            const browsed = app.input_runtime.composer_history.draftView();
             debug_trace.logf(
                 "input",
-                "draft cleared reason={s} input_bytes={d} pasted_blocks={d} images={d}",
+                "draft cleared reason={s} input_bytes={d} pasted_blocks={d} images={d} browsed_draft_bytes={d} browsed_pasted_blocks={d} browsed_images={d}",
                 .{
                     reason,
                     app.input_runtime.edit_state.input.items.len,
                     app.input_runtime.entities.pasted_blocks.items.len,
                     agent.pending_images.items.len,
+                    if (browsed) |draft| draft.text.len else 0,
+                    if (browsed) |draft| draft.pasted_blocks.len else 0,
+                    if (browsed) |draft| draft.images.len else 0,
                 },
             );
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
@@ -2928,7 +2987,7 @@ pub fn Runtime(comptime App: type) type {
             return dismissAuthPickerForComposerEdit(app, agent) or fork_menu_closed;
         }
 
-        fn dismissActiveMenusThenRedraw(app: *App, agent: *AppAgent) void {
+        pub fn dismissActiveMenusThenRedraw(app: *App, agent: *AppAgent) void {
             if (dismissActiveMenusForComposerEdit(app, agent)) {
                 app.shell.render_requests.request(.footer);
             }
@@ -3881,10 +3940,20 @@ pub fn Runtime(comptime App: type) type {
             if (!agent.session_persistence.session_picker.active) return false;
             // Esc while a row opens drops that open; the picker stays.
             if (app_session_runtime.Runtime(App).cancelSessionPickerOpen(app, agent)) return true;
+            closeSessionMenu(app, agent);
+            return true;
+        }
+
+        /// Closes the session picker and drops the open its row runs, as two
+        /// Esc presses do. The agents list closes it before it opens: the
+        /// list may show another instance, and a hidden one is never
+        /// polled (`tests/tla/session_picker/SessionOpen.tla` SwitchAway).
+        pub fn closeSessionMenu(app: *App, agent: *AppAgent) void {
+            if (comptime !agents.hasAgentField(App, "session_persistence")) return;
+            if (!agent.session_persistence.session_picker.active) return;
             app_session_runtime.Runtime(App).cancelSessionPickerToComposer(app, agent);
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
             paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
-            return true;
         }
 
         fn cancelForkMenu(app: *App, agent: *AppAgent) bool {
@@ -3925,9 +3994,8 @@ test "wait card: digits choose, Enter runs, Esc and Ctrl+C cancel, Ctrl+V is ign
         else => return error.TestUnexpectedResult,
     }
     try std.testing.expectEqual(std.meta.Tag(Key).run, std.meta.activeTag(waitCardKey('\r', question.submit)));
-    // The decoder reads Ctrl+J (raw and Kitty) as a question's submit too, but
-    // only Enter runs the card's choice; Ctrl+J goes where every other edit goes.
-    try std.testing.expectEqual(std.meta.Tag(Key).pass_through, std.meta.activeTag(waitCardKey('\n', question.submit)));
+    // Ctrl+J has no question action, so it goes where every other edit goes.
+    try std.testing.expectEqual(std.meta.Tag(Key).pass_through, std.meta.activeTag(waitCardKey('\n', null)));
     // Ctrl+C is `.cancel` for the card exactly as it is for a question prompt
     // and the out-of-credits picker: the decoder maps byte 3 to it
     // (`src/ui/input/runtime.zig:141`), so the card changes no meaning.
@@ -9714,7 +9782,7 @@ test "Ctrl+C that a question or approval prompt takes ends an exit armed before 
     }
 }
 
-const ArmedExitSurface = enum { sign_in_code, transcript_raw, transcript_kitty };
+const ArmedExitSurface = enum { sign_in_code, transcript_raw, transcript_kitty, transcript_kitty_redraw };
 
 /// Opens `surface`, arms the Ctrl+C exit as if the hint showed when the surface
 /// opened, and sends Ctrl+C. The surface takes the key, so the exit must end.
@@ -9734,12 +9802,14 @@ fn expectSurfaceCtrlCEndsArmedExit(surface: ArmedExitSurface) !void {
             try enterPendingDecodedTestSignIn(&app, alloc);
             try std.testing.expect(app.auth.toggleSignInCodeEntry());
         },
-        .transcript_raw, .transcript_kitty => activateFullTranscriptForRoutingTest(&app),
+        .transcript_raw, .transcript_kitty, .transcript_kitty_redraw => activateFullTranscriptForRoutingTest(&app),
     }
     armCtrlCExitForTest(&app.input_runtime, io_mod.milliTimestamp());
 
     switch (surface) {
         .transcript_kitty => try feedRoutingBytes(&app, "\x1b[99;5u"),
+        // A Kitty Ctrl+L, which the transcript takes to redraw.
+        .transcript_kitty_redraw => try feedRoutingBytes(&app, "\x1b[108;5u"),
         else => try feedRoutingBytes(&app, "\x03"),
     }
     try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
@@ -9756,6 +9826,27 @@ test "Ctrl+C that the full transcript takes ends an armed exit" {
 
 test "a Kitty Ctrl+C that the full transcript takes ends an armed exit" {
     try expectSurfaceCtrlCEndsArmedExit(.transcript_kitty);
+}
+
+test "a Kitty Ctrl+L that the full transcript takes ends an armed exit" {
+    try expectSurfaceCtrlCEndsArmedExit(.transcript_kitty_redraw);
+}
+
+test "an arrow, Home, or End between two Esc presses ends the double-Esc clear, so the draft stays" {
+    const alloc = std.testing.allocator;
+    const esc = "\x1b[27u";
+    for ([_][]const u8{ "\x1b[D", "\x1b[C", "\x1b[H", "\x1b[F" }) |key| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try app.input_runtime.edit_state.input.appendSlice(alloc, "draft");
+
+        try feedRoutingBytes(&app, esc);
+        try std.testing.expect(app.input_runtime.gestures.escapeClearArmed());
+        try feedRoutingBytes(&app, key);
+        try std.testing.expect(!app.input_runtime.gestures.escapeClearArmed());
+        try feedRoutingBytes(&app, esc);
+        try std.testing.expectEqualStrings("draft", app.input_runtime.edit_state.input.items);
+    }
 }
 
 test "an Alt chord that fx ignores ends an armed double-Esc clear or interrupt" {
@@ -9789,6 +9880,42 @@ test "an Alt chord that fx ignores ends an armed double-Esc clear or interrupt" 
         try feedRoutingBytes(&app, esc);
         try std.testing.expect(!app.agent().worker.cancel_requested);
         try std.testing.expect(app.agent().stream.active);
+    }
+
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+
+        try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+        try std.testing.expect(app.input_runtime.gestures.ctrlCExitArmed());
+        try feedRoutingBytes(&app, alt_j);
+        try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
+        try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 150);
+        try std.testing.expect(!app.should_exit);
+    }
+}
+
+test "a Kitty Esc release names no key, so it keeps an armed double-Esc clear or interrupt" {
+    const alloc = std.testing.allocator;
+    const esc = "\x1b[27u";
+    const esc_release = "\x1b[27;1:3u";
+
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try app.input_runtime.edit_state.input.appendSlice(alloc, "draft");
+        try feedRoutingBytes(&app, esc);
+        try feedRoutingBytes(&app, esc_release);
+        try std.testing.expect(app.input_runtime.gestures.escapeClearArmed());
+    }
+
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.agent().stream.active = true;
+        try feedRoutingBytes(&app, esc);
+        try feedRoutingBytes(&app, esc_release);
+        try std.testing.expect(app.input_runtime.gestures.escapeInterruptArmed());
     }
 }
 
@@ -11571,7 +11698,7 @@ fn noClipboardImage(_: ?*anyopaque, _: std.mem.Allocator, _: image_attachments.C
     return error.NoClipboardImage;
 }
 
-/// Counts each export on the worker thread. Read the count only after
+/// Counts each export on the read's task. Read the count only after
 /// `waitClipboardReadDone`, which takes the read's mutex.
 fn countClipboardRead(ctx: ?*anyopaque, _: std.mem.Allocator, _: image_attachments.CaptureBudget) anyerror!image_attachments.ClipboardImageAttachment {
     const reads: *usize = @ptrCast(@alignCast(ctx.?));
@@ -11594,6 +11721,14 @@ fn waitClipboardReadDone(read: *clipboard_read.Runtime) !void {
         if (waited_ms > 10_000) return error.TestTimedOut;
         io_mod.sleep(std.time.ns_per_ms);
     }
+}
+
+/// Whether `read` has a read running or finished. Its task writes the
+/// phase under the read's mutex, so the phase is read under it too.
+fn clipboardReadStarted(read: *clipboard_read.Runtime) bool {
+    read.mutex.lockUncancelable(std.testing.io);
+    defer read.mutex.unlock(std.testing.io);
+    return read.phase != .idle;
 }
 
 test "a clipboard read that finishes while the model catalog borrows the composer waits until it closes" {
@@ -11643,7 +11778,7 @@ test "a clipboard read whose agent closed is dropped without touching the compos
 }
 
 /// Hands back a PNG in a temp folder, as osascript leaves one, and counts
-/// each export on the worker thread like `countClipboardRead`.
+/// each export on the read's task like `countClipboardRead`.
 fn loadClipboardPng(ctx: ?*anyopaque, alloc: std.mem.Allocator, _: image_attachments.CaptureBudget) anyerror!image_attachments.ClipboardImageAttachment {
     const reads: *usize = @ptrCast(@alignCast(ctx.?));
     reads.* += 1;
@@ -11746,6 +11881,35 @@ test "app_input_runtime ctrl+v whose agent is hidden pastes the clipboard text i
     control.skills.items = @constCast(&skills);
     try input_paste_runtime.PasteEditRuntime(RoutingFakeApp).insertClipboardText(&control, (&control).agent(), "words $review ", 4096);
     try std.testing.expect(control.skills.menu.active);
+}
+
+test "app_input_runtime ctrl+v text pasted into a hidden agent's draft leaves the screen's gestures, limit notice, picker, typed scalar, and escape decoder alone" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try app.input_runtime.textReplacementState().replace(alloc, "/he");
+    // The agent on screen is in the middle of things: Ctrl+C pressed once
+    // to exit, a limit notice shown once, a slash row picked, half of a
+    // typed character, and a key the terminal is still sending.
+    app.input_runtime.gestures.ctrl_c_exit_armed_ms = 1_000;
+    app.input_runtime.input_limit_rejection = .{ .owner = .composer };
+    app.input_runtime.picker.slash_completion_index = 2;
+    app.input_runtime.text_scalar = .{ .owner = .composer, .bytes = .{ 0xe2, 0, 0, 0 }, .len = 1, .expected_len = 3 };
+    app.terminal_input_runtime.terminal_action_decoder.stage = 1;
+    app.clipboard_text = "pasted";
+
+    var stash: composer_stash.State = .{};
+    defer stash.deinit(alloc);
+    var finished: clipboard_read.Finished = .{ .requester = (&app).agent(), .on_no_image = .paste_text, .outcome = .no_image };
+    try Runtime(RoutingFakeApp).finishClipboardIn(&finished, &app, &stash);
+
+    try std.testing.expectEqualStrings("pasted", stash.edit.input.items);
+    try std.testing.expectEqual(@as(?i64, 1_000), app.input_runtime.gestures.ctrl_c_exit_armed_ms);
+    try std.testing.expectEqual(@as(?text_scalar.Owner, .composer), app.input_runtime.input_limit_rejection.owner);
+    try std.testing.expectEqual(@as(usize, 2), app.input_runtime.picker.slash_completion_index);
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.text_scalar.len);
+    try std.testing.expect(app.terminal_input_runtime.hasPendingTerminalAction());
+    try std.testing.expectEqualStrings("/he", app.input_runtime.edit_state.input.items);
 }
 
 test "app_input_runtime image attach is skipped while ctrl+p inline stages borrow the composer" {
@@ -11913,7 +12077,8 @@ test "app_input_runtime decoded history recall disarms pending Ctrl-C exit" {
 
     try std.testing.expectEqualStrings("history sentinel", app.input_runtime.edit_state.input.items);
     try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
-    try std.testing.expect(app.input_runtime.gestures.escapeClearArmed());
+    // Up is a key like any other, so it ends the armed double-Esc clear too.
+    try std.testing.expect(!app.input_runtime.gestures.escapeClearArmed());
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
     try std.testing.expect(!app.should_exit);
 
@@ -12014,6 +12179,14 @@ test "app_input_runtime modal-only controls do not reach the composer" {
         .{ .kind = .question, .bytes = "\x1b[107;5u" },
         .{ .kind = .approval, .bytes = "\x0b" },
         .{ .kind = .approval, .bytes = "\x1b[107;5u" },
+        // Ctrl+J raw, in the Kitty protocol, and as modifyOtherKeys sends it:
+        // it is no Enter, so it answers neither prompt.
+        .{ .kind = .question, .bytes = "\x0a" },
+        .{ .kind = .question, .bytes = "\x1b[106;5u" },
+        .{ .kind = .question, .bytes = "\x1b[27;5;106~" },
+        .{ .kind = .approval, .bytes = "\x0a" },
+        .{ .kind = .approval, .bytes = "\x1b[106;5u" },
+        .{ .kind = .approval, .bytes = "\x1b[27;5;106~" },
     };
 
     for ([_]bool{ false, true }) |stacked_subagent| {
@@ -12095,10 +12268,18 @@ const RoutingDraftKind = enum {
     text,
     paste,
     image,
+    /// Up recalled history over the typed draft and Ctrl+U cleared the
+    /// recalled text, so the draft waits behind an empty composer for Down.
+    browsed,
 };
 
 fn seedRoutingDraftForGuard(app: *RoutingFakeApp, kind: RoutingDraftKind) !void {
     switch (kind) {
+        .browsed => {
+            try primeComposerHistoryForTest(RoutingFakeApp, app, "guarded draft");
+            try feedRoutingBytes(app, "\x15");
+            try expectRoutingDraftForGuard(app, .browsed);
+        },
         .text => try app.input_runtime.textReplacementState().replace(app.alloc, "guarded draft"),
         .paste => try app.input_runtime.entities.pasted_blocks.append(app.alloc, .{
             .id = 1,
@@ -12115,6 +12296,11 @@ fn seedRoutingDraftForGuard(app: *RoutingFakeApp, kind: RoutingDraftKind) !void 
 
 fn expectRoutingDraftForGuard(app: *const RoutingFakeApp, kind: RoutingDraftKind) !void {
     switch (kind) {
+        .browsed => {
+            try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.input.items.len);
+            try std.testing.expectEqual(@as(?usize, 0), app.input_runtime.composer_history.activeIndex());
+            try std.testing.expectEqualStrings("guarded draft", app.input_runtime.composer_history.draftText().?);
+        },
         .text => try std.testing.expectEqualStrings("guarded draft", app.input_runtime.edit_state.input.items),
         .paste => {
             try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.input.items.len);
@@ -12169,9 +12355,9 @@ test "app_input_runtime ctrl+l does not invoke the clear command" {
     }
 }
 
-test "app_input_runtime cmd+r refuses to open sessions over text paste and image drafts" {
+test "app_input_runtime cmd+r refuses to open sessions over text paste image and browsed drafts" {
     const alloc = std.testing.allocator;
-    const draft_kinds = [_]RoutingDraftKind{ .text, .paste, .image };
+    const draft_kinds = [_]RoutingDraftKind{ .text, .paste, .image, .browsed };
 
     for (draft_kinds) |kind| {
         var app = try RoutingFakeApp.init(alloc);
@@ -12189,6 +12375,110 @@ test "app_input_runtime cmd+r refuses to open sessions over text paste and image
             "submit or clear the draft before switching sessions",
             app.notice_body.items,
         );
+    }
+}
+
+test "app_input_runtime a bound preview command refuses over text paste image and browsed drafts" {
+    const alloc = std.testing.allocator;
+    const draft_kinds = [_]RoutingDraftKind{ .text, .paste, .image, .browsed };
+
+    for (draft_kinds) |kind| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        defer app.clearPendingImages(app.agent());
+        try seedRoutingDraftForGuard(&app, kind);
+
+        try Runtime(RoutingFakeApp).runBoundCommand(&app, app.agent(), "/model provider/target-model");
+
+        try expectRoutingDraftForGuard(&app, kind);
+        try std.testing.expect(app.last_command == null);
+        try std.testing.expectEqualStrings("shortcut", app.notice_topic.items);
+        try std.testing.expectEqualStrings(
+            "clear the draft to use this shortcut's command; nothing changed",
+            app.notice_body.items,
+        );
+    }
+}
+
+test "app_input_runtime double Esc clears a draft history browsing set aside" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try seedRoutingDraftForGuard(&app, .browsed);
+
+    try feedRoutingBytes(&app, "\x1b[27u");
+    try std.testing.expect(app.input_runtime.gestures.escapeClearArmed());
+    try expectRoutingDraftForGuard(&app, .browsed);
+
+    try feedRoutingBytes(&app, "\x1b[27u");
+    try std.testing.expect(!app.input_runtime.gestures.escapeClearArmed());
+    try std.testing.expectEqual(@as(?usize, null), app.input_runtime.composer_history.activeIndex());
+    try std.testing.expect(app.input_runtime.composer_history.draftView() == null);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+}
+
+test "app_input_runtime double Esc traces the size and pasted blocks of the browsed draft it drops" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "browsed-clear.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try app.input_runtime.composer_history.installTextEntries(alloc, &.{"history entry"});
+    try app.input_runtime.textReplacementState().replace(alloc, "guarded draft");
+    try app.input_runtime.entities.pasted_blocks.append(alloc, .{
+        .id = 1,
+        .text = try alloc.dupe(u8, "secret pasted text"),
+        .line_count = 1,
+        .span = .{ .raw_start = 0, .raw_end = 7 },
+    });
+    try input_completion_runtime.CompletionRuntime(RoutingFakeApp).navigatePromptHistory(&app, app.agent(), -1);
+    try feedRoutingBytes(&app, "\x15");
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.input.items.len);
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.composer_history.draftView().?.pasted_blocks.len);
+
+    try feedRoutingBytes(&app, "\x1b[27u");
+    try feedRoutingBytes(&app, "\x1b[27u");
+    try std.testing.expect(app.input_runtime.composer_history.draftView() == null);
+    debug_trace.shutdown();
+
+    const trace = try readTraceFileForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(
+        u8,
+        trace,
+        "draft cleared reason=double_escape input_bytes=0 pasted_blocks=0 images=0 browsed_draft_bytes=13 browsed_pasted_blocks=1 browsed_images=0",
+    ) != null);
+    try std.testing.expect(std.mem.find(u8, trace, "secret pasted text") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "guarded draft") == null);
+}
+
+test "app_input_runtime Ctrl+C over an empty composer leaves a draft history browsing set aside for Down" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |stream_active| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try seedRoutingDraftForGuard(&app, .browsed);
+        app.agent().stream.active = stream_active;
+
+        try feedRoutingBytes(&app, "\x03");
+
+        // Ctrl+C acts on the screen: it stops the turn or arms exit.
+        try std.testing.expectEqual(stream_active, app.agent().worker.cancel_requested);
+        try std.testing.expect(app.input_runtime.gestures.ctrlCExitArmed());
+        try std.testing.expect(!app.should_exit);
+        try expectRoutingDraftForGuard(&app, .browsed);
+
+        try Runtime(RoutingFakeApp).routeComposerShortcutAction(&app, app.agent(), .history_next, 4096);
+        try std.testing.expectEqualStrings("guarded draft", app.input_runtime.edit_state.input.items);
     }
 }
 
@@ -13022,7 +13312,7 @@ test "app_input_runtime ctrl+v pastes clipboard text when the clipboard has no i
     try Runtime(RoutingFakeApp).handleByte(&app, 22, 4096, 100);
     // The image read runs off the loop and starts silently: no text yet, no
     // "reading clipboard" line, and no "no image" notice ever.
-    try std.testing.expect(app.clipboard_read.phase != .idle);
+    try std.testing.expect(clipboardReadStarted(&app.clipboard_read));
     try std.testing.expectEqual(notices_before, app.notice_write_count);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 0), app.clipboard_text_reads);

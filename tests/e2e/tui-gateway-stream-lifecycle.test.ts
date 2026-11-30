@@ -51,6 +51,7 @@ import {
   type FakeGatewayOptions,
   type FakeGatewayResponse,
   tmuxAvailable,
+  turnSettled,
 } from "./tmux-helpers";
 import { childLines, childWork, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
 import { expectPermissionModeContext } from "./permission-mode-context";
@@ -10924,7 +10925,7 @@ test.skipIf(!tmuxAvailable())("a message submitted while a turn runs stays visib
   writeFileSync(gate2, "");
 
   await session.waitForPane(
-    (pane) => pane.includes("TURN_4_VISIBLE_DONE") && hasEmptyComposer(pane) && !pane.includes("Thinking (") && !pane.includes("Generating ("),
+    (pane) => pane.includes("TURN_4_VISIBLE_DONE") && hasEmptyComposer(pane) && turnSettled(pane),
     TIMEOUT,
   );
   expect(seenBeforeGate2).toBe(true);

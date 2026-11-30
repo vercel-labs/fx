@@ -361,6 +361,41 @@ pub fn finishExecutionOnlyFailureIfNeeded(
     );
     if (execution.isEmpty()) return false;
 
+    try finishFailedTurn(deps, finalization, job, execution, summary, finish_trace, terminal_materializing, trace_outcome);
+    return true;
+}
+
+/// A turn that a hook stopped before its first request is saved as a failed
+/// turn with its prompt even when it did nothing else, so each stopped turn
+/// keeps its prompt, not only one that happened to hold a turn note.
+pub fn finishFailureKeepingPrompt(
+    deps: *const AgentRuntimeDeps,
+    finalization: *TurnFinalizationGuard,
+    arena: Allocator,
+    job: QueuedPrompt,
+    current_turn_messages: []const ChatMessage,
+    summary: *TurnSummaryAccumulator,
+    finish_trace: *PromptFinishTrace,
+    terminal_materializing: *bool,
+    trace_outcome: []const u8,
+) !void {
+    const execution = try execution_memory.buildExecutionMemory(
+        arena,
+        current_turn_messages,
+    );
+    try finishFailedTurn(deps, finalization, job, execution, summary, finish_trace, terminal_materializing, trace_outcome);
+}
+
+fn finishFailedTurn(
+    deps: *const AgentRuntimeDeps,
+    finalization: *TurnFinalizationGuard,
+    job: QueuedPrompt,
+    execution: types.ExecutionMemory,
+    summary: *TurnSummaryAccumulator,
+    finish_trace: *PromptFinishTrace,
+    terminal_materializing: *bool,
+    trace_outcome: []const u8,
+) !void {
     terminal_materializing.* = true;
     try finishAssistantTerminalWithExecution(
         deps,
@@ -376,7 +411,6 @@ pub fn finishExecutionOnlyFailureIfNeeded(
         null,
         null,
     );
-    return true;
 }
 
 pub fn finalizeRetainedCandidateFailure(
