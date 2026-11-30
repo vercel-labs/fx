@@ -287,3 +287,160 @@ test "paragraphCut leaves about the budget after the cut, at a paragraph start" 
     // A cut inside an earlier part, as a cursor's `part` makes.
     try std.testing.expectEqual(@as(usize, 6), paragraphCut(text, 12, 6));
 }
+
+/// A message as a client shows it: its kind and its text.
+const Shown = struct { kind: []const u8, text: []const u8 };
+
+/// The messages a client shows for `updates`, with the chunks of one message
+/// joined, so neither the random message ids nor a reply cut across two pages
+/// count.
+fn shownMessages(arena: Allocator, updates: []const []const u8) ![]const Shown {
+    var shown: std.ArrayList(Shown) = .empty;
+    for (updates) |params| {
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, params, .{});
+        const update = (value.object.get("update") orelse return error.TestUnexpectedUpdate).object;
+        const kind = (update.get("sessionUpdate") orelse return error.TestUnexpectedUpdate).string;
+        const text = if (update.get("content")) |content| (content.object.get("text") orelse return error.TestUnexpectedUpdate).string else "";
+        if (shown.items.len > 0 and std.mem.eql(u8, shown.items[shown.items.len - 1].kind, kind)) {
+            const last = &shown.items[shown.items.len - 1];
+            last.text = try std.mem.concat(arena, u8, &.{ last.text, text });
+        } else try shown.append(arena, .{ .kind = kind, .text = text });
+    }
+    return shown.items;
+}
+
+fn expectShown(want: []const Shown, got: []const Shown) !void {
+    try std.testing.expectEqual(want.len, got.len);
+    for (want, got) |w, g| {
+        try std.testing.expectEqualStrings(w.kind, g.kind);
+        try std.testing.expectEqualStrings(w.text, g.text);
+    }
+}
+
+test "paging to the top at small budgets shows what a whole load shows, each turn once, and the bottom page stops at the compaction" {
+    const io_mod = @import("../core/shared/io.zig");
+    const session_runtime = @import("../core/session/session.zig");
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var store = try session_adapter.Store.open(alloc, home);
+    defer store.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var model = "m".*;
+    const v2 = try session_adapter.Session.create(alloc, &store, "/w", .acp, .{
+        .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
+        .language = types.ConversationLanguage.default(),
+        .permission_state = .{},
+    });
+    defer v2.close();
+    // Twelve turns of different sizes, whose text is much larger than their log
+    // and update framing. A compaction after the eighth summarizes five and keeps three.
+    const turn_count = 12;
+    const filler: [2048]u8 = @splat('x');
+    for (1..turn_count + 1) |n| {
+        const user = try arena.print("question {d} {s}", .{ n, filler[0 .. 100 + 37 * n] });
+        const reply = try arena.print("answer {d} {s}", .{ n, filler[0 .. 700 + 251 * (n % 4)] });
+        try v2.commitTurn(.{ .assistant = .{ .user = .{ .text = user }, .assistant = reply } }, types.ConversationLanguage.default());
+        if (n == 8) {
+            var summary = "turns one to five".*;
+            try v2.commitCompaction(.{ .summary = &summary, .removed_turn_count = 5, .compaction_count = 1 }, false, .{ .turns = 5 });
+        }
+    }
+
+    var updates_file = try tmp.dir.createFile(io, "updates.jsonl", .{ .read = true });
+    defer updates_file.close(io);
+    var state = server.ServerState{ .alloc = alloc, .cfg = undefined, .writer = .{ .stdout = updates_file } };
+    state.cfg.minimal_kernel = false;
+    state.active_session = .{
+        .session_id = try arena.dupe(u8, v2.id()),
+        .v2 = v2,
+        .model = try arena.dupe(u8, "m"),
+        .mode = "default",
+        .workspace_root = "/w",
+        .api_key = &.{},
+        .agent_step_limit = 1,
+        .max_tool_result_bytes = 1024,
+        .fast_mode = false,
+        .effort = .auto,
+        .first_call_tool_choice = .auto,
+        .permission_mode = .ask,
+        .permission_rules = .{},
+        .session_rt = session_runtime.SessionRuntime.init(10),
+        .cancel_flag = std.atomic.Value(bool).init(false),
+        .pending_prompt_id = null,
+    };
+    const session_id = state.active_session.?.session_id;
+
+    // What a whole load shows, and each turn's update bytes there, by which a page fits turns.
+    const Whole = struct {
+        state: *server.ServerState,
+        arena: Allocator,
+        session_id: []const u8,
+        sources: *runtime_tool_presentation.ReplayedSavedOutputSources,
+        capture: *Capture,
+        largest: usize = 0,
+        total: usize = 0,
+
+        pub fn append(self: *@This(), turn: types.HistoryTurn) !void {
+            const before = bytesOf(self.capture.updates.items);
+            try sessions.sendHistoryTurnAsUpdates(self.state, self.arena, self.session_id, self.sources, turn);
+            const size = bytesOf(self.capture.updates.items) - before;
+            self.largest = @max(self.largest, size);
+            self.total += size;
+        }
+    };
+    var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
+    var whole_capture: Capture = .{ .arena = arena };
+    var whole: Whole = .{ .state = &state, .arena = arena, .session_id = session_id, .sources = &sources, .capture = &whole_capture };
+    state.history_capture = &whole_capture;
+    try v2.visitHistory(arena, &whole);
+    state.history_capture = null;
+    const want = try shownMessages(arena, whole_capture.updates.items);
+    try std.testing.expectEqual(@as(usize, 2 * turn_count), want.len);
+
+    // The bottom page holds the four turns after the compaction, whatever the budget.
+    const bottom = try build(&state, arena, session_id, null, std.math.maxInt(usize));
+    try std.testing.expect(bottom.next != null);
+    try expectShown(want[want.len - 8 ..], try shownMessages(arena, bottom.updates));
+
+    // Budgets from the largest turn's size, so no reply is cut, to the whole
+    // session's: the page edges fall at every turn, on both sides of the compaction.
+    var page_arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer page_arena_state.deinit();
+    // Pages whose turns, by update bytes, are fewer than their scan found, so
+    // the next page must end right after them, not after the scan's oldest turn.
+    var narrower_pages: usize = 0;
+    var budget = whole.largest;
+    while (budget <= whole.total) : (budget += 97) {
+        _ = page_arena_state.reset(.retain_capacity);
+        const page_arena = page_arena_state.allocator();
+        var newest_first: std.ArrayList([]const []const u8) = .empty;
+        var end: ?Cursor = null;
+        while (true) {
+            const page = try build(&state, page_arena, session_id, end, budget);
+            try newest_first.append(page_arena, page.updates);
+            const next = page.next orelse break;
+            if (newest_first.items.len > 2 * turn_count) return error.TestPagingMadeNoProgress;
+            const scan_end: ?LogCursor = if (end) |c| .{ .offset = c.offset, .seq = c.seq } else null;
+            const found = try v2.historyPage(page_arena, scan_end, budget);
+            if (next.offset != found.turns[0].offset) narrower_pages += 1;
+            end = next;
+        }
+        // At the smallest budget the chat crosses at least two older pages.
+        if (budget == whole.largest) try std.testing.expect(newest_first.items.len >= 3);
+        var paged: std.ArrayList([]const u8) = .empty;
+        var index = newest_first.items.len;
+        while (index > 0) {
+            index -= 1;
+            try paged.appendSlice(page_arena, newest_first.items[index]);
+        }
+        try expectShown(want, try shownMessages(page_arena, paged.items));
+    }
+    try std.testing.expect(narrower_pages > 0);
+}
