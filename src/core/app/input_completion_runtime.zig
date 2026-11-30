@@ -1376,8 +1376,66 @@ pub fn CompletionRuntime(comptime App: type) type {
             // The picker borrows the composer as its query box. The person's
             // draft goes back when the pick or the close is done, so a choice
             // made for a subagent never costs them what they typed.
-            if (comptime @hasField(App, "input_runtime")) app.input_runtime.stashModelPickerDraft();
+            if (comptime @hasField(App, "input_runtime")) {
+                closeComposerMenusForPicker(app, "card_model_picker");
+                // A Ctrl+P flow gives its draft back first, so the draft set
+                // aside below is the person's and not the catalog's query. A
+                // card picker already open keeps the draft it set aside.
+                const InputRuntime = @TypeOf(app.input_runtime);
+                if (comptime @hasField(InputRuntime, "model_picker_draft")) {
+                    if (app.input_runtime.model_picker_draft != null) {
+                        debug_trace.logf("input", "model picker closed and its query cleared reason=card_model_picker query_bytes={d}", .{app.input_runtime.edit_state.input.items.len});
+                        _ = app.input_runtime.restoreShortcutModelPickerDraft(app.alloc);
+                    }
+                }
+                app.input_runtime.stashModelPickerDraft();
+            }
             try openCurrentModelPicker(app);
+        }
+
+        /// A model picker or key prompt that a worker or a card opens takes
+        /// the composer, so every menu that holds the composer or the footer
+        /// closes first: one left open would hide it or take Enter, Esc, and
+        /// Ctrl+C ahead of it. `/effort`, `/usage`, and the agent list give
+        /// back the draft they set aside, so their query is never kept as the
+        /// draft. The other menus set nothing aside, so the composer keeps its
+        /// text: a shortcut bound to `/help` or `/status` opens it over the
+        /// person's draft, and a `$` skill list reads its query from the draft.
+        pub fn closeComposerMenusForPicker(app: *App, reason: []const u8) void {
+            const InputRuntime = @TypeOf(app.input_runtime);
+            if (comptime @hasDecl(InputRuntime, "cancelEffortMenu")) _ = app.input_runtime.cancelEffortMenu(app.alloc, reason);
+            if (comptime @hasField(InputRuntime, "usage_menu")) app_commands.Handlers(App).closeUsageMenu(app, reason);
+            if (comptime @hasField(InputRuntime, "help_menu")) app.input_runtime.help_menu.close();
+            if (comptime @hasField(InputRuntime, "settings_menu")) app.input_runtime.settings_menu.close();
+            if (comptime @hasField(InputRuntime, "statusline_menu")) app.input_runtime.statusline_menu.close();
+            if (comptime @hasField(InputRuntime, "info_panel")) app.input_runtime.info_panel.close();
+            if (comptime @hasField(InputRuntime, "workspace_menu")) app.input_runtime.workspace_menu.close();
+            if (comptime @hasField(App, "model_cache")) {
+                if (app.model_cache.menu.active) app.model_cache.closeMenu();
+            }
+            if (comptime @hasDecl(App, "mcpHostMenuKey")) {
+                if (app.mcp.hostMenuActive()) app.mcp.closeHostMenu();
+            }
+            if (comptime @hasField(App, "skills")) {
+                if (app.skills.menu.active) app.skills.closeMenu();
+            }
+            if (comptime agents.hasAgentField(App, "session_persistence")) {
+                // The session picker and `/fork` are the composer's agent's.
+                // A hidden subagent's events run with that subagent as the
+                // screen's owner (`visitScreen`), so `screenAgentOf` would
+                // name it.
+                const composer_agent: *AppAgent = if (comptime @hasField(App, "agent_on_screen"))
+                    (if (app.agent_on_screen) |child| &child.agent else &app.main_agent)
+                else
+                    agents.screenAgentOf(app);
+                if (composer_agent.session_persistence.session_picker.active) {
+                    app_session_runtime.Runtime(App).cancelSessionPickerToComposer(app, composer_agent);
+                }
+                if (composer_agent.session_persistence.fork_menu.active()) {
+                    composer_agent.session_persistence.fork_menu.close(app.alloc);
+                }
+            }
+            if (comptime @hasDecl(App, "openAgentsMenu")) _ = app_agents_runtime.Runtime(App).closeMenu(app);
         }
 
         pub fn openCurrentModelPicker(app: *App) !void {

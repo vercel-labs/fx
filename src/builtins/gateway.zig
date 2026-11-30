@@ -153,7 +153,9 @@ pub const agent_stream_provider = agent_stream_provider_contract.Provider{
     .build_request_fn = buildAgentRequestForProvider,
     .project_replay_fn = vercel_protocol.selectReplayParts,
     .provider_compaction_fn = vercel_model_policy.providerCompaction,
+    .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
     .holds_compaction_block_fn = vercel_protocol.holdsCompactionBlock,
+    .effort_updates_fn = vercel_model_policy.effortUpdates,
 };
 
 pub const provider_bundle = provider_set.Bundle{
@@ -203,6 +205,9 @@ pub fn buildAgentRequest(
     var provider_options = request.provider_options;
     provider_options.cache_markers = vercel_model_policy.cacheMarkers(request.model);
     provider_options.single_system_message = vercel_model_policy.singleSystemMessage(request.model);
+    // An effort update is an OpenAI message: no other model gets one, even
+    // when the caller left the anchor's options on (D106).
+    if (!vercel_model_policy.effortUpdates(request.model)) provider_options.effort_updates = null;
 
     if (request.verified_images) |images| {
         const response_format = request.response_format orelse
@@ -380,14 +385,23 @@ fn finalizeAgentRequestBody(
     return identified;
 }
 
-test "the Gateway stream says which replies bind their reasoning from the policy that says which compact" {
-    // One policy answers both, so the two cannot disagree.
-    try std.testing.expect(agent_stream_provider.binds_reasoning_fn == null);
+test "the Gateway stream says which replies bind their reasoning in every form, as it says which compact for its own ids" {
+    // `vercel_model_policy` "every Gateway id binds its reasoning exactly when
+    // its provider compacts it" keeps the two answers equal for Gateway ids.
+    try std.testing.expect(agent_stream_provider.binds_reasoning_fn == &vercel_model_policy.bindsReasoningAnyForm);
     for ([_][]const u8{ "anthropic/claude-opus-5.1", "openai/gpt-6.1-sol", "google/gemini-3-pro", "anthropic/claude-sonnet-4.5", "xai/grok-4" }) |model| {
-        try std.testing.expectEqual(vercel_model_policy.bindsReasoning(model), agent_stream_provider.bindsReasoning(model));
+        try std.testing.expectEqual(agent_stream_provider.providerCompaction(model) != null, agent_stream_provider.bindsReasoning(model));
     }
     try std.testing.expect(agent_stream_provider.bindsReasoning("anthropic/claude-opus-5.1"));
     try std.testing.expect(!agent_stream_provider.bindsReasoning("google/gemini-3-pro"));
+    // A reply a custom connection or Codex wrote names its model its own way.
+    for ([_][]const u8{ "claude-opus-4-6", "claude-opus-4-6@20260115", "gpt-6.1-sol" }) |model| {
+        try std.testing.expect(agent_stream_provider.bindsReasoning(model));
+        try std.testing.expect(agent_stream_provider.providerCompaction(model) == null);
+    }
+    for ([_][]const u8{ "claude-sonnet-4-5-20250929", "gemini-4-hydrogen", "grok-4.20", "local-model" }) |model| {
+        try std.testing.expect(!agent_stream_provider.bindsReasoning(model));
+    }
 }
 
 test "configured credentials cannot authorize the Gateway transport" {
@@ -437,6 +451,34 @@ test "agent request builder keeps default reasoning silent and emits output limi
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{});
     defer parsed.deinit();
     try std.testing.expect(parsed.value.object.get("providerOptions") == null);
+}
+
+test "agent request builder sends effort updates only to a model that takes them (D106)" {
+    const alloc = std.testing.allocator;
+    const effort = shared_types.ReasoningEffort.literal;
+    const listed = [_]shared_types.ReasoningEffort{ effort("low"), effort("high") };
+    const messages = [_]shared_types.ChatMessage{
+        .{ .role = .user, .content = "earlier" },
+        .{ .role = .assistant, .content = "answer" },
+        .{ .role = .user, .content = "question", .effort_update = effort("low") },
+    };
+    for ([_]struct { model: []const u8, updates: usize }{
+        .{ .model = "openai/gpt-6.1-sol", .updates = 1 },
+        .{ .model = "anthropic/claude-fable-5.2", .updates = 0 },
+        .{ .model = "openai/gpt-5.6-luna", .updates = 0 },
+    }) |case| {
+        var options = resolveGatewayProviderOptions(case.model, .auto, false);
+        options.effort_updates = .{ .listed = .fromSlice(&listed) };
+        const body = try buildAgentRequest(alloc, .{
+            .model = case.model,
+            .instructions = &.{},
+            .messages = &messages,
+            .tool_choice = .auto,
+            .provider_options = options,
+        });
+        defer alloc.free(body);
+        try std.testing.expectEqual(case.updates, std.mem.count(u8, body, "reasoningEffortUpdate"));
+    }
 }
 
 test "agent request builder sends stable cache markers in each family's syntax" {

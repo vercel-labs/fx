@@ -256,7 +256,7 @@ pub const Warmer = struct {
         const started_ms = self.state.in_flight_started_ms;
         debug_trace.logf("cache_warming", "event=ping model={s} generation={d} ping={d}", .{ snapshot.model, generation, self.state.pings });
         self.mutex.unlock(io);
-        const answer = sendPingWithStoredCredential(snapshot, &self.cancel);
+        const answer = self.sendPingWithStoredCredential(snapshot, generation);
         self.mutex.lockUncancelable(io);
         self.sending = null;
         if (snapshot != self.armed) snapshot.destroy(std.heap.c_allocator);
@@ -274,6 +274,45 @@ pub const Warmer = struct {
         });
         if (self.closing) return;
         self.apply(.{ .answered = .{ .now_ms = now_ms, .generation = generation, .outcome = answer.outcome } });
+    }
+
+    /// Sends a ping without the mutex, and when the gateway refuses its
+    /// credential, sends it once more with the login another fx stored after
+    /// renewing it. The ping only reads the store, as a session title does,
+    /// and never calls the issuer: only the main turn renews the login every
+    /// fx shares, so a login that expired with no fx to renew it stops
+    /// warming. The stored token replaces the snapshot's, so later pings send
+    /// it. The planner allows the resend only for the request it still holds
+    /// and before the late cutoff (`cache_warming.resend`); the session can
+    /// move on while the store is read, so the check runs again just before
+    /// the resend. Only the ping task reads or writes the snapshot on the wire.
+    fn sendPingWithStoredCredential(self: *Warmer, snapshot: *Snapshot, generation: u64) Answer {
+        const first = sendPing(snapshot, &self.cancel);
+        if (!first.unauthorized or !self.mayResend(generation, .check)) return first;
+        if (!adoptStoredCredential(snapshot)) return first;
+        if (!self.mayResend(generation, .commit)) return first;
+        return sendPing(snapshot, &self.cancel);
+    }
+
+    /// Whether the refused ping of `generation` may go out again now. A
+    /// commit also records the resend's start, the ping's touch from then on.
+    /// Takes the mutex.
+    fn mayResend(self: *Warmer, generation: u64, mode: enum { check, commit }) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.closing or self.cancel.load(.acquire)) return false;
+        const now_ms = io_mod.milliTimestamp();
+        const skip = switch (mode) {
+            .check => cache_warming.resendSkip(&self.state, self.timing, generation, now_ms),
+            .commit => cache_warming.resend(&self.state, self.timing, generation, now_ms),
+        };
+        if (skip) |reason| {
+            debug_trace.logf("cache_warming", "event=resend_skipped reason={s} generation={d}", .{ @tagName(reason), generation });
+            return false;
+        }
+        if (mode == .commit) debug_trace.logf("cache_warming", "event=resend generation={d}", .{generation});
+        return true;
     }
 };
 
@@ -328,21 +367,6 @@ fn sendPing(snapshot: *const Snapshot, cancel: *std.atomic.Value(bool)) Answer {
     };
 }
 
-/// Sends a ping, and when the gateway refuses its credential, sends it once
-/// more with the login another fx stored after renewing it. The ping only
-/// reads the store, as a session title does, and never calls the issuer: only
-/// the main turn renews the login every fx shares, so a login that expired
-/// with no fx to renew it stops warming. The stored token replaces the
-/// snapshot's, so later pings send it. Runs without the warmer's mutex: only
-/// the ping task reads or writes the snapshot on the wire.
-fn sendPingWithStoredCredential(snapshot: *Snapshot, cancel: *std.atomic.Value(bool)) Answer {
-    const first = sendPing(snapshot, cancel);
-    if (!first.unauthorized or cancel.load(.acquire)) return first;
-    if (!adoptStoredCredential(snapshot)) return first;
-    if (cancel.load(.acquire)) return first;
-    return sendPing(snapshot, cancel);
-}
-
 /// Replaces the snapshot's token with the stored one of the same sign-in:
 /// the same source, account, and team. False when the store holds none, the
 /// refused token, or another team's sign-in.
@@ -360,7 +384,10 @@ fn adoptStoredCredential(snapshot: *Snapshot) bool {
         return false;
     };
     defer stored.deinit(alloc);
-    const api_key = alloc.dupe(u8, stored.token) catch return false;
+    const api_key = alloc.dupe(u8, stored.token) catch {
+        debug_trace.logf("cache_warming", "event=credential_not_renewed reason=OutOfMemory", .{});
+        return false;
+    };
     std.crypto.secureZero(u8, snapshot.api_key);
     alloc.free(snapshot.api_key);
     snapshot.api_key = api_key;

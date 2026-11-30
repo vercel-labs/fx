@@ -215,6 +215,11 @@ const Task = struct {
 
     fn finished(self: *Task) void {
         self.done.set(io_mod.getIo());
+        // After `done`, so a reader that sees the line can take the result
+        // (`tests/e2e/cli.test.ts` "fx ask --no-save starts on the saved Token
+        // Pass answer and leaves it as it was when the check answers otherwise
+        // or late").
+        debug_trace.logf("credits", "lookup finished", .{});
         self.wakeWaiters();
     }
 

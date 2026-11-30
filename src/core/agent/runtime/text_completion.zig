@@ -14,6 +14,7 @@ const model_provider = @import("../../config/model_provider.zig");
 const token_pass = @import("../../gateway/token_pass.zig");
 const token_pass_team = @import("../../gateway/token_pass_team.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
+const gateway_error_format = @import("../../shared/gateway_error_format.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 const types = @import("../../shared/types.zig");
 const io_mod = @import("../../shared/io.zig");
@@ -153,8 +154,8 @@ pub fn complete(alloc: Allocator, request: Request) Error!Outcome {
         };
     };
     defer streamed.deinit(alloc);
-    if (request.model_calls) |sink| sink.record(model_call_record.ofResult(
-        sink.provider,
+    if (request.model_calls) |sink| sink.record(model_call_record.ofSinkResult(
+        sink,
         request.model,
         callPurpose(request.purpose),
         started_ms,
@@ -370,17 +371,39 @@ pub const CompactorCaller = struct {
         if (attempt == .unauthorized and try self.renewCredential(call.trace_ctx, attempt.unauthorized.renews_credential_on_replay)) {
             attempt = try self.providerCompactionAttempt(alloc, call, conversation);
         }
+        // When the model's own provider fails, the AI Gateway sends the
+        // request on to a fallback, and one that takes no effort update
+        // messages refuses it. One more send without them, with the same
+        // `reasoning`, so the block saves the effort its request named and
+        // the kept turns follow it unchanged (D106). If that fails too, fx
+        // writes its own summary, as for any failed block.
+        if (attempt == .updates_refused) {
+            var labels_buffer: [256]u8 = undefined;
+            var labels: std.Io.Writer = .fixed(&labels_buffer);
+            const dropped = model_capabilities.sentEffortUpdates(conversation.provider_options, conversation.messages, &labels);
+            debug_trace.logf("compaction", "effort updates dropped count={d} efforts={s} model={s} reason=the gateway's fallback refused them (HTTP 400 AI_UnsupportedFunctionalityError); the compaction request goes again once with the same reasoning", .{ dropped, labels.buffered(), self.model });
+            conversation.provider_options.effort_updates = null;
+            attempt = try self.providerCompactionAttempt(alloc, call, conversation);
+        }
         return switch (attempt) {
             .reply => |reply| reply,
             .unauthorized => providerFailed(alloc, .provider, "kind=unauthorized", .{}),
+            .updates_refused => providerFailed(alloc, .provider, "kind=invalid_request effort_updates_refused", .{}),
         };
     }
 
-    /// One provider compaction request: the provider's reply, or a 401 the
-    /// sign-in can be renewed for.
+    fn carriesEffortUpdates(conversation: agent_stream_provider.RequestData) bool {
+        var discard: std.Io.Writer.Discarding = .init(&.{});
+        return model_capabilities.sentEffortUpdates(conversation.provider_options, conversation.messages, &discard.writer) > 0;
+    }
+
+    /// One provider compaction request: the provider's reply, a 401 the
+    /// sign-in can be renewed for, or a refusal of the effort update
+    /// messages it carried.
     const ProviderAttempt = union(enum) {
         reply: compactor.ProviderReply,
         unauthorized: struct { renews_credential_on_replay: bool = false },
+        updates_refused,
     };
 
     fn providerCompactionAttempt(self: *CompactorCaller, alloc: Allocator, call: compactor.ProviderCall, conversation: agent_stream_provider.RequestData) compactor.CallError!ProviderAttempt {
@@ -434,11 +457,16 @@ pub const CompactorCaller = struct {
             };
         };
         defer streamed.deinit(alloc);
-        if (self.model_calls) |sink| sink.record(model_call_record.ofResult(sink.provider, self.model, .compaction, started_ms, io_mod.milliTimestamp(), &streamed, call.cancel_flag.load(.seq_cst)));
+        if (self.model_calls) |sink| sink.record(model_call_record.ofSinkResult(sink, self.model, .compaction, started_ms, io_mod.milliTimestamp(), &streamed, call.cancel_flag.load(.seq_cst)));
         if (call.cancel_flag.load(.seq_cst)) return error.Cancelled;
         const completion = switch (streamed) {
             .failed => |failure| {
                 if (failure.kind == .unauthorized) return .{ .unauthorized = .{ .renews_credential_on_replay = failure.renews_credential_on_replay } };
+                if (failure.kind == .invalid_request and carriesEffortUpdates(conversation) and
+                    gateway_error_format.refusesEffortUpdates(alloc, failure.detail orelse ""))
+                {
+                    return .updates_refused;
+                }
                 return .{ .reply = try providerFailed(alloc, .provider, "kind={s}", .{@tagName(failure.kind)}) };
             },
             .completed => |completed| completed.completion,
@@ -948,7 +976,118 @@ test "a provider compaction request rejected with 401 is sent once more with the
     }
 }
 
-test "the summary caller asks its Gateway stream which replies bind their reasoning, even one that writes no compaction block" {
+test "a provider compaction request whose effort updates a fallback refuses goes again once without them, with the same reasoning (D106)" {
+    const testing = std.testing;
+    const refusal =
+        \\{"error":{"message":"Configuration updates are only supported by GPT-6 and later models","type":"AI_UnsupportedFunctionalityError","param":{"functionality":"Message-level reasoningEffortUpdate"}}}
+    ;
+    const Fake = struct {
+        refuses_all: bool,
+        sends: usize = 0,
+        with_updates: [3]bool = @splat(false),
+        reasoning: [3]?types.ReasoningEffort = @splat(null),
+
+        fn stream(raw: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.ModelRequest) !runtime_gateway_step.StreamResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            self.with_updates[self.sends] = request.provider_options.effort_updates != null;
+            self.reasoning[self.sends] = request.provider_options.reasoning;
+            self.sends += 1;
+            if (self.refuses_all or request.provider_options.effort_updates != null) return .{ .failed = .{
+                .kind = .invalid_request,
+                .http_status = .bad_request,
+                .detail = try alloc.dupe(u8, refusal),
+                .ownership = .owned,
+            } };
+            return .{ .completed = .{
+                .completion = .{
+                    .content = try alloc.dupe(u8, "block summary"),
+                    .finish_reason = .stop,
+                    .provider_state_json = try alloc.dupe(u8, "[{\"type\":\"text\"}]"),
+                },
+                .ownership = .owned,
+            } };
+        }
+
+        fn capabilities(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+            return .{};
+        }
+
+        fn providerCompaction(_: []const u8) ?model_capabilities.ProviderCompaction {
+            return .openai;
+        }
+
+        fn holdsBlock(_: Allocator, _: []const u8) bool {
+            return true;
+        }
+    };
+    const effort = types.ReasoningEffort.literal;
+    const listed = [_]types.ReasoningEffort{ effort("low"), effort("high") };
+    const anchored: model_capabilities.ResolvedProviderOptions = .{ .reasoning = effort("high"), .effort_updates = .{ .listed = .fromSlice(&listed) } };
+    const Case = struct { options: model_capabilities.ResolvedProviderOptions, refuses_all: bool, sends: usize, block: bool };
+    const cases = [_]Case{
+        // The request carried an update: once more without it, and the block.
+        .{ .options = anchored, .refuses_all = false, .sends = 2, .block = true },
+        // The request carried none: no second send, fx writes its own summary.
+        .{ .options = .{ .reasoning = effort("high") }, .refuses_all = true, .sends = 1, .block = false },
+        // The send without updates fails too: no third send.
+        .{ .options = anchored, .refuses_all = true, .sends = 2, .block = false },
+    };
+    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "the agent's instructions" }};
+    const history = [_]types.ChatMessage{
+        .{ .role = .user, .content = "fix the build" },
+        .{ .role = .assistant, .content = "Fixed." },
+        .{ .role = .user, .content = "now quickly", .effort_update = effort("low") },
+        .{ .role = .assistant, .content = "Done." },
+    };
+    var cancel = std.atomic.Value(bool).init(false);
+    for (cases) |case| {
+        var fake: Fake = .{ .refuses_all = case.refuses_all };
+        var summary_model: CompactorCaller = .{
+            .stream_provider = .{
+                .context = &fake,
+                .stream_fn = Fake.stream,
+                .provider_compaction_fn = Fake.providerCompaction,
+                .holds_compaction_block_fn = Fake.holdsBlock,
+            },
+            .provider = .gateway,
+            .model = "openai/gpt-6.1-sol",
+            .api_key = "key",
+            .retry_count = 0,
+            .capabilities_context = &fake,
+            .capabilities_fn = Fake.capabilities,
+            .conversation = .{ .model = "openai/gpt-6.1-sol", .instructions = &instructions, .messages = &history, .tools = .{ .advertised_names = &.{"shell"} }, .tool_choice = .auto, .provider_options = case.options },
+        };
+        defer summary_model.deinit();
+        const caller = summary_model.caller();
+        const reply = try caller.vtable.compact_with_provider.?(caller.context, testing.allocator, .{ .older = null, .cancel_flag = &cancel, .trace_ctx = .{} });
+        try testing.expectEqual(case.sends, fake.sends);
+        if (case.sends == 2) {
+            // The second send leaves the updates out and names the same
+            // reasoning, the anchor the block then saves.
+            try testing.expect(fake.with_updates[0] and !fake.with_updates[1]);
+            try testing.expect(fake.reasoning[1].?.eql(effort("high")));
+        }
+        switch (reply) {
+            .block => |block| {
+                defer {
+                    testing.allocator.free(block.provider);
+                    testing.allocator.free(block.text);
+                    testing.allocator.free(block.parts_json);
+                }
+                try testing.expect(case.block);
+                try testing.expectEqualStrings("block summary", block.text);
+            },
+            .failed => |failure| {
+                defer testing.allocator.free(failure.detail);
+                try testing.expect(!case.block);
+                try testing.expectEqualStrings("kind=invalid_request", failure.detail);
+            },
+        }
+    }
+}
+
+test "the summary caller asks its route's stream which replies bind their reasoning, even one that writes no compaction block" {
     const testing = std.testing;
     const Host = struct {
         fn stream(_: ?*anyopaque, _: Allocator, _: agent_stream_provider.ModelRequest) anyerror!agent_stream_provider.Result {

@@ -33,5 +33,7 @@ PasteEvents PasteEvents-listing_while_busy_accepted OneRequestAtATime -deadlock
 PasteEvents PasteEvents-no_reply_deadline temporal -deadlock
 PasteEvents PasteEvents-rearm_after_denial DeniedStaysOff -deadlock
 PasteEvents PasteEvents-ctrl_v_always_asks NoUnprovenCtrlVRead -deadlock
+PasteEvents PasteEvents-dup_ok_busy OneSettlementPerPasteEvent -deadlock
+PasteEvents PasteEvents-overlap_fails_listing temporal -deadlock
 PasteEvents PasteEvents-current-today temporal -deadlock
 CHECKS

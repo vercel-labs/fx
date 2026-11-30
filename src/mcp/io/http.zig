@@ -14,6 +14,7 @@ const Bell = @import("bell.zig").Bell;
 const sse = @import("../protocol/sse.zig");
 const http_headers = @import("../protocol/http_headers.zig");
 const wire = @import("../protocol/wire.zig");
+const elicitation_url = @import("../protocol/elicitation_url.zig");
 const Budget = @import("budget.zig").Budget;
 const Read = @import("budget.zig").Read;
 
@@ -31,7 +32,12 @@ pub const Options = struct {
     /// sat idle without either end hearing of it, and a request sent on it
     /// would wait out its timeout.
     max_idle_ms: u32 = 60_000,
+    /// Loads the client's trusted roots before a TLS request, supplied by
+    /// the host. Null uses std's system store alone.
+    prepare_tls: ?PrepareTls = null,
 };
+
+pub const PrepareTls = *const fn (*std.http.Client, std.Uri) anyerror!void;
 
 pub const Method = enum { post, get, delete };
 
@@ -153,6 +159,9 @@ pub const Client = struct {
     /// When a request last started or ended, in the awake clock's
     /// milliseconds; under `used_lock`.
     last_used_ms: i64 = 0,
+    /// Why the last request could not load its trusted roots
+    /// (`Options.prepare_tls`), or null when it loaded them; under `used_lock`.
+    roots_error: ?anyerror = null,
     used_lock: Io.Mutex = .init,
 
     /// `options.url` must outlive the client.
@@ -163,7 +172,7 @@ pub const Client = struct {
             .io = io,
             .gpa = gpa,
             .options = options,
-            .uri = std.Uri.parse(options.url) catch {
+            .uri = parseUrl(options.url) catch {
                 gpa.free(slots);
                 return error.InvalidUrl;
             },
@@ -213,7 +222,7 @@ pub const Client = struct {
         const slot = try c.claim(key, method);
         errdefer slot.state = .free;
         const a = slot.arena.allocator();
-        const uri = std.Uri.parse(try a.dupe(u8, url)) catch return error.InvalidUrl;
+        const uri = try parseUrl(try a.dupe(u8, url));
         const all = try a.alloc(std.http.Header, headers.len);
         for (headers, all) |h, *o| o.* = .{ .name = try a.dupe(u8, h.name), .value = try a.dupe(u8, h.value) };
         slot.headers = all;
@@ -506,10 +515,23 @@ pub const Client = struct {
     /// connection it failed on is closed, where `std.http` would keep it for
     /// the next request to fail on too. Null when it couldn't go out.
     fn openSent(c: *Client, method: Method, uri: std.Uri, options: std.http.Client.RequestOptions, body: ?[]u8) Io.Cancelable!?std.http.Client.Request {
+        // Before any kept connection is taken, so a failure leaves none to release.
+        if (c.options.prepare_tls) |prepare| {
+            prepare(&c.http, uri) catch |err| {
+                if (err == error.Canceled) return error.Canceled;
+                c.setRootsError(err);
+                return null;
+            };
+            c.setRootsError(null);
+        }
         var fresh = false;
         while (true) {
             var with = options;
             with.connection = try c.takeKept(uri, fresh);
+            if (with.connection == null) with.connection = c.connectIpv6Loopback(uri) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => return null,
+            };
             var req = c.http.request(switch (method) {
                 .post => .POST,
                 .get => .GET,
@@ -542,16 +564,8 @@ pub const Client = struct {
     fn takeKept(c: *Client, uri: std.Uri, fresh: bool) Io.Cancelable!?*std.http.Client.Connection {
         // Through a proxy, `std.http` finds its own.
         if (c.http.http_proxy != null or c.http.https_proxy != null) return null;
-        const protocol = std.http.Client.Protocol.fromUri(uri) orelse return null;
         var host: [Io.net.HostName.max_len]u8 = undefined;
-        const criteria: std.http.Client.ConnectionPool.Criteria = .{
-            .host = Io.net.HostName.fromUri(uri, &host) catch return null,
-            .port = uri.port orelse switch (protocol) {
-                .plain => 80,
-                .tls => 443,
-            },
-            .protocol = protocol,
-        };
+        const criteria = criteriaOf(uri, &host) orelse return null;
         const stale = fresh or c.markUsed() > c.options.max_idle_ms;
         const pool = &c.http.connection_pool;
         while (try pool.findConnection(c.io, criteria)) |kept| {
@@ -560,6 +574,30 @@ pub const Client = struct {
             pool.release(kept, c.io);
         }
         return null;
+    }
+
+    /// A new connection for plain http to `[::1]`, which `std.http` can't
+    /// open itself (`ipv6_loopback`), or null for any other `uri`, which
+    /// `std.http` connects to on its own.
+    fn connectIpv6Loopback(c: *Client, uri: std.Uri) std.http.Client.ConnectTcpError!?*std.http.Client.Connection {
+        if (!isIpv6Loopback(uri)) return null;
+        var host: [Io.net.HostName.max_len]u8 = undefined;
+        const to = criteriaOf(uri, &host) orelse return null;
+        return try c.http.connectTcp(to.host, to.port, to.protocol);
+    }
+
+    /// Why the last request never went out because its trusted roots did not
+    /// load, or null when they loaded. The host shows it as the server's reason.
+    pub fn rootsError(c: *Client) ?anyerror {
+        c.used_lock.lockUncancelable(c.io);
+        defer c.used_lock.unlock(c.io);
+        return c.roots_error;
+    }
+
+    fn setRootsError(c: *Client, err: ?anyerror) void {
+        c.used_lock.lockUncancelable(c.io);
+        defer c.used_lock.unlock(c.io);
+        c.roots_error = err;
     }
 
     /// Notes that a request starts or ends now, and returns how long none
@@ -737,6 +775,50 @@ fn closedByServer(kept: *std.http.Client.Connection) bool {
     return (std.posix.poll(&ready, 0) catch return true) > 0;
 }
 
+/// `url` as `std.Uri.parse` reads it, but with no host when it starts with
+/// `[` and anything but a port follows the `]` (`elicitation_url`'s rule):
+/// `std.Uri.parse` drops that part, so it reads `http://[::1].evil.example/`
+/// as `[::1]`. A request to a URL with no host fails before it connects.
+fn parseUrl(url: []const u8) error{InvalidUrl}!std.Uri {
+    var uri = std.Uri.parse(url) catch return error.InvalidUrl;
+    if (elicitation_url.bracketedAuthorityIsBad(url)) uri.host = null;
+    return uri;
+}
+
+/// `std.http` reads a host name only as letters, digits, dots and hyphens,
+/// so it refuses `[::1]`, the IPv6 loopback address as a URL writes it. Its
+/// lookup takes an address as a name, so a connection to `::1` opens, and
+/// is kept, under this one.
+const ipv6_loopback: Io.net.HostName = .{ .bytes = "::1" };
+
+/// Whether `uri` is plain http to `[::1]` with no user name or password, its
+/// host as written, never percent-decoded. That is the only IPv6 literal
+/// the client connects to: https to one, or any other, fails as it did.
+fn isIpv6Loopback(uri: std.Uri) bool {
+    if (!std.ascii.eqlIgnoreCase(uri.scheme, "http")) return false;
+    if (uri.user != null or uri.password != null) return false;
+    const written = switch (uri.host orelse return false) {
+        .raw, .percent_encoded => |bytes| bytes,
+    };
+    return std.mem.eql(u8, written, "[::1]");
+}
+
+/// Where a connection to `uri`'s server goes, as `std.http`'s pool keeps
+/// it, or null when `std.http` can't connect to it. The host's bytes are
+/// `buffer`'s or static.
+fn criteriaOf(uri: std.Uri, buffer: *[Io.net.HostName.max_len]u8) ?std.http.Client.ConnectionPool.Criteria {
+    const protocol = std.http.Client.Protocol.fromUri(uri) orelse return null;
+    const host = if (isIpv6Loopback(uri)) ipv6_loopback else Io.net.HostName.fromUri(uri, buffer) catch return null;
+    return .{
+        .host = host,
+        .port = uri.port orelse switch (protocol) {
+            .plain => 80,
+            .tls => 443,
+        },
+        .protocol = protocol,
+    };
+}
+
 /// A Content-Type naming JSON, with any parameters such as `charset`.
 pub fn isJson(media: []const u8) bool {
     const end = std.mem.findScalar(u8, media, ';') orelse media.len;
@@ -764,6 +846,27 @@ test "a header that can't go out as it is never does, and the request ends refus
     // A sign-in request is refused too: there, CR LF would abort in `std.http`.
     try c.fetch(4, .post, "http://127.0.0.1:1/token", "x", "text/plain", &.{.{ .name = "X-Team", .value = "a\r\nb" }});
     try testing.expectEqual(@as(u16, 0), (try c.next(10_000)).fetched.status);
+}
+
+test "a request whose trusted roots don't load never goes out, and the client says why until they load" {
+    const Roots = struct {
+        var fail = true;
+        fn prepare(_: *std.http.Client, _: std.Uri) anyerror!void {
+            if (fail) return error.SslCertFileUnusable;
+        }
+    };
+    // Nothing listens on port 1, so a request that does go out breaks.
+    var c: Client = undefined;
+    try c.init(testing.io, testing.allocator, .{ .url = "http://127.0.0.1:1/mcp", .prepare_tls = &Roots.prepare });
+    defer c.deinit();
+    try testing.expectEqual(@as(?anyerror, null), c.rootsError());
+    try c.send(1, .post, "{}", &.{});
+    try testing.expectEqual(Ending.broken, (try c.next(10_000)).ended.how);
+    try testing.expectEqual(@as(?anyerror, error.SslCertFileUnusable), c.rootsError());
+    Roots.fail = false;
+    try c.send(2, .post, "{}", &.{});
+    try testing.expectEqual(Ending.broken, (try c.next(10_000)).ended.how);
+    try testing.expectEqual(@as(?anyerror, null), c.rootsError());
 }
 
 test "a request past the slots waits for one, oldest first, and one cancelled while it waits never goes out" {
@@ -1234,8 +1337,14 @@ const Kept = struct {
 
     fn start(k: *Kept, drop: Drop) !void {
         var address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
-        k.* = .{ .server = try address.listen(testing.io, .{ .reuse_address = true }) };
-        k.url = try std.mem.print(&k.url_buffer, "http://127.0.0.1:{d}/mcp", .{k.server.socket.address.getPort()});
+        try k.serve(try address.listen(testing.io, .{ .reuse_address = true }), drop);
+    }
+
+    /// Serves on `server`, whose address the URL names as written, such as
+    /// `127.0.0.1:4321` or `[::1]:4321`.
+    fn serve(k: *Kept, server: Io.net.Server, drop: Drop) !void {
+        k.* = .{ .server = server };
+        k.url = try std.mem.print(&k.url_buffer, "http://{f}/mcp", .{k.server.socket.address});
         k.serving = try testing.io.concurrent(serveKept, .{ &k.server, drop, &k.connections, &k.requests });
     }
 
@@ -1321,4 +1430,126 @@ test "a kept connection is used again, unless the client sat idle past max_idle_
         try testing.expectEqual(connections, kept.connections.load(.monotonic));
         try testing.expectEqual(@as(u32, 2), kept.requests.load(.monotonic));
     }
+}
+
+/// A server on the IPv6 loopback address, or `error.SkipZigTest` on a host
+/// without IPv6.
+fn listenIpv6Loopback() !Io.net.Server {
+    var address: Io.net.IpAddress = .{ .ip6 = .loopback(0) };
+    return address.listen(testing.io, .{ .reuse_address = true }) catch |err| switch (err) {
+        error.AddressFamilyUnsupported, error.AddressUnavailable => error.SkipZigTest,
+        else => err,
+    };
+}
+
+/// Answers one request on `server` with a result that holds the request's
+/// Host header, and closes.
+fn serveHostEcho(server: *Io.net.Server) !void {
+    const stream = try server.accept(testing.io);
+    defer stream.close(testing.io);
+    var in: [4096]u8 = undefined;
+    var r = stream.reader(testing.io, &in);
+    var host_buffer: [64]u8 = undefined;
+    var host: []const u8 = "";
+    var length: usize = 0;
+    while (true) {
+        const line = try r.interface.takeDelimiterInclusive('\n');
+        if (line.len <= 2) break;
+        const colon = std.mem.findScalar(u8, line, ':') orelse continue;
+        const value = std.mem.trim(u8, line[colon + 1 ..], " \r\n");
+        if (std.ascii.eqlIgnoreCase(line[0..colon], "host")) host = try std.mem.print(&host_buffer, "{s}", .{value});
+        if (std.ascii.eqlIgnoreCase(line[0..colon], "content-length")) length = try std.fmt.parseInt(usize, value, 10);
+    }
+    try r.interface.discardAll(length);
+    var answer_buffer: [128]u8 = undefined;
+    const answer = try std.mem.print(&answer_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"host\":\"{s}\"}}}}", .{host});
+    var out: [1024]u8 = undefined;
+    var w = stream.writer(testing.io, &out);
+    try w.interface.print("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n", .{answer.len});
+    try w.interface.writeAll(answer);
+    try w.interface.flush();
+}
+
+test "plain http to [::1] reaches a server on the IPv6 loopback, and keeps the connection for the next request and a fetch" {
+    var kept: Kept = undefined;
+    try kept.serve(try listenIpv6Loopback(), .keep);
+    defer kept.stop();
+    try testing.expect(std.mem.startsWith(u8, kept.url, "http://[::1]:"));
+    var c: Client = undefined;
+    try c.init(testing.io, testing.allocator, .{ .url = kept.url });
+    defer c.deinit();
+    for (1..3) |key| {
+        try c.send(key, .post, "{}", &.{});
+        try testing.expectEqual(Ending.complete, try endingOf(&c));
+    }
+    try c.fetch(3, .post, kept.url, "{}", "application/json", &.{});
+    try testing.expectEqual(@as(u16, 200), try fetchedStatus(&c));
+    try testing.expectEqual(@as(u32, 1), kept.connections.load(.monotonic));
+    try testing.expectEqual(@as(u32, 3), kept.requests.load(.monotonic));
+}
+
+test "a request to [::1] names the host in its Host header as the URL writes it, brackets and port included" {
+    var server = try listenIpv6Loopback();
+    defer server.deinit(testing.io);
+    var serving = try testing.io.concurrent(serveHostEcho, .{&server});
+    // A server that failed shows in what the client got, which the test checks.
+    defer serving.cancel(testing.io) catch {};
+    const port = server.socket.address.getPort();
+    var url: [64]u8 = undefined;
+    var c: Client = undefined;
+    try c.init(testing.io, testing.allocator, .{ .url = try std.mem.print(&url, "http://[::1]:{d}/mcp", .{port}) });
+    defer c.deinit();
+    try c.send(1, .post, "{}", &.{});
+    var want: [128]u8 = undefined;
+    const answer = try std.mem.print(&want, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"host\":\"[::1]:{d}\"}}}}", .{port});
+    var answered = false;
+    while (true) switch (try c.next(5_000)) {
+        .message => |m| {
+            try testing.expectEqualStrings(answer, m.bytes);
+            answered = true;
+        },
+        .ended => |e| {
+            try testing.expectEqual(Ending.complete, e.how);
+            break;
+        },
+        .timeout => return error.TestTimeout,
+        else => {},
+    };
+    try testing.expect(answered);
+}
+
+test "a URL that std.Uri reads as [::1] but that names more, or that writes the host another way, makes no connection" {
+    var kept: Kept = undefined;
+    try kept.serve(try listenIpv6Loopback(), .keep);
+    defer kept.stop();
+    const port = kept.server.socket.address.getPort();
+    // `std.Uri.parse` drops what follows `]` up to the port, so it reads the
+    // first three as host `[::1]` and the server's port.
+    const written = [_]struct { before: []const u8, after: []const u8 }{
+        .{ .before = "http://[::1].evil.example:", .after = "/mcp" },
+        .{ .before = "http://[::1]x:", .after = "/mcp" },
+        .{ .before = "http://[::1]:80:", .after = "/mcp" },
+        .{ .before = "http://user@[::1]:", .after = "/mcp" },
+        .{ .before = "http://%5B::1%5D:", .after = "/mcp" },
+    };
+    for (written) |w| {
+        var url_buffer: [96]u8 = undefined;
+        const url = try std.mem.print(&url_buffer, "{s}{d}{s}", .{ w.before, port, w.after });
+        var c: Client = undefined;
+        try c.init(testing.io, testing.allocator, .{ .url = url });
+        defer c.deinit();
+        try c.send(1, .post, "{}", &.{});
+        try testing.expectEqual(Ending.broken, try endingOf(&c));
+        try c.fetch(2, .post, url, "{}", "application/json", &.{});
+        try testing.expectEqual(@as(u16, 0), try fetchedStatus(&c));
+    }
+    // The server accepts connections in order, so had any of those reached
+    // it, this one would not be its first.
+    var c: Client = undefined;
+    try c.init(testing.io, testing.allocator, .{ .url = kept.url });
+    defer c.deinit();
+    try c.send(1, .post, "{}", &.{});
+    try testing.expectEqual(Ending.complete, try endingOf(&c));
+    try testing.expectEqual(@as(u32, 1), kept.connections.load(.monotonic));
+    try testing.expectEqual(@as(u32, 1), kept.requests.load(.monotonic));
 }
