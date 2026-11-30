@@ -1364,14 +1364,13 @@ fn darwinGroupMemberIsLive(read: PidInfoRead, pbi_status: u32) bool {
 /// process group `pgid`, or null when the kernel group query fails.
 pub fn darwinProcessGroupLiveMemberCount(pgid: std.posix.pid_t) ?usize {
     if (comptime builtin.target.os.tag != .macos) return null;
+    return darwinProcessGroupLiveMemberCountWith(SystemLibproc, pgid);
+}
+
+fn darwinProcessGroupLiveMemberCountWith(comptime Libproc: type, pgid: std.posix.pid_t) ?usize {
     if (pgid <= 0) return null;
     var pids: [64]c_int = undefined;
-    const bytes = Darwin.proc_listpids(
-        Darwin.proc_pgrp_only,
-        @intCast(pgid),
-        &pids,
-        @intCast(@sizeOf(@TypeOf(pids))),
-    );
+    const bytes = Libproc.listGroupPids(pgid, &pids);
     if (bytes < 0) return null;
     const count: usize = @intCast(@divTrunc(bytes, @sizeOf(c_int)));
     if (count == 0) return 0;
@@ -1380,20 +1379,104 @@ pub fn darwinProcessGroupLiveMemberCount(pgid: std.posix.pid_t) ?usize {
     for (pids[0..filled]) |raw_pid| {
         if (raw_pid <= 0) continue;
         var info: Darwin.ProcBsdInfo = std.mem.zeroes(Darwin.ProcBsdInfo);
-        const read = SystemLibproc.pidInfoArg(raw_pid, Darwin.proc_pid_bsd_info, 1, std.mem.asBytes(&info));
+        const read = Libproc.pidInfoArg(raw_pid, Darwin.proc_pid_bsd_info, 1, std.mem.asBytes(&info));
         if (darwinGroupMemberIsLive(read, info.pbi_status)) live += 1;
     }
-    if (live == 0 and count > pids.len) return 1;
+    // `proc_listpids` caps its byte count at the buffer size, so a full buffer
+    // can hide live members beyond slot 64 even when all 64 returned slots are dead.
+    if (live == 0 and count >= pids.len) return 1;
     return live;
 }
 
 test "FXC-2150: darwinGroupMemberIsLive treats EPERM and running as live and ESRCH and zombie as not live" {
     const full: c_int = @sizeOf(Darwin.ProcBsdInfo);
     try std.testing.expect(!darwinGroupMemberIsLive(.{ .len = 0, .errno = .SRCH }, 0));
+    try std.testing.expect(!darwinGroupMemberIsLive(.{ .len = -1, .errno = .SRCH }, 0));
+    try std.testing.expect(darwinGroupMemberIsLive(.{ .len = 0, .errno = .SUCCESS }, 0));
     try std.testing.expect(darwinGroupMemberIsLive(.{ .len = 0, .errno = .PERM }, 0));
+    try std.testing.expect(darwinGroupMemberIsLive(.{ .len = -1, .errno = .PERM }, 0));
     try std.testing.expect(darwinGroupMemberIsLive(.{ .len = 0, .errno = .NOMEM }, 0));
+    try std.testing.expect(darwinGroupMemberIsLive(.{ .len = full - 1, .errno = .SUCCESS }, Darwin.process_status_zombie));
     try std.testing.expect(!darwinGroupMemberIsLive(.{ .len = full, .errno = .SUCCESS }, Darwin.process_status_zombie));
     try std.testing.expect(darwinGroupMemberIsLive(.{ .len = full, .errno = .SUCCESS }, 2));
+}
+
+test "FXC-2260: darwinProcessGroupLiveMemberCount treats full buffer with dead slots as live" {
+    const FakeLibproc = struct {
+        var list_bytes: c_int = 0;
+        var list_pids: [64]c_int = @splat(0);
+        var next_read: PidInfoRead = .{ .len = 0, .errno = .SRCH };
+        var next_status: u32 = 0;
+
+        fn listGroupPids(pgid: std.posix.pid_t, buffer: []c_int) c_int {
+            _ = pgid;
+            const copy_len = @min(buffer.len, list_pids.len);
+            @memcpy(buffer[0..copy_len], list_pids[0..copy_len]);
+            return list_bytes;
+        }
+
+        fn pidInfoArg(_: std.posix.pid_t, _: c_int, _: u64, buffer: []u8) PidInfoRead {
+            if (next_read.len == @as(c_int, @sizeOf(Darwin.ProcBsdInfo)) and
+                buffer.len >= @sizeOf(Darwin.ProcBsdInfo))
+            {
+                var info: Darwin.ProcBsdInfo = std.mem.zeroes(Darwin.ProcBsdInfo);
+                info.pbi_status = next_status;
+                @memcpy(buffer[0..@sizeOf(Darwin.ProcBsdInfo)], std.mem.asBytes(&info));
+            }
+            return next_read;
+        }
+    };
+
+    try std.testing.expectEqual(@as(?usize, null), darwinProcessGroupLiveMemberCountWith(FakeLibproc, 0));
+    try std.testing.expectEqual(@as(?usize, null), darwinProcessGroupLiveMemberCountWith(FakeLibproc, -42));
+
+    FakeLibproc.list_bytes = -1;
+    try std.testing.expectEqual(@as(?usize, null), darwinProcessGroupLiveMemberCountWith(FakeLibproc, 7));
+
+    FakeLibproc.list_bytes = 0;
+    try std.testing.expectEqual(@as(?usize, 0), darwinProcessGroupLiveMemberCountWith(FakeLibproc, 7));
+
+    for (&FakeLibproc.list_pids, 1..) |*slot, idx| slot.* = @intCast(idx);
+    FakeLibproc.list_bytes = 3 * @sizeOf(c_int);
+    FakeLibproc.next_read = .{ .len = 0, .errno = .SRCH };
+    try std.testing.expectEqual(@as(?usize, 0), darwinProcessGroupLiveMemberCountWith(FakeLibproc, 7));
+
+    // Full 64-slot buffer with all exited members must still return >= 1.
+    FakeLibproc.list_bytes = @intCast(FakeLibproc.list_pids.len * @sizeOf(c_int));
+    FakeLibproc.next_read = .{ .len = 0, .errno = .SRCH };
+    try std.testing.expectEqual(@as(?usize, 1), darwinProcessGroupLiveMemberCountWith(FakeLibproc, 7));
+
+    // Full 64-slot buffer with all zombie members must also return >= 1.
+    FakeLibproc.next_read = .{ .len = @sizeOf(Darwin.ProcBsdInfo), .errno = .SUCCESS };
+    FakeLibproc.next_status = Darwin.process_status_zombie;
+    try std.testing.expectEqual(@as(?usize, 1), darwinProcessGroupLiveMemberCountWith(FakeLibproc, 7));
+
+    // Unreadable members count individually even when the buffer is full.
+    FakeLibproc.next_read = .{ .len = 0, .errno = .PERM };
+    try std.testing.expectEqual(@as(?usize, 64), darwinProcessGroupLiveMemberCountWith(FakeLibproc, 7));
+}
+
+test "FXC-2260: macOS darwinProcessGroupLiveMemberCount checks invalid, empty, and launchd groups" {
+    if (builtin.target.os.tag != .macos) return error.SkipZigTest;
+
+    try std.testing.expectEqual(@as(?usize, null), darwinProcessGroupLiveMemberCount(0));
+    try std.testing.expectEqual(@as(?usize, null), darwinProcessGroupLiveMemberCount(-1));
+
+    var dead_child = try std.process.spawn(std.testing.io, .{
+        .argv = &.{"/usr/bin/true"},
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .pgid = 0,
+    });
+    const dead_pgid = dead_child.id.?;
+    _ = try dead_child.wait(std.testing.io);
+    try std.testing.expectEqual(@as(?usize, 0), darwinProcessGroupLiveMemberCount(dead_pgid));
+
+    if (std.c.geteuid() != 0) {
+        const launchd_live = darwinProcessGroupLiveMemberCount(1) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(launchd_live >= 1);
+    }
 }
 
 /// True when `pid` has exited, its parent has not collected it yet, and it
@@ -3218,6 +3301,15 @@ const LibcPidInfo = struct {
 };
 
 const SystemLibproc = struct {
+    fn listGroupPids(pgid: std.posix.pid_t, buffer: []c_int) c_int {
+        return Darwin.proc_listpids(
+            Darwin.proc_pgrp_only,
+            @intCast(pgid),
+            buffer.ptr,
+            @intCast(buffer.len * @sizeOf(c_int)),
+        );
+    }
+
     fn pidInfo(pid: std.posix.pid_t, flavor: c_int, buffer: []u8) PidInfoRead {
         return pidInfoArgWith(LibcPidInfo, pid, flavor, 0, buffer);
     }
