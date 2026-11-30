@@ -19312,6 +19312,42 @@ test "app_input_runtime history warning shows on the next failure when its notic
     try std.testing.expectEqual(@as(usize, 1), app.notice_count);
 }
 
+fn promptHistoryLockUnsupported(_: ?*anyopaque, _: std.Io.File) anyerror!bool {
+    return error.LockUnsupported;
+}
+
+test "app_input_runtime unsupported history lock warns on the next prompt when its notice could not be written" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    var app = FakeSubmitApp{ .alloc = alloc };
+    defer app.deinit();
+    _ = try app.prompt_history.initialize(alloc, home, true, true);
+    app.prompt_history.setStoreLockOpsForTest(.{ .try_lock = promptHistoryLockUnsupported });
+
+    app.fail_notice = true;
+    try app.input_runtime.edit_state.input.appendSlice(alloc, "first");
+    app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
+    try Runtime(FakeSubmitApp).submit(&app, 100);
+    try std.testing.expectEqual(@as(usize, 0), app.notice_count);
+
+    app.fail_notice = false;
+    try app.input_runtime.edit_state.input.appendSlice(alloc, "second");
+    app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
+    try Runtime(FakeSubmitApp).submit(&app, 100);
+    try std.testing.expectEqual(@as(usize, 1), app.notice_count);
+    try std.testing.expectEqualStrings("history", app.notice_topic.items);
+
+    try app.input_runtime.edit_state.input.appendSlice(alloc, "third");
+    app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
+    try Runtime(FakeSubmitApp).submit(&app, 100);
+    try std.testing.expectEqual(@as(usize, 1), app.notice_count);
+    try std.testing.expectEqualStrings("third", app.last_prompt.?);
+}
+
 test "app_input_runtime finalizePastedBlock keeps small text visible" {
     const alloc = std.testing.allocator;
     var app = FakeSubmitApp{ .alloc = alloc };
