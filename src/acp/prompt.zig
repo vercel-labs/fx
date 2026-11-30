@@ -8204,6 +8204,48 @@ test "B2118 T1: concurrent sendToolCallPending with same call.id and failing wri
     }
     try std.testing.expectEqual(@as(?anyerror, error.BrokenPipe), t1_err);
     try std.testing.expectEqual(@as(?anyerror, error.BrokenPipe), t2_err);
+
+    // Failed publish entries stay invisible to every card-state helper and
+    // turn-end cleanup (FXC-2255).
+    try std.testing.expect(!ctx.hasPublishedToolCall(call.id));
+    ctx.markCardFinished(call.id);
+    try std.testing.expectEqual(ToolCallCard.open, ctx.published_tool_calls.get(call.id).?.card);
+    try std.testing.expect(!ctx.finalUpdateSent(call.id));
+
+    const CountingWriter = struct {
+        writes: usize = 0,
+
+        fn write(raw: ?*anyopaque, _: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.writes += 1;
+        }
+    };
+    var counter = CountingWriter{};
+    state.writer = jsonrpc.Writer.initCallback(&counter, CountingWriter.write);
+
+    ctx.finishOpenToolCalls("Tool failed");
+    try std.testing.expectEqual(@as(usize, 0), counter.writes);
+
+    // Even if a failed entry were ever marked finished, `finalUpdateSent` still
+    // rejects it because `entry.state != .published`.
+    ctx.published_tool_calls.getPtr(call.id).?.card = .finished;
+    try std.testing.expect(!ctx.finalUpdateSent(call.id));
+
+    state.writer = jsonrpc.Writer.initCallback(&shared, Shared.onWrite);
+    const provider_call: ToolCall = .{
+        .id = "call_uaf_provider_1",
+        .name = "exa_search",
+        .arguments_json = "{\"query\":\"fx\"}",
+    };
+    var provider_arena = std.heap.ArenaAllocator.init(alloc);
+    defer provider_arena.deinit();
+    try std.testing.expectError(error.BrokenPipe, ctx.sendToolCallPending(provider_arena.allocator(), provider_call));
+
+    counter.writes = 0;
+    state.writer = jsonrpc.Writer.initCallback(&counter, CountingWriter.write);
+    try std.testing.expect(!ctx.hasPublishedToolCall(provider_call.id));
+    try ctx.sendProviderTerminal(provider_call.id, .{ .kind = .completed, .summary = "ok" }, "Search ok");
+    try std.testing.expectEqual(@as(usize, 0), counter.writes);
 }
 
 test "B2118 T2: concurrent sendToolCallPending with same call.id sends pending tool_call before sibling tool_call_update" {
