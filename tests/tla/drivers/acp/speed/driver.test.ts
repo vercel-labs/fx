@@ -1,24 +1,26 @@
 // Checks that speed/driver.ts refuses an --only that selects no plan, or that is
-// not a valid pattern, and writes no report when it does. The stub binary only
-// has to exist: the driver refuses the value before it loads the e2e helpers or
+// not a valid pattern, and writes no report when it does. The stub binary logs
+// its starts: the driver refuses the value before it loads the e2e helpers or
 // starts fx.
 //
 //   bun test ./tests/tla/drivers/acp/speed/driver.test.ts
 
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { loggingStub } from "../../lib/refusal";
 import { ONLY_REFUSALS, acpReports, runRefusal } from "../refusal";
 
 const driver = join(import.meta.dir, "driver.ts");
 
 function scratch() {
   const root = mkdtempSync(join(tmpdir(), "fx-speed-driver-"));
-  mkdirSync(join(root, "zig-out", "bin"), { recursive: true });
-  writeFileSync(join(root, "zig-out", "bin", "fx"), "stub\n");
+  const bin = join(root, "zig-out", "bin");
+  mkdirSync(bin, { recursive: true });
+  const { started } = loggingStub(root, bin);
   const out = join(root, "out");
-  return { root, out, env: { FX_TLA_OUT: out }, worktree: ["--worktree", root], log: join(root, "driver.log") };
+  return { root, out, started, env: { FX_TLA_OUT: out }, worktree: ["--worktree", root], log: join(root, "driver.log") };
 }
 
 test("driver.ts --only with no plan that matches fails and writes no report", async () => {
@@ -29,6 +31,7 @@ test("driver.ts --only with no plan that matches fails and writes no report", as
     expect(run.exit).not.toBe(0);
     expect(run.output).toContain("matches no plan");
     expect(acpReports(s.out)).toEqual([]);
+    expect(existsSync(s.started)).toBe(false);
   } finally {
     rmSync(s.root, { recursive: true, force: true });
   }
@@ -43,6 +46,7 @@ for (const [name, args, message] of ONLY_REFUSALS) {
       expect(run.exit).not.toBe(0);
       expect(run.output).toContain(message);
       expect(acpReports(s.out)).toEqual([]);
+      expect(existsSync(s.started)).toBe(false);
     } finally {
       rmSync(s.root, { recursive: true, force: true });
     }
