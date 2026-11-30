@@ -10839,8 +10839,9 @@ function steeringGridProblem(grid: string[], needles: string[]): string | null {
   return null;
 }
 
+// The number of whole lines in the trace, which is the index of the next one.
 function traceLineCount(trace: string): number {
-  return existsSync(trace) ? readFileSync(trace, "utf8").split("\n").length : 0;
+  return existsSync(trace) ? readFileSync(trace, "utf8").split("\n").length - 1 : 0;
 }
 
 // Waits for the first trace line after line `after` that contains `needle`,
@@ -10904,9 +10905,11 @@ test.skipIf(!tmuxAvailable())("queued steering keeps every row above the thinkin
 
     // The first request runs a command that waits for the gate. The second,
     // which takes the first message, holds its reply while the queued cards
-    // wait above the thinking row.
+    // wait above the thinking row. It must not start before the gate: then
+    // the command yielded to steering while cards were still being queued.
     const held = heldFakeGatewayFinalText();
     let thinkingRequest = false;
+    let thinkingBeforeGate = false;
     let requests = 0;
     const host = startDynamicFakeGateway(async (raw) => {
       if (raw.includes("Generate a short title")) return fakeGatewayFinalText("title");
@@ -10917,6 +10920,7 @@ test.skipIf(!tmuxAvailable())("queued steering keeps every row above the thinkin
       }
       if (requests === 2) {
         thinkingRequest = true;
+        thinkingBeforeGate = !existsSync(gate);
         return held.response;
       }
       return fakeGatewayFinalText(`TURN_DONE_${requests}`);
@@ -10942,6 +10946,7 @@ test.skipIf(!tmuxAvailable())("queued steering keeps every row above the thinkin
         FX_DEBUG_RECORD_SILENT_BANNER: "1",
         FX_TRACE_LOG: trace,
         FX_TRACE_SCOPES: "frame_schedule,render",
+        FX_TEST_STEER_YIELD_GRACE_MS: STEER_HOLD_GRACE_MS,
       },
     });
     const sendSkillPrompt = async (label: string) => {
@@ -10960,10 +10965,15 @@ test.skipIf(!tmuxAvailable())("queued steering keeps every row above the thinkin
     const first = steer.firstSkill ? "SKILL_2" : "PLAIN_2";
     if (steer.firstSkill) await sendSkillPrompt(first);
     else await session.sendText(first);
-    await session.waitForPane((pane) => pane.includes(first) && hasEmptyComposer(pane), 10_000);
+    const turnWentOn = () => {
+      if (thinkingBeforeGate) throw new Error(`${steer.name}: the held request started before every card was queued`);
+    };
+    await session.waitForPane((pane) => thinkingBeforeGate || (pane.includes(first) && hasEmptyComposer(pane)), 10_000);
+    turnWentOn();
     for (const label of steer.queued) {
       await sendSkillPrompt(label);
-      await session.waitForPane((pane) => pane.includes(label.slice(0, 20)) && hasEmptyComposer(pane), 10_000);
+      await session.waitForPane((pane) => thinkingBeforeGate || (pane.includes(label.slice(0, 20)) && hasEmptyComposer(pane)), 10_000);
+      turnWentOn();
     }
     writeFileSync(gate, "");
     await waitForCondition(() => thinkingRequest, "the second request");
@@ -11013,10 +11023,11 @@ test.skipIf(!tmuxAvailable())("queued steering keeps every row above the thinkin
     const frames = replayTape(tape, ["--frames"])
       .split(/^--- frame \d+ .*$/m)
       .map((frame) => frame.split("\n").filter((line) => line.startsWith("|") && line.endsWith("|")).map((line) => line.slice(1, -1)));
-    const allShown = frames.findIndex((rows) => steeringGridProblem(rows, steer.needles) === null);
     const replied = frames.findIndex((rows) => rows.some((row) => row.includes("TURN_2_DONE")));
-    if (allShown < 0) problems.push(`${steer.name}: no recorded frame shows the queued cards`);
-    const heldFrames = allShown < 0 ? [] : frames.slice(allShown, replied < 0 ? frames.length : replied);
+    const beforeReply = replied < 0 ? frames : frames.slice(0, replied);
+    const allShown = beforeReply.findIndex((rows) => steeringGridProblem(rows, steer.needles) === null);
+    if (allShown < 0) problems.push(`${steer.name}: no recorded frame before the reply shows the queued cards`);
+    const heldFrames = allShown < 0 ? [] : beforeReply.slice(allShown);
     const bad = heldFrames.find((rows) => rows.some((row) => row.includes("Thinking")) && steeringGridProblem(rows, steer.needles) !== null);
     if (bad) problems.push(`${steer.name}: a recorded frame has ${steeringGridProblem(bad, steer.needles)}\n${bad.join("\n")}`);
     rmSync(root, { recursive: true, force: true });
