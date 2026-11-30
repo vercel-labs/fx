@@ -18,6 +18,7 @@ pub const Error = elicitation.Error || mrtr.Error || error{
     PresentationLimitExceeded,
     QuestionFailed,
     RetryLimitExceeded,
+    TerminalHungUp,
     UnsupportedInputRequest,
 };
 
@@ -39,10 +40,11 @@ pub const Questioner = struct {
         cancel_flag: ?*const std.atomic.Value(bool),
     ) Error!?[][]u8 {
         return self.ask_fn(self.context, alloc, entries, deadline_ms, cancel_flag) catch |err|
-            return if (err == error.McpInputTimedOut)
-                error.McpInputTimedOut
-            else
-                error.QuestionFailed;
+            return switch (err) {
+                error.McpInputTimedOut => error.McpInputTimedOut,
+                error.TerminalHungUp => error.TerminalHungUp,
+                else => error.QuestionFailed,
+            };
     }
 };
 
@@ -95,7 +97,8 @@ const Speaker = struct {
 /// print the text as it is. Null when the user ended the question, which is no refusal. Owned by `alloc`.
 pub fn declinedText(alloc: Allocator, server: []const u8, err: anyerror) Allocator.Error!?[]u8 {
     const reason: []const u8 = switch (err) {
-        error.Cancelled => return null,
+        // The terminal is gone, so there is nobody to tell.
+        error.Cancelled, error.TerminalHungUp => return null,
         error.LimitExceeded, error.MetadataLimitExceeded, error.PresentationLimitExceeded => "the form is larger than fx can show",
         error.RetryLimitExceeded => "the answers did not fit the form after several tries",
         error.SecretField => "the form asks for a secret, which fx never takes in a form",
