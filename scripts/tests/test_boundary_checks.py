@@ -326,6 +326,17 @@ class ZigImportsTests(unittest.TestCase):
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text, encoding="utf-8")
 
+    def test_an_edge_target_with_a_colon_stops_the_edges_list_with_exit_2(self) -> None:
+        # The target is the last field of an edge line, so a colon in it
+        # would let the line read as more fields than it has.
+        for case, target in {"a path": "a:b.zig", "a module name": "a:b"}.items():
+            with self.subTest(case):
+                self.write("src/c.zig", f'const x = @import("{target}");\n')
+                result = list_imports(self.root, "--edges", "src")
+                self.assertEqual(2, result.returncode, result.stdout + result.stderr)
+                self.assertEqual("", result.stdout)
+                self.assertIn("a file path that a line cannot show", result.stderr)
+
     def test_a_file_path_that_a_line_cannot_show_stops_it_with_exit_2(self) -> None:
         # The file is the first field of each line, so a colon or a new line
         # in its path could fake the fields after it.
