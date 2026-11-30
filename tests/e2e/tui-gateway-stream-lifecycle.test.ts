@@ -10977,6 +10977,7 @@ test.skipIf(!tmuxAvailable())("queued steering keeps every row above the thinkin
     }
     writeFileSync(gate, "");
     await waitForCondition(() => thinkingRequest, "the second request");
+    turnWentOn();
 
     // Each step waits until fx has drawn the frame for its action, then for
     // the rows to hold; a clipped card never does.
@@ -11056,10 +11057,19 @@ test.skipIf(!tmuxAvailable())("a message submitted while a turn runs stays visib
     "---\nname: my-skill\ndescription: Skill fixture for visibility test.\n---\nSkill body.\n",
   );
 
+  // Each command must run until its gate opens. A request that comes before
+  // the gate means the command yielded to steering while prompts were still
+  // being queued.
+  let yieldedEarly: string | null = null;
+  const noEarlyYield = () => {
+    if (yieldedEarly) throw new Error(`${yieldedEarly} yielded before its gate opened`);
+  };
   let reqCount = 0;
   const host = startDynamicFakeGateway(async (raw) => {
     if (raw.includes("Generate a short title")) return fakeGatewayFinalText("title");
     reqCount += 1;
+    if (reqCount === 2 && !existsSync(gate1)) yieldedEarly ??= "shell_1";
+    if (reqCount === 3 && !existsSync(gate2)) yieldedEarly ??= "shell_2";
     if (reqCount === 1) {
       const cmd = `touch ${started1}; i=0; while [ ! -f ${gate1} ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; echo SHELL_1_DONE`;
       return fakeGatewayToolCall("shell_1", "shell", { action: "run", command: cmd });
@@ -11099,6 +11109,7 @@ test.skipIf(!tmuxAvailable())("a message submitted while a turn runs stays visib
       FX_RECORD: tape,
       FX_TRACE_LOG: trace,
       FX_TRACE_SCOPES: "worker,frame_schedule,input",
+      FX_TEST_STEER_YIELD_GRACE_MS: STEER_HOLD_GRACE_MS,
     },
   });
 
@@ -11108,7 +11119,9 @@ test.skipIf(!tmuxAvailable())("a message submitted while a turn runs stays visib
 
   const sendSkillPrompt = async (label: string) => {
     await session!.sendLiteralText("$my-skill");
-    await session!.waitForPane((pane) => pane.includes("my-skill"), 5_000);
+    // The skill's picker row shows only when the picker is open, so Enter
+    // takes the skill instead of submitting the bare `$my-skill` text.
+    await session!.waitForPane((pane) => /my-skill +fx · Global/.test(pane) && pane.includes("enter use"), 5_000);
     await session!.sendKeys("Enter");
     await session!.sendLiteralText(` ${label}`);
     await session!.sendKeys("Enter");
@@ -11117,12 +11130,15 @@ test.skipIf(!tmuxAvailable())("a message submitted while a turn runs stays visib
   // Queue two $my-skill prompts while shell_1 is running; once gate1 releases,
   // Turn 1 hands off to SKILL_2 while SKILL_3 remains .continuation behind it.
   await sendSkillPrompt("SKILL_2");
-  await session.waitForPane((pane) => pane.includes("SKILL_2") && hasEmptyComposer(pane), 10_000);
+  await session.waitForPane((pane) => yieldedEarly !== null || (pane.includes("SKILL_2") && hasEmptyComposer(pane)), 10_000);
+  noEarlyYield();
   await sendSkillPrompt("SKILL_3");
-  await session.waitForPane((pane) => pane.includes("SKILL_3") && hasEmptyComposer(pane), 10_000);
+  await session.waitForPane((pane) => yieldedEarly !== null || (pane.includes("SKILL_3") && hasEmptyComposer(pane)), 10_000);
+  noEarlyYield();
   writeFileSync(gate1, "");
 
   await waitForCondition(() => existsSync(started2), "shell_2 started");
+  noEarlyYield();
 
   // While shell_2 runs with SKILL_3 still waiting (.continuation -> older_waits),
   // submit another $my-skill prompt (admitted as .ordinary). It must be visible
@@ -11130,6 +11146,7 @@ test.skipIf(!tmuxAvailable())("a message submitted while a turn runs stays visib
   // every capture and every frame through TURN_4_VISIBLE_DONE.
   await sendSkillPrompt("FOURTH_ORDINARY");
   await session.waitForPane((pane) => hasEmptyComposer(pane), 5_000);
+  noEarlyYield();
 
   const visibleWhileBlocked = await session.capturePane();
   const seenBeforeGate2 = visibleWhileBlocked.includes("FOURTH_ORDINARY");
