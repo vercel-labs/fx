@@ -1147,19 +1147,16 @@ pub fn appendOnceFileMutationExecutionGrants(
     file_auth: file_mutation_contract.FileExecutionAuthorization,
     shell_epoch: u64,
 ) !void {
-    // Revalidation clears read_disclosure_required once approved_once_grants
-    // satisfies the read check, so prefer approved_once_grants first rather than
-    // falling through to grant_offer (which holds edit for external no-ops).
-    const once_grants: []const PermissionGrant = if (file_auth.approved_once_grants.len > 0)
-        file_auth.approved_once_grants
-    else if (file_auth.read_disclosure_required and
+    const once_grants: []const PermissionGrant = if (file_auth.read_disclosure_required and
         file_auth.approval_intent == .equality_disclosure)
-        try tooling_tool_admission.exactTargetReadGrants(
+    blk: {
+        if (file_auth.approved_once_grants.len > 0) break :blk file_auth.approved_once_grants;
+        break :blk try tooling_tool_admission.exactTargetReadGrants(
             arena,
             file_auth.policy_targets,
             shell_epoch,
-        )
-    else if (file_auth.grant_offer) |offer|
+        );
+    } else if (file_auth.grant_offer) |offer|
         offer.grants
     else
         return;
