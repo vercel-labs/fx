@@ -19238,6 +19238,134 @@ test("ACP history pages: a page is answered while a turn runs, and an unknown cu
   }
 }, 180000);
 
+test("ACP history pages: a compacted chat with kept turns pages to the same history as a whole load, and its bottom page stops at the compaction", async () => {
+  // Turn 0 is a short reply. Turn 1 reads a file again and again, one result of about 5 KB per request, until the
+  // history passes 20 percent of the context window. The compaction lands inside turn 1, after its finished
+  // read_file steps, and keeps the newest of them.
+  const texts = ["CK_TURN_0 short reply", "CK_TURN_1 after the reads", "CK_TURN_2 short reply", "CK_TURN_3 short reply"];
+  const readWork = (id: string) =>
+    fakeGatewaySse([
+      { type: "tool-call", toolCallId: id, toolName: "read_file", input: { path: "work.txt" } },
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+    ]);
+  let turnOneReads = 0;
+  // Each request is answered by the turn its newest prompt names; compaction notes get a plain summary.
+  const pick = (raw: string) => {
+    if (raw.includes("You write compaction notes")) {
+      return fakeGatewaySse([
+        { type: "text-delta", id: "notes_1", delta: "Compaction notes: earlier work summarized." },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+      ]);
+    }
+    const found = [...raw.matchAll(/CK prompt (\d+)/g)];
+    const turn = found.length > 0 ? Number(found[found.length - 1]![1]) : 0;
+    if (turn === 1 && turnOneReads < 24) {
+      turnOneReads += 1;
+      return readWork(`call_read_${turnOneReads}`);
+    }
+    return fakeGatewaySse([
+      { type: "text-delta", id: "answer_1", delta: texts[turn]! },
+      { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+    ]);
+  };
+  const gateway = startFakeGateway(Array.from({ length: 40 }, () => pick) as any, {
+    models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 }],
+  });
+  const root = createIsolatedRoot("fx-acp-history-kept-");
+  writeFileSync(join(root.workspace, "work.txt"), "WORK_LINE text the read_file tool returns\n".repeat(400));
+  const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 16);
+  let client: AcpClient | undefined;
+  try {
+    client = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, gateway), FX_AUTO_COMPACT_PERCENT: "20" } });
+    await startAutoSession(client);
+    for (let i = 0; i < texts.length; i++) {
+      const turnRun = await runPrompt(client, `CK prompt ${i}`, TIMEOUT);
+      expect(turnRun.promptResult.result.stopReason).toBe("end_turn");
+    }
+  } finally {
+    await client?.close();
+    gateway.stop();
+  }
+
+  const ids = savedSessionIds(root.home);
+  expect(ids).toHaveLength(1);
+  const sid = ids[0]!;
+  const logLines = readFileSync(join(sessionDir(root.home, sid), "log.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  const compactedAt = logLines.findIndex((line) => line.kind === "compacted");
+  expect(compactedAt).toBeGreaterThan(0);
+  // The compaction record names the first turn it kept.
+  const keepFrom = /"keep_from_turn":(\d+)/.exec(JSON.stringify(logLines[compactedAt]));
+  expect(keepFrom, "the compaction record keeps no turn").not.toBeNull();
+  const keepFromTurn = Number(keepFrom![1]);
+  // Each turn: the line where it starts, and its number. A turn starts before the compaction line when it has steps the
+  // compaction kept.
+  const starts = logLines.flatMap((line, at) => (line.kind === "turn_started" ? [{ at, number: Number(line.turn) }] : []));
+  const kept = starts.filter((turn) => turn.at < compactedAt && turn.number >= keepFromTurn);
+  expect(kept.length, "no turn before the compaction is kept").toBeGreaterThan(0);
+  // A turn's reply is on the line of its marker; the turn is the last start before that line.
+  const turns = texts.map((_, i) => {
+    const marker = `CK_TURN_${i}`;
+    const at = logLines.findIndex((line) => JSON.stringify(line).includes(marker));
+    expect(at).toBeGreaterThanOrEqual(0);
+    const started = starts.filter((turn) => turn.at <= at).at(-1)!;
+    return { marker, before: started.at < compactedAt, number: started.number };
+  });
+  const beforeCompaction = turns.filter((turn) => turn.before);
+  expect(beforeCompaction.length).toBeGreaterThan(0);
+
+  const load = async (meta?: object) => {
+    const loadClient = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+    await loadClient.request("initialize", { protocolVersion: 1 }, 1);
+    const from = loadClient.rawLines.length;
+    const loaded = await loadClient.request("session/load", { sessionId: sid, cwd: root.workspace, mcpServers: [], ...(meta ? { _meta: meta } : {}) }, 2) as any;
+    if (loaded.error) throw new Error(JSON.stringify(loaded.error));
+    const updates = loadClient.rawLines.slice(from).map((line) => JSON.parse(line)).filter((m: any) => m.method === "session/update").map((m: any) => m.params);
+    return { client: loadClient, loaded, updates };
+  };
+
+  const whole = await load();
+  let wholeHistory: any[] = [];
+  try {
+    expect(whole.loaded.result._meta?.fx?.historyCursor).toBeUndefined();
+    wholeHistory = historyOf(whole.updates);
+  } finally {
+    await whole.client.close();
+  }
+  expect(wholeHistory.length).toBeGreaterThan(0);
+
+  const paged = await load({ fx: { historyPages: true } });
+  try {
+    const marker = newestEnd(paged.updates);
+    expect(marker).toBeGreaterThan(0);
+    // The bottom page holds the newest turn, and stops at the compaction: no turn that starts before the line.
+    const bottom = historyOf(paged.updates.slice(0, marker));
+    const bottomText = JSON.stringify(bottom);
+    expect(bottomText).toContain(`CK_TURN_${texts.length - 1}`);
+    for (const turn of beforeCompaction) expect(bottomText, turn.marker).not.toContain(turn.marker);
+    let shown = bottom;
+    let cursor = paged.loaded.result._meta.fx.historyCursor;
+    expect(cursor).toBeDefined();
+    let pages = 0;
+    while (cursor) {
+      const page = await paged.client.request("_fx/session/history", { sessionId: sid, cursor }, 100 + pages) as any;
+      if (page.error) throw new Error(JSON.stringify(page.error));
+      expect(page.result.damaged).toBe(false);
+      shown = [...historyOf(page.result.updates), ...shown];
+      cursor = page.result.cursor;
+      pages += 1;
+      expect(pages).toBeLessThan(50);
+    }
+    expect(pages).toBeGreaterThan(0);
+    // The turn that the compaction cut is on the older pages, and paging to the top gives the whole load, by digest and in full.
+    for (const turn of beforeCompaction) expect(JSON.stringify(shown)).toContain(turn.marker);
+    expect(digest(shown)).toBe(digest(wholeHistory));
+    expect(shown).toEqual(wholeHistory);
+    expect(paged.client.stderr).toBe("");
+  } finally {
+    await paged.client.close();
+  }
+}, 240000);
+
 test("ACP history pages: a damaged line stops the pages there, and says so", async () => {
   const replies = Array.from({ length: 12 }, (_, i) => historyParagraphs(`reply ${i}`, 6, 2000));
   const { fixture, sessionId } = await savedHistoryChat(replies);
