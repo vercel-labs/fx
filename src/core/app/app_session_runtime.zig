@@ -11185,7 +11185,7 @@ test "a conversion's notices, problem, and exit reason show v1 file names as ter
 
     const before = app.notices.items.len;
     store.notice.?.emit(store.notice.?.context, "This session was converted without terminal/bad\x1b[31m\x1b]999;owned\x07link \u{1f469}\u{200d}\u{1f4bb} because it is not a file or folder.");
-    _ = store.problem.set("images/bad\x1b[31mimg.png can't be read (DurablePathUnsafe)", .{});
+    try std.testing.expectEqual(error.InvalidSessionFormat, store.problem.set("images/bad\x1b[31mimg.png can't be read (DurablePathUnsafe)", .{}));
     Runtime(TestApp).noteConversionProblem(&app, store, error.InvalidSessionFormat);
     try std.testing.expectEqual(before + 2, app.notices.items.len);
     for (app.notices.items[before..]) |notice| {
