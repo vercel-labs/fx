@@ -3,6 +3,7 @@ const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const ctrl_r_byte: u8 = 18;
 const ctrl_v_byte: u8 = 22;
+const ctrl_d_byte: u8 = 4;
 const file_picker_path = @import("../input/file_picker_path.zig");
 const question_prompt = @import("../agent/question_prompt.zig");
 const wait_card = @import("../agent/wait_card.zig");
@@ -202,7 +203,7 @@ pub fn waitCardKey(byte: u8, action: ?question_prompt.Action) WaitCardKey {
     return switch (byte) {
         // Ctrl+V would read the clipboard into the composer the card covers,
         // and Ctrl+D and Tab would edit or complete its hidden draft.
-        ctrl_v_byte, 4, '\t' => .ignore,
+        ctrl_v_byte, ctrl_d_byte, '\t' => .ignore,
         else => if (byte < 0x20) .pass_through else .ignore,
     };
 }
@@ -693,7 +694,7 @@ pub fn Runtime(comptime App: type) type {
         /// question, transcript, agents, pickers, menus, and an open model
         /// picker all keep their own keys.
         fn composerOwnsKeyboard(app: *App, agent: *AppAgent) bool {
-            if (comptime @hasField(AppAgent, "wait_card_prompt")) {
+            if (comptime agents.hasAgentField(App, "wait_card_prompt")) {
                 if (agent.wait_card_prompt.isActive()) return false;
             }
             if (terminalPasteActive(app)) return false;
@@ -1304,7 +1305,7 @@ pub fn Runtime(comptime App: type) type {
 
             if (try full_transcript_rt.routeComposerAction(app, agents.screenAgentOf(app), resolved)) return .done;
 
-            if (comptime @hasField(AppAgent, "wait_card_prompt")) {
+            if (comptime agents.hasAgentField(App, "wait_card_prompt")) {
                 const card = &agents.screenAgentOf(app).wait_card_prompt;
                 if (card.isActive() and !agentsMenuActive(app)) {
                     switch (resolved) {
@@ -1374,6 +1375,8 @@ pub fn Runtime(comptime App: type) type {
                         app.shell.render_requests.request(.footer);
                     } else if (forkMenuActive(screen_agent)) {
                         debug_trace.logf("input", "shift+tab ignored reason=fork_menu_active", .{});
+                    } else if (waitCardHoldsKeys(app, screen_agent)) {
+                        debug_trace.logf("input", "shift+tab ignored reason=wait_card_holds_keys", .{});
                     } else if (app.input_runtime.effort_menu.active) {
                         debug_trace.logf("input", "shift+tab ignored reason=effort_menu_active", .{});
                     } else if (mcpHostMenuActive(app)) {
@@ -1407,6 +1410,10 @@ pub fn Runtime(comptime App: type) type {
                         }
                         if (forkMenuActive(screen_agent)) {
                             debug_trace.logf("input", "open_all_sessions ignored reason=fork_menu_active", .{});
+                            return .done;
+                        }
+                        if (waitCardHoldsKeys(app, screen_agent)) {
+                            debug_trace.logf("input", "open_all_sessions ignored reason=wait_card_holds_keys", .{});
                             return .done;
                         }
                         _ = cancelEffortMenu(app, "session_picker_opened");
@@ -1507,7 +1514,7 @@ pub fn Runtime(comptime App: type) type {
                 }
                 return true;
             }
-            if (comptime @hasField(AppAgent, "wait_card_prompt")) {
+            if (comptime agents.hasAgentField(App, "wait_card_prompt")) {
                 const card = &agent.wait_card_prompt;
                 if (card.isActive()) {
                     switch (waitCardKey(byte, raw.question_action)) {
@@ -1602,7 +1609,7 @@ pub fn Runtime(comptime App: type) type {
         /// on it (`src/ui/input/runtime.zig:141`), so the card cancels too.
         fn composerOwnsKeys(app: *App, agent: *AppAgent) bool {
             if (agent.approval_prompt.isActive() or agent.question_prompt.isActive()) return false;
-            if (comptime @hasField(AppAgent, "wait_card_prompt")) {
+            if (comptime agents.hasAgentField(App, "wait_card_prompt")) {
                 if (agent.wait_card_prompt.isActive()) return false;
             }
             if (provider_picker_runtime.Runtime(App).hasQuery(app)) return false;
@@ -1706,7 +1713,7 @@ pub fn Runtime(comptime App: type) type {
                 3 => {
                     try handleSemanticCtrlC(app, agent);
                 },
-                4 => {
+                ctrl_d_byte => {
                     try handleSemanticCtrlD(app, agent, max_input_len);
                 },
                 '\t' => {
@@ -2447,9 +2454,10 @@ pub fn Runtime(comptime App: type) type {
 
         /// While `/fork` asks whether the fork takes copies of the session's
         /// subagents (D97), Enter or y answers yes and n answers no; Esc
-        /// also answers no (`answerForkQuestionOnEscape`). Other printable
-        /// bytes are dropped with a trace line, so a stray key never forks;
-        /// control bytes pass, so Ctrl+C still works.
+        /// also answers no (`answerForkQuestionOnEscape`). Typed text, Ctrl+V,
+        /// Ctrl+D, Tab, Ctrl+J, and Ctrl+K are dropped with a trace line so they
+        /// never edit the hidden composer, quit fx, or move a hidden picker;
+        /// other control bytes pass so Ctrl+C still works.
         fn routeForkQuestionByte(app: *App, agent: *AppAgent, byte: u8) !bool {
             if (comptime !runtime_profile.allows(App, .durable_sessions)) return false;
             if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
@@ -2463,8 +2471,12 @@ pub fn Runtime(comptime App: type) type {
                 _ = try submitForkMenuSelection(app, agent, yes, forkPromptLimit());
                 return true;
             }
-            // Ctrl+V would read the clipboard into the composer the question covers.
-            if (byte != ctrl_v_byte and byte < 0x20) return false;
+            // Ctrl+V reads clipboard, Ctrl+D edits/quits, Tab completes, and
+            // Ctrl+J/Ctrl+K move hidden pickers behind the question.
+            switch (byte) {
+                ctrl_v_byte, ctrl_d_byte, '\t', 10, 11 => {},
+                else => if (byte < 0x20) return false,
+            }
             if (byte >= 0x80) input_reset.resetPendingTextScalarWithTrace(&app.input_runtime.text_scalar, "fork_question");
             debug_trace.logf("input", "fork question ignored byte=0x{x} reason=not_an_answer", .{byte});
             return true;
@@ -2494,7 +2506,7 @@ pub fn Runtime(comptime App: type) type {
         /// Whether a subagent's wait card holds the keys. The agent list open
         /// over the card takes them instead, its search box in the composer.
         fn waitCardHoldsKeys(app: *App, agent: *AppAgent) bool {
-            if (comptime !@hasField(AppAgent, "wait_card_prompt")) return false;
+            if (comptime !agents.hasAgentField(App, "wait_card_prompt")) return false;
             return agent.wait_card_prompt.isActive() and !agentsMenuActive(app);
         }
 
@@ -2519,6 +2531,8 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn activeNewlineGuardMenuName(app: *App, agent: *AppAgent) ?[]const u8 {
+            if (forkMenuAsking(agent)) return "fork_question";
+            if (waitCardHoldsKeys(app, agent)) return "wait_card";
             if (commandSkillsMenuActive(app)) return "skills";
             if (modelMenuActive(app)) return "model";
             if (sessionMenuActive(agent)) return "session";
@@ -2705,7 +2719,14 @@ pub fn Runtime(comptime App: type) type {
                 app.shell.render_requests.request(.footer);
                 return;
             }
-            if (modelPickerShortcutBlocked(app, agent)) return;
+            if (modelPickerShortcutBlocked(app, agent)) {
+                const reason: []const u8 = if (waitCardHoldsKeys(app, agent))
+                    "wait_card_holds_keys"
+                else
+                    "surface_owns_input";
+                debug_trace.logf("input", "open_model_catalog ignored reason={s}", .{reason});
+                return;
+            }
             // Before the draft is set aside: the query is the menu's, not a
             // draft to give back.
             _ = cancelEffortMenu(app, "model_menu_opened");
@@ -2847,6 +2868,7 @@ pub fn Runtime(comptime App: type) type {
         /// Surfaces that own the keyboard make Ctrl+P a no-op instead of
         /// borrowing a composer they are already using.
         fn modelPickerShortcutBlocked(app: *App, agent: *AppAgent) bool {
+            if (waitCardHoldsKeys(app, agent)) return true;
             if (settingsMenuActive(app) or helpMenuActive(app) or
                 skillsMenuActive(app) or sessionMenuActive(agent) or forkMenuActive(agent) or mcpHostMenuActive(app) or
                 agentsMenuActive(app) or usageMenuActive(app)) return true;
@@ -2863,7 +2885,9 @@ pub fn Runtime(comptime App: type) type {
         /// while the model picker or an `/effort ` query previews a level in
         /// the status line that is not the one in use.
         fn effortCycleShortcutBlocked(app: *App, agent: *AppAgent) bool {
-            const reason: []const u8 = if (modelPickerShortcutBlocked(app, agent))
+            const reason: []const u8 = if (waitCardHoldsKeys(app, agent))
+                "wait_card_holds_keys"
+            else if (modelPickerShortcutBlocked(app, agent))
                 "surface_owns_input"
             else if (modelMenuActive(app) or modelPickerDraftStashed(app))
                 "model_picker_open"
@@ -3641,7 +3665,7 @@ pub fn Runtime(comptime App: type) type {
             }
             // Esc on the wait card ends that subagent's turn, and touches
             // nothing of the view's own agent.
-            if (comptime @hasField(AppAgent, "wait_card_prompt")) {
+            if (comptime agents.hasAgentField(App, "wait_card_prompt")) {
                 if (agent.wait_card_prompt.isActive()) {
                     _ = try answerWaitCard(app, .cancel);
                     _ = disarmEscapeClear(app);
@@ -3901,7 +3925,7 @@ test "wait card: digits choose, Enter runs, Esc and Ctrl+C cancel, Ctrl+V is ign
     // Ctrl+V would read the clipboard into the composer the card covers, and
     // Ctrl+D and Tab would edit or complete its hidden draft.
     try std.testing.expectEqual(std.meta.Tag(Key).ignore, std.meta.activeTag(waitCardKey(ctrl_v_byte, null)));
-    try std.testing.expectEqual(std.meta.Tag(Key).ignore, std.meta.activeTag(waitCardKey(4, null)));
+    try std.testing.expectEqual(std.meta.Tag(Key).ignore, std.meta.activeTag(waitCardKey(ctrl_d_byte, null)));
     try std.testing.expectEqual(std.meta.Tag(Key).ignore, std.meta.activeTag(waitCardKey('\t', null)));
     // Typed text never reaches the view's agent.
     try std.testing.expectEqual(std.meta.Tag(Key).ignore, std.meta.activeTag(waitCardKey('a', null)));
@@ -11100,6 +11124,153 @@ test "app_input_runtime blocks shift+tab, ctrl+r, and stray edits while fork men
     // Ctrl+X must not open the agent list behind the fork question.
     _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .open_agent_list, null, null, null, false, 4096);
     try std.testing.expect(app.agent().session_persistence.fork_menu.asking());
+}
+
+test "FXC-2133: fork question ignores Ctrl+D, Tab, Ctrl+K, Ctrl+J, and Shift/Alt+Enter" {
+    const alloc = std.testing.allocator;
+    const setupQuestion = struct {
+        fn init(a: std.mem.Allocator) !RoutingFakeApp {
+            var app = try RoutingFakeApp.init(a);
+            errdefer app.deinit();
+            const points = try a.alloc(session_adapter.Session.ForkPoint, 1);
+            errdefer a.free(points);
+            points[0] = .{ .turn = 1, .prompt = try a.dupe(u8, "first") };
+            app.agent().session_persistence.fork_menu = .{ .points = points, .selected = 0 };
+            const children = try a.alloc(session_adapter.Child, 1);
+            errdefer a.free(children);
+            children[0] = .{
+                .id = try a.dupe(u8, "kid"),
+                .work_id = try a.dupe(u8, "w1"),
+                .open = false,
+                .outcome = .ok,
+                .spawn_data = try a.dupe(u8, "{}"),
+                .finish_data = null,
+                .seq = 2,
+            };
+            app.agent().session_persistence.fork_menu.question = children;
+            return app;
+        }
+    }.init;
+
+    // 1. Ctrl+D on an empty composer must not quit fx.
+    {
+        var app = try setupQuestion(alloc);
+        defer app.deinit();
+        try feedRoutingBytes(&app, "\x04");
+        try std.testing.expectEqual(false, app.should_exit);
+        try std.testing.expect(app.agent().session_persistence.fork_menu.asking());
+    }
+
+    // 2. Tab must not complete the hidden draft.
+    {
+        var app = try setupQuestion(alloc);
+        defer app.deinit();
+        try app.input_runtime.textReplacementState().replace(alloc, "/he");
+        try feedRoutingBytes(&app, "\t");
+        try std.testing.expectEqualStrings("/he", app.input_runtime.edit_state.input.items);
+        try std.testing.expect(app.agent().session_persistence.fork_menu.asking());
+    }
+
+    // 3. Ctrl+K / Ctrl+J must not move a hidden picker.
+    {
+        var app = try setupQuestion(alloc);
+        defer app.deinit();
+        try openRoutingAuthPicker(&app);
+        try std.testing.expectEqual(@as(usize, 1), app.auth.pickerView().selectedIndex());
+        try feedRoutingBytes(&app, "\x0b");
+        try std.testing.expectEqual(@as(usize, 1), app.auth.pickerView().selectedIndex());
+        try feedRoutingBytes(&app, "\x0a");
+        try std.testing.expectEqual(@as(usize, 1), app.auth.pickerView().selectedIndex());
+        try std.testing.expect(app.agent().session_persistence.fork_menu.asking());
+    }
+
+    // 4. Shift+Enter and Alt+Enter must not add a newline to the hidden draft.
+    {
+        var app = try setupQuestion(alloc);
+        defer app.deinit();
+        try app.input_runtime.textReplacementState().replace(alloc, "ab");
+        try feedRoutingBytes(&app, "\x1b[13;2u");
+        try feedRoutingBytes(&app, "\x1b\r");
+        try std.testing.expectEqualStrings("ab", app.input_runtime.edit_state.input.items);
+        try std.testing.expect(app.agent().session_persistence.fork_menu.asking());
+    }
+}
+
+test "FXC-2133: wait card blocks Shift+Tab, Ctrl+R, Ctrl+P, Ctrl+T, and Shift/Alt+Enter" {
+    const alloc = std.testing.allocator;
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.permission_engine.mode = .auto;
+        app.setGatewayControls("test/model", &routing_cycle_efforts, false);
+        try app.input_runtime.textReplacementState().replace(alloc, "keep draft");
+        app.agent().wait_card_prompt.active = true;
+
+        // Shift+Tab must not toggle permission mode behind the card.
+        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .toggle_permission_mode, null, null, null, false, 4096);
+        try std.testing.expectEqual(types.PermissionMode.auto, app.permission_engine.mode);
+
+        // Ctrl+P must not open the model catalog behind the card.
+        try feedRoutingBytes(&app, "\x10");
+        try std.testing.expect(!app.model_cache.menu.active);
+        try std.testing.expect(app.input_runtime.model_picker_draft == null);
+        try std.testing.expectEqualStrings("keep draft", app.input_runtime.edit_state.input.items);
+
+        // Ctrl+T must not cycle effort behind the card.
+        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .cycle_effort, null, null, null, false, 4096);
+        try std.testing.expectEqual(types.ReasoningEffort.auto, app.agent().effort);
+
+        // Shift+Enter and Alt+Enter must not insert a newline into the hidden draft.
+        try feedRoutingBytes(&app, "\x1b[13;2u");
+        try feedRoutingBytes(&app, "\x1b\r");
+        try std.testing.expectEqualStrings("keep draft", app.input_runtime.edit_state.input.items);
+        try std.testing.expect(app.agent().wait_card_prompt.isActive());
+    }
+
+    // Ctrl+R (.open_all_sessions) with an empty draft must not open the session picker behind the card.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.agent().wait_card_prompt.active = true;
+        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .open_all_sessions, null, null, null, false, 4096);
+        try std.testing.expect(!app.agent().session_persistence.session_picker.active);
+        try std.testing.expect(app.agent().wait_card_prompt.isActive());
+    }
+}
+
+test "FXC-2133: waitCardHoldsKeys yields to agent list and empty-draft Ctrl+D behind wait card does not quit" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.agent().wait_card_prompt.active = true;
+    try std.testing.expectEqual(true, Runtime(RoutingFakeApp).waitCardHoldsKeys(&app, (&app).agent()));
+
+    // Empty-draft Ctrl+D (raw and Kitty) must not quit fx behind the card.
+    try feedRoutingBytes(&app, "\x04");
+    try std.testing.expectEqual(false, app.should_exit);
+    try feedRoutingBytes(&app, "\x1b[100;5u");
+    try std.testing.expectEqual(false, app.should_exit);
+    try std.testing.expect(app.agent().wait_card_prompt.isActive());
+
+    // When the agent list opens over the card, waitCardHoldsKeys yields so
+    // the list owns the keys.
+    const AgentsMenuWaitCardApp = struct {
+        instances: struct {
+            agents_menu: struct {
+                open: bool = false,
+            } = .{},
+        } = .{},
+        main_agent: struct {
+            wait_card_prompt: wait_card.WaitCardPrompt = .{},
+        } = .{},
+
+        pub fn openAgentsMenu(_: *@This()) !void {}
+    };
+    var card_app: AgentsMenuWaitCardApp = .{};
+    card_app.main_agent.wait_card_prompt.active = true;
+    try std.testing.expectEqual(true, Runtime(AgentsMenuWaitCardApp).waitCardHoldsKeys(&card_app, &card_app.main_agent));
+    card_app.instances.agents_menu.open = true;
+    try std.testing.expectEqual(false, Runtime(AgentsMenuWaitCardApp).waitCardHoldsKeys(&card_app, &card_app.main_agent));
 }
 
 test "app_input_runtime typing over the open effort menu filters it, and Enter with no match sends nothing" {
