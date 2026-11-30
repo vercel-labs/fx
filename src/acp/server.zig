@@ -68,6 +68,10 @@ const journal_events = @import("../core/agent/runtime/journal.zig");
 const libfx_journal = @import("libfx_journal.zig");
 const tool_call_identities = @import("../core/mcp/tool_call_identities.zig");
 const mcp_access_policy = @import("../core/mcp/access_policy.zig");
+const test_builtin_gateway = if (@import("builtin").is_test)
+    @import("../builtins/gateway.zig")
+else
+    struct {};
 
 const Allocator = std.mem.Allocator;
 const ErrorCode = jsonrpc.ErrorCode;
@@ -6636,38 +6640,10 @@ test "the busy check for a session not open reports running out of memory, not t
     try std.testing.expectEqual(@as(usize, 1), sink.frames);
 }
 
-/// Fails one allocation, the next after `failNext`, so a parse can run out of
-/// memory while the answer after it is still written.
-/// std.testing.FailingAllocator keeps failing once it starts, so that answer
-/// would fail too and hide the wrong one.
-const FailOnce = struct {
-    fail_at: ?usize = null,
-    count: usize = 0,
-
-    fn allocator(self: *FailOnce) Allocator {
-        return .{ .ptr = self, .vtable = &.{ .alloc = allocate, .resize = Allocator.noResize, .remap = Allocator.noRemap, .free = free } };
-    }
-
-    fn failNext(self: *FailOnce) void {
-        self.fail_at = self.count;
-    }
-
-    fn allocate(raw: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
-        const self: *FailOnce = @ptrCast(@alignCast(raw));
-        defer self.count += 1;
-        if (self.fail_at == self.count) return null;
-        return std.testing.allocator.rawAlloc(len, alignment, ret);
-    }
-
-    fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
-        std.testing.allocator.rawFree(memory, alignment, ret);
-    }
-};
-
 /// A server with no session open, whose writer counts the frames it writes.
 const OomProbe = struct {
     frames: usize = 0,
-    fail_once: FailOnce = .{},
+    fail_once: testing_allocator.FailOnce = .{},
     state: ServerState = undefined,
 
     fn init(self: *OomProbe) void {
@@ -6700,16 +6676,19 @@ test "ACP requests whose params run out of memory report it, not a protocol answ
         .{ "handleSetMode", handleSetMode },
         .{ "handleInitialize", handleInitialize },
         .{ "handleKernelWithdraw", handleKernelWithdraw },
+        .{ "handleKernelHandoff", handleKernelHandoff },
+        .{ "handleKernelYield", handleKernelYield },
+        .{ "handleKernelCheckpoint", handleKernelCheckpoint },
+        .{ "handleKernelRestore", handleKernelRestore },
+        .{ "handleKernelJournalOpen", handleKernelJournalOpen },
+        .{ "handleKernelJournalImages", handleKernelJournalImages },
+        .{ "handleKernelSnapshot", handleKernelSnapshot },
+        .{ "handleKernelFollowUp", handleKernelFollowUp },
+        .{ "handleKernelSteer", handleKernelSteer },
     }) |case| {
         probe.fail_once.failNext();
         const frames = probe.frames;
-        if (case[1](&probe.state, oom, &msg)) |found| {
-            std.debug.print("{s}: expected error.OutOfMemory, found {any}\n", .{ case[0], found });
-            wrong += 1;
-        } else |err| if (err != error.OutOfMemory) {
-            std.debug.print("{s}: expected error.OutOfMemory, found error.{s}\n", .{ case[0], @errorName(err) });
-            wrong += 1;
-        }
+        if (testing_allocator.notOutOfMemory(case[0], case[1](&probe.state, oom, &msg))) wrong += 1;
         if (probe.frames != frames) {
             std.debug.print("{s}: wrote an answer while out of memory\n", .{case[0]});
             wrong += 1;
@@ -6734,9 +6713,11 @@ test "ACP notifications and permission answers that run out of memory are traced
     probe.init();
     const oom = probe.fail_once.allocator();
     probe.fail_once.failNext();
-    try std.testing.expect(!notificationTargetsActiveSession(&probe.state, oom, "{\"sessionId\":\"s1\"}"));
+    try std.testing.expect(!notificationTargetsActiveSession(&probe.state, oom, "{\"sessionId\":\"" ++ trace_sentinel ++ "\"}"));
+    try std.testing.expect(!notificationTargetsActiveSession(&probe.state, oom, "{\"sessionId\":\"" ++ trace_sentinel ++ "\""));
     probe.fail_once.failNext();
-    handleRequestCancellation(&probe.state, oom, "{\"requestId\":1}");
+    handleRequestCancellation(&probe.state, oom, "{\"requestId\":\"" ++ trace_sentinel ++ "\"}");
+    handleRequestCancellation(&probe.state, oom, "{\"requestId\":\"" ++ trace_sentinel ++ "\",}");
 
     var state = ServerState{
         .alloc = oom,
@@ -6747,26 +6728,183 @@ test "ACP notifications and permission answers that run out of memory are traced
     const id = beginPermissionRequest(&state) orelse return error.TestExpectedEqual;
     handleClientResponse(&state, alloc, &.{
         .id = .{ .integer = @intCast(id) },
-        .result_raw = "{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow_once\"}}",
+        .result_raw = "{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"" ++ trace_sentinel ++ "\"}}",
     });
     probe.fail_once.failNext();
     try std.testing.expectEqual(types.ToolPermissionDecision.deny, awaitPermissionDecision(&state, id));
-    debug_trace.shutdown();
+    const malformed_id = beginPermissionRequest(&state) orelse return error.TestExpectedEqual;
+    handleClientResponse(&state, alloc, &.{
+        .id = .{ .integer = @intCast(malformed_id) },
+        .result_raw = "{\"outcome\":\"" ++ trace_sentinel ++ "\"",
+    });
+    try std.testing.expectEqual(types.ToolPermissionDecision.deny, awaitPermissionDecision(&state, malformed_id));
 
-    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    try expectTraceLines(alloc, trace_path, &.{
+        "event=session_notification_dropped bytes=28 err=OutOfMemory",
+        "event=session_notification_dropped bytes=27 err=UnexpectedEndOfInput",
+        "event=cancel_request_dropped bytes=28 err=OutOfMemory",
+        "event=cancel_request_dropped bytes=29 err=SyntaxError",
+        "event=permission_answer_dropped bytes=60 err=OutOfMemory",
+        "event=permission_answer_dropped bytes=25 err=UnexpectedEndOfInput",
+    });
+}
+
+/// Text in each payload that a trace test drops; the trace must never hold it.
+const trace_sentinel = "do-not-trace";
+
+/// Ends the trace at `path`, then checks that it has each of `lines` and no
+/// payload text.
+fn expectTraceLines(alloc: Allocator, path: []const u8, lines: []const []const u8) !void {
+    debug_trace.shutdown();
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{});
     defer trace_file.close(io_mod.getIo());
     const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
     defer alloc.free(trace);
-    var missing: usize = 0;
-    for ([_][]const u8{
-        "event=session_notification_dropped bytes=18 err=OutOfMemory",
-        "event=cancel_request_dropped bytes=15 err=OutOfMemory",
-        "event=permission_answer_dropped bytes=58 err=OutOfMemory",
-    }) |line| {
+    var wrong: usize = 0;
+    for (lines) |line| {
         if (std.mem.find(u8, trace, line) == null) {
             std.debug.print("the trace has no line \"{s}\"\n", .{line});
-            missing += 1;
+            wrong += 1;
         }
     }
-    try std.testing.expectEqual(@as(usize, 0), missing);
+    if (std.mem.find(u8, trace, trace_sentinel) != null) {
+        std.debug.print("the trace holds payload text:\n{s}\n", .{trace});
+        wrong += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+}
+
+test "a client response that runs out of memory is traced as dropped, and its request keeps waiting" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "response-trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "acp");
+
+    var probe: OomProbe = .{};
+    probe.init();
+    const oom = probe.fail_once.allocator();
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = undefined,
+        .writer = jsonrpc.Writer.initCallback(&probe, OomProbe.write),
+    };
+    defer state.pending_outbound.deinit(state.alloc);
+    const id = beginPermissionRequest(&state) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(@as(u64, 1), id);
+    probe.fail_once.failNext();
+    handleClientResponse(&state, oom, &.{
+        .id = .{ .integer = @intCast(id) },
+        .result_raw = "{\"outcome\":\"" ++ trace_sentinel ++ "\"}",
+    });
+    probe.fail_once.failNext();
+    handleClientResponse(&state, oom, &.{
+        .id = .{ .integer = @intCast(id) },
+        .error_raw = "{\"code\":-1,\"message\":\"" ++ trace_sentinel ++ "\"}",
+    });
+    // Nothing answered the request, so it waits for a cancel or the end of input.
+    try std.testing.expect(state.pending_outbound.getPtr(id).?.response == null);
+    try expectTraceLines(alloc, trace_path, &.{
+        "event=client_response_dropped id=1 bytes=26 err=OutOfMemory",
+        "event=client_response_dropped id=1 bytes=36 err=OutOfMemory",
+    });
+}
+
+const read_loop_test_modes = [_]mode_registry.ModeSpec{
+    .{ .id = "default", .name = "Default", .permission_mode = .ask },
+};
+
+fn readLoopTestConfig(home: []const u8) Config {
+    return .{
+        .default_model = "test/model",
+        .default_agent_step_limit = 1,
+        .gateway_retry_count = 0,
+        .gateway_chat_url = "http://127.0.0.1/unused",
+        .gateway_models_path = "/v1/models",
+        .gateway_provider = test_builtin_gateway.provider,
+        .provider_set = @import("../core/gateway/provider_set.zig").gateway_only(test_builtin_gateway.provider_bundle),
+        .secret_store = @import("../core/hosts/host.zig").unavailable_secret_store,
+        .prompt_policy = .{ .system_prompt = "test" },
+        .ignored_list_entries = &.{},
+        .max_list_entries = 0,
+        .max_read_file_bytes = 0,
+        .max_read_file_lines = 0,
+        .max_read_file_line_len = 0,
+        .max_command_output_bytes = 0,
+        .max_tool_result_bytes = 1024,
+        .max_history_turns = 1,
+        .context_registry = .{ .default_provider = context_contract.empty_provider },
+        .mode_registry = .{ .default_mode_id = "default", .modes = &read_loop_test_modes },
+        .home_override = home,
+        .workspace_root_override = home,
+    };
+}
+
+test "the read loop answers a message it runs out of memory reading, and traces it" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "read-trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "acp");
+
+    // Sends two requests, one per read, and runs out of memory in the parse
+    // of the first.
+    const Client = struct {
+        const lines = [_][]const u8{
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"" ++ trace_sentinel ++ "\"}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"session/list\"}\n",
+        };
+        fail_once: testing_allocator.FailOnce = .{},
+        /// What the reader allocates for the first line, before its parse.
+        line_allocations: ?usize = null,
+        next: usize = 0,
+        out: std.ArrayList(u8) = .empty,
+
+        fn read(raw: ?*anyopaque, destination: []u8) usize {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.next == lines.len) return 0;
+            const line = lines[self.next];
+            @memcpy(destination[0..line.len], line);
+            if (self.next == 0) if (self.line_allocations) |count| self.fail_once.failAfter(count);
+            self.next += 1;
+            return line.len;
+        }
+
+        fn write(raw: ?*anyopaque, frame: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try self.out.appendSlice(std.testing.allocator, frame);
+        }
+    };
+    var client: Client = .{};
+    defer client.out.deinit(alloc);
+    {
+        var counting: Client = .{};
+        var reader = jsonrpc.Reader.initCallback(&counting, Client.read);
+        const line = (try reader.readLine(counting.fail_once.allocator())).?.line;
+        counting.fail_once.allocator().free(line);
+        client.line_allocations = counting.fail_once.count;
+    }
+
+    try runWithTransport(
+        client.fail_once.allocator(),
+        readLoopTestConfig(root),
+        jsonrpc.Reader.initCallback(&client, Client.read),
+        jsonrpc.Writer.initCallback(&client, Client.write),
+    );
+    try std.testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"OutOfMemory\"}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"error\":{\"code\":-32600,\"message\":\"Not initialized. Call initialize first.\"}}\n",
+        client.out.items,
+    );
+    try expectTraceLines(alloc, trace_path, &.{"event=message_unread bytes=88 err=OutOfMemory"});
 }

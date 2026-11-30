@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("../core/shared/io.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
+const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const agent_frame = @import("../core/shared/agent_frame.zig");
 const recovery_prompt = @import("../core/shared/recovery_prompt.zig");
 const mem_utils = @import("../core/shared/mem_utils.zig");
@@ -114,6 +115,47 @@ test "hook configuration OOM is not converted to an ACP parameter error" {
         try std.testing.expectError(error.OutOfMemory, handler(&state, alloc, &message));
         try std.testing.expectEqual(@as(usize, 0), fixture.writes);
     }
+}
+
+test "session requests whose params run out of memory report it, not invalid params" {
+    const Probe = struct {
+        frames: usize = 0,
+        fn write(raw: ?*anyopaque, _: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.frames += 1;
+        }
+    };
+    var probe: Probe = .{};
+    var fail_once: testing_allocator.FailOnce = .{};
+    const alloc = fail_once.allocator();
+    var state: server.ServerState = undefined;
+    state.writer = jsonrpc.Writer.initCallback(&probe, Probe.write);
+    var msg: jsonrpc.Message = .{ .id = .{ .integer = 1 }, .params_raw = "{\"sessionId\":\"s1\"}" };
+    // session/load and session/resume read the hooks from the same params
+    // first, so their own parse comes after the hooks' allocations.
+    _ = try libfx_hooks.parseConfig(alloc, msg.params_raw);
+    const hooks_allocations = fail_once.count;
+
+    var wrong: usize = 0;
+    inline for (.{
+        .{ "handleLoadSession", handleLoadSession, true },
+        .{ "handleResumeSession", handleResumeSession, true },
+        .{ "handleListSessions", handleListSessions, false },
+    }) |case| {
+        fail_once.failAfter(if (case[2]) hooks_allocations else 0);
+        const frames = probe.frames;
+        if (testing_allocator.notOutOfMemory(case[0], case[1](&state, alloc, &msg))) wrong += 1;
+        if (probe.frames != frames) {
+            std.debug.print("{s}: wrote an answer while out of memory\n", .{case[0]});
+            wrong += 1;
+        }
+    }
+    fail_once.failNext();
+    if (testing_allocator.notOutOfMemory(
+        "profileMcpRequested",
+        profileMcpRequested(alloc, "{\"_meta\":{\"fx\":{\"profileMcpServers\":true}}}"),
+    )) wrong += 1;
+    try std.testing.expectEqual(@as(usize, 0), wrong);
 }
 
 pub fn handleNewLibfxSession(

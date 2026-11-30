@@ -531,6 +531,24 @@ test "parseMessage rejects messages without a method or response payload" {
     try std.testing.expectError(error.InvalidRequest, result);
 }
 
+fn parseAndFreeMessage(alloc: Allocator, line: []const u8) !void {
+    var msg = try parseMessage(alloc, line);
+    freeMessage(alloc, &msg);
+}
+
+test "parseMessage reports running out of memory at every allocation" {
+    for ([_][]const u8{
+        "{\"jsonrpc\":\"2.0\",\"id\":\"req-1\",\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"s1\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow_once\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":8,\"error\":{\"code\":-32601,\"message\":\"nope\"}}",
+    }) |line| {
+        std.testing.checkAllAllocationFailures(testing_allocator.no_resize, parseAndFreeMessage, .{line}) catch |err| {
+            std.debug.print("parseMessage: expected error.OutOfMemory, found error.{s} for {s}\n", .{ @errorName(err), line });
+            return err;
+        };
+    }
+}
+
 test "parseMessage accepts correlated client responses" {
     const alloc = std.testing.allocator;
     var msg = try parseMessage(alloc, "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow_once\"}}}");
