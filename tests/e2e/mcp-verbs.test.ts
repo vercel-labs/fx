@@ -1894,25 +1894,36 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
     return { received, port: (server.address() as AddressInfo).port, close: () => server.close() };
   }
 
-  test("add refuses a URL with a CR, LF or space, the reader skips one, and its server gets no request", async () => {
+  // Each case holds one kind of byte the rule refuses and none of the other, so each fails on its own when fx lets
+  // that kind through: a CR and an LF with no space (the header the review of the IPv6 loopback change put in the
+  // request line), and a space with no control character.
+  const refusedUrlBytes: [string, string, number[], number[]][] = [
+    ["a CR and an LF and no space", "/mcp\r\nX-Injected:1", [0x0d, 0x0a], [0x20]],
+    ["a space and no control character", "/my mcp", [0x20], [0x0d, 0x0a]],
+  ];
+
+  test.each(refusedUrlBytes)("add refuses a URL with %s, the reader skips one, and its server gets no request", async (_kind, path, held, absent) => {
     const why = 'its "url" has a space or control character in it; remove it, or write a space as %20';
     for (const [bind, written] of [["127.0.0.1", "127.0.0.1"], ["::1", "[::1]"]]) {
       const listener = await rawListener(bind);
       // A host with no IPv6 loopback skips that one.
       if (!listener) continue;
       try {
-        // The URL from the review of the IPv6 loopback change: a header in the request line.
-        const hostile = `http://${written}:${listener.port}/mcp\r\nX-Injected: 1`;
+        const url = `http://${written}:${listener.port}${path}`;
+        // The bytes reach fx as bytes, never as escapes such as a backslash and an "r".
+        const bytes = [...Buffer.from(url, "latin1")];
+        for (const byte of held) expect(bytes).toContain(byte);
+        for (const byte of absent) expect(bytes).not.toContain(byte);
+        expect(bytes).not.toContain(0x5c);
         // show connects to a server it loaded.
-        const saved = fresh({ mcpServers: { web: { type: "http", url: hostile, startup_timeout_ms: 5_000 } } });
+        const saved = fresh({ mcpServers: { web: { type: "http", url, startup_timeout_ms: 5_000 } } });
         const shown = await mcp(saved, "show", "web");
         expect(listener.received).toEqual([]);
         expect(shown.stderr).toContain(`note: ~/.fx/mcp.json server 'web' was skipped: ${why}.\n`);
         expect(shown.code).toBe(1);
         // Without --no-login, add connects to a server it took, to see whether it needs a login.
         const root = fresh({ mcpServers: { old: { command: "true" } } });
-        await refused(root, ["web", hostile], why);
-        await refused(root, ["web", `http://${written}:${listener.port}/my mcp`], why);
+        await refused(root, ["web", url], why);
         expect(listener.received).toEqual([]);
       } finally {
         listener.close();

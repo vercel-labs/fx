@@ -204,7 +204,7 @@ test "an endpoint with a space or control character is refused for that, before 
             try std.testing.expectError(error.InvalidOAuthResource, validateOAuthResource(url));
         }
     }
-    try std.testing.expectError(error.EndpointHasSpaceOrControl, validateEndpoint("http://[::1]:4321/mcp\r\nX-Injected: 1"));
+    try std.testing.expectError(error.EndpointHasSpaceOrControl, validateEndpoint("http://[::1]:4321/mcp\r\nX-Injected:1"));
     // A string that is no URL at all keeps the words for that.
     try std.testing.expectError(error.InvalidEndpoint, validateEndpoint("not a url"));
     // Every other byte is left to the other rules.

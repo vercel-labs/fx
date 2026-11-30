@@ -1299,8 +1299,9 @@ test "the skip note for an entry whose URL fx won't use says why, and the strict
         .{ .url = "http://example.com/mcp", .problem = .url_insecure },
         .{ .url = "https://u:p@x.example/mcp", .problem = .url_credentials },
         .{ .url = "https://x.example/mcp#part", .problem = .url_fragment },
-        // JSON escapes, so the entry's URL holds a CR and an LF.
-        .{ .url = "http://[::1]:4321/mcp\\r\\nX-Injected: 1", .problem = .url_space_or_control },
+        // JSON escapes, so the entry's URL holds a CR and an LF, and no space; the next one holds a space only.
+        .{ .url = "http://[::1]:4321/mcp\\r\\nX-Injected:1", .problem = .url_space_or_control },
+        .{ .url = "https://x.example/my mcp", .problem = .url_space_or_control },
         .{ .url = "https:///mcp", .problem = .url_no_host },
         .{ .url = "ftp://x.example/mcp", .problem = .url_scheme },
         .{ .url = "https://", .problem = .url },

@@ -569,14 +569,14 @@ test "a URL with a space or control character is no URL, so discovery never fetc
         try testing.expect(!secureOrLoopback(url));
     }
     try testing.expect(parseUrl("https://auth.x.com/token~X-Injected:1") != null);
-    // A token endpoint, an issuer and a challenge's metadata URL, each with a CR LF from the server.
-    const doc = "{\"issuer\":\"https://auth.x.com\",\"authorization_endpoint\":\"https://auth.x.com/a\",\"token_endpoint\":\"https://auth.x.com/t\\r\\nX-Injected: 1\",\"code_challenge_methods_supported\":[\"S256\"]}";
+    // A token endpoint, an issuer and a challenge's metadata URL, each with a CR LF from the server and no space.
+    const doc = "{\"issuer\":\"https://auth.x.com\",\"authorization_endpoint\":\"https://auth.x.com/a\",\"token_endpoint\":\"https://auth.x.com/t\\r\\nX-Injected:1\",\"code_challenge_methods_supported\":[\"S256\"]}";
     try testing.expectError(error.InsecureEndpoint, parseServerMetadata(a, doc, "https://auth.x.com", remote));
-    try testing.expectError(error.Malformed, parseResourceMetadata(a, "{\"resource\":\"https://mcp.x.com/mcp\",\"authorization_servers\":[\"https://auth.x.com/\\r\\nX-Injected: 1\"]}", remote));
-    const urls = try resourceMetadataUrls(a, remote, "https://mcp.x.com/prm\r\nX-Injected: 1");
+    try testing.expectError(error.Malformed, parseResourceMetadata(a, "{\"resource\":\"https://mcp.x.com/mcp\",\"authorization_servers\":[\"https://auth.x.com/\\r\\nX-Injected:1\"]}", remote));
+    const urls = try resourceMetadataUrls(a, remote, "https://mcp.x.com/prm\r\nX-Injected:1");
     try testing.expectEqual(@as(usize, 2), urls.len);
     for (urls) |u| try testing.expect(std.mem.findScalar(u8, u, '\n') == null);
-    try testing.expectError(error.InvalidUrl, serverMetadataUrls(a, "https://auth.x.com/\r\nX-Injected: 1"));
+    try testing.expectError(error.InvalidUrl, serverMetadataUrls(a, "https://auth.x.com/\r\nX-Injected:1"));
 }
 
 test "the endpoints fx contacts follow the fetch rule; the browser's needs only HTTPS" {

@@ -201,7 +201,7 @@ test "a space or control character anywhere in a URL makes it unreadable, and ev
             try std.testing.expectEqual(Verdict.ok, classify(in_path));
         }
     }
-    try std.testing.expectEqual(Verdict.unreadable, classify("http://[::1]:4321/mcp\r\nX-Injected: 1"));
+    try std.testing.expectEqual(Verdict.unreadable, classify("http://[::1]:4321/mcp\r\nX-Injected:1"));
     try std.testing.expect(!hasSpaceOrControl("https://example.test/\xc3\xa9\xc2\xa0"));
 }
 
