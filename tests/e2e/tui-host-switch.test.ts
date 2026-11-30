@@ -2561,6 +2561,85 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
     TIMEOUT,
   );
 
+  test(
+    "Ctrl+J on a subagent's question answers nothing, and the digit after it still chooses",
+    async () => {
+      let mainCalls = 0;
+      let childCalls = 0;
+      let answer = "";
+      await withFx((body) => {
+        if (!isMainRequest(body)) {
+          childCalls += 1;
+          if (childCalls === 1) {
+            return toolCall("child_ask", "ask_user_question", {
+              questions: [{ question: "SWITCH_CJ_QUESTION pick one", options: [{ label: "SWITCH_CJ_ALPHA" }, { label: "SWITCH_CJ_BETA" }] }],
+            });
+          }
+          answer = toolResultText(body, "child_ask");
+          return text("child_done", "SWITCH_CJ_ASKER_DONE");
+        }
+        mainCalls += 1;
+        if (mainCalls === 1) {
+          return toolCall("main_sub", "subagent", {
+            request: { action: "message", agent: "asker", message: "SWITCH_CJ_ASK_TASK" },
+          });
+        }
+        return text("main_done", "SWITCH_CJ_MAIN_DONE");
+      }, async (session) => {
+        await session.sendText("SWITCH_USER");
+        await session.waitForPane((pane) => pane.includes("SWITCH_CJ_QUESTION pick one") && pane.includes("asker asks"), 30_000);
+        // Ctrl+J raw and as the Kitty keyboard protocol sends it. Either one
+        // used to submit the highlighted first choice.
+        await session.sendKeys("C-j");
+        await session.sendLiteralText("\x1b[106;5u");
+        await session.sendKeys("2");
+        await session.waitForPane((pane) => pane.includes("SWITCH_CJ_MAIN_DONE"), 30_000);
+        expect(answer).toContain("SWITCH_CJ_BETA");
+        expect(answer).not.toContain("SWITCH_CJ_ALPHA");
+        expect(childCalls).toBe(2);
+      });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "Ctrl+J on a subagent's approval allows nothing, and Deny after it still denies",
+    async () => {
+      let mainCalls = 0;
+      let childCalls = 0;
+      await withFx((body) => {
+        if (!isMainRequest(body)) {
+          childCalls += 1;
+          if (childCalls === 1) return text("child_ready", "SWITCH_CJ_WRITER_READY");
+          if (childCalls === 2) {
+            return toolCall("child_write", "write_file", { path: "switch-cj.txt", content: "SWITCH_CJ_WROTE\n" });
+          }
+          return text("child_done", "SWITCH_CJ_WRITER_DONE");
+        }
+        mainCalls += 1;
+        if (mainCalls === 1) {
+          return toolCall("main_sub", "subagent", {
+            request: { action: "message", agent: "writer", message: "SWITCH_CJ_READY_TASK", profile: "writer" },
+          });
+        }
+        return text("main_done", "SWITCH_CJ_MAIN_DONE");
+      }, async (session, { workspace }) => {
+        await session.sendText("SWITCH_USER");
+        await typeTaskOnSubagent(session, "writer", "SWITCH_CJ_WRITER_READY", "SWITCH_CJ_WRITE_TASK");
+        await showAgent(session, "main");
+        await session.waitForText("Apply this change?", 30_000);
+        // Either Ctrl+J used to allow the write once, the highlighted choice.
+        await session.sendKeys("C-j");
+        await session.sendLiteralText("\x1b[106;5u");
+        await session.sendKeys("3");
+        await session.waitForPane((pane) => !pane.includes("Apply this change?"), 15_000);
+        await until("the writer's next request", () => childCalls === 3);
+        expect(existsSync(join(workspace, "switch-cj.txt"))).toBe(false);
+      }, writeSpikeWriter);
+    },
+    TIMEOUT,
+  );
+
   // Main calls `status` while the subagent waits for the user, which the
   // subagent's first request starts, then again once the user has answered
   // and the subagent's report has reached main. `statuses` holds the two

@@ -149,7 +149,7 @@ test "approval prompt enters amendment with tab and submits selected decision" {
     const event = try applyApprovalByteForTest(
         &prompt,
         std.testing.allocator,
-        '\n',
+        '\r',
         null,
     );
     switch (event) {
