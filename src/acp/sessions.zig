@@ -1966,7 +1966,7 @@ fn planToolCallFrame(
             if (identities) |record| try record.lookup(arena, shown.name) else null
     else
         null;
-    const presentation = tool_call_presentation.describeToolCall(registry, arena, shown, mcp_identity);
+    const presentation = try tool_call_presentation.describeToolCall(registry, arena, shown, mcp_identity);
     const masked_arguments = try agent_execution_memory.redactToolArgumentsJson(arena, shown.name, shown.arguments_json);
     // Parsed with the arena and returned in the frame; no deinit, the caller's
     // arena frees it in bulk.
