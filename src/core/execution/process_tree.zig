@@ -856,7 +856,7 @@ pub const Tracker = struct {
         pid: std.posix.pid_t,
         comptime Effects: type,
     ) !bool {
-        const snapshot: ProcessSnapshot = if (comptime @hasDecl(Effects, "captureLineage"))
+        const snapshot: ProcessSnapshot = if (comptime Effects == SystemSignalEffects)
             (Effects.captureLineage(self.alloc, pid, self.macos_root_started_at_us) catch return false) orelse return false
         else blk: {
             const full = Effects.capture(self.alloc, pid) catch return false;
