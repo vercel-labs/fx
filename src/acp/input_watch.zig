@@ -124,27 +124,30 @@ pub const Watch = struct {
     }
 };
 
-/// Whether `line`, a message from the client, cancels `request`.
+/// Whether `line`, a message from the client, cancels `request`. The line is
+/// read as the reader reads it (`jsonrpc.parseMessage`), so a frame the reader
+/// refuses, such as one nested deeper than `jsonrpc.max_value_depth`, ends
+/// nothing here either.
 fn cancels(alloc: Allocator, line: []const u8, request: ?*const jsonrpc.Message) bool {
     const waiting = request orelse return false;
     // Most lines are not cancels; only these are parsed.
     if (std.mem.find(u8, line, "cancel") == null) return false;
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, line, .{}) catch return false;
+    var message = jsonrpc.parseMessage(alloc, line) catch return false;
+    defer jsonrpc.freeMessage(alloc, &message);
+    // A cancel is a notification.
+    if (message.id != null) return false;
+    const raw = message.params_raw orelse return false;
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch return false;
     defer parsed.deinit();
     if (parsed.value != .object) return false;
-    const message = parsed.value.object;
-    // A cancel is a notification.
-    if (message.get("id") != null) return false;
-    const method = message.get("method") orelse return false;
-    const params = message.get("params") orelse return false;
-    if (method != .string or params != .object) return false;
-    if (std.mem.eql(u8, method.string, "$/cancel_request")) {
-        const named = jsonrpc.RequestId.fromJson(params.object.get("requestId") orelse return false) orelse return false;
+    const params = parsed.value.object;
+    if (std.mem.eql(u8, message.method, "$/cancel_request")) {
+        const named = jsonrpc.RequestId.fromJson(params.get("requestId") orelse return false) orelse return false;
         const id = waiting.id orelse return false;
         return id.eql(named);
     }
-    if (std.mem.eql(u8, method.string, "session/cancel")) {
-        const named = params.object.get("sessionId") orelse return false;
+    if (std.mem.eql(u8, message.method, "session/cancel")) {
+        const named = params.get("sessionId") orelse return false;
         if (named != .string) return false;
         return opensSession(alloc, waiting, named.string);
     }
@@ -179,6 +182,24 @@ test "a $/cancel_request ends the wait of the request it names, and only that on
     try std.testing.expect(!cancels(alloc, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"session/list\",\"params\":{}}", &numbered));
     try std.testing.expect(!cancels(alloc, "{\"cancel\"", &numbered));
     try std.testing.expect(!cancels(alloc, "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancel_request\",\"params\":{\"requestId\":7}}", null));
+}
+
+test "a cancel the reader refuses ends nothing: params nested past the depth limit, or a result beside the method" {
+    const alloc = std.testing.allocator;
+    var request = try jsonrpc.parseMessage(alloc, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/new\",\"params\":{}}");
+    defer jsonrpc.freeMessage(alloc, &request);
+    // Inside the params object, `levels` arrays nest the params `levels + 1`
+    // deep, one past the limit at `max_value_depth`.
+    for ([_]usize{ jsonrpc.max_value_depth - 1, jsonrpc.max_value_depth }) |levels| {
+        const arrays = try alloc.alloc(u8, 2 * levels);
+        defer alloc.free(arrays);
+        @memset(arrays[0..levels], '[');
+        @memset(arrays[levels..], ']');
+        const line = try alloc.print("{{\"jsonrpc\":\"2.0\",\"method\":\"$/cancel_request\",\"params\":{{\"requestId\":7,\"padding\":{s}}}}}", .{arrays});
+        defer alloc.free(line);
+        try std.testing.expectEqual(levels < jsonrpc.max_value_depth, cancels(alloc, line, &request));
+    }
+    try std.testing.expect(!cancels(alloc, "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancel_request\",\"params\":{\"requestId\":7},\"result\":1}", &request));
 }
 
 test "a session/cancel ends the wait of a session/load or session/resume of its session only" {
