@@ -59,7 +59,7 @@ const UNREACHED_STATES: Record<string, string> = {
 };
 
 const PTY_DRIVER = [
-  "import fcntl, json, os, pty, select, struct, subprocess, sys, termios, time",
+  "import fcntl, json, os, pty, select, signal, struct, subprocess, sys, termios, time",
   "mode, fx_bin, cwd, stderr_path, needle_s, input_s, *argv = sys.argv[1:]",
   "needle = needle_s.encode('latin1')",
   "master, slave = pty.openpty()",
@@ -149,7 +149,10 @@ const PTY_DRIVER = [
   "        os.close(master)",
   "try: rc = proc.wait(timeout=3.0)",
   "except subprocess.TimeoutExpired:",
-  "    proc.kill()",
+  "    try: os.killpg(proc.pid, signal.SIGKILL)",
+  "    except (ProcessLookupError, PermissionError):",
+  "        try: proc.kill()",
+  "        except ProcessLookupError: pass",
   "    rc = proc.wait(timeout=2.0)",
   "if err_master is not None:",
   "    stderr_txt = drain(err_master).decode('utf-8', 'replace')",
@@ -405,6 +408,42 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
         mark({ termState: "hung_up", phase: "done", errKind: "TerminalHungUp", errOnOpenTerm: false, hasCatch: false, outcome: "quiet_129", msgPrinted: "none" });
       } finally {
         grokIssuer.stop(true);
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+
+    // 3b. A bare fx login on a terminal that hung up before it started ends
+    // quietly before its provider question, without starting the Vercel sign-in.
+    // Linux reports such a pty as not a terminal, which must not read as a pipe.
+    {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-login-")));
+      const home = join(root, "home");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      const issuerRequests: string[] = [];
+      const vercelIssuer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(request) {
+          issuerRequests.push(`${request.method} ${new URL(request.url).pathname}`);
+          return new Response("not found", { status: 404 });
+        },
+      });
+      try {
+        const closedLogin = await runPty({
+          mode: "immediate",
+          argv: ["login"],
+          cwd: root,
+          env: {
+            HOME: home,
+            FX_NO_OPEN_BROWSER: "1",
+            FX_TEST_OAUTH_ISSUER_URL: `http://127.0.0.1:${vercelIssuer.port}`,
+          },
+        });
+        expect(closedLogin).toEqual({ status: 129, stderr: "" });
+        expect(issuerRequests).toEqual([]);
+        mark({ termState: "hung_up", phase: "done", errKind: "TerminalHungUp", errOnOpenTerm: false, hasCatch: false, outcome: "quiet_129", msgPrinted: "none" });
+      } finally {
+        vercelIssuer.stop(true);
         rmSync(root, { recursive: true, force: true });
       }
     }

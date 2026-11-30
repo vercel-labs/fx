@@ -10,6 +10,7 @@ const transcript_runtime = @import("../transcript/runtime.zig");
 const approval_readiness = @import("approval_readiness.zig");
 const interaction_state = @import("interaction_state.zig");
 const picker_presentation = @import("picker_presentation.zig");
+const program_status = @import("../terminal/program_status.zig");
 const row_text = @import("row_text.zig");
 
 const Allocator = std.mem.Allocator;
@@ -1192,34 +1193,31 @@ fn appendFileApprovalChoiceLabel(
             return;
         }
     }
+    var label: std.Io.Writer.Allocating = .fromArrayList(alloc, out);
+    defer out.* = label.toArrayList();
+    writeFileApprovalChoiceLabel(&label.writer, request, choice_index) catch return error.OutOfMemory;
+}
+
+/// The file approval choice's label without the person's draft.
+fn writeFileApprovalChoiceLabel(
+    w: *std.Io.Writer,
+    request: permission_request.FileApprovalRequest,
+    choice_index: u8,
+) std.Io.Writer.Error!void {
     const verb = fileApprovalVerb(request);
     switch (choice_index) {
-        0 => {
-            try out.appendSlice(alloc, verb);
-            try out.appendSlice(alloc, " once");
-        },
+        0 => try w.print("{s} once", .{verb}),
         1 => {
-            try out.appendSlice(alloc, verb);
-            try out.appendSlice(alloc, " + allow ");
+            try w.print("{s} + allow ", .{verb});
             switch (request.scope) {
-                .workspace_files => try out.appendSlice(
-                    alloc,
-                    "workspace file access for this session",
-                ),
-                .external_tree => |root_tail| {
-                    try out.appendSlice(alloc, "file changes under ");
-                    try out.appendSlice(alloc, root_tail);
-                    try out.appendSlice(alloc, " for this session");
-                },
+                .workspace_files => try w.writeAll("workspace file access for this session"),
+                .external_tree => |root_tail| try w.print("file changes under {s} for this session", .{root_tail}),
             }
         },
-        2 => try out.appendSlice(
-            alloc,
-            if (request.intent == .equality_disclosure)
-                "Don't reveal"
-            else
-                "Don't apply",
-        ),
+        2 => try w.writeAll(if (request.intent == .equality_disclosure)
+            "Don't reveal"
+        else
+            "Don't apply"),
         else => {},
     }
 }
@@ -1686,26 +1684,68 @@ fn writeApprovalPlaceholder(writer: *std.Io.Writer, placeholder: []const u8) !vo
 }
 
 fn approvalChoiceLabel(approval: ApprovalProjection, choice: u8) []const u8 {
-    if (approval.request.confirmation_only) return switch (choice) {
+    if (!approval.request.confirmation_only and approval.amendmentChoice() == choice) return approvalAmendmentLabel(choice);
+    return requestChoiceLabel(approval.request, choice);
+}
+
+/// The numbered label of `choice` before the person types an amendment.
+fn requestChoiceLabel(request: permission_request.PermissionRequest, choice: u8) []const u8 {
+    if (request.confirmation_only) return switch (choice) {
         0 => "1. Confirm",
         1 => "2. Cancel",
         else => "",
     };
-    if (approval.amendmentChoice() == choice) return approvalAmendmentLabel(choice);
-    if (approval.request.tool_arguments_preview != null) {
+    if (request.tool_arguments_preview != null) {
         return switch (choice) {
             0 => "1. Allow once",
-            1 => approvalAlwaysChoice(approval, approval.request.label),
+            1 => approvalAlwaysChoice(request),
             2 => "3. Deny",
             else => "",
         };
     }
     return switch (choice) {
         0 => interaction_state.approval_once_label,
-        1 => approvalAlwaysChoice(approval, approval.request.label),
+        1 => approvalAlwaysChoice(request),
         2 => interaction_state.approval_deny_label,
         else => "",
     };
+}
+
+/// The Program Status message for `request`: the action that waits for
+/// approval, with the prompt's choices.
+pub fn programStatusMessage(request: permission_request.PermissionRequest, message: *program_status.MessageBuilder) []const u8 {
+    addProgramStatusChoices(request, message);
+    return message.finish(null, request.label);
+}
+
+/// Adds `request`'s choices to a Program Status message as the prompt
+/// numbers them, without the person's draft, so the report does not change
+/// while they type.
+fn addProgramStatusChoices(request: permission_request.PermissionRequest, message: *program_status.MessageBuilder) void {
+    const choice_count: u8 = if (request.confirmation_only) 2 else 3;
+    for (0..choice_count) |index| {
+        const choice: u8 = @intCast(index);
+        if (request.file) |file| {
+            // Longer than the cap, so the message marks a cut label with "...".
+            var buffer: [2 * program_status.max_choice_label_bytes]u8 = undefined;
+            var label: std.Io.Writer = .fixed(&buffer);
+            writeFileApprovalChoiceLabel(&label, file, choice) catch {
+                // A label longer than the buffer ends with "..." here, so the
+                // cut still shows when collapsed whitespace brings it under
+                // the cap.
+                const written = label.buffered();
+                const end = text_utils.utf8BackwardBoundary(written, written.len -| program_status.cut_marker.len);
+                @memcpy(buffer[end..][0..program_status.cut_marker.len], program_status.cut_marker);
+                message.addChoice(buffer[0 .. end + program_status.cut_marker.len], false);
+                continue;
+            };
+            message.addChoice(label.buffered(), false);
+            continue;
+        }
+        const numbered = requestChoiceLabel(request, choice);
+        // The message numbers each choice itself.
+        message.addChoice(if (std.mem.find(u8, numbered, ". ")) |end| numbered[end + 2 ..] else numbered, false);
+    }
 }
 
 fn approvalAmendmentLabel(choice: u8) []const u8 {
@@ -1962,11 +2002,11 @@ pub fn commandTargetForApproval(label: []const u8, command: ?[]const u8) ?[]cons
     return command orelse commandTarget(label);
 }
 
-fn approvalAlwaysChoice(approval: ApprovalProjection, label: []const u8) []const u8 {
-    if (approval.request.tool_arguments_preview != null) {
+fn approvalAlwaysChoice(request: permission_request.PermissionRequest) []const u8 {
+    if (request.tool_arguments_preview != null) {
         return "2. Allow this MCP tool for this session";
     }
-    if (commandLabelPrefix(label) != null) return "2. Yes, and don't ask again for this exact command";
+    if (commandLabelPrefix(request.label) != null) return "2. Yes, and don't ask again for this exact command";
     return "2. Yes, and don't ask again for this request";
 }
 
@@ -2023,6 +2063,64 @@ fn firstUrlHost(text: []const u8) ?[]const u8 {
         }
     }
     return null;
+}
+
+fn expectProgramStatusChoices(request: permission_request.PermissionRequest, expected: []const u8) !void {
+    var message: program_status.MessageBuilder = .{};
+    try std.testing.expectEqualStrings(expected, programStatusMessage(request, &message));
+}
+
+test "program status permission choices match the prompt's numbered choices" {
+    try expectProgramStatusChoices(
+        .{ .label = "shell.run git push" },
+        "shell.run git push [1] Yes [2] Yes, and don't ask again for this exact command [3] No",
+    );
+    try expectProgramStatusChoices(
+        .{ .label = "write_file notes.md" },
+        "write_file notes.md [1] Yes [2] Yes, and don't ask again for this request [3] No",
+    );
+    try expectProgramStatusChoices(
+        .{ .label = "mcp docs.search", .tool_arguments_preview = "{\"q\":\"x\"}" },
+        "mcp docs.search [1] Allow once [2] Allow this MCP tool for this session [3] Deny",
+    );
+    try expectProgramStatusChoices(
+        .{ .label = "Remember allow for this saved session", .confirmation_only = true },
+        "Remember allow for this saved session [1] Confirm [2] Cancel",
+    );
+
+    const preview = diff_mod.FileChangePreview{ .path = "note.txt", .lines = &.{}, .additions = 0, .deletions = 0, .truncated = false };
+    try expectProgramStatusChoices(
+        .{ .label = "edit_file note.txt", .file = .{ .kind = .edit, .intent = .mutation, .preview = preview, .scope = .workspace_files } },
+        "edit_file note.txt [1] Apply once [2] Apply + allow workspace file access for this session [3] Don't apply",
+    );
+    try expectProgramStatusChoices(
+        .{ .label = "write_file …/external/a.txt", .file = .{ .kind = .write, .intent = .equality_disclosure, .preview = preview, .scope = .{ .external_tree = "…/external" } } },
+        "write_file …/external/a.txt [1] Reveal once [2] Reveal + allow file changes under …/external for this session [3] Don't reveal",
+    );
+    // A folder name longer than the label buffer is cut there with "...",
+    // which stays even when its whitespace collapses below the label cap.
+    try expectProgramStatusChoices(
+        .{ .label = "write_file /sp/a.txt", .file = .{ .kind = .write, .intent = .mutation, .preview = preview, .scope = .{ .external_tree = text_utils.repeat(" ", 290) ++ "dir" } } },
+        "write_file /sp/a.txt [1] Apply once [2] Apply + allow file changes under ... [3] Don't apply",
+    );
+    try expectProgramStatusChoices(
+        .{ .label = "write_file /sp/a.txt", .file = .{ .kind = .write, .intent = .mutation, .preview = preview, .scope = .{ .external_tree = "/sp/" ++ text_utils.repeat("é", 200) } } },
+        "write_file /sp/a.txt [1] Apply once [2] Apply + allow file changes under /sp/" ++ text_utils.repeat("é", 60) ++ "... [3] Don't apply",
+    );
+
+    // The labels are the ones the prompt draws, without their numbers.
+    const projection: ApprovalProjection = .{
+        .request = .{ .label = "shell.run git push" },
+        .choice_index = 0,
+        .amendment_choice = null,
+        .allow_draft = "",
+        .allow_draft_cursor = 0,
+        .deny_draft = "",
+        .deny_draft_cursor = 0,
+        .review = null,
+    };
+    try std.testing.expectEqualStrings("1. Yes", approvalChoiceLabel(projection, 0));
+    try std.testing.expectEqualStrings("3. No", approvalChoiceLabel(projection, 2));
 }
 
 test "file approval full frame uses canonical vertical copy and spacing" {

@@ -281,7 +281,7 @@ pub fn composeAgentsMenuRow(
 const hint_variants = [_][]const u8{
     "↑↓ preview     enter switch     esc back",
     "↑↓ preview  enter switch  esc back",
-    "↑↓ preview  enter  esc",
+    "↑↓ preview  enter switch  esc",
     "enter switch  esc back",
 };
 
@@ -314,6 +314,21 @@ pub fn hintVariants(projection: AgentsMenuProjection) []const []const u8 {
     if (projection.search.len > 0) return &search_hint_variants;
     if (projection.selected_closable) return &closable_hint_variants;
     return &hint_variants;
+}
+
+test "agents menu hints run strictly widest to narrowest, so every variant can show" {
+    // The footer shows the first variant that fits, so a variant no narrower
+    // than the one before it never shows.
+    for ([_][]const []const u8{ &hint_variants, &closable_hint_variants, &search_hint_variants }) |variants| {
+        for (variants[1..], 0..) |variant, index| {
+            try std.testing.expect(display_width.visibleWidth(variant) < display_width.visibleWidth(variants[index]));
+        }
+    }
+    // At 32 columns the plain list still says what Enter does.
+    const at_32 = for (hint_variants) |variant| {
+        if (display_width.visibleWidth(variant) <= 32) break variant;
+    } else hint_variants[hint_variants.len - 1];
+    try std.testing.expect(std.mem.find(u8, at_32, "enter switch") != null);
 }
 
 /// The visible text of row `row_index`, and whether it is drawn selected.

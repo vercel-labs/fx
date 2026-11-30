@@ -207,6 +207,25 @@ pub const ProviderBlock = struct {
     /// system message text each. Later requests send it unchanged, so
     /// nothing before those turns changes (D94).
     runtime_context: []const []const u8 = &.{},
+    /// The effort the compaction request named, for a model that takes
+    /// effort changes as messages. Later requests name it too, so the block's
+    /// reasoning stays valid (D106). An older block has none.
+    reasoning_anchor: ?[]const u8 = null,
+
+    /// Leaves out an absent anchor, so a block without one keeps the bytes an
+    /// fx from before anchors wrote.
+    pub fn jsonStringify(self: ProviderBlock, writer: anytype) !void {
+        try writer.beginObject();
+        inline for (.{ "provider", "model", "text", "parts_json", "kept_turns", "runtime_context" }) |name| {
+            try writer.objectField(name);
+            try writer.write(@field(self, name));
+        }
+        if (self.reasoning_anchor) |anchor| {
+            try writer.objectField("reasoning_anchor");
+            try writer.write(anchor);
+        }
+        try writer.endObject();
+    }
 };
 
 /// The provider block a checkpoint holds, or null for fx's own summary.
@@ -345,6 +364,16 @@ fn unreadable(summary: []const u8, reason: []const u8) ?Payload {
 
 /// What the model reads for a payload checkpoint. Caller owns it.
 pub fn render(alloc: Allocator, payload: Payload) Allocator.Error![]u8 {
+    return renderWith(alloc, payload, true);
+}
+
+/// What `render` writes for `payload` except the text of its turns
+/// (`renderTurn`), which goes after a line break inside it. Caller owns it.
+pub fn renderFrame(alloc: Allocator, payload: Payload) Allocator.Error![]u8 {
+    return renderWith(alloc, payload, false);
+}
+
+fn renderWith(alloc: Allocator, payload: Payload, with_turns: bool) Allocator.Error![]u8 {
     var text: std.ArrayList(u8) = .empty;
     errdefer text.deinit(alloc);
     try text.appendSlice(alloc, "<compacted_conversation>\nThis is the earlier part of this conversation, compacted. The user's messages and the assistant's final replies shown here are exact. " ++
@@ -358,7 +387,7 @@ pub fn render(alloc: Allocator, payload: Payload) Allocator.Error![]u8 {
     } else if (payload.earlier.len > 0) {
         try text.print(alloc, "Earlier summary:\n{s}\n\n", .{payload.earlier});
     }
-    for (payload.turns) |turn| try renderTurn(alloc, &text, turn);
+    if (with_turns) for (payload.turns) |turn| try renderTurn(alloc, &text, turn);
     if (payload.open) |open| {
         try text.appendSlice(alloc, "Turn in progress, whose first user message follows this:\n");
         for (open.users) |user| try text.print(alloc, "User, added while the assistant worked:\n{s}\n\n", .{user});
@@ -373,7 +402,8 @@ pub fn render(alloc: Allocator, payload: Payload) Allocator.Error![]u8 {
     return text.toOwnedSlice(alloc);
 }
 
-fn renderTurn(alloc: Allocator, text: *std.ArrayList(u8), turn: Turn) Allocator.Error!void {
+/// Appends what `render` writes for `turn`, which ends at a line break.
+pub fn renderTurn(alloc: Allocator, text: *std.ArrayList(u8), turn: Turn) Allocator.Error!void {
     if (turn.number > 0) try text.print(alloc, "Turn {d}\n", .{turn.number});
     for (turn.users, 0..) |user, index| {
         try appendLabel(alloc, text, "User", turn.number);
@@ -707,6 +737,32 @@ test "payload checkpoints round trip and render each turn in order, then the ent
     try testing.expect(std.mem.startsWith(u8, text, "<compacted_conversation>\n"));
     try testing.expect(std.mem.find(u8, text, marker) == null);
     try testing.expect(std.mem.find(u8, text, "\"turn_count\"") == null);
+}
+
+test "a provider block keeps the request effort it was written at, and an older block reads without one (D106)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const runtime_context = [_][]const u8{"ctx"};
+    const block: ProviderBlock = .{ .provider = "gateway", .model = "openai/gpt-6.1-sol", .parts_json = "[]", .kept_turns = 2, .runtime_context = &runtime_context };
+    // The bytes an fx from before the anchor wrote for this block, and still
+    // writes for a block without one.
+    const older = "{\"provider\":\"gateway\",\"model\":\"openai/gpt-6.1-sol\",\"text\":\"\",\"parts_json\":\"[]\",\"kept_turns\":2,\"runtime_context\":[\"ctx\"]}";
+    var plain: std.Io.Writer.Allocating = .init(arena);
+    try std.json.Stringify.value(block, .{}, &plain.writer);
+    try testing.expectEqualStrings(older, plain.written());
+
+    var anchored_block = block;
+    anchored_block.reasoning_anchor = "high";
+    var anchored: std.Io.Writer.Allocating = .init(arena);
+    try std.json.Stringify.value(anchored_block, .{}, &anchored.writer);
+    try testing.expectEqualStrings(older[0 .. older.len - 1] ++ ",\"reasoning_anchor\":\"high\"}", anchored.written());
+
+    const saved = try encode(arena, .{ .provider = anchored_block });
+    try testing.expectEqualStrings("high", (try providerBlock(arena, saved)).?.reasoning_anchor.?);
+    const older_saved = try encode(arena, .{ .provider = block });
+    try testing.expect((try providerBlock(arena, older_saved)).?.reasoning_anchor == null);
+    try testing.expectEqualStrings("ctx", (try providerBlock(arena, older_saved)).?.runtime_context[0]);
 }
 
 test "the turn in progress shows its summary, added messages and tools" {

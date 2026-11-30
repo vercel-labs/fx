@@ -25,6 +25,8 @@ OLD_SHA = "2222222222222222222222222222222222222222"
 # checks) still runs on every push to main, but a dev build does not wait.
 DEV_GATE_JOBS = {
     "zig_mode",
+    "checks",
+    "drivers",
     "build",
     "sdk-wasm",
     "sdk-napi",
@@ -127,6 +129,12 @@ def job_key(job: str, key: str) -> str:
     return "" if match is None else match.group(1).strip()
 
 
+def has_line(text: str, line: str) -> bool:
+    """Whether `line` is a whole YAML line of `text`, maybe with a comment
+    after it; a commented-out line does not count."""
+    return re.search(rf"(?m)^[ \t]*{re.escape(line)}(?:[ \t]+(?:#.*)?)?$", text) is not None
+
+
 def needs(job: str) -> set[str]:
     value = job_key(job, "needs")
     return set(re.findall(r"[A-Za-z0-9_-]+", value))
@@ -207,13 +215,21 @@ class DevReleaseScheduleTests(unittest.TestCase):
         # forward-only rule must not take the channel's commit from the CDN.
         publish = self.jobs["publish"]
         permissions = job_key(publish, "permissions")
-        self.assertIn("actions: read", permissions)
-        self.assertIn("contents: read", permissions)
+        self.assertTrue(has_line(permissions, "actions: read"))
+        self.assertTrue(has_line(permissions, "contents: read"))
         decide = step_script(publish, "Decide whether the dev channel moves")
         self.assertIn('"$CHANNEL_SHA"', decide)
         self.assertNotIn("releases.fx.sh", decide)
         self.assertIn("CHANNEL_SHA: ${{ steps.channel.outputs.sha }}", publish)
         self.assertLess(publish.index(CHANNEL_STEP), publish.index("Decide whether the dev channel moves"))
+
+    def test_a_commented_out_permission_is_not_granted(self) -> None:
+        workflow = DEV_RELEASE_PATH.read_text(encoding="utf-8")
+        for scope in ("actions: read", "contents: read"):
+            with self.subTest(scope):
+                broken = workflow.replace(f"      {scope}\n", f"      # {scope}\n", 1)
+                self.assertNotEqual(workflow, broken)
+                self.assertFalse(has_line(job_key(jobs(broken)["publish"], "permissions"), scope))
 
     def test_publish_downloads_only_its_own_artifacts(self) -> None:
         own = artifact_names(self.workflow, "actions/upload-artifact@v4")
@@ -461,11 +477,17 @@ class DevReleaseStepTests(unittest.TestCase):
             for edit, wrong in edits.items():
                 with self.subTest(step=step, edit=edit):
                     self.write_answers({RUNS_PATH: {"workflow_runs": []}})
+                    (self.root / "curl_calls").unlink(missing_ok=True)
                     result = self.run_step(
                         job, step, [OLD_SHA], script=script.replace(call, wrong),
                         EVENT_NAME="schedule", BUILD_SHA=BUILD_SHA, REPO="vercel-labs/fx",
                     )
                     self.assertIn("fake curl refuses", result.stderr, result.stdout + result.stderr)
+                    # The step catches curl's failure, so it goes on, but with
+                    # no commit read: the refused call never answered.
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(self.calls("curl"), 0)
+                    self.assertIn("no readable commit", result.stdout)
 
     def test_channel_falls_back_to_dev_json_without_scheduled_runs(self) -> None:
         self.write_answers({RUNS_PATH: {"workflow_runs": []}})

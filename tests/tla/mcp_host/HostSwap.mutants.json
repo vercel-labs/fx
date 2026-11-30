@@ -1,0 +1,50 @@
+[
+  {
+    "description": "The swap stops the old host while a lease is held (replaceHost calls `old.stop()` whatever `leases` says)",
+    "old": "    /\\ owesStop' = IF cur = None THEN owesStop ELSE [owesStop EXCEPT ![cur] = (leases[cur] = 0)]",
+    "new": "    /\\ owesStop' = IF cur = None THEN owesStop ELSE [owesStop EXCEPT ![cur] = TRUE]",
+    "invariant": "NoUseOfStoppedHost"
+  },
+  {
+    "description": "Removing the last server closes the reused host's servers before Swap(None) even while a lease is held (loadHost empty reload)",
+    "old": "    /\\ owesStop' = IF cur = None THEN owesStop ELSE [owesStop EXCEPT ![cur] = (leases[cur] = 0)]",
+    "new": "    /\\ owesStop' = IF cur = None THEN owesStop ELSE [owesStop EXCEPT ![cur] = (n = None \\/ leases[cur] = 0)]",
+    "invariant": "NoUseOfStoppedHost"
+  },
+  {
+    "description": "The swap waits for the old host's leases to end",
+    "old": "    /\\ swaps < MaxSwaps  \\* the bound\n",
+    "new": "    /\\ swaps < MaxSwaps  \\* the bound\n    /\\ IF cur = None THEN TRUE ELSE leases[cur] = 0\n",
+    "invariant": "SwapAlwaysEnabled"
+  },
+  {
+    "description": "The last release of a retired host forgets its stop (releaseHost without `h.stop()`)",
+    "old": "owesStop[h] \\/ (retired[h] /\\ leases[h] = 1)",
+    "new": "owesStop[h]",
+    "property": "RetiredHostStops"
+  },
+  {
+    "description": "An operation reads the host outside the mutex, so it can lease a host after its swap and stop",
+    "old": "          /\\ h = cur  \\* the mutex: the host is read and leased in one step",
+    "new": "          /\\ phase[h] # \"unborn\"  \\* the host was read before the mutex",
+    "invariant": "NoUseOfStoppedHost"
+  },
+  {
+    "description": "The new host starts its server before the retired host's process has exited (no wait for retired runtimes)",
+    "old": "    /\\ (retired[h] \\/ Retiring = {})  \\* Runtime.waitsForRetired",
+    "new": "    /\\ TRUE  \\* no wait",
+    "invariant": "NoServerBesideRetired"
+  },
+  {
+    "description": "An operation that holds a lease never ends, so nothing releases it",
+    "old": "    /\\ \\A o \\in Ops : WF_vars(Release(o))\n",
+    "new": "",
+    "property": "EveryLeaseReleased"
+  },
+  {
+    "description": "A release forgets to count its lease down",
+    "old": "leases' = [leases EXCEPT ![h] = leases[h] - 1]",
+    "new": "leases' = leases",
+    "invariant": "LeasesCounted"
+  }
+]

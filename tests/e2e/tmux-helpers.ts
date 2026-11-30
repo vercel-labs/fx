@@ -187,9 +187,17 @@ export function hasEmptyComposer(pane: string): boolean {
   return pane.split("\n").some(isEmptyComposerLine);
 }
 
-/** The pane shows no running turn: its live "Generating (" status row is gone. A reply's last line can show before its turn ends, so a reply marker alone does not mean the turn is over or saved. */
+const LIVE_TURN_STATUS_ROW =
+  /^(?:•\s+|\s*)(?:Thinking|Generating|Running|Compacting \d+%|Stopping compaction)(?: \(|…|[ \t]*$)/m;
+// Live recovery rows come from `src/core/recovery/recovery.zig` and match the first line only so narrow-pane wrapping never hides them. Only rows where fx continues by itself (`waitingStatus`, `retryingStatus`, and `signInStatus`) block settling; `dailyLimitStatus` and stop `needStatus` rows wait for the person.
+const LIVE_TURN_RECOVERY_ROWS = [
+  /^(?:•\s+|\s*)(?:Conversation too long ·(?:\s+(?:compacting|retrying)|[ \t]*$)|Resuming the interrupted\b|Signed in · retrying\b|Retrying · (?:retrying|attempt)\b|Blocked by the content filter(?:\s+·|[ \t]*$)|(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited) · retrying\b|Gateway refused the login ·(?:\s+retrying|[ \t]*$))/m,
+  /^⚠ (?:Offline · next try\b|(?:Connection lost|Unreadable reply|Gateway error|Rate limited|Conversation too long|Retrying) · next\b|Gateway refused the login ·(?: next\b|[ \t]*$)|Sign-in expired · waiting\b)/m,
+];
+
+/** The pane shows no running turn: none of the live turn, compaction, or retry activity rows remain. A reply's last line can show before its turn ends, so a reply marker alone does not mean the turn is over or saved. Post-turn rows such as `• waiting on N subagents ...`, `● Running <command>`, and completed `Ran ...` / `(↑... ↓...)` lines do not block settling. */
 export function turnSettled(pane: string): boolean {
-  return !pane.includes("Generating (");
+  return !LIVE_TURN_STATUS_ROW.test(pane) && LIVE_TURN_RECOVERY_ROWS.every((pattern) => !pattern.test(pane));
 }
 
 export function fakeGatewaySse(events: object[]) {
@@ -1713,4 +1721,12 @@ export function tmuxAvailable(): boolean {
   } catch {
     return false;
   }
+}
+
+export function lastComposerLine(pane: string): string | undefined {
+  const barLines = pane
+    .split("\n")
+    .map((line) => line.trimEnd())
+    .filter((line) => line.startsWith("┃"));
+  return barLines.at(-1);
 }

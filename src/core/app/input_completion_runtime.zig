@@ -187,10 +187,6 @@ pub fn CompletionRuntime(comptime App: type) type {
             return true;
         }
 
-        pub fn routePlainVertical(app: *App, agent: *AppAgent, direction: visual_layout.Direction, delta: i32) !void {
-            try routeComposerVertical(app, agent, direction, delta, false, false);
-        }
-
         pub fn routeComposerVertical(
             app: *App,
             agent: *AppAgent,
@@ -784,6 +780,11 @@ pub fn CompletionRuntime(comptime App: type) type {
             if (comptime @hasField(App, "model_cache")) {
                 if (app.model_cache.menu.active) return true;
             }
+            if (comptime @hasField(App, "mcp")) {
+                if (comptime @hasDecl(@TypeOf(app.mcp), "hostMenuActive")) {
+                    if (app.mcp.hostMenuActive()) return true;
+                }
+            }
             if (app.input_runtime.effort_menu.active) return true;
             if (comptime @hasField(@TypeOf(app.input_runtime), "usage_menu")) {
                 if (app.input_runtime.usage_menu.active) return true;
@@ -1375,8 +1376,69 @@ pub fn CompletionRuntime(comptime App: type) type {
             // The picker borrows the composer as its query box. The person's
             // draft goes back when the pick or the close is done, so a choice
             // made for a subagent never costs them what they typed.
-            if (comptime @hasField(App, "input_runtime")) app.input_runtime.stashModelPickerDraft();
+            if (comptime @hasField(App, "input_runtime")) {
+                closeComposerMenusForPicker(app, "card_model_picker");
+                // A Ctrl+P flow gives its draft back first, so the draft set
+                // aside below is the person's and not the catalog's query. A
+                // card picker already open keeps the draft it set aside.
+                const InputRuntime = @TypeOf(app.input_runtime);
+                if (comptime @hasField(InputRuntime, "model_picker_draft")) {
+                    if (app.input_runtime.model_picker_draft != null) {
+                        debug_trace.logf("input", "model picker closed and its query cleared reason=card_model_picker query_bytes={d}", .{app.input_runtime.edit_state.input.items.len});
+                        _ = app.input_runtime.restoreShortcutModelPickerDraft(app.alloc);
+                    }
+                }
+                app.input_runtime.stashModelPickerDraft();
+            }
             try openCurrentModelPicker(app);
+        }
+
+        /// A model picker or key prompt that a worker or a card opens takes
+        /// the composer, so every menu that holds the composer or the footer
+        /// closes first: one left open would hide it or take Enter, Esc, and
+        /// Ctrl+C ahead of it. `/effort`, `/usage`, and the agent list give
+        /// back the draft they set aside, so their query is never kept as the
+        /// draft. The other menus set nothing aside, so the composer keeps its
+        /// text: a shortcut bound to `/help` or `/status` opens it over the
+        /// person's draft, and a `$` skill list reads its query from the draft.
+        pub fn closeComposerMenusForPicker(app: *App, reason: []const u8) void {
+            const InputRuntime = @TypeOf(app.input_runtime);
+            if (comptime @hasDecl(InputRuntime, "cancelEffortMenu")) _ = app.input_runtime.cancelEffortMenu(app.alloc, reason);
+            if (comptime @hasField(InputRuntime, "usage_menu")) app_commands.Handlers(App).closeUsageMenu(app, reason);
+            if (comptime @hasField(InputRuntime, "help_menu")) app.input_runtime.help_menu.close();
+            if (comptime @hasField(InputRuntime, "settings_menu")) app.input_runtime.settings_menu.close();
+            if (comptime @hasField(InputRuntime, "statusline_menu")) app.input_runtime.statusline_menu.close();
+            if (comptime @hasField(InputRuntime, "info_panel")) app.input_runtime.info_panel.close();
+            if (comptime @hasField(InputRuntime, "workspace_menu")) app.input_runtime.workspace_menu.close();
+            if (comptime @hasField(App, "model_cache")) {
+                if (app.model_cache.menu.active) app.model_cache.closeMenu();
+            }
+            if (comptime @hasField(App, "mcp") and
+                @hasDecl(@TypeOf(app.mcp), "hostMenuActive") and
+                @hasDecl(@TypeOf(app.mcp), "closeHostMenu"))
+            {
+                if (app.mcp.hostMenuActive()) app.mcp.closeHostMenu();
+            }
+            if (comptime @hasField(App, "skills")) {
+                if (app.skills.menu.active) app.skills.closeMenu();
+            }
+            if (comptime agents.hasAgentField(App, "session_persistence")) {
+                // The session picker and `/fork` are the composer's agent's.
+                // A hidden subagent's events run with that subagent as the
+                // screen's owner (`visitScreen`), so `screenAgentOf` would
+                // name it.
+                const composer_agent: *AppAgent = if (comptime @hasField(App, "agent_on_screen"))
+                    (if (app.agent_on_screen) |child| &child.agent else &app.main_agent)
+                else
+                    agents.screenAgentOf(app);
+                if (composer_agent.session_persistence.session_picker.active) {
+                    app_session_runtime.Runtime(App).cancelSessionPickerToComposer(app, composer_agent);
+                }
+                if (composer_agent.session_persistence.fork_menu.active()) {
+                    composer_agent.session_persistence.fork_menu.close(app.alloc);
+                }
+            }
+            if (comptime @hasDecl(App, "openAgentsMenu")) _ = app_agents_runtime.Runtime(App).closeMenu(app);
         }
 
         pub fn openCurrentModelPicker(app: *App) !void {
@@ -2383,4 +2445,79 @@ test "file picker loading Tab preserves pending request and Enter never queues a
     try std.testing.expectEqual(edit_contract.InsertResult.inactive, (try rt.submitFilePickerOnEnter(&app, (&app).agent(), 4096)).?);
     rt.navigateFilePicker(&app, (&app).agent(), 1);
     try std.testing.expectEqual(edit_contract.InsertResult.inserted, (try rt.submitFilePickerOnEnter(&app, (&app).agent(), 4096)).?);
+}
+
+test "FXC-2023 T5: catalogMenuOwnsSurface treats active /mcp menu as owning composer surface" {
+    const alloc = std.testing.allocator;
+    const McpSurfaceTestApp = struct {
+        alloc: std.mem.Allocator,
+        input_runtime: core_input_runtime.Runtime = .{},
+        main_agent: struct {
+            pending_images: std.ArrayList(types.ImageAttachment) = .empty,
+            stream: types.StreamState = .{},
+        } = .{},
+        mcp: struct {
+            host_menu_active: bool = false,
+
+            pub fn hostMenuActive(self: *const @This()) bool {
+                return self.host_menu_active;
+            }
+        } = .{},
+
+        pub fn mcpHostMenuKey(_: *@This(), _: anytype) !void {}
+        pub fn slashRegistry(_: *const @This()) command_specs.SlashRegistry {
+            return .{};
+        }
+        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+            return &self.main_agent;
+        }
+    };
+
+    var app: McpSurfaceTestApp = .{ .alloc = alloc };
+    defer app.input_runtime.deinit(alloc);
+    app.mcp.host_menu_active = true;
+
+    const rt = CompletionRuntime(McpSurfaceTestApp);
+    try std.testing.expect(rt.catalogMenuOwnsSurface(&app, app.agent()));
+    try std.testing.expect(!rt.inlineCompletionSurfaceAvailable(&app, app.agent()));
+    try std.testing.expect(!rt.filePickerEligible(&app, app.agent()));
+}
+
+test "FXC-2235: closeComposerMenusForPicker closes app.mcp host menu without mcpHostMenuKey" {
+    const alloc = std.testing.allocator;
+    const McpOnlyFakeApp = struct {
+        alloc: std.mem.Allocator,
+        input_runtime: core_input_runtime.Runtime = .{},
+        shell: struct {
+            render_requests: RenderRequests = .{},
+            const RenderRequests = struct {
+                pub fn request(_: *@This(), _: anytype) void {}
+            };
+        } = .{},
+        mcp: McpProbe = .{},
+
+        const McpProbe = struct {
+            active: bool = true,
+            active_calls: usize = 0,
+            close_calls: usize = 0,
+
+            pub fn hostMenuActive(self: *@This()) bool {
+                self.active_calls += 1;
+                return self.active;
+            }
+
+            pub fn closeHostMenu(self: *@This()) void {
+                self.close_calls += 1;
+                self.active = false;
+            }
+        };
+    };
+
+    var app: McpOnlyFakeApp = .{ .alloc = alloc };
+    defer app.input_runtime.deinit(alloc);
+
+    CompletionRuntime(McpOnlyFakeApp).closeComposerMenusForPicker(&app, "worker_model_picker");
+    try std.testing.expectEqual(@as(usize, 1), app.mcp.active_calls);
+    try std.testing.expectEqual(@as(usize, 1), app.mcp.close_calls);
+    try std.testing.expect(!app.mcp.active);
 }
