@@ -150,6 +150,41 @@ fn liveSessionWaitTimeout(wait: LiveSessionWait, processing: bool, now_ms: u64) 
     };
 }
 
+/// Whether a frame painted the transcript entry `entry_id`. Entries paint in
+/// order, so a painted row of it or of any later entry means it was painted.
+fn savedNoticePainted(rows: anytype, entry_id: u32) bool {
+    for (rows) |row| {
+        const painted_id: ?u32 = switch (row.source) {
+            .entry => |entry| entry.entry_id,
+            .folded_command_output => |folded| folded.entry_id,
+            else => null,
+        };
+        if (painted_id) |id| {
+            if (id >= entry_id) return true;
+        }
+    }
+    return false;
+}
+
+test "a save-failure notice counts as painted only when its row or a later one was painted" {
+    const transcript_blocks = @import("../../ui/render_engine/transcript_blocks.zig");
+    const RowProvenance = transcript_blocks.RowProvenance;
+    const earlier = [_]RowProvenance{
+        .{ .row = 1, .source = .{ .entry = .{ .entry_id = 6, .entry_class = .system_notice } } },
+        .{ .row = 2, .source = .boundary_blank },
+    };
+    try std.testing.expect(!savedNoticePainted(&earlier, 7));
+    try std.testing.expect(!savedNoticePainted(&[_]RowProvenance{}, 7));
+    const with_notice = earlier ++ [_]RowProvenance{
+        .{ .row = 3, .source = .{ .entry = .{ .entry_id = 7, .entry_class = .system_notice } } },
+    };
+    try std.testing.expect(savedNoticePainted(&with_notice, 7));
+    const later_only = [_]RowProvenance{
+        .{ .row = 1, .source = .{ .folded_command_output = .{ .entry_id = 9, .stream = .stdout } } },
+    };
+    try std.testing.expect(savedNoticePainted(&later_only, 7));
+}
+
 fn decideLiveSessionTransition(
     cooperative: bool,
     processing: bool,
@@ -1385,6 +1420,9 @@ pub fn Runtime(comptime App: type) type {
             background_policy: BackgroundSessionPolicy,
             preserve_scrollback: bool,
         ) !void {
+            // Read before the handoff moves the painted rows; applied only once
+            // the switch goes ahead, since a deferred handoff paints again.
+            const unpainted_save_failure = unpaintedSaveFailure(app, agent);
             if (preserve_scrollback) {
                 if (comptime @hasField(App, "terminal")) {
                     if (comptime @hasField(@TypeOf(app.terminal), "alternate_screen_owner")) {
@@ -1395,6 +1433,7 @@ pub fn Runtime(comptime App: type) type {
                 try app.shell.commitVisibleTranscriptBeforeFreshSession(app.alloc, &app.metrics);
                 beginLiveSessionCancellation(app, agent);
             }
+            carryUnpaintedSaveFailure(agent, unpainted_save_failure);
             errdefer noteSwitchSaveFailure(app, agent);
             retireLiveSessionCompaction(agent);
             clearCachedSessionTitle(app, agent);
@@ -3259,6 +3298,8 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn writeSaveFailureNotice(app: *App, failure: anyerror) !void {
+            const entry_id_before = nextTranscriptEntryId(app);
+            defer rememberWrittenSaveFailure(app, entry_id_before, failure);
             if (comptime @hasDecl(App, "writeDomainNotice")) {
                 var plain_buf: [96]u8 = undefined;
                 const body = try app.alloc.print(
@@ -3300,6 +3341,62 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
             try writeSaveFailureNotice(app, failure);
+        }
+
+        fn nextTranscriptEntryId(app: *App) ?u32 {
+            if (comptime !@hasField(App, "shell") or !@hasField(@TypeOf(app.shell), "notebook")) return null;
+            return app.shell.notebook.next_entry_id;
+        }
+
+        /// Keeps the entry of a save-failure notice that was just written, so a
+        /// switch can tell whether a frame painted it.
+        fn rememberWrittenSaveFailure(app: *App, entry_id_before: ?u32, failure: anyerror) void {
+            if (comptime !agents.hasAgentField(App, "session_persistence") or
+                !@hasField(@TypeOf(agents.screenAgentOf(app).session_persistence), "written_save_failure"))
+            {
+                return;
+            }
+            const entry_id = entry_id_before orelse return;
+            if (nextTranscriptEntryId(app) == entry_id) return;
+            agents.screenAgentOf(app).session_persistence.written_save_failure = .{ .entry_id = entry_id, .failure = failure };
+        }
+
+        /// The failure of a save-failure notice that no frame painted yet. A
+        /// switch hands off only painted rows and then clears the transcript, so
+        /// such a notice must go to the next session.
+        fn unpaintedSaveFailure(app: *App, agent: *AppAgent) ?anyerror {
+            if (comptime !agents.hasAgentField(App, "session_persistence") or
+                !@hasField(@TypeOf(agent.session_persistence), "written_save_failure") or
+                !@hasField(App, "shell") or !@hasDecl(@TypeOf(app.shell), "committedRowProvenance"))
+            {
+                return null;
+            }
+            const written = agent.session_persistence.written_save_failure orelse return null;
+            if (savedNoticePainted(app.shell.committedRowProvenance(), written.entry_id)) return null;
+            return written.failure;
+        }
+
+        /// Moves an unpainted save-failure notice to the next session once the
+        /// switch is committed. `noteSwitchSaveFailure` writes it there.
+        fn carryUnpaintedSaveFailure(agent: *AppAgent, unpainted: ?anyerror) void {
+            if (comptime !agents.hasAgentField(App, "session_persistence") or
+                !@hasField(@TypeOf(agent.session_persistence), "written_save_failure"))
+            {
+                return;
+            }
+            agent.session_persistence.written_save_failure = null;
+            const failure = unpainted orelse return;
+            if (agent.session_persistence.switch_deferred_save_failure != null) {
+                // The pacer's held failure is newer; keep it and trace this one.
+                debug_trace.logf(
+                    "session",
+                    "save failure notice dropped kind=semantic_notice size=1 reason=superseded_switch save_err={s}",
+                    .{@errorName(failure)},
+                );
+                return;
+            }
+            agent.session_persistence.switch_deferred_save_failure = failure;
+            debug_trace.logf("session", "save failure notice carried reason=unpainted_at_switch save_err={s}", .{@errorName(failure)});
         }
 
         pub fn writeDroppedSaveFailureNotice(app: *App, failure: anyerror, reason: []const u8) void {
@@ -15561,9 +15658,10 @@ test "session switch keeps deferred save-failure notice on screen once after cle
     try Runtime(SwitchSaveNoticeApp).newSession(&app, app.agent());
     try std.testing.expectEqual(@as(usize, 1), countTranscriptSaveFailureNotices(&app.shell));
 
-    // A subsequent /new when no deferred save failure remains must not duplicate the notice.
+    // No frame painted the notice in this test, so a second /new carries it
+    // once more: the new session shows it once, never twice.
     try Runtime(SwitchSaveNoticeApp).newSession(&app, app.agent());
-    try std.testing.expectEqual(@as(usize, 0), countTranscriptSaveFailureNotices(&app.shell));
+    try std.testing.expectEqual(@as(usize, 1), countTranscriptSaveFailureNotices(&app.shell));
 
     // 2. /fork (preserve_scrollback = false) while pacer holds a deferred save failure.
     try app.agent().session_persistence.v2.?.commitTurn(turn, types.ConversationLanguage.default());
@@ -15618,5 +15716,36 @@ test "a save failure that finishes while a session switch waits shows once after
     try std.testing.expectEqual(before, countTranscriptSaveFailureNotices(&app.shell));
     try Runtime(SwitchSaveNoticeApp).cancelPendingLiveSessionForTimeout(&app, app.agent());
     try std.testing.expectEqual(before + 1, countTranscriptSaveFailureNotices(&app.shell));
+    try std.testing.expect(app.agent().session_persistence.switch_deferred_save_failure == null);
+}
+
+test "a save failure whose notice no frame painted yet shows once after a switch that starts later" {
+    const alloc = std.testing.allocator;
+    const app_callbacks = @import("app_callbacks.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var app = try SwitchSaveNoticeApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(SwitchSaveNoticeApp).initializePersistence(&app, app.agent(), true);
+    try Runtime(SwitchSaveNoticeApp).beginFresh(&app, app.agent(), .later, null);
+    Runtime(SwitchSaveNoticeApp).enableSessionStores(&app, app.agent());
+
+    // The reveal finishes with a failed save while no switch waits, so the
+    // notice goes into this transcript. No frame paints it before /new.
+    const finished = app_callbacks.Bindings(SwitchSaveNoticeApp).finishPromptPresentation(&app, .{ .save_failure = error.FileTooBig });
+    try std.testing.expect(finished == .committed);
+    try std.testing.expectEqual(@as(usize, 1), countTranscriptSaveFailureNotices(&app.shell));
+
+    try Runtime(SwitchSaveNoticeApp).newSession(&app, app.agent());
+    try std.testing.expectEqual(@as(usize, 1), countTranscriptSaveFailureNotices(&app.shell));
     try std.testing.expect(app.agent().session_persistence.switch_deferred_save_failure == null);
 }

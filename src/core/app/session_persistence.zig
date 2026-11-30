@@ -35,6 +35,12 @@ pub const BackgroundSessionPolicy = enum {
     stop_forget,
 };
 
+/// A save-failure notice in the transcript: its entry and the save's error.
+pub const WrittenSaveFailure = struct {
+    entry_id: u32,
+    failure: anyerror,
+};
+
 pub const LiveSessionWait = union(enum) {
     worker: u64,
     geometry: u64,
@@ -1798,6 +1804,9 @@ pub const Persistence = struct {
     /// Deferred save-failure notice preserved across `beginLiveSessionCancellation`
     /// and `clearTranscript` until the switched session is ready on screen.
     switch_deferred_save_failure: ?anyerror = null,
+    /// The last save-failure notice written to the transcript, so a switch
+    /// can carry it when no frame painted it yet.
+    written_save_failure: ?WrittenSaveFailure = null,
     title_generation: TitleGenerationLoad = .{},
     degraded_warning_emitted: bool = false,
     pending_cancelled_command: ?PendingCancelledCommand = null,
@@ -1838,7 +1847,7 @@ pub const Persistence = struct {
     /// in a static release-binary template.
     pub fn initInto(storage: *Persistence) void {
         comptime {
-            if (@typeInfo(Persistence).@"struct".field_names.len != 43) {
+            if (@typeInfo(Persistence).@"struct".field_names.len != 44) {
                 @compileError("update Persistence.initInto for the changed field set");
             }
         }
@@ -1868,6 +1877,7 @@ pub const Persistence = struct {
         storage.switch_stopped_tasks = 0;
         storage.switch_kept_queued_prompts = 0;
         storage.switch_deferred_save_failure = null;
+        storage.written_save_failure = null;
         storage.title_generation = .{};
         storage.degraded_warning_emitted = false;
         storage.pending_cancelled_command = null;
