@@ -161,6 +161,7 @@ async function readLoginAddress(
       : chunk === timedOut
         ? `it was still running after ${timeoutMs} ms, so it was stopped`
         : `it closed its stdout but was still running ${exitGraceMs} ms later, so it was stopped`;
+    stdout += utf8.end();
     throw new Error([
       `fx mcp login printed no sign-in address, after ${Math.round(performance.now() - started)} ms: ${how}`,
       `stdout: ${JSON.stringify(stdout)}`,
@@ -2504,6 +2505,14 @@ describe("MCP login", () => {
     expect(message).toContain("it was still running after 300 ms, so it was stopped");
     expect(performance.now() - started).toBeLessThan(5_000);
     expect(await silent.exited).not.toBe(0);
+  }, 20_000);
+
+  test("a login that stops inside a character before it prints its address reports that character as U+FFFD", async () => {
+    // Prints a line, then the lead byte of a character it never finishes, and exits.
+    const cut = stub("printf 'no address\\n'; printf '\\303'; exit 1");
+    const message = await endOf(readLoginAddress(cut, cut.stdout.getReader(), "/nonexistent/trace.log"));
+    expect(message).toContain("it exited with code 1");
+    expect(message).toContain('stdout: "no address\\n\uFFFD"');
   }, 20_000);
 
   test("a login address that arrives in pieces is read whole", async () => {

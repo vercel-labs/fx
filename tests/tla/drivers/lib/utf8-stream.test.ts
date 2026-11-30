@@ -56,6 +56,30 @@ test("a child's stdout and stderr keep their characters when their chunks altern
   expect(stderr).toBe("€");
 });
 
+test("readChildText ends a stdout that stops inside a character with U+FFFD", async () => {
+  let stdout = "";
+  let stderr = "";
+  await readChildText(
+    { stdout: streamOf([encoder.encode("ok"), new Uint8Array([0xc3])]), stderr: streamOf([encoder.encode("err\n")]) },
+    (text) => { stdout += text; },
+    (text) => { stderr += text; },
+  );
+  expect(stdout).toBe("ok\uFFFD");
+  expect(stderr).toBe("err\n");
+});
+
+test("readChildText ends a stderr that stops inside a character with U+FFFD", async () => {
+  let stdout = "";
+  let stderr = "";
+  await readChildText(
+    { stdout: streamOf([encoder.encode("ok\n")]), stderr: streamOf([encoder.encode("err"), new Uint8Array([0xc3])]) },
+    (text) => { stdout += text; },
+    (text) => { stderr += text; },
+  );
+  expect(stdout).toBe("ok\n");
+  expect(stderr).toBe("err\uFFFD");
+});
+
 const REPO = join(import.meta.dir, "../../../..");
 const SCANNED = ["tests/tla/drivers", "tests/e2e"];
 /// The lines that split a character across chunks: a fresh decoder's output appended per chunk, or a reused decoder given a read chunk, named value or chunk, without { stream: true }. A decode of a whole buffer, such as a record's bytes, does not match.
