@@ -590,6 +590,7 @@ pub const Reader = struct {
                 self.failRequest(alloc, .timed_out, now_ms);
             },
             .listing => |deadline_ms| if (now_ms >= deadline_ms) {
+                self.settleConfirmedBusy(alloc);
                 if (self.listing_has_pw or self.listing_saw_mime_list) {
                     self.failListing(alloc, .timed_out, now_ms);
                 } else {
@@ -842,18 +843,41 @@ pub const Reader = struct {
         self.phase = .{ .listing = io_mod.addMillis(now_ms, transfer_idle_timeout_ms) };
     }
 
-    fn applyListingPacket(self: *Reader, alloc: Allocator, packet: Packet, continues: bool, now_ms: i64) void {
-        const status = packet.status;
-        if (self.listing_has_pw and std.mem.eql(u8, status, "OK")) {
-            // An OK while this listing is open starts another listing, unless
-            // it repeats this listing's password. A repeat fails this listing
-            // once; any other OK is busy and leaves this listing intact.
+    /// An `OK` during an open listing starts another listing or is a stray.
+    /// Its password decides first, then whether the open listing has its MIME
+    /// list, then whether the `OK` starts a listing (`pw` or `loc`).
+    fn applyListingOk(self: *Reader, alloc: Allocator, packet: Packet, now_ms: i64) void {
+        if (self.listing_has_pw) {
+            // An OK while a passworded listing is open starts another listing,
+            // unless it repeats this listing's password. A repeat fails this
+            // listing once; any other OK is busy and leaves this listing intact.
             const repeats_listing = if (packet.pw) |pw_b64| self.listingMatchesPassword(pw_b64) else false;
             if (repeats_listing) {
                 self.failListing(alloc, .malformed, now_ms);
             } else {
                 self.busy_listing = .{ .confirmed = io_mod.addMillis(now_ms, transfer_idle_timeout_ms) };
             }
+            return;
+        }
+        if (!self.listing_saw_mime_list) {
+            // Nothing confirms the open listing, so its OK was a stray. The new
+            // listing starts from idle and is not dropped with the stray (RULES R3.8).
+            debug_trace.logf("clipboard", "clipboard packet dropped status=OK reason=no_request", .{});
+            self.phase = .idle;
+            self.startListingFromIdle(alloc, packet, now_ms);
+            return;
+        }
+        if (isExplicitListingStart(packet)) {
+            self.busy_listing = .{ .confirmed = io_mod.addMillis(now_ms, transfer_idle_timeout_ms) };
+            return;
+        }
+        self.failListing(alloc, .malformed, now_ms);
+    }
+
+    fn applyListingPacket(self: *Reader, alloc: Allocator, packet: Packet, continues: bool, now_ms: i64) void {
+        const status = packet.status;
+        if (std.mem.eql(u8, status, "OK")) {
+            self.applyListingOk(alloc, packet, now_ms);
             return;
         }
         if (packet.pw) |pw_b64| {
@@ -865,22 +889,6 @@ pub const Reader = struct {
                 }
                 return;
             }
-        }
-
-        if (std.mem.eql(u8, status, "OK")) {
-            if (isExplicitListingStart(packet)) {
-                self.busy_listing = .{ .confirmed = io_mod.addMillis(now_ms, transfer_idle_timeout_ms) };
-                return;
-            }
-            if (!self.listing_has_pw and !self.listing_saw_mime_list) {
-                debug_trace.logf("clipboard", "clipboard packet dropped status=OK reason=no_request", .{});
-                self.resetListingState(alloc);
-                self.phase = .idle;
-                self.startListingFromIdle(alloc, packet, now_ms);
-                return;
-            }
-            self.failListing(alloc, .malformed, now_ms);
-            return;
         }
 
         if (std.mem.eql(u8, status, "DATA")) {
@@ -1069,12 +1077,12 @@ pub const Reader = struct {
 
     fn finishPasteEvent(self: *Reader, alloc: Allocator, outcome: PasteEventOutcome) void {
         if (self.paste_event_outcome) |*existing| {
-            // Keep the first real listing when a busy notice already landed
-            // first, and always surface the second listing as `.busy` (RULES R3.8).
-            if (existing.* == .busy and outcome == .paste_event) {
+            // A real outcome replaces a busy notice that landed first, and the
+            // busy notice is queued behind it, so both paste events settle.
+            if (existing.* == .busy and outcome != .busy) {
                 existing.* = outcome;
                 self.queued_busy_paste_event = true;
-                debug_trace.logf("clipboard", "paste event queued as busy reason=outcome_pending", .{});
+                debug_trace.logf("clipboard", "busy notice queued reason=outcome_pending", .{});
                 return;
             }
             var dropped = outcome;
@@ -1105,6 +1113,15 @@ pub const Reader = struct {
         self.phase = .{ .discarding = io_mod.addMillis(now_ms, transfer_idle_timeout_ms) };
     }
 
+    /// A confirmed busy notice ends when the open listing ends, and it settles
+    /// as `.busy`. The listing's own outcome then takes the slot, so it shows
+    /// first and the busy notice follows (`finishPasteEvent`, RULES R3.8).
+    fn settleConfirmedBusy(self: *Reader, alloc: Allocator) void {
+        const confirmed = self.busy_listing == .confirmed;
+        self.busy_listing = .none;
+        if (confirmed) self.finishPasteEvent(alloc, .busy);
+    }
+
     fn failCurrent(self: *Reader, alloc: Allocator, err: RequestError, now_ms: i64) void {
         switch (self.phase) {
             .idle, .discarding => {},
@@ -1118,7 +1135,7 @@ pub const Reader = struct {
                 self.failRequest(alloc, err, now_ms);
             },
             .listing => {
-                self.busy_listing = .none;
+                self.settleConfirmedBusy(alloc);
                 if (self.listing_has_pw or self.listing_saw_mime_list) {
                     const paste_err: PasteEventOutcome = switch (err) {
                         .timed_out => .timed_out,
@@ -2349,6 +2366,110 @@ test "reader fails the open listing once on a duplicate OK with its password" {
     deliverPacket(&reader, "type=read:status=DONE", "\x1b\\", 4);
     try testing.expect(reader.takePasteEventOutcome() == null);
     try testing.expect(!reader.pending());
+}
+
+test "reader drops a stray bare OK and reads the password listing that follows it" {
+    var reader: Reader = .{};
+    defer reader.deinit(testing.allocator);
+
+    deliverPacket(&reader, "type=read:status=OK", "\x1b\\", 0);
+    deliverPacket(&reader, "type=read:status=OK:pw=c2VjcmV0MTIz", "\x1b\\", 1);
+    try deliverMimeData(&reader, "Lg==", "text/plain", "", "\x1b\\", 2);
+    deliverPacket(&reader, "type=read:status=DONE", "\x1b\\", 3);
+
+    var outcome = reader.takePasteEventOutcome().?;
+    defer outcome.deinit(testing.allocator);
+    try testing.expectEqual(PasteEventOutcome.paste_event, std.meta.activeTag(outcome));
+    try testing.expectEqualStrings("secret123", outcome.paste_event.password.items);
+    try testing.expect(!reader.pending());
+}
+
+test "reader drops a stray bare OK and reads the location listing that follows it, not as busy" {
+    var reader: Reader = .{};
+    defer reader.deinit(testing.allocator);
+
+    deliverPacket(&reader, "type=read:status=OK", "\x1b\\", 0);
+    deliverPacket(&reader, "type=read:status=OK:loc=primary", "\x1b\\", 1);
+    try deliverMimeData(&reader, "Lg==", "text/plain", "", "\x1b\\", 2);
+    deliverPacket(&reader, "type=read:status=DONE", "\x1b\\", 3);
+
+    var outcome = reader.takePasteEventOutcome().?;
+    defer outcome.deinit(testing.allocator);
+    try testing.expectEqual(PasteEventOutcome.paste_event, std.meta.activeTag(outcome));
+    try testing.expectEqual(PasteLocation.primary, outcome.paste_event.location);
+    try testing.expect(reader.takePasteEventOutcome() == null);
+    try testing.expect(!reader.pending());
+}
+
+test "reader reports a password listing that overlaps a passwordless one as busy and keeps it" {
+    var reader: Reader = .{};
+    defer reader.deinit(testing.allocator);
+
+    deliverPacket(&reader, "type=read:status=OK:loc=primary", "\x1b\\", 0);
+    try deliverMimeData(&reader, "Lg==", "text/plain", "", "\x1b\\", 1);
+    deliverPacket(&reader, "type=read:status=OK:pw=c2VjcmV0NDU2", "\x1b\\", 2);
+    try deliverMimeData(&reader, "Lg==", "text/plain", "", "\x1b\\", 3);
+    deliverPacket(&reader, "type=read:status=DONE", "\x1b\\", 4);
+    try expectPasteEventOutcome(&reader, .busy);
+    try testing.expect(reader.takePasteEventOutcome() == null);
+    try testing.expect(reader.pending());
+
+    deliverPacket(&reader, "type=read:status=DONE", "\x1b\\", 5);
+    var first = reader.takePasteEventOutcome().?;
+    defer first.deinit(testing.allocator);
+    try testing.expectEqual(PasteEventOutcome.paste_event, std.meta.activeTag(first));
+    try testing.expectEqual(PasteLocation.primary, first.paste_event.location);
+    try testing.expectEqualStrings("", first.paste_event.password.items);
+    try testing.expect(!reader.pending());
+}
+
+test "reader settles a busy paste event when its open listing times out" {
+    var reader: Reader = .{};
+    defer reader.deinit(testing.allocator);
+
+    deliverPacket(&reader, "type=read:status=OK:pw=c2VjcmV0MTIz", "\x1b\\", 0);
+    try deliverMimeData(&reader, "Lg==", "text/plain", "", "\x1b\\", 1);
+    deliverPacket(&reader, "type=read:status=OK:pw=c2VjcmV0NDU2", "\x1b\\", 2);
+    reader.poll(testing.allocator, 1 + transfer_idle_timeout_ms);
+
+    try expectPasteEventOutcome(&reader, .timed_out);
+    try expectPasteEventOutcome(&reader, .busy);
+    try testing.expect(reader.takePasteEventOutcome() == null);
+    deliverPacket(&reader, "type=read:status=DONE", "\x1b\\", 2 + transfer_idle_timeout_ms);
+    try testing.expect(!reader.pending());
+}
+
+test "reader keeps a listing's own timeout when a busy notice landed first" {
+    var reader: Reader = .{};
+    defer reader.deinit(testing.allocator);
+
+    deliverPacket(&reader, "type=read:status=OK:pw=c2VjcmV0MTIz", "\x1b\\", 0);
+    try deliverMimeData(&reader, "Lg==", "text/plain", "", "\x1b\\", 1);
+    deliverPacket(&reader, "type=read:status=OK:pw=c2VjcmV0NDU2", "\x1b\\", 2);
+    deliverPacket(&reader, "type=read:status=DONE", "\x1b\\", 3);
+    reader.poll(testing.allocator, 1 + transfer_idle_timeout_ms);
+
+    try expectPasteEventOutcome(&reader, .timed_out);
+    try expectPasteEventOutcome(&reader, .busy);
+    try testing.expect(reader.takePasteEventOutcome() == null);
+    deliverPacket(&reader, "type=read:status=DONE", "\x1b\\", 2 + transfer_idle_timeout_ms);
+    try testing.expect(!reader.pending());
+}
+
+test "a stalled packet in an open listing settles the busy paste event it held" {
+    var reader: Reader = .{};
+    defer reader.deinit(testing.allocator);
+
+    deliverPacket(&reader, "type=read:status=OK:pw=c2VjcmV0MTIz", "\x1b\\", 0);
+    try deliverMimeData(&reader, "Lg==", "text/plain", "", "\x1b\\", 1);
+    deliverPacket(&reader, "type=read:status=OK:pw=c2VjcmV0NDU2", "\x1b\\", 2);
+    reader.beginPacket(testing.allocator, 3);
+    for ("type=read:status=DA") |byte| try testing.expect(reader.feedOwnedByte(testing.allocator, byte, 3));
+    reader.poll(testing.allocator, 3 + packet_idle_timeout_ms);
+
+    try expectPasteEventOutcome(&reader, .timed_out);
+    try expectPasteEventOutcome(&reader, .busy);
+    try testing.expect(reader.takePasteEventOutcome() == null);
 }
 
 test "reader queues busy outcome when two paste-event listings arrive back to back" {

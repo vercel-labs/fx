@@ -5,6 +5,7 @@ const command_contract = @import("command_contract.zig");
 const command_environment = @import("command_environment.zig");
 const process_tree = @import("process_tree.zig");
 const io_mod = @import("../shared/io.zig");
+const poll_once = @import("../shared/poll_once.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 const self_exe = @import("../shared/self_exe.zig");
 const config_runtime = @import("../config/config_runtime.zig");
@@ -698,7 +699,7 @@ fn waitForForegroundTarget(
         }
         const wait_ns = pace.next(
             io_mod.milliTimestamp(),
-            descendants.processes.items.len,
+            descendants.activeProcessCount(),
             request != .none or termination_started_ms != null,
             deadline_ms,
         );
@@ -1963,7 +1964,7 @@ fn waitForForegroundSessionReady(
             .events = std.posix.POLL.IN,
             .revents = 0,
         }};
-        if (try std.posix.poll(&poll_fds, poll_timeout_ms) == 0) continue;
+        if (try poll_once.pollOnce(&poll_fds, poll_timeout_ms) != .ready) continue;
 
         const revents = poll_fds[0].revents;
         if ((revents & std.posix.POLL.IN) != 0) {
@@ -2318,6 +2319,8 @@ test "explicit captured profiles execute exact shells without synthetic stderr" 
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
     std.Io.Dir.accessAbsolute(io_mod.getIo(), "/bin/bash", .{}) catch
         return error.SkipZigTest;
+    shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
     const shell_path = "/bin/bash";
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -2368,6 +2371,8 @@ test "zsh user profile reports natural SIGTERM after alias-safe startup" {
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
     std.Io.Dir.accessAbsolute(io_mod.getIo(), "/bin/zsh", .{}) catch
         return error.SkipZigTest;
+    shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
 
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -2499,6 +2504,8 @@ test "bash user profile commands reuse one startup-file snapshot" {
     if (comptime !shell_snapshot.isSupported() or !supports_foreground_session) return;
     std.Io.Dir.accessAbsolute(io_mod.getIo(), "/bin/bash", .{}) catch
         return error.SkipZigTest;
+    shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -2586,6 +2593,8 @@ test "user profile commands reuse one startup-file snapshot" {
     if (comptime !shell_snapshot.isSupported() or !supports_foreground_session) return;
     std.Io.Dir.accessAbsolute(io_mod.getIo(), "/bin/zsh", .{}) catch
         return error.SkipZigTest;
+    shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -7616,27 +7625,13 @@ test "processGroupAliveFromProbe settles PermissionDenied only when zero live gr
     try std.testing.expectEqual(true, processGroupAliveFromProbe(.other_error, 0));
 }
 
-test "ProcessObserver.abort terminates remaining process group even when waiter is already ready" {
-    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
-
-    const alloc = std.testing.allocator;
+fn runReadyWaiterAbortCase(alloc: Allocator, pgid: std.posix.pid_t, child: *std.process.Child, fail_early: bool) !void {
     const io = io_mod.getIo();
-    // Keep stderr inherited by the background child so its EOF signals exit.
-    var child = try std.process.spawn(io, .{
-        .argv = &.{ "/bin/sh", "-c", "sleep 30 >/dev/null & echo $!; exit 0" },
-        .stdin = .ignore,
-        .stdout = .pipe,
-        .stderr = .pipe,
-        .pgid = 0,
-    });
-    const pgid = child.id.?;
-    defer cleanupChild(&child);
-    // Best-effort test cleanup: the process group may already be gone.
-    errdefer _ = std.posix.kill(-pgid, std.posix.SIG.KILL) catch {};
-
-    var observer = try ProcessObserver.init(&child);
+    var observer = try ProcessObserver.init(child);
     defer observer.deinit();
     try observer.start();
+    var aborted = false;
+    defer if (!aborted) observer.abort(pgid);
 
     const raw_pid = try io_mod.readFileToEnd(alloc, &observer.stdout, 64);
     defer alloc.free(raw_pid);
@@ -7644,6 +7639,8 @@ test "ProcessObserver.abort terminates remaining process group even when waiter 
     const bg_pid = try std.fmt.parseInt(std.posix.pid_t, trimmed_pid, 10);
     // Best-effort test cleanup: the background child may already have exited.
     defer _ = std.posix.kill(bg_pid, std.posix.SIG.KILL) catch {};
+
+    if (fail_early) return error.TestInjectedFailure;
 
     try observer.waiter.done.waitTimeout(io, .{ .duration = .{
         .raw = .fromNanoseconds(5 * std.time.ns_per_s),
@@ -7658,6 +7655,7 @@ test "ProcessObserver.abort terminates remaining process group even when waiter 
     }};
     try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&pre_fds, 0));
 
+    aborted = true;
     observer.abort(pgid);
 
     const bg_exit_eof_timeout_ms: i64 = 2_000;
@@ -7687,6 +7685,58 @@ test "ProcessObserver.abort terminates remaining process group even when waiter 
         }
     }
     try std.testing.expectEqual(true, eof_reached);
+}
+
+test "ProcessObserver.abort terminates remaining process group even when waiter is already ready" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    // Keep stderr inherited by the background child so its EOF signals exit.
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "sleep 30 >/dev/null & echo $!; exit 0" },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .pgid = 0,
+    });
+    const pgid = child.id.?;
+    defer cleanupChild(&child);
+    // Best-effort test cleanup: the process group may already be gone.
+    errdefer _ = std.posix.kill(-pgid, std.posix.SIG.KILL) catch {};
+
+    try runReadyWaiterAbortCase(alloc, pgid, &child, false);
+}
+
+test "FXC-2260: ProcessObserver.abort test cleans up started observer on early error" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "sleep 30 >/dev/null & echo $!; exit 0" },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .pgid = 0,
+    });
+    const pgid = child.id.?;
+    defer cleanupChild(&child);
+    errdefer _ = std.posix.kill(-pgid, std.posix.SIG.KILL) catch {};
+
+    try std.testing.expectError(
+        error.TestInjectedFailure,
+        runReadyWaiterAbortCase(alloc, pgid, &child, true),
+    );
+    var group_alive = true;
+    for (0..100) |_| {
+        if (!remainingProcessGroupAlive(pgid)) {
+            group_alive = false;
+            break;
+        }
+        io_mod.sleep(5 * std.time.ns_per_ms);
+    }
+    try std.testing.expectEqual(false, group_alive);
 }
 
 test "refreshForegroundTargetTree prunes exited short-lived children while keeping root" {
@@ -7733,8 +7783,169 @@ test "refreshForegroundTargetTree prunes exited short-lived children while keepi
         try std.testing.expectEqual(@as(usize, 1), try parent.stdout.?.readStreaming(io, &.{&byte}));
         try std.testing.expectEqual(@as(u8, 'D'), byte[0]);
     }
+    if (comptime builtin.target.os.tag == .macos) {
+        // Advance past the macOS lineage cooldown so the final check prunes immediately without sleeping.
+        descendants.last_macos_lineage_scan_ms = null;
+    }
     try refreshForegroundTargetTreeWithAdditionalRoot(&descendants, parent.id.?, own_root.id.?);
+    if (comptime builtin.target.os.tag == .macos) {
+        // The root may exit before refresh(), which scans first and starts the cooldown.
+        const due_ms = if (descendants.last_macos_lineage_scan_ms) |last_ms|
+            last_ms +% process_tree.Tracker.macos_lineage_prune_interval_ms
+        else
+            0;
+        descendants.pruneMacOSExitedAt(due_ms, process_tree.Tracker.SystemLineageScan);
+    }
     try std.testing.expect(descendants.root != null);
     try std.testing.expectEqual(parent.id.?, descendants.root.?.pid);
     try std.testing.expectEqual(@as(usize, 0), descendants.processes.items.len);
+}
+
+test "refreshForegroundTargetTree adopts macOS grandchild without witness fd when middle parent exits" {
+    if (builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var witness = try process_tree.DarwinProcessWitness.init();
+    defer witness.deinit();
+
+    const py_script =
+        \\import os, subprocess, sys
+        \\sys.stdout.write(f"M {os.getpid()}\n")
+        \\sys.stdout.flush()
+        \\sys.stdin.readline()
+        \\gc = subprocess.Popen(
+        \\    ["/bin/sleep", "45"],
+        \\    stdin=subprocess.DEVNULL,
+        \\    stdout=subprocess.DEVNULL,
+        \\    stderr=subprocess.DEVNULL,
+        \\    close_fds=True,
+        \\    start_new_session=True,
+        \\)
+        \\sys.stdout.write(f"G {gc.pid}\n")
+        \\sys.stdout.flush()
+        \\os._exit(0)
+    ;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(tmp_path);
+    const py_path = try std.Io.Dir.path.join(alloc, &.{ tmp_path, "mid.py" });
+    defer alloc.free(py_path);
+    {
+        var f = try tmp.dir.createFile(io, "mid.py", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, py_script);
+    }
+
+    var sh_buf: [std.Io.Dir.max_path_bytes + 256]u8 = undefined;
+    const sh_script = try std.mem.print(
+        &sh_buf,
+        "exec 3<&0\n" ++
+            "python3 \"{s}\" <&3 &\n" ++
+            "mpid=$!\n" ++
+            "wait \"$mpid\" 2>/dev/null || true\n" ++
+            "printf \"D\\n\"\n" ++
+            "exec sleep 30\n",
+        .{py_path},
+    );
+
+    var target = try darwin_process_spawn.spawn_inheriting_fd(io, .{
+        .argv = &.{ "/bin/sh", "-c", sh_script },
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    }, witness.childFd());
+    witness.closeChildCopy();
+
+    var grandchild_pid: ?std.posix.pid_t = null;
+    defer {
+        if (target.stdin) |in_pipe| {
+            in_pipe.close(io);
+            target.stdin = null;
+        }
+        _ = target.kill(io);
+        if (grandchild_pid) |pid| {
+            // Best-effort cleanup when the test fails before stopAll terminates the grandchild.
+            _ = std.posix.kill(pid, std.posix.SIG.KILL) catch {};
+        }
+    }
+
+    var descendants = try process_tree.Tracker.init(alloc);
+    defer descendants.deinit();
+    descendants.bindProcessWitness(&witness);
+
+    const out_fd = target.stdout.?.handle;
+    var line_buf: [128]u8 = undefined;
+    var line_len: usize = 0;
+    while (line_len < line_buf.len) {
+        var pfd = [_]std.posix.pollfd{.{ .fd = out_fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        if ((try std.posix.poll(&pfd, 10_000)) == 0) return error.TestTimedOut;
+        const got = try std.posix.read(out_fd, line_buf[line_len .. line_len + 1]);
+        if (got == 0) return error.TestUnexpectedResult;
+        if (line_buf[line_len] == '\n') break;
+        line_len += 1;
+    }
+    const m_line = line_buf[0..line_len];
+    try std.testing.expect(std.mem.startsWith(u8, m_line, "M "));
+    const middle_pid = try std.fmt.parseInt(std.posix.pid_t, m_line[2..], 10);
+
+    try refreshForegroundTargetTree(&descendants, target.id.?);
+    var saw_middle = false;
+    for (descendants.processes.items) |proc| {
+        if (proc.pid == middle_pid) saw_middle = true;
+    }
+    try std.testing.expect(saw_middle);
+
+    // Let middle spawn a close_fds grandchild and exit; sh reaps middle and emits D.
+    try target.stdin.?.writeStreamingAll(io, "\n");
+    line_len = 0;
+    while (line_len < line_buf.len) {
+        var pfd = [_]std.posix.pollfd{.{ .fd = out_fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        if ((try std.posix.poll(&pfd, 10_000)) == 0) return error.TestTimedOut;
+        const got = try std.posix.read(out_fd, line_buf[line_len .. line_len + 1]);
+        if (got == 0) return error.TestUnexpectedResult;
+        if (line_buf[line_len] == '\n') break;
+        line_len += 1;
+    }
+    const g_line = line_buf[0..line_len];
+    try std.testing.expect(std.mem.startsWith(u8, g_line, "G "));
+    const g_pid = try std.fmt.parseInt(std.posix.pid_t, g_line[2..], 10);
+    grandchild_pid = g_pid;
+    line_len = 0;
+    while (line_len < line_buf.len) {
+        var pfd = [_]std.posix.pollfd{.{ .fd = out_fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        if ((try std.posix.poll(&pfd, 10_000)) == 0) return error.TestTimedOut;
+        const got = try std.posix.read(out_fd, line_buf[line_len .. line_len + 1]);
+        if (got == 0) return error.TestUnexpectedResult;
+        if (line_buf[line_len] == '\n') break;
+        line_len += 1;
+    }
+    const d_line = line_buf[0..line_len];
+    try std.testing.expectEqualStrings("D", d_line);
+
+    // Refresh + pruneExited must adopt the grandchild before dropping the exited middle parent.
+    try refreshForegroundTargetTree(&descendants, target.id.?);
+    var saw_grandchild = false;
+    var middle_still_present = false;
+    for (descendants.processes.items) |proc| {
+        if (proc.pid == g_pid) saw_grandchild = true;
+        if (proc.pid == middle_pid) middle_still_present = true;
+    }
+    try std.testing.expect(!middle_still_present);
+    try std.testing.expect(saw_grandchild);
+
+    // Forced stop must terminate the adopted grandchild.
+    forceKillForegroundTargetDescendants(&descendants);
+    var killed = false;
+    for (0..100) |_| {
+        if (!try process_tree.processIsAlive(alloc, g_pid)) {
+            killed = true;
+            break;
+        }
+        // Polling interval until the kernel reaps or removes the SIGKILLed grandchild.
+        io.sleep(.{ .nanoseconds = 10 * std.time.ns_per_ms }, .awake) catch {};
+    }
+    try std.testing.expect(killed);
+    grandchild_pid = null;
 }

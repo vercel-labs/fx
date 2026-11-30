@@ -26,6 +26,7 @@ jobs:
   plan:
     name: Plan
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       needed: ${{ steps.plan.outputs.needed }}
     steps:
@@ -63,6 +64,7 @@ jobs:
     if: needs.plan.outputs.needed == 'true'
     name: Build ${{ matrix.name }}
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -112,6 +114,7 @@ jobs:
     if: needs.plan.outputs.needed == 'true'
     name: Build web artifacts
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -156,6 +159,7 @@ jobs:
     needs: [gate, build, web]
     if: github.event_name == 'schedule' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     # Gates for different commits can end in any order, so publishes go one at
     # a time and each reads the channel the one before it wrote. queue: max
     # keeps every waiting publish, so an older commit's publish cannot replace

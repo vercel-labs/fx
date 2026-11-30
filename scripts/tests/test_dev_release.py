@@ -120,13 +120,19 @@ def top_level_block(workflow: str, key: str) -> str:
 
 def jobs(workflow: str) -> dict[str, str]:
     body = top_level_block(workflow, "jobs")
-    parts = re.split(r"^  ([A-Za-z0-9_-]+):\n", body, flags=re.MULTILINE)
+    parts = re.split(r"^  ([A-Za-z0-9_-]+):(?: .*)?\n", body, flags=re.MULTILINE)
     return dict(zip(parts[1::2], parts[2::2]))
 
 
 def job_key(job: str, key: str) -> str:
     match = re.search(rf"^    {re.escape(key)}:(.*(?:\n      .*)*)", job, re.MULTILINE)
     return "" if match is None else match.group(1).strip()
+
+
+def has_line(text: str, line: str) -> bool:
+    """Whether `line` is a whole YAML line of `text`, maybe with a comment
+    after it; a commented-out line does not count."""
+    return re.search(rf"(?m)^[ \t]*{re.escape(line)}(?:[ \t]+(?:#.*)?)?$", text) is not None
 
 
 def needs(job: str) -> set[str]:
@@ -149,6 +155,23 @@ def artifact_names(workflow: str, action: str) -> list[str]:
         rf"uses: {re.escape(action)}\n\s+with:\n\s+name: (\S+)",
         workflow,
     )
+
+
+class WorkflowJobsTests(unittest.TestCase):
+    def test_jobs_reads_headers_with_a_trailing_space_or_a_comment(self) -> None:
+        workflow = (
+            "jobs:\n"
+            "  plain:\n"
+            "    runs-on: a\n"
+            "  spaced: \n"
+            "    runs-on: b\n"
+            "  commented:  # the last job\n"
+            "    runs-on: c\n"
+        )
+        self.assertEqual(
+            {"plain": "    runs-on: a\n", "spaced": "    runs-on: b\n", "commented": "    runs-on: c\n"},
+            jobs(workflow),
+        )
 
 
 class DevReleaseScheduleTests(unittest.TestCase):
@@ -209,13 +232,21 @@ class DevReleaseScheduleTests(unittest.TestCase):
         # forward-only rule must not take the channel's commit from the CDN.
         publish = self.jobs["publish"]
         permissions = job_key(publish, "permissions")
-        self.assertIn("actions: read", permissions)
-        self.assertIn("contents: read", permissions)
+        self.assertTrue(has_line(permissions, "actions: read"))
+        self.assertTrue(has_line(permissions, "contents: read"))
         decide = step_script(publish, "Decide whether the dev channel moves")
         self.assertIn('"$CHANNEL_SHA"', decide)
         self.assertNotIn("releases.fx.sh", decide)
         self.assertIn("CHANNEL_SHA: ${{ steps.channel.outputs.sha }}", publish)
         self.assertLess(publish.index(CHANNEL_STEP), publish.index("Decide whether the dev channel moves"))
+
+    def test_a_commented_out_permission_is_not_granted(self) -> None:
+        workflow = DEV_RELEASE_PATH.read_text(encoding="utf-8")
+        for scope in ("actions: read", "contents: read"):
+            with self.subTest(scope):
+                broken = workflow.replace(f"      {scope}\n", f"      # {scope}\n", 1)
+                self.assertNotEqual(workflow, broken)
+                self.assertFalse(has_line(job_key(jobs(broken)["publish"], "permissions"), scope))
 
     def test_publish_downloads_only_its_own_artifacts(self) -> None:
         own = artifact_names(self.workflow, "actions/upload-artifact@v4")

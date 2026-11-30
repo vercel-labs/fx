@@ -471,6 +471,36 @@ fn parentMayResend(need: @FieldType(types.RouteRecoveryStatus, "need")) bool {
     };
 }
 
+/// What the user reads when a subagent's message reaches an agent that stops
+/// for fx's restart (`noteMessageDroppedForRestart`). The message is gone
+/// either way, but a prompt or a second Ctrl+G can still put the restart off,
+/// so it never says fx restarts.
+const message_dropped_for_restart_notice = "a message from {s} came while fx waits to restart and was not delivered";
+
+test "the notice for a message dropped while fx waits to restart never says fx restarts" {
+    const NoticeApp = struct {
+        alloc: std.mem.Allocator,
+        topic: std.ArrayList(u8) = .empty,
+        body: std.ArrayList(u8) = .empty,
+        count: usize = 0,
+
+        pub fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
+            self.count += 1;
+            try self.topic.appendSlice(self.alloc, notice.topic);
+            try self.body.appendSlice(self.alloc, notice.body);
+        }
+    };
+    var app = NoticeApp{ .alloc = std.testing.allocator };
+    defer app.topic.deinit(std.testing.allocator);
+    defer app.body.deinit(std.testing.allocator);
+
+    try Runtime(NoticeApp).noteMessageDroppedForRestart(&app, "app", 12);
+    try std.testing.expectEqual(@as(usize, 1), app.count);
+    try std.testing.expectEqualStrings("update", app.topic.items);
+    try std.testing.expectEqualStrings("a message from app came while fx waits to restart and was not delivered", app.body.items);
+    try std.testing.expect(std.mem.find(u8, app.body.items, "restarts without") == null);
+}
+
 test "a subagent's parent may send again only a refused or a day-old request" {
     try std.testing.expect(parentMayResend(.rejected));
     try std.testing.expect(parentMayResend(.stale));
@@ -885,7 +915,7 @@ fn orderByListing(children: []*ChildAgent, listing: anytype) void {
 /// The app `agent` belongs to. A subagent records its app when the app
 /// creates it; main is the app's `main_agent` field, so it needs no record.
 pub fn appOf(comptime App: type, agent: *@FieldType(App, "main_agent")) *App {
-    if (comptime @hasField(@FieldType(App, "main_agent"), "app")) {
+    if (comptime agents.hasAgentField(App, "app")) {
         if (agent.app) |owner| return @ptrCast(@alignCast(owner));
     }
     return @alignCast(@fieldParentPtr("main_agent", agent));
@@ -1128,7 +1158,8 @@ pub fn Runtime(comptime App: type) type {
             }
             if (comptime !@hasField(App, "screen_owner")) return false;
             const Target = struct { agent: *agents.Agent, screen: *ScreenSlot };
-            const target: Target = if (agent == @as(*const anyopaque, &app.main_agent))
+            // A closed first instance keeps its address, so the address alone does not say it is open.
+            const target: Target = if (agent == @as(*const anyopaque, &app.main_agent) and firstOpen(app))
                 .{ .agent = &app.main_agent, .screen = &app.main_screen }
             else for (app.child_agents.items) |child| {
                 if (agent == @as(*const anyopaque, &child.agent)) break .{ .agent = &child.agent, .screen = &child.screen };
@@ -2273,12 +2304,18 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// How many of the agent on screen's own subagents have a turn going
-        /// while its own turn has ended; 0 while it has a turn of its own. A
-        /// subagent whose turn has ended but is not applied yet counts too,
-        /// as `stateOf` shows it working in the list.
+        /// while its own turn is not on screen; 0 once the loop shows a turn
+        /// of its own. A subagent whose turn has ended but is not applied
+        /// yet counts too, as `stateOf` shows it working in the list.
+        ///
+        /// It reads the loop's stream, not the worker: a subagent's message
+        /// starts main's worker before the loop applies the turn's start, and
+        /// the waiting row keeps its place until the turn's own row takes it
+        /// ("main's waiting row holds its place until the turn a subagent's
+        /// message starts shows" in `src/main.zig`).
         pub fn subagentWaitCount(app: *App) usize {
             const screen = agents.screenAgentOf(app);
-            if (turnInFlight(screen)) return 0;
+            if (screen.stream.active) return 0;
             var count: usize = 0;
             for (app.child_agents.items) |child| {
                 if (ownSubagentWorking(app, screen, child)) count += 1;
@@ -3682,12 +3719,12 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Tells the user that a subagent's message came while fx waits to
-        /// restart and that fx restarts without it. The trace names its
-        /// size, never its text.
+        /// restart and was not delivered. The trace names its size, never
+        /// its text.
         fn noteMessageDroppedForRestart(app: *App, sender: []const u8, bytes: usize) !void {
             debug_trace.logf("upgrade", "event=held_work_dropped kind=message bytes={d} reason=upgrade_restart", .{bytes});
             if (comptime !@hasDecl(App, "writeDomainNotice")) return;
-            const body = try app.alloc.print("a message from {s} came while fx waits to restart, so fx restarts without it", .{sender});
+            const body = try app.alloc.print(message_dropped_for_restart_notice, .{sender});
             defer app.alloc.free(body);
             try app.writeDomainNotice(.{ .topic = "update", .tone = .neutral, .body = body }, true);
         }
@@ -3901,7 +3938,7 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.eventf("host", "child_continue_failed", .{}, "agent={s} work_id={s} reason=continue_failed", .{ child.id, work_id });
                 return error.YieldedTurnMissing;
             }
-            SessionRuntime.continueYieldedTurn(app, agent, resumed.?) catch |err| {
+            SessionRuntime.continueStoppedTurn(app, agent, resumed.?, .yielded) catch |err| {
                 debug_trace.eventf("host", "child_continue_failed", .{}, "agent={s} work_id={s} reason=continue_failed err={s}", .{ child.id, work_id, @errorName(err) });
                 return err;
             };
@@ -3978,6 +4015,7 @@ pub fn Runtime(comptime App: type) type {
         /// first, or the next instance when `child` is the first row. The
         /// rest of the host keeps running.
         pub fn closeInstance(app: *App, child: *ChildAgent) !void {
+            dropResumeHandoffOnClose(&child.agent, child.id);
             try closeTree(app, &child.agent, child, nextInstanceAfter(app, child), child.id);
             dropHosted(app, child);
         }
@@ -3990,6 +4028,7 @@ pub fn Runtime(comptime App: type) type {
         pub fn closeFirstInstance(app: *App) !void {
             const next = instanceAfterFirst(app) orelse return error.LastInstance;
             const first = &app.main_agent;
+            dropResumeHandoffOnClose(first, "first");
             try closeTree(app, first, null, next, "first");
             visitScreen(app, first, &app.main_screen, {}, shutdownInContext) catch |err| {
                 app_session_runtime.Runtime(App).recordShutdownFailure(&next.agent, err);
@@ -3999,13 +4038,30 @@ pub fn Runtime(comptime App: type) type {
             app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
             app.instances.first_open = false;
             app.permission_state.authority_mutex.unlock(io_mod.getIo());
+            // A clipboard read it started finishes without it, as `dropHosted` forgets a launched one.
+            if (comptime @hasField(App, "clipboard_read")) app.clipboard_read.forget(first);
+        }
+
+        /// An instance closed while fx keeps running is not the one to resume:
+        /// a handoff it held, such as the one Ctrl+G asked for, would make
+        /// the exit or the relaunch reopen the closed conversation and leave
+        /// out the instances still open. The restart then asks the agent on
+        /// screen instead (`app_upgrade_runtime` `handOffForIdleRestart`).
+        fn dropResumeHandoffOnClose(agent: *AppAgent, name: []const u8) void {
+            const intent = agent.session_persistence.resume_handoff_intent;
+            if (intent == .none) return;
+            debug_trace.logf("host", "resume_handoff_dropped reason=instance_closed instance={s} intent={s}", .{ name, @tagName(intent) });
+            agent.session_persistence.resume_handoff_intent = .none;
         }
 
         /// Moves a resume request made on a subagent's screen to the instance
-        /// whose tree holds it, whose session is the one to resume. A plain
-        /// request on an instance that has saved nothing moves on to the
-        /// first open instance that has, because resuming any session of
-        /// the host brings its whole group back.
+        /// whose tree holds it, whose session is the one to resume. A request
+        /// on an instance that has saved nothing, a plain one or the one an
+        /// upgrade restart asked for, moves on to the first open instance
+        /// that has, because resuming any session of the host brings its
+        /// whole group back. An upgrade's request asks the instance on
+        /// screen, which can be one that never saved a turn, such as the one
+        /// shown after `/close`.
         pub fn liftResumeIntent(app: *App) void {
             for (app.child_agents.items) |child| {
                 if (child.agent.role != .subagent) continue;
@@ -4023,13 +4079,14 @@ pub fn Runtime(comptime App: type) type {
             const from = holder orelse return;
             const to = saved orelse return;
             if (from == to or app_session_runtime.Runtime(App).savedSessionId(from) != null) return;
+            const intent = from.session_persistence.resume_handoff_intent;
             from.session_persistence.resume_handoff_intent = .none;
-            to.session_persistence.resume_handoff_intent = .requested;
-            debug_trace.logf("host", "resume_intent_moved reason=unsaved_instance", .{});
+            to.session_persistence.resume_handoff_intent = intent;
+            debug_trace.logf("host", "resume_intent_moved reason=unsaved_instance intent={s}", .{@tagName(intent)});
         }
 
         fn noteResumeCandidate(agent: *AppAgent, holder: *?*AppAgent, saved: *?*AppAgent) void {
-            if (holder.* == null and agent.session_persistence.resume_handoff_intent == .requested) holder.* = agent;
+            if (holder.* == null and agent.session_persistence.resume_handoff_intent != .none) holder.* = agent;
             if (saved.* == null and app_session_runtime.Runtime(App).savedSessionId(agent) != null) saved.* = agent;
         }
 

@@ -49,6 +49,7 @@ jobs:
   zig_mode:
     name: Build & Test (ReleaseSafe, unit ${{ matrix.label }})
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -153,6 +154,9 @@ jobs:
       - name: Check recovery boundary
         run: ./scripts/check-recovery-boundary.sh
 
+      - name: Check continuation boundary
+        run: ./scripts/check-continuation-boundary.sh
+
       - name: Check hooks boundary
         run: ./scripts/check-hooks-boundary.sh
 
@@ -214,10 +218,10 @@ jobs:
         run: python3 -m scripts.unit_test_shards check "$UNIT_SHARD_COUNT"
 
       - name: Check that every required check runs in the merge queue
-        run: python3 -m unittest scripts.tests.test_merge_group
+        run: python3 -m unittest scripts.tests.test_merge_group scripts.tests.test_merge_group_base
 
       - name: Test CI and release scripts
-        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_workflow_temp_paths scripts.tests.test_dev_release scripts.tests.test_pgso_concurrency scripts.tests.test_cdn_backfill scripts.tests.test_unit_test_shards
+        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_workflow_temp_paths scripts.tests.test_dev_release scripts.tests.test_pgso_concurrency scripts.tests.test_cdn_backfill scripts.tests.test_unit_test_shards scripts.tests.test_ci_job_limits scripts.tests.test_shellcheck_list
 
       - name: Test benchmark scripts
         run: python3 -m unittest benchmarks.shell_command_overhead_test benchmarks.mcp_tools_ready_test benchmarks.first_frame_test
@@ -308,6 +312,7 @@ jobs:
     if: ${{ always() && !inputs.dev_gate }}
     needs: [zig_mode, checks, drivers, sdk-node-wasm, sdk-node-napi, sdk-bun, sdk-package-guards, sdk-browser-wasm, tla-mcp, tla-mcp-host, tla-transcript-window, tla-subagent, tla-managed-execution, tla-acp]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Require unit tests and every SDK job
         env:
@@ -384,8 +389,11 @@ jobs:
         id: detect
         env:
           CI_NEED_REQUESTED: ${{ github.event_name == 'push' && 'push to main' || (github.event_name == 'workflow_dispatch' && 'manual dispatch' || '') }}
-        # A pull request's merge commit has the base branch as its first parent.
-        run: scripts/detect-ci-need.sh HEAD^1 HEAD
+        # scripts/ci-diff-base.sh names the base: the merge commit's first
+        # parent on a pull request, the queue's base on a merge queue run.
+        run: |
+          base="$(scripts/ci-diff-base.sh)"
+          scripts/detect-ci-need.sh "$base" HEAD
 
   sdk-wasm:
     name: SDK build (WASM)
@@ -517,6 +525,7 @@ jobs:
     name: SDK (Node + WASM)
     needs: sdk-wasm
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -548,6 +557,7 @@ jobs:
           node --experimental-wasm-jspi sdk/tests/test-host-tool-cancel.mjs wasm
           node --experimental-wasm-jspi sdk/tests/test-mcp-adapter.mjs http wasm
           node --experimental-wasm-jspi sdk/tests/test-skills-adapter.mjs host wasm
+          node --experimental-wasm-jspi sdk/tests/test-wasm-stderr.mjs
 
       - name: Test durable sessions on Wasm
         run: |
@@ -564,6 +574,7 @@ jobs:
     name: SDK (Node + N-API)
     needs: sdk-napi
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -618,6 +629,7 @@ jobs:
     if: ${{ !inputs.dev_gate }}
     needs: [ci-need, sdk-wasm, sdk-napi]
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
@@ -797,6 +809,7 @@ jobs:
     if: ${{ !inputs.dev_gate }}
     needs: [sdk-wasm, sdk-napi]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -804,6 +817,13 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "24"
+
+      # test-package-size.mjs reads Zig's standard library for the TLS marker.
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: ci-sdk-package-guards
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -856,6 +876,11 @@ jobs:
           path: size-report
           merge-multiple: true
 
+      # The report below is information only, but this test is not: it
+      # checks that the script still reads small valid and malformed files.
+      - name: Test the code size report
+        run: node sdk/tests/test-report-namespace-sizes.mjs
+
       - name: Report code size per area
         continue-on-error: true
         run: node sdk/scripts/report-namespace-sizes.mjs size-report/fx-core.wasm size-report/libfx.node
@@ -872,6 +897,7 @@ jobs:
     name: SDK (Browser + WASM)
     needs: sdk-wasm
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -1366,6 +1392,7 @@ jobs:
             ./agent-quality-matrix.test.ts \
             ./auto-permission-reliability.test.ts \
             ./eval-helpers.test.ts \
+            ./length-resend.test.ts \
             ./prompt-cache-ab.test.ts \
             ./shell-path-ab.test.ts \
             ./tool-schema-ab.test.ts \
@@ -1432,6 +1459,7 @@ jobs:
     if: ${{ always() }}
     needs: [e2e_mode, e2e_conformance]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Require every shard and the conformance baseline
         env:
@@ -1445,6 +1473,7 @@ jobs:
     name: Shellcheck
     if: ${{ !inputs.dev_gate }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -1454,13 +1483,18 @@ jobs:
             benchmarks/startup.sh
             scripts/check-agents-boundary.sh
             scripts/check-compactor-boundary.sh
+            scripts/check-continuation-boundary.sh
             scripts/check-hooks-boundary.sh
             scripts/check-indexer-boundary.sh
+            scripts/check-provider-versions.sh
             scripts/check-public-surface.sh
             scripts/check-recovery-boundary.sh
+            scripts/ci-diff-base.sh
             scripts/detect-ci-need.sh
             scripts/detect-macos-need.sh
             scripts/dev-channel-forward.sh
+            scripts/pgso/collect-crash-reports.sh
+            scripts/sign-and-notarize-macos.sh
             scripts/smoke-binary.sh
             tests/e2e/ci-run-files.sh
             tests/tla/acp/check.sh
@@ -1476,6 +1510,7 @@ jobs:
     name: E2E ACP (live models)
     if: ${{ !inputs.dev_gate && github.event_name == 'workflow_dispatch' && inputs.acp_live }}
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -1484,7 +1519,9 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          cache-key: ci-unit-ReleaseSafe
+          # The build job saves this cache for its ReleaseSafe fx build, the
+          # closest saved build to this one.
+          cache-key: ci-build-ReleaseSafe
 
       - name: Build
         run: zig build -Doptimize=ReleaseSafe

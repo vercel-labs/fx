@@ -182,8 +182,12 @@ pub fn budgetResetDay(period: RefreshPeriod, today: i64) ?i64 {
     };
 }
 
-/// `YYYY-MM-DD` for a UTC day number.
-pub fn formatDay(buf: *[10]u8, day: i64) []const u8 {
+/// The UTC day number of 9999-12-31, the last day `YYYY-MM-DD` can hold.
+const last_formattable_day: i64 = 2_932_896;
+
+/// `YYYY-MM-DD` for a UTC day number. Days before 1970 format as 1970-01-01.
+fn formatDay(buf: *[10]u8, day: i64) error{YearOutOfRange}![]const u8 {
+    if (day > last_formattable_day) return error.YearOutOfRange;
     const epoch_day: std.time.epoch.EpochDay = .{ .day = @intCast(@max(day, 0)) };
     const year_day = epoch_day.calculateYearDay();
     const month_day = year_day.calculateMonthDay();
@@ -191,7 +195,7 @@ pub fn formatDay(buf: *[10]u8, day: i64) []const u8 {
         year_day.year,
         month_day.month.numeric(),
         @as(u32, month_day.day_index) + 1,
-    }) catch unreachable;
+    }) catch error.YearOutOfRange;
 }
 
 /// The `/v1/report` path for per-model usage over the UTC days `first..last`.
@@ -204,8 +208,8 @@ pub fn reportPath(buf: []u8, scope: Scope, first: i64, last: i64) ![]const u8 {
         .codex, .grok => return error.NotAiGateway,
     };
     return std.mem.print(buf, "/v1/report?start_date={s}&end_date={s}&group_by=model&{s}", .{
-        formatDay(&a, first),
-        formatDay(&b, last),
+        try formatDay(&a, first),
+        try formatDay(&b, last),
         filter,
     });
 }
@@ -214,7 +218,7 @@ pub fn reportPath(buf: []u8, scope: Scope, first: i64, last: i64) ![]const u8 {
 /// the query small; the budget does not depend on the range.
 pub fn budgetPath(buf: []u8, team_id: []const u8, day: i64) ![]const u8 {
     var d: [10]u8 = undefined;
-    const date = formatDay(&d, day);
+    const date = try formatDay(&d, day);
     return std.mem.print(buf, "/ai-gateway/usage-report?teamId={s}&scope=user&start={s}&end={s}", .{ team_id, date, date });
 }
 
@@ -366,6 +370,19 @@ test "paths pick the filter for how fx is signed in" {
         try budgetPath(&buf, "team_1", day),
     );
     try testing.expectError(error.NotAiGateway, reportPath(&buf, .codex, day, day));
+}
+
+test "paths refuse a day past the year 9999 instead of panicking" {
+    var buf: [256]u8 = undefined;
+    const last_day = 2_932_896; // 9999-12-31
+    try testing.expectEqualStrings(
+        "/ai-gateway/usage-report?teamId=team_1&scope=user&start=9999-12-31&end=9999-12-31",
+        try budgetPath(&buf, "team_1", last_day),
+    );
+    for ([_]i64{ last_day + 1, std.math.maxInt(i64) }) |day| {
+        try testing.expectError(error.YearOutOfRange, reportPath(&buf, .member, last_day, day));
+        try testing.expectError(error.YearOutOfRange, budgetPath(&buf, "team_1", day));
+    }
 }
 
 test "model rows parse, merge duplicates and sort by cost" {

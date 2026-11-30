@@ -13,17 +13,14 @@ pub const Verdict = enum {
     /// A URL fx read and will not open: `http` to any other host (other `127.x`, `*.localhost` and a host written with
     /// percent escapes too), `ftp`, and every other scheme that has a host. fx declines the question and says why.
     unsafe,
-    /// A string fx cannot read as a URL: no parse, userinfo, no host, whitespace around it, or an authority that starts with
-    /// `[` and is not an IPv6 literal with at most a port after it. A scheme with no host, such as `javascript:`, is one. The question is refused, with no notice.
+    /// A string fx cannot read as a URL: no parse, userinfo, no host, a space or control character in it, or an authority
+    /// that starts with `[` and is not an IPv6 literal with at most a port after it. A scheme with no host, such as `javascript:`, is one. The question is refused, with no notice.
     unreadable,
 };
 
-/// Whitespace that makes a URL unreadable when it is at either end.
-const edge_whitespace = " \t\r\n";
-
 pub fn classify(url: []const u8) Verdict {
     if (url.len == 0) return .unreadable;
-    if (!std.mem.eql(u8, url, std.mem.trim(u8, url, edge_whitespace))) return .unreadable;
+    if (hasSpaceOrControl(url)) return .unreadable;
     if (bracketedAuthorityIsBad(url)) return .unreadable;
     const uri = std.Uri.parse(url) catch return .unreadable;
     if (uri.user != null or uri.password != null) return .unreadable;
@@ -49,6 +46,18 @@ pub fn bracketedAuthorityIsBad(url: []const u8) bool {
     const tail = authority[close + 1 ..];
     if (tail.len == 0) return false;
     return tail[0] != ':' or !isPort(tail[1..]);
+}
+
+/// Whether `url` holds a space or an ASCII control character: a byte up to 0x20, or 0x7f. `std.Uri.parse` keeps them,
+/// and `std.http` writes a path into the request line as it is, so a CR or LF there starts a header of the URL's own.
+/// No URL the engine reads holds one: `classify`, `discovery.parseUrl` and `io/http.zig` `parseUrl` refuse it, and
+/// `classify` refuses it because `discovery.parseUrl` does (the `mcp_elicitation_url` fuzz target). Core's copy is in
+/// `core/shared/url_authority.zig`; `core/mcp_host/wire_tests.zig` checks that the two agree.
+pub fn hasSpaceOrControl(url: []const u8) bool {
+    for (url) |byte| {
+        if (byte <= 0x20 or byte == 0x7f) return true;
+    }
+    return false;
 }
 
 /// A port as `discovery.parseUrl` reads one, so the two never differ: what `std.fmt.parseInt` takes as a `u16`.
@@ -94,8 +103,8 @@ test "the verdict of every class of URL" {
         .{ .url = "HTTP://LOCALHOST/x", .want = .ok },
         .{ .url = "http://127.1/x", .want = .unsafe },
         .{ .url = "http://127.0.0.1.example.test/x", .want = .unsafe },
-        .{ .url = "https://exa mple.test/x", .want = .ok },
-        .{ .url = "https://example.test/x y", .want = .ok },
+        .{ .url = "https://exa mple.test/x", .want = .unreadable },
+        .{ .url = "https://example.test/x y", .want = .unreadable },
         .{ .url = "https://example.test/x\n", .want = .unreadable },
         .{ .url = "https://example.test:99999/x", .want = .unreadable },
         .{ .url = "https://example.test:/x", .want = .unreadable },
@@ -175,6 +184,26 @@ test "an empty string, whitespace alone and a missing host are unreadable, and e
         const trail = try std.mem.print(&after, "https://example.test/x{c}", .{byte});
         try std.testing.expectEqual(Verdict.unreadable, classify(trail));
     }
+}
+
+test "a space or control character anywhere in a URL makes it unreadable, and every other byte is left to the rest of the rule" {
+    for (0..0x80) |b| {
+        const byte: u8 = @intCast(b);
+        var host: [48]u8 = undefined;
+        var path: [48]u8 = undefined;
+        const in_host = try std.mem.print(&host, "https://exa{c}mple.test/x", .{byte});
+        const in_path = try std.mem.print(&path, "http://[::1]:4321/mcp{c}X-Injected:1", .{byte});
+        const refused = byte <= 0x20 or byte == 0x7f;
+        try std.testing.expectEqual(refused, hasSpaceOrControl(in_path));
+        if (refused) {
+            try std.testing.expectEqual(Verdict.unreadable, classify(in_host));
+            try std.testing.expectEqual(Verdict.unreadable, classify(in_path));
+        } else if (std.mem.findScalar(u8, "/?#%", byte) == null) {
+            try std.testing.expectEqual(Verdict.ok, classify(in_path));
+        }
+    }
+    try std.testing.expectEqual(Verdict.unreadable, classify("http://[::1]:4321/mcp\r\nX-Injected:1"));
+    try std.testing.expect(!hasSpaceOrControl("https://example.test/\xc3\xa9\xc2\xa0"));
 }
 
 test "the host a person is shown is the one the verdict read" {
