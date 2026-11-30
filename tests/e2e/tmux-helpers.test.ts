@@ -1000,8 +1000,8 @@ test("FXC-1250: turnSettled is false for every live turn row and true once settl
   }
 });
 
-// Exact JS replica of wrappedStaticActivityLabel (src/ui/transcript/shimmer_runtime.zig:91-151)
-// + fitStatusLabel (src/ui/footer/render_input.zig:847-853) so narrow-pane wrap tests match real panes.
+// Exact JS replica of `wrappedStaticActivityLabel` (`src/ui/transcript/shimmer_runtime.zig`)
+// + `fitStatusLabel` (`src/ui/footer/render_input.zig`) so narrow-pane wrap tests match real panes.
 function wrapCut(text: string, maxWidth: number): string {
   if (text.length <= maxWidth) return text;
   const prefix = text.slice(0, maxWidth);

@@ -20,6 +20,7 @@ import {
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
+  turnSettled,
 } from "./tmux-helpers";
 import {
   assertPaneContains,
@@ -250,7 +251,7 @@ async function setupMultilinePromptHistory(active: TmuxSession): Promise<void> {
     (pane) =>
       gateway?.requests.length === 2 &&
       pane.includes("┃") &&
-      !pane.includes("Thinking"),
+      turnSettled(pane),
     READY_TIMEOUT,
   );
 }
