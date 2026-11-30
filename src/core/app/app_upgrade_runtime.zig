@@ -529,10 +529,6 @@ pub fn Runtime(comptime App: type) type {
             try writeUpgradeNotice(app, .neutral, restart_cancelled_notice);
         }
 
-        /// Ctrl+G asked the agent on screen, which can be a subagent, for a
-        /// resume handoff, and that agent may no longer be on screen, so every
-        /// agent drops the handoff the restart asked for. A subagent's left in
-        /// place would move to its instance at a later exit (`liftResumeIntent`).
         /// The relaunch the exit runs, or null. An exit while the restart
         /// still waits, such as `/quit` to skip it, drops the relaunch
         /// (`AutoUpgrade.takeRelaunchRequest`), so it drops the handoffs
@@ -547,6 +543,10 @@ pub fn Runtime(comptime App: type) type {
             return app.upgrader.takeRelaunchRequest();
         }
 
+        /// Ctrl+G asked the agent on screen, which can be a subagent, for a
+        /// resume handoff, and that agent may no longer be on screen, so every
+        /// agent drops the handoff the restart asked for. A subagent's left in
+        /// place would move to its instance at a later exit (`liftResumeIntent`).
         fn cancelUpgradeHandoffs(app: *App) void {
             app.cancelResumeHandoffForUpgrade(&app.main_agent);
             if (comptime @hasField(App, "child_agents")) {
@@ -772,6 +772,12 @@ const TestUpgrader = struct {
     fn cancelRestart(self: *TestUpgrader) void {
         self.cancel_count += 1;
         self.restart = .none;
+    }
+
+    /// The test app records the relaunch in `TestApp.requestUpgradeRelaunch`,
+    /// so the upgrader holds none to hand over.
+    fn takeRelaunchRequest(_: *TestUpgrader) ?auto_upgrade.RelaunchRequest {
+        return null;
     }
 
     pub fn takeRenderDirty(self: *TestUpgrader) bool {
