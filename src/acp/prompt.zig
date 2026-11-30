@@ -1098,8 +1098,9 @@ test "a host tool request that runs out of memory before it is written reports i
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     // Answers the request once it is written, so a run without an
-    // out-of-memory failure finishes. The answer uses the arena. It counts
-    // the cancel frames the client receives: a request that was never written
+    // out-of-memory failure finishes. The answer uses state.alloc, which the
+    // sweep fails too, so a failed copy is a failed write. It counts the
+    // cancel frames the client receives: a request that was never written
     // must send none.
     const Host = struct {
         state: *server.ServerState,
@@ -1258,6 +1259,155 @@ test "a journal flush whose write fails leaves nothing in the outbound registry"
 
     try std.testing.expectError(error.JournalFlushFailed, flushJournal(&state, alloc, "session_1"));
     try std.testing.expectEqual(@as(usize, 0), state.pending_outbound.count());
+}
+
+test "a journal flush whose slot runs out of memory reports it, not a failed flush" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var state = try initTestAcpState(arena, "/tmp/workspace", .ask);
+    defer state.deinit();
+    state.writer = jsonrpc.Writer.initCallback(null, failEveryFrame);
+    // The slot is the flush's first allocation, so the first one fails.
+    var fail_once: testing_allocator.FailOnce = .{};
+    fail_once.failNext();
+    state.alloc = fail_once.allocator();
+    const result = flushJournal(&state, arena, "session_1");
+    // Restored before any assertion can return, so state.deinit frees with arena.
+    state.alloc = arena;
+    try std.testing.expectError(error.OutOfMemory, result);
+    try std.testing.expectEqual(@as(usize, 0), state.pending_outbound.count());
+}
+
+test "a journal flush that runs out of memory before it is written reports it and sends no cancel" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Answers the flush once it is written, so a run without an out-of-memory
+    // failure finishes. It counts the cancel frames the host receives: a flush
+    // that was never written must send none.
+    const Host = struct {
+        state: *server.ServerState,
+        cancel_frames: usize = 0,
+        fn write(raw: ?*anyopaque, frame: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (std.mem.find(u8, frame, "\"$/cancel_request\"") != null) self.cancel_frames += 1;
+            if (std.mem.find(u8, frame, "\"libfx/journal_flush\"") == null) return;
+            const result = try std.testing.allocator.dupe(u8, "{}");
+            self.state.outbound_mutex.lockUncancelable(io_mod.getIo());
+            defer self.state.outbound_mutex.unlock(io_mod.getIo());
+            var pending = self.state.pending_outbound.valueIterator();
+            pending.next().?.response = .{ .result_json = result };
+        }
+    };
+    var fail_once: testing_allocator.FailOnce = .{};
+    const alloc = fail_once.allocator();
+    var wrong: usize = 0;
+    var cancelled_runs: usize = 0;
+    var index: usize = 0;
+    while (true) : (index += 1) {
+        fail_once = .{};
+        fail_once.failAfter(index);
+        var state = try initTestAcpState(arena, "/tmp/workspace", .ask);
+        defer state.deinit();
+        var answerer: Host = .{ .state = &state };
+        state.writer = jsonrpc.Writer.initCallback(&answerer, Host.write);
+        // The failing allocator backs the state too, so the outbound slot is swept.
+        state.alloc = fail_once.allocator();
+        const result = flushJournal(&state, alloc, "session_1");
+        const triggered = fail_once.count > index;
+        if (triggered and testing_allocator.notOutOfMemory("flushJournal", result)) wrong += 1;
+        if (answerer.cancel_frames != 0) cancelled_runs += 1;
+        if (state.pending_outbound.count() != 0) wrong += 1;
+        // The outbound table grew with the failing allocator, so it is freed with it.
+        state.pending_outbound.deinit(fail_once.allocator());
+        state.pending_outbound = .empty;
+        state.alloc = arena;
+        if (!triggered) break;
+    }
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+    if (cancelled_runs != 0) std.debug.print("flushJournal: {d} run(s) sent $/cancel_request for a request that was never written\n", .{cancelled_runs});
+    try std.testing.expectEqual(@as(usize, 0), cancelled_runs);
+}
+
+test "an elicitation that runs out of memory before it is written reports it and sends no cancel" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Answers the request once it is written, with a cancel, so a run without
+    // an out-of-memory failure finishes. It counts the cancel frames the
+    // client receives: a request that was never written must send none.
+    const Client = struct {
+        state: *server.ServerState,
+        cancel_frames: usize = 0,
+        fn write(raw: ?*anyopaque, frame: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (std.mem.find(u8, frame, "\"$/cancel_request\"") != null) self.cancel_frames += 1;
+            if (std.mem.find(u8, frame, "\"elicitation/create\"") == null) return;
+            const result = try std.testing.allocator.dupe(u8, "{\"action\":\"cancel\"}");
+            self.state.outbound_mutex.lockUncancelable(io_mod.getIo());
+            defer self.state.outbound_mutex.unlock(io_mod.getIo());
+            var pending = self.state.pending_outbound.valueIterator();
+            pending.next().?.response = .{ .result_json = result };
+        }
+    };
+    const request: mcp_elicitation.Request = .{
+        .wire = .modern_mcp,
+        .mode = .form,
+        .message = try arena.dupe(u8, "Pick a color"),
+        .raw_params_json = try arena.dupe(u8, "{\"message\":\"Pick a color\",\"requestedSchema\":{\"type\":\"object\",\"properties\":{}}}"),
+        .requested_schema_json = try arena.dupe(u8, "{\"type\":\"object\",\"properties\":{}}"),
+    };
+    const origin: tool_mcp_runtime.InputOrigin = .{
+        .wire = .modern_mcp,
+        .kind = .host,
+        .server_name = "fx",
+        .operation = .{ .tools_call = "elicit" },
+        .connection_generation = 0,
+        .client_generation = 0,
+        .catalog_generation = 0,
+        .request_generation = 0,
+        .auth_generation = 0,
+        .deadline_ms = std.math.maxInt(i64),
+    };
+    var fail_once: testing_allocator.FailOnce = .{};
+    const alloc = fail_once.allocator();
+    var wrong: usize = 0;
+    var cancelled_runs: usize = 0;
+    var completed_runs: usize = 0;
+    var index: usize = 0;
+    while (true) : (index += 1) {
+        fail_once = .{};
+        fail_once.failAfter(index);
+        var state = try initTestAcpState(arena, "/tmp/workspace", .ask);
+        defer state.deinit();
+        var client: Client = .{ .state = &state };
+        state.writer = jsonrpc.Writer.initCallback(&client, Client.write);
+        var ctx = AcpContext{ .alloc = arena, .state = &state, .session_id = "session_1" };
+        defer ctx.deinitPublishedToolCalls();
+        var responder = AcpElicitationResponderContext{ .acp = &ctx, .tool_call_id = "call_1", .operation_cancel_flag = null };
+        // The failing allocator backs the state too, so the outbound slot is swept.
+        state.alloc = fail_once.allocator();
+        const result = requestAcpElicitation(&responder, alloc, origin, request);
+        const triggered = fail_once.count > index;
+        if (triggered and testing_allocator.notOutOfMemory("requestAcpElicitation", result)) wrong += 1;
+        if (result) |found| {
+            alloc.free(found);
+            completed_runs += 1;
+        } else |_| {}
+        if (client.cancel_frames != 0) cancelled_runs += 1;
+        if (state.pending_outbound.count() != 0) wrong += 1;
+        // The outbound table grew with the failing allocator, so it is freed with it.
+        state.pending_outbound.deinit(fail_once.allocator());
+        state.pending_outbound = .empty;
+        state.alloc = arena;
+        if (!triggered) break;
+    }
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+    if (cancelled_runs != 0) std.debug.print("requestAcpElicitation: {d} run(s) sent $/cancel_request for a request that was never written\n", .{cancelled_runs});
+    try std.testing.expectEqual(@as(usize, 0), cancelled_runs);
+    // The last run has no failure, so it must reach the answer.
+    try std.testing.expect(completed_runs != 0);
 }
 
 test "host tool arguments are sent as the types the tool's schema names" {
@@ -3880,27 +4030,37 @@ fn appendJournalToolIntent(raw_ctx: *anyopaque, progress: agent_runtime.TurnProg
 fn flushJournal(state: *server.ServerState, alloc: Allocator, session_id: []const u8) !void {
     if (comptime host_target.is_wasm) return js_host_journal.flush();
     if (server.outboundClosedOrCancelled(state)) return error.Cancelled;
-    const outbound_id = (server.beginOutboundRequest(state, .journal) catch
-        return error.JournalFlushFailed) orelse
+    const outbound_id = (try server.beginOutboundRequest(state, .journal)) orelse
         return if (server.outboundClosedOrCancelled(state))
             error.Cancelled
         else
             error.JournalFlushFailed;
     var awaiting = true;
+    // A request the host never got must not be cancelled: until it is
+    // written, the errdefer only forgets its slot.
+    var written = false;
     errdefer if (awaiting) {
-        server.cancelOutboundRequest(state, outbound_id);
-        if (server.awaitOutboundResponse(state, outbound_id, .journal)) |owned| {
-            var abandoned = owned;
-            abandoned.deinit(state.alloc);
+        if (written) {
+            server.cancelOutboundRequest(state, outbound_id);
+            if (server.awaitOutboundResponse(state, outbound_id, .journal)) |owned| {
+                var abandoned = owned;
+                abandoned.deinit(state.alloc);
+            }
+        } else {
+            server.discardOutboundRequest(state, outbound_id);
         }
     };
     var params: std.Io.Writer.Allocating = .init(alloc);
     defer params.deinit();
-    try params.writer.writeAll("{\"sessionId\":");
-    try jsonrpc.writeJsonStr(session_id, &params.writer);
-    try params.writer.writeByte('}');
-    state.writer.writeRequest(alloc, .{ .integer = @intCast(outbound_id) }, "libfx/journal_flush", params.written()) catch
+    // An allocating writer fails only when it runs out of memory.
+    params.writer.writeAll("{\"sessionId\":") catch return error.OutOfMemory;
+    jsonrpc.writeJsonStr(session_id, &params.writer) catch return error.OutOfMemory;
+    params.writer.writeByte('}') catch return error.OutOfMemory;
+    state.writer.writeRequest(alloc, .{ .integer = @intCast(outbound_id) }, "libfx/journal_flush", params.written()) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
         return error.JournalFlushFailed;
+    };
+    written = true;
     var response = server.awaitOutboundResponse(state, outbound_id, .journal) orelse return error.JournalFlushFailed;
     awaiting = false;
     defer response.deinit(state.alloc);
@@ -4559,11 +4719,18 @@ fn requestAcpElicitation(
     const outbound_id = (try server.beginOutboundRequest(state, .elicitation)) orelse
         return error.McpInputRequired;
     var awaiting = true;
+    // A request the client never got must not be cancelled: until it is
+    // written, the errdefer only forgets its slot.
+    var written = false;
     errdefer if (awaiting) {
-        server.cancelOutboundRequest(state, outbound_id);
-        if (server.awaitOutboundResponse(state, outbound_id, .elicitation)) |owned| {
-            var response = owned;
-            response.deinit(state.alloc);
+        if (written) {
+            server.cancelOutboundRequest(state, outbound_id);
+            if (server.awaitOutboundResponse(state, outbound_id, .elicitation)) |owned| {
+                var response = owned;
+                response.deinit(state.alloc);
+            }
+        } else {
+            server.discardOutboundRequest(state, outbound_id);
         }
     };
 
@@ -4622,6 +4789,7 @@ fn requestAcpElicitation(
         "elicitation/create",
         params,
     );
+    written = true;
 
     const maybe_response = awaitAcpElicitationResponse(
         state,
