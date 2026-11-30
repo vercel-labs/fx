@@ -97,6 +97,9 @@ pub const Capabilities = struct {
     /// True when a model catalog entry supplied these capabilities. It comes from the same read as the
     /// capabilities, so a decision and its explanation never see two different catalogs.
     catalog_listed: bool = false,
+    /// True when the model catalog was still loading at the read that produced these capabilities, so an
+    /// unlisted model may still get an entry.
+    catalog_loading: bool = false,
     intrinsic_fast: bool = false,
     supports_tool_use: bool = false,
     supports_vision: bool = false,
@@ -533,7 +536,9 @@ pub fn withUltrafastRule(capabilities: Capabilities, provider: model_provider.Pr
     return ruled;
 }
 
-pub const UltrafastAvailability = enum { available, missing, unknown };
+/// `loading` and `unconfirmed` are the two unknown answers: the catalog entry has not loaded yet, or the
+/// catalog finished without it.
+pub const UltrafastAvailability = enum { available, missing, loading, unconfirmed };
 
 /// What fx knows about `model`'s Ultrafast mode, from one read of its capabilities. A model off the
 /// Ultrafast route never has it. On the route only a catalog entry can say it has none, so before that
@@ -544,8 +549,8 @@ pub fn ultrafastAvailability(
     model: []const u8,
 ) UltrafastAvailability {
     if (ultrafastSupported(capabilities, provider, model)) return .available;
-    if (!ultrafastRoute(provider, model)) return .missing;
-    return if (capabilities.catalog_listed) .missing else .unknown;
+    if (!ultrafastRoute(provider, model) or capabilities.catalog_listed) return .missing;
+    return if (capabilities.catalog_loading) .loading else .unconfirmed;
 }
 
 test "Ultrafast availability is unknown only for a Gateway OpenAI model whose catalog entry has not loaded" {
@@ -560,7 +565,10 @@ test "Ultrafast availability is unknown only for a Gateway OpenAI model whose ca
     }{
         .{ .capabilities = priced, .provider = .gateway, .model = "openai/gpt-6-astra", .expected = .available, .supported = true },
         .{ .capabilities = listed, .provider = .gateway, .model = "openai/gpt-5.6-sol", .expected = .missing, .supported = false },
-        .{ .capabilities = .{}, .provider = .gateway, .model = "openai/gpt-6-astra", .expected = .unknown, .supported = false },
+        .{ .capabilities = .{}, .provider = .gateway, .model = "openai/gpt-6-astra", .expected = .unconfirmed, .supported = false },
+        .{ .capabilities = .{ .catalog_loading = true }, .provider = .gateway, .model = "openai/gpt-6-astra", .expected = .loading, .supported = false },
+        // A loaded entry decides even when another catalog read is still in flight.
+        .{ .capabilities = .{ .catalog_listed = true, .catalog_loading = true }, .provider = .gateway, .model = "openai/gpt-5.6-sol", .expected = .missing, .supported = false },
         .{ .capabilities = .{}, .provider = .gateway, .model = "google/gemini-4-neon", .expected = .missing, .supported = false },
         .{ .capabilities = .{}, .provider = .google, .model = "gemini-4-neon", .expected = .missing, .supported = false },
         .{ .capabilities = priced, .provider = .codex, .model = "openai/gpt-6-astra", .expected = .missing, .supported = false },

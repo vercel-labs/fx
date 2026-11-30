@@ -2792,11 +2792,15 @@ const App = struct {
     pub fn resolvedModelCapabilitiesOf(self: *App, agent: *agents.Agent, model: []const u8) model_capabilities.Capabilities {
         const provider = provider_runtime.providerOf(self, agent);
         const bundle = self.providerSet().select(provider);
-        return model_capabilities.withUltrafastRule(
+        // Loading is read before the entry, so a catalog that lands in between shows as listed, which decides.
+        const loading = self.isModelCacheLoading();
+        var capabilities = model_capabilities.withUltrafastRule(
             model_capabilities.mergeCapabilities(bundle.fallbackModelCapabilities(model), self.model_cache.metadataForModel(model)),
             provider,
             model,
         );
+        capabilities.catalog_loading = loading;
+        return capabilities;
     }
 
     pub fn resolveModelCapabilitiesForRequest(self: *App, agent: *agents.Agent, model: []const u8) model_capabilities.ResolveError!model_capabilities.Capabilities {
