@@ -439,12 +439,12 @@ fn planRouteNotEntitledFailure(
     retry_after_seconds: ?u64,
 ) Allocator.Error!HttpFailurePlan {
     const message = try alloc.print(
-        "Your Google account needs an active Google AI Pro or Google AI Ultra subscription to use your plan in fx. Upgrade: {s}. Or use a Gemini API key: fx login google --api-key.",
+        "Your Google account needs an active Google AI Ultra subscription to use your plan in fx. Upgrade to Google AI Ultra: {s}. Or use a Gemini API key: fx login google --api-key.",
         .{upgrade_url},
     );
     errdefer alloc.free(message);
     const interactive_message = try alloc.print(
-        "Your Google account needs an active Google AI Pro or Google AI Ultra subscription to use your plan in fx. Upgrade: {s} \u{00b7} Use a Gemini API key: /provider google api-key",
+        "Your Google account needs an active Google AI Ultra subscription to use your plan in fx. Upgrade to Google AI Ultra: {s} \u{00b7} Use a Gemini API key: /provider google api-key",
         .{upgrade_url},
     );
     return .{
@@ -1295,7 +1295,7 @@ test "Google Gemini 429 daily-limit and 403 plan errors map to quota_exhausted a
         try std.testing.expectEqual(stream_provider.FailureKind.forbidden, result.failed.kind);
         try std.testing.expectEqual(std.http.Status.forbidden, result.failed.http_status.?);
         try std.testing.expect(std.mem.startsWith(u8, result.failed.detail.?, "Google refused this Gemini API key (HTTP 403)."));
-        try std.testing.expect(std.mem.find(u8, result.failed.detail.?, "Google AI Pro or Ultra plan") == null);
+        try std.testing.expect(std.mem.find(u8, result.failed.detail.?, "Google AI Ultra plan") == null);
         try std.testing.expect(std.mem.find(u8, result.failed.detail.?, "test-gemini-secret-key") == null);
         try std.testing.expect(std.mem.find(u8, result.failed.detail.?, "***") != null);
     }
@@ -1378,7 +1378,7 @@ test "Google Gemini classifyHttpFailure covers every gemini_errors Classificatio
             .status = .payment_required,
             .body = "{\"error\":{\"message\":\"Plan required.\"}}",
             .kind = .forbidden,
-            .needle = "Your Google account needs an active Google AI Pro or Google AI Ultra subscription to use your plan in fx. Upgrade: https://one.google.com/",
+            .needle = "Your Google account needs an active Google AI Ultra subscription to use your plan in fx. Upgrade to Google AI Ultra: https://one.google.com/",
             .interactive_needle = "Use a Gemini API key: /provider google api-key",
             .needs_account_change = true,
         },
@@ -1485,7 +1485,7 @@ test "Google Gemini classifyHttpFailure covers every gemini_errors Classificatio
             .status = .bad_request,
             .body = "{\"error\":{\"code\":400,\"message\":\"API key not valid. Please pass a valid API key.\",\"status\":\"INVALID_ARGUMENT\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\",\"reason\":\"API_KEY_INVALID\",\"domain\":\"googleapis.com\"}]}}",
             .kind = .forbidden,
-            .needle = "Your Google account needs an active Google AI Pro or Google AI Ultra subscription to use your plan in fx. Upgrade: https://one.google.com/",
+            .needle = "Your Google account needs an active Google AI Ultra subscription to use your plan in fx. Upgrade to Google AI Ultra: https://one.google.com/",
             .interactive_needle = "Use a Gemini API key: /provider google api-key",
             .needs_account_change = true,
         },
@@ -1516,8 +1516,8 @@ test "Google Gemini classifyHttpFailure covers every gemini_errors Classificatio
     defer alloc.free(plan_not_entitled.message);
     defer if (plan_not_entitled.interactive_message) |msg| alloc.free(msg);
     try std.testing.expect(std.mem.endsWith(u8, plan_not_entitled.message, "Or use a Gemini API key: fx login google --api-key."));
-    try std.testing.expect(std.mem.find(u8, plan_not_entitled.interactive_message.?, "Upgrade: https://one.google.com/") != null);
-    try std.testing.expect(std.mem.find(u8, plan_not_entitled.interactive_message.?, "Google AI Pro or Google AI Ultra") != null);
+    try std.testing.expect(std.mem.find(u8, plan_not_entitled.interactive_message.?, "Upgrade to Google AI Ultra: https://one.google.com/") != null);
+    try std.testing.expect(std.mem.find(u8, plan_not_entitled.interactive_message.?, "Google AI Ultra subscription") != null);
 }
 
 test "Google Gemini refused API key 400 tells the person which key to paste" {

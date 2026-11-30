@@ -1,4 +1,4 @@
-//! Multi-account saved login store for Google AI Pro or Ultra plan OAuth + DPoP.
+//! Multi-account saved login store for Google AI Ultra plan OAuth + DPoP.
 //!
 //! Why `subscription_session.Store` is not used directly (`RULES.md` R6.5):
 //! `subscription_session.Store` hardcodes a single-account profile-file JSON

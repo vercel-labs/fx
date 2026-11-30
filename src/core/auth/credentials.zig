@@ -447,7 +447,7 @@ pub fn resolveForProvider(
                 return .{ .credential = chosen };
             }
         }
-        // Prefer the Google AI Pro or Ultra plan login over a Gemini API key when both exist,
+        // Prefer the Google AI Ultra plan login over a Gemini API key when both exist,
         // and never fall back between sources once the plan login fails (SEC-31).
         const plan = loadPreferredSource(alloc, transport, secret_store, mode, .google_subscription) catch |err| {
             if (err == error.OutOfMemory) return err;
@@ -1241,7 +1241,7 @@ pub fn sourceLabel(source: Source) []const u8 {
         .chatgpt_subscription => "Codex subscription",
         .grok_subscription => "Grok subscription",
         .gemini_api_key => "Gemini API key",
-        .google_subscription => "Google AI Pro or Ultra plan",
+        .google_subscription => "Google AI Ultra plan",
         .host_managed => "host managed",
         .configured => "configured provider",
     };

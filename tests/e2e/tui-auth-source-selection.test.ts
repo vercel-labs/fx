@@ -11411,10 +11411,10 @@ tmuxTest(
         pane.includes("vercel") &&
         pane.includes("codex") &&
         pane.includes("grok") &&
-        /^\s*google\s*$/m.test(pane),
+        pane.includes("google · Google (Google AI Ultra plan or Gemini API key)"),
       TIMEOUT,
     );
-    expect(providerList).not.toContain("Gemini API key");
+    expect(providerList).toContain("Google (Google AI Ultra plan or Gemini API key)");
 
     await session.sendKeys("Down");
     await session.sendKeys("Down");
@@ -11422,11 +11422,11 @@ tmuxTest(
     await session.sendKeys("Enter");
     const methodList = await session.waitForPane(
       (pane) =>
-        pane.includes("plan    · Sign in with Google (AI Pro or Ultra)") &&
+        pane.includes("plan    · Sign in with Google (AI Ultra)") &&
         pane.includes("api-key · Gemini API key"),
       TIMEOUT,
     );
-    expect(methodList.indexOf("plan    · Sign in with Google (AI Pro or Ultra)")).toBeLessThan(
+    expect(methodList.indexOf("plan    · Sign in with Google (AI Ultra)")).toBeLessThan(
       methodList.indexOf("api-key · Gemini API key"),
     );
 
