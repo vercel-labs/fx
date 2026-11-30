@@ -189,9 +189,13 @@ const PendingCardPaintContext = struct {
             @max(base +| card.leading_advance_rows, band.top)
         else
             band.top;
-        if (row > band.bottom) return null;
-        const blank_rows: u16 = @intFromBool(activity_visible and band.bottom > row);
-        const bottom = band.bottom - blank_rows;
+        // The card keeps its blank row above the activity row. A band with no
+        // row left for the card below that gap paints none, and the card shows
+        // once the transcript writes it, as adoption does for a deferred
+        // prompt ("a pending card keeps the blank row above the thinking row").
+        const gap_rows: u16 = @intFromBool(activity_visible);
+        if (row +| gap_rows > band.bottom) return null;
+        const bottom = band.bottom - gap_rows;
         const max_rows = @min(card.paint_row_count, bottom - row + 1);
         if (max_rows == 0) return null;
         var lines = std.mem.splitScalar(u8, card.bytes, '\n');
@@ -255,12 +259,10 @@ fn buildPendingCardProjection(
         };
     }
 
-    const cursor_row = @min(
-        @max(presentation_shell.cursor_row, 1),
-        presentation_shell.layout.content_bottom,
-    );
     const leading_advance_rows = pendingCardLeadingAdvanceRows(presentation_shell.cursor_col);
-    const available_rows = presentation_shell.layout.content_bottom - cursor_row + 1 -| leading_advance_rows;
+    // The frame scrolls the transcript up to make room, so the card keeps as
+    // many rows as the transcript will write for it, up to the content area.
+    const available_rows = presentation_shell.layout.content_bottom -| leading_advance_rows;
     const card = try user_message_card.buildUserPromptCardTailForTerminalPresentationInterruptible(
         app.alloc,
         pending.draft.prompt,
@@ -383,14 +385,12 @@ fn pendingTailReservedRows(
     preview: render_engine.frame_layout.TranscriptFlowPreview,
     card: PendingCardProjection,
     pending_submission_card: bool,
-    activity_visible: bool,
 ) u16 {
     const trailing_gap: u16 = if (!pending_submission_card and card.leading_advance_rows == 0)
         @max(preview.trailing_boundary_blank_rows, preview.footer_boundary_gap_rows)
     else
         0;
-    const activity_gap: u16 = @intFromBool(activity_visible and card.paint_row_count > 1);
-    return card.row_count +| trailing_gap +| activity_gap;
+    return card.row_count +| trailing_gap;
 }
 
 fn previewWithPendingCard(
@@ -461,21 +461,6 @@ fn approvalScreenFailureForced(raw: ?[]const u8) bool {
 pub fn Runtime(comptime App: type) type {
     return struct {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
-        fn appendDeferredHistoryForVisualEpoch(
-            ctx: *anyopaque,
-            finished: *const types.FinishedPrompt,
-        ) anyerror!assistant_pacer.DeferredFinishCommit {
-            const app: *App = @ptrCast(@alignCast(ctx));
-            return switch (try app_session_runtime.Runtime(App).appendFinishedPromptForVisualEpoch(
-                app,
-                agents.screenAgentOf(app),
-                finished.*,
-            )) {
-                .uncommitted => .uncommitted,
-                .committed => .committed,
-            };
-        }
-
         pub fn resetVisualEpoch(
             app: *App,
             trigger: VisualEpochResetTrigger,
@@ -483,30 +468,20 @@ pub fn Runtime(comptime App: type) type {
             const welcome = try ui_render.welcomeMessage(app.alloc);
             defer app.alloc.free(welcome);
 
-            const committed = try app.pacer.discardDeferredPresentationForVisualEpoch(
-                app.alloc,
-                .{
-                    .ctx = app,
-                    .append_history = appendDeferredHistoryForVisualEpoch,
-                },
-            );
-            if (!committed) {
-                switch (trigger) {
-                    .native_clear_probe => debug_trace.logf(
-                        "native_clear",
-                        "native_clear_recovery_skipped reason=history_uncommitted",
-                        .{},
-                    ),
-                    .ctrl_l => debug_trace.logf(
-                        "render",
-                        "visual_epoch_reset_skipped trigger=ctrl_l reason=history_uncommitted",
-                        .{},
-                    ),
-                }
-                return false;
-            }
+            const dropped_save_failure = app.pacer.takeDeferredSaveFailure();
+            errdefer if (dropped_save_failure) |failure| {
+                debug_trace.logf(
+                    "session",
+                    "save failure notice dropped kind=semantic_notice size=1 reason=visual_epoch_reset_failed save_err={s}",
+                    .{@errorName(failure)},
+                );
+            };
+            app.pacer.discardDeferredPresentationForVisualEpoch(app.alloc);
 
             try app.shell.resetVisualEpoch(app.alloc, welcome);
+            if (dropped_save_failure) |failure| {
+                app_session_runtime.Runtime(App).writeDroppedSaveFailureNotice(app, failure, "visual_epoch");
+            }
             try app.shell.requestTerminalReset(&app.metrics);
             switch (trigger) {
                 .native_clear_probe => debug_trace.logf(
@@ -773,9 +748,12 @@ pub fn Runtime(comptime App: type) type {
                     if (stops_turn) visible_stream.active = false;
                 }
             }
-            if (!visible_stream.active) {
+            if (!visible_stream.active and app.pacer.hasCompletedAssistantPresentationTail()) {
                 if (app.pacer.completedAssistantPresentationTokenProgress()) |progress| {
                     visible_stream.token_progress = progress;
+                }
+                if (app.pacer.completedAssistantPresentationStartedMs()) |started_ms| {
+                    visible_stream.turn_started_ms = started_ms;
                 }
             }
 
@@ -1521,7 +1499,6 @@ pub fn Runtime(comptime App: type) type {
                         canonical_transcript_preview,
                         card,
                         pending_submission_card,
-                        frame_activity != .none,
                     )
                 else
                     0;
@@ -2419,7 +2396,6 @@ fn FixedPointTranscriptContext(comptime App: type) type {
                 self.pending_tail_paint_rows,
                 self.pending_submission_card,
                 self.pending_submission_leading_rows,
-                self.frame_activity != .none,
             );
             return .{
                 .inline_advance_rows = scroll_facts.planned_rows,
@@ -2502,7 +2478,6 @@ fn FixedPointTranscriptContext(comptime App: type) type {
                 self.pending_tail_paint_rows,
                 self.pending_submission_card,
                 self.pending_submission_leading_rows,
-                activity != .none,
             );
             return .{ .occupied_transcript_rows = @min(
                 occupied_rows,
@@ -2521,7 +2496,6 @@ fn occupiedTranscriptRowsWithPendingTail(
     pending_tail_paint_rows: u16,
     pending_submission_card: bool,
     pending_submission_leading_rows: u16,
-    activity_visible: bool,
 ) u16 {
     const canonical_occupied_rows = if (last_visible_row >= area_top)
         last_visible_row - area_top + 1
@@ -2533,7 +2507,7 @@ fn occupiedTranscriptRowsWithPendingTail(
     else
         pendingCardLeadingAdvanceRows(cursor_col);
     const start_row = @max(cursor_row +| leading, area_top);
-    const tail_end_row = start_row +| pending_tail_paint_rows -| 1 +| @intFromBool(activity_visible and pending_tail_paint_rows > 1);
+    const tail_end_row = start_row +| pending_tail_paint_rows -| 1;
     const total_end_row = @max(last_visible_row, tail_end_row);
     const tail_occupied_rows = if (total_end_row >= area_top) total_end_row - area_top + 1 else 0;
     return @max(canonical_occupied_rows +| pending_tail_rows, tail_occupied_rows);
@@ -2935,14 +2909,12 @@ test "pending steering cards preserve feedback order and tool waiting placement"
 }
 
 test "occupiedTranscriptRowsWithPendingTail preserves pending card rows past trailing separator" {
-    const single_rows = occupiedTranscriptRowsWithPendingTail(1, 8, 10, 1, 1, 1, false, 0, false);
+    const single_rows = occupiedTranscriptRowsWithPendingTail(1, 8, 10, 1, 1, 1, false, 0);
     try std.testing.expectEqual(@as(u16, 10), single_rows);
-    const stacked_rows = occupiedTranscriptRowsWithPendingTail(1, 19, 21, 1, 4, 3, false, 0, false);
+    const stacked_rows = occupiedTranscriptRowsWithPendingTail(1, 19, 21, 1, 4, 3, false, 0);
     try std.testing.expectEqual(@as(u16, 23), stacked_rows);
-    const active_rows = occupiedTranscriptRowsWithPendingTail(1, 19, 21, 1, 5, 3, false, 0, true);
-    try std.testing.expectEqual(@as(u16, 24), active_rows);
     // Mid-line full-screen endpoint keeps canonical + reserved height (`17 + 3 = 20`).
-    const full_rows = occupiedTranscriptRowsWithPendingTail(1, 17, 17, 20, 3, 1, true, 2, false);
+    const full_rows = occupiedTranscriptRowsWithPendingTail(1, 17, 17, 20, 3, 1, true, 2);
     try std.testing.expectEqual(@as(u16, 20), full_rows);
 
     const paint = PendingCardPaintContext.init(
@@ -2966,10 +2938,13 @@ test "occupiedTranscriptRowsWithPendingTail preserves pending card rows past tra
         .paint_row_count = 3,
         .leading_advance_rows = 0,
     };
-    const reserved = pendingTailReservedRows(base_preview, stacked_card, false, true);
-    try std.testing.expectEqual(@as(u16, 5), reserved);
+    // The card's rows and its trailing gap, as the transcript writes them; the
+    // activity row below adds none ("a wrapped pending card keeps its rows
+    // when the transcript writes it").
+    const reserved = pendingTailReservedRows(base_preview, stacked_card, false);
+    try std.testing.expectEqual(@as(u16, 4), reserved);
     const preview = previewWithPendingCard(base_preview, stacked_card, reserved);
-    try std.testing.expectEqual(@as(u16, 24), preview.natural_visual_rows);
+    try std.testing.expectEqual(@as(u16, 23), preview.natural_visual_rows);
 }
 
 test "pending prompt at an occupied band bottom preserves the summary through adoption" {
@@ -3171,6 +3146,133 @@ test "pending prompt on a full screen is visible before adoption and keeps its r
     const quiet = try rewritePublicationText(alloc, &physical, history.items);
     defer alloc.free(quiet);
     try std.testing.expectEqualStrings(adopted, quiet);
+}
+
+const PendingCardKind = enum { submitted_prompt, steering };
+
+/// Paints `message` as a pending card above the thinking row in a pane `rows`
+/// tall, then writes the real card the way adoption or the worker does, and
+/// checks the grid of both frames row by row.
+fn expectPendingCardFrames(
+    kind: PendingCardKind,
+    rows: u16,
+    message: []const u8,
+    expected_pending: []const u8,
+    expected_written: []const u8,
+) !void {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "pending-card-gap.log", .{ .read = true });
+    defer file.close(std.testing.io);
+    var app = CoordinatorTestApp{
+        .alloc = alloc,
+        .shell = .{ .stdout_file = file, .layout = .{ .cols = 80, .rows = rows, .content_bottom = rows - 4, .divider_top_row = rows - 3, .input_row = rows - 2, .divider_bottom_row = rows - 1, .hint_row = rows } },
+    };
+    defer app.deinit();
+    try app.selected_model.appendSlice(alloc, "test-model");
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    var physical = try vt_emulator.Grid.init(alloc, 80, rows);
+    defer physical.deinit();
+    physical.defer_sync_updates = false;
+    var history: std.ArrayList(u8) = .empty;
+    defer history.deinit(alloc);
+    var offset: u64 = 0;
+    _ = try app.shell.appendRawTranscriptEntryClassified(alloc, text_utils.repeat("previous answer\n", 10), .unknown_raw);
+    _ = try app.shell.appendRawTranscriptEntryClassified(alloc, "  6m 25s (↑14 ↓30k)", .turn_summary);
+    app.shell.render_requests.request(.first_frame);
+    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    const first = try readCoordinatorFrameBytes(alloc, file, &offset);
+    defer alloc.free(first);
+    try feedRewritePublicationFrame(alloc, &physical, &history, first);
+    for (0..3) |_| _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
+
+    switch (kind) {
+        .submitted_prompt => app.agent().submission.pending = .{ .draft = .{
+            .turn_id = 1,
+            .prompt = try alloc.dupe(u8, message),
+            .images = &.{},
+            .skill_display_spans = &.{},
+        } },
+        .steering => {
+            app.agent().stream.active = true;
+            app.agent().worker.steering_messages = &.{message};
+        },
+    }
+    _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
+    const pending = try rewritePublicationText(alloc, &physical, "");
+    defer alloc.free(pending);
+    try std.testing.expectEqualStrings(expected_pending, pending);
+
+    switch (kind) {
+        .submitted_prompt => app.agent().submission.pending.?.phase = .adopted,
+        .steering => app.agent().worker.steering_messages = &.{},
+    }
+    const card_text = try alloc.dupe(u8, message);
+    defer alloc.free(card_text);
+    _ = try app.shell.writeUserPromptCard(alloc, &app.metrics, .{ .text = card_text }, true, &.{});
+    _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
+    const written = try rewritePublicationText(alloc, &physical, "");
+    defer alloc.free(written);
+    try std.testing.expectEqualStrings(expected_written, written);
+    const transcript = try rewritePublicationText(alloc, &physical, history.items);
+    defer alloc.free(transcript);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "6m 25s"));
+    // A wrapped card breaks its text across rows, so count its first row's start.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, message[0..@min(message.len, 40)]));
+}
+
+test "a pending card keeps the blank row above the thinking row" {
+    const message = "it's really nice now . were u able to animate favicon?";
+    const summary = "  6m 25s (↑14 ↓30k)\n";
+    const card = "┃ it's really nice now . were u able to animate favicon?\n";
+    const activity_and_footer = "• Thinking\n\n┃\n\nrun /login · ask · test-model\n";
+    for ([_]PendingCardKind{ .submitted_prompt, .steering }) |kind| {
+        // Eight rows leave the card no row between the summary's separator and
+        // the gap, so the card waits for the transcript instead of touching
+        // the thinking row.
+        try expectPendingCardFrames(
+            kind,
+            8,
+            message,
+            summary ++ "\n\n" ++ activity_and_footer,
+            "\n" ++ card ++ "\n" ++ activity_and_footer,
+        );
+        try expectPendingCardFrames(
+            kind,
+            9,
+            message,
+            summary ++ "\n" ++ card ++ "\n" ++ activity_and_footer,
+            summary ++ "\n" ++ card ++ "\n" ++ activity_and_footer,
+        );
+    }
+}
+
+test "a wrapped pending card keeps its rows when the transcript writes it" {
+    const message = "let's take it further though, and have astra implement it. have it be super careful, with lots of tests";
+    const card_to_footer =
+        "  6m 25s (↑14 ↓30k)\n" ++
+        "\n" ++
+        "┃ let's take it further though, and have astra implement it. have it be super\n" ++
+        "┃ careful, with lots of tests\n" ++
+        "\n" ++
+        "• Thinking\n" ++
+        "\n" ++
+        "┃\n" ++
+        "\n" ++
+        "run /login · ask · test-model\n";
+    // A full pane: the frame scrolls the transcript up to fit both card rows.
+    const full = "previous answer\n" ++ "\n" ++ card_to_footer;
+    // A pane with room below the summary: nothing scrolls.
+    const roomy = text_utils.repeat("previous answer\n", 10) ++ "\n" ++ card_to_footer ++ "\n\n\n";
+    for ([_]PendingCardKind{ .submitted_prompt, .steering }) |kind| {
+        // The frame before the transcript writes the card and the frame after
+        // it hold the same rows, so nothing above the composer moves.
+        try expectPendingCardFrames(kind, 12, message, full, full);
+        try expectPendingCardFrames(kind, 24, message, roomy, roomy);
+    }
 }
 
 test "pending steering on a full screen paints below the summary and leaves no fragment" {
@@ -3387,11 +3489,17 @@ test "pending prompt painting fits the solved transcript band" {
     try std.testing.expectEqual(@as(u16, 3), following.max_rows);
     try std.testing.expectEqualStrings(card.bytes, following.bytes);
 
+    // On the band's last row the card would sit right on the activity row.
+    try std.testing.expect(PendingCardPaintContext.init(card, .{
+        .top = 1,
+        .bottom = 8,
+        .owner = .transcript,
+    }, 6, true) == null);
     const last_row = PendingCardPaintContext.init(card, .{
         .top = 1,
         .bottom = 8,
         .owner = .transcript,
-    }, 6, true).?;
+    }, 6, false).?;
     try std.testing.expectEqual(@as(u16, 8), last_row.row);
     try std.testing.expectEqual(@as(u16, 1), last_row.max_rows);
     try std.testing.expectEqualStrings("last", last_row.bytes);
@@ -4140,17 +4248,32 @@ const CoordinatorTestUpgrader = struct {
 const CoordinatorTestPacer = struct {
     pending: bool = false,
     completed_token_progress: ?types.TurnTokenProgress = null,
+    completed_turn_started_ms: ?i64 = null,
+    real: ?assistant_pacer.AssistantPacer = null,
 
     fn hasCompletedAssistantPresentationTail(self: *const CoordinatorTestPacer) bool {
+        if (self.real) |*p| return p.hasCompletedAssistantPresentationTail();
         return self.completed_token_progress != null;
     }
 
     fn hasPending(self: *const CoordinatorTestPacer) bool {
+        if (self.real) |*p| return p.hasPending();
         return self.pending;
     }
 
     fn completedAssistantPresentationTokenProgress(self: *const CoordinatorTestPacer) ?types.TurnTokenProgress {
+        if (self.real) |*p| return p.completedAssistantPresentationTokenProgress();
         return self.completed_token_progress;
+    }
+
+    pub fn completedAssistantPresentationStartedMs(self: *const CoordinatorTestPacer) ?i64 {
+        if (self.real) |*p| return p.completedAssistantPresentationStartedMs();
+        return self.completed_turn_started_ms;
+    }
+
+    pub fn takeDeferredSaveFailure(self: *CoordinatorTestPacer) ?anyerror {
+        if (self.real) |*p| return p.takeDeferredSaveFailure();
+        return null;
     }
 };
 
@@ -4253,6 +4376,7 @@ const CoordinatorTestApp = struct {
         self.selected_model.deinit(self.alloc);
         self.workspace_identity.deinit(self.alloc);
         self.agent().pending_images.deinit(self.alloc);
+        if (self.pacer.real) |*p| p.deinit(self.alloc);
         self.model_cache.deinit();
     }
 
@@ -4641,18 +4765,20 @@ test "file picker real frame receipt promotes only visible rows and preserves pr
     try std.testing.expectEqual(@as(usize, 2), app.file_completion_calls);
 }
 
-test "core.app_render_runtime keeps final token progress during paced response tail" {
+test "core.app_render_runtime keeps Generating with turn start and tokens during paced response tail" {
     const alloc = std.testing.allocator;
     const progress: types.TurnTokenProgress = .{
         .input_tokens = 50_000,
         .output_tokens = 20_000,
     };
+    const started_ms = io_mod.milliTimestamp() - 12_000;
     var app = CoordinatorTestApp{
         .alloc = alloc,
         .shell = .{},
         .pacer = .{
             .pending = true,
             .completed_token_progress = progress,
+            .completed_turn_started_ms = started_ms,
         },
     };
     defer app.deinit();
@@ -4671,6 +4797,10 @@ test "core.app_render_runtime keeps final token progress during paced response t
     );
 
     try std.testing.expectEqual(progress, ctx.stream.token_progress);
+    try std.testing.expectEqual(started_ms, ctx.stream.turn_started_ms);
+    var expected_buf: [128]u8 = undefined;
+    const expected_secs = @divTrunc(ctx.now_ms - started_ms, std.time.ms_per_s);
+    const expected_label = try std.mem.print(&expected_buf, "• Generating ({d}s) (↑50k ↓20k)", .{expected_secs});
     var activity_buf: [128]u8 = undefined;
     switch (render_input.frameOwnedActivityProjection(
         &activity_buf,
@@ -4678,11 +4808,121 @@ test "core.app_render_runtime keeps final token progress during paced response t
         ctx,
         null,
     )) {
-        .turn_thinking => |thinking| try std.testing.expectEqualStrings(
-            "  (↑50k ↓20k)",
-            thinking.label,
-        ),
+        .turn_thinking => |thinking| {
+            try std.testing.expectEqualStrings(expected_label, thinking.label);
+            try std.testing.expectEqual(activity_runtime.ActivityProjection.Tone.thinking, thinking.tone);
+        },
         .none, .tool_slot => return error.TestUnexpectedResult,
+    }
+
+    app.pacer.pending = false;
+    app.pacer.completed_token_progress = null;
+    app.pacer.completed_turn_started_ms = null;
+    const done_ctx = Runtime(CoordinatorTestApp).footerContext(
+        &app,
+        (&app).agent(),
+        &upgrade_status_buf,
+        &waiting_note_buf,
+        0,
+        &steering,
+    );
+    var done_buf: [128]u8 = undefined;
+    try std.testing.expect(render_input.frameOwnedActivityProjection(
+        &done_buf,
+        &app.shell,
+        done_ctx,
+        null,
+    ) == .none);
+}
+
+test "core.app_render_runtime switches footer from Generating to done in the same tick the summary row is written" {
+    const alloc = std.testing.allocator;
+    var app = CoordinatorTestApp{
+        .alloc = alloc,
+        .shell = .{},
+        .pacer = .{ .real = .{} },
+    };
+    defer app.deinit();
+
+    const pacer = &app.pacer.real.?;
+    const progress: types.TurnTokenProgress = .{ .input_tokens = 120, .output_tokens = 45 };
+    const summary: types.TurnSummary = .{
+        .thinking_duration_ms = 500,
+        .turn_duration_ms = 4_000,
+        .token_progress = progress,
+    };
+    const started_ms = io_mod.milliTimestamp() - 4_000;
+    try pacer.enqueue(alloc, "hello world");
+    try std.testing.expect(pacer.deferFinish(.{
+        .summary = summary,
+        .terminal_outcome = .completed,
+        .is_assistant = true,
+    }));
+    pacer.attachDeferredStreamMetrics(started_ms, progress);
+
+    const Callbacks = struct {
+        fn emit(raw: *anyopaque, text: []const u8) anyerror!void {
+            const target: *CoordinatorTestApp = @ptrCast(@alignCast(raw));
+            _ = try target.shell.streamAssistantChunk(target.alloc, &target.metrics, text);
+        }
+
+        fn finish(raw: *anyopaque, presentation: assistant_pacer.DeferredPresentation) anyerror!assistant_pacer.FinishResult {
+            const target: *CoordinatorTestApp = @ptrCast(@alignCast(raw));
+            if (presentation.summary) |s| {
+                _ = try target.shell.appendTurnSummaryEntry(target.alloc, s);
+            }
+            return .committed;
+        }
+
+        fn countSummaries(target: *const CoordinatorTestApp) usize {
+            var count: usize = 0;
+            for (target.shell.notebook.entries.items) |entry| switch (entry) {
+                .raw_bytes => |raw| if (raw.class == .turn_summary) {
+                    count += 1;
+                },
+                else => {},
+            };
+            return count;
+        }
+    };
+    const pacer_cb: assistant_pacer.TickCallbacks = .{
+        .emit_ctx = &app,
+        .emit_fn = Callbacks.emit,
+        .finish_ctx = &app,
+        .finish_fn = Callbacks.finish,
+    };
+
+    var upgrade_status_buf: [64]u8 = undefined;
+    var waiting_note_buf: [128]u8 = undefined;
+    const steering: SteeringProjection = .{};
+
+    // Tick 1 releases "hello " and keeps "world" + deferred presentation -> Generating.
+    try pacer.tick(alloc, 0, pacer_cb);
+    try std.testing.expect(pacer.hasPending());
+    try std.testing.expectEqual(@as(usize, 0), Callbacks.countSummaries(&app));
+    {
+        const ctx = Runtime(CoordinatorTestApp).footerContext(&app, (&app).agent(), &upgrade_status_buf, &waiting_note_buf, 0, &steering);
+        var expected_buf: [128]u8 = undefined;
+        const expected_secs = @divTrunc(ctx.now_ms - started_ms, std.time.ms_per_s);
+        const expected_label = try std.mem.print(&expected_buf, "• Generating ({d}s) (↑120 ↓45)", .{expected_secs});
+        var buf: [128]u8 = undefined;
+        switch (render_input.frameOwnedActivityProjection(&buf, &app.shell, ctx, null)) {
+            .turn_thinking => |thinking| {
+                try std.testing.expectEqualStrings(expected_label, thinking.label);
+                try std.testing.expectEqual(activity_runtime.ActivityProjection.Tone.thinking, thinking.tone);
+            },
+            .none, .tool_slot => return error.TestUnexpectedResult,
+        }
+    }
+
+    // Tick 2 releases "world", writes the summary row, and clears deferred presentation in the same tick -> done.
+    try pacer.tick(alloc, assistant_pacer.reveal_frame_ns, pacer_cb);
+    try std.testing.expect(!pacer.hasPending());
+    try std.testing.expectEqual(@as(usize, 1), Callbacks.countSummaries(&app));
+    {
+        const ctx = Runtime(CoordinatorTestApp).footerContext(&app, (&app).agent(), &upgrade_status_buf, &waiting_note_buf, 0, &steering);
+        var buf: [128]u8 = undefined;
+        try std.testing.expect(render_input.frameOwnedActivityProjection(&buf, &app.shell, ctx, null) == .none);
     }
 }
 

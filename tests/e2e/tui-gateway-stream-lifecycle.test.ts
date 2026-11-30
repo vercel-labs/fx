@@ -44,6 +44,7 @@ import {
   heldFakeGatewayFinalText,
   isEmptyComposerLine,
   isComposerLine,
+  lastComposerLine,
   startDynamicFakeGateway,
   startFakeGateway,
   TmuxSession,
@@ -51,6 +52,7 @@ import {
   type FakeGatewayOptions,
   type FakeGatewayResponse,
   tmuxAvailable,
+  turnSettled,
 } from "./tmux-helpers";
 import { childLines, childWork, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
 import { expectPermissionModeContext } from "./permission-mode-context";
@@ -2799,7 +2801,21 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const paragraphFrame = grids.findIndex((grid) => grid.includes(renderedSentence));
       const toolFrame = grids.findIndex((grid) => grid.includes(toolMarker));
 
-      expect(prefixLengths).toEqual([renderedSentence.length]);
+      for (const grid of grids) {
+        expect(grid).not.toContain("**");
+        const prefixRow = grid
+          .split("\n")
+          .find((row) => row.startsWith("|  PACING_STREAM_SENTENCE"));
+        if (prefixRow) {
+          const visiblePrefix = prefixRow.slice(3).replace(/\|$/, "").trimEnd();
+          expect(renderedSentence.startsWith(visiblePrefix)).toBe(true);
+        }
+      }
+      expect(prefixLengths.length).toBeGreaterThan(0);
+      for (let index = 1; index < prefixLengths.length; index += 1) {
+        expect(prefixLengths[index]!).toBeGreaterThan(prefixLengths[index - 1]!);
+      }
+      expect(prefixLengths.at(-1)).toBe(renderedSentence.length);
       expect(paragraphFrame).toBeGreaterThanOrEqual(0);
       expect(toolFrame).toBeGreaterThanOrEqual(0);
       expect(paragraphFrame).toBeLessThan(toolFrame);
@@ -4537,10 +4553,11 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(scrollback).toContain("unreadable reply");
       expect(scrollback).not.toContain("InvalidGatewaySseEvent");
       expect(queuedGateway.requests).toHaveLength(2);
-      await session!.waitForPane(
-        (pane) => composerContains(pane, prompt),
+      const restored = await session!.waitForPane(
+        (pane) => lastComposerLine(pane) === `┃ ${prompt}`,
         TIMEOUT,
       );
+      expect(lastComposerLine(restored)).toBe(`┃ ${prompt}`);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TIMEOUT * 2,
@@ -4574,8 +4591,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       // The transcript echo also starts with the composer glyph, so only the
       // LAST composer line is the live input buffer.
       const pane = await session!.capturePane();
-      const composerLines = pane.split("\n").filter((line) => isComposerLine(line));
-      const liveComposer = composerLines[composerLines.length - 1] ?? "";
+      const liveComposer = lastComposerLine(pane) ?? "";
       expect(liveComposer.includes(draft)).toBe(true);
       expect(liveComposer.includes(prompt)).toBe(false);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -10359,13 +10375,14 @@ type WarmRequest = { body: string; headers: Headers; at: number };
 // Answers the agent's requests and its pings, and stamps each arrival; the
 // stamps pair by index with the gateway's own record of bodies and headers.
 // `firstPingHoldMs` holds the answer to the first ping, as a provider does
-// on a large context.
-function startWarmingGateway(arrivals: number[], firstPingHoldMs = 0) {
+// on a large context; `refusePings` answers every ping with 401.
+function startWarmingGateway(arrivals: number[], firstPingHoldMs = 0, refusePings = false) {
   let pingsSeen = 0;
   return startDynamicFakeGateway(async (body) => {
     arrivals.push(Date.now());
     const ping = JSON.parse(body).maxOutputTokens === 1;
     if (ping && pingsSeen++ === 0 && firstPingHoldMs > 0) await Bun.sleep(firstPingHoldMs);
+    if (ping && refusePings) return unauthorized();
     return fakeGatewaySse([
       ...(ping ? [] : [{ type: "text-delta", id: "answer_1", delta: "WARM_REPLY_DONE" }]),
       {
@@ -10393,7 +10410,7 @@ function startWarmingGateway(arrivals: number[], firstPingHoldMs = 0) {
 async function startWarmingSession(
   name: string,
   settings: object = {},
-  { ttlMs = WARM_TTL_MS, firstPingHoldMs = 0 }: { ttlMs?: number; firstPingHoldMs?: number } = {},
+  { ttlMs = WARM_TTL_MS, firstPingHoldMs = 0, refusePings = false }: { ttlMs?: number; firstPingHoldMs?: number; refusePings?: boolean } = {},
 ) {
   root = realpathSync(mkdtempSync(join(tmpdir(), `fx-cache-warming-${name}-`)));
   const home = join(root, "home"), workspace = join(root, "workspace");
@@ -10401,7 +10418,7 @@ async function startWarmingSession(
   mkdirSync(join(home, ".fx"), { recursive: true }); mkdirSync(workspace);
   writeFileSync(join(home, ".fx/settings.json"), JSON.stringify(settings));
   const arrivals: number[] = [];
-  const host = startWarmingGateway(arrivals, firstPingHoldMs);
+  const host = startWarmingGateway(arrivals, firstPingHoldMs, refusePings);
   gateway = host;
   const requests = (): WarmRequest[] => host.requests.map((request, i) => ({ ...request, at: arrivals[i]! }));
   session = await TmuxSession.create({
@@ -10546,10 +10563,11 @@ type LoginPing = { token: string; status: number };
 // A Claude session on an fx login, warmed every 1.8 seconds. The gateway
 // answers the agent's requests, and `refusePing(token, home)` decides which
 // pings it refuses, as a gateway does with an access token a login replaced.
+// It can hold its answer; each ping is recorded when its answer goes out.
 async function startFxLoginWarmingSession(
   name: string,
   issue: (count: number) => string,
-  refusePing: (token: string, home: string) => Response | null,
+  refusePing: (token: string, home: string) => Response | null | Promise<Response | null>,
 ) {
   root = realpathSync(mkdtempSync(join(tmpdir(), `fx-cache-warming-${name}-`)));
   const home = join(root, "home"), workspace = join(root, "workspace");
@@ -10559,12 +10577,12 @@ async function startFxLoginWarmingSession(
   const issuer = startFakeIssuer({ refresh: issue });
   writeFxLogin(home, issuer.issuerUrl, "launch-token");
   const pings: LoginPing[] = [];
-  const host = startDynamicFakeGateway((body) => {
+  const host = startDynamicFakeGateway(async (body) => {
     const ping = JSON.parse(body).maxOutputTokens === 1;
     if (ping) {
       // The gateway records each request before it answers.
       const token = bearer(host.requests.at(-1)!.headers);
-      const refused = refusePing(token, home);
+      const refused = await refusePing(token, home);
       pings.push({ token, status: refused?.status ?? 200 });
       if (refused) return refused;
     }
@@ -10697,6 +10715,118 @@ test.skipIf(!tmuxAvailable())("a ping refused after another fx signed in to anot
   }
 }, 60_000);
 
+// A refused ping goes out again only for the request the warmer still holds
+// (tests/tla/cache_warming/CacheWarming.tla NoStaleResend). Here /new
+// disarms it while the first ping waits for its answer, and another fx renews
+// the login before the 401 arrives.
+test.skipIf(!tmuxAvailable())("a ping refused after /new disarmed the warmer is not sent again", async () => {
+  let firstPingArrived = false;
+  let releaseFirstPing!: () => void;
+  const firstPingAnswer = new Promise<void>((resolve) => { releaseFirstPing = resolve; });
+  const { issuer, trace, stderr, pings } = await startFxLoginWarmingSession("disarmed-refusal", () => "unexpected-refresh", async (token, home) => {
+    if (token !== "launch-token") return null;
+    firstPingArrived = true;
+    await firstPingAnswer;
+    rotateFxLogin(home, "rotated-token");
+    return unauthorized();
+  });
+  try {
+    await session!.sendText("warm this up");
+    await session!.waitForText("WARM_REPLY_DONE", TIMEOUT);
+    await waitForCondition(() => firstPingArrived, "the first ping", WARM_TTL_MS * 4);
+    await session!.sendText("/new");
+    await waitForCondition(() => readFileSync(trace, "utf8").includes("event=disarmed why=history_cleared"), "the disarm");
+    releaseFirstPing();
+    await waitForCondition(() => readFileSync(trace, "utf8").includes("event=ping_answered"), "the ping's answer");
+    expect(pings).toEqual([{ token: "launch-token", status: 401 }]);
+    expect(readFileSync(trace, "utf8")).toMatch(/event=resend_skipped reason=stale/);
+    expect(issuer.refreshes).toHaveLength(0);
+    await session!.sendText("/quit");
+    await waitForCondition(() => session!.paneStatus().dead, "fx exit");
+    expect(session!.paneStatus().status).toBe(0);
+    session = null;
+    expect(readFileSync(stderr, "utf8")).toBe("");
+  } finally {
+    releaseFirstPing();
+    issuer.stop();
+  }
+}, 60_000);
+
+// A refused ping did not touch the entry, so a resend past the late cutoff
+// could reach an expired entry and pay for a full write
+// (tests/tla/cache_warming/CacheWarming.tla NoWritingPing). With the 2-second
+// lifetime a ping goes out 1.8 seconds after the touch and none may start
+// after 1.9 seconds; this 401 arrives about 2.4 seconds after it.
+test.skipIf(!tmuxAvailable())("a ping refused after the late cutoff is not sent again", async () => {
+  const { issuer, trace, stderr, pings } = await startFxLoginWarmingSession("late-refusal", () => "unexpected-refresh", async (token, home) => {
+    if (token !== "launch-token") return null;
+    rotateFxLogin(home, "rotated-token");
+    await Bun.sleep(600);
+    return unauthorized();
+  });
+  try {
+    await session!.sendText("warm this up");
+    await session!.waitForText("WARM_REPLY_DONE", TIMEOUT);
+    await waitForCondition(() => readFileSync(trace, "utf8").includes("event=stopped"), "warming stops", WARM_TTL_MS * 6);
+    expect(pings).toEqual([{ token: "launch-token", status: 401 }]);
+    const log = readFileSync(trace, "utf8");
+    expect(log).toMatch(/event=resend_skipped reason=late/);
+    expect(log).toMatch(/event=stopped reason=failed/);
+    await session!.sendText("/quit");
+    await waitForCondition(() => session!.paneStatus().dead, "fx exit");
+    expect(session!.paneStatus().status).toBe(0);
+    session = null;
+    expect(readFileSync(stderr, "utf8")).toBe("");
+  } finally {
+    issuer.stop();
+  }
+}, 60_000);
+
+// A ping is sent again at most once: a resend the gateway also refuses stops
+// warming.
+test.skipIf(!tmuxAvailable())("a resent ping the gateway refuses again stops warming", async () => {
+  const { issuer, trace, stderr, pings } = await startFxLoginWarmingSession("refused-twice", () => "unexpected-refresh", (token, home) => {
+    if (token === "launch-token") rotateFxLogin(home, "rotated-token");
+    return unauthorized();
+  });
+  try {
+    await session!.sendText("warm this up");
+    await session!.waitForText("WARM_REPLY_DONE", TIMEOUT);
+    await waitForCondition(() => readFileSync(trace, "utf8").includes("event=stopped"), "warming stops", WARM_TTL_MS * 6);
+    expect(readFileSync(trace, "utf8")).toMatch(/event=stopped reason=failed/);
+    expect(pings).toEqual([
+      { token: "launch-token", status: 401 },
+      { token: "rotated-token", status: 401 },
+    ]);
+    expect(issuer.refreshes).toHaveLength(0);
+    await session!.sendText("/quit");
+    await waitForCondition(() => session!.paneStatus().dead, "fx exit");
+    expect(session!.paneStatus().status).toBe(0);
+    session = null;
+    expect(readFileSync(stderr, "utf8")).toBe("");
+  } finally {
+    issuer.stop();
+  }
+}, 60_000);
+
+// An AI Gateway API key is not a login fx shares with other fx processes, so
+// there is no stored copy to take: a refused ping stops warming.
+test.skipIf(!tmuxAvailable())("a ping refused for an API key is not sent again", async () => {
+  const { trace, stderr, requests } = await startWarmingSession("api-key-refusal", {}, { refusePings: true });
+  await session!.sendText("warm this up");
+  await session!.waitForText("WARM_REPLY_DONE", TIMEOUT);
+  await waitForCondition(() => readFileSync(trace, "utf8").includes("event=stopped"), "warming stops", WARM_TTL_MS * 6);
+  const log = readFileSync(trace, "utf8");
+  expect(log).toMatch(/event=credential_not_renewed reason=not_shared/);
+  expect(log).toMatch(/event=stopped reason=failed/);
+  expect(requests().filter(isPing)).toHaveLength(1);
+  await session!.sendText("/quit");
+  await waitForCondition(() => session!.paneStatus().dead, "fx exit");
+  expect(session!.paneStatus().status).toBe(0);
+  session = null;
+  expect(readFileSync(stderr, "utf8")).toBe("");
+}, 60_000);
+
 test.skipIf(!tmuxAvailable())("a message submitted while a turn runs stays visible on every frame across tool boundary, skill handoff, and queued order", async () => {
   root = realpathSync(mkdtempSync(join(tmpdir(), "fx-steer-visible-")));
   const home = join(root, "home");
@@ -10797,7 +10927,7 @@ test.skipIf(!tmuxAvailable())("a message submitted while a turn runs stays visib
   writeFileSync(gate2, "");
 
   await session.waitForPane(
-    (pane) => pane.includes("TURN_4_VISIBLE_DONE") && hasEmptyComposer(pane) && !pane.includes("Thinking (") && !pane.includes("Generating ("),
+    (pane) => pane.includes("TURN_4_VISIBLE_DONE") && hasEmptyComposer(pane) && turnSettled(pane),
     TIMEOUT,
   );
   expect(seenBeforeGate2).toBe(true);

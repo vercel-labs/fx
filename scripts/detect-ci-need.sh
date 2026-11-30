@@ -25,6 +25,12 @@
 # helpers the drivers load: tests/e2e/tmux-helpers.ts,
 # tests/evals/eval-helpers.ts, and tests/e2e/render-lab/tape.ts.
 #
+# The MCP jobs also run for two files outside those folders that the host models
+# check and the host drivers run: src/core/app/app_mcp_runtime.zig (HostSwap.tla,
+# HostLifecycle.tla, SignIn.tla) and src/builtins/mcp.zig (ConfigEdit.tla,
+# HostSwap.tla). Files that only call into the host, such as src/main.zig and
+# src/core/tooling/tool_runtime.zig, are checked by the run on main.
+#
 # transcript_window: the TLA+ transcript window job model-checks
 # tests/tla/transcript_window/ and drives the window's core along the model
 # both ways. A pull request runs it only when it touches
@@ -203,6 +209,11 @@ while IFS= read -r -d '' path; do
       require_libfx "$path: code libfx owns changed" ;;
     src/mcp/* | src/core/mcp_host/* | src/core/mcp/* | src/core/shared/net_connect.zig)
       require_mcp "$path: MCP code changed" ;;
+    # Each on a line of its own, so that a change to the list above never meets one to this.
+    src/core/app/app_mcp_runtime.zig)
+      require_mcp "$path: the host's leases, swaps and sign-in sink changed" ;;
+    src/builtins/mcp.zig)
+      require_mcp "$path: the host's loading and config reading changed" ;;
     tests/tla/mcp/* | tests/tla/mcp_host/*)
       require_mcp "$path: MCP model changed" ;;
     src/ui/transcript/transcript_window*)

@@ -16,6 +16,7 @@ const sse = @import("sse.zig");
 const function_tools = @import("function_tools.zig");
 const json_depth = @import("../core/shared/json_depth.zig");
 const configured_provider = @import("../core/config/configured_provider.zig");
+const served_model = @import("../core/config/served_model.zig");
 const request_fragment = @import("../core/config/request_fragment.zig");
 const model_provider = @import("../core/config/model_provider.zig");
 const io_mod = @import("../core/shared/io.zig");
@@ -561,6 +562,7 @@ const Reducer = struct {
     thinking: std.ArrayList(Thinking) = .empty,
     content: std.ArrayList(u8) = .empty,
     generation_id: ?[]u8 = null,
+    response_model: ?[]u8 = null,
     counts: Counts = .{},
     stop: ?Stop = null,
     failure: ?Failure = null,
@@ -594,6 +596,7 @@ const Reducer = struct {
         self.thinking.deinit(self.alloc);
         self.content.deinit(self.alloc);
         if (self.generation_id) |id| self.alloc.free(id);
+        if (self.response_model) |model| self.alloc.free(model);
         if (self.failure) |failure| self.alloc.free(failure.detail);
         self.* = undefined;
     }
@@ -655,6 +658,10 @@ const Reducer = struct {
             if (id.len == 0) return error.InvalidEvent;
             if (id.len > self.limits.identity_bytes) return error.IdentityTooLarge;
             self.generation_id = try self.alloc.dupe(u8, id);
+        }
+        if (non_null(message, "model")) |value| {
+            const model = try string(value);
+            if (model.len != 0) self.response_model = try self.alloc.dupe(u8, model);
         }
         if (non_null(message, "usage")) |usage| try self.accept_usage(usage);
         self.phase = .streaming;
@@ -943,6 +950,8 @@ const Reducer = struct {
         }
         if (content == null and self.content.items.len != 0) content = try self.content.toOwnedSlice(self.alloc);
         const owned_calls = try calls.toOwnedSlice(self.alloc);
+        const served = try served_model.fromReply(self.alloc, self.response_model);
+        errdefer if (served) |model| self.alloc.free(model);
         const generation_id = self.generation_id;
         self.generation_id = null;
         self.phase = .closed;
@@ -951,6 +960,7 @@ const Reducer = struct {
                 .content = content,
                 .tool_calls = owned_calls,
                 .generation_id = generation_id,
+                .served_model = served,
                 .finish_reason = reason,
                 .finish_reason_raw = stop.raw,
                 .usage = self.final_usage(),
@@ -1328,6 +1338,7 @@ test "anthropic messages reads the recorded text stream in any read size" {
         try std.testing.expectEqual(types.ProviderFinishReason.stop, completion.finish_reason.?);
         try std.testing.expectEqualStrings("end_turn", completion.finish_reason_raw.slice());
         try std.testing.expectEqualStrings("msg_a4216e0d39afa02d74232fc3", completion.generation_id.?);
+        try std.testing.expectEqualStrings("qwen2.5:0.5b", completion.served_model.?);
         try std.testing.expectEqual(@as(usize, 0), completion.tool_calls.len);
         try std.testing.expect(completion.provider_state_json == null);
         // The final event's counts win: 1 new prompt token and 35 cached.

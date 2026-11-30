@@ -329,7 +329,12 @@ if master >= 0:
     os.close(master)
     master = -1
 
-rc = proc.wait(timeout=10)
+try:
+    rc = proc.wait(timeout=10)
+except subprocess.TimeoutExpired:
+    kill_process_group(proc)
+    proc.wait(timeout=4)
+    raise
 sig = -rc if rc < 0 else (rc - 128 if rc >= 128 else None)
 print(json.dumps({"exitCode": rc, "signal": sig}))
 `;

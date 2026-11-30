@@ -876,7 +876,21 @@ pub fn activityKindForCall(
         debug_trace.logf("tool", "toolbox run kind not resolved call={s} err={s}", .{ call.id, @errorName(err) });
         break :blk null;
     };
-    return tool_dispatch.toolActivityKindForCall(alloc, registry, shown orelse call);
+    return tool_dispatch.toolActivityKindForCall(registry, shown orelse call);
+}
+
+test "a call's kind is read without keeping a parse of its arguments in the turn" {
+    var arguments: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer arguments.deinit();
+    try arguments.writer.writeAll("{\"path\":\"notes.txt\",\"note\":\"");
+    for (0..32 * 1024 / "a line\\n".len) |_| try arguments.writer.writeAll("a line\\n");
+    try arguments.writer.writeAll("\"}");
+    const read: ToolCall = .{ .id = "r", .name = "read_file", .arguments_json = arguments.written() };
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    // The agent loop asks this with its turn's arena several times a call.
+    try std.testing.expectEqual(types.ToolActivityKind.read, activityKindForCall(turn.allocator(), test_builtin_tools.advertisement_set.registry, read));
+    try std.testing.expectEqual(@as(usize, 0), turn.requested_bytes);
 }
 
 test "a toolbox run of a built-in tool does what that tool does" {

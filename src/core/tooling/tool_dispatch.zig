@@ -42,6 +42,15 @@ const result_commit = @import("result_commit.zig");
 
 const Allocator = std.mem.Allocator;
 
+/// Backs the argument parse of a presentation helper, which has no
+/// `DispatchContext.scratch_allocator`. Its callers often hold only the turn's
+/// arena, which frees nothing until the turn ends; this one frees when the
+/// helper returns, and is thread-safe. Tests use the leak-checking allocator.
+pub const presentation_scratch_allocator: Allocator = if (@import("builtin").is_test)
+    std.testing.allocator
+else
+    std.heap.c_allocator;
+
 pub const default_ignored_list_entries = [_][]const u8{
     ".git",
     ".zig-cache",
@@ -725,12 +734,11 @@ pub fn presentationForArgs(tool: Tool, args: std.json.ObjectMap) CallPresentatio
 }
 
 pub fn toolCallPresentation(
-    alloc: Allocator,
     registry: Registry,
     call: core_types.ToolCall,
 ) ?CallPresentation {
     const tool = registry.lookup(call.name) orelse return null;
-    var scratch_state = std.heap.ArenaAllocator.init(alloc);
+    var scratch_state = std.heap.ArenaAllocator.init(presentation_scratch_allocator);
     defer scratch_state.deinit();
     const args = tool_args.parseToolArgsObject(
         scratch_state.allocator(),
@@ -743,11 +751,10 @@ pub fn toolCallPresentation(
 /// runs its own web search, such as `exa_search`, which fx does not hold,
 /// and the search only reads.
 pub fn toolActivityKindForCall(
-    alloc: Allocator,
     registry: Registry,
     call: core_types.ToolCall,
 ) core_types.ToolActivityKind {
-    const presentation = toolCallPresentation(alloc, registry, call) orelse
+    const presentation = toolCallPresentation(registry, call) orelse
         return if (tool_presentation.isProviderSearchAlias(call.name)) .read else unregisteredActivityKind(call.name);
     return presentation.activity_kind;
 }
@@ -1348,7 +1355,7 @@ test "a saved call to a provider's own web search reads as a read, as it does li
     };
     for (cases) |case| {
         const call = core_types.ToolCall{ .id = "call_1", .name = case.name, .arguments_json = "{\"query\":\"zig 0.17\"}" };
-        try std.testing.expectEqual(case.kind, toolActivityKindForCall(std.testing.allocator, registry, call));
+        try std.testing.expectEqual(case.kind, toolActivityKindForCall(registry, call));
     }
 }
 
