@@ -86,9 +86,11 @@ pub const RpcError = struct {
     session_id: ?[]const u8 = null,
 };
 
-pub fn parseMessage(alloc: Allocator, line: []const u8) !Message {
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, line, .{}) catch
-        return error.ParseError;
+pub fn parseMessage(alloc: Allocator, line: []const u8) error{ ParseError, InvalidRequest, OutOfMemory }!Message {
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, line, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.ParseError,
+    };
     defer parsed.deinit();
 
     const root = parsed.value;
@@ -100,7 +102,13 @@ pub fn parseMessage(alloc: Allocator, line: []const u8) !Message {
     if (root.object.get("id")) |id_val| {
         switch (id_val) {
             .integer => |n| msg.id = .{ .integer = n },
-            .string => |s| msg.id = .{ .string = try alloc.dupe(u8, s) },
+            // Copied before the store: `msg.id = .{ .string = try ... }`
+            // sets the tag first, and on running out of memory the errdefer
+            // would free a slice that was never set.
+            .string => |s| {
+                const id = try alloc.dupe(u8, s);
+                msg.id = .{ .string = id };
+            },
             .null => msg.id = .null,
             else => return error.InvalidRequest,
         }
@@ -130,10 +138,13 @@ pub fn parseMessage(alloc: Allocator, line: []const u8) !Message {
     return msg;
 }
 
-fn stringifyValueAlloc(alloc: Allocator, value: std.json.Value) ![]u8 {
+fn stringifyValueAlloc(alloc: Allocator, value: std.json.Value) error{OutOfMemory}![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try std.json.Stringify.value(value, .{}, &out.writer);
+    std.json.Stringify.value(value, .{}, &out.writer) catch |err| switch (err) {
+        // An allocating writer fails only when it runs out of memory.
+        error.WriteFailed => return error.OutOfMemory,
+    };
     return try out.toOwnedSlice();
 }
 
@@ -529,6 +540,24 @@ test "parseMessage rejects messages without a method or response payload" {
     const alloc = std.testing.allocator;
     const result = parseMessage(alloc, "{\"jsonrpc\":\"2.0\",\"id\":1}");
     try std.testing.expectError(error.InvalidRequest, result);
+}
+
+fn parseAndFreeMessage(alloc: Allocator, line: []const u8) !void {
+    var msg = try parseMessage(alloc, line);
+    freeMessage(alloc, &msg);
+}
+
+test "parseMessage reports running out of memory at every allocation" {
+    for ([_][]const u8{
+        "{\"jsonrpc\":\"2.0\",\"id\":\"req-1\",\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"s1\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow_once\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":8,\"error\":{\"code\":-32601,\"message\":\"nope\"}}",
+    }) |line| {
+        std.testing.checkAllAllocationFailures(testing_allocator.no_resize, parseAndFreeMessage, .{line}) catch |err| {
+            std.debug.print("parseMessage: expected error.OutOfMemory, found error.{s} for {s}\n", .{ @errorName(err), line });
+            return err;
+        };
+    }
 }
 
 test "parseMessage accepts correlated client responses" {

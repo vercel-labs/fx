@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("../core/shared/io.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
+const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const agent_frame = @import("../core/shared/agent_frame.zig");
 const recovery_prompt = @import("../core/shared/recovery_prompt.zig");
 const mem_utils = @import("../core/shared/mem_utils.zig");
@@ -114,6 +115,47 @@ test "hook configuration OOM is not converted to an ACP parameter error" {
         try std.testing.expectError(error.OutOfMemory, handler(&state, alloc, &message));
         try std.testing.expectEqual(@as(usize, 0), fixture.writes);
     }
+}
+
+test "session requests whose params run out of memory report it, not invalid params" {
+    const Probe = struct {
+        frames: usize = 0,
+        fn write(raw: ?*anyopaque, _: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.frames += 1;
+        }
+    };
+    var probe: Probe = .{};
+    var fail_once: testing_allocator.FailOnce = .{};
+    const alloc = fail_once.allocator();
+    var state: server.ServerState = undefined;
+    state.writer = jsonrpc.Writer.initCallback(&probe, Probe.write);
+    var msg: jsonrpc.Message = .{ .id = .{ .integer = 1 }, .params_raw = "{\"sessionId\":\"s1\"}" };
+    // session/load and session/resume read the hooks from the same params
+    // first, so their own parse comes after the hooks' allocations.
+    _ = try libfx_hooks.parseConfig(alloc, msg.params_raw);
+    const hooks_allocations = fail_once.count;
+
+    var wrong: usize = 0;
+    inline for (.{
+        .{ "handleLoadSession", handleLoadSession, true },
+        .{ "handleResumeSession", handleResumeSession, true },
+        .{ "handleListSessions", handleListSessions, false },
+    }) |case| {
+        fail_once.failAfter(if (case[2]) hooks_allocations else 0);
+        const frames = probe.frames;
+        if (testing_allocator.notOutOfMemory(case[0], case[1](&state, alloc, &msg))) wrong += 1;
+        if (probe.frames != frames) {
+            std.debug.print("{s}: wrote an answer while out of memory\n", .{case[0]});
+            wrong += 1;
+        }
+    }
+    fail_once.failNext();
+    if (testing_allocator.notOutOfMemory(
+        "profileMcpRequested",
+        profileMcpRequested(alloc, "{\"_meta\":{\"fx\":{\"profileMcpServers\":true}}}"),
+    )) wrong += 1;
+    try std.testing.expectEqual(@as(usize, 0), wrong);
 }
 
 pub fn handleNewLibfxSession(
@@ -617,8 +659,7 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
         .code = ErrorCode.invalid_params,
         .message = "Missing params",
     });
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch
-        return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Invalid params" });
+    const parsed = (try parseParamsOrAnswer(state, alloc, msg.id, params)) orelse return;
     defer parsed.deinit();
     const session_id = if (parsed.value == .object)
         if (parsed.value.object.get("sessionId")) |value|
@@ -732,8 +773,7 @@ pub fn handleListWasmSessions(state: *server.ServerState, alloc: Allocator, msg:
 
 pub fn handleRemoveWasmSession(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
     const params = msg.params_raw orelse return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Missing params" });
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch
-        return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Invalid params" });
+    const parsed = (try parseParamsOrAnswer(state, alloc, msg.id, params)) orelse return;
     defer parsed.deinit();
     const value = if (parsed.value == .object) parsed.value.object.get("sessionId") else null;
     const session_id = if (value) |id| if (id == .string) id.string else return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Missing sessionId" }) else return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Missing sessionId" });
@@ -742,6 +782,24 @@ pub fn handleRemoveWasmSession(state: *server.ServerState, alloc: Allocator, msg
         if (sameSessionId(active.session_id, session_id)) try server.releaseActiveSession(state);
     }
     try state.writer.writeResponse(alloc, msg.id, "null");
+}
+
+/// Parses request params as JSON. Params that are not JSON get -32602
+/// "Invalid params" and null. Running out of memory is passed on, not
+/// answered as invalid params (R3.1).
+fn parseParamsOrAnswer(
+    state: *server.ServerState,
+    alloc: Allocator,
+    id: ?jsonrpc.RequestId,
+    params: []const u8,
+) !?std.json.Parsed(std.json.Value) {
+    return std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            try state.writer.writeError(alloc, id, .{ .code = ErrorCode.invalid_params, .message = "Invalid params" });
+            return null;
+        },
+    };
 }
 
 const RestoreKind = enum {
@@ -776,8 +834,7 @@ fn handleRestoreSession(
         .message = "Missing params",
     });
 
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch
-        return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Invalid params" });
+    const parsed = (try parseParamsOrAnswer(state, alloc, msg.id, params)) orelse return;
     defer parsed.deinit();
 
     const session_id = blk: {
@@ -1004,7 +1061,7 @@ fn appendMcpConfigs(
 ) !void {
     var project = try loadProjectMcpConfigs(state, alloc, workspace_root);
     defer project.deinit(alloc);
-    if (!profileMcpRequested(alloc, params_raw)) {
+    if (!try profileMcpRequested(alloc, params_raw)) {
         try project_config.appendWorkspaceAfterAcpPrimary(alloc, &configs.items, &project.configs);
         return;
     }
@@ -1039,9 +1096,12 @@ fn appendMcpConfigs(
     loaded.configs.clearRetainingCapacity();
 }
 
-fn profileMcpRequested(alloc: Allocator, params_raw: ?[]const u8) bool {
+fn profileMcpRequested(alloc: Allocator, params_raw: ?[]const u8) error{OutOfMemory}!bool {
     const raw = params_raw orelse return false;
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch return false;
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
     defer parsed.deinit();
     if (parsed.value != .object) return false;
     return acp_types.fxMetaBool(parsed.value.object, "profileMcpServers") orelse false;
@@ -1489,11 +1549,13 @@ fn handleLoadFailure(
 pub fn handleListSessions(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
     var params_arena = std.heap.ArenaAllocator.init(alloc);
     defer mem_utils.deinit_arena(params_arena);
-    const params = parseListSessionsParams(params_arena.allocator(), msg) catch
-        return state.writer.writeError(alloc, msg.id, .{
+    const params = parseListSessionsParams(params_arena.allocator(), msg) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidParams => return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,
             .message = "Invalid params",
-        });
+        }),
+    };
     // No store lists as no sessions.
     const v2_store = server.sessionsStore(state) orelse return state.writer.writeResponse(alloc, msg.id, "{\"sessions\":[]}");
     return listV2Sessions(state, alloc, msg, v2_store, params);
@@ -1651,10 +1713,12 @@ const ListSessionsParams = struct {
 fn parseListSessionsParams(
     alloc: Allocator,
     msg: *jsonrpc.Message,
-) !ListSessionsParams {
+) error{ InvalidParams, OutOfMemory }!ListSessionsParams {
     const raw = msg.params_raw orelse return .{};
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch
-        return error.InvalidParams;
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidParams,
+    };
     if (parsed.value != .object) return error.InvalidParams;
     var result = ListSessionsParams{};
     if (parsed.value.object.get("cwd")) |cwd| {

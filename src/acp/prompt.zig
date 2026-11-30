@@ -1001,6 +1001,68 @@ test "a host tool request whose write fails leaves nothing in the outbound regis
     try std.testing.expectEqual(@as(usize, 0), state.pending_outbound.count());
 }
 
+test "a host tool result that runs out of memory reports it, not an invalid result" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var state = try initTestAcpState(arena_state.allocator(), "/tmp/workspace", .ask);
+    defer state.deinit();
+    // Answers the tool call while its request is written, then fails the
+    // next allocation: the first one that reads the answer.
+    const Host = struct {
+        state: *server.ServerState,
+        fail_once: testing_allocator.FailOnce = .{},
+
+        fn write(raw: ?*anyopaque, frame: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (std.mem.find(u8, frame, "\"libfx/tool_call\"") == null) return;
+            const result = try self.state.alloc.dupe(u8, "{\"content\":\"done\"}");
+            self.state.outbound_mutex.lockUncancelable(io_mod.getIo());
+            defer self.state.outbound_mutex.unlock(io_mod.getIo());
+            var pending = self.state.pending_outbound.valueIterator();
+            pending.next().?.response = .{ .result_json = result };
+            self.fail_once.failNext();
+        }
+    };
+    var tool_host: Host = .{ .state = &state };
+    state.writer = jsonrpc.Writer.initCallback(&tool_host, Host.write);
+    const alloc = tool_host.fail_once.allocator();
+
+    const result = callHostTool(&state, alloc, "todo", "call_1", "{}", 1024, null);
+    const wrong = testing_allocator.notOutOfMemory("callHostTool", result);
+    if (result) |found| found.deinit(alloc) else |_| {}
+    try std.testing.expect(!wrong);
+    try std.testing.expectEqual(@as(usize, 0), state.pending_outbound.count());
+}
+
+test "permission arguments that run out of memory report it, not invalid arguments" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var state = try initTestAcpState(arena_state.allocator(), "/tmp/workspace", .ask);
+    defer state.deinit();
+    var ctx = AcpContext{ .alloc = arena_state.allocator(), .state = &state, .session_id = "session_1" };
+    defer ctx.deinitPublishedToolCalls();
+    const call: ToolCall = .{ .id = "call_1", .name = "shell", .arguments_json = "{\"command\":\"ls\"}" };
+    var fail_once: testing_allocator.FailOnce = .{};
+    const alloc = fail_once.allocator();
+    // Fail the arguments' parse, then the copy written from them.
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, call.arguments_json, .{});
+    parsed.deinit();
+    const parse_allocations = fail_once.count;
+
+    var wrong: usize = 0;
+    for ([_]usize{ 0, parse_allocations }) |skip| {
+        fail_once.failAfter(skip);
+        const result = requestAcpPermission(&ctx, alloc, .{ .label = "run a command" }, call, null, null);
+        if (testing_allocator.notOutOfMemory("requestAcpPermission", result)) wrong += 1;
+        if (result) |found| {
+            var owned = found;
+            owned.deinit();
+        } else |_| {}
+    }
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+    try std.testing.expectEqual(@as(usize, 0), state.pending_outbound.count());
+}
+
 test "a permission request whose write fails leaves nothing in the outbound registry" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1130,8 +1192,10 @@ fn callHostTool(
     }
     const raw = response.result_json orelse
         return .{ .failure = try alloc.dupe(u8, "Host tool returned no result") };
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch
-        return .{ .failure = try alloc.dupe(u8, "Host tool returned an invalid result") };
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .failure = try alloc.dupe(u8, "Host tool returned an invalid result") },
+    };
     defer parsed.deinit();
     if (parsed.value != .object) {
         return .{ .failure = try alloc.dupe(u8, "Host tool returned an invalid result") };
@@ -2277,8 +2341,12 @@ fn parsePromptInputWithFirstImageId(
     attachments: ?host_attachments.Store,
 ) !ParsedPromptInput {
     if (first_image_id == 0) return error.InvalidImageId;
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, params_json, .{}) catch
-        return .{ .text = try alloc.dupe(u8, "") };
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, params_json, .{}) catch |err| switch (err) {
+        // Running out of memory never sends an empty prompt in place of the
+        // user's (R3.8).
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .text = try alloc.dupe(u8, "") },
+    };
     defer parsed.deinit();
 
     if (parsed.value != .object) return .{ .text = try alloc.dupe(u8, "") };
@@ -3068,7 +3136,11 @@ fn requestAcpPermission(
 ) anyerror!permission_request.OwnedPermissionResponse {
     var validated_arguments: std.Io.Writer.Allocating = .init(alloc);
     defer validated_arguments.deinit();
-    try writeValidatedToolArguments(alloc, &validated_arguments.writer, call.arguments_json);
+    writeValidatedToolArguments(alloc, &validated_arguments.writer, call.arguments_json) catch |err| return switch (err) {
+        // An allocating writer fails only when it runs out of memory.
+        error.WriteFailed => error.OutOfMemory,
+        else => err,
+    };
 
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     prompt_test_controls.pauseBeforePermissionInsert();
@@ -3134,9 +3206,11 @@ fn requestAcpPermission(
     return permission_request.OwnedPermissionResponse.init(alloc, decision, null);
 }
 
-fn writeValidatedToolArguments(alloc: Allocator, writer: *std.Io.Writer, arguments_json: []const u8) !void {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch
-        return error.InvalidToolArgumentsJson;
+fn writeValidatedToolArguments(alloc: Allocator, writer: *std.Io.Writer, arguments_json: []const u8) error{ InvalidToolArgumentsJson, OutOfMemory, WriteFailed }!void {
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidToolArgumentsJson,
+    };
     defer parsed.deinit();
     try std.json.Stringify.value(parsed.value, .{}, writer);
 }
@@ -4929,6 +5003,22 @@ test "parsePromptInput handles multiple text blocks" {
     var result = try parsePromptInput(alloc, params);
     defer result.deinit(alloc);
     try std.testing.expectEqualStrings("Hello\nWorld", result.text);
+}
+
+fn parseAndFreePromptInput(alloc: Allocator, params: []const u8) !void {
+    var parsed = try parsePromptInputWithFirstImageId(alloc, params, 1, null);
+    parsed.deinit(alloc);
+}
+
+test "a prompt that runs out of memory reports it, not an empty prompt" {
+    std.testing.checkAllAllocationFailures(
+        testing_allocator.no_resize,
+        parseAndFreePromptInput,
+        .{"{\"sessionId\":\"s1\",\"prompt\":[{\"type\":\"text\",\"text\":\"Hello\"},{\"type\":\"text\",\"text\":\"World\"}]}"},
+    ) catch |err| {
+        std.debug.print("parsePromptInputWithFirstImageId: expected error.OutOfMemory, found error.{s}\n", .{@errorName(err)});
+        return err;
+    };
 }
 
 test "parsePromptInput returns empty for missing prompt" {
