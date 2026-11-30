@@ -8,9 +8,10 @@
 //   bun test ./tests/tla/drivers/acp/session_state/driver.test.ts
 
 import { expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { loggingStub } from "../../lib/refusal";
 import { ONLY_REFUSALS, acpReports, runRefusal } from "../refusal";
 
 const driver = join(import.meta.dir, "driver.ts");
@@ -99,10 +100,12 @@ test("driver.ts --model rules accepts a server that sends idle after its session
 test("driver.ts --only with no plan that matches fails and writes no report", async () => {
   const s = scratch();
   try {
-    const run = await runDriver(["--only", "no-such-plan"], s.bin, s.out);
+    const { bin, started } = loggingStub(s.root);
+    const run = await runDriver(["--only", "no-such-plan"], bin, s.out);
     expect(run.exit).not.toBe(0);
     expect(run.output).toContain("matches no plan");
     expect(acpReports(s.out)).toEqual([]);
+    expect(existsSync(started)).toBe(false);
   } finally {
     rmSync(s.root, { recursive: true, force: true });
   }
@@ -112,11 +115,13 @@ for (const [name, args, message] of ONLY_REFUSALS) {
   test(`driver.ts refuses ${name} before it writes a report`, async () => {
     const s = scratch();
     try {
-      const run = await runRefusal(driver, args, { FX_BIN: s.bin, FX_TLA_OUT: s.out }, s.log);
+      const { bin, started } = loggingStub(s.root);
+      const run = await runRefusal(driver, args, { FX_BIN: bin, FX_TLA_OUT: s.out }, s.log);
       expect(run.exit).not.toBeNull();
       expect(run.exit).not.toBe(0);
       expect(run.output).toContain(message);
       expect(acpReports(s.out)).toEqual([]);
+      expect(existsSync(started)).toBe(false);
     } finally {
       rmSync(s.root, { recursive: true, force: true });
     }

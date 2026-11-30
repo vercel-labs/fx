@@ -5,11 +5,12 @@ import { join } from "node:path";
 
 export type Refusal = { exit: number | null; output: string };
 
-/// An executable stand-in for fx that appends a line to `started` each time it
-/// runs. A refusal test passes `bin` as FX_BIN and asserts `started` does not exist.
-export function loggingStub(root: string): { bin: string; started: string } {
+/// An executable stand-in for fx in `dir` that appends a line to `started`, in
+/// `root`, each time it runs. A refusal test passes `bin` as FX_BIN and asserts
+/// `started` does not exist.
+export function loggingStub(root: string, dir = root): { bin: string; started: string } {
   const started = join(root, "started.log");
-  const bin = join(root, "fx");
+  const bin = join(dir, "fx");
   writeFileSync(bin, `#!/bin/sh\necho started >> ${shellQuote(started)}\n`, { mode: 0o755 });
   return { bin, started };
 }
