@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import pathlib
+import tempfile
 import unittest
 
-from scripts.tests.workflow_text import comment_out, has_line
+from scripts.tests.workflow_text import comment_out, has_line, workflow_files, workflow_jobs
 
 
 class HasLineTests(unittest.TestCase):
@@ -48,6 +50,32 @@ class CommentOutTests(unittest.TestCase):
     def test_it_fails_when_the_line_is_not_there(self) -> None:
         with self.assertRaises(AssertionError):
             comment_out("    actions: write\n", "actions: read")
+
+
+class WorkflowFilesTests(unittest.TestCase):
+    def test_yml_and_yaml_files_are_workflows_and_directories_are_not(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = pathlib.Path(tmp)
+            for name in ("a.yml", "b.yaml", "notes.md"):
+                (folder / name).write_text("", encoding="utf-8")
+            (folder / "x.yml").mkdir()
+            (folder / "y.yaml").mkdir()
+            self.assertEqual(["a.yml", "b.yaml"], [path.name for path in workflow_files(folder)])
+
+    def test_the_real_folder_has_workflows(self) -> None:
+        self.assertGreater(len(workflow_files()), 10)
+
+
+class WorkflowJobsTests(unittest.TestCase):
+    def test_the_jobs_block_ends_at_a_top_level_key(self) -> None:
+        workflow = "on: push\njobs:\n  a:\n    runs-on: ubuntu-24.04\nenv:\n  b: 1\n"
+        self.assertEqual({"a": "    runs-on: ubuntu-24.04\n"}, workflow_jobs(workflow))
+
+    def test_a_workflow_with_no_job_read_is_an_error(self) -> None:
+        for workflow in ("on: push\n", "on: push\njobs:\n    a:\n        runs-on: ubuntu-24.04\n"):
+            with self.subTest(workflow=workflow):
+                with self.assertRaises(AssertionError):
+                    workflow_jobs(workflow)
 
 
 if __name__ == "__main__":
