@@ -4,9 +4,10 @@
 //! saves the new answer. A team with Token Pass starts a new session on the
 //! Token Pass default model when nothing else chose the model. Without a
 //! saved answer, what depends on the answer waits up to
-//! `first_prompt_wait_ms` after the check starts: the app's first prompt,
-//! `fx ask`'s prompt, and in ACP a new session that nothing chose a model
-//! for, and a prompt.
+//! `first_prompt_wait_ms` after the check starts: in the app and `fx ask`,
+//! the first prompt only when nothing already chose a model; in ACP, a new
+//! session when nothing chose a model and any prompt (so side calls, such as
+//! the title, know the team).
 const std = @import("std");
 const builtin = @import("builtin");
 const agents = @import("../agents/agents.zig");
@@ -543,7 +544,9 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !@hasField(App, "token_pass_check")) return .current;
             const state = &app.token_pass_check;
             if (state.start_settled) return .current;
-            if (agent != &app.main_agent or agent.session.agent.history.items.len != 0) {
+            if (agent != &app.main_agent or agent.session.agent.history.items.len != 0 or
+                app.instances.seed.model_source != .compiled_default)
+            {
                 state.start_settled = true;
                 return .current;
             }
@@ -766,4 +769,42 @@ test "token pass check: the transcript says Token Pass is active only once it is
     state = .{ .heard = true, .fx_moved_to_default = true, .start_settled = true };
     state.settle("model_choice");
     try std.testing.expect(!state.shouldNoteDefault(false, true, true));
+}
+
+test "token pass check: collectPendingPrompt settles at once when a model was already chosen" {
+    const config_runtime = @import("../config/config_runtime.zig");
+    const FakeApp = struct {
+        token_pass_check: State = .{},
+        main_agent: struct {
+            session: struct {
+                agent: struct {
+                    history: struct {
+                        items: []const u8 = &.{},
+                    } = .{},
+                } = .{},
+            } = .{},
+        } = .{},
+        instances: struct {
+            seed: struct {
+                model_source: config_runtime.ModelSource = .compiled_default,
+            } = .{},
+        } = .{},
+    };
+    const now = io_mod.awakeMilliTimestamp();
+
+    for ([_]config_runtime.ModelSource{ .user_global, .process_override }) |source| {
+        var app: FakeApp = .{
+            .token_pass_check = .{ .started_ms = now },
+            .instances = .{ .seed = .{ .model_source = source } },
+        };
+        try std.testing.expectEqual(Readiness.current, Runtime(FakeApp).collectPendingPrompt(&app, &app.main_agent));
+        try std.testing.expect(app.token_pass_check.start_settled);
+    }
+
+    var default_app: FakeApp = .{
+        .token_pass_check = .{ .started_ms = now },
+        .instances = .{ .seed = .{ .model_source = .compiled_default } },
+    };
+    try std.testing.expectEqual(Readiness.pending, Runtime(FakeApp).collectPendingPrompt(&default_app, &default_app.main_agent));
+    try std.testing.expect(!default_app.token_pass_check.start_settled);
 }
