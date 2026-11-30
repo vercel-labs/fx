@@ -2274,12 +2274,18 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// How many of the agent on screen's own subagents have a turn going
-        /// while its own turn has ended; 0 while it has a turn of its own. A
-        /// subagent whose turn has ended but is not applied yet counts too,
-        /// as `stateOf` shows it working in the list.
+        /// while its own turn is not on screen; 0 once the loop shows a turn
+        /// of its own. A subagent whose turn has ended but is not applied
+        /// yet counts too, as `stateOf` shows it working in the list.
+        ///
+        /// It reads the loop's stream, not the worker: a subagent's message
+        /// starts main's worker before the loop applies the turn's start, and
+        /// the waiting row keeps its place until the turn's own row takes it
+        /// ("main's waiting row holds its place until the turn a subagent's
+        /// message starts shows" in `src/main.zig`).
         pub fn subagentWaitCount(app: *App) usize {
             const screen = agents.screenAgentOf(app);
-            if (turnInFlight(screen)) return 0;
+            if (screen.stream.active) return 0;
             var count: usize = 0;
             for (app.child_agents.items) |child| {
                 if (ownSubagentWorking(app, screen, child)) count += 1;
