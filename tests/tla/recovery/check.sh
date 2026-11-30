@@ -52,6 +52,7 @@
 #   cancel-strands      a cancelled restart leaves a held turn stopped     HeldOnlyWhileRestartWaits
 #   cancel-keeps-relaunch  a quit after a cancel relaunches                CancelledRestartStays
 #   cancel-unsaved      a held turn sends with its clean record            CrashLoopAsks
+#   fail-open           a turn that failed for good left open              CancelNeverResumes
 #
 # RestartWait.tla models one process's main loop against the workers it
 # asks to stop, subagents included, for the restart, and the cancel.
@@ -145,6 +146,7 @@ Resume resume-mutation-yield-unsaved NoFalseCrashQuestion
 Resume resume-mutation-cancel-strands HeldOnlyWhileRestartWaits
 Resume resume-mutation-cancel-keeps-relaunch CancelledRestartStays
 Resume resume-mutation-cancel-unsaved CrashLoopAsks
+Resume resume-mutation-fail-open CancelNeverResumes
 RestartWait restart-wait -
 RestartWait restart-wait-current NoStopWhileCancellable
 RestartWait restart-wait-subagents-not-asked NoTurnPassesBoundaryWhileWaiting
@@ -153,6 +155,7 @@ RestartWait restart-wait-mutation-cancel-while-releasing NoStopWhileCancellable
 RestartWait restart-wait-idle -
 RestartWait restart-wait-mutation-submit-keeps-asks IdleWaitHoldsNothing
 RestartWait restart-wait-mutation-idle-exit-early ExitOnlyWhenStopped
+RestartWait restart-wait-mutation-busy-ctrl-g-asks IdleWaitHoldsNothing
 RestartWait restart-wait-mutation-release-early NoUncancellableWait
 RestartWait restart-wait-mutation-cancel-skips-subagents HeldOnlyWhileRestartWaits
 RestartWait restart-wait-mutation-auto-ignores-draft AutoRestartOnlyWhenIdle

@@ -10,6 +10,7 @@ from scripts.fuzz_nightly import (
     INPUT_HEADER,
     Outcome,
     Target,
+    check_debug_fuzz,
     classify,
     confirm_reproducer,
     fuzz_target,
@@ -294,6 +295,68 @@ class ReportTests(unittest.TestCase):
 
         self.assertEqual("opened an issue", action)
         self.assertIn("Nightly fuzz failure: sse_framing", calls[-1])
+
+
+class DebugFuzzCheckTests(unittest.TestCase):
+    GOOD_DEBUG_ROUND = (
+        CLEAN_ROUND
+        + "Coverage: 0/25057 -> 904/25057 (3.61%)\n"
+    )
+    ZERO_COVERAGE_ROUND = (
+        CLEAN_ROUND
+        + "Coverage: 0/25057 -> 0/25057 (0.00%)\n"
+    )
+    MISSING_TEST_ROUND = "Build Summary: 1/1\n"
+
+    def test_accepts_good_output_with_nonzero_coverage(self) -> None:
+        calls: list[list[str]] = []
+
+        def runner(command, cwd, timeout):
+            calls.append(list(command))
+            return Outcome(self.GOOD_DEBUG_ROUND, 0)
+
+        status, outcome = check_debug_fuzz(TARGET, fuzz_nightly.REPO_ROOT, iterations=1000, runner=runner)
+
+        self.assertEqual("ok", status)
+        self.assertEqual(0, outcome.returncode)
+        self.assertEqual(
+            [["zig", "build", "fuzz", f"-Dfuzz-target={TARGET.name}", "--fuzz=1000"]],
+            calls,
+        )
+
+    def test_rejects_failing_input_even_when_zig_exits_zero(self) -> None:
+        outcome = Outcome(FAILED_ROUND + "Coverage: 0/25057 -> 904/25057 (3.61%)\n", 0)
+        # Old workflow step only checked returncode == 0 and would pass here.
+        self.assertEqual(0, outcome.returncode)
+
+        status, _ = check_debug_fuzz(
+            TARGET, fuzz_nightly.REPO_ROOT, iterations=1000, runner=lambda *_: outcome
+        )
+
+        self.assertEqual("failure", status)
+
+    def test_rejects_missing_fuzz_test_line_even_when_zig_exits_zero(self) -> None:
+        outcome = Outcome(self.MISSING_TEST_ROUND, 0)
+        # Old workflow step only checked returncode == 0 and would pass here.
+        self.assertEqual(0, outcome.returncode)
+
+        status, _ = check_debug_fuzz(
+            TARGET, fuzz_nightly.REPO_ROOT, iterations=1000, runner=lambda *_: outcome
+        )
+
+        self.assertEqual("missing-test", status)
+
+    def test_rejects_zero_or_missing_coverage_even_when_zig_exits_zero(self) -> None:
+        for output in (self.ZERO_COVERAGE_ROUND, CLEAN_ROUND):
+            outcome = Outcome(output, 0)
+            # Old workflow step only checked returncode == 0 and would pass here.
+            self.assertEqual(0, outcome.returncode)
+
+            status, _ = check_debug_fuzz(
+                TARGET, fuzz_nightly.REPO_ROOT, iterations=1000, runner=lambda *_: outcome
+            )
+
+            self.assertEqual("zero-coverage", status)
 
 
 if __name__ == "__main__":

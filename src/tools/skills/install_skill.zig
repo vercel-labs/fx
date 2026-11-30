@@ -21,8 +21,9 @@ pub const Input = struct {
 };
 
 pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
-    var parsed = std.json.parseFromSlice(std.json.Value, ctx.allocator, args_json, .{}) catch {
-        return .{ .failure = try ctx.allocator.dupe(u8, "install_skill arguments must be valid JSON") };
+    var parsed = std.json.parseFromSlice(std.json.Value, ctx.allocator, args_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .failure = try ctx.allocator.dupe(u8, "install_skill arguments must be valid JSON") },
     };
     defer parsed.deinit();
 
@@ -361,4 +362,59 @@ test "install_skill owner reports status when an unsafe root cannot be installed
     const output = try executeFromSource(alloc, skills_dir, source_dir, null);
     defer alloc.free(output);
     try expectContains(output, "No matching skills were installed into fx from");
+}
+
+test "FXC-2206: decode returns OutOfMemory instead of invalid JSON on parse OOM" {
+    const alloc = testing_allocator.no_resize;
+    const FailOnce = struct {
+        backing: Allocator,
+        armed: bool = true,
+
+        fn allocator(self: *@This()) Allocator {
+            return .{ .ptr = self, .vtable = &.{ .alloc = allocFn, .resize = resizeFn, .remap = remapFn, .free = freeFn } };
+        }
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.armed) {
+                self.armed = false;
+                return null;
+            }
+            return self.backing.rawAlloc(len, alignment, ret_addr);
+        }
+        fn resizeFn(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawResize(mem, alignment, new_len, ret_addr);
+        }
+        fn remapFn(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawRemap(mem, alignment, new_len, ret_addr);
+        }
+        fn freeFn(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(mem, alignment, ret_addr);
+        }
+    };
+    var fail_once = FailOnce{ .backing = alloc };
+    const decoded = decode(.{ .allocator = fail_once.allocator() }, "{\"source\":\"repo\"}");
+    if (decoded) |res| {
+        switch (res) {
+            .failure => |body| fail_once.allocator().free(body),
+            .input => |input| input.deinit(fail_once.allocator()),
+        }
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expectEqual(error.OutOfMemory, err);
+    }
+
+    const bad = try decode(.{ .allocator = alloc }, "{not json");
+    switch (bad) {
+        .failure => |body| {
+            defer alloc.free(body);
+            try std.testing.expectEqualStrings("install_skill arguments must be valid JSON", body);
+        },
+        .input => |input| {
+            input.deinit(alloc);
+            return error.TestUnexpectedResult;
+        },
+    }
 }
