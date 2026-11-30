@@ -1,6 +1,7 @@
 const std = @import("std");
 const display_width = @import("../shared/display_width.zig");
 const builtin = @import("builtin");
+const child_wait = @import("../shared/child_wait.zig");
 const command_effect = @import("../shell_command/command_effect.zig");
 const safe_git = @import("../shell_command/safe_git.zig");
 const command_contract = @import("../execution/command_contract.zig");
@@ -1412,14 +1413,17 @@ test "direct executor reaps partial spawn and output-limit process groups" {
 
         fn expectReaped(self: *const @This()) !void {
             const pid = self.pid.?;
-            defer {
+            // Only a group that is still there is stopped: a reaped id may be reused.
+            var gone = false;
+            defer if (!gone) {
                 std.posix.kill(-pid, std.posix.SIG.KILL) catch {};
-                _ = std.c.waitpid(pid, null, 0);
-            }
+                child_wait.reapBlocking(pid);
+            };
             try std.testing.expectError(
                 error.ProcessNotFound,
                 std.posix.kill(pid, @fromBackingInt(@intCast(0))),
             );
+            gone = true;
         }
     };
 
@@ -1524,14 +1528,17 @@ test "direct executor cleans up cancellation after the first pipeline spawn" {
     );
 
     const pid = test_control.pid.?;
-    defer {
+    // Only a group that is still there is stopped: a reaped id may be reused.
+    var gone = false;
+    defer if (!gone) {
         std.posix.kill(-pid, std.posix.SIG.KILL) catch {};
-        _ = std.c.waitpid(pid, null, 0);
-    }
+        child_wait.reapBlocking(pid);
+    };
     try std.testing.expectError(
         error.ProcessNotFound,
         std.posix.kill(pid, @fromBackingInt(@intCast(0))),
     );
+    gone = true;
 }
 
 test "direct executor projects hostile final stdout and stderr" {

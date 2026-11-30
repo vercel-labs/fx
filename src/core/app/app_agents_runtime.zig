@@ -885,7 +885,7 @@ fn orderByListing(children: []*ChildAgent, listing: anytype) void {
 /// The app `agent` belongs to. A subagent records its app when the app
 /// creates it; main is the app's `main_agent` field, so it needs no record.
 pub fn appOf(comptime App: type, agent: *@FieldType(App, "main_agent")) *App {
-    if (comptime @hasField(@FieldType(App, "main_agent"), "app")) {
+    if (comptime agents.hasAgentField(App, "app")) {
         if (agent.app) |owner| return @ptrCast(@alignCast(owner));
     }
     return @alignCast(@fieldParentPtr("main_agent", agent));
@@ -3908,7 +3908,7 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.eventf("host", "child_continue_failed", .{}, "agent={s} work_id={s} reason=continue_failed", .{ child.id, work_id });
                 return error.YieldedTurnMissing;
             }
-            SessionRuntime.continueYieldedTurn(app, agent, resumed.?) catch |err| {
+            SessionRuntime.continueStoppedTurn(app, agent, resumed.?, .yielded) catch |err| {
                 debug_trace.eventf("host", "child_continue_failed", .{}, "agent={s} work_id={s} reason=continue_failed err={s}", .{ child.id, work_id, @errorName(err) });
                 return err;
             };
@@ -4025,10 +4025,13 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Moves a resume request made on a subagent's screen to the instance
-        /// whose tree holds it, whose session is the one to resume. A plain
-        /// request on an instance that has saved nothing moves on to the
-        /// first open instance that has, because resuming any session of
-        /// the host brings its whole group back.
+        /// whose tree holds it, whose session is the one to resume. A request
+        /// on an instance that has saved nothing, a plain one or the one an
+        /// upgrade restart asked for, moves on to the first open instance
+        /// that has, because resuming any session of the host brings its
+        /// whole group back. An upgrade's request asks the instance on
+        /// screen, which can be one that never saved a turn, such as the one
+        /// shown after `/close`.
         pub fn liftResumeIntent(app: *App) void {
             for (app.child_agents.items) |child| {
                 if (child.agent.role != .subagent) continue;
@@ -4046,13 +4049,14 @@ pub fn Runtime(comptime App: type) type {
             const from = holder orelse return;
             const to = saved orelse return;
             if (from == to or app_session_runtime.Runtime(App).savedSessionId(from) != null) return;
+            const intent = from.session_persistence.resume_handoff_intent;
             from.session_persistence.resume_handoff_intent = .none;
-            to.session_persistence.resume_handoff_intent = .requested;
-            debug_trace.logf("host", "resume_intent_moved reason=unsaved_instance", .{});
+            to.session_persistence.resume_handoff_intent = intent;
+            debug_trace.logf("host", "resume_intent_moved reason=unsaved_instance intent={s}", .{@tagName(intent)});
         }
 
         fn noteResumeCandidate(agent: *AppAgent, holder: *?*AppAgent, saved: *?*AppAgent) void {
-            if (holder.* == null and agent.session_persistence.resume_handoff_intent == .requested) holder.* = agent;
+            if (holder.* == null and agent.session_persistence.resume_handoff_intent != .none) holder.* = agent;
             if (saved.* == null and app_session_runtime.Runtime(App).savedSessionId(agent) != null) saved.* = agent;
         }
 

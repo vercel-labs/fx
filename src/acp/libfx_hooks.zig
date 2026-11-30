@@ -179,6 +179,7 @@ const Content = struct {
             schemas.writeObjectSchema(self.alloc, &out, value) catch break :blk false;
             break :blk true;
         } else blk: {
+            if (jsonrpc.exceedsValueDepth(value)) break :blk false;
             std.json.Stringify.value(value, .{}, &out) catch break :blk false;
             break :blk true;
         };
@@ -457,6 +458,19 @@ const WireEvent = struct {
         try writer.endObject();
     }
 };
+
+test "a tool schema nested 257 levels deep is not sent to the hook" {
+    const alloc = std.testing.allocator;
+    const text = try alloc.alloc(u8, 2 * 257);
+    defer alloc.free(text);
+    @memset(text[0..257], '[');
+    @memset(text[257..], ']');
+    const schema = try std.json.parseFromSlice(std.json.Value, alloc, text, .{});
+    defer schema.deinit();
+    var content: Content = .{ .alloc = alloc, .enabled = true };
+    try std.testing.expectEqual(@as(?[]const u8, null), try content.schema(alloc, schema.value));
+    try std.testing.expect(content.truncated);
+}
 
 test "libfx hook content is opt in bounded and excludes opaque provider state" {
     const alloc = std.testing.allocator;

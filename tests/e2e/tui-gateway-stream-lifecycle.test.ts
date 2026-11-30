@@ -4958,7 +4958,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Fail mid line.");
       await session.waitForText(finalText, TIMEOUT);
-      await session.waitForPane((pane) => !pane.includes("Generating"), TIMEOUT);
+      await session.waitForPane(turnSettled, TIMEOUT);
       const scrollback = await session.captureFullScrollback();
 
       expect(scrollback.split(finalText).length - 1).toBe(1);
@@ -5013,11 +5013,11 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.waitForText("Streaming bold", TIMEOUT);
       expect(await session.capturePane()).not.toContain("**");
       await session.sendInterruptEscapePair();
-      await session.waitForPane((pane) => !pane.includes("Generating"), TIMEOUT);
+      await session.waitForPane(turnSettled, TIMEOUT);
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Next prompt.");
       await session.waitForText("After cancel answer.", TIMEOUT);
-      await session.waitForPane((pane) => !pane.includes("Generating"), TIMEOUT);
+      await session.waitForPane(turnSettled, TIMEOUT);
       const scrollback = await session.captureFullScrollback();
       const escaped = await session.captureFullScrollbackEscapes();
       const boldSgr = /\x1b\[(?:[0-9;]*;)?1(?:;[0-9;]*)?m/;
@@ -7671,7 +7671,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         (pane) =>
           pane.includes(activeBefore.trim()) &&
           pane.includes(activeAfter.trim()) &&
-          !pane.includes("Generating"),
+          turnSettled(pane),
         TIMEOUT,
       );
       expect(heldGateway.requests).toHaveLength(2);
@@ -7683,7 +7683,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       );
       await session.waitForText(followupResponse, TIMEOUT);
       await session.waitForPane(
-        (pane) => pane.includes(followupResponse) && !pane.includes("Generating"),
+        (pane) => pane.includes(followupResponse) && turnSettled(pane),
         TIMEOUT,
       );
 

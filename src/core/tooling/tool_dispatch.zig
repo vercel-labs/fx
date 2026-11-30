@@ -41,10 +41,11 @@ const result_commit = @import("result_commit.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// Backs the argument parse of a presentation helper, which has no
-/// `DispatchContext.scratch_allocator`. Its callers often hold only the turn's
-/// arena, which frees nothing until the turn ends; this one frees when the
-/// helper returns, and is thread-safe. Tests use the leak-checking allocator.
+/// Backs the scratch of a helper that has no `DispatchContext.scratch_allocator`,
+/// such as a presentation helper's argument parse or the startup-file check
+/// of a finished call. Its callers often hold only the turn's arena, which
+/// frees nothing until the turn ends; this one frees when the helper returns,
+/// and is thread-safe. Tests use the leak-checking allocator.
 pub const presentation_scratch_allocator: Allocator = if (@import("builtin").is_test)
     std.testing.allocator
 else

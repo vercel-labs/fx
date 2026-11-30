@@ -5,6 +5,7 @@ const io_mod = @import("io.zig");
 const ipv6_loopback = @import("ipv6_loopback.zig");
 const local_address = @import("local_address.zig");
 const tls_roots = @import("tls_roots.zig");
+const net_proxy = @import("net_proxy.zig");
 
 /// Long-lived HTTP client wrapper that keeps std's ConnectionPool alive
 /// across requests to one product origin. std already implements acquire,
@@ -54,7 +55,7 @@ pub const HttpPool = struct {
     };
 
     pub fn init(alloc: std.mem.Allocator) HttpPool {
-        return .{ .client = .{ .allocator = alloc, .io = io_mod.getIo() } };
+        return .{ .client = net_proxy.newClient(alloc) };
     }
 
     /// Tears the pool down. When a warm flight is still inside connect, or a
@@ -132,7 +133,7 @@ pub const HttpPool = struct {
         const conn = conn: {
             self.setup_lock.lockSharedUncancelable(io);
             defer self.setup_lock.unlockShared(io);
-            break :conn self.client.connect(to.host, to.port, to.protocol) catch |err| {
+            break :conn net_proxy.connect(&self.client, to.host, to.port, to.protocol) catch |err| {
                 debug_trace.logf("gateway", "pool_warm result=error err={s}", .{@errorName(err)});
                 return;
             };
@@ -180,7 +181,7 @@ pub const HttpPool = struct {
         method: std.http.Method,
         uri: std.Uri,
         options: std.http.Client.RequestOptions,
-    ) (std.http.Client.RequestError || tls_roots.PrepareError)!PooledRequest {
+    ) (net_proxy.OpenError || tls_roots.PrepareError)!PooledRequest {
         try tls_roots.prepareClient(&self.client, uri);
         self.refreshTlsClock();
         const io = self.client.io;
@@ -189,7 +190,7 @@ pub const HttpPool = struct {
         var pooled_options = options;
         const idle = if (options.connection == null) self.takeIdleConnection(uri) else null;
         if (idle) |connection| pooled_options.connection = connection;
-        const request = ipv6_loopback.request(&self.client, method, uri, pooled_options) catch |err| {
+        const request = net_proxy.open(&self.client, method, uri, pooled_options) catch |err| {
             if (idle) |connection| self.client.connection_pool.release(connection, io);
             return err;
         };
