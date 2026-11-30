@@ -79,7 +79,7 @@ pub fn provider(context: *ProviderContext) stream_provider.Provider {
         .project_replay_fn = vercel_protocol.selectReplayParts,
         // The host writes no compaction block, but its replies bind their
         // reasoning as the native Gateway's do.
-        .binds_reasoning_fn = vercel_model_policy.bindsReasoning,
+        .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
     };
 }
 
@@ -99,6 +99,10 @@ test "host provider says which replies bind their reasoning and writes no compac
     try std.testing.expect(binds("openai/gpt-6.1-sol"));
     try std.testing.expect(!binds("google/gemini-3-pro"));
     try std.testing.expect(!binds("anthropic/claude-sonnet-4.5"));
+    // A reply another route wrote names its model its own way.
+    try std.testing.expect(binds("claude-opus-4-6"));
+    try std.testing.expect(binds("gpt-6.1-sol"));
+    try std.testing.expect(!binds("gemini-4-hydrogen"));
     try std.testing.expect(adapter.provider_compaction_fn == null);
     try std.testing.expect(adapter.providerCompaction("anthropic/claude-opus-5.1") == null);
 }
