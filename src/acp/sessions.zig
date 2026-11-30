@@ -8,6 +8,10 @@ const recovery_prompt = @import("../core/shared/recovery_prompt.zig");
 const mem_utils = @import("../core/shared/mem_utils.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const jsonrpc = @import("jsonrpc.zig");
+const output_contracts = if (host_target.is_wasm)
+    struct {}
+else
+    @import("../core/output/output_contracts.zig");
 const libfx_hooks = @import("libfx_hooks.zig");
 const acp_types = @import("types.zig");
 const mcp_servers = @import("mcp_servers.zig");
@@ -606,7 +610,7 @@ fn writeNewSessionResponse(
 
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
 
-    try sendAvailableCommands(state, alloc, session_id, availableCommandsJson(state));
+    try sendAvailableCommandsForState(state, alloc, session_id);
 }
 
 pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
@@ -980,7 +984,7 @@ fn handleRestoreSession(
     }
     try notifyPendingAcceptedInputs(state, alloc, session_id);
     try sendActiveSessionInfoUpdate(state, alloc);
-    try sendAvailableCommands(state, alloc, session_id, availableCommandsJson(state));
+    try sendAvailableCommandsForState(state, alloc, session_id);
 
     setObserverHooks(state, observer_hooks);
     try writeLoadSessionResponse(
@@ -1214,7 +1218,7 @@ fn reloadActiveSession(
     }
     try notifyPendingAcceptedInputs(state, alloc, session_id);
     try sendActiveSessionInfoUpdate(state, alloc);
-    try sendAvailableCommands(state, alloc, session_id, availableCommandsJson(state));
+    try sendAvailableCommandsForState(state, alloc, session_id);
     return writeLoadSessionResponse(state, alloc, msg, active.model, observer_hooks);
 }
 
@@ -2205,13 +2209,32 @@ fn notifyPendingAcceptedInputs(
     }
 }
 
-const native_available_commands_json =
-    "[{\"name\":\"compact\",\"description\":\"Summarize context into a fresh window\"}]";
+fn writeAvailableCommandsArray(w: *std.Io.Writer, state: *const server.ServerState) !void {
+    if (comptime host_target.is_wasm) {
+        try w.writeAll("[]");
+        return;
+    }
+    if (state.cfg.minimalKernel()) {
+        try w.writeAll("[]");
+        return;
+    }
+    try w.writeByte('[');
+    for (output_contracts.StatusSnapshot.native_acp_commands, 0..) |command, index| {
+        if (index > 0) try w.writeByte(',');
+        try w.writeAll("{\"name\":");
+        try writeJsonStr(command.name, w);
+        try w.writeAll(",\"description\":");
+        try writeJsonStr(command.description, w);
+        try w.writeByte('}');
+    }
+    try w.writeByte(']');
+}
 
-fn availableCommandsJson(state: *const server.ServerState) []const u8 {
-    if (comptime host_target.is_wasm) return "[]";
-    if (state.cfg.minimalKernel()) return "[]";
-    return native_available_commands_json;
+fn sendAvailableCommandsForState(state: *server.ServerState, alloc: Allocator, session_id: []const u8) !void {
+    var commands: std.Io.Writer.Allocating = .init(alloc);
+    defer commands.deinit();
+    try writeAvailableCommandsArray(&commands.writer, state);
+    try sendAvailableCommands(state, alloc, session_id, commands.writer.buffered());
 }
 
 fn sendAvailableCommands(state: *server.ServerState, alloc: Allocator, session_id: []const u8, commands_json: []const u8) !void {
@@ -4488,7 +4511,7 @@ test "ACP profileMcpServers loads mod MCP servers and clash notes through shared
     try std.testing.expect(std.mem.find(u8, configs.notes[0], "alpha, beta") != null);
 }
 
-test "ACP availableCommandsJson advertises compact only outside minimal kernel" {
+test "ACP writeAvailableCommandsArray advertises native commands only outside minimal kernel" {
     if (comptime host_target.is_wasm) return error.SkipZigTest;
     var state: server.ServerState = .{
         .alloc = std.testing.allocator,
@@ -4515,7 +4538,17 @@ test "ACP availableCommandsJson advertises compact only outside minimal kernel" 
         },
         .writer = undefined,
     };
-    try std.testing.expectEqualStrings(native_available_commands_json, availableCommandsJson(&state));
+    var native_out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer native_out.deinit();
+    try writeAvailableCommandsArray(&native_out.writer, &state);
+    try std.testing.expectEqualStrings(
+        "[{\"name\":\"compact\",\"description\":\"Summarize context into a fresh window\"}]",
+        native_out.writer.buffered(),
+    );
+
     state.cfg.minimal_kernel = true;
-    try std.testing.expectEqualStrings("[]", availableCommandsJson(&state));
+    var minimal_out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer minimal_out.deinit();
+    try writeAvailableCommandsArray(&minimal_out.writer, &state);
+    try std.testing.expectEqualStrings("[]", minimal_out.writer.buffered());
 }

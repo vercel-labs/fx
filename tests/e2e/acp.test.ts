@@ -3805,8 +3805,18 @@ describe("acp: model-independent", () => {
 
         expect((await runPrompt(client, "Continue after compact.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
         expect(gateway.requests).toHaveLength(5);
-        expect(gateway.requests[4]!.body).toContain("compacted_conversation");
-        expect(gateway.requests[4]!.body).toContain("Short follow-up.");
+        const postCompactBody = JSON.parse(gateway.requests[4]!.body) as {
+          prompt?: Array<Record<string, unknown>>;
+          input?: Array<Record<string, unknown>>;
+          messages?: Array<Record<string, unknown>>;
+        };
+        const wireMessages = (postCompactBody.prompt ?? postCompactBody.input ?? postCompactBody.messages ?? []).map((entry) => JSON.stringify(entry));
+        const compactIndex = wireMessages.findIndex((text) => text.includes("compacted_conversation"));
+        const keptTurnIndex = wireMessages.findIndex(
+          (text, index) => index > compactIndex && text.includes("Short follow-up.") && !text.includes("compacted_conversation"),
+        );
+        expect(compactIndex).toBeGreaterThanOrEqual(0);
+        expect(keptTurnIndex).toBeGreaterThan(compactIndex);
         expect(gateway.requests[4]!.body).not.toContain("\"/compact\"");
         await client.close();
 

@@ -1580,6 +1580,10 @@ fn withdrawUnusedV2Input(session: *server.ActiveSessionState, maybe_id: ?u64) vo
     };
 }
 
+/// Pure, I/O-free check for a bare `/compact` ACP prompt. Rejects any prompt
+/// with non-text content blocks (images, resources, resource links, etc.) or
+/// recovery metadata, so the reader thread never touches the filesystem or
+/// decodes attachments (`RULES.md` R2.1, R2.4).
 pub fn isManualCompactParams(
     state: *const server.ServerState,
     session: *const server.ActiveSessionState,
@@ -1589,22 +1593,40 @@ pub fn isManualCompactParams(
     if (comptime host_target.is_wasm) return false;
     if (state.cfg.minimalKernel() or session.journal != null) return false;
     const raw = params_raw orelse return false;
-    var parsed = parsePromptInputWithFirstImageId(alloc, raw, 1, null) catch return false;
-    defer parsed.deinit(alloc);
-    return isManualCompactPrompt(state, session, &parsed);
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const obj = parsed.value.object;
+    if (acp_types.fxMetaBool(obj, "continueRecovery") orelse false) return false;
+    const prompt_arr = obj.get("prompt") orelse return false;
+    if (prompt_arr != .array or prompt_arr.array.items.len == 0) return false;
+
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    for (prompt_arr.array.items) |block| {
+        if (block != .object) return false;
+        const kind = block.object.get("type") orelse return false;
+        if (kind != .string or !std.mem.eql(u8, kind.string, "text")) return false;
+        const content = block.object.get("text") orelse return false;
+        if (content != .string) return false;
+        const trimmed = std.mem.trim(u8, content.string, " \t\r\n");
+        if (trimmed.len == 0) continue;
+        if (text.items.len > 0) text.append(alloc, '\n') catch return false;
+        if (text.items.len + trimmed.len > "/compact".len) return false;
+        text.appendSlice(alloc, trimmed) catch return false;
+    }
+    return std.mem.eql(u8, text.items, "/compact");
 }
 
-fn isManualCompactPrompt(
-    state: *const server.ServerState,
-    session: *const server.ActiveSessionState,
-    prompt_input: *const ParsedPromptInput,
-) bool {
-    if (comptime host_target.is_wasm) return false;
-    if (state.cfg.minimalKernel() or session.journal != null) return false;
-    if (prompt_input.continue_recovery) return false;
-    if (prompt_input.pending_images.len > 0 or prompt_input.images.len > 0) return false;
-    if (prompt_input.targets.len > 0 or prompt_input.omissions.len > 0) return false;
-    return std.mem.eql(u8, std.mem.trim(u8, prompt_input.text, " \t\r\n"), "/compact");
+fn disarmManualCompactWarmer(raw_ctx: *anyopaque) anyerror!void {
+    const deps: *const agent_runtime.AgentRuntimeDeps = @ptrCast(@alignCast(raw_ctx));
+    const warmer = deps.cache_warmer orelse return;
+    warmer.disarm("manual_compaction");
+    const usage = warmer.takeUsage() orelse return;
+    const record = deps.record_usage orelse return;
+    record(deps.ctx, usage) catch |err| {
+        debug_trace.logf("cache_warming", "event=usage_not_saved err={s}", .{@errorName(err)});
+    };
 }
 
 fn manualCompactFailureMessage(err: anyerror) []const u8 {
@@ -1747,13 +1769,13 @@ fn handleManualCompact(
         } };
     }
 
-    if (acpCacheWarmer(state, session)) |warmer| warmer.disarm("manual_compaction");
     const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, history);
     const toolbox_menu = try session.session_rt.agent.compactionToolboxMenu(arena, history);
     // The summary works in `c_allocator` under the arena, which frees as the
     // summary goes (`compactor.compact`).
     var result = agent_runtime.compactContext(arena, std.heap.c_allocator, &deps, .{
         .activity_origin = .manual,
+        .before_summary = .{ .context = @ptrCast(@constCast(&deps)), .run_fn = disarmManualCompactWarmer },
         .instructions = pre_compact.instructions,
         .compactor = .{
             .history = history,
@@ -1778,8 +1800,6 @@ fn handleManualCompact(
     };
     if (result) |*outcome| {
         defer outcome.deinit();
-        // The compaction already committed; run PostCompact even if cancel raced with publication.
-        user_hooks.cancel = null;
         user_hooks.postCompact(arena, "manual", outcome.cut.turns, outcome.model_text.len);
         session.context_used.store(0, .release);
         observer_outcome = .completed;
@@ -1937,7 +1957,7 @@ pub fn handlePromptWithInputId(
         };
     }
 
-    if (isManualCompactPrompt(state, session, &prompt_input)) {
+    if (isManualCompactParams(state, session, alloc, msg.params_raw)) {
         withdrawUnusedV2Input(session, unused_v2_input_id);
         unused_v2_input_id = null;
         return handleManualCompact(state, alloc, msg, session, captured_mode, captured_permission_mode, &prompt_input, usage_total);
@@ -8802,10 +8822,11 @@ test "B2118 T3: live_authority != null never merges main session.session_grants"
     try std.testing.expectEqual(@as(usize, 2), responder.prompts_seen);
 }
 
-test "ACP isManualCompactPrompt matches only bare /compact on native non-journaled sessions" {
+test "ACP isManualCompactParams matches only bare text /compact on native non-journaled sessions" {
     if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
     var state: server.ServerState = .{
-        .alloc = std.testing.allocator,
+        .alloc = alloc,
         .cfg = .{
             .default_model = "m",
             .default_agent_step_limit = 1,
@@ -8846,22 +8867,13 @@ test "ACP isManualCompactPrompt matches only bare /compact on native non-journal
         .cancel_flag = .init(false),
         .pending_prompt_id = null,
     };
-    const bare: ParsedPromptInput = .{ .text = @constCast("  /compact \n") };
-    try std.testing.expect(isManualCompactPrompt(&state, &session, &bare));
-
-    const with_args: ParsedPromptInput = .{ .text = @constCast("/compact keep plan") };
-    try std.testing.expect(!isManualCompactPrompt(&state, &session, &with_args));
-
-    const recovery: ParsedPromptInput = .{ .text = @constCast("/compact"), .continue_recovery = true };
-    try std.testing.expect(!isManualCompactPrompt(&state, &session, &recovery));
-
-    const with_target_items = [_]context_contract.ApplicableTarget{.{
-        .path = "/Users/example/work/a.txt",
-        .kind = .file,
-    }};
-    const with_target: ParsedPromptInput = .{ .text = @constCast("/compact"), .targets = @constCast(&with_target_items) };
-    try std.testing.expect(!isManualCompactPrompt(&state, &session, &with_target));
+    const bare = "{\"prompt\":[{\"type\":\"text\",\"text\":\"  /compact \\n\"}]}";
+    try std.testing.expect(isManualCompactParams(&state, &session, alloc, bare));
+    try std.testing.expect(!isManualCompactParams(&state, &session, alloc, "{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact keep plan\"}]}"));
+    try std.testing.expect(!isManualCompactParams(&state, &session, alloc, "{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"}],\"_meta\":{\"fx\":{\"continueRecovery\":true}}}"));
+    try std.testing.expect(!isManualCompactParams(&state, &session, alloc, "{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"},{\"type\":\"resource_link\",\"uri\":\"file:///Users/example/work/a.txt\",\"name\":\"a.txt\"}]}"));
+    try std.testing.expect(!isManualCompactParams(&state, &session, alloc, "{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"},{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"AA==\"}]}"));
 
     state.cfg.minimal_kernel = true;
-    try std.testing.expect(!isManualCompactPrompt(&state, &session, &bare));
+    try std.testing.expect(!isManualCompactParams(&state, &session, alloc, bare));
 }
