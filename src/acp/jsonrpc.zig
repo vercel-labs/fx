@@ -188,6 +188,20 @@ pub fn requestIdOf(alloc: Allocator, line: []const u8) ?RequestId {
     };
 }
 
+/// The method of a frame that parseMessage refused, when the frame is a
+/// notification: it names a method and has no id member. Null for a request,
+/// a response, and a frame whose shape cannot be read. The method is allocated
+/// in `alloc`; free it with `alloc.free`.
+pub fn refusedNotificationMethod(alloc: Allocator, line: []const u8) ?[]u8 {
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, line, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    if (parsed.value.object.get("id") != null) return null;
+    const method = parsed.value.object.get("method") orelse return null;
+    if (method != .string or method.string.len == 0) return null;
+    return alloc.dupe(u8, method.string) catch null;
+}
+
 pub fn freeRequestId(alloc: Allocator, id: RequestId) void {
     switch (id) {
         .string => |s| alloc.free(s),
@@ -793,6 +807,24 @@ test "parseMessage counts an error object as one level, so its data nests 255 le
     const refused = try alloc.print("{{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{{\"code\":-1,\"message\":\"x\",\"data\":{s}}}}}", .{above});
     defer alloc.free(refused);
     try std.testing.expectError(error.NestingTooDeep, parseMessage(alloc, refused));
+}
+
+test "refusedNotificationMethod names a notification and no other frame" {
+    const alloc = std.testing.allocator;
+    const params = try nestedArraysText(alloc, 300);
+    defer alloc.free(params);
+    const notification = try alloc.print("{{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{s}}}", .{params});
+    defer alloc.free(notification);
+    const method = refusedNotificationMethod(alloc, notification).?;
+    defer alloc.free(method);
+    try std.testing.expectEqualStrings("session/cancel", method);
+
+    const request = try alloc.print("{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/cancel\",\"params\":{s}}}", .{params});
+    defer alloc.free(request);
+    try std.testing.expect(refusedNotificationMethod(alloc, request) == null);
+    try std.testing.expect(refusedNotificationMethod(alloc, "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"x\"}") == null);
+    try std.testing.expect(refusedNotificationMethod(alloc, "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":[[[]]]}") == null);
+    try std.testing.expect(refusedNotificationMethod(alloc, "not json") == null);
 }
 
 test "requestIdOf reads the id of a request and of no other frame" {
