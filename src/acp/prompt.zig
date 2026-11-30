@@ -461,6 +461,10 @@ const AcpContext = struct {
     /// The request ended on fx's content-filter status: the filter blocked
     /// the reply and every resend of it.
     content_filter_blocked: bool = false,
+    /// A turn of this request, not a compacted summary, reached the session's
+    /// history, so a native resume's taken copy of the stopped turn is no
+    /// longer the only one in memory.
+    history_committed: bool = false,
     auto_classifier: permission_auto_classifier.Classifier =
         permission_auto_classifier.Classifier.disabled(),
     /// Mode and permission policy captured at prompt dispatch so mid-turn
@@ -1758,14 +1762,16 @@ pub fn handlePromptWithInputId(
     defer if (recovery_checkpoint) |*checkpoint| checkpoint.deinit(alloc);
     var continued_turn: ?continuation.Stop = null;
     var recovery_resume: ?types.RecoveryResume = null;
-    // A native resume takes its turn out of the history until `beginTurn`
-    // writes it. Any error before that puts the turn back and drops the
-    // continuation's base.
+    // A native resume takes its turn out of the history until the continued
+    // turn reaches it. An error, or a turn whose save fails, puts the turn
+    // back and drops the continuation's base, so the next prompt still reads
+    // the stopped turn.
     var native_taken: ?session_runtime.SessionRuntime.TakenTurn = null;
     defer if (comptime server.has_v2_session_store) {
         if (native_taken) |taken| {
             session.session_rt.returnNewestTurn(taken);
             session.v2.?.setContinuesYielded(null);
+            debug_trace.logf("session", "event=acp_resume_turn_returned reason=continued_turn_not_in_history", .{});
         }
     };
     if (session.journal) |*journal| {
@@ -1871,13 +1877,6 @@ pub fn handlePromptWithInputId(
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
         try v2.beginTurn();
-        // The turn is on disk now, so the taken copy is no longer needed.
-        if (comptime server.has_v2_session_store) {
-            if (native_taken) |taken| {
-                types.freeHistoryTurn(state.alloc, taken.turn);
-                native_taken = null;
-            }
-        }
     }
 
     var tool_projection = try shell_projection.buildModelToolProjection(alloc, state.cfg.mode_registry, activeToolSet(state), captured_mode, .{
@@ -1998,6 +1997,18 @@ pub fn handlePromptWithInputId(
     // the prompt's now, however it ended. The agent's own count stays as it
     // is: a checkpoint saves it.
     usage_total.add(session.session_rt.agent.turn_usage);
+    // The continued turn now holds the stopped turn's work in the history. A
+    // yielded turn stays open in the log, where its resume reads it. Any other
+    // end leaves the taken copy for the deferred return to put back.
+    if (comptime server.has_v2_session_store) {
+        if (native_taken) |taken| {
+            const yielded = if (first_turn) |_| false else |err| err == error.TurnYielded;
+            if (ctx.history_committed or yielded) {
+                types.freeHistoryTurn(state.alloc, taken.turn);
+                native_taken = null;
+            }
+        }
+    }
     first_turn catch |err| {
         if (yieldedTurnStop(err)) |stop| {
             prompt_input.retainImageSnapshots();
@@ -3802,6 +3813,7 @@ fn propagateHistoryTurn(raw_ctx: *anyopaque, turn: HistoryTurn) !void {
             ctx.current_prompt_input,
             ctx.state.alloc,
         );
+        if (std.meta.activeTag(turn) != .compacted_summary) ctx.history_committed = true;
     }
 }
 
@@ -4202,6 +4214,20 @@ fn sessionChildCapability(session: *server.ActiveSessionState) ?*session_child_s
     return v2.childCapability() catch null;
 }
 
+/// With `FX_TEST_ACP_COMMIT_FAIL=<n>`, the first n turn commits of a saved
+/// session in the process fail as a full disk fails them
+/// (`tests/e2e/acp.test.ts`, "ACP continueRecovery whose save fails keeps the
+/// stopped turn for the next prompt"). Only tests set it, so the libfx
+/// artifacts leave it out.
+var test_commit_failures = std.atomic.Value(u32).init(0);
+
+fn testCommitFails() bool {
+    if (comptime !server.has_v2_session_store or @import("build_options").libfx) return false;
+    const raw = io_mod.getenv("FX_TEST_ACP_COMMIT_FAIL") orelse return false;
+    const limit = std.fmt.parseInt(u32, raw, 10) catch return false;
+    return test_commit_failures.fetchAdd(1, .seq_cst) < limit;
+}
+
 /// `hand_back_alloc`, set when the running turn ends, owns its queued
 /// steering, which is handed back first.
 fn persistAcpHistoryTurn(
@@ -4237,6 +4263,7 @@ fn persistAcpHistoryTurn(
         return;
     }
     if (session.v2) |v2| {
+        if (testCommitFails()) return error.NoSpaceLeft;
         try v2.prepareTurn(&prepared);
         const capture_token = session.turn_capture.token();
         const committed = if (capture_token) |token|

@@ -3942,6 +3942,72 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "ACP continueRecovery whose save fails keeps the stopped turn for the next prompt",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-continue-save-fails-");
+      const prompt = "ACP stopped-turn prompt";
+      const followUp = "ACP follow-up after the failed save";
+      const notice = "Resuming from unexpected session interruption.";
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes(followUp)) return finalText("ACP_FOLLOW_UP_OK");
+        if (body.includes(notice)) return finalText("ACP_CONTINUED_OK");
+        if (body.includes(prompt)) return new Promise<Response>(() => {});
+        return finalText("UNRELATED");
+      });
+      let client: AcpClient | null = null;
+      try {
+        const proc = nodeSpawn(FX_BIN, ["acp"], {
+          cwd: root.workspace,
+          env: { ...process.env, ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" },
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        client = new AcpClient(proc);
+        const sessionId = await startAutoSession(client);
+        sendPrompt(client, 40, prompt);
+        await waitForCondition("the first request", () => gateway.requests.length === 1, TIMEOUT);
+        const exited = client.waitForExit();
+        proc.kill("SIGKILL");
+        await exited;
+        expect(proc.signalCode).toBe("SIGKILL");
+
+        // The new process's first turn commit, the continued turn's, fails
+        // as a full disk fails it.
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_TEST_ACP_COMMIT_FAIL: "1" },
+        });
+        await client.request("initialize", { protocolVersion: 1 }, 10);
+        const loaded = await client.request("session/load", { sessionId, cwd: root.workspace, mcpServers: [] }, 11) as any;
+        expect(loaded.error).toBeUndefined();
+        client.send({
+          jsonrpc: "2.0",
+          id: 12,
+          method: "session/prompt",
+          params: { prompt: [], _meta: { fx: { continueRecovery: true } } },
+        });
+        const failed = await readResponse(client, 12, TIMEOUT) as any;
+        expect(failed.error?.message).toContain("Session could not be saved");
+        expect(gateway.requests).toHaveLength(2);
+
+        // The next prompt in the same process still reads the stopped turn.
+        sendPrompt(client, 13, followUp);
+        const next = await readResponse(client, 13, TIMEOUT) as any;
+        expect(next.error).toBeUndefined();
+        expect(next.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(3);
+        const body = gateway.requests[2]!.body;
+        expect(occurrenceCount(body, prompt)).toBe(1);
+        expect(occurrenceCount(body, followUp)).toBe(1);
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
     "ACP continueRecovery with nothing to resume answers that there is no interrupted turn",
     async () => {
       const root = createIsolatedRoot("fx-acp-continue-nothing-");
