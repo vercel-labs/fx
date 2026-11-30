@@ -253,6 +253,12 @@ pub const CapabilityResolver = struct {
         return self.state != .idle and !self.accessChanged(provider, .init(access));
     }
 
+    /// Whether `refreshWithin` for `provider` and `access` loads the catalog
+    /// now, rather than returning at once.
+    pub fn refreshDue(self: *const CapabilityResolver, provider: model_catalog.Provider, access: credentials.CatalogAccess) bool {
+        return self.loadDue(provider, .init(access), model_catalog.clockMs());
+    }
+
     /// Takes ownership of `result`, a fetch for `requested` access that
     /// started at `attempt_ms`.
     fn adopt(

@@ -52,12 +52,32 @@ pub const ErrorCode = struct {
     pub const method_not_found: i64 = -32601;
     pub const invalid_params: i64 = -32602;
     pub const internal_error: i64 = -32603;
+    /// ACP's answer to a request that was cancelled before it did its work.
+    pub const request_cancelled: i64 = -32800;
 };
 
 pub const RequestId = union(enum) {
     integer: i64,
     string: []const u8,
     null,
+
+    /// The id a JSON value names, such as `$/cancel_request`'s `requestId`.
+    pub fn fromJson(value: std.json.Value) ?RequestId {
+        return switch (value) {
+            .integer => |id| .{ .integer = id },
+            .string => |id| .{ .string = id },
+            .null => .null,
+            else => null,
+        };
+    }
+
+    pub fn eql(self: RequestId, other: RequestId) bool {
+        return switch (self) {
+            .integer => |value| other == .integer and other.integer == value,
+            .string => |value| other == .string and std.mem.eql(u8, value, other.string),
+            .null => other == .null,
+        };
+    }
 };
 
 pub const Message = struct {
@@ -315,9 +335,16 @@ pub const Reader = struct {
     buf: [64 * 1024]u8 = undefined,
     pos: usize = 0,
     len: usize = 0,
+    /// The file `read_fn` reads, so another thread can wait for its input
+    /// (`input_watch`). Null for a reader that reads through a callback.
+    fd: ?std.posix.fd_t = null,
+    /// Set once a read found the end of the input. Nothing reads after it: a
+    /// terminal reports its end only once.
+    ended: bool = false,
 
     pub fn init() Reader {
-        return .{ .read_fn = readStdin };
+        if (comptime host_target.is_wasm) return .{ .read_fn = readStdin };
+        return .{ .read_fn = readStdin, .fd = std.posix.STDIN_FILENO };
     }
 
     pub fn initCallback(context: ?*anyopaque, read_fn: ReadFn) Reader {
@@ -345,7 +372,40 @@ pub const Reader = struct {
     }
 
     fn readFromSource(self: *Reader) usize {
-        return self.read_fn(self.read_context, &self.buf);
+        if (self.ended) return 0;
+        const count = self.read_fn(self.read_context, &self.buf);
+        if (count == 0) self.ended = true;
+        return count;
+    }
+
+    /// The bytes read but not yet returned as lines.
+    pub fn unread(self: *const Reader) []const u8 {
+        return self.buf[self.pos..self.len];
+    }
+
+    pub const ReadAhead = enum { read, ended, full };
+
+    /// Reads once more into the buffer, after the bytes not yet returned,
+    /// for a thread that reads while the reader's own thread waits
+    /// (`input_watch`). The lines it reads are returned by `readLine` later,
+    /// in order. `.full` means the buffer has no room left, and nothing was
+    /// read.
+    pub fn readAhead(self: *Reader) ReadAhead {
+        if (self.ended) return .ended;
+        if (self.pos > 0) {
+            const kept = self.len - self.pos;
+            @memmove(self.buf[0..kept], self.buf[self.pos..self.len]);
+            self.pos = 0;
+            self.len = kept;
+        }
+        if (self.len == self.buf.len) return .full;
+        const count = self.read_fn(self.read_context, self.buf[self.len..]);
+        if (count == 0) {
+            self.ended = true;
+            return .ended;
+        }
+        self.len += count;
+        return .read;
     }
 
     pub fn readLine(self: *Reader, alloc: Allocator) !?LineRead {
@@ -477,6 +537,46 @@ test "Reader reports one overflow when an oversized frame ends at EOF" {
     var reader = Reader.initForTesting(&source, ChunkedTestSource.read);
     try std.testing.expect((try reader.readLineWithLimit(alloc, 8)).? == .overflow);
     try std.testing.expect((try reader.readLineWithLimit(alloc, 8)) == null);
+}
+
+test "Reader returns the lines another thread read ahead, in order, then nothing more after the end" {
+    const alloc = std.testing.allocator;
+    var source = ChunkedTestSource{
+        .bytes = "{\"id\":1}\n{\"id\":2}\n{\"id\":3}\n{\"id\"",
+        .max_chunk = 12,
+    };
+    var reader = Reader.initForTesting(&source, ChunkedTestSource.read);
+    const first = (try reader.readLine(alloc)).?.line;
+    defer alloc.free(first);
+    try std.testing.expectEqualStrings("{\"id\":1}", first);
+    try std.testing.expectEqualStrings("{\"i", reader.unread());
+    while (reader.readAhead() == .read) {}
+    try std.testing.expect(reader.ended);
+    // What was left of the first read moved to the buffer's start.
+    try std.testing.expectEqual(@as(usize, 0), reader.pos);
+    try std.testing.expectEqualStrings("{\"id\":2}\n{\"id\":3}\n{\"id\"", reader.unread());
+
+    for ([_][]const u8{ "{\"id\":2}", "{\"id\":3}" }) |expected| {
+        const line = (try reader.readLine(alloc)).?.line;
+        defer alloc.free(line);
+        try std.testing.expectEqualStrings(expected, line);
+    }
+    // The cut line is dropped at the end, as it is without a read ahead.
+    try std.testing.expect((try reader.readLine(alloc)) == null);
+    try std.testing.expectEqual(Reader.ReadAhead.ended, reader.readAhead());
+}
+
+test "Reader reads nothing ahead into a full buffer, and the reader still takes the long line" {
+    const alloc = std.testing.allocator;
+    const long: [64 * 1024 + 10]u8 = @splat('x');
+    var source = ChunkedTestSource{ .bytes = &(long ++ [_]u8{'\n'}), .max_chunk = 64 * 1024 };
+    var reader = Reader.initForTesting(&source, ChunkedTestSource.read);
+    try std.testing.expectEqual(Reader.ReadAhead.read, reader.readAhead());
+    try std.testing.expectEqual(Reader.ReadAhead.full, reader.readAhead());
+    try std.testing.expectEqual(@as(usize, 64 * 1024), source.offset);
+    const line = (try reader.readLine(alloc)).?.line;
+    defer alloc.free(line);
+    try std.testing.expectEqualStrings(&long, line);
 }
 
 test "Reader propagates allocation failure without publishing a partial frame" {
@@ -898,10 +998,17 @@ fn expectFuzzLines(alloc: Allocator, smith: *std.testing.Smith) !void {
     }
     if (rest.len > limit) try expected.append(alloc, null);
 
-    for ([_]usize{ stream.items.len + 1, smith.valueRangeAtMost(u16, 1, 64) }) |max_chunk| {
+    // The same lines however the reads split the stream, also when another
+    // thread read ahead between them (`input_watch`).
+    const chunks = [_]usize{ stream.items.len + 1, smith.valueRangeAtMost(u16, 1, 64), smith.valueRangeAtMost(u16, 1, 64) };
+    for (chunks, 0..) |max_chunk, pass| {
+        const reads_ahead = pass == 2;
         var source = ChunkedTestSource{ .bytes = stream.items, .max_chunk = max_chunk };
         var reader = Reader.initForTesting(&source, ChunkedTestSource.read);
         for (expected.items) |want| {
+            if (reads_ahead) for (0..smith.valueRangeAtMost(u8, 0, 2)) |_| {
+                _ = reader.readAhead();
+            };
             const got = (try reader.readLineWithLimit(alloc, limit)) orelse return error.TestExpectedLine;
             switch (got) {
                 .line => |line| {
@@ -911,6 +1018,7 @@ fn expectFuzzLines(alloc: Allocator, smith: *std.testing.Smith) !void {
                 .overflow => try std.testing.expect(want == null),
             }
         }
+        if (reads_ahead) _ = reader.readAhead();
         try std.testing.expect((try reader.readLineWithLimit(alloc, limit)) == null);
     }
 }
