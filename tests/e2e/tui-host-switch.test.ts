@@ -240,6 +240,13 @@ async function waitForPaneTitle(session: TmuxSession, done: (title: string) => b
   throw new Error(`pane title never matched; last saw ${JSON.stringify(title)}`);
 }
 
+// The complete lines of a session log's text. What follows the last newline is a line fx is still appending, so a
+// test that reads the log while fx runs leaves it out. (`logLines` in saved-sessions.ts reads a log the same way, but
+// it parses every line and refuses a superseded one, which these readers do not.)
+function completeLogLines(text: string): string[] {
+  return text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean);
+}
+
 // Every child line in the profile's saved session logs.
 function childLogLines(home: string): Array<{ kind?: string; work_id?: string; data?: { by?: string } }> {
   const sessions = join(home, ".fx", "sessions", "v2");
@@ -247,9 +254,33 @@ function childLogLines(home: string): Array<{ kind?: string; work_id?: string; d
   return readdirSync(sessions).flatMap((id) => {
     const log = join(sessions, id, "log.jsonl");
     if (!existsSync(log)) return [];
-    return readFileSync(log, "utf8").split("\n").filter((line) => line.includes('"child_')).map((line) => JSON.parse(line));
+    return completeLogLines(readFileSync(log, "utf8")).filter((line) => line.includes('"child_')).map((line) => JSON.parse(line));
   });
 }
+
+test("the child lines of a saved log leave out a line fx is still appending", () => {
+  const home = mkdtempSync(join(tmpdir(), "fx-host-switch-log-"));
+  try {
+    const folder = join(home, ".fx", "sessions", "v2", "ABCDEFGHIJKL");
+    mkdirSync(folder, { recursive: true });
+    const spawned = '{"v":1,"seq":2,"kind":"child_spawned","work_id":"fxuser:1","data":{"by":"user"}}\n';
+    const other = '{"v":1,"seq":1,"kind":"item","type":"user"}\n';
+    const finished = '{"v":1,"seq":3,"kind":"child_finished","work_id":"fxuser:1"}\n';
+    // A whole log, as before.
+    writeFileSync(join(folder, "log.jsonl"), other + spawned + finished);
+    expect(childLogLines(home).map((line) => line.kind)).toEqual(["child_spawned", "child_finished"]);
+    // The same log with the next line half written, and one whose last line is whole but has no newline yet.
+    writeFileSync(join(folder, "log.jsonl"), other + spawned + finished + '{"v":1,"seq":4,"kind":"child_fin');
+    expect(childLogLines(home).map((line) => line.kind)).toEqual(["child_spawned", "child_finished"]);
+    writeFileSync(join(folder, "log.jsonl"), other + spawned + finished.trimEnd());
+    expect(childLogLines(home).map((line) => line.kind)).toEqual(["child_spawned"]);
+    // A log that is only a half line has no lines.
+    writeFileSync(join(folder, "log.jsonl"), '{"v":1,"seq":1,"kind":"child_sp');
+    expect(childLogLines(home)).toEqual([]);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
 
 // The tools a request offered the model, by name.
 function toolNames(body: string): string[] {
@@ -341,11 +372,32 @@ function mainSessionLog(home: string): Array<{ kind?: string; type?: string; tur
   for (const id of readdirSync(sessions)) {
     const log = join(sessions, id, "log.jsonl");
     if (!existsSync(log)) continue;
-    const lines = readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    const lines = completeLogLines(readFileSync(log, "utf8")).map((line) => JSON.parse(line));
     if (lines.some((line) => line.kind === "child_spawned")) return lines;
   }
   return [];
 }
+
+test("main's saved log leaves out a line fx is still appending", () => {
+  const home = mkdtempSync(join(tmpdir(), "fx-host-switch-log-"));
+  try {
+    const folder = join(home, ".fx", "sessions", "v2", "ABCDEFGHIJKL");
+    mkdirSync(folder, { recursive: true });
+    const spawned = '{"v":1,"seq":1,"kind":"child_spawned","work_id":"fxuser:1"}\n';
+    const committed = '{"v":1,"seq":2,"kind":"turn_committed","turn":1}\n';
+    writeFileSync(join(folder, "log.jsonl"), spawned + committed);
+    expect(mainSessionLog(home).map((line) => line.kind)).toEqual(["child_spawned", "turn_committed"]);
+    writeFileSync(join(folder, "log.jsonl"), spawned + committed + '{"v":1,"seq":3,"kind":"turn_com');
+    expect(mainSessionLog(home).map((line) => line.kind)).toEqual(["child_spawned", "turn_committed"]);
+    writeFileSync(join(folder, "log.jsonl"), spawned + committed.trimEnd());
+    expect(mainSessionLog(home).map((line) => line.kind)).toEqual(["child_spawned"]);
+    // Before the line that spawned a subagent is whole, it is no log of main's yet.
+    writeFileSync(join(folder, "log.jsonl"), spawned.trimEnd());
+    expect(mainSessionLog(home)).toEqual([]);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
 
 // Whether the trace log at `path` holds `text` yet.
 function traceHas(path: string, text: string): boolean {
