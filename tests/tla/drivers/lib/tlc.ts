@@ -65,6 +65,16 @@ export function tlcToolchain(): Toolchain {
   throw new Error("no working Java runtime (set JAVA_HOME or brew install openjdk)");
 }
 
+/// Forgets the cached toolchain, so the next tlcToolchain() looks again. Only
+/// tests call it, when they swap the java or jar they find; real callers never do.
+export function resetTlcToolchainForTests(): void {
+  toolchain = null;
+}
+
+export function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
 export type TlcRun = {
   exitCode: number;
   output: string;

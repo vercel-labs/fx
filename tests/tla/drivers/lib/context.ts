@@ -29,9 +29,7 @@ export async function targetModule(name: string) {
   return await import(pathToFileURL(path).href);
 }
 
-export function shellQuote(value: string): string {
-  return `'${value.replaceAll("'", "'\\''")}'`;
-}
+export { shellQuote } from "./tlc";
 
 export function hashFile(path: string): string {
   return createHash("sha256").update(readFileSync(path)).digest("hex");
