@@ -55,14 +55,15 @@
 (* model's fallback does (`src/core/compactor/compactor.zig`               *)
 (* boundReasoningModel).                                                   *)
 (*                                                                         *)
-(* RefoldSpec resumes sessions an older fx saved (TodayCommit): its        *)
-(* summary on a model in Unbound kept bound turns raw, and records how     *)
-(* many items it kept. A turn that starts on such a session writes fx's    *)
-(* summary again before its first request, keeping only the turn's first  *)
-(* message (Refold, `src/core/compactor/compactor.zig`                     *)
-(* keptReasoningToRefold). Items written after the old summary are not    *)
-(* kept ones. The summarized turns' updates go with them, and the turn     *)
-(* decides its effort again after the summary (D106).                      *)
+(* RefoldSpec resumes sessions an older fx saved (TodayCommit): its own    *)
+(* summary kept bound turns raw, the steps of the turn running then among  *)
+(* them, and records how many items it kept. A turn that starts on such a  *)
+(* session writes fx's summary again before its first request, keeping     *)
+(* only the turn's first message (Refold,                                  *)
+(* `src/core/compactor/compactor.zig` keptReasoningToRefold). Items        *)
+(* written after the old summary are not kept ones. The summarized turns'  *)
+(* updates go with them, and the turn decides its effort again after the   *)
+(* summary (D106).                                                         *)
 (*                                                                         *)
 (* NoDroppedReasoning: every step the current model reads with its         *)
 (* reasoning sits after exactly what that model read before it when it     *)
@@ -384,19 +385,30 @@ Next ==
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(Reply) /\ WF_vars(Resend) /\ WF_vars(Commit)
 
-\* An older fx's commit of fx's own summary on a model in Unbound: it kept
-\* the kept items whatever they held. The summary records how many items it
-\* kept, as the session log does with the turns it held before it.
+\* The items of the running turn among `kept`, the newest items of ctx.
+OpenKept(kept) == IF open = 0 \/ OpenFrom > Len(ctx) THEN 0 ELSE Len(ctx) - OpenFrom + 1
+
+\* An older fx's commit of fx's own summary, on any model: it kept the kept
+\* items whatever they held, the running turn's steps among them. The
+\* summary records how many items it kept, as a resume counts them from the
+\* log: every item saved before the summary's line, the running turn's too
+\* (`src/core/session/session_adapter.zig` KeptTurns). A running turn on a
+\* model that binds goes on in that older fx, whose later steps follow the
+\* summary they were written after; the model ends it there, so the next
+\* request is the resumed fx's.
 TodayCommit ==
-  /\ pending.state = "failed" /\ pending.mode = "keep" /\ model \in Unbound
-  /\ LET kept == << Item("fx", compactions + 1, "none", << Len(pending.kept) >>) >> \o pending.kept
+  /\ pending.state = "failed" /\ pending.mode = "keep"
+  /\ LET kept == << Item("fx", compactions + 1, "none",
+                         << Len(pending.kept) - (IF Bug = "count_misses_open_turn" THEN OpenKept(pending.kept) ELSE 0) >>) >>
+                 \o pending.kept
      IN /\ ctx' = kept
         /\ updateOf' = UpdatesAfter(kept, updateOf)
         /\ stale' = StaleAfter(kept)
+  /\ open' = IF model \in Unbound THEN open ELSE 0
   /\ pending' = None
   /\ compactions' = compactions + 1
   /\ last' = "TodayCommit"
-  /\ UNCHANGED <<effortOf, model, bound, nextTurn, nextStep, open, steps>>
+  /\ UNCHANGED <<effortOf, model, bound, nextTurn, nextStep, steps>>
 
 \* The items the newest summary kept, when it says how many: every commit
 \* replaces the whole prefix, so the summary is the first item. An aborted
