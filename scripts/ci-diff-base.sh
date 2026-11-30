@@ -21,8 +21,8 @@ if [ "${GITHUB_EVENT_NAME:-}" != merge_group ]; then
   exit 0
 fi
 
-base="$(jq -r '.merge_group.base_sha // empty' "${GITHUB_EVENT_PATH:?GITHUB_EVENT_PATH is not set}")"
-if ! [[ "$base" =~ ^[0-9a-f]{40}$ ]]; then
+# jq checks the raw value: the shell drops a trailing newline from its output.
+if ! base="$(jq -er '.merge_group.base_sha | strings | select(test("\\A[0-9a-f]{40}\\z"))' "${GITHUB_EVENT_PATH:?GITHUB_EVENT_PATH is not set}")"; then
   echo "error: the merge_group event has no base_sha" >&2
   exit 1
 fi

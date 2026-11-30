@@ -218,7 +218,15 @@ class MergeGroupBaseTests(unittest.TestCase):
 
     def test_a_queue_event_without_a_base_fails_the_step(self) -> None:
         queue = self.queue_two_pull_requests()
-        for event in ({"merge_group": {}}, {"merge_group": {"base_sha": "main"}}):
+        events = (
+            {"merge_group": {}},
+            {"merge_group": {"base_sha": "main"}},
+            {"merge_group": {"base_sha": None}},
+            # The shell drops a trailing newline, so the check must read the raw value.
+            {"merge_group": {"base_sha": self.base_sha + "\n"}},
+            {"merge_group": {"base_sha": " " + self.base_sha}},
+        )
+        for event in events:
             for detector in DETECTORS:
                 with self.subTest(detector=detector, event=event):
                     result = self.detect(detector, queue, event)
