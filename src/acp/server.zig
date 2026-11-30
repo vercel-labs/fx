@@ -1280,6 +1280,10 @@ pub fn runWithTransport(
         defer alloc.free(line);
 
         var msg = jsonrpc.parseMessage(alloc, line) catch |err| {
+            if (err == error.NestingTooDeep) {
+                answerTooDeepFrame(&state, alloc, line) catch break;
+                continue;
+            }
             const code = switch (err) {
                 error.ParseError => ErrorCode.parse_error,
                 else => ErrorCode.invalid_request,
@@ -1319,6 +1323,17 @@ fn endOfInput(state: *ServerState) void {
     // (`tests/tla/acp_eof/AcpEof.tla` NoWaitAfterEof).
     closeOutboundOnEof(state);
     handleCancel(state, false);
+}
+
+/// Answers a frame whose value nests past the stringify limit with an Invalid
+/// Request that keeps the request's id, so the client can match the answer.
+fn answerTooDeepFrame(state: *ServerState, alloc: Allocator, line: []const u8) !void {
+    const id = jsonrpc.requestIdOf(alloc, line);
+    defer if (id) |value| jsonrpc.freeRequestId(alloc, value);
+    try state.writer.writeError(alloc, id, .{
+        .code = ErrorCode.invalid_request,
+        .message = "Frame nests too deeply",
+    });
 }
 
 fn shouldRespondToMessage(msg: *const jsonrpc.Message) bool {

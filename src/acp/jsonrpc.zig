@@ -127,11 +127,71 @@ pub fn parseMessage(alloc: Allocator, line: []const u8) !Message {
     return msg;
 }
 
+/// The most arrays and objects one value may nest. std.json.Stringify aborts
+/// past this depth, so every value that came from outside is checked with
+/// `exceedsValueDepth` before it is stringified.
+pub const max_value_depth: usize = 256;
+
+/// Whether `value` nests more than `max_value_depth` arrays or objects. The walk
+/// stops at the limit, so a deeper value is never followed past it.
+pub fn exceedsValueDepth(value: std.json.Value) bool {
+    return nestsBeyond(value, max_value_depth);
+}
+
+/// Whether `value` nests more than `levels` further arrays or objects.
+fn nestsBeyond(value: std.json.Value, levels: usize) bool {
+    switch (value) {
+        .array => |array| {
+            if (levels == 0) return true;
+            for (array.items) |item| {
+                if (nestsBeyond(item, levels - 1)) return true;
+            }
+            return false;
+        },
+        .object => |object| {
+            if (levels == 0) return true;
+            for (object.values()) |item| {
+                if (nestsBeyond(item, levels - 1)) return true;
+            }
+            return false;
+        },
+        else => return false,
+    }
+}
+
 fn stringifyValueAlloc(alloc: Allocator, value: std.json.Value) ![]u8 {
+    if (exceedsValueDepth(value)) return error.NestingTooDeep;
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     try std.json.Stringify.value(value, .{}, &out.writer);
     return try out.toOwnedSlice();
+}
+
+/// The id of a request frame, for the answer to a frame that parseMessage
+/// refused. Null for a frame with no method, or with an id that is not a
+/// string or integer. A string id is allocated in `alloc`; free it with
+/// freeRequestId.
+pub fn requestIdOf(alloc: Allocator, line: []const u8) ?RequestId {
+    // parseMessage has already parsed this frame, so only an allocation
+    // failure can reach the parse error below, and then the answer has no id.
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, line, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const method = parsed.value.object.get("method") orelse return null;
+    if (method != .string or method.string.len == 0) return null;
+    const id = parsed.value.object.get("id") orelse return null;
+    return switch (id) {
+        .integer => |n| .{ .integer = n },
+        .string => |s| .{ .string = alloc.dupe(u8, s) catch return null },
+        else => null,
+    };
+}
+
+pub fn freeRequestId(alloc: Allocator, id: RequestId) void {
+    switch (id) {
+        .string => |s| alloc.free(s),
+        else => {},
+    }
 }
 
 pub fn freeMessage(alloc: Allocator, msg: *Message) void {
@@ -139,12 +199,7 @@ pub fn freeMessage(alloc: Allocator, msg: *Message) void {
     if (msg.params_raw) |p| alloc.free(p);
     if (msg.result_raw) |p| alloc.free(p);
     if (msg.error_raw) |p| alloc.free(p);
-    if (msg.id) |id| {
-        switch (id) {
-            .string => |s| alloc.free(s),
-            else => {},
-        }
-    }
+    if (msg.id) |id| freeRequestId(alloc, id);
     msg.* = .{};
 }
 
@@ -737,6 +792,17 @@ test "parseMessage counts an error object as one level, so its data nests 255 le
     const refused = try std.fmt.allocPrint(alloc, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{{\"code\":-1,\"message\":\"x\",\"data\":{s}}}}}", .{above});
     defer alloc.free(refused);
     try std.testing.expectError(error.NestingTooDeep, parseMessage(alloc, refused));
+}
+
+test "requestIdOf reads the id of a request and of no other frame" {
+    const alloc = std.testing.allocator;
+    const request = requestIdOf(alloc, "{\"jsonrpc\":\"2.0\",\"id\":\"req-7\",\"method\":\"initialize\",\"params\":[[[]]]}").?;
+    defer freeRequestId(alloc, request);
+    try std.testing.expectEqualStrings("req-7", request.string);
+    try std.testing.expectEqual(@as(i64, 3), requestIdOf(alloc, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"x\"}").?.integer);
+    try std.testing.expect(requestIdOf(alloc, "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}") == null);
+    try std.testing.expect(requestIdOf(alloc, "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\"}") == null);
+    try std.testing.expect(requestIdOf(alloc, "not json") == null);
 }
 
 test "parseMessage handles null id" {

@@ -11867,8 +11867,9 @@ describe("acp: model-independent", () => {
       (client as any).proc.stdin!.write(`{"jsonrpc":"2.0","id":101,"method":"initialize","params":${deep}}\n`);
       const refused = await readResponse(client, 101) as any;
       expect(refused.error.code).toBe(-32600);
-      const next = await client.request("initialize", { protocolVersion: 1 }, 9999) as any;
-      expect(next.result).toBeDefined();
+      // Without a gateway key, initialize answers with an error; the answer still carries its id.
+      const next = await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} }, 9999) as any;
+      expect(next.id).toBe(9999);
       expect(client.closed).toBe(false);
     },
     TIMEOUT,
@@ -11885,7 +11886,7 @@ describe("acp: model-independent", () => {
       const answered = await readResponse(client, 101) as any;
       expect(answered.id).toBe(101);
       // This frame is itself an initialize, so the next one answers that the connection already started.
-      const next = await client.request("initialize", { protocolVersion: 1 }, 9999) as any;
+      const next = await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} }, 9999) as any;
       expect(next.id).toBe(9999);
       expect(client.closed).toBe(false);
     },
