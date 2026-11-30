@@ -226,31 +226,31 @@ pub fn run(
     // The child has done work in this run, whatever its replies report: the
     // run's `subagents` result lists it (`usage_ledger.zig`).
     if (turn.child_id) |child_id| try config.host.noteChildTurnStarted(child_id, turn.child_name);
-    const history = turn.sessionRuntime().snapshotHistory(arena) catch return error.OutOfMemory;
+    const history = try turn.sessionRuntime().snapshotHistory(arena);
     const prompt = worker_runtime.QueuedPrompt{
         .turn_id = trace_context.turn_id,
-        .prompt = arena.dupe(u8, message.content) catch return error.OutOfMemory,
+        .prompt = try arena.dupe(u8, message.content),
         .images = &.{},
-        .model = arena.dupe(u8, admission.model) catch return error.OutOfMemory,
+        .model = try arena.dupe(u8, admission.model),
         .provider = admission.provider,
-        .api_key = arena.dupe(u8, routed_config.tool_context.api_key) catch return error.OutOfMemory,
+        .api_key = try arena.dupe(u8, routed_config.tool_context.api_key),
         .gateway_team = if (routed_config.tool_context.gateway_team) |team|
-            arena.dupe(u8, team) catch return error.OutOfMemory
+            try arena.dupe(u8, team)
         else
             null,
         .credential_source = routed_config.tool_context.credential_source,
         .account_id = if (routed_config.tool_context.account_id) |account_id|
-            arena.dupe(u8, account_id) catch return error.OutOfMemory
+            try arena.dupe(u8, account_id)
         else
             null,
         .permission_mode = admission.permission_mode,
         .history = history,
         .unversioned_history_count = turn.sessionRuntime().unversionedHistoryEnd(),
         .root_user_intent_context = if (message.root_user_intent_context.len > 0)
-            arena.dupe(u8, message.root_user_intent_context) catch return error.OutOfMemory
+            try arena.dupe(u8, message.root_user_intent_context)
         else
             &.{},
-        .grants = types.dupePermissionGrantSlice(arena, admission.grants) catch return error.OutOfMemory,
+        .grants = try types.dupePermissionGrantSlice(arena, admission.grants),
         .agent_settings = .{
             .max_tool_result_bytes = config.tool_context.max_tool_result_bytes,
             .auto_compact_percent = config.tool_context.auto_compact_percent,
@@ -280,13 +280,13 @@ pub fn run(
     );
     // This engine never gives a child subagents of its own, so main
     // started every child it runs.
-    const child_system_prompt = childSystemPrompt(
+    const child_system_prompt = try childSystemPrompt(
         arena,
         profile,
         config.system_prompt,
         .{ .name = turn.child_name orelse turn.child_id orelse "subagent", .parent = profiles.main_name },
         message.system_prompt_overlay,
-    ) catch return error.OutOfMemory;
+    );
     debug_trace.eventf(
         "subagent",
         "trace_identity",

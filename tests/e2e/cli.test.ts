@@ -5796,10 +5796,15 @@ describe("cli: credits", () => {
     async () => {
       const home = createIsolatedTestHome();
       const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
+      let creditsResponded = false;
+      let creditsRespondedAtFirstRequest: boolean | null = null;
       let startedAt = 0;
       let firstRequestMs: number | null = null;
       const gateway = startDynamicFakeGateway(() => {
-        if (firstRequestMs === null) firstRequestMs = performance.now() - startedAt;
+        if (firstRequestMs === null) {
+          firstRequestMs = performance.now() - startedAt;
+          creditsRespondedAtFirstRequest = creditsResponded;
+        }
         return fakeGatewayFinalText("FAST_CREDITS_ASK");
       }, {
         usage: (url) => {
@@ -5807,6 +5812,7 @@ describe("cli: credits", () => {
           return new Promise<Response>((resolve) => {
             const timer = setTimeout(() => {
               pendingTimers.delete(timer);
+              creditsResponded = true;
               resolve(Response.json({ balance: "5.00", token_pass: { remaining: "79.92906" } }));
             }, 1_500);
             pendingTimers.add(timer);
@@ -5832,8 +5838,9 @@ describe("cli: credits", () => {
         );
         expect(result.code, result.stderr).toBe(0);
         expect(result.stdout).toContain("FAST_CREDITS_ASK");
+        expect(creditsRespondedAtFirstRequest).toBe(false);
         expect(firstRequestMs).not.toBeNull();
-        expect(firstRequestMs!).toBeLessThan(200);
+        expect(firstRequestMs!).toBeLessThan(1_200);
       } finally {
         for (const timer of pendingTimers) clearTimeout(timer);
         gateway.stop();

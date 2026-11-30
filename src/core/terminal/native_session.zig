@@ -1372,12 +1372,14 @@ const SupportedRegistry = struct {
         defer recovered.deinit();
         for (recovered.sessions.items) |*durable| {
             if (!(try durable.close_cleanup_pending())) continue;
-            try finalizeRecoveredClose(
+            switch (try finalizeRecoveredClose(
                 self.alloc,
                 self.profile.process_provider,
                 durable.record,
-            );
-            try durable.finish_close(io_mod.milliTimestamp());
+            )) {
+                .finished => try durable.finish_close(io_mod.milliTimestamp()),
+                .pending => {},
+            }
         }
     }
 
@@ -1486,25 +1488,41 @@ const SupportedRegistry = struct {
     }
 };
 
+const RecoveredClose = enum { finished, pending };
+
+/// Ends what a recovered terminal left running, and says whether its close can
+/// finish. A process that cannot be read, such as a root-owned one on macOS,
+/// is never signalled and never taken for gone, so the close stays pending and
+/// the next `list` tries again. It is no error: `list` goes on working.
 fn finalizeRecoveredClose(
     alloc: Allocator,
     process_provider: process_provider_mod.Provider,
     record: terminal_store.Record,
-) !void {
-    const pid = record.pid orelse return;
-    const token_text = record.process_token orelse return;
+) !RecoveredClose {
+    const pid = record.pid orelse return .finished;
+    const token_text = record.process_token orelse return .finished;
     const token = process_identity.ProcessInstanceToken.parse(token_text) catch
         return error.ProcessIdentityUnavailable;
     switch (process_provider.matchToken(alloc, pid, token)) {
-        .missing, .mismatched => return,
-        .unavailable => return error.ProcessIdentityUnavailable,
+        .missing, .mismatched => return .finished,
+        .unavailable => return keepRecoveredClosePending(record.session_id, "process_identity_unavailable"),
         .matched => {},
     }
     process_provider.signalProcess(alloc, pid, token) catch |err| switch (err) {
-        error.ProcessIdentityMismatch, error.ProcessNotFound => return,
-        error.ProcessIdentityIndeterminate => return error.ProcessIdentityUnavailable,
+        error.ProcessIdentityMismatch, error.ProcessNotFound => return .finished,
+        error.ProcessIdentityIndeterminate => return keepRecoveredClosePending(record.session_id, "process_identity_indeterminate"),
         else => return err,
     };
+    return .finished;
+}
+
+fn keepRecoveredClosePending(session_id: []const u8, reason: []const u8) RecoveredClose {
+    debug_trace.logf(
+        "terminal_store",
+        "recovered close kept pending id={s} reason={s}",
+        .{ session_id, reason },
+    );
+    return .pending;
 }
 
 fn requireCloseCandidate(
@@ -5374,6 +5392,254 @@ test "exit close skips sessions that already ended" {
     try std.testing.expect(!session.ending_with_owner);
     try std.testing.expectEqual(contracts.Lifecycle.exited, session.lifecycle);
     registry.sessions[0] = null;
+}
+
+/// A process provider for the recovered-close tests. The owner's process is
+/// gone, the terminal's process answers as the test says, and every signal is
+/// counted.
+const RecoveredCloseProvider = struct {
+    const owner_pid = "4243";
+    var terminal_answer: process_identity.TokenMatch = .missing;
+    var signal_error: ?process_provider_mod.ProviderError = null;
+    var signals: usize = 0;
+
+    fn capture(
+        _: ?*anyopaque,
+        _: Allocator,
+        _: []const u8,
+    ) process_provider_mod.ProviderError!process_identity.ProcessInstanceToken {
+        return error.Unsupported;
+    }
+
+    fn match(
+        _: ?*anyopaque,
+        _: Allocator,
+        pid: []const u8,
+        _: process_identity.ProcessInstanceToken,
+    ) process_identity.TokenMatch {
+        return if (std.mem.eql(u8, pid, owner_pid)) .missing else terminal_answer;
+    }
+
+    fn signal(
+        _: ?*anyopaque,
+        _: Allocator,
+        _: []const u8,
+        _: process_identity.ProcessInstanceToken,
+    ) process_provider_mod.ProviderError!void {
+        signals += 1;
+        if (signal_error) |err| return err;
+    }
+
+    const provider: process_provider_mod.Provider = .{
+        .capture_token_fn = capture,
+        .match_token_fn = match,
+        .signal_process_fn = signal,
+    };
+};
+
+const recovered_close_id = "terminal-recovered-close";
+
+/// What one `list` did to the recovered terminal.
+const RecoveredCloseList = struct {
+    /// The close the dead owner began is still unfinished.
+    pending: bool = false,
+    /// Signals the provider was asked to send during this `list`.
+    signals: usize = 0,
+    /// The `terminal_store` lines of this `list`, one trace file for each.
+    trace: []u8 = &.{},
+    /// Why this `list` failed, or null when it succeeded.
+    failure: ?contracts.StructuredErrorCode = null,
+};
+
+/// A `list` that fails is no list that keeps working.
+fn expectListed(list: RecoveredCloseList) !void {
+    try std.testing.expectEqual(@as(?contracts.StructuredErrorCode, null), list.failure);
+}
+
+/// Starts a terminal for an owner whose process is gone, begins its close and
+/// leaves it unfinished, as an fx that was killed during the close would. Then
+/// lists the owner's terminals once for each of `answers`, with `answers[i]` as
+/// what the identity check says about the terminal's own process during the
+/// i-th `list`. The caller frees each `trace`.
+fn listRecoveredClose(
+    alloc: Allocator,
+    answers: []const process_identity.TokenMatch,
+    signal_error: ?process_provider_mod.ProviderError,
+    lists: []RecoveredCloseList,
+) !void {
+    const session_child_store = @import("../session/session_child_store.zig");
+    var fixture = try TestDurableFixture.init(alloc);
+    defer fixture.deinit();
+    fixture.profile.process_provider = RecoveredCloseProvider.provider;
+    RecoveredCloseProvider.signal_error = signal_error;
+    defer RecoveredCloseProvider.signal_error = null;
+
+    const persistence = testPersistence("/workspace");
+    const authority = contracts.AuthorityClaim{
+        .principal = persistence.grant.principal,
+        .actor = persistence.grant.actor,
+        .generation = persistence.grant.generation,
+        .proof = persistence.proof,
+    };
+    const token = try process_identity.ProcessInstanceToken.parse(
+        "macos:00000000000000000000000000000000:1:2",
+    );
+    var owner_buffer: [256]u8 = undefined;
+    const owner_identity = try terminal_store.formatOwnerIdentity(
+        &owner_buffer,
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        4243,
+        token,
+    );
+    {
+        var durable = try terminal_store.DurableSession.create(&fixture.profile, .{
+            .session_id = recovered_close_id,
+            .host_identity = owner_identity,
+            .shell = "/bin/zsh",
+            .cwd = "/workspace",
+            .command = "sleep 30",
+            .backend = .native,
+            .dimensions = .{ .rows = 24, .columns = 80 },
+            .persistence = persistence,
+            .now_ms = 1,
+        });
+        defer durable.deinit();
+        try durable.mark_started("424242", token, 2);
+        try requireCloseCandidate(recovered_close_id, durable.begin_close(authority, 3));
+    }
+
+    const io = io_mod.getIo();
+    var owner_dir = try fixture.profile.sessions_dir.dir.openDir(
+        io,
+        "terminal-test-owner",
+        .{ .iterate = true, .follow_symlinks = false },
+    );
+    defer owner_dir.close(io);
+    const display_path = try session_layout.sessionDirPath(
+        alloc,
+        fixture.profile.display_sessions_path,
+        "terminal-test-owner",
+    );
+    defer alloc.free(display_path);
+    var owner = try session_child_store.SessionChildCapability.init(
+        alloc,
+        owner_dir,
+        display_path,
+        .writable,
+    );
+    defer owner.deinit();
+    var claim = try terminal_store.loadOrCreateOwnerCatalogClaim(alloc, &owner, .{
+        .profile_user = "terminal-test",
+        .durable_session_id = "terminal-test-owner",
+        .workspace_root = "/workspace",
+        .transport_role = .interactive,
+        .actor = .agent,
+    });
+    defer claim.deinit();
+    var probe: WorkProbe = .{};
+    var registry = SupportedRegistry.init(
+        alloc,
+        .{ .context = &probe, .update_fn = WorkProbe.update },
+        &fixture.profile,
+        "test-host",
+    );
+
+    for (answers, lists, 0..) |answer, *list, run| {
+        RecoveredCloseProvider.terminal_answer = answer;
+        RecoveredCloseProvider.signals = 0;
+        var name_buffer: [32]u8 = undefined;
+        const name = try std.mem.print(&name_buffer, "trace-{d}.log", .{run});
+        const trace_path = try std.Io.Dir.path.join(alloc, &.{ fixture.home, name });
+        defer alloc.free(trace_path);
+        debug_trace.resetForTest();
+        defer debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(alloc, trace_path, "terminal_store");
+        var result = try registry.list(.{ .owner_authority = claim.view() });
+        defer result.deinit(alloc);
+        debug_trace.shutdown();
+        switch (result.view()) {
+            .success => |success| switch (success) {
+                .list => |listed| try std.testing.expectEqual(@as(usize, 1), listed.sessions.len),
+                else => return error.TestUnexpectedResult,
+            },
+            .failure => |failure| list.failure = failure.code,
+        }
+
+        var trace_file = try std.Io.Dir.openFileAbsolute(io, trace_path, .{});
+        defer trace_file.close(io);
+        list.trace = try io_mod.readFileToEnd(alloc, &trace_file, 1 << 20);
+        list.signals = RecoveredCloseProvider.signals;
+        const durable = try fixture.profile.open_terminal(recovered_close_id);
+        defer fixture.profile.release_terminal(durable);
+        list.pending = try durable.close_cleanup_pending();
+    }
+}
+
+const kept_pending_unavailable =
+    " [terminal_store] recovered close kept pending id=terminal-recovered-close reason=process_identity_unavailable\n";
+const kept_pending_indeterminate =
+    " [terminal_store] recovered close kept pending id=terminal-recovered-close reason=process_identity_indeterminate\n";
+
+test "a recovered close whose process cannot be read stays pending, and list keeps working" {
+    if (!isSupported()) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var lists: [2]RecoveredCloseList = .{ .{}, .{} };
+    defer for (lists) |list| alloc.free(list.trace);
+    try listRecoveredClose(alloc, &.{ .unavailable, .missing }, null, &lists);
+    for (lists) |list| try expectListed(list);
+
+    // The process cannot be read: nothing is signalled, the close is not
+    // finished, and the trace says why, once.
+    try std.testing.expect(lists[0].pending);
+    try std.testing.expectEqual(@as(usize, 0), lists[0].signals);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, lists[0].trace, kept_pending_unavailable));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, lists[0].trace, "recovered close kept pending"));
+
+    // Once the process is gone, the next list finishes the close, and says nothing.
+    try std.testing.expect(!lists[1].pending);
+    try std.testing.expectEqual(@as(usize, 0), lists[1].signals);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, lists[1].trace, "recovered close kept pending"));
+}
+
+test "a recovered close whose process is gone or is another one finishes without a signal" {
+    if (!isSupported()) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var lists: [1]RecoveredCloseList = .{.{}};
+    defer for (lists) |list| alloc.free(list.trace);
+    for ([_]process_identity.TokenMatch{ .missing, .mismatched }) |answer| {
+        alloc.free(lists[0].trace);
+        lists[0] = .{};
+        try listRecoveredClose(alloc, &.{answer}, null, &lists);
+        try expectListed(lists[0]);
+        try std.testing.expect(!lists[0].pending);
+        try std.testing.expectEqual(@as(usize, 0), lists[0].signals);
+        try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, lists[0].trace, "recovered close kept pending"));
+    }
+}
+
+test "a recovered close signals the process it still matches, and finishes" {
+    if (!isSupported()) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var lists: [1]RecoveredCloseList = .{.{}};
+    defer for (lists) |list| alloc.free(list.trace);
+    try listRecoveredClose(alloc, &.{.matched}, null, &lists);
+    try expectListed(lists[0]);
+    try std.testing.expect(!lists[0].pending);
+    try std.testing.expectEqual(@as(usize, 1), lists[0].signals);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, lists[0].trace, "recovered close kept pending"));
+}
+
+test "a recovered close whose signal cannot confirm the process stays pending" {
+    if (!isSupported()) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var lists: [1]RecoveredCloseList = .{.{}};
+    defer for (lists) |list| alloc.free(list.trace);
+    try listRecoveredClose(alloc, &.{.matched}, error.ProcessIdentityIndeterminate, &lists);
+    try expectListed(lists[0]);
+    try std.testing.expect(lists[0].pending);
+    try std.testing.expectEqual(@as(usize, 1), lists[0].signals);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, lists[0].trace, kept_pending_indeterminate));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, lists[0].trace, "recovered close kept pending"));
 }
 
 test "durable release and exit wait survive resident session removal" {
