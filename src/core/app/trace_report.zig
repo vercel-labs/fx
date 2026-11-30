@@ -159,7 +159,11 @@
 //!   gateway's ID for the generation), `served_by` (the provider that served
 //!   it), and `effort` (the reasoning effort the request sent). The first two
 //!   are cut to 256 bytes and `effort` to 64; each is left out when unknown or
-//!   unsent.
+//!   unsent. A call whose reply reported prompt cache use has
+//!   `cache_read_tokens` and `cache_write_tokens`, and a gateway call that
+//!   streamed reasoning, text, or a tool call's start has `first_output_ms`,
+//!   the time from its start to that output, even when it then failed or was
+//!   cancelled. Web search calls have none of the three.
 //!   The `network` record also has `kept_failures`, the failed calls kept
 //!   apart from the ring, at most 32, which later successful calls never
 //!   push out (0 when none failed); `session.errors` counts every failed
@@ -404,7 +408,6 @@ const tool_presentation = @import("../tooling/tool_presentation.zig");
 const types = @import("../shared/types.zig");
 const assistant_presentation = @import("../agent/assistant_presentation.zig");
 const transcript_blocks = @import("../../ui/render_engine/transcript_blocks.zig");
-const question_resolution = @import("../../ui/render_engine/question_resolution.zig");
 const crash_panic = @import("crash_panic.zig");
 
 pub const format_version: u32 = 1;
@@ -1785,6 +1788,9 @@ fn writeNetworkCallFields(r: *Records, call: *const diagnostics.NetworkCall) !vo
     try r.number("response_bytes", call.response_bytes);
     try r.number("input_tokens", call.input_tokens);
     try r.number("output_tokens", call.output_tokens);
+    if (call.cache_read_tokens) |tokens| try r.number("cache_read_tokens", tokens);
+    if (call.cache_write_tokens) |tokens| try r.number("cache_write_tokens", tokens);
+    if (call.first_output_ms) |ms| try r.number("first_output_ms", ms);
     if (call.is_web_search) try r.number("web_search_requests", call.web_search_requests);
     try r.optionalText("stop_reason", call.terminalStopReason());
     try r.optionalText("provider_stop_reason", call.providerStopReason());
@@ -2979,10 +2985,17 @@ fn writeTranscriptEntry(
     try r.end();
 }
 
-/// The width an answered question block is laid out at in a report. A
-/// Markdown rule or code block in a question fills the width, so it is not
-/// unbounded.
-const question_answers_cols: u16 = 80;
+/// Each answered question and its answer as whole lines, not rows wrapped
+/// to a width: masking reads one line at a time, so a secret split across rows
+/// would leave its tail unmasked (`trace transcript masks whole secrets in
+/// answered questions of any length`).
+fn questionAnswersText(arena: std.mem.Allocator, answers: []const types.QuestionAnswer) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    for (answers, 1..) |answer, number| {
+        try out.writer.print("{d}) {s}\n{s}\n", .{ number, answer.question, answer.answer });
+    }
+    return out.written();
+}
 
 /// The text one transcript entry holds, before it is masked.
 fn entryText(arena: std.mem.Allocator, entry: anytype) ![]const u8 {
@@ -3005,7 +3018,7 @@ fn entryText(arena: std.mem.Allocator, entry: anytype) ![]const u8 {
             try assistant_presentation.writeHorizontalRule(arena, &rule_text);
             break :blk rule_text.items;
         },
-        .question_answers => |e| try question_resolution.compose(arena, e.answers, question_answers_cols),
+        .question_answers => |e| try questionAnswersText(arena, e.answers),
         .semantic_notice => |e| try transcript_blocks.renderSemanticNotice(
             arena,
             .{
@@ -4518,6 +4531,33 @@ test "trace transcript keeps semantic table, code block, and thematic rule conte
     const rule_entry = try trace.nth("transcript_entry", 2);
     try std.testing.expectEqualStrings("assistant_thematic_rule", try testString(rule_entry, "kind"));
     try std.testing.expectEqual(@as(usize, 60), std.mem.count(u8, try testString(rule_entry, "text"), "\xe2\x94\x80"));
+}
+
+test "trace transcript masks whole secrets in answered questions of any length" {
+    // Both secrets are longer than a report row, so a wrap would split them.
+    const api_key = "sk-ant-api03-" ++ text_utils.repeat("A", 70) ++ "LEAKED_API_TAIL_987654321";
+    const answers = [_]types.QuestionAnswer{
+        .{ .question = "Paste the staging API key?", .answer = api_key },
+        .{
+            .question = "How should the webhook authenticate?",
+            .answer = "Please configure the staging webhook using Authorization: Bearer LEAKED_BEARER_SECRET_VALUE_987654",
+        },
+    };
+    var entries = [_]TestTranscriptEntry{.{ .question_answers = .{ .id = 1, .answers = &answers } }};
+    const w = try TestWriter.create();
+    defer w.destroy();
+    var command_lines: CommandLines = .empty;
+    var secrets: text_utils.SecretValues = .{};
+    var masking: PieceMasking = .{};
+    try writeTranscript(&w.records, try prepareTranscript(&w.records, &entries, &command_lines, &secrets, &masking));
+    var trace = try w.trace();
+    defer trace.deinit();
+    const entry = try trace.one("transcript_entry");
+    try std.testing.expectEqualStrings("question_answers", try testString(entry, "kind"));
+    const text = try testString(entry, "text");
+    try std.testing.expect(std.mem.find(u8, text, "LEAKED") == null);
+    try std.testing.expect(std.mem.find(u8, text, "Paste the staging API key?") != null);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, text, "[redacted]"));
 }
 
 test "trace transcript masks a secret that a line break splits" {
@@ -6197,7 +6237,7 @@ test "trace network calls keep web search counts, stop reasons, and schema diagn
     search.setModel("gateway/native-search-worker");
     search.setTerminalStopReason("max_tokens");
     diagnostics.recordNetworkCall(search);
-    var stopped: diagnostics.NetworkCall = .{ .started_at_ms = 3500, .duration_ms = 9, .status = 200 };
+    var stopped: diagnostics.NetworkCall = .{ .started_at_ms = 3500, .duration_ms = 9, .status = 200, .cache_read_tokens = 7_000, .cache_write_tokens = 0, .first_output_ms = 6 };
     stopped.setModel("google/gemini-4-argon");
     stopped.setTerminalStopReason("other");
     stopped.setProviderStopReason("UNEXPECTED_TOOL_CALL");
@@ -6246,6 +6286,13 @@ test "trace network calls keep web search counts, stop reasons, and schema diagn
     try std.testing.expectEqualStrings("other", try testString(second, "stop_reason"));
     try std.testing.expectEqualStrings("UNEXPECTED_TOOL_CALL", try testString(second, "provider_stop_reason"));
     try expectAbsent(second, "web_search_requests");
+    try std.testing.expectEqual(@as(i64, 7_000), try testInt(second, "cache_read_tokens"));
+    try std.testing.expectEqual(@as(i64, 0), try testInt(second, "cache_write_tokens"));
+    try std.testing.expectEqual(@as(i64, 6), try testInt(second, "first_output_ms"));
+    // A call whose reply reported no cache use and streamed nothing leaves
+    // the three fields out.
+    try expectAbsent(first, "cache_read_tokens");
+    try expectAbsent(first, "first_output_ms");
     const third = try trace.nth("network_call", 2);
     try std.testing.expectEqual(@as(i64, 400), try testInt(third, "status"));
     try std.testing.expectEqualStrings("GatewayBadRequest", try testString(third, "error"));

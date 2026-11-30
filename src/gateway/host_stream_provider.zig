@@ -831,7 +831,6 @@ test "a host GET stops on cancellation, on a failed status and at its deadline" 
     const io = std.testing.io;
     const Case = struct {
         host: ScriptedGet,
-        max_body_bytes: usize = 64,
         cancelled_before: bool = false,
         cancel_on_pulse: bool = false,
         expired: bool = false,
@@ -854,7 +853,7 @@ test "a host GET stops on cancellation, on a failed status and at its deadline" 
             host.transport(),
             "https://usage.example.test/v1/report",
             &.{},
-            case.max_body_bytes,
+            64,
             &cancel_flag,
             deadline,
             pulses.callback(),

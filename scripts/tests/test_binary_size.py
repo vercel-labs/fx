@@ -338,6 +338,11 @@ MACOS_SIZE_JOBS = [
 ]
 
 
+def checkout_fetches_full_history(workflow: str) -> bool:
+    """The compare job checks out every commit, so the base commit is there."""
+    return re.search(r"^          fetch-depth: 0(?:[ \t]+(?:#.*)?)?$", workflow, re.MULTILINE) is not None
+
+
 class BinarySizeWorkflowTests(unittest.TestCase):
     def setUp(self) -> None:
         self.assertTrue(WORKFLOW_PATH.is_file(), "binary-size workflow is missing")
@@ -407,11 +412,14 @@ class BinarySizeWorkflowTests(unittest.TestCase):
         )
         self.assertIn("if: steps.base.outcome == 'success'", self.workflow)
 
+    def test_the_full_history_check_sees_a_commented_out_depth(self) -> None:
+        self.assertFalse(checkout_fetches_full_history(self.workflow.replace("fetch-depth: 0", "# fetch-depth: 0")))
+
     def test_workflow_builds_measures_and_reports_both_commits(self) -> None:
         workflow = self.workflow
         self.assertNotIn("pull_request_target", workflow)
         self.assertIn("contents: read", workflow)
-        self.assertIn("fetch-depth: 0", workflow)
+        self.assertTrue(checkout_fetches_full_history(workflow))
         self.assertIn('test "$(git rev-parse HEAD)" = "$HEAD_SHA"', workflow)
         self.assertIn(
             'test "$(git -C "$base_worktree" rev-parse HEAD)" = "$BASE_SHA"',

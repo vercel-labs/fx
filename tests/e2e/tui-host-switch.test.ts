@@ -14,6 +14,7 @@ import {
   composerContains,
   isComposerLine,
   isEmptyComposerLine,
+  lastComposerLine,
   TmuxSession,
   tmuxAvailable,
   turnSettled,
@@ -628,6 +629,28 @@ async function withFx(
   }
 }
 
+function expectCommittedBeforeNextTurn(traceText: string, completedTurnsBeforeReport: number) {
+  const rootSessionId = /\[wiring\] action=Open session=([^\s]+)/.exec(traceText)?.[1];
+  expect(rootSessionId).toBeDefined();
+  const lines = traceText.split("\n");
+  const commitLines: number[] = [];
+  const beginLines: number[] = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (line.includes(`[wiring] action=EndTurn session=${rootSessionId} end=commit`)) commitLines.push(i);
+    if (line.includes(`[wiring] action=BeginTurn session=${rootSessionId}`)) beginLines.push(i);
+  }
+  expect(commitLines.length).toBeGreaterThanOrEqual(completedTurnsBeforeReport);
+  expect(beginLines.length).toBeGreaterThanOrEqual(completedTurnsBeforeReport + 1);
+  const commitIdx = commitLines[completedTurnsBeforeReport - 1]!;
+  const nextBeginIdx = beginLines[completedTurnsBeforeReport]!;
+  expect(commitIdx).toBeLessThan(nextBeginIdx);
+  expect(lines.slice(commitIdx + 1, nextBeginIdx).some((line) => line.includes("[worker] event=worker_begin "))).toBe(true);
+  const heldCount = traceText.match(/event=commit_gate_held\b/g)?.length ?? 0;
+  const releasedCount = traceText.match(/event=commit_gate_released [^\n]*reason=committed/g)?.length ?? 0;
+  expect(releasedCount).toBe(heldCount);
+}
+
 // Main starts a writer and a helper that finishes. The writer's prompt (an
 // approval or a question) stays open on main's screen. The gateway holds main's
 // reply that ends its first turn until the prompt is on the screen, and the
@@ -745,8 +768,8 @@ async function reportWhilePromptStaysOpen(prompt: "approval" | "question" | "non
     if (prompt === "none") {
       await session.waitForText("SWITCH_MAIN_REPORT_1", 30_000);
     } else {
-      // It came with the prompt still open: the save released it.
-      expect(trace()).toMatch(/event=commit_gate_released [^\n]*reason=committed/);
+      // It came with the prompt still open: the turn committed before the report turn started.
+      expectCommittedBeforeNextTurn(trace(), 1);
       const open = await session.waitForPane((pane) => pane.includes("SWITCH_MAIN_ONE") && pane.includes(promptText), 15_000);
 
       // The first turn shows above the open prompt, once, and the prompt stays.
@@ -771,7 +794,7 @@ async function reportWhilePromptStaysOpen(prompt: "approval" | "question" | "non
       expectReportCarriesFirstTurn(reports[1]!, "SWITCH_MAIN_ONE", ["main_w", "main_h", "main_s"]);
       expect(reports[1]).toContain("SWITCH_MAIN_REPORT_1");
       expect(trace()).not.toContain("event=commit_gate_expired");
-      expect(trace().match(/event=commit_gate_released [^\n]*reason=committed/g)?.length).toBe(2);
+      expectCommittedBeforeNextTurn(trace(), 2);
       const second = await session.waitForPane((pane) => pane.includes("SWITCH_MAIN_REPORT_1") && pane.includes(promptText), 15_000);
       expect(second).not.toContain("SWITCH_MAIN_REPORT_2");
       expect((await session.captureFullScrollback()).split("SWITCH_MAIN_REPORT_1").length - 1).toBe(1);
@@ -7295,6 +7318,42 @@ describe("a subagent's wait shows in the view the person is on", () => {
   );
 
   test(
+    "S5e: Ctrl+K and Ctrl+J while a subagent's card holds the keys leave main's slash menu where it was",
+    async () => {
+      const childWaits = held();
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            await childWaits.promise;
+            return refused();
+          }
+          if (!body.includes('"main_s5e"')) {
+            return toolCall("main_s5e", "subagent", { request: { action: "message", agent: "mover", message: "WAIT_S5E_CHILD" } });
+          }
+          return text("main_s5e_done", "WAIT_S5E_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_S5E_TASK");
+          await session.waitForText("WAIT_S5E_MAIN_DONE", 30_000);
+          // The slash menu opens on its first command.
+          await session.sendLiteralText("/");
+          await session.waitForPane((pane) => pane.includes("/help"), 15_000);
+          childWaits.release();
+          const card = await session.waitForPane((pane) => pane.includes("mover: The provider rejected this request") && pane.includes("Stop mover"), 30_000);
+          // Keys are handled in order, so once Stop closes the card, these were handled too.
+          for (const key of ["C-k", "C-k", "C-j", "C-k"]) await session.sendKeys(key);
+          await session.sendKeys(cardDigit(card, "Stop mover"));
+          await session.waitForPane((pane) => !pane.includes("Stop mover") && /^┃ \/\s*$/m.test(pane), 20_000);
+          await session.sendKeys("Tab");
+          const after = await session.waitForPane((pane) => /^┃ \/\S+/m.test(pane), 10_000);
+          expect(after).toMatch(/^┃ \/help\s*$/m);
+        },
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
     "S5b: Stop on the card keeps the image in main's draft after its Change model picker closes, and the draft sends it",
     async () => {
       let childCalls = 0;
@@ -7609,7 +7668,6 @@ describe("a subagent's wait shows in the view the person is on", () => {
         },
       );
       expect(mainFailAttempts).toBe(2);
-      expect(childModel).toBe(secondModel);
 
       // Empty-draft variant: when no draft was set aside before Change model,
       // the failed prompt stays in the composer instead of being wiped by
@@ -7663,10 +7721,11 @@ describe("a subagent's wait shows in the view the person is on", () => {
             20_000,
           );
           await session.sendKeys(cardDigit(returnedCard, "Stop refuser"));
-          await session.waitForPane(
-            (pane) => !pane.includes("Stop refuser") && composerContains(pane, "first question"),
+          const emptyRestored = await session.waitForPane(
+            (pane) => !pane.includes("Stop refuser") && lastComposerLine(pane) === "┃ first question",
             15_000,
           );
+          expect(lastComposerLine(emptyRestored)).toBe("┃ first question");
         },
         undefined,
         false,

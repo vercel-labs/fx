@@ -151,8 +151,17 @@ fn replay(lab: *Lab, index: usize) ?[]const u8 {
     return acquire(lab, index);
 }
 
+// A woken request asks the planner whether its held token is still deliverable,
+// as waitLocked does. If it is not, the request plans again, as a new request does.
 fn collect(lab: *Lab, index: usize) ?[]const u8 {
-    if (lab.requests[index].phase != .woken) return request_not_woken;
+    const request = &lab.requests[index];
+    if (request.phase != .woken) return request_not_woken;
+    const conn = &lab.conns[request_conns[index]];
+    if (command_token.deliverable(&conn.state, conn.state.cached != 0)) {
+        request.phase = .sending;
+        request.gen = conn.state.cached;
+        return null;
+    }
     return acquire(lab, index);
 }
 
