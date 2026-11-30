@@ -11656,12 +11656,19 @@ const short_plain_answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\
 
 /// Serves one loopback answer, then fetches it with `fetchWholeBodyOnOpenJob`.
 fn fetchOneLoopbackAnswer(answer: []const u8) !std.http.Client.FetchResult {
+    return fetchLoopbackAnswerAt(answer, null);
+}
+
+/// `fetchOneLoopbackAnswer`, but fetches `url_override` when set, so a test can
+/// make the fetch fail before it reaches the server.
+fn fetchLoopbackAnswerAt(answer: []const u8, url_override: ?[]const u8) !std.http.Client.FetchResult {
     const alloc = std.testing.allocator;
     var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
     var finished = false;
     errdefer if (!finished) server.abandon();
-    const url = try server.url(alloc, "/v1/models");
-    defer alloc.free(url);
+    const server_url = try server.url(alloc, "/v1/models");
+    defer alloc.free(server_url);
+    const url = url_override orelse server_url;
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     const options: std.http.Client.FetchOptions = .{
@@ -11672,10 +11679,21 @@ fn fetchOneLoopbackAnswer(answer: []const u8) !std.http.Client.FetchResult {
         .response_writer = &out.writer,
     };
     // fetchWholeBodyOnOpenJob closes its request before it returns, so `server.finish` never waits on an open client.
-    const result = fetchWholeBodyOnOpenJob(options);
+    // A fetch that fails may never have connected, so it releases the server with `abandon` instead.
+    const result = fetchWholeBodyOnOpenJob(options) catch |err| {
+        finished = true;
+        server.abandon();
+        return err;
+    };
     finished = true;
     try server.finish();
     return result;
+}
+
+test "a loopback fetch that never reaches its server releases the server" {
+    // Port 1 on loopback is closed, so the fetch fails before the server's accept returns.
+    const result = fetchLoopbackAnswerAt(short_plain_answer, "http://127.0.0.1:1/v1/models");
+    try std.testing.expectError(error.ConnectionRefused, result);
 }
 
 test "fetchWholeBodyOnOpenJob reports a plain body shorter than its Content-Length as cut off" {
