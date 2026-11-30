@@ -174,6 +174,35 @@ class DetectCiNeedTests(unittest.TestCase):
             "src/builtins/mcp.zig",
         ), libfx=False, mcp=True)
 
+    def test_mcp_rules_helpers_need_only_the_mcp_check(self) -> None:
+        self.commit_each((
+            "tests/e2e/mcp-rules-paths.ts",
+            "tests/e2e/conditional-guidance-oracle.ts",
+        ), libfx=False, mcp=True)
+
+    def test_modern_http_fixture_needs_the_mcp_and_subagent_checks(self) -> None:
+        self.commit_each((
+            "tests/e2e/fixtures/mcp-modern-http.ts",
+        ), libfx=False, mcp=True, subagent=True)
+
+    def test_native_keychain_needs_the_libfx_and_mcp_checks(self) -> None:
+        self.commit_each((
+            "src/core/hosts/native_keychain.zig",
+        ), libfx=True, mcp=True)
+
+    def test_other_host_and_mcp_fixture_files_keep_their_narrow_checks(self) -> None:
+        self.commit_each((
+            "src/core/hosts/host.zig",
+        ), libfx=True, mcp=False)
+        self.commit_each((
+            "tests/e2e/fixtures/mcp-legacy-stdio.mjs",
+        ), libfx=False, mcp=True)
+
+    def test_acp_sessions_file_needs_libfx_and_acp_but_not_mcp(self) -> None:
+        self.commit_each((
+            "src/acp/sessions.zig",
+        ), libfx=True, mcp=False, acp=True)
+
     def test_files_that_only_call_into_the_mcp_host_need_no_mcp_check(self) -> None:
         self.write("src/main.zig", "pub fn main() void {}\n")
         self.write("src/core/tooling/tool_runtime.zig", "pub fn run() void {}\n")
