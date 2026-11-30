@@ -58,6 +58,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { join, resolve } from "node:path";
 import { binary as binaryPath, targetHelpers } from "../lib/context";
 import { TLA_ROOT, outDir, runTlc, writeJson } from "../lib/tlc";
+import { readChildText } from "../../../e2e/utf8-stream";
 
 type Cmd = "login" | "login_refresh" | "refresh" | "refresh_killed" | "fresh";
 type ModelKind = "user" | "opaque" | "team" | "team_bad_id";
@@ -491,14 +492,11 @@ async function runFx(
   const child = Bun.spawn(argv, { cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
   let stdout = "";
   let stderr = "";
-  const decoder = new TextDecoder();
-  const pump = async (stream: ReadableStream<Uint8Array>, add: (text: string) => void) => {
-    for await (const chunk of stream) add(decoder.decode(chunk, { stream: true }));
-  };
-  const reading = Promise.all([
-    pump(child.stdout as ReadableStream<Uint8Array>, (t) => { stdout += t; }),
-    pump(child.stderr as ReadableStream<Uint8Array>, (t) => { stderr += t; }),
-  ]);
+  const reading = readChildText(
+    { stdout: child.stdout as ReadableStream<Uint8Array>, stderr: child.stderr as ReadableStream<Uint8Array> },
+    (t) => { stdout += t; },
+    (t) => { stderr += t; },
+  );
   const timer = setTimeout(() => child.kill("SIGKILL"), 30_000);
   try {
     if (during) await during(child, () => stdout);

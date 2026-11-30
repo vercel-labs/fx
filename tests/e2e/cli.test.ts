@@ -37,6 +37,7 @@ import {
   tokenPassCatalog,
 } from "./tmux-helpers";
 import { onlySessionId, savedSession, savedText, sessionDir } from "./saved-sessions";
+import { Utf8Stream } from "./utf8-stream";
 import {
   codexBreakdownBody,
   codexProfileBody,
@@ -935,13 +936,13 @@ describe("cli: closed terminal", () => {
     );
     const lines: string[] = [];
     const reader = proc.stdout.getReader();
-    const decoder = new TextDecoder();
+    const utf8 = new Utf8Stream();
     let buf = "";
     try {
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-        buf += decoder.decode(value, { stream: true });
+        buf += utf8.push(value);
         let nl: number;
         while ((nl = buf.indexOf("\n")) >= 0) {
           const line = buf.slice(0, nl).trim();
@@ -950,6 +951,7 @@ describe("cli: closed terminal", () => {
           else if (line) lines.push(line);
         }
       }
+      buf += utf8.end();
       if (buf.trim()) lines.push(buf.trim());
       const exitCode = await proc.exited;
       const helperErr = await new Response(proc.stderr).text();
