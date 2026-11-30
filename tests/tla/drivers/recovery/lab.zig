@@ -25,11 +25,18 @@ const max_poll_ticks: u32 = 400;
 const Op = struct {
     op: []const u8,
     @"resume": bool = false,
+    continues: bool = false,
+    budgeted: bool = false,
     name: []const u8 = "",
     kind: []const u8 = "",
+    updates_refused: bool = false,
 };
 
-const SendOut = struct { compact: bool, no_fast: bool };
+/// Budget for budgeted hosts in the lab: one wait (<= 1 s) fits, the second
+/// failure passes it (`Recovery.tla` Budget == 2).
+const lab_budget_ms: u64 = 1_500;
+
+const SendOut = struct { compact: bool, no_fast: bool, no_effort_updates: bool };
 const StatusOut = struct { kind: []const u8, need: ?[]const u8 };
 
 const PlanOut = struct {
@@ -48,6 +55,7 @@ const StateOut = struct {
     flowing: bool,
     streak: u8,
     streak_kind: ?[]const u8,
+    no_effort_updates: bool,
 };
 
 const DiskOut = struct {
@@ -129,6 +137,7 @@ fn stateOut(state: *const recovery.State) StateOut {
         .flowing = state.flowing,
         .streak = state.streak,
         .streak_kind = if (state.streak_kind) |kind| @tagName(kind) else null,
+        .no_effort_updates = state.no_effort_updates,
     };
 }
 
@@ -158,7 +167,7 @@ fn diskOut(record: recovery.Record) DiskOut {
 fn planOut(plan: recovery.Plan) PlanOut {
     return .{
         .save = plan.save != null,
-        .send = if (plan.send) |send| .{ .compact = send.compact_first, .no_fast = send.no_fast } else null,
+        .send = if (plan.send) |send| .{ .compact = send.compact_first, .no_fast = send.no_fast, .no_effort_updates = send.no_effort_updates } else null,
         .status = if (plan.status) |status| .{
             .kind = @tagName(status.kind),
             .need = if (status.need) |need| @tagName(need) else null,
@@ -187,7 +196,8 @@ fn run(lab: *Lab, op: Op, result: *Result) void {
         lab.* = .{};
     } else if (is(op.op, "start")) {
         const resume_from = if (op.@"resume") lab.disk else null;
-        result.plan = planOut(lab.step(.{ .start = .{ .resume_from = resume_from } }));
+        const budget: ?u64 = if (op.budgeted) lab_budget_ms else null;
+        result.plan = planOut(lab.step(.{ .start = .{ .resume_from = resume_from, .continues = op.continues, .retry_budget_ms = budget } }));
     } else if (is(op.op, "event")) {
         const event = eventNamed(op.name) orelse {
             result.@"error" = "unknown event";
@@ -199,7 +209,7 @@ fn run(lab: *Lab, op: Op, result: *Result) void {
             result.@"error" = "unknown failure kind";
             return;
         };
-        result.plan = planOut(lab.step(.{ .failed = .{ .kind = kind } }));
+        result.plan = planOut(lab.step(.{ .failed = .{ .kind = kind, .updates_refused = op.updates_refused } }));
     } else if (is(op.op, "wait")) {
         result.plan = planOut(lab.wait());
     } else if (is(op.op, "poll")) {

@@ -12,7 +12,9 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const js_host_auth = @import("js_host_auth.zig");
 const secret = @import("secret.zig");
 const session_presence = @import("session_presence.zig");
+const sign_in_trace = @import("sign_in_trace.zig");
 const types = @import("../shared/types.zig");
+const url_authority = @import("../shared/url_authority.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -337,7 +339,8 @@ fn observeAuthFile(alloc: Allocator, fx_dir: *std.Io.Dir) !FileObservation {
         return .unusable;
     }
 
-    const bytes = io_mod.readFileToEnd(alloc, &file, max_auth_file_bytes) catch |err| switch (err) {
+    var wiping: secret.Wiping = .init(alloc);
+    const bytes = io_mod.readFileToEnd(wiping.allocator(), &file, max_auth_file_bytes) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => {
             debug_trace.logf("auth", "session load failed source=file step=read err={s}", .{@errorName(err)});
@@ -702,6 +705,7 @@ fn selectIssuerUrl(override: ?[]const u8) ![]const u8 {
 }
 
 fn isLoopbackHttpUrl(url: []const u8, require_origin: bool) bool {
+    if (url_authority.bracketedAuthorityIsBad(url)) return false;
     const uri = std.Uri.parse(url) catch return false;
     if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") or
         uri.user != null or
@@ -769,7 +773,8 @@ fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) !?Session {
         return error.InsecureAuthFile;
     }
 
-    const bytes = io_mod.readFileToEnd(alloc, &current.file, max_auth_file_bytes) catch |err| return session_presence.storageError(auth_file_name, err);
+    var wiping: secret.Wiping = .init(alloc);
+    const bytes = io_mod.readFileToEnd(wiping.allocator(), &current.file, max_auth_file_bytes) catch |err| return session_presence.storageError(auth_file_name, err);
     defer secret.zeroAndFree(alloc, bytes);
     return try parseStoredSession(alloc, bytes);
 }
@@ -920,15 +925,26 @@ fn lockMutationWithBackend(
     var fx_dir = open_fx_dir;
     errdefer fx_dir.close();
 
+    const started = io_mod.awakeMilliTimestamp();
     const taken = leased_lock.acquire(
         &fx_dir,
         mutation_lock_file_name,
-        io_mod.awakeMilliTimestamp(),
+        started,
         wait_ms,
         ops,
         "auth",
         "fx login",
-    ) catch |err| return session_presence.storageError(auth_file_name, err);
+    ) catch |err| {
+        // A lock fx only tries (`wait_ms` 0) is not a wait, and its busy
+        // answer is expected.
+        if (wait_ms > 0) sign_in_trace.record(.lock_wait, true, "outcome={s} waited_ms={d} limit_ms={d}", .{
+            if (err == error.LockBusy) "given_up" else @errorName(err),
+            io_mod.awakeMilliTimestamp() - started,
+            wait_ms,
+        });
+        return session_presence.storageError(auth_file_name, err);
+    };
+    if (wait_ms > 0) sign_in_trace.record(.lock_wait, false, "outcome=taken waited_ms={d}", .{taken.stamp_ms - started});
     var lock = taken.lock;
     errdefer lock.release();
 
@@ -974,7 +990,8 @@ fn deleteAuthFile(fx_dir: *std.Io.Dir, ops: io_mod.DurableOps) !DeleteOutcome {
 }
 
 pub fn parse(alloc: Allocator, bytes: []const u8) !Session {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = try std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidAuthSession;
     const object = parsed.value.object;
@@ -1148,7 +1165,8 @@ test "a kept team file reads as valid team names or is refused on fuzzed bytes" 
 }
 
 pub fn stringify(alloc: Allocator, session: Session) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(alloc);
+    var wiping: secret.Wiping = .init(alloc);
+    var out: std.Io.Writer.Allocating = .init(wiping.allocator());
     errdefer out.deinit();
     const writer = &out.writer;
     try writer.writeAll("{\"version\":1");
@@ -1896,6 +1914,53 @@ test "OAuth session mutation lock serializes independent handles" {
     );
 }
 
+test "the fx login lock records each wait it makes, and none for a lock it only tries" {
+    sign_in_trace.reset();
+    defer sign_in_trace.reset();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // A lock fx only tries (wait 0) is no wait: taken or busy, it records nothing.
+    var held = try lockMutationWithOps(.{ .dir = try tmp.dir.openDir(std.testing.io, ".", .{ .iterate = true }) }, 0, .{});
+    try std.testing.expectError(
+        error.LockBusy,
+        lockMutationWithOps(.{ .dir = try tmp.dir.openDir(std.testing.io, ".", .{ .iterate = true }) }, 0, .{}),
+    );
+    var events: [sign_in_trace.ring_capacity]sign_in_trace.Event = undefined;
+    try std.testing.expectEqual(@as(usize, 0), sign_in_trace.snapshot(&events));
+
+    // A wait that runs out while another holds the lock gives up.
+    try std.testing.expectError(
+        error.LockBusy,
+        lockMutationWithOps(.{ .dir = try tmp.dir.openDir(std.testing.io, ".", .{ .iterate = true }) }, 50, .{}),
+    );
+    held.deinit();
+
+    // A free lock is taken; any other lock error is recorded by name.
+    var taken = try lockMutationWithOps(.{ .dir = try tmp.dir.openDir(std.testing.io, ".", .{ .iterate = true }) }, 50, .{});
+    taken.deinit();
+    const Denied = struct {
+        fn tryLock(_: ?*anyopaque, _: std.Io.File) anyerror!bool {
+            return error.AccessDenied;
+        }
+    };
+    // The caller sees a storage failure; the record keeps the lock's own error.
+    try std.testing.expectError(
+        error.CredentialStorageUnavailable,
+        lockMutationWithOps(.{ .dir = try tmp.dir.openDir(std.testing.io, ".", .{ .iterate = true }) }, 50, .{ .try_lock = Denied.tryLock }),
+    );
+
+    try std.testing.expectEqual(@as(usize, 3), sign_in_trace.snapshot(&events));
+    try std.testing.expect(events[0].failed);
+    try std.testing.expect(std.mem.startsWith(u8, events[0].detail(), "outcome=given_up waited_ms="));
+    try std.testing.expect(std.mem.endsWith(u8, events[0].detail(), " limit_ms=50"));
+    try std.testing.expect(!events[1].failed);
+    try std.testing.expect(std.mem.startsWith(u8, events[1].detail(), "outcome=taken waited_ms="));
+    try std.testing.expect(events[2].failed);
+    try std.testing.expect(std.mem.startsWith(u8, events[2].detail(), "outcome=AccessDenied waited_ms="));
+    for (events[0..3]) |*event| try std.testing.expectEqualStrings("lock_wait", event.name());
+}
+
 test "oauth E2E issuer override accepts loopback HTTP only" {
     try std.testing.expectEqualStrings(
         "http://127.0.0.1:43123",
@@ -1921,4 +1986,86 @@ test "oauth E2E issuer override accepts loopback HTTP only" {
         error.InvalidE2EOAuthEndpoint,
         validateE2EEndpoint("http://127.0.0.1:43123", "https://example.com/oauth/token"),
     );
+}
+
+test "oauth E2E issuer override refuses a bracketed host with text after it" {
+    try std.testing.expectEqualStrings("http://[::1]:43123", try selectIssuerUrl("http://[::1]:43123"));
+    for ([_][]const u8{ "http://[::1]evil.test:43123", "http://[::1]x:43123", "http://[]:43123" }) |url| {
+        try std.testing.expectError(error.InvalidE2EOAuthIssuer, selectIssuerUrl(url));
+    }
+    try validateE2EEndpoint("http://127.0.0.1:43123", "http://[::1]:43123/oauth/token");
+    try std.testing.expectError(
+        error.InvalidE2EOAuthEndpoint,
+        validateE2EEndpoint("http://127.0.0.1:43123", "http://[::1]evil.test:43123/oauth/token"),
+    );
+}
+
+test "saving and loading an auth session gives back no block that still holds its tokens" {
+    // A short token, and one long enough to outgrow a buffer that grows.
+    var long: [1200]u8 = @splat('x');
+    @memcpy(long[0.."SECRET_MARK".len], "SECRET_MARK");
+    for ([_][]const u8{ "SECRET_MARK", &long }) |token| {
+        const session: Session = .{
+            .issuer = @constCast(issuer),
+            .client_id = @constCast("cl_test"),
+            .access_token = @constCast(token),
+            .refresh_token = @constCast(token),
+            .expires_at_ms = 1234,
+            .scope = @constCast("openid offline_access"),
+            .token_type = @constCast("Bearer"),
+        };
+        {
+            var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+            const alloc = scan.allocator();
+            const text = try stringify(alloc, session);
+            var loaded = try parse(alloc, text);
+            secret.zeroAndFree(alloc, text);
+            loaded.deinit(alloc);
+            try scan.expectWiped();
+        }
+        {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const text = try stringify(std.testing.allocator, session);
+            defer secret.zeroAndFree(std.testing.allocator, text);
+            try writeTestAuthFile(tmp.dir, text);
+            var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+            const alloc = scan.allocator();
+            var observation = try observeAuthFile(alloc, &tmp.dir);
+            try std.testing.expect(observation == .valid);
+            observation.deinit(alloc);
+            try scan.expectWiped();
+        }
+    }
+}
+
+test "a saved auth session that fails midway gives back no block that still holds its tokens" {
+    var long: [1200]u8 = @splat('x');
+    @memcpy(long[0.."SECRET_MARK".len], "SECRET_MARK");
+    const session: Session = .{
+        .issuer = @constCast(issuer),
+        .client_id = @constCast("cl_test"),
+        .access_token = &long,
+        .refresh_token = &long,
+        .expires_at_ms = 1234,
+        .scope = @constCast("openid offline_access"),
+        .token_type = @constCast("Bearer"),
+    };
+    // Fail each allocation in turn, until one run needs no failed allocation.
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var failing = std.testing.FailingAllocator.init(scan.allocator(), .{ .fail_index = fail_index });
+        const alloc = failing.allocator();
+        const text = stringify(alloc, session) catch |err| {
+            // The writer reports a failed allocation as a failed write.
+            if (err != error.OutOfMemory and err != error.WriteFailed) return err;
+            try std.testing.expectEqual(@as(usize, 0), scan.holding);
+            continue;
+        };
+        secret.zeroAndFree(alloc, text);
+        try scan.expectWiped();
+        break;
+    }
+    try std.testing.expect(fail_index > 1);
 }

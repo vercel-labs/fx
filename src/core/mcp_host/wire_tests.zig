@@ -6,6 +6,8 @@ const std = @import("std");
 const mcp = @import("../../mcp/mcp.zig");
 
 const wire = mcp.wire;
+const core_mrtr = @import("../mcp/mrtr.zig");
+const url_authority = @import("../shared/url_authority.zig");
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
@@ -15,10 +17,230 @@ test "MCP wire decoding returns only whole JSON values from valid input" {
     });
 }
 
+test "a URL the elicitation rule shows is one the old engine rule showed" {
+    try testing.fuzz({}, fuzzElicitationUrl, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "https://example.test/x",
+            "http://localhost:1/x",
+            "http://[::1]/x",
+            "http://%6cocalhost/x",
+            "https://[::1]\xc2\xa0",
+        }) ++ @import("fuzz_corpus").mcp_elicitation_url.*),
+    });
+}
+
+test "every saved input of the elicitation URL target starts with the length of the URL it holds" {
+    // The target's first read is a 4-byte little-endian length and then that many bytes (`sliceWeightedBytes`), so a plain URL
+    // replays as other bytes and checks nothing.
+    for (@import("fuzz_corpus").mcp_elicitation_url) |input| {
+        testing.expect(input.len >= 4 and std.mem.readInt(u32, input[0..4], .little) <= input.len - 4) catch |err| {
+            std.debug.print("saved input {s}\n", .{input});
+            return err;
+        };
+    }
+}
+
+const url_schemes = [_][]const u8{ "https", "HTTPS", "http", "HTTP", "ftp" };
+const url_hosts = [_][]const u8{
+    "example.test", "localhost",    "LocalHost",           "127.0.0.1",     "127.0.0.2",     "[::1]",
+    "[::2]",        "a.localhost",  "%6cocalhost",         "%6C%6F%63%61",  "127.0.0.%31",   "%5b::1%5d",
+    "[::1%25x]",    "localhost%2e", "[::1]x",              "[::1]\xc2\xa0", "ex ample.test", "\xc3\xa9.test",
+    "[]",           "[]:]",         "[::1]:foo]",          "[::1]:80]",     "[::1]:",        "[::1]:65536",
+    "[::1]]",       "[::1]::1]",    "[::1]evil.test:8080",
+};
+/// What an IPv6 literal is built from: its inside, what follows the first `]`, and so the empty `[]`, a second `]`, a
+/// port that is empty, too big or not digits, and junk after a port.
+const url_bracket_insides = [_][]const u8{ "", "::1", "::2", "fe80::1", "a", "[::1]" };
+const url_bracket_afters = [_][]const u8{
+    "", "]", "x", ":", ":80", ":0", ":65536", ":foo", ":+80", ":8_0", ":\xd9\xa8", ":]", ":80]", ":foo]", "]:80", ":80:80", "\xc2\xa0",
+};
+const url_tails = [_][]const u8{ "", "/x", ":8080/x", " ", "\xc2\xa0", "\\x", "?q", "#f", "/\xc3\xa9", "@evil.test/x", "x" };
+
+/// The engine used to show a URL question only when `discovery.parseUrl` read the URL and `secureOrLoopback` held. The
+/// rule it shares with core now (`mcp.elicitation_url.classify`) may show fewer URLs and must never show another one.
+/// Bytes given are the URL as written. With none, it is built from a scheme, a host and a tail that fuzzed bytes
+/// almost never spell: percent-encoded hosts, an IPv6 literal with junk after it or none inside it, and bytes outside
+/// printable ASCII.
+fn fuzzElicitationUrl(_: void, smith: *testing.Smith) !void {
+    var buffer: [512]u8 = undefined;
+    const given = buffer[0..smith.sliceWeightedBytes(&buffer, &.{
+        .rangeAtMost(u8, 0x21, 0x7e, 8),
+        .rangeAtMost(u8, 0x00, 0xff, 2),
+        .value(u8, '%', 6),
+        .value(u8, ':', 5),
+        .value(u8, '/', 5),
+        .value(u8, '[', 3),
+        .value(u8, ']', 3),
+        .value(u8, '@', 2),
+        .value(u8, '\\', 2),
+    })];
+    var built: [128]u8 = undefined;
+    const url = if (given.len > 0) given else if (smith.valueRangeAtMost(u8, 0, 1) == 0) try std.mem.print(&built, "{s}://{s}{s}", .{
+        url_schemes[smith.valueRangeAtMost(u8, 0, url_schemes.len - 1)],
+        url_hosts[smith.valueRangeAtMost(u8, 0, url_hosts.len - 1)],
+        url_tails[smith.valueRangeAtMost(u8, 0, url_tails.len - 1)],
+    }) else try std.mem.print(&built, "{s}://[{s}]{s}{s}", .{
+        url_schemes[smith.valueRangeAtMost(u8, 0, url_schemes.len - 1)],
+        url_bracket_insides[smith.valueRangeAtMost(u8, 0, url_bracket_insides.len - 1)],
+        url_bracket_afters[smith.valueRangeAtMost(u8, 0, url_bracket_afters.len - 1)],
+        url_tails[smith.valueRangeAtMost(u8, 0, url_tails.len - 1)],
+    });
+    // The engine's rule for a bracketed authority and core's are one rule.
+    try testing.expectEqual(mcp.elicitation_url.bracketedAuthorityIsBad(url), url_authority.bracketedAuthorityIsBad(url));
+    if (mcp.elicitation_url.classify(url) != .ok) return;
+    try testing.expect(mcp.auth.discovery.parseUrl(url) != null);
+    try testing.expect(mcp.auth.discovery.secureOrLoopback(url));
+}
+
+test "the engine's bracketed-authority rule and the one core and the gateway share answer alike on every form" {
+    for (url_authority.bad_forms ++ url_authority.good_forms) |url| {
+        testing.expectEqual(mcp.elicitation_url.bracketedAuthorityIsBad(url), url_authority.bracketedAuthorityIsBad(url)) catch |err| {
+            std.debug.print("url {s}\n", .{url});
+            return err;
+        };
+    }
+    // Every scheme, bracket content and tail the fuzz target builds.
+    for (url_schemes) |scheme| for (url_hosts) |host| for (url_tails) |tail| {
+        var built: [128]u8 = undefined;
+        const url = try std.mem.print(&built, "{s}://{s}{s}", .{ scheme, host, tail });
+        try testing.expectEqual(mcp.elicitation_url.bracketedAuthorityIsBad(url), url_authority.bracketedAuthorityIsBad(url));
+    };
+    for (url_schemes) |scheme| for (url_bracket_insides) |inside| for (url_bracket_afters) |after| for (url_tails) |tail| {
+        var built: [128]u8 = undefined;
+        const url = try std.mem.print(&built, "{s}://[{s}]{s}{s}", .{ scheme, inside, after, tail });
+        try testing.expectEqual(mcp.elicitation_url.bracketedAuthorityIsBad(url), url_authority.bracketedAuthorityIsBad(url));
+    };
+}
+
 test "the engine reads an object's field names as std.json decodes them" {
     try testing.fuzz({}, fuzzMemberNames, .{
         .corpus = &(.{""} ++ @import("fuzz_corpus").mcp_object_fields.*),
     });
+}
+
+test "a round the engine read gets the answer the text form gets, with its keys and state as written" {
+    try testing.fuzz({}, fuzzInputRound, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "{\"inputRequests\":{\"a\":{\"method\":\"roots/list\"}}}",
+            "{\"inputRequests\":{\"a\":{\"method\":\"elicitation/create\",\"params\":{\"message\":\"m\",\"requestedSchema\":{\"type\":\"object\",\"properties\":{}}}},\"b\\u0062\":{\"method\":\"sampling/createMessage\"}},\"requestState\":\"s\\n\\ud83d\\ude00\"}",
+            "{\"inputRequests\":{\"a\":{\"method\":\"elicitation/create\",\"params\":{\"x\":{\"a\":0,\"a\":1}}}}}",
+        }) ++ @import("fuzz_corpus").mcp_input_round.*),
+    });
+}
+
+/// More than the round's own limit (128 KiB) and a key, so a saved input at that edge fits.
+const max_fuzz_round_bytes = 144 * 1024;
+
+/// The engine reads a round into slices of its bytes. Core's reader of those slices must refuse or accept as the
+/// tree path does for the same round written as `{key:request,...}`, with the same reason, and an accepted round
+/// keeps each key as the engine's slice, and the state is the engine's slice too.
+fn fuzzInputRound(_: void, smith: *testing.Smith) !void {
+    var buffer: [max_fuzz_round_bytes]u8 = undefined;
+    var generated: std.ArrayList(u8) = .empty;
+    defer generated.deinit(testing.allocator);
+    const given = buffer[0..smith.slice(&buffer)];
+    // Bytes given are the round as written. With none, the round is built around one member at a bound, so a search
+    // reaches the limits that fuzzed bytes almost never spell.
+    const bytes = if (given.len > 0) given else try generateRound(smith, &generated);
+    var round: mcp.mrtr.Round = undefined;
+    mcp.mrtr.parse(bytes, &round) catch return;
+    if (round.state) |state| {
+        try expectWithin(bytes, state);
+        try testing.expect(state.len >= 2 and state[0] == '"' and state[state.len - 1] == '"');
+    }
+    // The question UI is never asked about a round with no request.
+    if (round.count == 0) return;
+
+    var raw: [mcp.mrtr.max_requests]core_mrtr.RawRequest = undefined;
+    var text: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer text.deinit();
+    try text.writer.writeByte('{');
+    for (round.slice(), raw[0..round.count], 0..) |request, *out, index| {
+        try expectWithin(bytes, request.key);
+        try expectWithin(bytes, request.raw);
+        out.* = .{
+            .key = request.key,
+            .kind = switch (request.kind) {
+                .elicitation => .elicitation,
+                .sampling => .sampling,
+                .roots => .roots,
+            },
+            .raw = request.raw,
+            .params = request.params,
+        };
+        if (index > 0) try text.writer.writeByte(',');
+        try text.writer.print("{s}:{s}", .{ request.key, request.raw });
+    }
+    try text.writer.writeByte('}');
+
+    const alloc = testing.allocator;
+    const via_text = core_mrtr.parseRequestJsonForWire(alloc, text.written(), .modern_mcp, .{});
+    const text_answer = if (via_text) |requests| blk: {
+        freeInputRequests(alloc, requests);
+        break :blk "ok";
+    } else |err| @errorName(err);
+    const via_slices = core_mrtr.readRequests(alloc, raw[0..round.count], "", .modern_mcp, .{});
+    if (via_slices) |requests| {
+        defer freeInputRequests(alloc, requests);
+        try testing.expectEqualStrings(text_answer, "ok");
+        try testing.expectEqual(@as(usize, round.count), requests.len);
+        for (requests, round.slice()) |kept, read| try testing.expectEqualStrings(read.key, kept.key);
+    } else |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => try testing.expectEqualStrings(text_answer, @errorName(err)),
+    }
+}
+
+const round_head = "{\"inputRequests\":{\"a\":{\"method\":\"elicitation/create\",\"params\":{\"message\":\"Continue?\",\"requestedSchema\":{\"type\":\"object\",\"properties\":{}}";
+const fuzz_string_bound = 64 * 1024;
+
+/// One request whose params hold a member of a kind and a size that straddles the limit for it: nesting depth, the
+/// bytes of a string decoded from escapes, items, members, or the bytes of a name.
+fn generateRound(smith: *testing.Smith, out: *std.ArrayList(u8)) ![]const u8 {
+    const alloc = testing.allocator;
+    try out.appendSlice(alloc, round_head);
+    switch (smith.valueRangeAtMost(u8, 0, 4)) {
+        0 => {
+            const depth = smith.valueRangeAtMost(u8, 0, 40);
+            try out.appendSlice(alloc, ",\"x\":");
+            try out.appendNTimes(alloc, '[', depth);
+            try out.append(alloc, '0');
+            try out.appendNTimes(alloc, ']', depth);
+        },
+        1 => {
+            try out.appendSlice(alloc, ",\"x\":\"");
+            try out.appendNTimes(alloc, 's', fuzz_string_bound - 2000);
+            for (0..smith.valueRangeAtMost(u16, 995, 1005)) |_| try out.appendSlice(alloc, "\\u00e9");
+            try out.append(alloc, '"');
+        },
+        2 => {
+            try out.appendSlice(alloc, ",\"x\":[0");
+            for (1..smith.valueRangeAtMost(u16, 250, 262)) |_| try out.appendSlice(alloc, ",0");
+            try out.append(alloc, ']');
+        },
+        3 => {
+            try out.appendSlice(alloc, ",\"x\":{\"k0\":0");
+            for (1..smith.valueRangeAtMost(u16, 250, 262)) |index| try out.print(alloc, ",\"k{d}\":0", .{index});
+            try out.append(alloc, '}');
+        },
+        else => {
+            try out.appendSlice(alloc, ",\"x\":{\"");
+            try out.appendNTimes(alloc, 'k', smith.valueRangeAtMost(u16, 250, 262));
+            try out.appendSlice(alloc, "\":0}");
+        },
+    }
+    try out.appendSlice(alloc, "}}}}");
+    return out.items;
+}
+
+fn freeInputRequests(alloc: Allocator, requests: []core_mrtr.InputRequest) void {
+    for (requests) |*request| request.deinit(alloc);
+    alloc.free(requests);
+}
+
+fn expectWithin(outer: []const u8, inner: []const u8) !void {
+    const start = @intFromPtr(inner.ptr);
+    try testing.expect(start >= @intFromPtr(outer.ptr) and start + inner.len <= @intFromPtr(outer.ptr) + outer.len);
 }
 
 const fuzz_keys = [_][]const u8{

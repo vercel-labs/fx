@@ -11,8 +11,10 @@ cd "$repo_root"
 
 folder="src/core/compactor"
 
+# src/unit_test_files.zig imports every file with tests for the unit test
+# shards; it is a generated, test-only list, not a dependency.
 reaching_in="$({
-  git grep -n -E '@import\("[^"]*compactor/[a-z_]+\.zig"\)' -- src ":(exclude)$folder" || true
+  git grep -n -E '@import\("[^"]*compactor/[a-z_]+\.zig"\)' -- src ":(exclude)$folder" ":(exclude)src/unit_test_files.zig" || true
 } | grep -v 'compactor/compactor\.zig")' || true)"
 if [[ -n "$reaching_in" ]]; then
   printf 'Only %s/compactor.zig may be imported from outside the compactor:\n%s\n' "$folder" "$reaching_in" >&2

@@ -34,9 +34,33 @@ pub const Projection = struct {
     /// The project config file, as shown. The profile file is named by
     /// `profile_paths.displayText`.
     project_file: []const u8 = ".mcp.json",
+    /// The phase of fx's animation, which blinks the working marker of a
+    /// server that loads.
+    marker_phase: i16 = 0,
 
     pub fn active(p: Projection) bool {
         return p.state.active;
+    }
+
+    /// Whether the menu shows a server that loads, so its marker needs
+    /// frames: on the list, any server the filter keeps, even one scrolled
+    /// out of the window; on a server's screen, that server until its tools
+    /// are in.
+    pub fn showsLoading(p: Projection) bool {
+        if (!p.active()) return false;
+        switch (p.state.screen) {
+            .list => {
+                var buf: [256]menu.Row = undefined;
+                for (menu.viewOf(&p.state, p.rows, p.filter, p.tools, &buf).rows) |r| {
+                    if (loads(r)) return true;
+                }
+                return false;
+            },
+            .server => {},
+            .confirm => if (!asksInPlace(p)) return false,
+        }
+        const r = p.openRow() orelse return false;
+        return loads(r) or menu.toolsFor(r, p.tools) == .loading;
     }
 
     /// The open server, found by name among all servers.
@@ -72,8 +96,12 @@ pub const Projection = struct {
         return (url.len + w - 1) / w;
     }
 
-    fn fileOf(p: Projection, r: menu.Row) []const u8 {
-        return if (r.status.source == .workspace) p.project_file else profile_paths.displayText("~/.fx/mcp.json");
+    fn fileOf(p: Projection, r: menu.Row, buf: *[128]u8) []const u8 {
+        return switch (r.status.source) {
+            .workspace => p.project_file,
+            .profile, .acp => profile_paths.displayText("~/.fx/mcp.json"),
+            .mod => std.mem.print(buf, "mod {s}", .{r.status.mod_name orelse "unknown"}) catch "mod",
+        };
     }
 };
 
@@ -224,9 +252,9 @@ fn listRow(alloc: Allocator, arena: Allocator, p: Projection, index: u16, width:
             return title(alloc, "Needs attention", try arena.print("{d}", .{rows.len - first}), width);
         }
         const i = if (line > first) line - heading else line;
-        return serverListRow(alloc, arena, rows[i], i == selected, width, try statusWidth(arena, rows, width));
+        return serverListRow(alloc, arena, rows[i], i == selected, width, try statusWidth(arena, rows, width), p.marker_phase);
     }
-    return serverListRow(alloc, arena, rows[line], line == selected, width, try statusWidth(arena, rows, width));
+    return serverListRow(alloc, arena, rows[line], line == selected, width, try statusWidth(arena, rows, width), p.marker_phase);
 }
 
 /// The width of a row's name column.
@@ -240,22 +268,30 @@ fn statusStart(width: u16) usize {
 }
 
 /// The width of the status column. It is 22, wide enough for every status but a refused tool list, whose words
-/// are longer: a view with such a row widens the column, for every row, to the longest of those, as far as the
-/// source column after it still fits. Under 64 columns there is no source column, and the status takes the rest.
+/// are longer: a view with such a row widens the column, for every row, to the longest of those, with the loading
+/// marker before them, as far as the source column after it still fits. Under 64 columns there is no source column,
+/// and the status takes the rest.
 fn statusWidth(arena: Allocator, rows: []const menu.Row, width: u16) !usize {
     const start = statusStart(width);
     if (width < 64) return @as(usize, width) -| start;
     var want: usize = 22;
     for (rows) |r| {
         if (r.status.tools_error == null) continue;
-        want = @max(want, (try verbs.statusText(arena, runState(r.status))).len);
+        const marker_width = if (loads(r)) row_text.loading_marker_width else 0;
+        want = @max(want, marker_width + (try verbs.runStatusText(arena, r.status)).len);
     }
     // The source column keeps its 7 columns and the 2 before them.
     const room = @as(usize, width) -| start -| (2 + 7);
     return @min(want, @max(room, 22));
 }
 
-fn serverListRow(alloc: Allocator, arena: Allocator, r: menu.Row, selected: bool, width: u16, status_width: usize) !Row {
+/// A server on its way to ready, to its first tools, or to a login: its status
+/// shows fx's working marker.
+fn loads(r: menu.Row) bool {
+    return r.status.signing_in or r.status.tools_pending or r.status.state == .connecting or r.status.state == .retrying;
+}
+
+fn serverListRow(alloc: Allocator, arena: Allocator, r: menu.Row, selected: bool, width: u16, status_width: usize, marker_phase: i16) !Row {
     const show_source = width >= 64;
     const name_width = nameWidth(width);
     const status_col = statusStart(width);
@@ -268,40 +304,67 @@ fn serverListRow(alloc: Allocator, arena: Allocator, r: menu.Row, selected: bool
     try row_text.appendTerminalSafeSingleLine(alloc, &row, r.status.name, name_width);
     try row.appendSlice(alloc, ui_render.reset_style);
     try row_text.appendSpacesToColumn(alloc, &row, status_col);
+    const marker_width = if (loads(r)) try row_text.appendLoadingMarker(alloc, &row, marker_phase, status_width) else 0;
+    const text_width = status_width - marker_width;
     const needs_you = r.status.needs_login or switch (r.status.state) {
         .failed, .retrying, .waiting_for_approval, .missing_env, .invalid_env => true,
         else => false,
     };
     // What needs the user stays bright so it stands out among dim rows.
     try row.appendSlice(alloc, if (needs_you) ui_render.hint_style else ui_render.dim_style);
-    // A refused tool list says so whole where the row has room, and in its short words where it has not, so the
-    // cut never takes the word that says it.
-    const text = try verbs.statusText(arena, runState(r.status));
-    const shown = if (r.status.tools_error != null and text.len > status_width) verbs.refusedShort(r.status) else text;
-    try row_text.appendTerminalSafeSingleLine(alloc, &row, shown, status_width);
+    // A refused tool list says so whole where the row has room, and in fewer words where it has not. From 27 columns
+    // the shortest still fits whole. Under that the row is cut like any other, and may lose the word that says it.
+    const shown = try verbs.statusThatFits(arena, r.status, text_width);
+    try row_text.appendTerminalSafeSingleLine(alloc, &row, shown, text_width);
     try row.appendSlice(alloc, ui_render.reset_style);
     if (show_source) {
         try row_text.appendSpacesToColumn(alloc, &row, source_col);
         try row.appendSlice(alloc, ui_render.dim_style);
-        try row.appendSlice(alloc, if (r.status.source == .workspace) "project" else "profile");
+        switch (r.status.source) {
+            .workspace => try row.appendSlice(alloc, "project"),
+            .profile, .acp => try row.appendSlice(alloc, "profile"),
+            .mod => {
+                const label = try arena.print("mod {s}", .{r.status.mod_name orelse "unknown"});
+                const room = @as(usize, width) -| display_width.visibleWidthIgnoringAnsi(row.items);
+                try row_text.appendTerminalSafeSingleLine(alloc, &row, label, @min(room, 28));
+            },
+        }
         try row.appendSlice(alloc, ui_render.reset_style);
     }
     return row;
-}
-
-/// The status without its saved login: the menu says how a server runs, and
-/// its screen puts the login beside that.
-fn runState(s: anytype) @TypeOf(s) {
-    var out = s;
-    out.signed_in = false;
-    return out;
 }
 
 /// The status fact on a server's screen. Its tool count is beside its
 /// tools' heading and its login is in its choices, so neither repeats here.
 fn statusFact(arena: Allocator, s: menu.Row) ![]const u8 {
     if (s.status.state == .ready and !s.status.needs_login and s.status.tools_error == null) return "ready";
-    return verbs.statusText(arena, runState(s.status));
+    return verbs.runStatusText(arena, s.status);
+}
+
+/// The status fact, behind fx's working marker while the server loads.
+fn statusFactRow(alloc: Allocator, status: []const u8, server_loads: bool, marker_phase: i16, width: u16) !Row {
+    if (!server_loads) return row_text.composeFactRow(alloc, "status", status, width, fact_col, "");
+    var row = try row_text.composeFactRow(alloc, "status", "", width, fact_col, "");
+    errdefer row.deinit(alloc);
+    const room = @as(usize, width) -| fact_col;
+    const marker_width = try row_text.appendLoadingMarker(alloc, &row, marker_phase, room);
+    try row_text.appendTerminalSafeSingleLine(alloc, &row, status, room - marker_width);
+    return row;
+}
+
+/// A dim line of the screen that waits, such as `Loading tools…`, behind fx's
+/// working marker.
+fn loadingTextRow(alloc: Allocator, text: []const u8, marker_phase: i16, width: u16) !Row {
+    var row: Row = .empty;
+    errdefer row.deinit(alloc);
+    const indent = @min(2, @as(usize, width));
+    try row.appendNTimes(alloc, ' ', indent);
+    const room = @as(usize, width) - indent;
+    const marker_width = try row_text.appendLoadingMarker(alloc, &row, marker_phase, room);
+    try row.appendSlice(alloc, ui_render.dim_style);
+    try row_text.appendTerminalSafeSingleLine(alloc, &row, text, room - marker_width);
+    try row.appendSlice(alloc, ui_render.reset_style);
+    return row;
 }
 
 /// Line `line` of a server's screen below its title.
@@ -309,11 +372,22 @@ fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, r: menu.Row, l:
     if (line < l.lead) {
         const facts = l.lead - 1;
         if (line >= facts) return .empty;
-        const protocol_lines: usize = @intFromBool(r.status.version != null);
         if (line == 0) return row_text.composeFactRow(alloc, if (r.status.transport == .stdio) "runs" else @tagName(r.status.transport), r.target orelse "", width, fact_col, "");
-        if (line == 1) return row_text.composeFactRow(alloc, "file", p.fileOf(r), width, fact_col, "");
-        if (line == 2) return row_text.composeFactRow(alloc, "status", try statusFact(arena, r), width, fact_col, "");
-        if (line == 3 and protocol_lines == 1) return row_text.composeFactRow(alloc, "protocol", r.status.version.?, width, fact_col, "");
+        if (line == 1) {
+            var file_buf: [128]u8 = undefined;
+            return row_text.composeFactRow(alloc, "file", p.fileOf(r, &file_buf), width, fact_col, "");
+        }
+        if (line == 2) return statusFactRow(alloc, try statusFact(arena, r), loads(r), p.marker_phase, width);
+        // Then the facts a server has only sometimes, in the order `fx mcp show` prints them: the tools fx left out, its
+        // protocol, its error.
+        var later = line - 3;
+        if (try verbs.droppedText(arena, r.status)) |left_out| {
+            if (later == 0) return row_text.composeFactRow(alloc, "left out", left_out, width, fact_col, "");
+            later -= 1;
+        }
+        if (r.status.version) |version| {
+            if (later == 0) return row_text.composeFactRow(alloc, "protocol", version, width, fact_col, "");
+        }
         return row_text.composeFactRow(alloc, "error", r.status.last_error orelse "", width, fact_col, ui_render.hint_style);
     }
     var buf: [menu.max_choices]menu.Choice = undefined;
@@ -383,10 +457,10 @@ fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, r: menu.Row, l:
     }
     // From Log in until the address comes, the requests before it can take seconds.
     if (after == 1 and r.status.signing_in and menu.toolsFor(r, p.tools) != .ready)
-        return row_text.composeTextRow(alloc, "Signing in…", width, ui_render.dim_style, 2);
+        return loadingTextRow(alloc, "Signing in…", p.marker_phase, width);
     if (after == 1) {
         const heading: []const u8 = switch (menu.toolsFor(r, p.tools)) {
-            .loading => "Loading tools…",
+            .loading => return loadingTextRow(alloc, "Loading tools…", p.marker_phase, width),
             .needs_login => "Its tools show here once you log in.",
             .needs_approval => "Its tools show here once you approve it.",
             .failed => |reason| try arena.print("Its tools couldn't load: {s}", .{reason}),
@@ -475,8 +549,9 @@ fn confirmLines(p: Projection, r: menu.Row, width: u16, out: *Confirm) []const C
     out.lines[n] = .{ .text = "", .style = .detail };
     n += 1;
     const name = r.status.name;
+    var file_buf: [128]u8 = undefined;
     const q = switch (c) {
-        .remove => std.mem.print(&out.question, "Remove {s} from {s}?", .{ name, p.fileOf(r) }),
+        .remove => std.mem.print(&out.question, "Remove {s} from {s}?", .{ name, p.fileOf(r, &file_buf) }),
         .approve => std.mem.print(&out.question, "Approve {s} for this project? It {s}:", .{ name, if (r.status.transport == .stdio) "runs" else "connects to" }),
         .reject => std.mem.print(&out.question, "Reject {s}? fx won't start it in this project.", .{name}),
         .login, .logout => std.mem.print(&out.question, "{s} {s}?", .{ c.label(), name }),
@@ -555,11 +630,12 @@ fn serverHints(p: Projection) []const []const u8 {
 /// safe, so a name of any bytes stays inert.
 fn question(arena: Allocator, p: Projection, r: menu.Row, c: menu.Choice) ![]const u8 {
     const name = r.status.name;
+    var file_buf: [128]u8 = undefined;
     return switch (c) {
         .remove => if (r.status.signed_in)
-            arena.print("Remove {s} and its login from {s}?", .{ name, p.fileOf(r) })
+            arena.print("Remove {s} and its login from {s}?", .{ name, p.fileOf(r, &file_buf) })
         else
-            arena.print("Remove {s} from {s}?", .{ name, p.fileOf(r) }),
+            arena.print("Remove {s} from {s}?", .{ name, p.fileOf(r, &file_buf) }),
         else => arena.print("Reject {s}? fx won't start it in this project.", .{name}),
     };
 }
@@ -708,6 +784,26 @@ test "the list says how a server runs; its login shows on its screen" {
     try testing.expectEqualStrings("ready, tool list refused", try statusFact(arena.allocator(), .{ .status = ready }));
 }
 
+test "the list and the screen of a server say its status in the words of verbs.runStatusText, for every state" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    for ([_]host_runtime.State{ .idle, .connecting, .ready, .retrying, .failed }) |state| {
+        for ([_]bool{ false, true }) |held| {
+            var s = testStatus("any", state);
+            s.signed_in = held;
+            const row: menu.Row = .{ .status = s };
+            const want = try verbs.runStatusText(arena.allocator(), s);
+            const rows = [_]menu.Row{row};
+            var p: Projection = .{ .rows = &rows };
+            menu.open(&p.state);
+            const shown = try render(p, 88);
+            defer testing.allocator.free(shown);
+            try testing.expect(std.mem.find(u8, shown, want) != null);
+            if (state != .ready) try testing.expectEqualStrings(want, try statusFact(arena.allocator(), row));
+        }
+    }
+}
+
 test "a refused tool list shows whole in the list where the row has room, and in short words where it has not" {
     var none = testStatus("none", .ready);
     none.tools_error = "a field is written twice";
@@ -758,6 +854,74 @@ test "a refused tool list shows whole in the list where the row has room, and in
     , unchanged);
 }
 
+/// The line of the list that is the row of server `name`.
+fn rowOfServer(text: []const u8, name: []const u8) ?[]const u8 {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        const bare = std.mem.trimStart(u8, std.mem.trimStart(u8, line, "\u{203a} "), " ");
+        if (std.mem.startsWith(u8, bare, name)) return line;
+    }
+    return null;
+}
+
+test "a refused or unavailable tool list fits its row at 30, 33, 60 and 200 columns, with the word that says it whole" {
+    var none = testStatus("none", .ready);
+    none.tools_error = "the server answered the list with HTTP 403";
+    var older = testStatus("older", .ready);
+    older.tools = 3;
+    older.tools_error = "the server answered the list with HTTP 403";
+    var wait = testStatus("wait", .ready);
+    wait.tools_error = "the server answered the list with HTTP 503, which is temporary";
+    wait.tools_unavailable = 503;
+    var later = wait;
+    later.tools = 3;
+    later.name = "later";
+    const rows = [_]menu.Row{ .{ .status = none }, .{ .status = older }, .{ .status = wait }, .{ .status = later } };
+    var p: Projection = .{ .rows = &rows };
+    menu.open(&p.state);
+
+    const Say = struct { name: []const u8, says: []const u8 };
+    const cases = [_]struct { width: u16, say: [4]Say }{
+        // The status column is 14 wide at 30 and 17 at 33: a row says its kind in fewer words, and never in a cut one.
+        .{ .width = 30, .say = .{ .{ .name = "none", .says = "list refused" }, .{ .name = "older", .says = "list refused" }, .{ .name = "wait", .says = "unavailable" }, .{ .name = "later", .says = "unavailable" } } },
+        .{ .width = 33, .say = .{ .{ .name = "none", .says = "tool list refused" }, .{ .name = "older", .says = "list refused" }, .{ .name = "wait", .says = "unavailable (503)" }, .{ .name = "later", .says = "unavailable (503)" } } },
+        .{ .width = 60, .say = .{ .{ .name = "none", .says = "ready, tool list refused" }, .{ .name = "older", .says = "newer list refused" }, .{ .name = "wait", .says = "ready, tool list unavailable (HTTP 503)" }, .{ .name = "later", .says = "newer list unavailable (HTTP 503)" } } },
+        .{ .width = 200, .say = .{ .{ .name = "none", .says = "ready, tool list refused" }, .{ .name = "older", .says = "ready, 3 tools, newer list refused" }, .{ .name = "wait", .says = "ready, tool list unavailable (HTTP 503)" }, .{ .name = "later", .says = "ready, 3 tools, newer list unavailable (HTTP 503)" } } },
+    };
+    for (cases) |case| {
+        const text = try render(p, case.width);
+        defer testing.allocator.free(text);
+        for (case.say) |one| {
+            const line = rowOfServer(text, one.name) orelse return error.TestExpectedRow;
+            // A row that does not say it fails by showing the words it should have had next to the row it had.
+            if (std.mem.find(u8, line, one.says) == null) return testing.expectEqualStrings(one.says, line);
+            try testing.expect(std.mem.find(u8, line, "\u{2026}") == null);
+            try testing.expect(try std.unicode.utf8CountCodepoints(line) <= case.width);
+        }
+    }
+}
+
+test "a refused or unavailable tool list is cut inside the row at 20 and 25 columns, where its words do not fit" {
+    var none = testStatus("none", .ready);
+    none.tools_error = "the server answered the list with HTTP 403";
+    var wait = testStatus("wait", .ready);
+    wait.tools_error = "the server answered the list with HTTP 503, which is temporary";
+    wait.tools_unavailable = 503;
+    const rows = [_]menu.Row{ .{ .status = none }, .{ .status = wait } };
+    var p: Projection = .{ .rows = &rows };
+    menu.open(&p.state);
+
+    for ([_]u16{ 20, 25 }) |width| {
+        const text = try render(p, width);
+        defer testing.allocator.free(text);
+        // Both rows are there, and no line of the picker is wider than the terminal.
+        try testing.expect(rowOfServer(text, "none") != null);
+        try testing.expect(rowOfServer(text, "wait") != null);
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |line| try testing.expect(try std.unicode.utf8CountCodepoints(line) <= width);
+    }
+}
+
 test "a server's screen: facts, choices with their commands, then tools" {
     var gh = testStatus("github", .ready);
     gh.signed_in = true;
@@ -788,6 +952,54 @@ test "a server's screen: facts, choices with their commands, then tools" {
     // On a tool, Enter does nothing, so the hint doesn't offer it.
     p.state.cursor = 2;
     try testing.expectEqualStrings("↑↓ navigate     esc back", hintVariants(p)[0]);
+}
+
+test "a server's screen says what fx left out of its tool list, between its status and its protocol" {
+    var gh = testStatus("github", .ready);
+    gh.tools = 2;
+    gh.version = "2025-11-25";
+    gh.dropped.add(.repeated_field, 1);
+    const rows = [_]menu.Row{.{ .status = gh, .target = "https://h/mcp" }};
+    const tools = [_]menu.Tool{ .{ .name = "create_issue", .description = "Create a new issue." }, .{ .name = "search_code", .description = "Search for code." } };
+    var p: Projection = .{ .rows = &rows, .tools = .{ .ready = &tools } };
+    menu.open(&p.state);
+    _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+    // The fact is one more line before the blank that ends the facts.
+    try testing.expectEqual(@as(usize, 6), p.layout(rows[0]).lead);
+    const text = try render(p, 88);
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.startsWith(u8, text,
+        \\  github
+        \\  http      https://h/mcp
+        \\  file      ~/.fx/mcp.json
+        \\  status    ready
+        \\  left out  1 tool: a field is written twice
+        \\  protocol  2025-11-25
+        \\
+        \\
+    ));
+    // A name written with an escape has its own words on the same line.
+    var escaped = gh;
+    escaped.dropped = .{};
+    escaped.dropped.add(.escaped_name, 2);
+    const escaped_rows = [_]menu.Row{.{ .status = escaped, .target = "https://h/mcp" }};
+    var e: Projection = .{ .rows = &escaped_rows, .tools = .{ .ready = &tools } };
+    menu.open(&e.state);
+    _ = menu.press(&e.state, .{ .rows = &escaped_rows }, .enter);
+    const escaped_text = try render(e, 88);
+    defer testing.allocator.free(escaped_text);
+    try testing.expect(std.mem.find(u8, escaped_text, "  left out  2 tools: a name is written with an escape\n") != null);
+    // A server that left nothing out has no such line, and its facts are where they were.
+    var quiet = gh;
+    quiet.dropped = .{};
+    const quiet_rows = [_]menu.Row{.{ .status = quiet, .target = "https://h/mcp" }};
+    var q: Projection = .{ .rows = &quiet_rows, .tools = .{ .ready = &tools } };
+    menu.open(&q.state);
+    _ = menu.press(&q.state, .{ .rows = &quiet_rows }, .enter);
+    try testing.expectEqual(@as(usize, 5), q.layout(quiet_rows[0]).lead);
+    const quiet_text = try render(q, 88);
+    defer testing.allocator.free(quiet_text);
+    try testing.expect(std.mem.find(u8, quiet_text, "left out") == null);
 }
 
 test "a long tool list scrolls with the selection and counts what's below" {
@@ -1002,12 +1214,12 @@ test "a login under way says so until its address comes" {
         \\  linear
         \\  http      https://mcp.linear.app/mcp
         \\  file      ~/.fx/mcp.json
-        \\  status    needs login
+        \\  status    • needs login
         \\
         \\› Log in        /mcp login linear
         \\  Remove        /mcp remove linear
         \\
-        \\  Signing in…
+        \\  • Signing in…
         \\
     , text);
     // Its address takes that line's place.
@@ -1028,6 +1240,190 @@ test "a login under way says so until its address comes" {
     defer testing.allocator.free(ready);
     try testing.expect(std.mem.find(u8, ready, "It has no tools.") != null);
     try testing.expect(std.mem.find(u8, ready, "Signing in…") == null);
+}
+
+/// A phase of the shared blink where fx's working marker is off.
+const marker_off_phase: i16 = 2;
+
+test "a server that connects, retries, or signs in blinks fx's working marker before its status in the list" {
+    var ready = testStatus("context7", .ready);
+    ready.tools = 2;
+    var linear = testStatus("linear", .idle);
+    linear.needs_login = true;
+    linear.signing_in = true;
+    const rows = [_]menu.Row{
+        .{ .status = ready },
+        .{ .status = testStatus("slow", .connecting) },
+        .{ .status = testStatus("flaky", .retrying) },
+        .{ .status = linear },
+    };
+    var p: Projection = .{ .rows = &rows };
+    menu.open(&p.state);
+    const on = try render(p, 88);
+    defer testing.allocator.free(on);
+    try testing.expectEqualStrings(
+        \\  MCP servers  4
+        \\› context7                ready, 2 tools          profile
+        \\  flaky                   • retrying              profile
+        \\  slow                    • connecting            profile
+        \\
+        \\  Needs attention  1
+        \\  linear                  • needs login           profile
+        \\
+    , on);
+    // Off, the marker leaves its two columns blank, so the words never move.
+    p.marker_phase = marker_off_phase;
+    const off = try render(p, 88);
+    defer testing.allocator.free(off);
+    try testing.expectEqualStrings(
+        \\  MCP servers  4
+        \\› context7                ready, 2 tools          profile
+        \\  flaky                     retrying              profile
+        \\  slow                      connecting            profile
+        \\
+        \\  Needs attention  1
+        \\  linear                    needs login           profile
+        \\
+    , off);
+    // It is the `• Thinking` marker, in its color.
+    var row = try composeRow(testing.allocator, p, 2, 88, menuRowCount(p, 88, max_inline_rows));
+    defer row.deinit(testing.allocator);
+    p.marker_phase = 0;
+    var lit = try composeRow(testing.allocator, p, 2, 88, menuRowCount(p, 88, max_inline_rows));
+    defer lit.deinit(testing.allocator);
+    const marker = try std.mem.concat(testing.allocator, u8, &.{ ui_render.permission_auto_style, "•" });
+    defer testing.allocator.free(marker);
+    try testing.expect(std.mem.find(u8, lit.items, marker) != null);
+    try testing.expect(std.mem.find(u8, row.items, "•") == null);
+}
+
+test "a ready server whose first tools are on their way blinks the marker until they come" {
+    var listing = testStatus("listing", .ready);
+    listing.tools_pending = true;
+    var rows = [_]menu.Row{.{ .status = listing }};
+    var p: Projection = .{ .rows = &rows };
+    menu.open(&p.state);
+    const pending = try render(p, 88);
+    defer testing.allocator.free(pending);
+    try testing.expect(std.mem.find(u8, pending, "› listing                 • ready, 0 tools        profile\n") != null);
+    try testing.expect(p.showsLoading());
+
+    rows[0].status.tools_pending = false;
+    rows[0].status.tools = 1;
+    const listed = try render(p, 88);
+    defer testing.allocator.free(listed);
+    try testing.expect(std.mem.find(u8, listed, "› listing                 ready, 1 tool           profile\n") != null);
+    try testing.expect(!p.showsLoading());
+}
+
+test "a loading row with a refused list keeps its whole words where the column has room for them and the marker" {
+    var retry = testStatus("refuse", .ready);
+    retry.tools_error = "the server answered the list with HTTP 503, which is temporary";
+    retry.tools_unavailable = 503;
+    retry.tools_pending = true;
+    var plain = testStatus("plain", .ready);
+    plain.tools = 1;
+    const rows = [_]menu.Row{ .{ .status = plain }, .{ .status = retry } };
+    var p: Projection = .{ .rows = &rows };
+    menu.open(&p.state);
+
+    // Wide, the column grows by the marker too, and the source column stays in line.
+    const wide = try render(p, 120);
+    defer testing.allocator.free(wide);
+    const refuse = rowOfServer(wide, "refuse") orelse return error.TestExpectedRow;
+    if (std.mem.find(u8, refuse, "• ready, tool list unavailable (HTTP 503)") == null)
+        return testing.expectEqualStrings("• ready, tool list unavailable (HTTP 503)", refuse);
+    const plain_line = rowOfServer(wide, "plain") orelse return error.TestExpectedRow;
+    try testing.expectEqual(
+        try std.unicode.utf8CountCodepoints(plain_line[0..std.mem.find(u8, plain_line, "profile").?]),
+        try std.unicode.utf8CountCodepoints(refuse[0..(std.mem.find(u8, refuse, "profile") orelse return error.TestExpectedSource)]),
+    );
+
+    // Where the column has no room for all of it, the fewer words still say it whole, behind the marker.
+    for ([_]u16{ 64, 25, 20 }) |width| {
+        const text = try render(p, width);
+        defer testing.allocator.free(text);
+        const line = rowOfServer(text, "refuse") orelse return error.TestExpectedRow;
+        try testing.expect(std.mem.find(u8, line, "•") != null);
+        try testing.expect(try std.unicode.utf8CountCodepoints(line) <= width);
+        if (width == 64) try testing.expect(std.mem.find(u8, line, "• tool list unavailable (HTTP 503)") != null);
+    }
+}
+
+test "the working marker keeps a loading row inside 20 and 25 columns" {
+    const rows = [_]menu.Row{ .{ .status = testStatus("slow", .connecting) }, .{ .status = testStatus("flaky", .retrying) } };
+    var p: Projection = .{ .rows = &rows };
+    menu.open(&p.state);
+    for ([_]u16{ 20, 25 }) |width| {
+        const text = try render(p, width);
+        defer testing.allocator.free(text);
+        const slow = rowOfServer(text, "slow") orelse return error.TestExpectedRow;
+        try testing.expect(std.mem.find(u8, slow, "•") != null);
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |line| try testing.expect(try std.unicode.utf8CountCodepoints(line) <= width);
+    }
+}
+
+test "a loading server's screen blinks the marker on its status and on Loading tools, and drops it once ready" {
+    var slow = testStatus("slow", .connecting);
+    var rows = [_]menu.Row{.{ .status = slow, .target = "https://h/mcp" }};
+    var p: Projection = .{ .rows = &rows, .tools = .loading };
+    menu.open(&p.state);
+    _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+    const loading = try render(p, 80);
+    defer testing.allocator.free(loading);
+    try testing.expectEqualStrings(
+        \\  slow
+        \\  http      https://h/mcp
+        \\  file      ~/.fx/mcp.json
+        \\  status    • connecting
+        \\
+        \\› Remove        /mcp remove slow
+        \\
+        \\  • Loading tools…
+        \\
+    , loading);
+    p.marker_phase = marker_off_phase;
+    const off = try render(p, 80);
+    defer testing.allocator.free(off);
+    try testing.expect(std.mem.find(u8, off, "  status      connecting\n") != null);
+    try testing.expect(std.mem.find(u8, off, "\n    Loading tools…\n") != null);
+    try testing.expect(std.mem.find(u8, off, "•") == null);
+
+    slow.state = .ready;
+    slow.tools = 1;
+    rows[0].status = slow;
+    const tools = [_]menu.Tool{.{ .name = "echo", .description = "Echo." }};
+    p.tools = .{ .ready = &tools };
+    p.marker_phase = 0;
+    const ready = try render(p, 80);
+    defer testing.allocator.free(ready);
+    try testing.expect(std.mem.find(u8, ready, "  status    ready\n") != null);
+    try testing.expect(std.mem.find(u8, ready, "Tools 1") != null);
+    try testing.expect(std.mem.find(u8, ready, "•") == null);
+}
+
+test "the menu asks for frames only while it shows a server that loads" {
+    var ready = testStatus("ready", .ready);
+    ready.tools = 1;
+    var rows = [_]menu.Row{ .{ .status = ready }, .{ .status = testStatus("slow", .connecting) } };
+    var p: Projection = .{ .rows = &rows };
+    try testing.expect(!p.showsLoading());
+    menu.open(&p.state);
+    try testing.expect(p.showsLoading());
+    // A filter that hides the loading server hides its marker too.
+    p.filter = "rea";
+    try testing.expect(!p.showsLoading());
+    p.filter = "";
+    rows[1].status.state = .ready;
+    try testing.expect(!p.showsLoading());
+
+    // On a server's screen, until its tools are in.
+    _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+    p.tools = .loading;
+    try testing.expect(p.showsLoading());
+    p.tools = .{ .ready = &.{} };
+    try testing.expect(!p.showsLoading());
 }
 
 test "names and errors from config and servers stay inert" {
@@ -1082,4 +1478,25 @@ test "a server that needs a login says so, once" {
         \\  Its tools show here once you log in.
         \\
     , text);
+}
+
+test "a mod server shows mod <name> in list and detail, omits Remove, and keeps hostile mod names inert" {
+    const mod_srv: host_runtime.Status = .{ .name = "fs", .source = .mod, .mod_name = "alpha", .transport = .stdio, .state = .idle };
+    const evil_mod: host_runtime.Status = .{ .name = "evil", .source = .mod, .mod_name = "a\x1b[31mb", .transport = .http, .state = .idle, .needs_login = true };
+    const rows = [_]menu.Row{
+        .{ .status = mod_srv, .target = "/m/alpha/bin/fs" },
+        .{ .status = evil_mod, .target = "https://e.example/mcp" },
+    };
+    var p: Projection = .{ .rows = &rows };
+    menu.open(&p.state);
+    const list = try render(p, 88);
+    defer testing.allocator.free(list);
+    try testing.expect(std.mem.find(u8, list, "mod alpha") != null);
+    try testing.expect(std.mem.findScalar(u8, list, 0x1b) == null);
+
+    _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+    const detail = try render(p, 88);
+    defer testing.allocator.free(detail);
+    try testing.expect(std.mem.find(u8, detail, "file      mod alpha") != null);
+    try testing.expect(std.mem.find(u8, detail, "Remove") == null);
 }

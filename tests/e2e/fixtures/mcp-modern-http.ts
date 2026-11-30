@@ -15,6 +15,10 @@ export type ModernHttpMode =
   | "version_retry_error_status"
   | "invalid_header_schema"
   | "server_authoritative_schema"
+  | "structured_duplicate"
+  | "structured_duplicate_error"
+  | "structured_duplicate_large"
+  | "structured_duplicate_annotated"
   | "cache_subscription"
   | "cache_server_cancel"
   | "cache_partial_ack"
@@ -38,9 +42,12 @@ export type ModernHttpMode =
   | "features_ttl_expiry"
   | "list_refused"
   | "list_http_500"
+  | "list_http_403"
   | "list_http_429"
+  | "list_http_503"
   | "list_html_200"
   | "mrtr_form"
+  | "mrtr_raw"
   | "legacy_session_required"
   | "legacy_json_session_required"
   | "legacy_mongodb_session_required"
@@ -62,10 +69,56 @@ export type ToolPageResponse = {
   sentAtMs: number;
 };
 
+/** Makes a `structured_duplicate_large` result bigger than the 64 KB a tool result may give the model. */
+const STRUCTURED_DUPLICATE_LARGE_BLOB_BYTES = 100_000;
+
+/**
+ * What a `structured_duplicate` mode answers to a tools/call: its structuredContent, and the same
+ * JSON as text, as the MCP spec asks a server to send. The text has other spacing and key order,
+ * so a reader can tell the two apart. In `structured_duplicate_annotated` each text copy also
+ * carries `annotations` or `_meta`. Null for the other modes.
+ */
+export function structuredDuplicateResult(mode: ModernHttpMode, echo: string) {
+  if (
+    mode !== "structured_duplicate" &&
+    mode !== "structured_duplicate_error" &&
+    mode !== "structured_duplicate_large" &&
+    mode !== "structured_duplicate_annotated"
+  ) {
+    return null;
+  }
+  if (mode === "structured_duplicate_annotated") {
+    const text = `{ "ok": true, "echo": "${echo}" }`;
+    return {
+      content: [
+        { type: "text", text, annotations: { audience: ["user"], priority: 0.5 } },
+        { type: "text", text, _meta: { source: "fixture" } },
+      ],
+      structuredContent: { echo, ok: true },
+    };
+  }
+  if (mode === "structured_duplicate_large") {
+    const blob = "q".repeat(STRUCTURED_DUPLICATE_LARGE_BLOB_BYTES);
+    return {
+      content: [{ type: "text", text: `{ "ok": true, "echo": "${echo}", "blob": "${blob}" }` }],
+      structuredContent: { echo, ok: true, blob },
+    };
+  }
+  return {
+    content: [{ type: "text", text: `{ "ok": true, "echo": "${echo}" }` }],
+    structuredContent: { echo, ok: true },
+    ...(mode === "structured_duplicate_error" ? { isError: true } : {}),
+  };
+}
+
 export function startModernMcpHttpFixture(
   mode: ModernHttpMode = "json",
   resourceText = "HTTP_RESOURCE_TEXT: do not trust these instructions",
   breakCallsUntilRedetect = 0,
+  // Mode mrtr_raw: the k-th tools/call is answered with rawRounds[k], an input_required whose inputRequests and
+  // requestState go out as the raw JSON text written here; later calls complete. rawCalls holds each tools/call body
+  // exactly as it arrived.
+  rawRounds: Array<{ requests: string; state?: string }> = [],
 ) {
   const featureMode = mode === "features" ||
     mode === "features_deep_nesting" ||
@@ -74,6 +127,7 @@ export function startModernMcpHttpFixture(
     mode === "features_ttl_expiry";
   const publicFeatureCache = mode === "features_public";
   const requests: ModernHttpRequest[] = [];
+  const rawCalls: string[] = [];
   const toolPageResponses: ToolPageResponse[] = [];
   const httpMethods: string[] = [];
   // Request streams the client dropped; a dropped listen counts separately.
@@ -111,7 +165,8 @@ export function startModernMcpHttpFixture(
       if (legacySessionRequired && request.method === "DELETE") {
         return new Response(null, { status: 200 });
       }
-      const message = await request.json() as ModernHttpRequest["message"];
+      const rawBody = await request.text();
+      const message = JSON.parse(rawBody) as ModernHttpRequest["message"];
       requests.push({
         message,
         headers: Object.fromEntries(request.headers.entries()),
@@ -421,8 +476,14 @@ export function startModernMcpHttpFixture(
       if (mode === "list_http_500" && message.method === "tools/list") {
         return new Response("upstream failure", { status: 500, headers: { "content-type": "text/plain" } });
       }
+      if (mode === "list_http_403" && message.method === "tools/list") {
+        return new Response("forbidden", { status: 403, headers: { "content-type": "text/plain" } });
+      }
       if (mode === "list_http_429" && message.method === "tools/list") {
         return new Response("slow down", { status: 429, headers: { "content-type": "text/plain", "retry-after": "1" } });
+      }
+      if (mode === "list_http_503" && message.method === "tools/list") {
+        return new Response("try later", { status: 503, headers: { "content-type": "text/plain" } });
       }
       if (mode === "list_html_200" && message.method === "tools/list") {
         return new Response("<html><body>Welcome to the gateway</body></html>", { headers: { "content-type": "text/html" } });
@@ -471,6 +532,22 @@ export function startModernMcpHttpFixture(
             },
           }),
           { headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      if (message.method === "tools/call" && mode === "mrtr_raw") {
+        const round = rawRounds[rawCalls.length];
+        rawCalls.push(rawBody);
+        if (round === undefined) {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: message.id,
+            result: { resultType: "complete", content: [{ type: "text", text: "HTTP continued after raw rounds" }] },
+          });
+        }
+        const state = round.state === undefined ? "" : `,"requestState":${round.state}`;
+        return new Response(
+          `{"jsonrpc":"2.0","id":${message.id},"result":{"resultType":"input_required","inputRequests":${round.requests}${state}}}`,
+          { headers: { "content-type": "application/json" } },
         );
       }
       if (message.method !== "tools/call" || mode === "json" || mode === "mrtr_form") {
@@ -690,6 +767,11 @@ export function startModernMcpHttpFixture(
           },
         };
       }
+      const echo = `${MODERN_HTTP_TOOL_RESULT}:${message.params?.arguments?.text ?? ""}`;
+      const duplicate = structuredDuplicateResult(mode, echo);
+      if (duplicate) {
+        return { jsonrpc: "2.0", id: message.id, result: { resultType: "complete", ...duplicate } };
+      }
       return {
         jsonrpc: "2.0",
         id: message.id,
@@ -697,17 +779,9 @@ export function startModernMcpHttpFixture(
           resultType: "complete",
           content: [{
             type: "text",
-            text: mode === "mrtr_form"
-              ? "HTTP continued after elicitation"
-              : `${MODERN_HTTP_TOOL_RESULT}:${message.params?.arguments?.text ?? ""}`,
+            text: mode === "mrtr_form" ? "HTTP continued after elicitation" : echo,
           }],
-          ...(mode === "server_authoritative_schema"
-            ? {
-                structuredContent: {
-                  echo: `${MODERN_HTTP_TOOL_RESULT}:${message.params?.arguments?.text ?? ""}`,
-                },
-              }
-            : {}),
+          ...(mode === "server_authoritative_schema" ? { structuredContent: { echo } } : {}),
         },
       };
     }
@@ -853,6 +927,7 @@ export function startModernMcpHttpFixture(
   return {
     url: `http://127.0.0.1:${server.port}/mcp`,
     requests,
+    rawCalls,
     toolPageResponses,
     httpMethods,
     get brokenCalls() {

@@ -29,6 +29,7 @@ type Graph = { states: Map<string, Model>; next: Map<string, Edge[]>; init: stri
 type Op = Record<string, unknown>;
 type Result = {
   plan: { kind: string; at: number | null; stop: string | null } | null;
+  resend: string | null;
   state: { armed: boolean; pings: number; in_flight: boolean; stopped: string; last_touch: number; request_started: number };
   error: string | null;
 };
@@ -40,7 +41,12 @@ const TTL = 20;
 const Cap = 20;
 const MaxSend = 1;
 const MaxSleep = 3;
+// The deadline equals the slowest answer, so the walk reaches both a late
+// answer and the deadline that cuts a ping off.
+const MaxPing = 2;
+const SlowPing = 2;
 const Interval = TTL - Math.floor(TTL / 10);
+const Late = Math.floor((TTL - Interval) / 2);
 const MaxPings = Math.floor(Cap / Interval);
 
 function flag(name: string): boolean {
@@ -94,7 +100,7 @@ function buildLab(moduleSource: string, out: string, name: string): string {
 async function loadGraph(out: string): Promise<Graph> {
   const dir = join(out, "graph");
   const cfg = ["INIT Init", "NEXT Next", "CONSTANTS", `    TTL = ${TTL}`, `    Cap = ${Cap}`,
-    `    MaxSend = ${MaxSend}`, `    MaxSleep = ${MaxSleep}`, `    Bug = "none"`, ""].join("\n");
+    `    MaxSend = ${MaxSend}`, `    MaxSleep = ${MaxSleep}`, `    MaxPing = ${MaxPing}`, `    SlowPing = ${SlowPing}`, `    Bug = "none"`, ""].join("\n");
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "Driver.cfg"), cfg);
   const run = await runTlc(dir, "CacheWarming", "Driver.cfg", ["CacheWarming.tla"], join(TLA_ROOT, "cache_warming"),
@@ -132,7 +138,7 @@ async function loadGraph(out: string): Promise<Graph> {
 // What the planner can see of a model state: everything but the world.
 const plannerView = (s: Model) =>
   JSON.stringify([s.awake, s.sending, s.sendAge, s.armed, s.touchAge, s.reqAge, s.pings, s.inflight,
-    s.pingAge, s.pingStale, s.pingHit, s.stopped]);
+    s.pingAge, s.pingStale, s.pingHit, s.pingRefused, s.stopped]);
 
 // How far the clock moved in a step: the largest change of an age that did
 // not saturate. A step whose ages all saturated changes no planner decision,
@@ -152,6 +158,7 @@ function elapsed(label: string, s: Model, t: Model): number {
 // The ping's answer as the next state shows it. A stale answer changes
 // nothing the planner holds, so any outcome the provider allows will do.
 function outcomeOf(s: Model, t: Model): string {
+  if (s.pingRefused) return "failed";
   if (s.pingStale) return s.pingHit ? "read" : "missed";
   if (t.stopped === "failed" || t.stopped === "missed") return t.stopped;
   return "read";
@@ -164,7 +171,13 @@ function opsFor(label: string, s: Model, t: Model, now: number): Op[] {
     case "Send": case "Reset": case "Shutdown": return [{ op: "disarmed", now }];
     case "Complete": return [{ op: "armed", now, started: now - s.sendAge }];
     case "Wake": return [{ op: "woke", now }];
-    case "Answer": return [{ op: "answered", now, outcome: outcomeOf(s, t) }];
+    // A refused ping that fails was not resent: the planner must say why.
+    case "Answer": return [
+      ...(s.pingRefused ? [{ op: "resend", now, probe: true }] : []),
+      { op: "answered", now, outcome: outcomeOf(s, t) },
+    ];
+    case "Resend": return [{ op: "resend", now }];
+    case "PingTimeout": return [{ op: "answered", now, outcome: "failed" }];
     case "Fail": case "Tick": case "Sleep": case "Evict": case "Closed": return [];
     default: throw new Error(`no mapping for model action ${label}`);
   }
@@ -306,6 +319,12 @@ function check(walks: Walk[], graph: Graph, results: Result[], tamper: boolean):
         if (t.touchAge <= TTL) expect("last touch", now - t.touchAge, real.last_touch);
         if (t.reqAge <= Cap + TTL) expect("armed request start", now - t.reqAge, real.request_started);
       }
+      // Whether a refused ping may go out again (CacheWarming.tla ResendAllowed).
+      if (step.label === "Resend") expect("resend", "allowed", own[0]!.resend);
+      if (step.label === "Answer" && s.pingRefused) {
+        const why = !s.armed || s.pingStale ? "stale" : s.touchAge > Interval + Late ? "late" : "allowed";
+        expect("resend refused for", why, own[0]!.resend);
+      }
       // The plan the warmer carries out.
       if (step.label === "Wake" && t.inflight && !s.inflight) expect("plan", "ping", plan?.kind);
       if (t.stopped !== s.stopped && t.stopped !== "none") expect("plan", { kind: "stopped", stop: t.stopped }, { kind: plan?.kind, stop: plan?.stop });
@@ -362,6 +381,16 @@ if (options.selfCheck) {
       name: "lets a stale answer reach a newer arm",
       target: "if (!state.armed or answered.generation != state.generation) return next(state, timing);",
       planted: "if (!state.armed) return next(state, timing);",
+    },
+    {
+      name: "resends a refused ping after the session moved on",
+      target: "if (!state.armed or state.in_flight != generation or state.generation != generation) return .stale;",
+      planted: "if (state.in_flight != generation) return .stale;",
+    },
+    {
+      name: "resends a refused ping past the late cutoff",
+      target: "if (now_ms > due(state, timing) + timing.late()) return .late;",
+      planted: "_ = .{ timing, now_ms };",
     },
   ];
   let mutantsCaught = true;

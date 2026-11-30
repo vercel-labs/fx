@@ -162,6 +162,19 @@ test "a subagent's report a boundary took is saved whole and replayed as it was"
     try std.testing.expectEqualStrings(report, replayed[0].content.?);
 }
 
+test "a turn-start context message is saved as steering before any step" {
+    const alloc = std.testing.allocator;
+    const messages = [_]types.ChatMessage{.{ .role = .user, .content = "CTX-MARK-7", .recovery_prompt = true }};
+    const memory = try buildExecutionMemory(alloc, &messages);
+    defer types.freeExecutionMemory(alloc, memory);
+    try std.testing.expectEqual(@as(usize, 1), memory.steering.len);
+    try std.testing.expectEqual(@as(usize, 0), memory.steering[0].after_tool_step_count);
+    try std.testing.expect(memory.steering[0].assistant_prefix == null);
+    const expected = try recovery_prompt.saved(alloc, "CTX-MARK-7");
+    defer alloc.free(expected);
+    try std.testing.expectEqualStrings(expected, memory.steering[0].text);
+}
+
 test "parent steering preserves its sender in persisted execution text" {
     const alloc = std.testing.allocator;
     const message = try parentSteeringMessage(alloc, "review this change");
@@ -540,6 +553,7 @@ pub fn buildExecutionMemory(alloc: Allocator, within_turn_suffix: []const ChatMe
             .text = copy,
             .assistant_prefix = prefix_copy,
             .after_tool_step_count = tool_step_count,
+            .input_id = message.input_id,
         }) catch |err| {
             alloc.free(copy);
             if (prefix_copy) |prefix| alloc.free(prefix);
@@ -1082,33 +1096,29 @@ pub fn prepareCapturedToolModelOutput(
         candidate.policy() == .required
     else
         false;
-    if (!required_command_replay and
-        (config.session_child_capability != null or config.tool_result_dir != null))
-    {
-        const sanitized_output = try tool_result_limits.prepareSanitizedOutput(
-            arena,
-            raw_output,
-        );
-        if (config.session_child_capability != null) {
+    if (!required_command_replay) {
+        if (config.session_child_capability) |capability| {
             return result_store.prepareManaged(
                 arena,
-                config.session_child_capability,
+                capability,
                 tool_call.id,
                 tool_call.name,
                 raw_output.len,
-                sanitized_output,
+                try tool_result_limits.prepareSanitizedOutput(arena, raw_output),
                 config.max_tool_result_bytes,
             );
         }
-        return result_store.prepare(
-            arena,
-            config.tool_result_dir,
-            tool_call.id,
-            tool_call.name,
-            raw_output.len,
-            sanitized_output,
-            config.max_tool_result_bytes,
-        );
+        if (config.tool_result_dir) |dir| {
+            return result_store.prepare(
+                arena,
+                dir,
+                tool_call.id,
+                tool_call.name,
+                raw_output.len,
+                try tool_result_limits.prepareSanitizedOutput(arena, raw_output),
+                config.max_tool_result_bytes,
+            );
+        }
     }
     const model_output_budget = if (required_command_replay)
         config.max_tool_result_bytes -| command_replay_store.model_handle_notice_reserve_bytes
@@ -1363,6 +1373,8 @@ pub fn applyToolResultMemory(
     prepared.terminal_action_presentation = source_memory.terminal_action_presentation;
     prepared.quiet_crossing = source_memory.quiet_crossing;
     prepared.subagent_started = source_memory.subagent_started;
+    prepared.opened_record = source_memory.opened_record;
+    prepared.command_placement = source_memory.command_placement;
     const source_covers_full_file =
         source_memory.model_view_covers_full_file orelse return;
     prepared.model_view_covers_full_file =
@@ -3098,4 +3110,25 @@ test "transcript does not mark native web_search as provider resource placeholde
 
     try std.testing.expect(!records[0].provider_native);
     try std.testing.expectEqualStrings("bounded search output", records[0].output);
+}
+
+test "eb03: buildExecutionMemory carries ChatMessage.input_id to PersistedSteering.input_id" {
+    const alloc = std.testing.allocator;
+    const framed = try steeringMessage(alloc, "user steer");
+    defer alloc.free(framed);
+    const messages = [_]ChatMessage{
+        .{ .role = .user, .content = framed, .input_id = 55 },
+        .{ .role = .user, .content = "Continue.", .recovery_prompt = true },
+    };
+    const execution = try buildExecutionMemory(alloc, &messages);
+    defer types.freeExecutionMemory(alloc, execution);
+    try std.testing.expectEqual(@as(usize, 2), execution.steering.len);
+    try std.testing.expectEqual(@as(?u64, 55), execution.steering[0].input_id);
+    try std.testing.expectEqual(@as(?u64, null), execution.steering[1].input_id);
+
+    const interrupted = try buildInterruptedExecutionMemory(alloc, &messages, null);
+    defer types.freeExecutionMemory(alloc, interrupted);
+    try std.testing.expectEqual(@as(usize, 2), interrupted.steering.len);
+    try std.testing.expectEqual(@as(?u64, 55), interrupted.steering[0].input_id);
+    try std.testing.expectEqual(@as(?u64, null), interrupted.steering[1].input_id);
 }

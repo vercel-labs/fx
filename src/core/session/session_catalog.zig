@@ -28,6 +28,31 @@ pub const ResumeFailure = enum {
     unavailable,
 };
 
+/// What the picker's row says when opening its session failed with `err`.
+pub fn classifyResumeFailure(err: anyerror) ResumeFailure {
+    return switch (err) {
+        error.SessionBusy => .open_elsewhere,
+        error.SessionAuthorityBoundaryUnavailable,
+        error.SessionCommitBoundaryUnavailable,
+        => .being_updated,
+        error.ConfiguredProviderChanged => .connection_changed,
+        error.ConfiguredProviderRemoved => .connection_removed,
+        else => .unavailable,
+    };
+}
+
+/// What fx says when opening a session failed with `failure`: on its row,
+/// or in a notice that names it once the selection moved away.
+pub fn resumeFailureText(failure: ResumeFailure) []const u8 {
+    return switch (failure) {
+        .open_elsewhere => "This session is open in another fx. Close it there, then press enter to retry.",
+        .being_updated => "This session is being updated. Wait a moment, then press enter to retry.",
+        .connection_changed => "This session's custom connection changed in settings. Change it back, or start a new session.",
+        .connection_removed => "This session's custom connection is no longer in settings. Add it back, or start a new session.",
+        .unavailable => "Unable to resume this session.",
+    };
+}
+
 pub fn filteredCount(summaries: []const session_store.SessionSummary, query: []const u8) usize {
     return pickerFilter(summaries, null, query, .any).count();
 }

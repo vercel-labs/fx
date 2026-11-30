@@ -9,11 +9,15 @@
 //! `tests/tla/mcp_host/ElicitationRouting.tla`.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const build_options = @import("build_options");
 const observation = @import("../agent/runtime/observation.zig");
 const mcp = @import("../../mcp/mcp.zig");
+const tls_roots = @import("../shared/tls_roots.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
 const io_mod = @import("../shared/io.zig");
 const host_target = @import("../hosts/target.zig");
+const mods = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const url_opener = @import("../hosts/url_opener.zig");
@@ -22,12 +26,16 @@ const config = @import("config.zig");
 const credentials = @import("credentials.zig");
 const kept_sign_outs = @import("kept_sign_outs.zig");
 const login_words = @import("login_words.zig");
+const sign_in_events = @import("sign_in_events.zig");
 const loopback = @import("login.zig");
 const elicitation = @import("../mcp/elicitation.zig");
+const core_mrtr = @import("../mcp/mrtr.zig");
 const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
 const json_decode = @import("../shared/json_decode.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const json_depth = @import("../shared/json_depth.zig");
 const shared_servers = @import("shared_servers.zig");
+const dropped_tools = @import("dropped_tools.zig");
 const owner_core = @import("owner_core.zig");
 const share_key = @import("share_key.zig");
 
@@ -64,10 +72,10 @@ pub fn signalServersForExit() void {
 }
 
 /// Retired runtimes, in the whole program, from when they were replaced until
-/// their servers are gone: still in use by calls that began on them, or
-/// stopping on a thread of their own (`Host.stop`). Until then, no other
-/// runtime takes a request that could start a server, so one never runs
-/// twice.
+/// their servers are gone and the host that holds them is freed: still in use by
+/// calls that began on them, or stopping on a thread of their own (`Host.stop`).
+/// Until then, no other runtime takes a request that could start a server, so one
+/// never runs twice.
 var retiring: std.atomic.Value(u32) = .init(0);
 /// How often a held runtime looks again.
 const retiring_wait_ms: u32 = 50;
@@ -76,13 +84,29 @@ fn retireStarted() void {
     _ = retiring.fetchAdd(1, .acq_rel);
 }
 
-fn retireEnded() void {
+/// A retired runtime's servers are gone and its memory is freed: the others may start theirs.
+pub fn retireEnded() void {
     _ = retiring.fetchSub(1, .acq_rel);
 }
 
-/// Waits until every retired runtime's servers are gone.
+/// How often a wait for the retired runtimes looks again, in milliseconds.
+const retire_poll_ms: u32 = 5;
+
+/// Waits until every retired runtime's servers are gone and its host is freed.
 pub fn waitRetired() void {
-    while (retiring.load(.acquire) != 0) io_mod.sleep(5 * std.time.ns_per_ms);
+    while (retiring.load(.acquire) != 0) io_mod.sleep(@as(u64, retire_poll_ms) * std.time.ns_per_ms);
+}
+
+/// `waitRetired` for a test that must fail instead of hang: whether every retired runtime's servers are gone and its
+/// host is freed within `limit_ms`. Not in any other build.
+pub fn retiredGoneWithin(limit_ms: u32) bool {
+    if (!builtin.is_test) @compileError("retiredGoneWithin is for tests");
+    var waited: u32 = 0;
+    while (retiring.load(.acquire) != 0) : (waited += retire_poll_ms) {
+        if (waited >= limit_ms) return false;
+        io_mod.sleep(@as(u64, retire_poll_ms) * std.time.ns_per_ms);
+    }
+    return true;
 }
 
 pub const State = enum {
@@ -102,6 +126,7 @@ pub const State = enum {
 pub const Status = struct {
     name: []const u8,
     source: mcp_contract.ConfigSource,
+    mod_name: ?[]const u8 = null,
     transport: mcp_contract.McpTransport,
     state: State,
     version: ?[]const u8 = null,
@@ -113,6 +138,16 @@ pub const Status = struct {
     /// the words, so `publish` copies them into the snapshot and `statusesNow` copies them into each caller's
     /// allocator, like the other strings.
     tools_error: ?[]const u8 = null,
+    /// The HTTP status behind `tools_error` when its words say the server is temporarily unavailable (429, 503), else
+    /// 0: `fx mcp show` and the `/mcp` screen say "unavailable (HTTP n)" for it. A number, so every copy carries it.
+    tools_unavailable: u16 = 0,
+    /// A `ready` server's first tool list is on its way: `tools` says 0 only because none came yet. The `/mcp` menu
+    /// shows its row as loading.
+    tools_pending: bool = false,
+    /// How many tools of the list fx left out of what the model gets, by reason, for a server that is `ready`: the ones
+    /// the engine skipped (`mcp.tools.Store.addPage`) and the ones the host's reading refuses (`dropped_tools`). Plain
+    /// counts, so every copy of a `Status` carries them as it is.
+    dropped: mcp.tools.Dropped = .{},
     needs_login: bool = false,
     signed_in: bool = false,
     /// A login is under way: from `/mcp login` until it signs in, fails,
@@ -178,8 +213,11 @@ pub const CallResult = union(enum) {
 pub const Question = struct {
     server: []const u8,
     /// MCP's `inputRequests` object: each key with its `elicitation/create`
-    /// request.
+    /// request. Empty for a 2026 round, which gives `requests`.
     input_requests_json: []const u8,
+    /// A 2026 round's requests as the engine read them, in order: slices of the
+    /// server's own bytes, valid while the question is asked.
+    requests: []const core_mrtr.RawRequest = &.{},
     /// The version the server speaks, which decides how a form's schema reads.
     version: ?[]const u8,
     /// Set while the user waits for a 2025 server to complete the URLs they
@@ -214,6 +252,12 @@ pub const Notify = struct {
     notice: *const fn (context: *anyopaque, notice: Notice) void,
 };
 
+// libfx has no mods. Every `struct {}` is its own type, so the stub is named
+// once and every signature that passes a mod pin set or the mods root uses it.
+const LibfxNone = struct {};
+pub const ModPinsArg = if (build_options.libfx) LibfxNone else ?*mods.ModPins;
+pub const ModsRootArg = if (build_options.libfx) LibfxNone else ?[]const u8;
+
 pub const Options = struct {
     client_version: []const u8,
     /// Where sign-in credentials are kept. `.detect` names the home whose
@@ -238,6 +282,9 @@ pub const Options = struct {
     /// Sharing MCP servers with other fx sessions through one owner process.
     /// Null runs every server here, as before.
     share: ?Share = null,
+    /// Enabled mod pins held by the runtime while loaded or serving (`tests/tla/mods/ModServe.tla` ServersPinned).
+    mod_pins: ModPinsArg = if (build_options.libfx) .{} else null,
+    mods_root: ModsRootArg = if (build_options.libfx) .{} else null,
 };
 
 /// Where this session's shared servers come from.
@@ -338,7 +385,12 @@ const Request = struct {
         /// What the user answered, posted by the caller that asked.
         answer: struct { pending: Pending, json: ?[]u8 },
         /// The config changed: see `reload`.
-        reload: struct { configs: []const mcp_contract.McpServerConfig, inherited: *const std.process.Environ.Map },
+        reload: struct {
+            configs: []const mcp_contract.McpServerConfig,
+            inherited: *const std.process.Environ.Map,
+            mod_pins: ModPinsArg = if (build_options.libfx) .{} else null,
+            mods_root: ModsRootArg = if (build_options.libfx) .{} else null,
+        },
 
         /// Whether handling it could start a server.
         fn mayStart(k: Kind) bool {
@@ -383,8 +435,9 @@ const Pending = struct {
     json: []u8,
     version: ?[]u8,
     reply: union(enum) {
-        /// 2026: the call's input requests, answered in this key order.
-        input: struct { call: engine.Handle, keys: [][]u8 },
+        /// 2026: the call's input requests, answered in this order. The slices
+        /// point into `bytes`, a copy of what the engine read.
+        input: struct { call: engine.Handle, requests: []core_mrtr.RawRequest, bytes: []u8 },
         /// 2025: the server's elicitation, by slot and number, so an answer
         /// to one it withdrew never reaches the next in that slot.
         elicit: mcp.core.elicitation.Id,
@@ -399,8 +452,8 @@ const Pending = struct {
         if (p.version) |v| gpa.free(v);
         switch (p.reply) {
             .input => |input| {
-                for (input.keys) |k| gpa.free(k);
-                gpa.free(input.keys);
+                gpa.free(input.requests);
+                gpa.free(input.bytes);
             },
             .elicit, .url_consent, .url_wait => {},
         }
@@ -485,8 +538,8 @@ pub const Runtime = struct {
     /// comes back to a value the catalog already saw. Replaced with
     /// `resolved`.
     tools_epochs: []std.atomic.Value(u64),
-    /// Owner thread only: the last `drain` held a request while a server a
-    /// reload dropped stops, so the owner looks again soon.
+    /// Owner thread only: the last `drain` held a request, for a retired runtime's servers or for a server a
+    /// reload dropped, so the owner looks again soon.
     holding: bool = false,
     thread: ?std.Thread = null,
     /// Set by `retire`; read by the owner thread.
@@ -529,6 +582,218 @@ pub const Runtime = struct {
     /// Finished requests, woken only once the snapshot that follows them is
     /// published, so a caller never reads a status older than its result.
     finished: std.ArrayList(*Request) = .empty,
+    /// Owner thread only: pins held per mod version while in the loaded list or
+    /// serving a live/retired slot (`tests/tla/mods/ModServe.tla` ServersPinned).
+    pin_tracker: PinTracker = .{},
+
+    const PinTracker = if (build_options.libfx) struct {
+        fn deinit(_: *@This(), _: Allocator) void {}
+        fn releaseAll(_: *@This(), _: Allocator, _: bool) void {}
+        fn onSlotDestroyed(_: *@This(), _: Allocator, _: u64) void {}
+        fn prepare(_: *@This(), _: Allocator, _: std.Io, _: ModPinsArg, _: ModsRootArg, _: []mcp.engine.Config, _: []const usize, _: []const config.Server, _: ?*const mcp.engine.Engine) !void {}
+        fn rollback(_: *@This(), _: Allocator) void {}
+        fn commit(_: *@This(), _: Allocator, _: ModPinsArg) void {}
+    } else struct {
+        io: std.Io = undefined,
+        mods_root: ?[]u8 = null,
+        held_versions: std.ArrayList(HeldVersion) = .empty,
+        slot_tags: std.ArrayList(SlotTag) = .empty,
+        next_tag: u64 = 1,
+        staged_tags_start: usize = 0,
+        staged_root: ?[]u8 = null,
+
+        const HeldVersion = struct {
+            pin: mods.Pin,
+            in_list: bool = false,
+            slots: usize = 0,
+        };
+
+        const SlotTag = struct {
+            tag: u64,
+            mod_name: []u8,
+            token: [mods.pins.token_hex_bytes]u8,
+        };
+
+        fn deinit(pt: *@This(), gpa: Allocator) void {
+            pt.rollback(gpa);
+            for (pt.slot_tags.items) |st| gpa.free(st.mod_name);
+            pt.slot_tags.deinit(gpa);
+            for (pt.held_versions.items) |*hv| hv.pin.release(gpa, pt.io);
+            pt.held_versions.deinit(gpa);
+            if (pt.mods_root) |root| gpa.free(root);
+            pt.* = .{};
+        }
+
+        fn releaseAll(pt: *@This(), gpa: Allocator, collect: bool) void {
+            for (pt.held_versions.items) |*hv| hv.in_list = false;
+            pt.sweepUnused(gpa, collect);
+        }
+
+        fn prepare(
+            pt: *@This(),
+            gpa: Allocator,
+            io: std.Io,
+            next_pins_opt: ?*mods.ModPins,
+            next_mods_root: ?[]const u8,
+            local_configs: []mcp.engine.Config,
+            local_servers: []const usize,
+            resolved_servers: []const config.Server,
+            existing_engine: ?*const mcp.engine.Engine,
+        ) Allocator.Error!void {
+            pt.io = io;
+            pt.staged_tags_start = pt.slot_tags.items.len;
+            errdefer pt.rollback(gpa);
+
+            if (next_mods_root) |root| {
+                if (pt.mods_root == null or !std.mem.eql(u8, pt.mods_root.?, root)) {
+                    pt.staged_root = try gpa.dupe(u8, root);
+                }
+            }
+
+            if (next_pins_opt) |np| {
+                try pt.held_versions.ensureUnusedCapacity(gpa, np.pins.len);
+                for (local_configs, local_servers) |*c, j| {
+                    if (resolved_servers[j].source != .mod or c.transport != .stdio) continue;
+                    if (existing_engine) |eng| if (eng.keeps(c.*)) continue;
+                    const mod_name = resolved_servers[j].mod_name orelse continue;
+                    const pin_entry = for (np.pins) |p| {
+                        if (std.mem.eql(u8, p.name, mod_name)) break p;
+                    } else continue;
+                    const tag = pt.next_tag;
+                    const owned_name = try gpa.dupe(u8, mod_name);
+                    errdefer gpa.free(owned_name);
+                    try pt.slot_tags.append(gpa, .{
+                        .tag = tag,
+                        .mod_name = owned_name,
+                        .token = pin_entry.token,
+                    });
+                    c.host_tag = tag;
+                    pt.next_tag += 1;
+                }
+            }
+        }
+
+        fn rollback(pt: *@This(), gpa: Allocator) void {
+            if (pt.staged_root) |root| {
+                gpa.free(root);
+                pt.staged_root = null;
+            }
+            while (pt.slot_tags.items.len > pt.staged_tags_start) {
+                const st = pt.slot_tags.pop().?;
+                gpa.free(st.mod_name);
+            }
+        }
+
+        fn commit(pt: *@This(), gpa: Allocator, next_pins_opt: ?*mods.ModPins) void {
+            if (pt.staged_root) |root| {
+                if (pt.mods_root) |old| gpa.free(old);
+                pt.mods_root = root;
+                pt.staged_root = null;
+            }
+            for (pt.held_versions.items) |*hv| hv.in_list = false;
+            if (next_pins_opt) |np| {
+                for (np.pins) |*p| {
+                    if (pt.findHeld(p.name, &p.token)) |hv| {
+                        hv.in_list = true;
+                        p.release(gpa, np.io);
+                    } else {
+                        pt.held_versions.appendAssumeCapacity(.{
+                            .pin = p.*,
+                            .in_list = true,
+                            .slots = 0,
+                        });
+                    }
+                }
+                if (np.pins.len > 0) gpa.free(np.pins);
+                for (np.problems) |msg| gpa.free(msg);
+                if (np.problems.len > 0) gpa.free(np.problems);
+                if (np.resolved_root) |rr| gpa.free(rr);
+                np.* = .{};
+            }
+            for (pt.slot_tags.items[pt.staged_tags_start..]) |st| {
+                if (pt.findHeld(st.mod_name, &st.token)) |hv| hv.slots += 1;
+            }
+            pt.staged_tags_start = pt.slot_tags.items.len;
+            pt.sweepUnused(gpa, true);
+        }
+
+        /// Releases a version's pin only when its last slot is destroyed and the
+        /// active list no longer pins it (`tests/tla/mods/ModServe.tla` ServersPinned).
+        fn onSlotDestroyed(pt: *@This(), gpa: Allocator, tag: u64) void {
+            if (tag == 0) return;
+            const idx = for (pt.slot_tags.items, 0..) |st, i| {
+                if (st.tag == tag) break i;
+            } else return;
+            const st = pt.slot_tags.swapRemove(idx);
+            defer gpa.free(st.mod_name);
+            if (pt.findHeld(st.mod_name, &st.token)) |hv| {
+                if (hv.slots > 0) hv.slots -= 1;
+            }
+            pt.sweepUnused(gpa, true);
+        }
+
+        fn findHeld(pt: *@This(), mod_name: []const u8, token: *const [mods.pins.token_hex_bytes]u8) ?*HeldVersion {
+            for (pt.held_versions.items) |*hv| {
+                if (std.mem.eql(u8, hv.pin.name, mod_name) and std.mem.eql(u8, &hv.pin.token, token)) return hv;
+            }
+            return null;
+        }
+
+        fn sweepUnused(pt: *@This(), gpa: Allocator, collect: bool) void {
+            const bg_alloc = std.heap.c_allocator;
+            var names: std.ArrayList([]u8) = .empty;
+            var cleanup_ok = collect and pt.mods_root != null;
+
+            var i: usize = 0;
+            while (i < pt.held_versions.items.len) {
+                const hv = &pt.held_versions.items[i];
+                if (hv.in_list or hv.slots > 0) {
+                    i += 1;
+                    continue;
+                }
+                var removed = pt.held_versions.swapRemove(i);
+                if (cleanup_ok) {
+                    const seen = for (names.items) |existing| {
+                        if (std.mem.eql(u8, existing, removed.pin.name)) break true;
+                    } else false;
+                    if (!seen) {
+                        if (bg_alloc.dupe(u8, removed.pin.name)) |name_copy| {
+                            names.append(bg_alloc, name_copy) catch {
+                                bg_alloc.free(name_copy);
+                                cleanup_ok = false;
+                            };
+                        } else |_| {
+                            cleanup_ok = false;
+                        }
+                    }
+                }
+                removed.pin.release(gpa, pt.io);
+            }
+
+            if (!cleanup_ok or names.items.len == 0) {
+                for (names.items) |n| bg_alloc.free(n);
+                names.deinit(bg_alloc);
+                if (collect and pt.mods_root != null and !cleanup_ok) {
+                    debug_trace.logf("mods", "mod cleanup not started: out of memory; the next change of the mod collects", .{});
+                }
+                return;
+            }
+            const root_copy = bg_alloc.dupe(u8, pt.mods_root.?) catch {
+                for (names.items) |n| bg_alloc.free(n);
+                names.deinit(bg_alloc);
+                debug_trace.logf("mods", "mod cleanup not started: out of memory; the next change of the mod collects", .{});
+                return;
+            };
+            const owned_names = names.toOwnedSlice(bg_alloc) catch {
+                bg_alloc.free(root_copy);
+                for (names.items) |n| bg_alloc.free(n);
+                names.deinit(bg_alloc);
+                debug_trace.logf("mods", "mod cleanup not started: out of memory; the next change of the mod collects", .{});
+                return;
+            };
+            mods.mod_pins.collectDetached(bg_alloc, root_copy, owned_names, mods.realModPinsOps());
+        }
+    };
 
     const Flags = struct {
         needs_login: bool = false,
@@ -547,6 +812,10 @@ pub const Runtime = struct {
         /// next is the one it had before, not a sign-in. Only the moments after the refusal count:
         /// see `refusalRecent`.
         refused_new_ms: ?i64 = null,
+        /// What `dropped_tools` made of the list whose `fingerprint` is `dropped_key`, so a list is read once and
+        /// not at every status snapshot.
+        read_here: dropped_tools.Reading = .{},
+        dropped_key: ?u64 = null,
     };
 
     /// A refresh the engine said was due: waiting for its login's refresh lock,
@@ -572,6 +841,20 @@ pub const Runtime = struct {
         configs: []const mcp_contract.McpServerConfig,
         inherited: *const std.process.Environ.Map,
         options: Options,
+    ) !void {
+        return r.startOwner(gpa, io, configs, inherited, options, true);
+    }
+
+    /// `start`, and with `owner_thread` false the owner thread is left unstarted, so a test can run the
+    /// owner's steps itself, one at a time, and `deinit` ends it.
+    fn startOwner(
+        r: *Runtime,
+        gpa: Allocator,
+        io: std.Io,
+        configs: []const mcp_contract.McpServerConfig,
+        inherited: *const std.process.Environ.Map,
+        options: Options,
+        comptime owner_thread: bool,
     ) !void {
         r.* = .{
             .gpa = gpa,
@@ -659,16 +942,20 @@ pub const Runtime = struct {
             try local_engine.appendSlice(scratch.allocator(), resolved.engine);
             r.resolved.engine_server = try arena.dupe(usize, resolved.engine_server);
         }
-        try r.engine.init(io, gpa, .{ .context = r, .allow = allow, .log = log }, .{
+        try r.pin_tracker.prepare(gpa, io, options.mod_pins, options.mods_root, local_engine.items, r.resolved.engine_server, r.resolved.servers, null);
+        errdefer r.pin_tracker.deinit(gpa);
+        try r.engine.init(io, gpa, .{ .context = r, .prepare_tls = &tls_roots.prepareAnyClient, .allow = allow, .log = log, .slot_destroyed = onSlotDestroyed }, .{
             .client = .{ .info = .{ .name = "fx", .version = options.client_version }, .capabilities = declaredCapabilities(options.questions) },
             .gate = mcp.core.engine.limitsFor(options.idle_ms),
+            .judge = dropped_tools.judge(&r.gpa),
         }, local_engine.items);
         errdefer r.engine.deinit();
+        r.pin_tracker.commit(gpa, options.mod_pins);
         try r.publish();
-        r.thread = try std.Thread.spawn(.{}, run, .{r});
+        if (owner_thread) r.thread = try std.Thread.spawn(.{}, run, .{r});
     }
 
-    /// Replaced: from now until `deinit`, no other runtime starts a server.
+    /// Replaced: from now until the end of the retired count (`retireEnded`), no other runtime starts a server.
     /// This one still takes every request, so calls that began here finish.
     pub fn retire(r: *Runtime) void {
         if (!r.retired.swap(true, .acq_rel)) retireStarted();
@@ -680,13 +967,23 @@ pub const Runtime = struct {
         return !r.retired.load(.acquire) and retiring.load(.acquire) != 0;
     }
 
-    /// Ends every waiting request, stops the servers, and joins the owner.
+    /// `teardown`, then the end of the retired count, for a runtime that does not live inside something that is
+    /// freed after it.
     pub fn deinit(r: *Runtime) void {
+        if (r.teardown()) retireEnded();
+    }
+
+    /// Ends every waiting request, stops the servers, and joins the owner. Returns whether the runtime was retired:
+    /// then the caller frees the memory it lives in and calls `retireEnded`, so that nothing counts it as gone while
+    /// that memory is still allocated.
+    pub fn teardown(r: *Runtime) bool {
         r.mutex.lockUncancelable(r.io);
         r.stopping = true;
         r.mutex.unlock(r.io);
         r.engine.wake();
-        if (r.thread) |t| t.join();
+        // The no-thread path is for tests only: one started with `startOwner(…, false)` ends its owner's steps here.
+        // It is compiled only into tests, so other builds, such as the terminal wasm, never reach the owner's loop.
+        if (r.thread) |t| t.join() else if (builtin.is_test) r.shutdown();
         // The owner ended every request; let their callers leave first.
         while (r.active.load(.acquire) != 0) std.Io.sleep(r.io, .fromMilliseconds(1), .awake) catch {};
         r.queue.deinit(r.gpa);
@@ -707,10 +1004,10 @@ pub const Runtime = struct {
         r.gpa.free(r.tools_epochs);
         r.snapshot_arena.deinit();
         r.arena.deinit();
+        r.pin_tracker.deinit(r.gpa);
         const was_retired = r.retired.load(.acquire);
         r.* = undefined;
-        // Its servers are down: the others may start theirs.
-        if (was_retired) retireEnded();
+        return was_retired;
     }
 
     /// Every configured server's status, copied into `alloc`. Waits for the
@@ -734,6 +1031,7 @@ pub const Runtime = struct {
         for (r.snapshot, out) |s, *o| {
             o.* = s;
             o.name = try alloc.dupe(u8, s.name);
+            if (s.mod_name) |m| o.mod_name = try alloc.dupe(u8, m);
             if (s.version) |v| o.version = try alloc.dupe(u8, v);
             if (s.last_error) |e| o.last_error = try alloc.dupe(u8, e);
             if (s.tools_error) |t| o.tools_error = try alloc.dupe(u8, t);
@@ -822,7 +1120,17 @@ pub const Runtime = struct {
     /// `configs` and `inherited` are read only during the call. The host's
     /// lifecycle is modeled in `tests/tla/mcp_host/HostLifecycle.tla`.
     pub fn reload(r: *Runtime, configs: []const mcp_contract.McpServerConfig, inherited: *const std.process.Environ.Map) Error!Reloaded {
-        var req: Request = .{ .kind = .{ .reload = .{ .configs = configs, .inherited = inherited } }, .alloc = r.gpa };
+        return r.reloadWithPins(configs, inherited, if (build_options.libfx) .{} else null, if (build_options.libfx) .{} else null);
+    }
+
+    pub fn reloadWithPins(
+        r: *Runtime,
+        configs: []const mcp_contract.McpServerConfig,
+        inherited: *const std.process.Environ.Map,
+        mod_pins: ModPinsArg,
+        mods_root: ModsRootArg,
+    ) Error!Reloaded {
+        var req: Request = .{ .kind = .{ .reload = .{ .configs = configs, .inherited = inherited, .mod_pins = mod_pins, .mods_root = mods_root } }, .alloc = r.gpa };
         try r.submit(&req, null);
         return switch (req.result) {
             .reloaded => |done| done,
@@ -949,6 +1257,10 @@ pub const Runtime = struct {
         const answer = asker.ask(asker.context, scratch.allocator(), .{
             .server = pending.name,
             .input_requests_json = pending.json,
+            .requests = switch (pending.reply) {
+                .input => |input| input.requests,
+                else => &.{},
+            },
             .version = pending.version,
             .url_wait = if (pending.reply == .url_wait) &req.url_signal else null,
         }) catch |err| answer: {
@@ -1046,7 +1358,9 @@ pub const Runtime = struct {
                     const dropped_stopping = if (req.kind.starts()) |name| r.engine.stopping(name) else false;
                     if ((retiring_now and req.kind.mayStart()) or dropped_stopping) held: {
                         r.queue.append(r.gpa, req) catch break :held; // out of memory: handled now
-                        if (dropped_stopping) r.holding = true;
+                        // The count of retired runtimes can fall to 0 before the owner naps, and nothing wakes it then
+                        // (`tests/tla/mcp_host/OwnerWake.tla` `HeldStartLooksAgainSoon`).
+                        r.holding = true;
                         continue;
                     }
                     taken.items[kept] = req;
@@ -1118,7 +1432,7 @@ pub const Runtime = struct {
                 };
                 r.finish(req, .ok);
             },
-            .reload => |c| r.finish(req, .{ .reloaded = try r.applyReload(c.configs, c.inherited) }),
+            .reload => |c| r.finish(req, .{ .reloaded = try r.applyReload(c.configs, c.inherited, c.mod_pins, c.mods_root) }),
             .call => |c| {
                 const i = r.serverIndex(c.server) orelse return r.finish(req, .{ .call = .unknown_server });
                 if (r.resolved.servers[i].held != null) return r.finish(req, .{ .failed = error.Held });
@@ -1176,7 +1490,7 @@ pub const Runtime = struct {
                 defer scratch.deinit();
                 switch (a.pending.reply) {
                     .input => |input| {
-                        const values = if (a.json) |json| inputValues(scratch.allocator(), json, input.keys) else null;
+                        const values = if (a.json) |json| inputValuesOf(scratch.allocator(), json, input.requests) else null;
                         if (values) |v| r.respondCall(input.call, v) catch |err| {
                             debug_trace.logf("mcp", "MCP answer not sent server={s} err={s}", .{ name, @errorName(err) });
                         } else {
@@ -1286,7 +1600,7 @@ pub const Runtime = struct {
                 if (r.confirmingLogin(i)) {
                     debug_trace.logf("mcp", "MCP login dropped server={s} reason=signed out while it waited for the server", .{s.name});
                     r.endLogin(i);
-                    r.notify(.{ .sign_in_failed = .{ .server = s.name, .reason = "signed out before the server answered" } });
+                    r.signInEnded(.{ .sign_in_failed = .{ .server = s.name, .reason = "signed out before the server answered" } }, .{ .host = .signed_out });
                 }
                 r.flags[i] = .{};
                 // A program that exits next would lose a revocation still on
@@ -1405,7 +1719,7 @@ pub const Runtime = struct {
                 try r.saveCredential(i);
                 r.flags[i] = .{ .signed_in = true };
                 r.endLogin(i);
-                r.notify(if (how == .accepted) .{ .signed_in = name } else .{ .signed_in_unchecked = name });
+                r.signInEnded(if (how == .accepted) .{ .signed_in = name } else .{ .signed_in_unchecked = name }, .none);
             },
             .refused => |reason| {
                 debug_trace.logf("mcp", "MCP new login dropped server={s} reason=server refused the new login status=401 error={s}", .{ name, logCode(reason.code) });
@@ -1419,7 +1733,7 @@ pub const Runtime = struct {
                 // Nothing was saved, so there is nothing to say beyond the sign-in's failure.
                 r.flags[i] = .{ .needs_login = true, .refused_new_ms = r.nowMs() };
                 r.endLogin(i);
-                r.notify(.{ .sign_in_failed = .{ .server = name, .reason = text } });
+                r.signInEnded(.{ .sign_in_failed = .{ .server = name, .reason = text } }, .{ .login = reason.kind });
                 r.endToolWaiters(i, .needs_login);
             },
         }
@@ -1514,7 +1828,7 @@ pub const Runtime = struct {
                 continue;
             }
             r.engine.cancelSignIn(name) catch {};
-            r.notify(.{ .sign_in_failed = .{ .server = name, .reason = "the browser didn't come back within 5 minutes" } });
+            r.signInEnded(.{ .sign_in_failed = .{ .server = name, .reason = "the browser didn't come back within 5 minutes" } }, .{ .host = .browser_timeout });
             r.endLogin(l.server);
         }
     }
@@ -1560,7 +1874,7 @@ pub const Runtime = struct {
         switch (event.kind) {
             // A failed attempt ends the waits for tools with its reason; the
             // engine keeps trying, so a later request may still get them.
-            .phase => |phase| if (phase == .backoff or phase == .failed) {
+            .phase => |phase| if (explainsFailure(phase)) {
                 r.endToolWaiters(i, .failed);
                 // The request that checks a new login failed to get an answer. Not a refusal,
                 // unless the server's 401 stands (`checkFailed`).
@@ -1631,7 +1945,7 @@ pub const Runtime = struct {
                     "its reply was larger than fx reads in one message, so fx dropped it";
             }
             if (result == .ended and result.ended.outcome == .transport_failed) {
-                const down = if (r.enginePhase(index)) |p| p == .backoff or p == .failed else false;
+                const down = if (r.enginePhase(index)) |p| explainsFailure(p) else false;
                 if (down) result.ended.why = r.failureText(req.alloc, index) catch null;
             }
             // The server sent something fx could not read: a 2xx body that is no JSON-RPC message,
@@ -1713,6 +2027,7 @@ pub const Runtime = struct {
                         // Why the server refused is kept for when the store reads: the status
                         // says the store can't be read until then.
                         r.flags[i].login.set(reasonOf(required));
+                        sign_in_events.record(name, .needs_login, .{ .host = .store_unreadable });
                         debug_trace.logf("mcp", "MCP login not asked for server={s} reason=saved logins not read err={s}", .{ name, @errorName(err) });
                         return r.endToolWaiters(i, .failed);
                     }
@@ -1730,7 +2045,7 @@ pub const Runtime = struct {
                 } else {
                     debug_trace.logf("mcp", "MCP login needed server={s} reason={s}", .{ name, if (required.step_up) "more scopes" else "sign-in required" });
                 }
-                r.notify(.{ .needs_login = name });
+                r.signInEnded(.{ .needs_login = name }, .{ .login = reason.kind });
                 // Nothing comes until someone logs in.
                 r.endToolWaiters(i, .needs_login);
             },
@@ -1753,7 +2068,7 @@ pub const Runtime = struct {
                 const l = r.loginFor(i) orelse {
                     try r.saveCredential(i);
                     r.flags[i] = .{ .signed_in = true };
-                    return r.notify(.{ .signed_in = name });
+                    return r.signInEnded(.{ .signed_in = name }, .none);
                 };
                 l.confirming = true;
                 l.deadline_ms = r.nowMs() + confirm_wait_ms;
@@ -1764,12 +2079,15 @@ pub const Runtime = struct {
                 };
             },
             .sign_in_failed => |f| {
+                // The host's own end of a login (the browser's deadline, a logout, a config change) cancels the
+                // engine's flow, which then reports it as cancelled: a login has one end, the host's first.
+                if (r.loginFor(i) == null) return debug_trace.logf("mcp", "MCP late sign-in end dropped server={s} why={s}", .{ name, @tagName(f.why) });
                 // The message can point into the callback address the login
                 // holds, so it is put in words before the login goes.
                 var buffer: [512]u8 = undefined;
                 const reason = signInFailure(&buffer, f.why, f.message);
                 r.endLogin(i);
-                r.notify(.{ .sign_in_failed = .{ .server = name, .reason = reason } });
+                r.signInEnded(.{ .sign_in_failed = .{ .server = name, .reason = reason } }, .{ .failure = f.why });
             },
             .tools_stale => _ = r.tools_epochs[i].fetchAdd(1, .release),
             // A new login's tokens are saved once the server has taken them
@@ -2056,7 +2374,7 @@ pub const Runtime = struct {
                 if (r.flags[i].not_saved) return;
                 r.flags[i].not_saved = true;
                 var buf: [320]u8 = undefined;
-                r.notify(.{ .not_saved = .{ .server = s.name, .reason = r.ensureCredentialStore().writeFailure(&buf, err) } });
+                r.signInEnded(.{ .not_saved = .{ .server = s.name, .reason = r.ensureCredentialStore().writeFailure(&buf, err) } }, .{ .host = .store_write_failed });
             }
         } else {
             // The tokens are gone, so this process is signed out whatever
@@ -2076,7 +2394,13 @@ pub const Runtime = struct {
 
     /// The owner's side of `reload`. What can fail before a server is touched
     /// comes first; only the engine's own reload can fail after that.
-    fn applyReload(r: *Runtime, configs: []const mcp_contract.McpServerConfig, inherited: *const std.process.Environ.Map) !Reloaded {
+    fn applyReload(
+        r: *Runtime,
+        configs: []const mcp_contract.McpServerConfig,
+        inherited: *const std.process.Environ.Map,
+        mod_pins: ModPinsArg,
+        mods_root: ModsRootArg,
+    ) !Reloaded {
         var scratch: std.heap.ArenaAllocator = .init(r.gpa);
         defer scratch.deinit();
         const s = scratch.allocator();
@@ -2109,7 +2433,7 @@ pub const Runtime = struct {
                 if (!next.shared[j]) continue;
                 const key = sh.keyOf(server.name) orelse continue;
                 const c = kept_next_engine[std.mem.findScalar(usize, next.engine_server, j) orelse continue];
-                if (std.mem.eql(u8, &key, &share_key.of(c))) kept_shared[j] = true;
+                if (std.mem.eql(u8, &key, &share_key.ofMod(c, server.mod_name))) kept_shared[j] = true;
             }
             // Any other slot goes: its key changed, it was removed, or it is
             // no longer shared. Its calls end as cancelled through the
@@ -2176,8 +2500,11 @@ pub const Runtime = struct {
             dropped = true;
             r.dropServer(i, next.servers);
         };
+        try r.pin_tracker.prepare(r.gpa, r.io, mod_pins, mods_root, local_configs.items, local_servers.items, next.servers, &r.engine);
+        errdefer r.pin_tracker.rollback(r.gpa);
         // The engine copies what it keeps; the rest goes with `scratch`.
         try r.engine.reload(local_configs.items);
+        r.pin_tracker.commit(r.gpa, mod_pins);
         r.moveServers(to);
         r.mutex.lockUncancelable(r.io);
         const old_flags = r.flags;
@@ -2254,7 +2581,7 @@ pub const Runtime = struct {
                 std.mem.print(&buf, "the MCP config changed before the browser came back; run /mcp login {s} again", .{name}) catch "the MCP config changed before the browser came back"
             else
                 "the MCP config changed before the browser came back";
-            r.notify(.{ .sign_in_failed = .{ .server = name, .reason = reason } });
+            r.signInEnded(.{ .sign_in_failed = .{ .server = name, .reason = reason } }, .{ .host = .config_changed });
             r.endLogin(i);
         }
         var k: usize = 0;
@@ -2360,7 +2687,7 @@ pub const Runtime = struct {
             var buf: [320]u8 = undefined;
             const reason = std.mem.print(&buf, "the MCP config changed before the browser came back; run /mcp login {s} again", .{name}) catch
                 "the MCP config changed before the browser came back; sign in again";
-            r.notify(.{ .sign_in_failed = .{ .server = name, .reason = reason } });
+            r.signInEnded(.{ .sign_in_failed = .{ .server = name, .reason = reason } }, .{ .host = .config_changed });
             r.endLogin(server);
         }
         // A shared call still waiting ends as cancelled: the owner is told,
@@ -2387,6 +2714,11 @@ pub const Runtime = struct {
         // Before the engine: the adapter's reader thread wakes it.
         if (r.shared) |*s| s.deinit();
         r.engine.deinit();
+        // A retired host was replaced while fx may stay running (including when
+        // loadHost returns null for zero servers), so collect its dropped mod
+        // versions once its servers stop (`tests/tla/mods/ModServe.tla`
+        // RemovedVersionsGo, `tests/tla/mcp_host/HostSwap.tla` Destroyed).
+        r.pin_tracker.releaseAll(r.gpa, r.retired.load(.acquire));
     }
 
     /// Rebuilds the status snapshot from the engine.
@@ -2396,7 +2728,7 @@ pub const Runtime = struct {
         const a = next_arena.allocator();
         const out = try a.alloc(Status, r.resolved.servers.len);
         for (r.resolved.servers, out, 0..) |s, *o, i| {
-            o.* = .{ .name = s.name, .source = s.source, .transport = s.transport, .state = .idle, .missing = s.missing };
+            o.* = .{ .name = s.name, .source = s.source, .mod_name = s.mod_name, .transport = s.transport, .state = .idle, .missing = s.missing };
             if (s.held) |h| {
                 o.state = switch (h) {
                     .disabled => .disabled,
@@ -2420,10 +2752,7 @@ pub const Runtime = struct {
             o.tools = st.tools;
             // The engine keeps its last failure; it explains a server that is
             // down, not one that is back or stopped to wait for a sign-in.
-            o.last_error = switch (o.state) {
-                .failed, .retrying => try r.failureText(a, i),
-                else => null,
-            };
+            o.last_error = if (explainsFailure(st.phase)) try r.failureText(a, i) else null;
             // A shared server runs in the owner, which keeps no sign-in state
             // for this session: a login there belongs to no session.
             const on_owner = if (r.shared) |*sh| sh.has(s.name) else false;
@@ -2443,7 +2772,19 @@ pub const Runtime = struct {
                 }
             }
             // The engine lends the words until its next refusal.
-            if (o.state == .ready and !o.needs_login) o.tools_error = if (st.list_refusal) |words| try a.dupe(u8, words) else null;
+            if (o.state == .ready and !o.needs_login) {
+                o.tools_error = if (st.list_refusal) |words| try a.dupe(u8, words) else null;
+                o.tools_unavailable = if (o.tools_error != null) st.list_unavailable else 0;
+            }
+            if (o.state == .ready) {
+                o.tools_pending = st.tools_pending;
+                o.dropped = st.dropped;
+                // The tools it counts are the ones it lists and the model gets: the host's reading keeps them.
+                if (r.hostReading(i, s.name)) |read| {
+                    o.dropped.merge(read.dropped);
+                    o.tools = read.kept;
+                }
+            }
             if (r.instructionsOf(s.name)) |t| o.instructions = try a.dupe(u8, t);
         }
         r.mutex.lockUncancelable(r.io);
@@ -2513,26 +2854,12 @@ pub const Runtime = struct {
         return null;
     }
 
+    /// Keeps the round's requests for the question UI and the answer, as copies of the slices the engine read.
     fn inputQuestion(r: *Runtime, i: usize, call_handle: engine.Handle, requests: []const mcp.mrtr.Request) Allocator.Error!Pending {
-        const keys = try r.gpa.alloc([]u8, requests.len);
-        var made: usize = 0;
-        errdefer {
-            for (keys[0..made]) |k| r.gpa.free(k);
-            r.gpa.free(keys);
-        }
-        var out: std.Io.Writer.Allocating = .init(r.gpa);
-        defer out.deinit();
-        // An allocating writer fails only when allocation does.
-        out.writer.writeByte('{') catch return error.OutOfMemory;
-        for (requests, keys, 0..) |request, *key, n| {
-            key.* = try r.gpa.dupe(u8, request.key);
-            made += 1;
-            if (n > 0) out.writer.writeByte(',') catch return error.OutOfMemory;
-            out.writer.print("{s}:{s}", .{ request.key, request.raw }) catch return error.OutOfMemory;
-        }
-        out.writer.writeByte('}') catch return error.OutOfMemory;
-        const json = try out.toOwnedSlice();
-        return .{ .name = r.resolved.servers[i].name, .server = r.ids[i], .json = json, .version = r.versionCopy(i), .reply = .{ .input = .{ .call = call_handle, .keys = keys } } };
+        const kept = try keepRequests(r.gpa, requests);
+        errdefer kept.free(r.gpa);
+        const json = try r.gpa.alloc(u8, 0);
+        return .{ .name = r.resolved.servers[i].name, .server = r.ids[i], .json = json, .version = r.versionCopy(i), .reply = .{ .input = .{ .call = call_handle, .requests = kept.requests, .bytes = kept.bytes } } };
     }
 
     fn versionCopy(r: *Runtime, i: usize) ?[]u8 {
@@ -2542,6 +2869,13 @@ pub const Runtime = struct {
 
     fn notify(r: *Runtime, notice: Notice) void {
         if (r.options.notify) |n| n.notice(n.context, notice);
+    }
+
+    /// A sign-in's end: kept for `/trace` first (`sign_in_events`), so what the shell then
+    /// says is already in the report.
+    fn signInEnded(r: *Runtime, notice: Notice, reason: sign_in_events.Reason) void {
+        if (signInEvent(notice)) |event| sign_in_events.record(event.server, event.kind, reason);
+        r.notify(notice);
     }
 
     fn serverIndex(r: *const Runtime, name: []const u8) ?usize {
@@ -2571,6 +2905,23 @@ pub const Runtime = struct {
             return;
         };
         return r.engine.needTools(name);
+    }
+
+    /// What the host's reading makes of server `name`'s list now, read again only when the list changed: the tools it
+    /// keeps and the ones it leaves out. Null when the list can't be read now, or the count ran out of memory, which
+    /// the next snapshot tries again.
+    fn hostReading(r: *Runtime, i: usize, name: []const u8) ?dropped_tools.Reading {
+        const list = r.toolListOf(name) catch return null;
+        const key = list.fingerprint();
+        const flags = &r.flags[i];
+        if (flags.dropped_key == key) return flags.read_here;
+        flags.read_here = dropped_tools.reading(r.gpa, list) catch |err| {
+            debug_trace.logf("mcp", "MCP left-out tools not counted server={s} err={s}", .{ name, @errorName(err) });
+            flags.dropped_key = null;
+            return null;
+        };
+        flags.dropped_key = key;
+        return flags.read_here;
     }
 
     fn toolListOf(r: *Runtime, name: []const u8) engine.Error!*const mcp.tools.List {
@@ -2692,7 +3043,20 @@ pub const Runtime = struct {
 
     fn lastError(r: *Runtime, alloc: Allocator, i: usize) Allocator.Error![]u8 {
         if (try r.unreadText(alloc, i)) |why| return why;
-        return (try r.failureText(alloc, i)) orelse try alloc.dupe(u8, "the server is unavailable");
+        if (r.statusOf(i)) |st| switch (saysWhy(st.phase, st.last_error != null, st.list_refusal != null)) {
+            .failure => if (try r.failureText(alloc, i)) |why| return why,
+            .refusal => if (try r.refusalText(alloc, i)) |why| return why,
+            .none => {},
+        };
+        return try alloc.dupe(u8, "the server is unavailable");
+    }
+
+    /// Why fx refused server `i`'s last tool list, in `alloc`: the words `Status.tools_error` has, so a screen, a
+    /// status and what the model is told all give one reason. Null when it refused none.
+    fn refusalText(r: *Runtime, alloc: Allocator, i: usize) Allocator.Error!?[]u8 {
+        const st = r.statusOf(i) orelse return null;
+        // The engine lends the words until its next refusal.
+        return if (st.list_refusal) |words| try alloc.dupe(u8, words) else null;
     }
 
     /// Why server `i` has no login, in `alloc`, when that's because the
@@ -2740,14 +3104,26 @@ pub const Runtime = struct {
         };
     }
 
+    /// The tools of server `name`'s list that the host keeps (`dropped_tools.read`), each copied into `alloc`. One it
+    /// leaves out is traced here and is in no list.
     fn copyTools(r: *Runtime, alloc: Allocator, name: []const u8) Allocator.Error![]Tool {
         const list = r.toolListOf(name) catch return &.{};
-        const out = try alloc.alloc(Tool, list.len());
-        for (out, 0..) |*t, k| {
+        var out: std.ArrayList(Tool) = .empty;
+        var scratch: std.heap.ArenaAllocator = .init(r.gpa);
+        defer scratch.deinit();
+        for (0..list.len()) |k| {
             const tool = list.get(k);
-            t.* = .{ .name = try alloc.dupe(u8, tool.name), .raw = try alloc.dupe(u8, tool.raw) };
+            _ = scratch.reset(.retain_capacity);
+            switch (try dropped_tools.read(scratch.allocator(), tool.raw)) {
+                .tool => {},
+                .left_out => |left_out| {
+                    debug_trace.logf("mcp", "MCP tool left out server={s} tool={s} err={s}", .{ name, tool.name, @errorName(left_out.err) });
+                    continue;
+                },
+            }
+            try out.append(alloc, .{ .name = try alloc.dupe(u8, tool.name), .raw = try alloc.dupe(u8, tool.raw) });
         }
-        return out;
+        return out.items;
     }
 
     /// A login saved since by another fx, taken in place of asking for one;
@@ -2773,7 +3149,7 @@ pub const Runtime = struct {
             return true;
         }
         debug_trace.logf("mcp", "MCP login saved by another fx taken server={s}", .{s.name});
-        r.notify(.{ .signed_in = s.name });
+        r.signInEnded(.{ .signed_in = s.name }, .none);
         return true;
     }
 
@@ -2983,6 +3359,11 @@ pub const Runtime = struct {
     fn log(_: *anyopaque, server: []const u8, line: []const u8) void {
         debug_trace.logf("mcp", "MCP server stderr server={s} line={s}", .{ server, line[0..@min(line.len, 512)] });
     }
+
+    fn onSlotDestroyed(context: *anyopaque, host_tag: u64) void {
+        const r: *Runtime = @ptrCast(@alignCast(context));
+        r.pin_tracker.onSlotDestroyed(r.gpa, host_tag);
+    }
 };
 
 /// Wakes the runtime's owner thread when the owner client has a frame.
@@ -2997,6 +3378,18 @@ fn declaredCapabilities(questions: elicitation.Capabilities) []const u8 {
     if (questions.form) return "{\"elicitation\":{\"form\":{}}}";
     if (questions.url) return "{\"elicitation\":{\"url\":{}}}";
     return "{}";
+}
+
+/// The event a notice leaves for `/trace`. The address a login opens at is no end.
+fn signInEvent(notice: Notice) ?struct { server: []const u8, kind: sign_in_events.Kind } {
+    return switch (notice) {
+        .authorize => null,
+        .signed_in => |server| .{ .server = server, .kind = .signed_in },
+        .signed_in_unchecked => |server| .{ .server = server, .kind = .signed_in_unchecked },
+        .sign_in_failed => |failed| .{ .server = failed.server, .kind = .sign_in_failed },
+        .needs_login => |server| .{ .server = server, .kind = .needs_login },
+        .not_saved => |saved| .{ .server = saved.server, .kind = .not_saved },
+    };
 }
 
 /// Why a sign-in failed, in words, with the authorization server's own when
@@ -3034,6 +3427,88 @@ test "a saved login taken back counts as the one from before a refusal only for 
     try std.testing.expect(!refusalRecent(5_000, 5_000 + 3 * 60 * 60 * 1000));
 }
 
+test "every notice but the address to sign in at leaves an event of its own kind for the server it names" {
+    const pairs = [_]struct { Notice, sign_in_events.Kind }{
+        .{ .{ .signed_in = "a" }, .signed_in },
+        .{ .{ .signed_in_unchecked = "a" }, .signed_in_unchecked },
+        .{ .{ .sign_in_failed = .{ .server = "a", .reason = "it said no" } }, .sign_in_failed },
+        .{ .{ .needs_login = "a" }, .needs_login },
+        .{ .{ .not_saved = .{ .server = "a", .reason = "disk full" } }, .not_saved },
+    };
+    for (pairs) |pair| {
+        const event = signInEvent(pair[0]).?;
+        try std.testing.expectEqualStrings("a", event.server);
+        try std.testing.expectEqual(pair[1], event.kind);
+    }
+    try std.testing.expect(signInEvent(.{ .authorize = .{ .server = "a", .url = "https://as.example/authorize" } }) == null);
+}
+
+test "a notice's words never reach the event it leaves" {
+    sign_in_events.reset();
+    defer sign_in_events.reset();
+    var runtime: Runtime = undefined;
+    runtime.options = .{ .client_version = "test", .credentials = .{ .detect = "" } };
+    const hostile = "token=sk-live-0123456789abcdef \x1b[31m";
+    runtime.signInEnded(.{ .sign_in_failed = .{ .server = "fixture", .reason = hostile } }, .{ .failure = .redemption });
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const snap = try sign_in_events.snapshot(arena.allocator());
+    try std.testing.expectEqual(@as(usize, 1), snap.events.len);
+    try std.testing.expectEqualStrings("fixture", snap.events[0].server());
+    try std.testing.expectEqualStrings("redemption", snap.events[0].reason.name());
+    try std.testing.expect(std.mem.find(u8, std.mem.asBytes(&snap.events[0]), "sk-live") == null);
+}
+
+/// Counts what the host tells the shell about sign-ins.
+const SignInNotices = struct {
+    failed: usize = 0,
+
+    fn notice(context: *anyopaque, n: Notice) void {
+        const counts: *SignInNotices = @ptrCast(@alignCast(context));
+        if (n == .sign_in_failed) counts.failed += 1;
+    }
+};
+
+/// A login of server 0 that the browser never came back to, past its deadline. The test is the owner thread.
+fn startExpiredLogin(r: *Runtime, f: *Fixture, counts: *SignInNotices, configs: []const mcp_contract.McpServerConfig) !void {
+    var options = f.options();
+    options.notify = .{ .context = counts, .notice = SignInNotices.notice };
+    try r.startOwner(testing.allocator, testing.io, configs, &f.inherited, options, false);
+    errdefer r.deinit();
+    var listener = try loopback.Listener.open(r.io, null);
+    errdefer listener.close(r.io);
+    const l = try r.gpa.create(Login);
+    errdefer r.gpa.destroy(l);
+    l.* = .{ .runtime = r, .server = 0, .name = r.resolved.servers[0].name, .listener = listener, .deadline_ms = r.nowMs() - 1, .open_browser = false };
+    try r.logins.append(r.gpa, l);
+}
+
+test "a login the host ended at its browser deadline has that one end, whatever the engine says after" {
+    sign_in_events.reset();
+    defer sign_in_events.reset();
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var counts: SignInNotices = .{};
+    var r: Runtime = undefined;
+    try startExpiredLogin(&r, &f, &counts, &configs);
+    defer r.deinit();
+
+    r.expireLogins();
+    try testing.expect(r.loginFor(0) == null);
+    // The engine's flow, cancelled by that end, reports it as cancelled a moment later.
+    try r.onServer(0, "fake", .{ .sign_in_failed = .{ .why = .cancelled, .message = null } });
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const snap = try sign_in_events.snapshot(arena.allocator());
+    try testing.expectEqual(@as(usize, 1), snap.events.len);
+    try testing.expectEqual(sign_in_events.Kind.sign_in_failed, snap.events[0].kind);
+    try testing.expectEqualStrings("browser_timeout", snap.latestWhy("fake").?.reason.name());
+    try testing.expectEqual(@as(usize, 1), counts.failed);
+}
+
 test "a failed sign-in says why in words, with the server's own" {
     var buffer: [512]u8 = undefined;
     try std.testing.expectEqualStrings("it didn't accept the sign-in (invalid_grant: The code expired)", signInFailure(&buffer, .redemption, "invalid_grant: The code expired."));
@@ -3045,6 +3520,24 @@ test "a failed sign-in says why in words, with the server's own" {
     const said = signInFailure(&buffer, .redemption, long);
     try std.testing.expect(std.unicode.utf8ValidateSlice(said));
     try std.testing.expect(said.len < 340);
+}
+
+/// Whether the engine's last failure explains a server in `phase`: it is down (retrying or failed), not back and not
+/// stopped to wait for a sign-in. The engine keeps the failure after the server is ready again, so the status and
+/// what the model is told both ask this before they say it.
+fn explainsFailure(phase: engine.Phase) bool {
+    return switch (phase) {
+        .backoff, .failed => true,
+        .idle, .connecting, .ready => false,
+    };
+}
+
+/// What says why a server has no tools: its failure while it is down, else the refusal of its list, else nothing.
+const WhySaid = enum { failure, refusal, none };
+
+fn saysWhy(phase: engine.Phase, has_failure: bool, has_refusal: bool) WhySaid {
+    if (has_failure and explainsFailure(phase)) return .failure;
+    return if (has_refusal) .refusal else .none;
 }
 
 fn writeFailure(w: *std.Io.Writer, why: []const u8, exit: ?mcp.stdio.Exit, stray: ?[]const u8, tail: ?[]const u8) std.Io.Writer.Error!void {
@@ -3082,23 +3575,83 @@ fn describeFailure(why: []const u8) []const u8 {
         .{ "process", "its process exited" },
         .{ "FileNotFound", "its command was not found" },
         .{ "AccessDenied", "its command could not be run (permission denied)" },
+        .{ "SslCertFileUnusable", tls_roots.unusable_file_text },
+        .{ "CertificateBundleLoadFailure", tls_roots.load_failed_text },
     };
     for (known) |entry| if (std.mem.eql(u8, entry[0], why)) return entry[1];
     return why;
 }
 
-/// The answers to a call's input requests, in the order of `keys` (JSON
-/// string tokens); null when one is missing or the answers aren't an object.
+/// The answers to a call's input requests, in the order of `requests`.
+fn inputValuesOf(a: Allocator, json: []const u8, requests: []const core_mrtr.RawRequest) ?[]const []const u8 {
+    const keys = a.alloc([]const u8, requests.len) catch return null;
+    for (requests, keys) |request, *key| key.* = request.key;
+    return inputValues(a, json, keys);
+}
+
+/// The answers to a call's input requests, in the order of `keys` (JSON string tokens as the server wrote them), as
+/// the slices of `json` that hold them: each is given back as it was written, and the engine writes it under its own
+/// key. A key matches whichever way its name is spelled. Null when one is missing or the answers aren't an object.
 fn inputValues(a: Allocator, json: []const u8, keys: []const []const u8) ?[]const []const u8 {
-    const answers = std.json.parseFromSliceLeaky(std.json.Value, a, json, .{ .parse_numbers = false }) catch return null;
-    if (answers != .object) return null;
     const values = a.alloc([]const u8, keys.len) catch return null;
-    for (keys, values) |token, *value| {
-        const key = json_decode.parseFromSliceLeaky([]const u8, a, token, .{}) catch return null;
-        const answer = answers.object.get(key) orelse return null;
-        value.* = std.json.Stringify.valueAlloc(a, answer, .{}) catch return null;
+    const found = a.alloc(bool, keys.len) catch return null;
+    @memset(found, false);
+    var fields: mcp.wire.Fields = undefined;
+    fields.init(json) catch return null;
+    while (fields.next() catch return null) |field| {
+        for (keys, values, found) |token, *value, *seen| {
+            if (seen.* or !mcp.wire.sameString(token, field.key)) continue;
+            value.* = field.value;
+            seen.* = true;
+            break;
+        }
     }
+    for (found) |seen| if (!seen) return null;
     return values;
+}
+
+/// A round's requests copied out of the call's memory, which the engine frees with the call: the engine's bytes, kept
+/// as they are. The slices of `requests` point into `bytes`.
+const KeptRequests = struct {
+    requests: []core_mrtr.RawRequest,
+    bytes: []u8,
+
+    fn free(kept: KeptRequests, gpa: Allocator) void {
+        gpa.free(kept.requests);
+        gpa.free(kept.bytes);
+    }
+};
+
+fn keepRequests(gpa: Allocator, requests: []const mcp.mrtr.Request) Allocator.Error!KeptRequests {
+    var total: usize = 0;
+    for (requests) |request| {
+        const params: []const u8 = request.params orelse "";
+        total += request.key.len + request.raw.len + params.len;
+    }
+    const bytes = try gpa.alloc(u8, total);
+    errdefer gpa.free(bytes);
+    const kept = try gpa.alloc(core_mrtr.RawRequest, requests.len);
+    var at: usize = 0;
+    for (requests, kept) |request, *out| {
+        out.* = .{
+            .key = copyInto(bytes, &at, request.key),
+            .kind = switch (request.kind) {
+                .elicitation => .elicitation,
+                .sampling => .sampling,
+                .roots => .roots,
+            },
+            .raw = copyInto(bytes, &at, request.raw),
+            .params = if (request.params) |params| copyInto(bytes, &at, params) else null,
+        };
+    }
+    return .{ .requests = kept, .bytes = bytes };
+}
+
+fn copyInto(bytes: []u8, at: *usize, from: []const u8) []const u8 {
+    const out = bytes[at.*..][0..from.len];
+    @memcpy(out, from);
+    at.* += from.len;
+    return out;
 }
 
 /// A held call that ended with its -32042 answer because fx failed at `step`.
@@ -3391,6 +3944,20 @@ const refusing_server_script =
     \\
 ;
 
+/// A 2025 server in sh whose every tool list is no list (`tools` is a number).
+const always_refusing_server_script =
+    \\#!/bin/sh
+    \\while IFS= read -r line; do
+    \\  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+    \\  case "$line" in
+    \\    *'"method":"server/discover"'*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"Method not found"}}\n' "$id" ;;
+    \\    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"fake","version":"1"}}}\n' "$id" ;;
+    \\    *'"method":"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":7}}\n' "$id" ;;
+    \\  esac
+    \\done
+    \\
+;
+
 /// Asks for server `fake`'s tools until its status says `want`, for up to thirty seconds: the snapshot follows the engine a moment later,
 /// and a loaded machine can take longer. It stops as soon as the status is right.
 fn statusAfterListing(r: *Runtime, arena: Allocator, want_refused: bool) !Status {
@@ -3403,6 +3970,89 @@ fn statusAfterListing(r: *Runtime, arena: Allocator, want_refused: bool) !Status
         std.Io.sleep(testing.io, .fromMilliseconds(50), .awake) catch {};
     }
     return status;
+}
+
+/// A 2025 server in sh whose first tool list keeps one tool and has two the host leaves out: a second tool named
+/// `echo`, which the engine skips, and one whose `description` is not text, which the host's reading refuses. It then
+/// says its tools changed, and every later list keeps all its tools.
+const leaving_out_server_script =
+    \\#!/bin/sh
+    \\n=0
+    \\while IFS= read -r line; do
+    \\  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+    \\  case "$line" in
+    \\    *'"method":"server/discover"'*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"Method not found"}}\n' "$id" ;;
+    \\    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"fake","version":"1"}}}\n' "$id" ;;
+    \\    *'"method":"tools/list"'*)
+    \\      n=$((n + 1))
+    \\      if [ "$n" = 1 ]; then
+    \\        printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"echo","description":"Echoes","inputSchema":{"type":"object"}},{"name":"echo","inputSchema":{"type":"object"}},{"name":"odd","description":7,"inputSchema":{"type":"object"}}]}}\n' "$id"
+    \\        printf '{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n'
+    \\      else
+    \\        printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"echo","description":"Echoes","inputSchema":{"type":"object"}}]}}\n' "$id"
+    \\      fi ;;
+    \\  esac
+    \\done
+    \\
+;
+
+test "tools fx leaves out of a list show in the status by reason, and a later list that keeps them all clears it" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "server", .data = leaving_out_server_script, .flags = .{ .permissions = .executable_file } });
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // The engine skipped the second `echo`, and the host's reading refuses `odd`: two tools are left out, for two reasons,
+    // and the list and the count have the one tool that is kept.
+    try testing.expectEqual(@as(usize, 1), (try r.tools(a, "fake", null)).tools.len);
+    var status = (try r.statuses(a))[0];
+    try testing.expectEqual(State.ready, status.state);
+    try testing.expectEqual(@as(usize, 1), status.tools);
+    try testing.expectEqual(@as(u32, 2), status.dropped.total());
+    try testing.expectEqual(@as(u32, 1), status.dropped.counts[@backingInt(mcp.tools.Drop.repeated_name)]);
+    try testing.expectEqual(@as(u32, 1), status.dropped.counts[@backingInt(mcp.tools.Drop.unusable)]);
+
+    // The server says its tools changed: the next list keeps every tool, and the status says nothing is left out.
+    for (0..600) |_| {
+        _ = try r.tools(a, "fake", null);
+        status = (try r.statuses(a))[0];
+        if (status.dropped.total() == 0) break;
+        // A sleep that ends early only polls sooner, and the loop is bounded.
+        std.Io.sleep(testing.io, .fromMilliseconds(50), .awake) catch {};
+    }
+    try testing.expectEqual(@as(u32, 0), status.dropped.total());
+    try testing.expectEqual(@as(usize, 1), status.tools);
+}
+
+test "a tool the host's reading refuses takes no name: a later good tool of the name is listed, counted, and kept" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "server", .data = @import("fake_server.zig").meaningless_first_script, .flags = .{ .permissions = .executable_file } });
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const listed = (try r.tools(a, "fake", null)).tools;
+    try testing.expectEqual(@as(usize, 1), listed.len);
+    try testing.expectEqualStrings("echo", listed[0].name);
+    try testing.expect(std.mem.find(u8, listed[0].raw, "Echoes") != null);
+    const status = (try r.statuses(a))[0];
+    try testing.expectEqual(State.ready, status.state);
+    try testing.expectEqual(@as(usize, 1), status.tools);
+    try testing.expectEqual(@as(u32, 1), status.dropped.total());
+    try testing.expectEqual(@as(u32, 1), status.dropped.counts[@backingInt(mcp.tools.Drop.unusable)]);
 }
 
 test "a refused tool list shows in the status beside the older list still served, and a good list clears it" {
@@ -3450,6 +4100,144 @@ test "a refused tool list shows in the status beside the older list still served
     try testing.expectEqual(@as(usize, 1), status.tools);
 }
 
+test "a server whose tool list is refused fails the request for its tools with the refusal's words, as its status says them" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "server", .data = always_refusing_server_script, .flags = .{ .permissions = .executable_file } });
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // The `/mcp` screen, the catalog and `toolbox` all read the words of this failure, so they say what the status says
+    // and not that the server is unavailable.
+    const why = switch (try r.tools(a, "fake", null)) {
+        .failed => |text| text,
+        else => return error.TestExpectedFailure,
+    };
+    try testing.expectEqualStrings("\"tools\" is not a list", why);
+    const status = try statusAfterListing(&r, a, true);
+    try testing.expectEqualStrings(why, status.tools_error orelse return error.TestExpectedRefusal);
+    try testing.expectEqual(@as(usize, 0), status.tools);
+    try testing.expectEqual(@as(u16, 0), status.tools_unavailable);
+}
+
+test "a server's failure is said while it is down, and its list's refusal when it is back, whatever the engine still keeps" {
+    const phases = [_]engine.Phase{ .idle, .connecting, .ready, .backoff, .failed };
+    for (phases) |phase| {
+        const down = phase == .backoff or phase == .failed;
+        // A failure and a refusal: the failure of a server that is down, the refusal of one that is not.
+        try testing.expectEqual(if (down) WhySaid.failure else WhySaid.refusal, saysWhy(phase, true, true));
+        // A failure the engine kept, and no refusal: said only while the server is down.
+        try testing.expectEqual(if (down) WhySaid.failure else WhySaid.none, saysWhy(phase, true, false));
+        // A refusal alone is said in every phase, and neither says nothing.
+        try testing.expectEqual(WhySaid.refusal, saysWhy(phase, false, true));
+        try testing.expectEqual(WhySaid.none, saysWhy(phase, false, false));
+    }
+}
+
+// The server's first start dies; the next one is ready and refuses its list, as `always_refusing_server_script` does.
+const crashes_once_then_refuses_script =
+    \\#!/bin/sh
+    \\marker="$0.started"
+    \\if [ ! -e "$marker" ]; then : > "$marker"; echo "first start crashes" >&2; exit 3; fi
+    \\while IFS= read -r line; do
+    \\  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+    \\  case "$line" in
+    \\    *'"method":"server/discover"'*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"Method not found"}}\n' "$id" ;;
+    \\    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"fake","version":"1"}}}\n' "$id" ;;
+    \\    *'"method":"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":7}}\n' "$id" ;;
+    \\  esac
+    \\done
+    \\
+;
+
+test "a server that crashed once and is ready again tells the model its list's refusal, not its old crash" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "server", .data = crashes_once_then_refuses_script, .flags = .{ .permissions = .executable_file } });
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // While the first process is down, the failure is said: that is the server's reason.
+    var saw_crash = false;
+    var why: []const u8 = "";
+    for (0..600) |_| {
+        why = switch (try r.tools(a, "fake", null)) {
+            .failed => |text| text,
+            else => return error.TestExpectedFailure,
+        };
+        if (std.mem.find(u8, why, "its process exited") != null) saw_crash = true else break;
+        // A sleep that ends early only polls sooner, and the loop is bounded.
+        std.Io.sleep(testing.io, .fromMilliseconds(50), .awake) catch {};
+    }
+    try testing.expect(saw_crash);
+    // The second process is ready and refuses its list. The engine still keeps the crash, and the words are the refusal's.
+    try testing.expectEqualStrings("\"tools\" is not a list", why);
+    const status = (try r.statuses(a))[0];
+    try testing.expectEqual(State.ready, status.state);
+    try testing.expectEqualStrings(why, status.tools_error orelse return error.TestExpectedRefusal);
+    try testing.expect(status.last_error == null);
+}
+
+// The server's first process refuses its list and dies; every later one dies as it starts.
+const refuses_then_crashes_script =
+    \\#!/bin/sh
+    \\marker="$0.started"
+    \\if [ -e "$marker" ]; then echo "later start crashes" >&2; exit 3; fi
+    \\: > "$marker"
+    \\while IFS= read -r line; do
+    \\  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+    \\  case "$line" in
+    \\    *'"method":"server/discover"'*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"Method not found"}}\n' "$id" ;;
+    \\    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"fake","version":"1"}}}\n' "$id" ;;
+    \\    *'"method":"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":7}}\n' "$id"; exit 4 ;;
+    \\  esac
+    \\done
+    \\
+;
+
+test "a server that refused its list and then went down tells the model its failure, not the refusal" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "server", .data = refuses_then_crashes_script, .flags = .{ .permissions = .executable_file } });
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // The first process refuses the list, and then it dies.
+    var why: []const u8 = "";
+    for (0..600) |_| {
+        why = switch (try r.tools(a, "fake", null)) {
+            .failed => |text| text,
+            else => return error.TestExpectedFailure,
+        };
+        if (std.mem.find(u8, why, "its process exited") != null) break;
+        // A sleep that ends early only polls sooner, and the loop is bounded.
+        std.Io.sleep(testing.io, .fromMilliseconds(50), .awake) catch {};
+    }
+    // The engine still holds the refusal while the server is down; what the model is told is the failure.
+    const st = r.statusOf(0) orelse return error.TestExpectedStatus;
+    try testing.expect(st.list_refusal != null);
+    try testing.expect(explainsFailure(st.phase));
+    try testing.expect(std.mem.startsWith(u8, why, "its process exited"));
+}
+
 test "a cancelled call ends, and stopping ends a call that never answers" {
     var f: Fixture = undefined;
     try f.init();
@@ -3490,6 +4278,23 @@ test "a cancelled call ends, and stopping ends a call that never answers" {
     stopped = true;
     waiter.join();
     try testing.expectEqual(@as(?Error, error.Stopped), got);
+}
+
+test "retiredGoneWithin is true when no runtime is counted, and false at its limit while one still is" {
+    // An earlier test's host may still be ending: wait for it, within a limit.
+    try testing.expect(retiredGoneWithin(30_000));
+    try testing.expect(retiredGoneWithin(0));
+
+    retireStarted();
+    var counted = true;
+    defer if (counted) retireEnded();
+    try testing.expect(!retiredGoneWithin(0));
+    try testing.expect(!retiredGoneWithin(1));
+    try testing.expect(!retiredGoneWithin(2 * retire_poll_ms));
+
+    retireEnded();
+    counted = false;
+    try testing.expect(retiredGoneWithin(0));
 }
 
 test "while a retired host's servers stop, nothing starts a server, and a cancel still gets through" {
@@ -3549,6 +4354,58 @@ test "while a retired host's servers stop, nothing starts a server, and a cancel
     try testing.expect(std.Io.Clock.awake.now(testing.io).toMilliseconds() - ended_ms < 500);
     lister.join();
     try testing.expect(listed.load(.acquire));
+}
+
+/// A runtime without an owner thread and a request on its queue that waits for a retired runtime and starts no server.
+fn startWithHeldRequest(r: *Runtime, f: *Fixture, req: *Request) !void {
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, f.options(), false);
+    errdefer r.deinit();
+    try r.queue.append(r.gpa, req);
+}
+
+test "a start held for a retired host looks again within the short nap, though its servers were gone before the nap" {
+    waitRetired();
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var r: Runtime = undefined;
+    var req: Request = .{ .kind = .pick_up, .alloc = testing.allocator };
+    try startWithHeldRequest(&r, &f, &req);
+    defer r.deinit();
+
+    retireStarted();
+    var retiring_held = true;
+    defer if (retiring_held) retireEnded();
+    // The owner drains while a retired runtime stops its servers: the start waits in the queue.
+    _ = r.drain();
+    try testing.expectEqual(@as(usize, 1), r.queue.items.len);
+    // Its servers are gone before the owner reads how long to nap.
+    retireEnded();
+    retiring_held = false;
+    try testing.expect(r.waitMs() <= retiring_wait_ms);
+}
+
+test "the owner naps as long as an idle one once the start it held has run" {
+    waitRetired();
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var r: Runtime = undefined;
+    var req: Request = .{ .kind = .pick_up, .alloc = testing.allocator };
+    try startWithHeldRequest(&r, &f, &req);
+    defer r.deinit();
+
+    retireStarted();
+    var retiring_held = true;
+    defer if (retiring_held) retireEnded();
+    _ = r.drain();
+    retireEnded();
+    retiring_held = false;
+    // The next drain runs the start, and nothing is held any more.
+    _ = r.drain();
+    try testing.expectEqual(@as(usize, 0), r.queue.items.len);
+    try testing.expectEqual(@as(u32, idle_wait_ms), r.waitMs());
 }
 
 test "a call held while a retired host's servers stop ends when cancelled, and its server never starts" {
@@ -3915,6 +4772,16 @@ test "a failure says how the process ended, what it wrote instead of MCP, and it
     try testing.expectEqualStrings("its command was not found", w.buffered());
 }
 
+test "a server whose trusted roots did not load says why in the words fx uses for a model request" {
+    var buf: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try writeFailure(&w, "SslCertFileUnusable", null, null, null);
+    try testing.expectEqualStrings("SSL_CERT_FILE is set but could not be read or has no certificate", w.buffered());
+    w = .fixed(&buf);
+    try writeFailure(&w, "CertificateBundleLoadFailure", null, null, null);
+    try testing.expectEqualStrings("couldn't load trusted certificates", w.buffered());
+}
+
 test "a question no call can show is answered cancel, and the server goes on" {
     var f: Fixture = undefined;
     try f.init();
@@ -4103,6 +4970,127 @@ test "answers go back under the server's keys, and an answer that can't be read 
     try testing.expectEqualStrings("{}", declaredCapabilities(.{}));
     try testing.expectEqualStrings("{\"elicitation\":{\"form\":{}}}", declaredCapabilities(.{ .form = true }));
     try testing.expectEqualStrings("{\"elicitation\":{\"form\":{},\"url\":{}}}", declaredCapabilities(.{ .form = true, .url = true }));
+}
+
+test "a round's answers are found by each key however its name is spelled, and given back as written" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // The round's keys as the server wrote them: an escape, a non-ASCII character with an astral pair, a quote, a
+    // backslash and a slash.
+    const keys = [_][]const u8{ "\"\\u0061b\"", "\"caf\\u00e9 \\ud83d\\ude00 é\"", "\"q\\\"u\\\\o\\/te\"" };
+    // The answer spells each name another way, in another order. Its values keep their own bytes, spaces included.
+    const json =
+        \\{ "q\"u\\o/te" : {"action":"cancel"} , "café 😀 é":{ "action":"accept","content":{"n": 1.50}},"ab":{"action":"decline"}}
+    ;
+    const values = inputValues(a, json, &keys).?;
+    try testing.expectEqualStrings("{\"action\":\"decline\"}", values[0]);
+    try testing.expectEqualStrings("{ \"action\":\"accept\",\"content\":{\"n\": 1.50}}", values[1]);
+    try testing.expectEqualStrings("{\"action\":\"cancel\"}", values[2]);
+
+    // A name that only starts like a key, a key left out, a repeat standing for another key, and text after the
+    // answers are each an answer that can't be read.
+    try testing.expect(inputValues(a, "{\"abc\":{},\"x\":{}}", &.{ "\"ab\"", "\"x\"" }) == null);
+    try testing.expect(inputValues(a, "{\"ab\":{}}", &.{ "\"ab\"", "\"x\"" }) == null);
+    try testing.expect(inputValues(a, "{\"ab\":{},\"a\\u0062\":{}}", &.{ "\"ab\"", "\"x\"" }) == null);
+    try testing.expect(inputValues(a, "{\"ab\":{}} {}", &.{"\"ab\""}) == null);
+    try testing.expect(inputValues(a, "{\"ab\":", &.{"\"ab\""}) == null);
+}
+
+/// What `inputValues` did before it read the answers' slices: every key decoded through std.json and the answers
+/// parsed into a tree and written out again. It is the oracle of the test below.
+fn inputValuesByDecoding(a: Allocator, json: []const u8, keys: []const []const u8) ?[]const []const u8 {
+    const answers = std.json.parseFromSliceLeaky(std.json.Value, a, json, .{ .parse_numbers = false }) catch return null;
+    if (answers != .object) return null;
+    const values = a.alloc([]const u8, keys.len) catch return null;
+    for (keys, values) |token, *value| {
+        const key = json_decode.parseFromSliceLeaky([]const u8, a, token, .{}) catch return null;
+        const answer = answers.object.get(key) orelse return null;
+        value.* = std.json.Stringify.valueAlloc(a, answer, .{}) catch return null;
+    }
+    return values;
+}
+
+test "a round's answers are the ones std.json finds by each decoded key, on hostile keys and answers" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const key_sets = [_][]const []const u8{
+        &.{"\"k\""},
+        &.{ "\"\\u0061b\"", "\"ab2\"" },
+        &.{ "\"caf\\u00e9 \\ud83d\\ude00\"", "\"\\u00e9\"", "\"e\"" },
+        &.{ "\"q\\\"u\\\\o\\/te\"", "\"a\\u0000b\"" },
+        &.{ "\"\\u0131\"", "\"i\"" },
+        &.{"\"\\ud800\""},
+        &.{"\"\""},
+    };
+    const answer_texts = [_][]const u8{
+        "{\"k\":{\"action\":\"accept\"}}",
+        "{ \"k\" : { \"action\" : \"decline\" } }",
+        "{\"ab\":{\"action\":\"accept\",\"content\":{\"n\":1.50}},\"ab2\":{\"action\":\"cancel\"}}",
+        "{\"a\\u0062\":{\"action\":\"accept\"},\"ab2\":{}}",
+        "{\"café 😀\":{\"action\":\"accept\"},\"é\":{\"action\":\"decline\"},\"e\":{\"action\":\"cancel\"}}",
+        "{\"caf\\u00e9 \\ud83d\\ude00\":{},\"\\u00e9\":{},\"e\":{}}",
+        "{\"q\\\"u\\\\o/te\":{\"action\":\"accept\"},\"a\\u0000b\":{\"action\":\"accept\"}}",
+        "{\"\\u0131\":{\"action\":\"accept\"},\"i\":{\"action\":\"decline\"}}",
+        "{\"\":{\"action\":\"accept\"}}",
+        "{\"k\":{\"action\":\"accept\"},\"extra\":[1,2,{\"x\":null}]}",
+        "{\"k\":1e400}",
+        "{\"k\":",
+        "{\"k\":{}} tail",
+        "[]",
+        "\"k\"",
+        "",
+    };
+    for (key_sets) |keys| for (answer_texts) |text| {
+        const raw = inputValues(a, text, keys);
+        const decoded = inputValuesByDecoding(a, text, keys);
+        try testing.expectEqual(decoded == null, raw == null);
+        const found = raw orelse continue;
+        for (found, decoded.?) |slice, canonical| {
+            // The slice is the answer as written; read as JSON it is the value the decoding path wrote out.
+            const tree = try std.json.parseFromSliceLeaky(std.json.Value, a, slice, .{ .parse_numbers = false });
+            try testing.expectEqualStrings(canonical, try std.json.Stringify.valueAlloc(a, tree, .{}));
+        }
+    };
+}
+
+test "a round's requests are kept as the engine read them, and freed with the question" {
+    const engine_requests = [_]mcp.mrtr.Request{
+        .{ .key = "\"\\u0061b\"", .kind = .elicitation, .raw = "{\"method\":\"elicitation/create\",\"params\":{ \"message\":\"m\" }}", .params = "{ \"message\":\"m\" }" },
+        .{ .key = "\"caf\\u00e9 😀\"", .kind = .roots, .raw = "{\"method\":\"roots/list\"}", .params = null },
+        .{ .key = "\"s\"", .kind = .sampling, .raw = "{\"method\":\"sampling/createMessage\",\"params\":{}}", .params = "{}" },
+    };
+    const kept = try keepRequests(testing.allocator, &engine_requests);
+    defer kept.free(testing.allocator);
+    try testing.expectEqual(engine_requests.len, kept.requests.len);
+    for (engine_requests, kept.requests) |engine_request, request| {
+        try testing.expectEqualStrings(engine_request.key, request.key);
+        try testing.expectEqualStrings(engine_request.raw, request.raw);
+        try testing.expect(request.key.ptr != engine_request.key.ptr);
+        try testing.expectEqual(engine_request.params == null, request.params == null);
+        if (engine_request.params) |params| try testing.expectEqualStrings(params, request.params.?);
+    }
+    try testing.expectEqual(core_mrtr.RawRequest.Kind.elicitation, kept.requests[0].kind);
+    try testing.expectEqual(core_mrtr.RawRequest.Kind.roots, kept.requests[1].kind);
+    try testing.expectEqual(core_mrtr.RawRequest.Kind.sampling, kept.requests[2].kind);
+    const none = try keepRequests(testing.allocator, &.{});
+    none.free(testing.allocator);
+}
+
+test "keeping a round's requests releases memory when an allocation fails" {
+    try testing.checkAllAllocationFailures(testing_allocator.no_resize, keepAllocationFailures, .{});
+}
+
+fn keepAllocationFailures(gpa: Allocator) !void {
+    const requests = [_]mcp.mrtr.Request{
+        .{ .key = "\"k\"", .kind = .elicitation, .raw = "{\"method\":\"elicitation/create\",\"params\":{}}", .params = "{}" },
+        .{ .key = "\"r\"", .kind = .roots, .raw = "{\"method\":\"roots/list\"}", .params = null },
+    };
+    const kept = try keepRequests(gpa, &requests);
+    kept.free(gpa);
 }
 
 /// What the engine gives the host when a call ends with a protocol error.
@@ -5163,4 +6151,390 @@ test "deinit while a shared call waits ends it and returns" {
     } else if (err_out) |err| {
         try testing.expect(err == error.Stopped or err == error.Cancelled);
     } else return error.TheCallNeverEnded;
+}
+
+test "mod pin lifetime holds version across reload until retired server exits and counts per slot" {
+    if (comptime build_options.libfx) return;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    // Server script that sleeps 350ms on slow tool call before replying and exits on stdin EOF.
+    try f.tmp.dir.createDirPath(testing.io, "mods");
+    try f.tmp.dir.createDirPath(testing.io, "src");
+    const mods_root = try io_mod.dirRealpathAlloc(testing.allocator, f.tmp.dir, "mods");
+    defer testing.allocator.free(mods_root);
+    const src_dir = try io_mod.dirRealpathAlloc(testing.allocator, f.tmp.dir, "src");
+    defer testing.allocator.free(src_dir);
+
+    const server_body = try f.tmp.dir.readFileAlloc(testing.io, "server", testing.allocator, .limited(64 * 1024));
+    defer testing.allocator.free(server_body);
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "src/srv", .data = server_body, .flags = .{ .permissions = .executable_file } });
+    try f.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "src/mod.json",
+        .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"mcp\":{\"s1\":{\"command\":\"srv\"},\"s2\":{\"command\":\"srv\"}}}",
+    });
+    try testing.expectEqual(mods.Outcome.ok, try mods.add(testing.allocator, mods_root, "alpha", src_dir));
+
+    var pins_v1 = try mods.loadModPins(testing.allocator, mods_root);
+    defer pins_v1.deinit(testing.allocator);
+    const v1_token = pins_v1.pins[0].token;
+    const v1_path = try testing.allocator.dupe(u8, pins_v1.pins[0].path);
+    defer testing.allocator.free(v1_path);
+    const v1_srv = try std.Io.Dir.path.join(testing.allocator, &.{ v1_path, "srv" });
+    defer testing.allocator.free(v1_srv);
+
+    const cfgs_v1 = [_]mcp_contract.McpServerConfig{
+        .{ .name = "s1", .source = .mod, .scope = .profile, .mod_name = "alpha", .command = v1_srv, .cwd = v1_path },
+        .{ .name = "s2", .source = .mod, .scope = .profile, .mod_name = "alpha", .command = v1_srv, .cwd = v1_path },
+    };
+    var opts = f.options();
+    opts.mod_pins = &pins_v1;
+    opts.mods_root = mods_root;
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &cfgs_v1, &f.inherited, opts);
+    var up = true;
+    defer if (up) r.deinit();
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Start both servers from v1 so both slots hold active child processes.
+    try testing.expectEqual(@as(usize, 1), (try r.tools(a, "s1", null)).tools.len);
+    try testing.expectEqual(@as(usize, 1), (try r.tools(a, "s2", null)).tools.len);
+
+    // Update alpha to v2 so v2 is available on disk while we test per-slot
+    // counting on v1.
+    try f.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "src/mod.json",
+        .data = "{\"name\":\"alpha\",\"version\":\"2.0.0\",\"mcp\":{\"s1\":{\"command\":\"srv\"}}}",
+    });
+    try testing.expectEqual(mods.Outcome.ok, try mods.update(testing.allocator, mods_root, "alpha", src_dir));
+
+    var pins_v2 = try mods.loadModPins(testing.allocator, mods_root);
+    defer pins_v2.deinit(testing.allocator);
+    const v2_path = try testing.allocator.dupe(u8, pins_v2.pins[0].path);
+    defer testing.allocator.free(v2_path);
+    const v2_srv = try std.Io.Dir.path.join(testing.allocator, &.{ v2_path, "srv" });
+    defer testing.allocator.free(v2_srv);
+
+    // Move only s1 to v2 while keeping s2 on v1 so v1 drops from `in_list`
+    // and its `s1` slot retires, leaving only `s2` on v1 (`slots == 1`).
+    const cfgs_mid = [_]mcp_contract.McpServerConfig{
+        .{ .name = "s1", .source = .mod, .scope = .profile, .mod_name = "alpha", .command = v2_srv, .cwd = v2_path },
+        .{ .name = "s2", .source = .mod, .scope = .profile, .mod_name = "alpha", .command = v1_srv, .cwd = v1_path },
+    };
+    _ = try r.reloadWithPins(&cfgs_mid, &f.inherited, &pins_v2, mods_root);
+
+    // Even after retired s1(v1) exits, s2(v1) still keeps v1 pinned (slots count > 0 -> release_on_first_exit prevented).
+    try testing.io.sleep(.fromMilliseconds(150), .awake);
+    var mods_dir = try std.Io.Dir.cwd().openDir(testing.io, mods_root, .{});
+    defer mods_dir.close(testing.io);
+    var pins_dir = try mods.pins.openPrivatePinsDirIfPresent(mods_dir, testing.io);
+    if (pins_dir) |*pd| {
+        defer pd.close(testing.io);
+        var folder_buf: [mods.manifest.max_name_bytes + 1 + mods.pins.token_hex_bytes]u8 = undefined;
+        const folder_v1 = mods.pins.formatVersionFolder(&folder_buf, "alpha", &v1_token);
+        switch (try mods.pins.tryAcquireExclusive(testing.io, pd.*, folder_v1)) {
+            .busy => {},
+            .acquired => |lf| {
+                var f_mut = lf;
+                f_mut.unlock(testing.io);
+                f_mut.close(testing.io);
+                return error.TestUnexpectedResult;
+            },
+        }
+    }
+
+    // Now drop s2(v1) by reloading to v2 only -> once retired s2(v1) exits, v1 pin releases and v1 folder is collected.
+    var pins_v2b = try mods.loadModPins(testing.allocator, mods_root);
+    defer pins_v2b.deinit(testing.allocator);
+    const cfgs_v2 = [_]mcp_contract.McpServerConfig{
+        .{ .name = "s1", .source = .mod, .scope = .profile, .mod_name = "alpha", .command = v2_srv, .cwd = v2_path },
+    };
+    _ = try r.reloadWithPins(&cfgs_v2, &f.inherited, &pins_v2b, mods_root);
+
+    var cleaned = false;
+    for (0..40) |_| {
+        std.Io.Dir.accessAbsolute(testing.io, v1_path, .{}) catch {
+            cleaned = true;
+            break;
+        };
+        try testing.io.sleep(.fromMilliseconds(50), .awake);
+    }
+    try testing.expect(cleaned);
+
+    // Normal deinit stops s1(v2) before releasing v2's pin.
+    r.deinit();
+    up = false;
+}
+
+test "reload keeps old mod pin held while retired server is still exiting (ModServe release_on_reload)" {
+    if (comptime build_options.libfx) return;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    try f.tmp.dir.createDirPath(testing.io, "mods");
+    try f.tmp.dir.createDirPath(testing.io, "src");
+    const mods_root = try io_mod.dirRealpathAlloc(testing.allocator, f.tmp.dir, "mods");
+    defer testing.allocator.free(mods_root);
+    const src_dir = try io_mod.dirRealpathAlloc(testing.allocator, f.tmp.dir, "src");
+    defer testing.allocator.free(src_dir);
+
+    const server_body = try f.tmp.dir.readFileAlloc(testing.io, "server", testing.allocator, .limited(64 * 1024));
+    defer testing.allocator.free(server_body);
+    // Ignore TERM and sleep 350ms after stdin EOF so the retired process outlives `reloadWithPins`.
+    const slow_exit_body = try testing.allocator.print("#!/bin/sh\ntrap '' TERM\n{s}\nsleep 0.35\n", .{server_body});
+    defer testing.allocator.free(slow_exit_body);
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "src/srv", .data = slow_exit_body, .flags = .{ .permissions = .executable_file } });
+    try f.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "src/mod.json",
+        .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"mcp\":{\"s1\":{\"command\":\"srv\"}}}",
+    });
+    try testing.expectEqual(mods.Outcome.ok, try mods.add(testing.allocator, mods_root, "alpha", src_dir));
+
+    var pins_v1 = try mods.loadModPins(testing.allocator, mods_root);
+    defer pins_v1.deinit(testing.allocator);
+    const v1_token = pins_v1.pins[0].token;
+    const v1_path = try testing.allocator.dupe(u8, pins_v1.pins[0].path);
+    defer testing.allocator.free(v1_path);
+    const v1_srv = try std.Io.Dir.path.join(testing.allocator, &.{ v1_path, "srv" });
+    defer testing.allocator.free(v1_srv);
+
+    const cfgs_v1 = [_]mcp_contract.McpServerConfig{
+        .{ .name = "s1", .source = .mod, .scope = .profile, .mod_name = "alpha", .command = v1_srv, .cwd = v1_path },
+    };
+    var opts = f.options();
+    opts.mod_pins = &pins_v1;
+    opts.mods_root = mods_root;
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &cfgs_v1, &f.inherited, opts);
+    defer r.deinit();
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqual(@as(usize, 1), (try r.tools(arena.allocator(), "s1", null)).tools.len);
+
+    // Update to v2 and reload: v1 is completely absent from the new list, yet its retired slot is still running.
+    try f.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "src/mod.json",
+        .data = "{\"name\":\"alpha\",\"version\":\"2.0.0\",\"mcp\":{\"s1\":{\"command\":\"srv\"}}}",
+    });
+    try testing.expectEqual(mods.Outcome.ok, try mods.update(testing.allocator, mods_root, "alpha", src_dir));
+
+    var pins_v2 = try mods.loadModPins(testing.allocator, mods_root);
+    defer pins_v2.deinit(testing.allocator);
+    const v2_path = try testing.allocator.dupe(u8, pins_v2.pins[0].path);
+    defer testing.allocator.free(v2_path);
+    const v2_srv = try std.Io.Dir.path.join(testing.allocator, &.{ v2_path, "srv" });
+    defer testing.allocator.free(v2_srv);
+    const cfgs_v2 = [_]mcp_contract.McpServerConfig{
+        .{ .name = "s1", .source = .mod, .scope = .profile, .mod_name = "alpha", .command = v2_srv, .cwd = v2_path },
+    };
+
+    _ = try r.reloadWithPins(&cfgs_v2, &f.inherited, &pins_v2, mods_root);
+
+    // Immediately after reloadWithPins returns, v1 MUST still be pinned while its retired server sleeps.
+    {
+        var mods_dir = try std.Io.Dir.cwd().openDir(testing.io, mods_root, .{});
+        defer mods_dir.close(testing.io);
+        var pins_dir = (try mods.pins.openPrivatePinsDirIfPresent(mods_dir, testing.io)).?;
+        defer pins_dir.close(testing.io);
+        var folder_buf: [mods.manifest.max_name_bytes + 1 + mods.pins.token_hex_bytes]u8 = undefined;
+        const folder_v1 = mods.pins.formatVersionFolder(&folder_buf, "alpha", &v1_token);
+        switch (try mods.pins.tryAcquireExclusive(testing.io, pins_dir, folder_v1)) {
+            .busy => {},
+            .acquired => |lf| {
+                var f_mut = lf;
+                f_mut.unlock(testing.io);
+                f_mut.close(testing.io);
+                return error.TestUnexpectedResult;
+            },
+        }
+    }
+
+    // Once the retired server finishes its 350ms sleep and exits, v1 is unpinned and collected.
+    var cleaned = false;
+    for (0..40) |_| {
+        std.Io.Dir.accessAbsolute(testing.io, v1_path, .{}) catch {
+            cleaned = true;
+            break;
+        };
+        try testing.io.sleep(.fromMilliseconds(50), .awake);
+    }
+    try testing.expect(cleaned);
+}
+
+test "HTTP mod server with same URL across versions does not pin old version across reload" {
+    if (comptime build_options.libfx) return;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    try f.tmp.dir.createDirPath(testing.io, "mods");
+    try f.tmp.dir.createDirPath(testing.io, "src");
+    const mods_root = try io_mod.dirRealpathAlloc(testing.allocator, f.tmp.dir, "mods");
+    defer testing.allocator.free(mods_root);
+    const src_dir = try io_mod.dirRealpathAlloc(testing.allocator, f.tmp.dir, "src");
+    defer testing.allocator.free(src_dir);
+
+    try f.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "src/mod.json",
+        .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"mcp\":{\"web\":{\"type\":\"http\",\"url\":\"https://127.0.0.1:1/mcp\"}}}",
+    });
+    try testing.expectEqual(mods.Outcome.ok, try mods.add(testing.allocator, mods_root, "alpha", src_dir));
+
+    var pins_v1 = try mods.loadModPins(testing.allocator, mods_root);
+    defer pins_v1.deinit(testing.allocator);
+    const v1_path = try testing.allocator.dupe(u8, pins_v1.pins[0].path);
+    defer testing.allocator.free(v1_path);
+
+    const cfgs_http = [_]mcp_contract.McpServerConfig{
+        .{ .name = "web", .source = .mod, .scope = .profile, .mod_name = "alpha", .transport = .http, .url = "https://127.0.0.1:1/mcp" },
+    };
+    var opts = f.options();
+    opts.mod_pins = &pins_v1;
+    opts.mods_root = mods_root;
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &cfgs_http, &f.inherited, opts);
+    defer r.deinit();
+
+    try f.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "src/mod.json",
+        .data = "{\"name\":\"alpha\",\"version\":\"2.0.0\",\"mcp\":{\"web\":{\"type\":\"http\",\"url\":\"https://127.0.0.1:1/mcp\"}}}",
+    });
+    try testing.expectEqual(mods.Outcome.ok, try mods.update(testing.allocator, mods_root, "alpha", src_dir));
+
+    var pins_v2 = try mods.loadModPins(testing.allocator, mods_root);
+    defer pins_v2.deinit(testing.allocator);
+    _ = try r.reloadWithPins(&cfgs_http, &f.inherited, &pins_v2, mods_root);
+
+    var cleaned = false;
+    for (0..40) |_| {
+        std.Io.Dir.accessAbsolute(testing.io, v1_path, .{}) catch {
+            cleaned = true;
+            break;
+        };
+        try testing.io.sleep(.fromMilliseconds(50), .awake);
+    }
+    try testing.expect(cleaned);
+}
+
+test "reload releases old pin and runs store cleanup detached without waiting on store lock" {
+    if (comptime build_options.libfx) return;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    try f.tmp.dir.createDirPath(testing.io, "mods");
+    try f.tmp.dir.createDirPath(testing.io, "src");
+    const mods_root = try io_mod.dirRealpathAlloc(testing.allocator, f.tmp.dir, "mods");
+    defer testing.allocator.free(mods_root);
+    const src_dir = try io_mod.dirRealpathAlloc(testing.allocator, f.tmp.dir, "src");
+    defer testing.allocator.free(src_dir);
+
+    const server_body = try f.tmp.dir.readFileAlloc(testing.io, "server", testing.allocator, .limited(64 * 1024));
+    defer testing.allocator.free(server_body);
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "src/srv", .data = server_body, .flags = .{ .permissions = .executable_file } });
+    try f.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "src/mod.json",
+        .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"mcp\":{\"s1\":{\"command\":\"srv\"}}}",
+    });
+    try testing.expectEqual(mods.Outcome.ok, try mods.add(testing.allocator, mods_root, "alpha", src_dir));
+
+    var pins_v1 = try mods.loadModPins(testing.allocator, mods_root);
+    defer pins_v1.deinit(testing.allocator);
+    const v1_token = pins_v1.pins[0].token;
+    const v1_path = try testing.allocator.dupe(u8, pins_v1.pins[0].path);
+    defer testing.allocator.free(v1_path);
+    const v1_srv = try std.Io.Dir.path.join(testing.allocator, &.{ v1_path, "srv" });
+    defer testing.allocator.free(v1_srv);
+
+    const cfgs_v1 = [_]mcp_contract.McpServerConfig{
+        .{ .name = "s1", .source = .mod, .scope = .profile, .mod_name = "alpha", .command = v1_srv, .cwd = v1_path },
+    };
+    var opts = f.options();
+    opts.mod_pins = &pins_v1;
+    opts.mods_root = mods_root;
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &cfgs_v1, &f.inherited, opts);
+    defer r.deinit();
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqual(@as(usize, 1), (try r.tools(arena.allocator(), "s1", null)).tools.len);
+
+    try f.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "src/mod.json",
+        .data = "{\"name\":\"alpha\",\"version\":\"2.0.0\",\"mcp\":{\"s1\":{\"command\":\"srv\"}}}",
+    });
+    try testing.expectEqual(mods.Outcome.ok, try mods.update(testing.allocator, mods_root, "alpha", src_dir));
+
+    // Hold alpha's store lock across the reload so synchronous collect would stall for `ops.lock_deadline_ms` (2s).
+    const ops = mods.realOps();
+    var store_lock = switch (try ops.acquire_lock(ops.ctx, ops.io, mods_root, "alpha", ops.lock_deadline_ms)) {
+        .acquired => |lock| lock,
+        .busy => return error.TestUnexpectedResult,
+    };
+    var store_lock_held = true;
+    defer if (store_lock_held) store_lock.release(ops.io);
+
+    var pins_v2 = try mods.loadModPins(testing.allocator, mods_root);
+    defer pins_v2.deinit(testing.allocator);
+    const v2_path = try testing.allocator.dupe(u8, pins_v2.pins[0].path);
+    defer testing.allocator.free(v2_path);
+    const v2_srv = try std.Io.Dir.path.join(testing.allocator, &.{ v2_path, "srv" });
+    defer testing.allocator.free(v2_srv);
+    const cfgs_v2 = [_]mcp_contract.McpServerConfig{
+        .{ .name = "s1", .source = .mod, .scope = .profile, .mod_name = "alpha", .command = v2_srv, .cwd = v2_path },
+    };
+
+    const reload_started = io_mod.milliTimestamp();
+    _ = try r.reloadWithPins(&cfgs_v2, &f.inherited, &pins_v2, mods_root);
+
+    // Wait until the retired slot is destroyed (v1's pin lock becomes free).
+    var mods_dir = try std.Io.Dir.cwd().openDir(testing.io, mods_root, .{});
+    defer mods_dir.close(testing.io);
+    var pins_dir = (try mods.pins.openPrivatePinsDirIfPresent(mods_dir, testing.io)).?;
+    defer pins_dir.close(testing.io);
+    var folder_buf: [mods.manifest.max_name_bytes + 1 + mods.pins.token_hex_bytes]u8 = undefined;
+    const folder_v1 = mods.pins.formatVersionFolder(&folder_buf, "alpha", &v1_token);
+
+    var pin_free = false;
+    for (0..40) |_| {
+        switch (try mods.pins.tryAcquireExclusive(testing.io, pins_dir, folder_v1)) {
+            .acquired => |lf| {
+                var f_mut = lf;
+                f_mut.unlock(testing.io);
+                f_mut.close(testing.io);
+                pin_free = true;
+                break;
+            },
+            .busy => try testing.io.sleep(.fromMilliseconds(25), .awake),
+        }
+    }
+    try testing.expect(pin_free);
+
+    // Runtime answers well under the 2s store lock deadline because cleanup is detached.
+    _ = try r.statuses(arena.allocator());
+    const elapsed_ms = io_mod.milliTimestamp() - reload_started;
+    try testing.expect(elapsed_ms < @as(i64, @intCast(ops.lock_deadline_ms)));
+
+    // While the store lock is held, v1's folder remains on disk.
+    try std.Io.Dir.accessAbsolute(testing.io, v1_path, .{});
+
+    // Releasing the store lock before the deadline lets the detached cleanup delete v1.
+    store_lock_held = false;
+    store_lock.release(ops.io);
+    var cleaned = false;
+    for (0..40) |_| {
+        std.Io.Dir.accessAbsolute(testing.io, v1_path, .{}) catch {
+            cleaned = true;
+            break;
+        };
+        try testing.io.sleep(.fromMilliseconds(50), .awake);
+    }
+    try testing.expect(cleaned);
 }

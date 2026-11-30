@@ -12,6 +12,11 @@ const test_support = @import("support.zig");
 const runtime_finalization = @import("../finalization.zig");
 const runtime_orchestrator = @import("../orchestrator.zig");
 const runtime_telemetry = @import("../telemetry.zig");
+const runtime_lifecycle = @import("../lifecycle.zig");
+const profile_paths = @import("../../../shared/profile_paths.zig");
+const runtime_user_hooks = @import("../user_hooks.zig");
+const hooks_host = @import("../../../hooks_host/hooks_host.zig");
+const hooks_engine = @import("../../../../hooks/hooks.zig");
 
 const ChatMessage = types.ChatMessage;
 const ToolCall = types.ToolCall;
@@ -230,10 +235,11 @@ test "processQueuedPrompt preserves finish precedence over malformed argument re
             .finish_reason = case.finish_reason,
             .omit_finish = case.omit_finish,
         };
-        // A cut-off reply with nothing usable is resent once with fx's limit;
-        // the resend's own cut-off reply ends the turn.
-        const completions = [_]FakeCompletion{ reply, reply };
-        const requests: usize = if (case.expected == .length_limited) 2 else 1;
+        // A cut-off reply with nothing usable gets a note twice, and the
+        // third cut reply in a row ends the turn
+        // (`tests/tla/agent_runtime/OutputLimit.tla` EndsAfterThird).
+        const completions = [_]FakeCompletion{ reply, reply, reply };
+        const requests: usize = if (case.expected == .length_limited) 3 else 1;
         var gateway = FakeGateway.init(alloc, completions[0..requests]);
         defer gateway.deinit();
         var hooks = FakeAgentRuntimeDeps.init(alloc);
@@ -632,6 +638,79 @@ test "a cancelled turn is reported before the commands steering detached are sto
     }
 }
 
+test "an Interrupt hook runs once when the user stops the turn" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var user_fixture = try UserStopFixture.init(alloc);
+    defer user_fixture.deinit(alloc);
+    // Each run appends a line, so the file shows how many times the hook ran.
+    const marker_path = try std.Io.Dir.path.join(arena, &.{ user_fixture.workspace, "interrupt_marker.txt" });
+    const hooks_json = try arena.print(
+        "{{\"hooks\":{{\"Interrupt\":[{{\"hooks\":[{{\"type\":\"command\",\"command\":\"echo ran >> '{s}'\"}}]}}]}}}}",
+        .{marker_path},
+    );
+    var runtime = try user_fixture.startRuntime(alloc, hooks_json);
+    defer runtime.deinit();
+
+    const completions = [_]FakeCompletion{.{ .cancel_before_output = true }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    // The host says the cancel came from the user, not from steering.
+    deps.steering_detached_explicit_cancel = true;
+    var fixture = PromptFixture{};
+    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    lifecycle.user_hooks = &runtime;
+
+    try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), fixture.job(), lifecycle);
+
+    try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, deps.finalized_outcome.?);
+    const marker = try readTraceFile(alloc, marker_path, 4096);
+    defer alloc.free(marker);
+    try std.testing.expectEqualStrings("ran\n", marker);
+}
+
+test "an Interrupt hook does not run for a steering interruption" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var user_fixture = try UserStopFixture.init(alloc);
+    defer user_fixture.deinit(alloc);
+    const marker_path = try std.Io.Dir.path.join(arena, &.{ user_fixture.workspace, "interrupt_marker.txt" });
+    const hooks_json = try arena.print(
+        "{{\"hooks\":{{\"Interrupt\":[{{\"hooks\":[{{\"type\":\"command\",\"command\":\"echo ran >> '{s}'\"}}]}}]}}}}",
+        .{marker_path},
+    );
+    var runtime = try user_fixture.startRuntime(alloc, hooks_json);
+    defer runtime.deinit();
+
+    const completions = [_]FakeCompletion{.{ .cancel_before_output = true }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    // The host says steering ended the turn, so the cancel is not the user's.
+    deps.steering_detached_explicit_cancel = false;
+    var fixture = PromptFixture{};
+    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    lifecycle.user_hooks = &runtime;
+
+    try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), fixture.job(), lifecycle);
+
+    try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, deps.finalized_outcome.?);
+    const ran = if (readTraceFile(alloc, marker_path, 4096)) |marker| blk: {
+        alloc.free(marker);
+        break :blk true;
+    } else |_| false;
+    try std.testing.expect(!ran);
+}
+
 test "a turn that completes never asks to stop steering-detached commands" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{.{ .content = "Final" }};
@@ -777,13 +856,16 @@ test "processQueuedPrompt step limit writes active debug trace" {
     try std.testing.expect(std.mem.find(u8, trace, "{\"path\":\"a\"}") == null);
 }
 
-test "common Stop natural completion allows and preserves disposition" {
+test "common Stop sees a cut answer joined with the reply that finished it" {
     const alloc = std.testing.allocator;
+    // A reply cut at its output limit never reaches Stop: fx asks the model
+    // to go on, and Stop sees the whole answer.
     var gateway = FakeGateway.init(alloc, &.{
         .{
             .content = "candidate",
             .finish_reason = .length,
         },
+        .{ .content = " and the rest" },
     });
     defer gateway.deinit();
     var deps = FakeAgentRuntimeDeps.init(alloc);
@@ -806,22 +888,21 @@ test "common Stop natural completion allows and preserves disposition" {
         testLifecycleContext(view, alloc, fixture.workspace_root),
     );
 
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
     try std.testing.expectEqual(@as(usize, 1), handler.calls);
-    try std.testing.expectEqualStrings("candidate", handler.seen_text.?);
-    try std.testing.expectEqual(@as(usize, 1), handler.seen_step_index);
+    try std.testing.expectEqualStrings("candidate and the rest", handler.seen_text.?);
+    try std.testing.expectEqual(@as(usize, 2), handler.seen_step_index);
     try std.testing.expect(handler.seen_can_continue);
     try std.testing.expectEqual(
-        types.ProviderCompletionDisposition.length_limited,
+        types.ProviderCompletionDisposition.completed,
         handler.seen_disposition.?,
     );
     try std.testing.expectEqualStrings(
-        "candidate",
+        "candidate and the rest",
         deps.history_turns.items[0].assistant.execution.tool_steps[0].assistant.?,
     );
-    try std.testing.expectEqual(
-        types.ProviderCompletionDisposition.length_limited,
-        deps.finalized_disposition.?,
-    );
+    // A finished turn carries no provider disposition to finalization.
+    try std.testing.expectEqual(@as(?types.ProviderCompletionDisposition, null), deps.finalized_disposition);
 }
 
 test "common Stop cancellation and failure preserve original replay" {
@@ -990,6 +1071,577 @@ test "common Stop continues once with original history and joined presentation" 
         gateway.request_bodies.items[1],
         follow_gateway.request_bodies.items[0],
     );
+}
+
+/// A temp profile and workspace for a user hooks runtime, set up as the user-hook tests set them up.
+const UserStopFixture = struct {
+    tmp: std.testing.TmpDir,
+    home: []u8,
+    workspace: []u8,
+    env: std.process.Environ.Map,
+
+    fn init(alloc: std.mem.Allocator) !UserStopFixture {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+        try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+        errdefer alloc.free(home);
+        const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+        errdefer alloc.free(workspace);
+        var env = std.process.Environ.Map.init(alloc);
+        errdefer env.deinit();
+        try env.put("PATH", "/usr/bin:/bin");
+        return .{ .tmp = tmp, .home = home, .workspace = workspace, .env = env };
+    }
+
+    fn deinit(self: *UserStopFixture, alloc: std.mem.Allocator) void {
+        alloc.free(self.home);
+        alloc.free(self.workspace);
+        self.env.deinit();
+        self.tmp.cleanup();
+        self.* = undefined;
+    }
+
+    /// Writes the profile's hooks file, then starts a user hooks runtime that reads it.
+    fn startRuntime(self: *UserStopFixture, alloc: std.mem.Allocator, hooks_json: []const u8) !runtime_lifecycle.UserHooksRuntime {
+        const file_path = try profile_paths.rootPath(alloc, self.home, &.{"hooks.json"});
+        defer alloc.free(file_path);
+        try io_mod.writeFileAtomic(alloc, file_path, hooks_json);
+        try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), file_path, std.Io.File.Permissions.fromMode(0o600), .{});
+        try self.trustHooks(alloc, hooks_json);
+        var runtime = try runtime_lifecycle.UserHooksRuntime.init(alloc, .{
+            .enabled = true,
+            .home = self.home,
+            .workspace_root = self.workspace,
+        });
+        runtime.native.base_env = &self.env;
+        runtime.refresh();
+        return runtime;
+    }
+
+    /// Trusts every hook in `hooks_json`, as `fx hook trust --all` does, so the runtime runs them. The digests
+    /// come from the trust API, and the file keeps the trust it already has.
+    fn trustHooks(self: *const UserStopFixture, alloc: std.mem.Allocator, hooks_json: []const u8) !void {
+        var parsed = try hooks_engine.config.parse(alloc, hooks_json, .{ .layer = .profile, .workspace_root = self.workspace });
+        defer parsed.deinit(alloc);
+        const trust_file = try hooks_host.trust.path(alloc, self.home);
+        defer alloc.free(trust_file);
+        var store = try hooks_host.trust.load(alloc, trust_file);
+        defer store.deinit(alloc);
+        for (parsed.hooks) |*hook| {
+            var named = try hooks_host.trust.namedFiles(alloc, hook.command, self.workspace, self.home);
+            defer named.deinit(alloc);
+            const value = try hooks_host.trust.digest(alloc, hook, self.workspace, named.files);
+            try store.add(alloc, value, hook.id);
+        }
+        try hooks_host.trust.save(alloc, trust_file, &store);
+    }
+};
+
+const overflow_model = "provider/context-overflow-recovery";
+const overflow_capabilities = [_]test_support.ModelCapabilityOverride{.{
+    .model = overflow_model,
+    .capabilities = .{ .context_window = 128_000, .max_output_tokens = 16_384 },
+}};
+const overflow_error_body = "{\"error\":{\"message\":\"AI_APICallError: Your input exceeds the context window of this model.\"}}";
+const overflow_completions = [_]FakeCompletion{
+    .{ .status = .bad_request, .err_body = overflow_error_body },
+    .{ .content = "Retain the completed prior turn and continue from it." },
+    .{ .content = "CONTEXT_OVERFLOW_RECOVERED" },
+};
+
+/// Runs a turn with one prior tool turn whose first request overflows the context window.
+/// The turn compacts once and retries, unless a PreCompact hook blocks the compaction.
+fn runOverflowTurn(gateway: *FakeGateway, deps: *FakeAgentRuntimeDeps, lifecycle: runtime_lifecycle.LifecycleContext) !void {
+    deps.available_capability_overrides = &overflow_capabilities;
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.model = @constCast(overflow_model);
+    var prior_calls = [_]ToolCall{toolCall("prior-read", "read_file", "{\"path\":\"notes.md\"}")};
+    var prior_results = [_]types.PersistedToolResult{.{
+        .tool_call_id = @constCast("prior-read"),
+        .tool_name = @constCast("read_file"),
+        .status = .success,
+        .output = @constCast("HOOK_PRIOR_TOOL_OUTPUT"),
+        .output_bytes = 22,
+        .stored_output_bytes = 22,
+    }};
+    var prior_steps = [_]types.ToolExecutionStep{.{ .tool_calls = &prior_calls, .tool_results = &prior_results }};
+    var history = [_]types.HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("HOOK_PRIOR_USER") },
+        .assistant = @constCast("HOOK_PRIOR_ASSISTANT"),
+        .execution = .{ .tool_steps = &prior_steps },
+    } }};
+    job.history = &history;
+    try runFakePromptWithLifecycle(gateway, deps, fixture.config(), job, lifecycle);
+}
+
+test "a PreCompact hook blocks an automatic compaction" {
+    const alloc = std.testing.allocator;
+    var user_fixture = try UserStopFixture.init(alloc);
+    defer user_fixture.deinit(alloc);
+    const marker = try std.Io.Dir.path.join(alloc, &.{ user_fixture.workspace, "block.txt" });
+    defer alloc.free(marker);
+    const command = try std.mem.concat(alloc, u8, &.{ "echo ran >> '", marker, "'; echo 'no compaction now' >&2; exit 2" });
+    defer alloc.free(command);
+    const hooks_json = try startEventHooksJson(alloc, "PreCompact", command);
+    defer alloc.free(hooks_json);
+    var runtime = try user_fixture.startRuntime(alloc, hooks_json);
+    defer runtime.deinit();
+    var gateway = FakeGateway.init(alloc, &overflow_completions);
+    defer gateway.deinit();
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    lifecycle.user_hooks = &runtime;
+    lifecycle.scope.session_id = "session-1";
+
+    // With the compaction blocked, the overflow stays unresolved and the turn fails before any retry.
+    runOverflowTurn(&gateway, &deps, lifecycle) catch |err| try std.testing.expect(err == error.ContextCapacityExceeded);
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    const written = try readHookOutput(alloc, &user_fixture, "workspace/block.txt");
+    defer alloc.free(written);
+    try std.testing.expectEqualStrings("ran\n", written);
+    var noticed = false;
+    for (deps.system_notices.items) |notice| {
+        if (std.mem.find(u8, notice, "A hook blocked this compaction") != null) noticed = true;
+    }
+    try std.testing.expect(noticed);
+    for (deps.history_turns.items) |turn| try std.testing.expect(turn != .compacted_summary);
+}
+
+test "PreCompact context reaches the summary request" {
+    const alloc = std.testing.allocator;
+    var user_fixture = try UserStopFixture.init(alloc);
+    defer user_fixture.deinit(alloc);
+    const hooks_json = try startEventHooksJson(alloc, "PreCompact", "printf '%s' 'keep the file names'");
+    defer alloc.free(hooks_json);
+    var runtime = try user_fixture.startRuntime(alloc, hooks_json);
+    defer runtime.deinit();
+    var gateway = FakeGateway.init(alloc, &overflow_completions);
+    defer gateway.deinit();
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    lifecycle.user_hooks = &runtime;
+    lifecycle.scope.session_id = "session-1";
+
+    try runOverflowTurn(&gateway, &deps, lifecycle);
+    // Request 1 is the summary request; the hook's context is its instructions.
+    try expectBodyContains(&gateway, 1, "Additional instructions for this summary:\\nkeep the file names");
+}
+
+test "a PostCompact hook runs once after a compaction" {
+    const alloc = std.testing.allocator;
+    var user_fixture = try UserStopFixture.init(alloc);
+    defer user_fixture.deinit(alloc);
+    const marker = try std.Io.Dir.path.join(alloc, &.{ user_fixture.workspace, "post.txt" });
+    defer alloc.free(marker);
+    const command = try std.mem.concat(alloc, u8, &.{ "printf '%s\\n' \"$(cat)\" >> '", marker, "'" });
+    defer alloc.free(command);
+    const hooks_json = try startEventHooksJson(alloc, "PostCompact", command);
+    defer alloc.free(hooks_json);
+    var runtime = try user_fixture.startRuntime(alloc, hooks_json);
+    defer runtime.deinit();
+    var gateway = FakeGateway.init(alloc, &overflow_completions);
+    defer gateway.deinit();
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    lifecycle.user_hooks = &runtime;
+    lifecycle.scope.session_id = "session-1";
+
+    try runOverflowTurn(&gateway, &deps, lifecycle);
+    // The overflow, the summary and the retry: three requests.
+    try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
+    // Fails by name when the hook left no marker: the hook file did not load, or PostCompact did not run.
+    var marker_file = user_fixture.tmp.dir.openFile(io_mod.getIo(), "workspace/post.txt", .{}) catch |err| {
+        std.debug.print("PostCompact left no marker ({s}): its hook did not run after the committed compaction\n", .{@errorName(err)});
+        return error.PostCompactMarkerMissing;
+    };
+    defer marker_file.close(io_mod.getIo());
+    const written = try io_mod.readFileToEnd(alloc, &marker_file, 65536);
+    defer alloc.free(written);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, written, "\n"));
+    try std.testing.expect(std.mem.find(u8, written, "\"trigger\":\"auto\"") != null);
+}
+
+test "a PostModelSwitch note reaches the next turn once" {
+    const alloc = std.testing.allocator;
+    var user_fixture = try UserStopFixture.init(alloc);
+    defer user_fixture.deinit(alloc);
+    const hooks_json = try startEventHooksJson(alloc, "PostModelSwitch", "printf '%s' 'the new model is faster'");
+    defer alloc.free(hooks_json);
+    var runtime = try user_fixture.startRuntime(alloc, hooks_json);
+    defer runtime.deinit();
+    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    lifecycle.user_hooks = &runtime;
+    lifecycle.scope.session_id = "session-1";
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    _ = runtime_user_hooks.postModelSwitch(lifecycle, arena_state.allocator(), "provider/a", "provider/b");
+
+    var gateway = FakeGateway.init(alloc, &.{ .{ .content = "first" }, .{ .content = "second" } });
+    defer gateway.deinit();
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    var fixture = PromptFixture{};
+    try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), fixture.job(), lifecycle);
+    try expectBodyContains(&gateway, 0, "the new model is faster");
+    // Turn two starts from turn one's saved turn, as a resumed session does.
+    var follow_job = fixture.job();
+    follow_job.history = deps.history_turns.items;
+    try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), follow_job, lifecycle);
+    // The note is saved with turn one as steering, so turn two's request carries it from history, once.
+    // Its context is not queued again.
+    try expectBodyContains(&gateway, 1, "the new model is faster");
+    try std.testing.expectEqual(@as(usize, 1), countNeedle(gateway.request_bodies.items[1], "the new model is faster"));
+}
+
+/// Asks for one more turn only while the check is not already a continuation.
+const stop_continue_once_script =
+    \\input=$(cat)
+    \\case "$input" in
+    \\  *'"stop_hook_active":true'*) printf '%s' '{}' ;;
+    \\  *) printf '%s' '{"decision":"block","reason":"check the tests"}' ;;
+    \\esac
+    \\
+;
+
+/// A Stop hook that always asks for another turn.
+const stop_always_continue_file =
+    \\{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"printf '%s' '{\"decision\":\"block\",\"reason\":\"again\"}'"}]}]}}
+;
+
+/// How many times `needle` appears in a saved assistant turn: its reply and the text of each tool step.
+fn countInSavedAssistant(turn: types.AssistantHistoryTurn, needle: []const u8) usize {
+    var total = countNeedle(turn.assistant, needle);
+    for (turn.execution.tool_steps) |step| {
+        if (step.assistant) |text| total += countNeedle(text, needle);
+    }
+    return total;
+}
+
+test "a user Stop hook makes the turn continue once" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var user_fixture = try UserStopFixture.init(alloc);
+    defer user_fixture.deinit(alloc);
+    const script_path = try std.Io.Dir.path.join(arena, &.{ user_fixture.workspace, "stop.sh" });
+    try io_mod.writeFileAtomic(alloc, script_path, stop_continue_once_script);
+    const hooks_json = try arena.print(
+        "{{\"hooks\":{{\"Stop\":[{{\"hooks\":[{{\"type\":\"command\",\"command\":\"sh '{s}'\"}}]}}]}}}}",
+        .{script_path},
+    );
+    var runtime = try user_fixture.startRuntime(alloc, hooks_json);
+    defer runtime.deinit();
+
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .content = "first reply" },
+        .{ .content = "second reply" },
+    });
+    defer gateway.deinit();
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    var fixture = PromptFixture{};
+    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    lifecycle.user_hooks = &runtime;
+
+    try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), fixture.job(), lifecycle);
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try expectBodyContains(&gateway, 1, "check the tests");
+    try std.testing.expectEqualStrings("second reply", deps.history_turns.items[0].assistant.assistant);
+    // The first reply is saved once, in the turn's tool steps, not again as the final reply.
+    try std.testing.expectEqual(@as(usize, 1), countInSavedAssistant(deps.history_turns.items[0].assistant, "first reply"));
+}
+
+test "a user Stop hook continues at most three times per turn" {
+    const alloc = std.testing.allocator;
+    var user_fixture = try UserStopFixture.init(alloc);
+    defer user_fixture.deinit(alloc);
+    var runtime = try user_fixture.startRuntime(alloc, stop_always_continue_file);
+    defer runtime.deinit();
+
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .content = "reply 1" },
+        .{ .content = "reply 2" },
+        .{ .content = "reply 3" },
+        .{ .content = "reply 4" },
+        .{ .content = "reply 5" },
+    });
+    defer gateway.deinit();
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    var fixture = PromptFixture{};
+    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    lifecycle.user_hooks = &runtime;
+
+    try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), fixture.job(), lifecycle);
+
+    // One model call for the first reply and one for each of the three continuations.
+    try std.testing.expectEqual(@as(usize, 4), gateway.request_bodies.items.len);
+    try std.testing.expectEqualStrings("reply 4", deps.history_turns.items[0].assistant.assistant);
+}
+
+test "a user Stop hook makes a terminal completion continue once" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var user_fixture = try UserStopFixture.init(alloc);
+    defer user_fixture.deinit(alloc);
+    const script_path = try std.Io.Dir.path.join(arena, &.{ user_fixture.workspace, "stop.sh" });
+    try io_mod.writeFileAtomic(alloc, script_path, stop_continue_once_script);
+    const hooks_json = try arena.print(
+        "{{\"hooks\":{{\"Stop\":[{{\"hooks\":[{{\"type\":\"command\",\"command\":\"sh '{s}'\"}}]}}]}}}}",
+        .{script_path},
+    );
+    var runtime = try user_fixture.startRuntime(alloc, hooks_json);
+    defer runtime.deinit();
+
+    // The first reply ran a provider tool and stops, so it is a terminal provider completion.
+    const provider_calls = [_]ToolCall{.{
+        .id = "call_search",
+        .name = "perplexity_search",
+        .arguments_json = "{}",
+        .provider_result = "search result",
+        .provenance = .provider_executed,
+    }};
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .content = "candidate", .tool_calls = &provider_calls, .finish_reason = .stop },
+        .{ .content = "final" },
+    });
+    defer gateway.deinit();
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    var fixture = PromptFixture{};
+    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    lifecycle.user_hooks = &runtime;
+
+    try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), fixture.job(), lifecycle);
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try expectBodyContains(&gateway, 1, "check the tests");
+    try std.testing.expectEqualStrings("final", deps.history_turns.items[0].assistant.assistant);
+    // The first reply is saved once, in the turn's tool steps, not again as the final reply.
+    try std.testing.expectEqual(@as(usize, 1), countInSavedAssistant(deps.history_turns.items[0].assistant, "candidate"));
+}
+
+test "a UserPromptSubmit hook blocks a prompt before the model" {
+    const alloc = std.testing.allocator;
+    var user_fixture = try UserStopFixture.init(alloc);
+    defer user_fixture.deinit(alloc);
+    var runtime = try user_fixture.startRuntime(alloc,
+        \\{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"printf '%s' 'no secrets' >&2; exit 2"}]}]}}
+    );
+    defer runtime.deinit();
+    var gateway = FakeGateway.init(alloc, &.{.{ .content = "unused" }});
+    defer gateway.deinit();
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    var fixture = PromptFixture{};
+    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    lifecycle.user_hooks = &runtime;
+
+    try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), fixture.job(), lifecycle);
+
+    try std.testing.expectEqual(@as(usize, 0), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 1), deps.system_notices.items.len);
+    try std.testing.expectEqualStrings("A hook blocked this prompt: no secrets", deps.system_notices.items[0]);
+    try std.testing.expectEqual(@as(usize, 0), deps.history_turns.items.len);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.failed, deps.finalized_outcome.?);
+}
+
+test "a UserPromptSubmit hook rewrites the prompt the model sees" {
+    const alloc = std.testing.allocator;
+    var user_fixture = try UserStopFixture.init(alloc);
+    defer user_fixture.deinit(alloc);
+    var runtime = try user_fixture.startRuntime(alloc,
+        \\{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"UserPromptSubmit\",\"updatedPrompt\":\"say hi\"}}'"}]}]}}
+    );
+    defer runtime.deinit();
+    var gateway = FakeGateway.init(alloc, &.{.{ .content = "answer" }});
+    defer gateway.deinit();
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.prompt = @constCast("ORIGINAL_PROMPT_42");
+    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    lifecycle.user_hooks = &runtime;
+
+    try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), job, lifecycle);
+
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try std.testing.expect(std.mem.find(u8, gateway.request_bodies.items[0], "say hi") != null);
+    try std.testing.expect(std.mem.find(u8, gateway.request_bodies.items[0], "ORIGINAL_PROMPT_42") == null);
+}
+
+test "a UserPromptSubmit hook adds context only to the model's message" {
+    const alloc = std.testing.allocator;
+    var user_fixture = try UserStopFixture.init(alloc);
+    defer user_fixture.deinit(alloc);
+    var runtime = try user_fixture.startRuntime(alloc,
+        \\{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"printf '%s' 'use British spelling'"}]}]}}
+    );
+    defer runtime.deinit();
+    var gateway = FakeGateway.init(alloc, &.{.{ .content = "answer" }});
+    defer gateway.deinit();
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.prompt = @constCast("my prompt");
+    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    lifecycle.user_hooks = &runtime;
+
+    try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), job, lifecycle);
+
+    try expectBodyContains(&gateway, 0, "use British spelling");
+    try expectBodyContains(&gateway, 0, "UserPromptSubmit");
+    try std.testing.expectEqualStrings("my prompt", deps.history_turns.items[0].assistant.user.text);
+}
+
+test "UserPromptSubmit does not run for a subagent turn" {
+    const alloc = std.testing.allocator;
+    var user_fixture = try UserStopFixture.init(alloc);
+    defer user_fixture.deinit(alloc);
+    var runtime = try user_fixture.startRuntime(alloc,
+        \\{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"printf '%s' 'no secrets' >&2; exit 2"}]}]}}
+    );
+    defer runtime.deinit();
+    var gateway = FakeGateway.init(alloc, &.{.{ .content = "answer" }});
+    defer gateway.deinit();
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.origin = .subagent;
+    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    lifecycle.user_hooks = &runtime;
+
+    try runFakePromptWithLifecycle(&gateway, &deps, config, fixture.job(), lifecycle);
+
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 0), deps.system_notices.items.len);
+}
+
+test "a UserPromptSubmit hook blocks a prompt with its reason" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var user_fixture = try UserStopFixture.init(alloc);
+    defer user_fixture.deinit(alloc);
+    var runtime = try user_fixture.startRuntime(alloc,
+        \\{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"printf '%s' 'no secrets' >&2; exit 2"}]}]}}
+    );
+    defer runtime.deinit();
+    var fake = FakeAgentRuntimeDeps.init(alloc);
+    defer fake.deinit();
+    var runtime_deps = fake.deps();
+    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    lifecycle.user_hooks = &runtime;
+    var hooks = runtime_user_hooks.TurnHooks.init(lifecycle, &runtime_deps, 1, null);
+
+    const applied = hooks.userPromptSubmit(arena, "my prompt");
+    try std.testing.expectEqualStrings("A hook blocked this prompt: no secrets", applied.blocked_notice.?);
+    try std.testing.expect(applied.prompt == null);
+    try std.testing.expect(applied.context == null);
+}
+
+test "a UserPromptSubmit hook rewrites a prompt" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var user_fixture = try UserStopFixture.init(alloc);
+    defer user_fixture.deinit(alloc);
+    var runtime = try user_fixture.startRuntime(alloc,
+        \\{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"UserPromptSubmit\",\"updatedPrompt\":\"say hi\"}}'"}]}]}}
+    );
+    defer runtime.deinit();
+    var fake = FakeAgentRuntimeDeps.init(alloc);
+    defer fake.deinit();
+    var runtime_deps = fake.deps();
+    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    lifecycle.user_hooks = &runtime;
+    var hooks = runtime_user_hooks.TurnHooks.init(lifecycle, &runtime_deps, 1, null);
+
+    const applied = hooks.userPromptSubmit(arena, "my prompt");
+    try std.testing.expectEqualStrings("say hi", applied.prompt.?);
+    try std.testing.expect(applied.blocked_notice == null);
+    try std.testing.expect(applied.context == null);
+}
+
+test "a UserPromptSubmit hook adds framed context to the prompt" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var user_fixture = try UserStopFixture.init(alloc);
+    defer user_fixture.deinit(alloc);
+    var runtime = try user_fixture.startRuntime(alloc,
+        \\{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"printf '%s' 'use British spelling'"}]}]}}
+    );
+    defer runtime.deinit();
+    var fake = FakeAgentRuntimeDeps.init(alloc);
+    defer fake.deinit();
+    var runtime_deps = fake.deps();
+    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    lifecycle.user_hooks = &runtime;
+    var hooks = runtime_user_hooks.TurnHooks.init(lifecycle, &runtime_deps, 1, null);
+
+    const applied = hooks.userPromptSubmit(arena, "my prompt");
+    try std.testing.expectEqualStrings(
+        "<hook-context event=\"UserPromptSubmit\">\nuse British spelling\n</hook-context>",
+        applied.context.?,
+    );
+    try std.testing.expect(applied.prompt == null);
+    try std.testing.expect(applied.blocked_notice == null);
+}
+
+test "a StopFailure hook sees a failed model request" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var user_fixture = try UserStopFixture.init(alloc);
+    defer user_fixture.deinit(alloc);
+    // The hook appends its input, so a second run would show up as a second copy.
+    const seen_path = try std.Io.Dir.path.join(arena, &.{ user_fixture.workspace, "stop_failure_input.json" });
+    const hooks_json = try arena.print(
+        "{{\"hooks\":{{\"StopFailure\":[{{\"hooks\":[{{\"type\":\"command\",\"command\":\"cat >> '{s}'\"}}]}}]}}}}",
+        .{seen_path},
+    );
+    var runtime = try user_fixture.startRuntime(alloc, hooks_json);
+    defer runtime.deinit();
+
+    var gateway = FakeGateway.init(alloc, &.{.{ .status = .bad_request, .err_body = "bad" }});
+    defer gateway.deinit();
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    var fixture = PromptFixture{};
+    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    lifecycle.user_hooks = &runtime;
+
+    try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), fixture.job(), lifecycle);
+
+    const seen = try readTraceFile(alloc, seen_path, 65536);
+    defer alloc.free(seen);
+    try std.testing.expectEqual(@as(usize, 1), countNeedle(seen, "\"hook_event_name\":\"StopFailure\""));
+    try std.testing.expect(std.mem.find(u8, seen, "\"status\":400") != null);
 }
 
 test "the next turn extends the request that carried a Stop hook's message" {
@@ -1355,8 +2007,10 @@ test "common Stop step limit retains candidate and current-turn execution" {
 
 test "common Stop length-limited tool failure retains candidate" {
     const alloc = std.testing.allocator;
+    // The call is cut off mid-arguments and no step is left, so the cut
+    // reply ends the turn.
     const calls = [_]ToolCall{
-        toolCall("call_read", "read_file", "{\"path\":\"README.md\"}"),
+        toolCall("call_read", "read_file", "{\"path\":\"READ"),
     };
     var gateway = FakeGateway.init(alloc, &.{
         .{ .content = "candidate" },
@@ -1379,10 +2033,12 @@ test "common Stop length-limited tool failure retains candidate" {
     defer handler.deinit();
     const view = try registerStopTestHandler(&lifecycle_runtime, &handler);
 
+    var config = fixture.config();
+    config.agent_step_limit = 2;
     try runFakePromptWithLifecycle(
         &gateway,
         &deps,
-        fixture.config(),
+        config,
         fixture.job(),
         testLifecycleContext(view, alloc, fixture.workspace_root),
     );
@@ -2048,6 +2704,143 @@ test "two standalone compaction cuts retain matching request and finalization hi
     try expectBodyNotContains(&follow_gateway, 0, "COMPACTED_PRIVATE_REPLAY");
 }
 
+test "a turn a compaction cut keeps its summarized step in the session log, and resume sends what fx sends live (D87)" {
+    const session_adapter = @import("../../../session/session_adapter.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const folded_call = toolCall("folded_call", "read_file", "{\"path\":\"a.txt\"}");
+    const kept_call = toolCall("kept_call", "read_file", "{\"path\":\"b.txt\"}");
+    const messages = [_]ChatMessage{
+        .{ .role = .assistant, .tool_calls = &.{folded_call} },
+        .{ .role = .tool, .content = "FOLDED_RESULT", .tool_call_id = folded_call.id, .tool_name = folded_call.name, .tool_result_status = .success },
+        .{ .role = .assistant, .tool_calls = &.{kept_call} },
+        .{ .role = .tool, .content = "KEPT_RESULT", .tool_call_id = kept_call.id, .tool_name = kept_call.name, .tool_result_status = .success },
+    };
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    const runtime_deps = deps.deps();
+    var finalization = TurnFinalizationGuard.init(&runtime_deps, 1, testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, "/tmp/workspace"));
+    defer finalization.deinit();
+    // A compaction inside the turn summarized its first step.
+    finalization.compacted_execution = .{ .tool_steps = 1 };
+    var fixture = PromptFixture{};
+    var summary = TurnSummaryAccumulator{ .turn_started_at_ms = io_mod.milliTimestamp() };
+    var finish_trace = PromptFinishTrace{ .ctx = .{ .turn_id = 1 } };
+    try finishCommonAssistantTerminal(&runtime_deps, &finalization, arena.allocator(), fixture.job(), &messages, &summary, .{ .history = "final answer" }, .completed, .completed, &finish_trace, "completed", null);
+    const live = deps.history_turns.items[0];
+    try std.testing.expectEqual(@as(usize, 1), live.assistant.execution.tool_steps.len);
+
+    // Saved as a host saves it: the turn is open, the compaction's line
+    // names the cut, and the finished turn commits.
+    var store = try session_adapter.Store.open(alloc, home);
+    defer store.deinit(alloc);
+    var model = "test-model".*;
+    const saved = try session_adapter.Session.create(alloc, &store, fixture.workspace_root, .ask, .{
+        .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
+        .language = types.ConversationLanguage.default(),
+        .permission_state = .{},
+    });
+    var summary_text = "SUMMARY_OF_FIRST_STEP".*;
+    try saved.beginTurn();
+    try saved.commitCompaction(.{ .summary = &summary_text, .removed_turn_count = 0, .compaction_count = 1 }, true, .{ .turns = 0, .tool_steps = 1 });
+    var prepared = try types.dupeHistoryTurn(alloc, live);
+    defer types.freeHistoryTurn(alloc, prepared);
+    try saved.prepareTurn(&prepared);
+    try saved.commitTurn(prepared, types.ConversationLanguage.default());
+    const id = try alloc.dupe(u8, saved.id());
+    defer alloc.free(id);
+    saved.close();
+
+    const resumed = try session_adapter.Session.resumeSession(alloc, &store, .{ .id = id }, fixture.workspace_root, .ask);
+    defer resumed.close();
+    const ShownCalls = struct {
+        ids: std.ArrayList([]u8) = .empty,
+
+        pub fn append(self: *@This(), turn: types.HistoryTurn) !void {
+            for (turn.assistant.execution.tool_steps) |step| for (step.tool_calls) |call| {
+                try self.ids.append(std.testing.allocator, try std.testing.allocator.dupe(u8, call.id));
+            };
+        }
+
+        fn deinit(self: *@This()) void {
+            for (self.ids.items) |call_id| std.testing.allocator.free(call_id);
+            self.ids.deinit(std.testing.allocator);
+        }
+    };
+    // The transcript a resume draws, Ctrl+O's too, shows the summarized step.
+    var shown: ShownCalls = .{};
+    defer shown.deinit();
+    try resumed.visitHistory(alloc, &shown);
+    try std.testing.expectEqual(@as(usize, 2), shown.ids.items.len);
+    try std.testing.expectEqualStrings(folded_call.id, shown.ids.items[0]);
+    try std.testing.expectEqualStrings(kept_call.id, shown.ids.items[1]);
+
+    // The model gets the same next request either way: the summary, then the
+    // turn from the cut, as fx's history keeps it once the host saved it.
+    var restored = try resumed.restore(alloc);
+    defer restored.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), restored.history.len);
+    var live_history = [_]types.HistoryTurn{ restored.history[0], prepared };
+    var live_gateway = FakeGateway.init(alloc, &.{.{ .content = "next" }});
+    defer live_gateway.deinit();
+    var live_deps = FakeAgentRuntimeDeps.init(alloc);
+    defer live_deps.deinit();
+    var live_job = fixture.job();
+    live_job.history = &live_history;
+    try runFakePrompt(&live_gateway, &live_deps, fixture.config(), live_job);
+    var resumed_gateway = FakeGateway.init(alloc, &.{.{ .content = "next" }});
+    defer resumed_gateway.deinit();
+    var resumed_deps = FakeAgentRuntimeDeps.init(alloc);
+    defer resumed_deps.deinit();
+    var resumed_job = fixture.job();
+    resumed_job.history = restored.history;
+    try runFakePrompt(&resumed_gateway, &resumed_deps, fixture.config(), resumed_job);
+    try expectBodyContains(&resumed_gateway, 0, "KEPT_RESULT");
+    try expectBodyNotContains(&resumed_gateway, 0, "FOLDED_RESULT");
+    try std.testing.expectEqualStrings(live_gateway.request_bodies.items[0], resumed_gateway.request_bodies.items[0]);
+}
+
+test "a cancelled or failed turn a compaction cut hands the session its whole turn (D87)" {
+    const runtime_interruption = @import("../interruption.zig");
+    const alloc = std.testing.allocator;
+    const folded_call = toolCall("folded_call", "read_file", "{\"path\":\"a.txt\"}");
+    const kept_call = toolCall("kept_call", "read_file", "{\"path\":\"b.txt\"}");
+    const messages = [_]ChatMessage{
+        .{ .role = .assistant, .tool_calls = &.{folded_call} },
+        .{ .role = .tool, .content = "FOLDED_RESULT", .tool_call_id = folded_call.id, .tool_name = folded_call.name, .tool_result_status = .success },
+        .{ .role = .assistant, .tool_calls = &.{kept_call} },
+        .{ .role = .tool, .content = "KEPT_RESULT", .tool_call_id = kept_call.id, .tool_name = kept_call.name, .tool_result_status = .success },
+    };
+    const Ending = enum { cancelled, cancelled_after_candidate, failed_partial };
+    for ([_]Ending{ .cancelled, .cancelled_after_candidate, .failed_partial }) |ending| {
+        var deps = FakeAgentRuntimeDeps.init(alloc);
+        defer deps.deinit();
+        const runtime_deps = deps.deps();
+        var finalization = TurnFinalizationGuard.init(&runtime_deps, 1, testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, "/tmp/workspace"));
+        defer finalization.deinit();
+        finalization.compacted_execution = .{ .tool_steps = 1 };
+        var fixture = PromptFixture{};
+        var completed_tool_names = [_][]u8{};
+        var persisted = false;
+        var materializing = false;
+        switch (ending) {
+            .cancelled, .cancelled_after_candidate => try runtime_interruption.persistInterruptedTurnOnce(&runtime_deps, &finalization, fixture.job(), null, null, &completed_tool_names, &persisted, .{ .turn_id = 1 }, &messages, if (ending == .cancelled_after_candidate) "candidate reply" else null, &materializing),
+            .failed_partial => try runtime_interruption.persistFailedPartialTurnOnce(&runtime_deps, &finalization, fixture.job(), "partial reply", &persisted, .{ .turn_id = 1 }, &messages, &materializing),
+        }
+        const turn = deps.history_turns.items[0].interrupted;
+        try std.testing.expectEqual(@as(usize, 1), turn.execution.tool_steps.len);
+        const whole = turn.saved_execution orelse return error.TestExpectedSavedExecution;
+        try std.testing.expectEqual(@as(usize, 2), whole.tool_steps.len);
+        try std.testing.expectEqualStrings(folded_call.id, whole.tool_steps[0].tool_calls[0].id);
+        try std.testing.expectEqualStrings(kept_call.id, whole.tool_steps[1].tool_calls[0].id);
+    }
+}
+
 test "common Stop parallel cancellation preserves ordinary cancelled peer as completed failure" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{
@@ -2437,6 +3230,39 @@ test "TurnFinalizationGuard runs PostTurnEnd once for every terminal outcome and
     }
 }
 
+test "TurnFinalizationGuard leaves a yielded turn open and still releases its terminal leases" {
+    const alloc = std.testing.allocator;
+    var hook_capture = PostTurnEndFinalizationCapture{};
+    var hook_runtime = lifecycle_hooks.Runtime.init(alloc);
+    defer hook_runtime.deinit();
+    try hook_runtime.registerPostTurnEnd(.{
+        .name = "capture",
+        .ctx = &hook_capture,
+        .run = PostTurnEndFinalizationCapture.run,
+    });
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    const runtime_deps = deps.deps();
+    var finalization = TurnFinalizationGuard.init(
+        &runtime_deps,
+        1,
+        testLifecycleContext(hook_runtime.freeze(), alloc, "/tmp/workspace"),
+    );
+    defer finalization.deinit();
+    try finalization.track_agent_terminal_lease("terminal-owned");
+
+    finalization.leaveOpenForResume();
+    // A finish after it, as a caller's catch might try, changes nothing.
+    try finalization.finish(.failed, null, null);
+
+    try std.testing.expectEqual(TurnFinalizationGuard.State.yielded, finalization.state);
+    try std.testing.expectEqual(@as(?types.TurnPresentationOutcome, null), finalization.outcome);
+    try std.testing.expectEqual(@as(usize, 1), deps.terminal_lease_cleanup_ids.items.len);
+    try std.testing.expectEqualStrings("terminal-owned", deps.terminal_lease_cleanup_ids.items[0]);
+    try std.testing.expectEqual(@as(usize, 0), deps.finalization_count);
+    try std.testing.expectEqual(@as(usize, 0), hook_capture.calls);
+}
+
 test "TurnFinalizationGuard attempts every tracked lease without replacing accepted completion" {
     const alloc = std.testing.allocator;
     const cleanup_errors = [_]?anyerror{
@@ -2569,4 +3395,254 @@ test "TurnFinalizationGuard runs PostTurnEnd after failed finish prompt publicat
     try std.testing.expectEqual(@as(u64, 9), hook_capture.turn_ids[0]);
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hook_capture.outcomes[0]);
     try std.testing.expectEqual(@as(?types.ProviderCompletionDisposition, .completed), hook_capture.dispositions[0]);
+}
+
+/// A hooks file whose one hook for `event` runs `command`.
+/// The hook file that runs `command` for `event`. The command is escaped as a JSON string, so a
+/// command with quotes or backslashes still makes a file the loader can read.
+fn startEventHooksJson(alloc: std.mem.Allocator, event: []const u8, command: []const u8) ![]u8 {
+    var escaped: std.ArrayList(u8) = .empty;
+    defer escaped.deinit(alloc);
+    for (command) |byte| {
+        if (byte == '"' or byte == '\\') try escaped.append(alloc, '\\');
+        try escaped.append(alloc, byte);
+    }
+    return std.mem.concat(alloc, u8, &.{ "{\"hooks\":{\"", event, "\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"", escaped.items, "\"}]}]}}" });
+}
+
+/// Reads what a test hook wrote, from under the fixture's tmp dir.
+fn readHookOutput(alloc: std.mem.Allocator, fixture: *UserStopFixture, name: []const u8) ![]u8 {
+    var file = try fixture.tmp.dir.openFile(io_mod.getIo(), name, .{});
+    defer file.close(io_mod.getIo());
+    return io_mod.readFileToEnd(alloc, &file, 65536);
+}
+
+test "a SessionStart hook adds context to every request of the session" {
+    const alloc = std.testing.allocator;
+    var user_fixture = try UserStopFixture.init(alloc);
+    defer user_fixture.deinit(alloc);
+    const marker = try std.Io.Dir.path.join(alloc, &.{ user_fixture.workspace, "start.txt" });
+    defer alloc.free(marker);
+    const command = try std.mem.concat(alloc, u8, &.{ "echo ran >> '", marker, "'; printf '%s' 'repo uses zig'" });
+    defer alloc.free(command);
+    const hooks_json = try startEventHooksJson(alloc, "SessionStart", command);
+    defer alloc.free(hooks_json);
+    var runtime = try user_fixture.startRuntime(alloc, hooks_json);
+    defer runtime.deinit();
+    var gateway = FakeGateway.init(alloc, &.{ .{ .content = "first" }, .{ .content = "second" } });
+    defer gateway.deinit();
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    var fixture = PromptFixture{};
+    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    lifecycle.user_hooks = &runtime;
+    lifecycle.scope.session_id = "session-1";
+
+    try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), fixture.job(), lifecycle);
+    try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), fixture.job(), lifecycle);
+
+    try expectBodyContains(&gateway, 0, "repo uses zig");
+    try expectBodyContains(&gateway, 1, "repo uses zig");
+    const written = try readHookOutput(alloc, &user_fixture, "workspace/start.txt");
+    defer alloc.free(written);
+    try std.testing.expectEqualStrings("ran\n", written);
+}
+
+test "SessionStart reports resume for a session that has history" {
+    const alloc = std.testing.allocator;
+    var user_fixture = try UserStopFixture.init(alloc);
+    defer user_fixture.deinit(alloc);
+    const copy = try std.Io.Dir.path.join(alloc, &.{ user_fixture.workspace, "start-input.json" });
+    defer alloc.free(copy);
+    const command = try std.mem.concat(alloc, u8, &.{ "cat > '", copy, "'" });
+    defer alloc.free(command);
+    const hooks_json = try startEventHooksJson(alloc, "SessionStart", command);
+    defer alloc.free(hooks_json);
+    var runtime = try user_fixture.startRuntime(alloc, hooks_json);
+    defer runtime.deinit();
+    var gateway = FakeGateway.init(alloc, &.{ .{ .content = "first" }, .{ .content = "second" } });
+    defer gateway.deinit();
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    var fixture = PromptFixture{};
+    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    lifecycle.user_hooks = &runtime;
+
+    // The first turn of session-1 saves one history turn. Session-2 then starts with that history.
+    lifecycle.scope.session_id = "session-1";
+    try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), fixture.job(), lifecycle);
+    try std.testing.expectEqual(@as(usize, 1), deps.history_turns.items.len);
+    var history = [_]types.HistoryTurn{deps.history_turns.items[0]};
+    var job = fixture.job();
+    job.history = &history;
+    lifecycle.scope.session_id = "session-2";
+    try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), job, lifecycle);
+
+    const input = try readHookOutput(alloc, &user_fixture, "workspace/start-input.json");
+    defer alloc.free(input);
+    try std.testing.expect(std.mem.find(u8, input, "\"source\":\"resume\"") != null);
+}
+
+test "a SubagentStart hook runs for a subagent turn" {
+    const alloc = std.testing.allocator;
+    var user_fixture = try UserStopFixture.init(alloc);
+    defer user_fixture.deinit(alloc);
+    const marker = try std.Io.Dir.path.join(alloc, &.{ user_fixture.workspace, "subagent-start.txt" });
+    defer alloc.free(marker);
+    const command = try std.mem.concat(alloc, u8, &.{ "echo ran >> '", marker, "'" });
+    defer alloc.free(command);
+    const hooks_json = try startEventHooksJson(alloc, "SubagentStart", command);
+    defer alloc.free(hooks_json);
+    var runtime = try user_fixture.startRuntime(alloc, hooks_json);
+    defer runtime.deinit();
+    var gateway = FakeGateway.init(alloc, &.{.{ .content = "answer" }});
+    defer gateway.deinit();
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.origin = .subagent;
+    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    lifecycle.user_hooks = &runtime;
+    lifecycle.scope.kind = .subagent;
+    lifecycle.scope.session_id = "child-1";
+
+    try runFakePromptWithLifecycle(&gateway, &deps, config, fixture.job(), lifecycle);
+
+    const written = try readHookOutput(alloc, &user_fixture, "workspace/subagent-start.txt");
+    defer alloc.free(written);
+    try std.testing.expectEqualStrings("ran\n", written);
+}
+
+/// The hook output is exactly one line: the hook's input, then the newline its `echo` adds.
+fn expectSingleLine(text: []const u8) !void {
+    try std.testing.expect(text.len > 0 and text[text.len - 1] == '\n');
+    try std.testing.expect(std.mem.find(u8, text[0 .. text.len - 1], "\n") == null);
+}
+
+test "model request hooks run around each model request" {
+    const alloc = std.testing.allocator;
+    var user_fixture = try UserStopFixture.init(alloc);
+    defer user_fixture.deinit(alloc);
+    const pre_path = try std.Io.Dir.path.join(alloc, &.{ user_fixture.workspace, "pre_model.txt" });
+    defer alloc.free(pre_path);
+    const post_path = try std.Io.Dir.path.join(alloc, &.{ user_fixture.workspace, "post_model.txt" });
+    defer alloc.free(post_path);
+    const pre_command = try std.mem.concat(alloc, u8, &.{ "cat >> '", pre_path, "'; echo >> '", pre_path, "'" });
+    defer alloc.free(pre_command);
+    const post_command = try std.mem.concat(alloc, u8, &.{ "cat >> '", post_path, "'; echo >> '", post_path, "'" });
+    defer alloc.free(post_command);
+    const hooks_json = try std.mem.concat(alloc, u8, &.{
+        "{\"hooks\":{\"PreModelRequest\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"",
+        pre_command,
+        "\"}]}],\"PostModelRequest\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"",
+        post_command,
+        "\"}]}]}}",
+    });
+    defer alloc.free(hooks_json);
+    var runtime = try user_fixture.startRuntime(alloc, hooks_json);
+    defer runtime.deinit();
+    var gateway = FakeGateway.init(alloc, &.{.{ .content = "answer" }});
+    defer gateway.deinit();
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    var fixture = PromptFixture{};
+    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    lifecycle.user_hooks = &runtime;
+
+    try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), fixture.job(), lifecycle);
+
+    const pre = try readHookOutput(alloc, &user_fixture, "workspace/pre_model.txt");
+    defer alloc.free(pre);
+    try expectSingleLine(pre);
+    try std.testing.expect(std.mem.find(u8, pre, "claude-opus-4.6") != null);
+    try std.testing.expect(std.mem.find(u8, pre, "\"message_count\":") != null);
+    const post = try readHookOutput(alloc, &user_fixture, "workspace/post_model.txt");
+    defer alloc.free(post);
+    try expectSingleLine(post);
+    try std.testing.expect(std.mem.find(u8, post, "\"outcome\":\"completed\"") != null);
+}
+
+test "a PostModelRequest hook sees a failed model request" {
+    const alloc = std.testing.allocator;
+    var user_fixture = try UserStopFixture.init(alloc);
+    defer user_fixture.deinit(alloc);
+    const post_path = try std.Io.Dir.path.join(alloc, &.{ user_fixture.workspace, "post_model.txt" });
+    defer alloc.free(post_path);
+    const post_command = try std.mem.concat(alloc, u8, &.{ "cat >> '", post_path, "'; echo >> '", post_path, "'" });
+    defer alloc.free(post_command);
+    const hooks_json = try startEventHooksJson(alloc, "PostModelRequest", post_command);
+    defer alloc.free(hooks_json);
+    var runtime = try user_fixture.startRuntime(alloc, hooks_json);
+    defer runtime.deinit();
+    var gateway = FakeGateway.init(alloc, &.{.{ .status = .bad_request, .err_body = "bad" }});
+    defer gateway.deinit();
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    var fixture = PromptFixture{};
+    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    lifecycle.user_hooks = &runtime;
+
+    try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), fixture.job(), lifecycle);
+
+    const post = try readHookOutput(alloc, &user_fixture, "workspace/post_model.txt");
+    defer alloc.free(post);
+    try std.testing.expect(std.mem.find(u8, post, "\"outcome\":\"") != null);
+    try std.testing.expect(std.mem.find(u8, post, "\"outcome\":\"completed\"") == null);
+}
+
+test "eb03: full turn carries job.input_id to UserTurn.input_id and steering boundary input_id to PersistedSteering.input_id" {
+    const alloc = std.testing.allocator;
+    const HookState = struct {
+        next_id: u64 = 10,
+        fn recordAccepted(raw: *anyopaque, _: []const u8, _: []const types.ImageAttachment) ?u64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const id = self.next_id;
+            self.next_id += 1;
+            return id;
+        }
+        fn recordWithdrawn(_: *anyopaque, _: u64) void {}
+    };
+
+    var worker = worker_runtime.WorkerRuntime{};
+    defer worker.deinit(alloc);
+    var hook_state = HookState{};
+    worker.accepted_input_hooks = .{
+        .ctx = &hook_state,
+        .record_accepted = HookState.recordAccepted,
+        .record_withdrawn = HookState.recordWithdrawn,
+    };
+
+    try worker.admitInteractivePrompt(alloc, try ownedWorkerPrompt(alloc, "user prompt"));
+    const work = (try worker.tryTakeNextWork(alloc)) orelse return error.TestExpectedQueuedWork;
+    defer worker_runtime.freeWorkItem(alloc, work);
+
+    var gateway = FakeGateway.init(alloc, &.{ .{ .content = "First answer" }, .{ .content = "Updated answer" } });
+    defer gateway.deinit();
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    deps.steering_worker = &worker;
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.cancel_flag = &worker.worker_cancel_requested;
+    var job = work.prompt;
+    job.grants = &.{};
+    var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
+    defer lifecycle_runtime.deinit();
+    var handler = SteerDuringStop{ .alloc = alloc, .worker = &worker };
+    try lifecycle_runtime.registerStop(.{ .name = "steer-during-stop", .ctx = &handler, .run = SteerDuringStop.run });
+
+    try runFakePromptWithLifecycle(
+        &gateway,
+        &deps,
+        config,
+        job,
+        testLifecycleContext(lifecycle_runtime.freeze(), alloc, fixture.workspace_root),
+    );
+    worker.finishProcessing();
+
+    try std.testing.expectEqual(@as(usize, 1), deps.history_turns.items.len);
+    try std.testing.expectEqual(@as(?u64, 10), deps.history_turns.items[0].assistant.user.input_id);
+    try std.testing.expectEqual(@as(usize, 1), deps.history_turns.items[0].assistant.execution.steering.len);
+    try std.testing.expectEqual(@as(?u64, 11), deps.history_turns.items[0].assistant.execution.steering[0].input_id);
 }
