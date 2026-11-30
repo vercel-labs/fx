@@ -537,6 +537,50 @@ describe("provider compaction", () => {
     }, (turn) => ["--effort", turn === 1 ? "high" : "low"]);
   }, 240_000);
 
+  test("a GPT-6 compaction during the lower-effort resend after a cut reply names the session's first effort it saves (D106)", async () => {
+    // Turn 7 asks for medium. Its first reply spends its output limit
+    // reasoning and reports a nearly full window, so fx sends the step again
+    // at low (FXC-1415) and compacts first. The compaction request names the
+    // session's first effort, high, which the block saves; the resend keeps
+    // its own low.
+    const model = FAMILIES.openai.model;
+    let cut = false;
+    await withSession(model, {
+      models: effortModels(() => 400_000),
+      step: (request) => {
+        if (!cut && lastUserText(request.body).includes("TURN 7")) {
+          cut = true;
+          return { kind: "length", inputTokens: 390_000 };
+        }
+        return step(request);
+      },
+    }, async (session, { observed, counts, edits }) => {
+      const { root, home, cwd, env, sessionId, sixthTurns, before } = session;
+      const seventh = await ask(env, cwd, root, "t7", ["--resume", sessionId, "--effort", "medium"], "TURN 7 What did the first turns cover?");
+      expect(seventh.code).toBe(0);
+      expect({ provider: counts.provider, blocks: counts.blocks, fx: counts.fx }).toEqual({ provider: 1, blocks: 1, fx: 0 });
+
+      const requests = observed.slice(before).map((request) => ({ kind: request.kind, body: request.body as Body & { reasoning?: string } }));
+      expect(requests.map((request) => request.kind)).toEqual(["agent", "compaction", "agent"]);
+      const [cutRequest, compaction, resend] = requests.map((request) => request.body);
+      expect(cutRequest!.reasoning).toBe("high");
+      expect(effortUpdates(cutRequest!)).toEqual(["low before TURN 2", "medium before TURN 7"]);
+      // The running turn stays after the block, so its update is not compacted.
+      expect(compaction!.reasoning).toBe("high");
+      expect(effortUpdates(compaction!)).toEqual(["low before TURN 2"]);
+      expect(savedText(home, sessionId)).toMatch(/reasoning_anchor\\*":\\*"high/);
+
+      // The resend runs at its own lowered effort after the block and the
+      // kept turns, unchanged.
+      expect(resend!.reasoning).toBe("low");
+      expect(effortUpdates(resend!)).toEqual([]);
+      const conversation = conversationOf(resend!);
+      expect(blockKeyOf(conversation[0]!)).not.toBeNull();
+      expect(conversation.slice(1, 1 + sixthTurns.length).map(withoutCacheMarkers)).toEqual(sixthTurns.map(withoutCacheMarkers));
+      expect(edits).toEqual([]);
+    }, (turn) => ["--effort", turn === 1 ? "high" : "low"]);
+  }, 240_000);
+
   test("a second GPT-6 block keeps turns with and without their own update unchanged (D106)", async () => {
     // Block 1 replaces turns 1 and 2 and keeps 3 to 5, which went out with no
     // update; turn 6 is new after it and sends `low`. A smaller context window
