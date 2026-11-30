@@ -19,6 +19,7 @@
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const poll_once = @import("../shared/poll_once.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const command_runner = @import("../execution/command_runner.zig");
 const capability_mod = @import("../tooling/mcp_call_capability.zig");
@@ -357,9 +358,10 @@ fn readRequestLine(arena: Allocator, fd: posix.socket_t, wake_read: posix.fd_t) 
             .{ .fd = fd, .events = posix.POLL.IN, .revents = 0 },
             .{ .fd = wake_read, .events = posix.POLL.IN, .revents = 0 },
         };
-        const ready = posix.poll(&fds, @intCast(@min(remaining, wake_safety_poll_ms))) catch return error.ReadFailed;
+        const outcome = poll_once.pollOnce(&fds, @min(remaining, wake_safety_poll_ms)) catch return error.ReadFailed;
+        if (outcome == .interrupted) continue;
         if (fds[1].revents != 0) return error.Canceled;
-        if (ready == 0 or fds[0].revents == 0) continue;
+        if (outcome == .timed_out or fds[0].revents == 0) continue;
         const rc = std.c.recv(fd, &chunk, chunk.len, 0);
         if (rc < 0) {
             if (posix.errno(rc) == .INTR or posix.errno(rc) == .AGAIN) continue;

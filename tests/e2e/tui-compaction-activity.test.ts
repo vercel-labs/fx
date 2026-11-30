@@ -71,17 +71,13 @@ function shellQuote(value: string): string {
 
 /// A session log's conversation: what a close or a reopen leaves as it was,
 /// since the store adds only its own `closed` and `snapshot` lines then.
-function conversationLines(text: string): string[] {
-  return text.split("\n").filter(Boolean).filter((line) => !["closed", "snapshot"].includes(JSON.parse(line).kind));
+function conversationLines(text: string) {
+  return parseCompleteJsonlLines<{ kind?: string }>(text).filter((line) => !["closed", "snapshot"].includes(line.kind ?? ""));
 }
 
 /// The compactions a session log holds.
 function checkpoints(bytes: Buffer): number {
-  const text = bytes.toString();
-  const lastNewline = text.lastIndexOf("\n");
-  if (lastNewline < 0) return 0;
-  return text.slice(0, lastNewline).split("\n").filter(Boolean)
-    .map((line) => JSON.parse(line)).filter((line) => line.kind === "compacted").length;
+  return parseCompleteJsonlLines<{ kind?: string }>(bytes.toString()).filter((line) => line.kind === "compacted").length;
 }
 
 test("FXC-2052: checkpoints ignores a half-written last JSONL line", () => {

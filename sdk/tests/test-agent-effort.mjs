@@ -174,4 +174,48 @@ async function runPrompt(agent) {
   await agent.close();
 }
 
+// On GPT-6 a restored session keeps its first effort in `reasoning` and asks
+// for another one with an update before the turn's user message (D106).
+{
+  const model = "openai/gpt-6.1-sol";
+  const gateway = mockGateway();
+  const gptCatalog = {
+    object: "list",
+    data: [{ id: model, type: "language", tags: ["reasoning"], reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }] }],
+  };
+  const fetch = (url, init = {}) =>
+    String(init.method ?? "GET").toUpperCase() === "GET" ? Promise.resolve(Response.json(gptCatalog)) : gateway.fetch(url, init);
+  const first = await createFxEngine({ ...baseOptions, fetch, model: { id: model, effort: "high" } });
+  for await (const _ of first.prompt("first turn")) {}
+  const saved = await first.checkpoint();
+  await first.close();
+
+  const bytes = new Uint8Array(saved);
+  assert.equal(new TextDecoder().decode(bytes.subarray(0, 4)), "FXCP");
+  // Version 4 holds a turn at execution schema 11 or later.
+  assert.equal(new DataView(bytes.buffer, bytes.byteOffset).getUint16(4, true), 4, "the checkpoint is version 4");
+  const json = new TextDecoder().decode(bytes);
+  assert.match(json, /"schema_version":14/, "the first turn is at execution schema 14");
+  assert.match(json, /"turn_effort":"high"/, "the first turn records its effort");
+
+  const second = await createFxEngine({ ...baseOptions, fetch, checkpoint: saved, model: { id: model, effort: "low" } });
+  for await (const _ of second.prompt("second turn")) {}
+  await second.close();
+
+  const [before, after] = gateway.state.chatBodies;
+  assert.equal(gateway.state.chatBodies.length, 2);
+  assert.equal(before.reasoning, "high");
+  assert.equal(after.reasoning, "high", "the restored turn keeps the session's first effort");
+  const isUpdate = (message) => message.role === "system" && message.providerOptions?.openai?.reasoningEffortUpdate !== undefined;
+  assert.equal(before.prompt.filter(isUpdate).length, 0);
+  const updates = after.prompt.filter(isUpdate);
+  assert.equal(updates.length, 1, "the restored turn sends one update");
+  assert.deepEqual(updates[0], { role: "system", content: "", providerOptions: { openai: { reasoningEffortUpdate: "low" } } });
+  const index = after.prompt.indexOf(updates[0]);
+  assert.equal(index, after.prompt.length - 2, "the update comes just before the last message");
+  const last = after.prompt.at(-1);
+  assert.equal(last.role, "user");
+  assert.match(JSON.stringify(last.content), /second turn/);
+}
+
 console.log(`${backend} agent effort support passed`);
