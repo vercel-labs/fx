@@ -553,6 +553,40 @@ pub fn ultrafastAvailability(
     return if (capabilities.catalog_loading) .loading else .unconfirmed;
 }
 
+/// What fx knows about a model's fast mode, with the same unknown answers as `UltrafastAvailability`.
+pub const FastAvailability = enum { available, missing, loading, unconfirmed };
+
+/// What fx knows about `model`'s fast mode, from one read of its capabilities. A model the catalog lists without
+/// fast mode, and any model off AI Gateway, has none. A Gateway model the catalog has not listed is unknown until
+/// the catalog finishes loading.
+pub fn fastAvailability(capabilities: Capabilities, provider: model_provider.ProviderId) FastAvailability {
+    if (capabilities.supports_fast_mode) return .available;
+    if (provider != .gateway or capabilities.catalog_listed) return .missing;
+    return if (capabilities.catalog_loading) .loading else .unconfirmed;
+}
+
+test "fast availability says what is known about a model's fast mode" {
+    const fast = Capabilities{ .supports_fast_mode = true, .catalog_listed = true };
+    const cases = [_]struct {
+        capabilities: Capabilities,
+        provider: model_provider.ProviderId,
+        expected: FastAvailability,
+    }{
+        .{ .capabilities = fast, .provider = .gateway, .expected = .available },
+        .{ .capabilities = .{ .supports_fast_mode = true }, .provider = .codex, .expected = .available },
+        .{ .capabilities = .{ .catalog_listed = true }, .provider = .gateway, .expected = .missing },
+        .{ .capabilities = .{ .catalog_listed = true, .catalog_loading = true }, .provider = .gateway, .expected = .missing },
+        .{ .capabilities = .{}, .provider = .codex, .expected = .missing },
+        .{ .capabilities = .{ .catalog_loading = true }, .provider = .grok, .expected = .missing },
+        .{ .capabilities = .{}, .provider = .google, .expected = .missing },
+        .{ .capabilities = .{ .catalog_loading = true }, .provider = .gateway, .expected = .loading },
+        .{ .capabilities = .{}, .provider = .gateway, .expected = .unconfirmed },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(case.expected, fastAvailability(case.capabilities, case.provider));
+    }
+}
+
 test "Ultrafast availability is unknown only for a Gateway OpenAI model whose catalog entry has not loaded" {
     const priced = Capabilities{ .supports_ultrafast_mode = true, .catalog_listed = true };
     const listed = Capabilities{ .catalog_listed = true };
