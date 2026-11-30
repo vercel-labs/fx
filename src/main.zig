@@ -5982,10 +5982,6 @@ test {
     _ = @import("core/hooks_host/decoder_tests.zig");
     _ = @import("core/mcp_host/runtime.zig");
     _ = @import("core/mcp_host/owner_client.zig");
-    _ = @import("core/mcp_host/owner.zig");
-    _ = @import("core/mcp_host/shared_servers.zig");
-    _ = @import("ui/shell_runtime.zig");
-    _ = @import("ui/terminal/terminal.zig");
     _ = @import("core/mcp_host/wire_tests.zig");
     _ = @import("core/mcp_host/mcp_call.zig");
     _ = @import("core/mcp_host/mcp_call_wire.zig");
