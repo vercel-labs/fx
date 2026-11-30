@@ -11434,6 +11434,14 @@ fn waitClipboardReadDone(read: *clipboard_read.Runtime) !void {
     }
 }
 
+/// Whether `read` has a read running or finished. Its task writes the
+/// phase under the read's mutex, so the phase is read under it too.
+fn clipboardReadStarted(read: *clipboard_read.Runtime) bool {
+    read.mutex.lockUncancelable(std.testing.io);
+    defer read.mutex.unlock(std.testing.io);
+    return read.phase != .idle;
+}
+
 test "a clipboard read that finishes while the model catalog borrows the composer waits until it closes" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
@@ -12879,7 +12887,7 @@ test "app_input_runtime ctrl+v pastes clipboard text when the clipboard has no i
     try Runtime(RoutingFakeApp).handleByte(&app, 22, 4096, 100);
     // The image read runs off the loop and starts silently: no text yet, no
     // "reading clipboard" line, and no "no image" notice ever.
-    try std.testing.expect(app.clipboard_read.phase != .idle);
+    try std.testing.expect(clipboardReadStarted(&app.clipboard_read));
     try std.testing.expectEqual(notices_before, app.notice_write_count);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 0), app.clipboard_text_reads);
