@@ -74,19 +74,28 @@ pub const Set = struct {
 
     pub fn select(self: Set, provider: model_provider.ProviderId) Bundle {
         return switch (provider) {
-            .gateway => self.gateway,
-            .codex => self.codex,
-            .grok => self.grok,
-            .google => self.google,
+            // Built-in labels have static storage.
+            .gateway => named(self.gateway, provider.label()),
+            .codex => named(self.codex, provider.label()),
+            .grok => named(self.grok, provider.label()),
+            .google => named(self.google, provider.label()),
             .configured => blk: {
                 const factory = self.configured_fn orelse break :blk .{};
                 const registry = @import("../config/configured_provider.zig").Registry{ .definitions = self.definitions };
                 const bound = provider.bind(registry) catch break :blk .{};
-                break :blk factory(self.configured_context, registry.get(bound.label()).?);
+                const definition = registry.get(bound.label()).?;
+                // The id is borrowed from `definitions`, which outlive the bundle.
+                break :blk named(factory(self.configured_context, definition), definition.id);
             },
         };
     }
 };
+
+fn named(bundle: Bundle, trace_name: []const u8) Bundle {
+    var out = bundle;
+    if (out.agent_stream) |*stream| stream.trace_name = trace_name;
+    return out;
+}
 
 pub fn gateway_only(gateway: Bundle) Set {
     return .{
@@ -194,8 +203,36 @@ test "provider set selects each provider's complete route" {
     try std.testing.expect(providers.select(.codex).model_catalog == null);
     try std.testing.expect(providers.select(.gateway).model_catalog != null);
 
+    try std.testing.expectEqualStrings("gateway", providers.select(.gateway).agent_stream.?.trace_name);
+    try std.testing.expectEqualStrings("codex", providers.select(.codex).agent_stream.?.trace_name);
+    try std.testing.expectEqualStrings("grok", providers.select(.grok).agent_stream.?.trace_name);
+    try std.testing.expectEqualStrings("google", providers.select(.google).agent_stream.?.trace_name);
+
     const only = gateway_only(gateway);
     try std.testing.expect(only.select(.google).agent_stream == null);
     try std.testing.expect(only.select(.google).model_catalog == null);
     try std.testing.expect(only.select(.google).agent_stream_or_unavailable().stream_fn == stream_provider.unavailable_provider.stream_fn);
+}
+
+test "a custom connection's stream carries its id for the trace" {
+    const configured_provider = @import("../config/configured_provider.zig");
+    const Fake = struct {
+        fn bundle(_: ?*anyopaque, _: *const configured_provider.Definition) Bundle {
+            return .{ .agent_stream = stream_provider.unavailable_provider };
+        }
+    };
+    const definitions = [_]configured_provider.Definition{.{
+        .id = "local-llama",
+        .protocol = .@"openai-chat-completions",
+        .base_url = "http://127.0.0.1:1",
+        .auth = .none,
+    }};
+    var providers = gateway_only(.{});
+    providers.definitions = &definitions;
+    providers.configured_fn = Fake.bundle;
+
+    const selected = providers.select(model_provider.parse("local-llama").?);
+    try std.testing.expectEqualStrings("local-llama", selected.agent_stream.?.trace_name);
+    // The name borrows the definition, not the caller's provider value.
+    try std.testing.expect(selected.agent_stream.?.trace_name.ptr == definitions[0].id.ptr);
 }
