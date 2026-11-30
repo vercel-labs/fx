@@ -3551,7 +3551,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
           isolated: true,
           ...(surface === "Ask"
             ? {
-                cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Call the unsafe MCP elicitation fixture.")}`,
+                cmd: `${shellQuote(binary)} ask --auto --no-save ${shellQuote("Call the unsafe MCP elicitation fixture.")}`,
                 remainOnExit: true,
               }
             : { stderrPath }),
@@ -3632,7 +3632,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
           isolated: true,
           ...(surface === "Ask"
             ? {
-                cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Call the secret form fixture.")}`,
+                cmd: `${shellQuote(binary)} ask --auto --no-save ${shellQuote("Call the secret form fixture.")}`,
                 remainOnExit: true,
               }
             : { stderrPath }),
@@ -3682,7 +3682,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
           isolated: true,
           ...(surface === "Ask"
             ? {
-                cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Call the colliding MCP form fixture.")}`,
+                cmd: `${shellQuote(binary)} ask --auto --no-save ${shellQuote("Call the colliding MCP form fixture.")}`,
                 remainOnExit: true,
               }
             : { stderrPath }),
@@ -3882,7 +3882,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
     const session = await TmuxSession.create({
       isolated: true,
       ...(surface === "Ask"
-        ? { cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Call the raw round fixture.")}`, remainOnExit: true }
+        ? { cmd: `${shellQuote(binary)} ask --auto --no-save ${shellQuote("Call the raw round fixture.")}`, remainOnExit: true }
         : { stderrPath }),
       cwd: root.workspace,
       width: 120,
@@ -4054,7 +4054,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       const binary = join(REPO_ROOT, "zig-out", "bin", "fx");
       tui = await TmuxSession.create({
         isolated: true,
-        cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Call the raw round fixture.")}`,
+        cmd: `${shellQuote(binary)} ask --auto --no-save ${shellQuote("Call the raw round fixture.")}`,
         cwd: root.workspace,
         width: 120,
         height: 40,
@@ -4209,7 +4209,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       const prompt = "Call the MRTR MCP fixture interactively.";
       tui = await TmuxSession.create({
         isolated: true,
-        cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify(prompt)}`,
+        cmd: `${shellQuote(binary)} ask --auto --no-save ${shellQuote(prompt)}`,
         cwd: root.workspace,
         width: 120,
         height: 34,
@@ -4261,7 +4261,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       const prompt = "Call the MRTR MCP fixture interactively.";
       tui = await TmuxSession.create({
         isolated: true,
-        cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify(prompt)}`,
+        cmd: `${shellQuote(binary)} ask --auto --no-save ${shellQuote(prompt)}`,
         cwd: root.workspace,
         width: 120,
         height: 34,
@@ -4306,7 +4306,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
         const binary = join(REPO_ROOT, "zig-out", "bin", "fx");
         tui = await TmuxSession.create({
           isolated: true,
-          cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Call the direct legacy elicitation fixture.")}`,
+          cmd: `${shellQuote(binary)} ask --auto --no-save ${shellQuote("Call the direct legacy elicitation fixture.")}`,
           cwd: root.workspace,
           width: 120,
           height: 36,
@@ -4378,7 +4378,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       try {
         tui = await TmuxSession.create({
           isolated: true,
-          cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Call the legacy URL-required fixture.")}`,
+          cmd: `${shellQuote(binary)} ask --auto --no-save ${shellQuote("Call the legacy URL-required fixture.")}`,
           cwd: root.workspace,
           width: 120,
           height: 36,
@@ -4440,7 +4440,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       const binary = join(REPO_ROOT, "zig-out", "bin", "fx");
       tui = await TmuxSession.create({
         isolated: true,
-        cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Call the multiple legacy URL fixture.")}`,
+        cmd: `${shellQuote(binary)} ask --auto --no-save ${shellQuote("Call the multiple legacy URL fixture.")}`,
         cwd: root.workspace,
         width: 120,
         height: 36,
@@ -4509,7 +4509,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       const binary = join(REPO_ROOT, "zig-out", "bin", "fx");
       tui = await TmuxSession.create({
         isolated: true,
-        cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Call the malformed completion fixture.")}`,
+        cmd: `${shellQuote(binary)} ask --auto --no-save ${shellQuote("Call the malformed completion fixture.")}`,
         cwd: root.workspace,
         width: 120,
         height: 36,
@@ -4647,7 +4647,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       const binary = join(REPO_ROOT, "zig-out", "bin", "fx");
       tui = await TmuxSession.create({
         isolated: true,
-        cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Complete the full MCP form.")}`,
+        cmd: `${shellQuote(binary)} ask --auto --no-save ${shellQuote("Complete the full MCP form.")}`,
         cwd: root.workspace,
         width: 120,
         height: 38,
@@ -4781,7 +4781,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       try {
         tui = await TmuxSession.create({
           isolated: true,
-          cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Call the URL elicitation fixture.")}`,
+          cmd: `${shellQuote(binary)} ask --auto --no-save ${shellQuote("Call the URL elicitation fixture.")}`,
           cwd: root.workspace,
           width: 120,
           height: 36,
@@ -4862,7 +4862,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       try {
         tui = await TmuxSession.create({
           isolated: true,
-          cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Decline the URL elicitation fixture.")}`,
+          cmd: `${shellQuote(binary)} ask --auto --no-save ${shellQuote("Decline the URL elicitation fixture.")}`,
           cwd: root.workspace,
           width: 120,
           height: 34,

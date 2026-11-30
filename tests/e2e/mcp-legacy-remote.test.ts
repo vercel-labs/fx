@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { FX_BIN, runFx, shellQuote } from "../evals/eval-helpers";
 import {
   LEGACY_REMOTE_TOOL_RESULT,
   startLegacyStreamableHttpFixture,
@@ -486,7 +486,7 @@ describe("version-scoped legacy MCP remote transports", () => {
           cwd: root.workspace,
           width: 110,
           height: 34,
-          cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Call the legacy HTTP URL-required fixture.")}`,
+          cmd: `${shellQuote(binary)} ask --auto --no-save ${shellQuote("Call the legacy HTTP URL-required fixture.")}`,
           remainOnExit: true,
           env: {
             ...fixtureEnv(root, gateway),

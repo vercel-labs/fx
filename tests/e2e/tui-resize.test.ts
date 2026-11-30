@@ -16,7 +16,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, shellQuote } from "../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -687,10 +687,6 @@ function matchingTestSessions(): string[] {
   } catch {
     return [];
   }
-}
-
-function quoteShellPath(path: string): string {
-  return `'${path.replaceAll("'", "'\\''")}'`;
 }
 
 type LargeSkillFixture = {
@@ -1687,7 +1683,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
 
       await expect(
         createResizeSession({
-          cmd: `printf reached > ${quoteShellPath(markerPath)}`,
+          cmd: `printf reached > ${shellQuote(markerPath)}`,
           remainOnExit: true,
           minimumHistoryLines: Number.MAX_SAFE_INTEGER,
         }),
@@ -1727,8 +1723,8 @@ describe.skipIf(SKIP)("tui: resize", () => {
       const gateway = startFakeGateway([fakeGatewayFinalText(response)]);
       gateways.push(gateway);
       session = await createResizeSession({
-        cmd: `sh -c ${quoteShellPath(
-          `printf 'PRE_FX_MARKER_long_resize\\n'; exec ${quoteShellPath(FX_BIN)}`,
+        cmd: `sh -c ${shellQuote(
+          `printf 'PRE_FX_MARKER_long_resize\\n'; exec ${shellQuote(FX_BIN)}`,
         )}`,
         cwd: workspace,
         env: {
@@ -1806,8 +1802,8 @@ describe.skipIf(SKIP)("tui: resize", () => {
       ]);
       gateways.push(gateway);
       session = await createResizeSession({
-        cmd: `sh -c ${quoteShellPath(
-          `printf '${preFxMarker}\\n'; exec ${quoteShellPath(FX_BIN)}`,
+        cmd: `sh -c ${shellQuote(
+          `printf '${preFxMarker}\\n'; exec ${shellQuote(FX_BIN)}`,
         )}`,
         cwd: workspace,
         env: {
@@ -2130,7 +2126,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
         let passed = false;
         try {
           session = await createResizeSession({
-            cmd: quoteShellPath(FX_BIN), cwd: workspace, env,
+            cmd: shellQuote(FX_BIN), cwd: workspace, env,
             isolated: true, remainOnExit: true, width: 80, height: 32,
             minimumHistoryLines: 20_000, stderrPath,
           });
@@ -2928,7 +2924,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       if (KEEP_LARGE_SKILL_ARTIFACTS) {
         console.log(`fx resize artifacts:\n${roots.join("\n")}`);
         console.log(
-          `Cleanup: rm -rf ${roots.map(quoteShellPath).join(" ")}`,
+          `Cleanup: rm -rf ${roots.map(shellQuote).join(" ")}`,
         );
       }
     },
@@ -4218,7 +4214,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       const firstMarker = "RESIZE_PREPAINT_TURN_A_COMPLETE";
       const secondMarker = "RESIZE_PREPAINT_TURN_B_COMPLETE";
       const launchCommand =
-        `printf ${quoteShellPath(`${preFxMarker}\n`)}; exec ${quoteShellPath(FX_BIN)}`;
+        `printf ${shellQuote(`${preFxMarker}\n`)}; exec ${shellQuote(FX_BIN)}`;
       mkdirSync(join(home, ".fx"), { recursive: true });
       mkdirSync(workspace, { recursive: true });
       tempDirs.push(root);
@@ -4233,7 +4229,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       gateways.push(gateway);
 
       session = await createResizeSession({
-        cmd: `/bin/sh -c ${quoteShellPath(launchCommand)}`,
+        cmd: `/bin/sh -c ${shellQuote(launchCommand)}`,
         cwd: workspace,
         width: 80,
         height: 24,
@@ -4716,7 +4712,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       writeFileSync(stderrPath, "");
       tempDirs.push(root);
       session = await createResizeSession({
-        cmd: `sh -c ${quoteShellPath(`printf '${shellRows.join("\\n")}\\n'; exec ${quoteShellPath(FX_BIN)}`)}`,
+        cmd: `sh -c ${shellQuote(`printf '${shellRows.join("\\n")}\\n'; exec ${shellQuote(FX_BIN)}`)}`,
         cwd: workspace,
         env: { HOME: home },
         stderrPath,
@@ -4755,7 +4751,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({}));
       tempDirs.push(root);
       session = await createResizeSession({
-        cmd: `sh -c ${quoteShellPath(`printf '${marker}\\n'; exec ${quoteShellPath(FX_BIN)}`)}`,
+        cmd: `sh -c ${shellQuote(`printf '${marker}\\n'; exec ${shellQuote(FX_BIN)}`)}`,
         cwd: workspace,
         env: { HOME: home },
         width: 120,

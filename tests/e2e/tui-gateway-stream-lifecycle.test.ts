@@ -19,7 +19,7 @@ import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
-import { FX_BIN, fxChildEnv, REPO_ROOT } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, REPO_ROOT, shellQuote } from "../evals/eval-helpers";
 import { closePanel, waitForPanel } from "./info-panel";
 import {
   AUTO_EXA_SERIALIZED_TOOL_NAMES,
@@ -3877,7 +3877,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
             { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
           ]),
         ],
-        { cmd: `${blockSighup} ${FX_BIN}` },
+        { cmd: `${blockSighup} ${shellQuote(FX_BIN)}` },
       );
       writeFileSync(join(root!, "workspace", "before.txt"), "Completed read survives the hang-up.\n");
       await session!.sendText(prompt);
@@ -3990,7 +3990,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         `python3 -c 'import signal, subprocess, sys; signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGHUP}); status = subprocess.run(sys.argv[2:]).returncode; open(sys.argv[1], "w").write(str(status))'`;
       const socketName = `fx-e2e-blocked-write-${process.pid}-${Date.now()}`;
       session = await TmuxSession.create({
-        cmd: `${wrapper} ${statusPath} ${FX_BIN}`,
+        cmd: `${wrapper} ${shellQuote(statusPath)} ${shellQuote(FX_BIN)}`,
         cwd: workspace,
         width: 72,
         height: 24,
@@ -4150,7 +4150,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const wrapper =
         `python3 -c 'import signal, subprocess, sys; signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGHUP}); status = subprocess.run(sys.argv[2:]).returncode; open(sys.argv[1], "w").write(str(status))'`;
       session = await TmuxSession.create({
-        cmd: `${wrapper} ${statusPath} ${FX_BIN}`,
+        cmd: `${wrapper} ${shellQuote(statusPath)} ${shellQuote(FX_BIN)}`,
         cwd: workspace,
         width: 100,
         height: 32,
@@ -8834,10 +8834,10 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       gateway = tableGateway;
       const launchScript = [
         `i=1; while [ "$i" -le ${prefillMarkers.length} ]; do printf "PREFILL_HISTORY_ROW_%04d\\n" "$i"; i=$((i + 1)); done`,
-        `exec ${FX_BIN}`,
+        `exec ${shellQuote(FX_BIN)}`,
       ].join("; ");
       session = await TmuxSession.create({
-        cmd: `/bin/sh -c '${launchScript}'`,
+        cmd: `/bin/sh -c ${shellQuote(launchScript)}`,
         cwd: workspace,
         width: 210,
         height: 60,

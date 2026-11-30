@@ -11,7 +11,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { FX_BIN, runFx, shellQuote } from "../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -281,7 +281,7 @@ test.skipIf(!tmuxAvailable())(
       const fxCmd = `${FX_BIN} ask --no-save "Try the prepared command."`;
       const script = `${fxCmd}; code=$?; printf '\\n__FX_EXIT_%s__\\n' "$code"; exit "$code"`;
       session = await TmuxSession.create({
-        cmd: `/bin/sh -c '${script.replace(/'/g, "'\\''")}'`,
+        cmd: `/bin/sh -c ${shellQuote(script)}`,
         cwd: fixture.workspace,
         env: {
           ...notificationEnv(fixture.home, gateway, tracePath),
