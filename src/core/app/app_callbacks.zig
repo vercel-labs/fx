@@ -796,7 +796,6 @@ pub fn Bindings(comptime App: type) type {
                                     };
                                     defer if (session_display) |bytes| alloc.free(bytes);
                                     const session_label = tool_presentation.terminalSessionCompletedActionLabel(
-                                        alloc,
                                         app.toolRegistry(agent),
                                         session_call,
                                     ) catch |err| blk: {
@@ -1511,7 +1510,7 @@ pub fn Bindings(comptime App: type) type {
                 }),
                 // The same text, marked once it shows, so the main screen
                 // draws the turn's later calls below it.
-                .operational => |text| {
+                .operational, .turn_failure, .saved_reply => |text| {
                     try app_worker_runtime.Runtime(App).pushText(app, agent, text);
                     try app_worker_runtime.Runtime(App).pushEvent(app, agent, .{
                         .assistant_presentation = .operational_text_shown,
@@ -1611,14 +1610,14 @@ pub fn Bindings(comptime App: type) type {
             });
         }
 
-        fn agentPushSessionNotice(ctx: *anyopaque, text: []const u8) !void {
+        fn agentPushSessionNotice(ctx: *anyopaque, topic: []const u8, text: []const u8) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             if (comptime @hasDecl(@TypeOf(agent.session), "claimContextNotice")) {
                 if (!try agent.session.claimContextNotice(std.heap.c_allocator, text)) return;
             }
             try app_worker_runtime.Runtime(App).pushSemanticNotice(app, agent, .{
-                .topic = "effort",
+                .topic = topic,
                 .tone = .neutral,
                 .body = text,
             });
@@ -1914,15 +1913,8 @@ pub fn Bindings(comptime App: type) type {
                 }
                 // The picker borrows the composer as its query box; the
                 // person's draft goes back when the pick or the close is done.
-                // An open `/effort` or `/usage` menu or agent list closes
-                // first and gives its draft back, so its query is not kept as
-                // the draft.
-                if (comptime @hasField(App, "input_runtime")) {
-                    if (comptime @hasDecl(InputRuntime, "cancelEffortMenu")) _ = app.input_runtime.cancelEffortMenu(app.alloc, "worker_model_picker");
-                    if (comptime @hasField(InputRuntime, "usage_menu")) app_commands.Handlers(App).closeUsageMenu(app, "worker_model_picker");
-                    if (comptime @hasDecl(App, "openAgentsMenu")) _ = app_agents_runtime.Runtime(App).closeMenu(app);
-                    app.input_runtime.stashModelPickerDraft();
-                }
+                input_completion_runtime.CompletionRuntime(App).closeComposerMenusForPicker(app, "worker_model_picker");
+                app.input_runtime.stashModelPickerDraft();
                 try input_completion_runtime.CompletionRuntime(App).openCurrentModelPicker(app);
             }
         }
@@ -1938,6 +1930,7 @@ pub fn Bindings(comptime App: type) type {
                 if (comptime @hasField(InputRuntime, "model_picker_draft")) {
                     if (app.input_runtime.model_picker_draft != null or app.input_runtime.card_model_picker_draft != null) return;
                 }
+                input_completion_runtime.CompletionRuntime(App).closeComposerMenusForPicker(app, "worker_google_api_key_prompt");
                 try provider_picker_runtime.Runtime(App).openGoogleApiKeyPrompt(app);
             }
         }
@@ -3259,6 +3252,22 @@ test "subagent status renderer honors session and parent workspace toggles" {
     app.statusline_session = false;
     app.workspace_identity.enabled = false;
     try std.testing.expectEqualStrings("gpt-5.5 · high", renderer.render(&buf, status));
+}
+
+test "a session notice keeps the topic its caller gives" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+
+    const deps = Bindings(FakeApp).agentRuntimeDeps(&app, (&app).agent());
+    try deps.push_session_notice.?(deps.ctx, "served model", "requested model \"gpt-4o\", but the server answered with \"llama3\"");
+    try deps.push_session_notice.?(deps.ctx, "effort", "Effort is not sent.");
+
+    try std.testing.expectEqual(@as(usize, 2), app.agent().worker.events.items.len);
+    const served = app.agent().worker.events.items[0].semantic_notice;
+    try std.testing.expectEqualStrings("served model", served.topic);
+    try std.testing.expectEqual(types.NoticeTone.neutral, served.tone);
+    const effort = app.agent().worker.events.items[1].semantic_notice;
+    try std.testing.expectEqualStrings("effort", effort.topic);
 }
 
 test "agent context and system notices share semantic transport with distinct fields" {

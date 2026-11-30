@@ -12,7 +12,6 @@ import {
   startDynamicFakeGateway,
   fakeGatewayFinalText,
   composerContains,
-  isComposerLine,
   isEmptyComposerLine,
   lastComposerLine,
   TmuxSession,
@@ -2558,6 +2557,85 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await showAgent(session, "asker");
         await session.waitForPane((pane) => pane.includes("SWITCH_ASKER_DONE"), 15_000);
       });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "Ctrl+J on a subagent's question answers nothing, and the digit after it still chooses",
+    async () => {
+      let mainCalls = 0;
+      let childCalls = 0;
+      let answer = "";
+      await withFx((body) => {
+        if (!isMainRequest(body)) {
+          childCalls += 1;
+          if (childCalls === 1) {
+            return toolCall("child_ask", "ask_user_question", {
+              questions: [{ question: "SWITCH_CJ_QUESTION pick one", options: [{ label: "SWITCH_CJ_ALPHA" }, { label: "SWITCH_CJ_BETA" }] }],
+            });
+          }
+          answer = toolResultText(body, "child_ask");
+          return text("child_done", "SWITCH_CJ_ASKER_DONE");
+        }
+        mainCalls += 1;
+        if (mainCalls === 1) {
+          return toolCall("main_sub", "subagent", {
+            request: { action: "message", agent: "asker", message: "SWITCH_CJ_ASK_TASK" },
+          });
+        }
+        return text("main_done", "SWITCH_CJ_MAIN_DONE");
+      }, async (session) => {
+        await session.sendText("SWITCH_USER");
+        await session.waitForPane((pane) => pane.includes("SWITCH_CJ_QUESTION pick one") && pane.includes("asker asks"), 30_000);
+        // Ctrl+J raw and as the Kitty keyboard protocol sends it. Either one
+        // used to submit the highlighted first choice.
+        await session.sendKeys("C-j");
+        await session.sendLiteralText("\x1b[106;5u");
+        await session.sendKeys("2");
+        await session.waitForPane((pane) => pane.includes("SWITCH_CJ_MAIN_DONE"), 30_000);
+        expect(answer).toContain("SWITCH_CJ_BETA");
+        expect(answer).not.toContain("SWITCH_CJ_ALPHA");
+        expect(childCalls).toBe(2);
+      });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "Ctrl+J on a subagent's approval allows nothing, and Deny after it still denies",
+    async () => {
+      let mainCalls = 0;
+      let childCalls = 0;
+      await withFx((body) => {
+        if (!isMainRequest(body)) {
+          childCalls += 1;
+          if (childCalls === 1) return text("child_ready", "SWITCH_CJ_WRITER_READY");
+          if (childCalls === 2) {
+            return toolCall("child_write", "write_file", { path: "switch-cj.txt", content: "SWITCH_CJ_WROTE\n" });
+          }
+          return text("child_done", "SWITCH_CJ_WRITER_DONE");
+        }
+        mainCalls += 1;
+        if (mainCalls === 1) {
+          return toolCall("main_sub", "subagent", {
+            request: { action: "message", agent: "writer", message: "SWITCH_CJ_READY_TASK", profile: "writer" },
+          });
+        }
+        return text("main_done", "SWITCH_CJ_MAIN_DONE");
+      }, async (session, { workspace }) => {
+        await session.sendText("SWITCH_USER");
+        await typeTaskOnSubagent(session, "writer", "SWITCH_CJ_WRITER_READY", "SWITCH_CJ_WRITE_TASK");
+        await showAgent(session, "main");
+        await session.waitForText("Apply this change?", 30_000);
+        // Either Ctrl+J used to allow the write once, the highlighted choice.
+        await session.sendKeys("C-j");
+        await session.sendLiteralText("\x1b[106;5u");
+        await session.sendKeys("3");
+        await session.waitForPane((pane) => !pane.includes("Apply this change?"), 15_000);
+        await until("the writer's next request", () => childCalls === 3);
+        expect(existsSync(join(workspace, "switch-cj.txt"))).toBe(false);
+      }, writeSpikeWriter);
     },
     TIMEOUT,
   );
@@ -6929,6 +7007,336 @@ describe("a subagent's wait shows in the view the person is on", () => {
   );
 
   test(
+    "S2e: the out-of-credits picker's Switch to another model closes the help a /help shortcut opened, and Enter picks a model",
+    async () => {
+      const secondModel = "openai/gpt-5-mini";
+      const childWaits = held();
+      let childCalls = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            if (childCalls === 1) return childWaits.promise.then(outOfCredits);
+            return text("child_again", "WAIT_S2E_CHILD_DONE");
+          }
+          if (!body.includes('"main_s2e"')) {
+            return toolCall("main_s2e", "subagent", { request: { action: "message", agent: "payer", message: "WAIT_S2E_CHILD" } });
+          }
+          return text("main_s2e_done", "WAIT_S2E_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_S2E_TASK");
+          await session.waitForText("WAIT_S2E_MAIN_DONE", 30_000);
+          await session.sendLiteral("SWITCH_USER WAIT_S2E_DRAFT");
+          await session.waitForPane((pane) => composerContains(pane, "WAIT_S2E_DRAFT"), 10_000);
+          // The key bound to /help opens help and keeps the draft.
+          await session.sendKeys("F8");
+          await session.waitForPane((pane) => /Commands \d+/.test(pane), 10_000);
+          childWaits.release();
+          const picker = await session.waitForPane(
+            (pane) => pane.includes("Out of credits. What should fx do?") && pane.includes("Switch to another model"),
+            30_000,
+          );
+          await session.sendKeys(cardDigit(picker, "Switch to another model"));
+          // The picker closes help, so its query box shows the catalog and
+          // not help's list searching `/model`.
+          await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane) && !/Commands \d+/.test(pane), 15_000);
+          // Enter reaches the picker, not help, and the draft comes back.
+          await session.sendKeys("Down");
+          await session.sendKeys("Enter");
+          await session.waitForPane((pane) => pane.includes(`payer continues with ${secondModel}`), 25_000);
+          await session.waitForPane((pane) => composerContains(pane, "SWITCH_USER WAIT_S2E_DRAFT"), 15_000);
+          await until("the subagent's next request", () => childCalls >= 2, 30_000);
+        },
+        (home) => {
+          writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", shortcuts: { F8: "/help" } }));
+        },
+        false,
+        {},
+        {
+          models: [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: secondModel, type: "language", tags: ["tool-use"] },
+          ],
+        },
+      );
+      expect(childCalls).toBe(2);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S2f: the out-of-credits picker's Switch to another model closes the session picker open on main's screen, and Enter picks a model",
+    async () => {
+      const secondModel = "openai/gpt-5-mini";
+      const childWaits = held();
+      let childCalls = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            if (childCalls === 1) return childWaits.promise.then(outOfCredits);
+            return text("child_again", "WAIT_S2F_CHILD_DONE");
+          }
+          if (!body.includes('"main_s2f"')) {
+            return toolCall("main_s2f", "subagent", { request: { action: "message", agent: "payer", message: "WAIT_S2F_CHILD" } });
+          }
+          return text("main_s2f_done", "WAIT_S2F_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_S2F_TASK");
+          await session.waitForText("WAIT_S2F_MAIN_DONE", 30_000);
+          await session.sendText("/resume");
+          await session.waitForPane((pane) => pane.includes("Sessions"), 10_000);
+          childWaits.release();
+          const picker = await session.waitForPane(
+            (pane) => pane.includes("Out of credits. What should fx do?") && pane.includes("Switch to another model"),
+            30_000,
+          );
+          // The subagent's worker opens the picker while main is on screen, so
+          // the session picker it closes is main's.
+          await session.sendKeys(cardDigit(picker, "Switch to another model"));
+          await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane) && !pane.includes("Sessions"), 15_000);
+          await session.sendKeys("Down");
+          await session.sendKeys("Enter");
+          await session.waitForPane((pane) => pane.includes(`payer continues with ${secondModel}`), 25_000);
+          await until("the subagent's next request", () => childCalls >= 2, 30_000);
+        },
+        undefined,
+        false,
+        {},
+        {
+          models: [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: secondModel, type: "language", tags: ["tool-use"] },
+          ],
+        },
+      );
+      expect(childCalls).toBe(2);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S2g: the refused request card's Change model closes the help a /help shortcut opened, and Enter picks a model",
+    async () => {
+      const secondModel = "openai/gpt-5-mini";
+      const childWaits = held();
+      let childCalls = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            if (childCalls === 1) return childWaits.promise.then(refused);
+            return text("child_again", "WAIT_S2G_CHILD_DONE");
+          }
+          if (!body.includes('"main_s2g"')) {
+            return toolCall("main_s2g", "subagent", { request: { action: "message", agent: "refuser", message: "WAIT_S2G_CHILD" } });
+          }
+          return text("main_s2g_done", "WAIT_S2G_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_S2G_TASK");
+          await session.waitForText("WAIT_S2G_MAIN_DONE", 30_000);
+          await session.sendLiteral("SWITCH_USER WAIT_S2G_DRAFT");
+          await session.waitForPane((pane) => composerContains(pane, "WAIT_S2G_DRAFT"), 10_000);
+          await session.sendKeys("F8");
+          await session.waitForPane((pane) => /Commands \d+/.test(pane), 10_000);
+          childWaits.release();
+          const card = await session.waitForPane(
+            (pane) => pane.includes("refuser: The provider rejected this request") && pane.includes("Change model"),
+            30_000,
+          );
+          // The card's own picker closes help, as a worker's picker does.
+          await session.sendKeys(cardDigit(card, "Change model"));
+          await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane) && !/Commands \d+/.test(pane), 15_000);
+          await session.sendKeys("Down");
+          await session.sendKeys("Enter");
+          await session.waitForPane((pane) => pane.includes(`refuser continues with ${secondModel}`), 25_000);
+          await session.waitForPane((pane) => composerContains(pane, "SWITCH_USER WAIT_S2G_DRAFT"), 15_000);
+          await until("the subagent's next request", () => childCalls >= 2, 30_000);
+        },
+        (home) => {
+          writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", shortcuts: { F8: "/help" } }));
+        },
+        false,
+        {},
+        {
+          models: [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: secondModel, type: "language", tags: ["tool-use"] },
+          ],
+        },
+      );
+      expect(childCalls).toBe(2);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S2h: the out-of-credits picker's Switch to another model closes the /status panel a shortcut opened, and Enter picks a model",
+    async () => {
+      const secondModel = "openai/gpt-5-mini";
+      const childWaits = held();
+      let childCalls = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            if (childCalls === 1) return childWaits.promise.then(outOfCredits);
+            return text("child_again", "WAIT_S2H_CHILD_DONE");
+          }
+          if (!body.includes('"main_s2h"')) {
+            return toolCall("main_s2h", "subagent", { request: { action: "message", agent: "payer", message: "WAIT_S2H_CHILD" } });
+          }
+          return text("main_s2h_done", "WAIT_S2H_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_S2H_TASK");
+          await session.waitForText("WAIT_S2H_MAIN_DONE", 30_000);
+          await session.sendLiteral("SWITCH_USER WAIT_S2H_DRAFT");
+          await session.waitForPane((pane) => composerContains(pane, "WAIT_S2H_DRAFT"), 10_000);
+          // The key bound to /status opens its panel in place of the composer.
+          await session.sendKeys("F8");
+          await session.waitForPane((pane) => pane.includes("Status") && !composerContains(pane, "WAIT_S2H_DRAFT"), 10_000);
+          childWaits.release();
+          const picker = await session.waitForPane(
+            (pane) => pane.includes("Out of credits. What should fx do?") && pane.includes("Switch to another model"),
+            30_000,
+          );
+          await session.sendKeys(cardDigit(picker, "Switch to another model"));
+          // The picker closes the panel, so its query box and catalog show.
+          await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane), 15_000);
+          await session.sendKeys("Down");
+          await session.sendKeys("Enter");
+          await session.waitForPane((pane) => pane.includes(`payer continues with ${secondModel}`), 25_000);
+          await session.waitForPane((pane) => composerContains(pane, "SWITCH_USER WAIT_S2H_DRAFT"), 15_000);
+          await until("the subagent's next request", () => childCalls >= 2, 30_000);
+        },
+        (home) => {
+          writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", shortcuts: { F8: "/status" } }));
+        },
+        false,
+        {},
+        {
+          models: [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: secondModel, type: "language", tags: ["tool-use"] },
+          ],
+        },
+      );
+      expect(childCalls).toBe(2);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S2i: the out-of-credits picker's Switch to another model closes /fork on main's screen, and Enter picks a model instead of forking",
+    async () => {
+      const secondModel = "openai/gpt-5-mini";
+      const childWaits = held();
+      let childCalls = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            if (childCalls === 1) return childWaits.promise.then(outOfCredits);
+            return text("child_again", "WAIT_S2I_CHILD_DONE");
+          }
+          if (!body.includes('"main_s2i"')) {
+            return toolCall("main_s2i", "subagent", { request: { action: "message", agent: "payer", message: "WAIT_S2I_CHILD" } });
+          }
+          return text("main_s2i_done", "WAIT_S2I_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_S2I_TASK");
+          await session.waitForText("WAIT_S2I_MAIN_DONE", 30_000);
+          await session.sendText("/fork");
+          await session.waitForPane((pane) => pane.includes("enter fork"), 10_000);
+          childWaits.release();
+          const picker = await session.waitForPane(
+            (pane) => pane.includes("Out of credits. What should fx do?") && pane.includes("Switch to another model"),
+            30_000,
+          );
+          await session.sendKeys(cardDigit(picker, "Switch to another model"));
+          await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane) && !pane.includes("enter fork"), 15_000);
+          // Enter is the picker's, so the session is not forked.
+          await session.sendKeys("Down");
+          await session.sendKeys("Enter");
+          await session.waitForPane((pane) => pane.includes(`payer continues with ${secondModel}`), 25_000);
+          await until("the subagent's next request", () => childCalls >= 2, 30_000);
+        },
+        undefined,
+        false,
+        {},
+        {
+          models: [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: secondModel, type: "language", tags: ["tool-use"] },
+          ],
+        },
+      );
+      expect(childCalls).toBe(2);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S2j: the out-of-credits picker's Switch to another model closes the skill list a typed $ opened, and the draft comes back",
+    async () => {
+      const secondModel = "openai/gpt-5-mini";
+      const childWaits = held();
+      let childCalls = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            if (childCalls === 1) return childWaits.promise.then(outOfCredits);
+            return text("child_again", "WAIT_S2J_CHILD_DONE");
+          }
+          if (!body.includes('"main_s2j"')) {
+            return toolCall("main_s2j", "subagent", { request: { action: "message", agent: "payer", message: "WAIT_S2J_CHILD" } });
+          }
+          return text("main_s2j_done", "WAIT_S2J_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_S2J_TASK");
+          await session.waitForText("WAIT_S2J_MAIN_DONE", 30_000);
+          await session.sendLiteral("WAIT_S2J_DRAFT $");
+          await session.waitForPane((pane) => pane.includes("s2j-skill") && composerContains(pane, "WAIT_S2J_DRAFT $"), 10_000);
+          childWaits.release();
+          const picker = await session.waitForPane(
+            (pane) => pane.includes("Out of credits. What should fx do?") && pane.includes("Switch to another model"),
+            30_000,
+          );
+          await session.sendKeys(cardDigit(picker, "Switch to another model"));
+          // The picker replaced the `$` the list read, so the list closes.
+          await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane) && !pane.includes("s2j-skill"), 15_000);
+          await session.sendKeys("Down");
+          await session.sendKeys("Enter");
+          await session.waitForPane((pane) => pane.includes(`payer continues with ${secondModel}`), 25_000);
+          await session.waitForPane((pane) => composerContains(pane, "WAIT_S2J_DRAFT $"), 15_000);
+          await until("the subagent's next request", () => childCalls >= 2, 30_000);
+        },
+        (home) => {
+          mkdirSync(join(home, ".fx", "skills", "s2j-skill"), { recursive: true });
+          writeFileSync(join(home, ".fx", "skills", "s2j-skill", "SKILL.md"), "---\nname: s2j-skill\ndescription: A skill for S2j\n---\nHello\n");
+        },
+        false,
+        {},
+        {
+          models: [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: secondModel, type: "language", tags: ["tool-use"] },
+          ],
+        },
+      );
+      expect(childCalls).toBe(2);
+    },
+    TIMEOUT,
+  );
+
+  test(
     "S2b: the card's Change model for a refused request changes the subagent's model",
     async () => {
       const secondModel = "openai/gpt-5-mini";
@@ -7321,9 +7729,12 @@ describe("a subagent's wait shows in the view the person is on", () => {
     "S5e: Ctrl+K and Ctrl+J while a subagent's card holds the keys leave main's slash menu where it was",
     async () => {
       const childWaits = held();
+      // A key that answered the card would retry the subagent's request.
+      let childCalls = 0;
       await withFx(
         async (body) => {
           if (!isMainRequest(body)) {
+            childCalls += 1;
             await childWaits.promise;
             return refused();
           }
@@ -7342,11 +7753,14 @@ describe("a subagent's wait shows in the view the person is on", () => {
           const card = await session.waitForPane((pane) => pane.includes("mover: The provider rejected this request") && pane.includes("Stop mover"), 30_000);
           // Keys are handled in order, so once Stop closes the card, these were handled too.
           for (const key of ["C-k", "C-k", "C-j", "C-k"]) await session.sendKeys(key);
+          // Ctrl+J as the Kitty keyboard protocol sends it.
+          await session.sendLiteralText("\x1b[106;5u");
           await session.sendKeys(cardDigit(card, "Stop mover"));
           await session.waitForPane((pane) => !pane.includes("Stop mover") && /^┃ \/\s*$/m.test(pane), 20_000);
           await session.sendKeys("Tab");
           const after = await session.waitForPane((pane) => /^┃ \/\S+/m.test(pane), 10_000);
           expect(after).toMatch(/^┃ \/help\s*$/m);
+          expect(childCalls).toBe(1);
         },
       );
     },
@@ -7782,7 +8196,11 @@ test(
         expect(failAttempts).toBe(2);
         expect(composerContains(pane, "HIDDEN_FAIL_PROMPT")).toBe(false);
         await showAgent(session, "main");
-        await session.waitForPane((current) => composerContains(current, "SWITCH_USER HIDDEN_FAIL_PROMPT"), 10_000);
+        const restored = await session.waitForPane(
+          (current) => lastComposerLine(current) === "┃ SWITCH_USER HIDDEN_FAIL_PROMPT",
+          10_000,
+        );
+        expect(lastComposerLine(restored)).toBe("┃ SWITCH_USER HIDDEN_FAIL_PROMPT");
       },
     );
   },
@@ -7792,8 +8210,7 @@ test(
 // The transcript's user cards also start with the composer glyph, so only the
 // last composer line on the pane is the live input.
 function liveComposerLine(pane: string): string {
-  const lines = pane.split("\n").filter(isComposerLine);
-  return lines[lines.length - 1] ?? "";
+  return lastComposerLine(pane) ?? "";
 }
 
 test(

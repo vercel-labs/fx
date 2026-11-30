@@ -2495,24 +2495,36 @@ class SessionWorker {
       if (!joinable(steer.input)) endTurn();
       else if (!ending) void turn.steer(steer.input, steer.messageId).catch(() => {});
     };
+    const readOnce = async () => {
+      const entries = await log.readSince(since);
+      for (const { cursor, entry } of entries) {
+        if (Number(cursor) > Number(since)) since = cursor;
+        if (entry?.k !== "input" || applied.has(entry.key)) continue;
+        applied.add(entry.key);
+        if (entry.type === "steer") steerTurn(entry);
+        else if (entry.type === "cancel" && (entry.target === undefined || entry.target === messageId)) turn.cancel();
+      }
+    };
     const readLog = async () => {
       try {
         do {
           again = false;
-          const entries = await log.readSince(since);
-          for (const { cursor, entry } of entries) {
-            if (Number(cursor) > Number(since)) since = cursor;
-            if (entry?.k !== "input" || applied.has(entry.key)) continue;
-            applied.add(entry.key);
-            if (entry.type === "steer") steerTurn(entry);
-            else if (entry.type === "cancel" && (entry.target === undefined || entry.target === messageId)) turn.cancel();
+          try {
+            await readOnce();
+          } catch {
+            // A failed read moves `since` past nothing it did not apply, so
+            // a later read finds the same inputs. That read runs at once when
+            // apply() was called during this one, and otherwise at the next
+            // poll or wakeup, so a log that keeps failing is not read in a
+            // tight loop.
           }
         } while (again && !stopped);
-      } catch {} finally {
+      } finally {
         polling = null;
       }
     };
-    // Resolves once a read that began after this call has applied what it found.
+    // Resolves once a read that began after this call has ended. When that
+    // read failed, what it missed stays in the log for the next one.
     const apply = () => {
       if (stopped) return Promise.resolve();
       if (polling) { again = true; return polling; }

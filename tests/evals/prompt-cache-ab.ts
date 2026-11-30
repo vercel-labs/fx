@@ -22,9 +22,10 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { requireAbsoluteExecutableBinary } from "./agent-quality-ab";
-import { fxChildEnv } from "./eval-helpers";
+import { awaitBoundedPending, DEFAULT_PROXY_FLUSH_TIMEOUT_MS, fxChildEnv, tapTextStream } from "./eval-helpers";
 
 export const DEFAULT_UPSTREAM = "https://ai-gateway.vercel.sh";
+export const DEFAULT_FLUSH_TIMEOUT_MS = DEFAULT_PROXY_FLUSH_TIMEOUT_MS;
 
 export interface RecordedRequest {
   seq: number;
@@ -102,6 +103,7 @@ export interface RecordingProxy {
 export function startRecordingProxy(upstream = DEFAULT_UPSTREAM): RecordingProxy {
   const requests: RecordedRequest[] = [];
   const pending: Promise<void>[] = [];
+  const upstreamAbort = new AbortController();
   let openStreams = 0;
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -119,22 +121,23 @@ export function startRecordingProxy(upstream = DEFAULT_UPSTREAM): RecordingProxy
         } catch {}
       }
       requests.push(record);
-      const response = await fetch(upstream + url.pathname + url.search, { method: req.method, headers, body: raw });
+      const response = await fetch(upstream + url.pathname + url.search, {
+        method: req.method,
+        headers,
+        body: raw,
+        signal: upstreamAbort.signal,
+      });
       const outHeaders = new Headers(response.headers);
       for (const name of ["content-encoding", "content-length"]) outHeaders.delete(name);
       if (!response.body) return new Response(null, { status: response.status, headers: outHeaders });
-      const [toClient, toRecord] = response.body.tee();
       openStreams += 1;
+      const { stream: toClient, done } = tapTextStream(response.body, (text) => {
+        record.usage = parseStreamUsage(text);
+      });
       pending.push(
-        new Response(toRecord)
-          .text()
-          .then((text) => {
-            record.usage = parseStreamUsage(text);
-          })
-          .catch(() => {})
-          .finally(() => {
-            openStreams -= 1;
-          }),
+        done.finally(() => {
+          openStreams -= 1;
+        }),
       );
       return new Response(toClient, { status: response.status, headers: outHeaders });
     },
@@ -142,21 +145,17 @@ export function startRecordingProxy(upstream = DEFAULT_UPSTREAM): RecordingProxy
   return {
     url: `http://127.0.0.1:${server.port}`,
     requests,
-    async flush(timeoutMs = 10_000) {
-      if (pending.length === 0) return;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const settled = await Promise.race([
-        Promise.allSettled(pending).then(() => true),
-        new Promise<false>((resolve) => {
-          timer = setTimeout(() => resolve(false), timeoutMs);
-        }),
-      ]);
-      if (timer !== undefined) clearTimeout(timer);
-      if (!settled && openStreams > 0) {
-        console.error(`recording proxy: ${openStreams} response streams still open after ${timeoutMs} ms`);
-      }
+    async flush(timeoutMs = DEFAULT_FLUSH_TIMEOUT_MS) {
+      await awaitBoundedPending(pending, timeoutMs, () => {
+        if (openStreams > 0) {
+          console.error(`recording proxy: ${openStreams} response streams still open after ${timeoutMs} ms`);
+        }
+      });
     },
-    stop: () => server.stop(true),
+    stop: () => {
+      upstreamAbort.abort();
+      server.stop(true);
+    },
   };
 }
 

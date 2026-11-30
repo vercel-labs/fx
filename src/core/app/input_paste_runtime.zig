@@ -114,7 +114,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
         /// A subagent's wait card holds the keys, so a paste must not reach
         /// the composer it covers, nor an empty one read the clipboard.
         fn waitCardActive(agent: *const AppAgent) bool {
-            if (comptime !@hasField(AppAgent, "wait_card_prompt")) return false;
+            if (comptime !agents.hasAgentField(App, "wait_card_prompt")) return false;
             return agent.wait_card_prompt.isActive();
         }
 
