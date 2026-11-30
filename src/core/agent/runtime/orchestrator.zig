@@ -5515,8 +5515,24 @@ const RouteBinds = struct {
 /// next turn or `/compact` starts it.
 pub fn keptReasoningToRefold(arena: Allocator, provider: agent_stream_provider.Provider, history: []const types.HistoryTurn) !?[]const u8 {
     const model = (try compactor.keptReasoningToRefold(arena, history, RouteBinds{ .provider = provider })) orelse return null;
-    compactor.traceLog(false, "kept turns after fx's summary hold reasoning that model={s} binds; fx compacts them first", .{model});
+    compactor.traceLog(false, "kept turns after fx's summary hold reasoning that model={f} binds; fx compacts them first", .{text_utils.terminalSafe(model)});
     return model;
+}
+
+/// Says why a turn ends before its first request: a PreCompact hook blocked
+/// the summary that the session's kept turns need before `model` can
+/// continue. Without it the request sends kept reasoning the model refuses
+/// after fx's old summary, and no reasoning is dropped to get around that.
+/// `model` comes from the saved session, so it is shown terminal-safe
+/// (R4.6). The reason is the turn's failure text, which ACP sends as an agent
+/// message (`tests/tla/acp/AcpNotices.tla` NoTurnEndingNotice).
+fn reportBlockedRefold(deps: *const AgentRuntimeDeps, arena: Allocator, model: []const u8) !void {
+    const shown = text_utils.terminalSafe(model);
+    debug_trace.logf("context_compaction", "turn stopped before its first request: a PreCompact hook blocked the summary that kept turns need model={f}", .{shown});
+    const reason = try arena.print("This session needs a new summary before {f} can continue; a PreCompact hook blocked it.", .{shown});
+    deps.pushTurnFailureWarning(reason) catch |err| {
+        debug_trace.logf("hooks", "blocked summary notice dropped: {s}", .{@errorName(err)});
+    };
 }
 
 fn projectEmptyHistoryReplay(
@@ -9896,16 +9912,8 @@ fn processQueuedPromptLoop(
                         deps.pushHookNotice(.warning, notice) catch |err| {
                             debug_trace.logf("hooks", "compaction block notice dropped: {s}", .{@errorName(err)});
                         };
-                        // Without the new summary the request sends kept
-                        // reasoning the model refuses after fx's old one, and
-                        // no reasoning is dropped to get around that: the
-                        // turn ends before anything is sent.
                         if (refold_kept) |model| {
-                            debug_trace.logf("context_compaction", "turn stopped before its first request: a PreCompact hook blocked the summary that kept turns need model={s}", .{model});
-                            const reason = try arena.print("This session needs a new summary before {s} can continue; a PreCompact hook blocked it.", .{model});
-                            deps.pushWarningNotice(reason) catch |err| {
-                                debug_trace.logf("hooks", "blocked summary notice dropped: {s}", .{@errorName(err)});
-                            };
+                            try reportBlockedRefold(deps, arena, model);
                             return error.CompactionBlockedByHook;
                         }
                     }
