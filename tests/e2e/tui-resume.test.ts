@@ -6930,6 +6930,94 @@ test.skipIf(!tmuxAvailable())(
   UPGRADE_TIMEOUT * 2,
 );
 
+// The footer keeps the hidden subagents' count beside the update notice when
+// both fit, drops the count first when the row is short, and shows it again
+// when the row grows (`src/ui/footer/input_presentation.zig`, "compose hint
+// row keeps the subagent count beside the update notice when it fits").
+test.skipIf(!tmuxAvailable())(
+  "update notice keeps the working subagent count beside it on a wide footer",
+  async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-upgrade-subagent-count-")));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    const installDir = join(root, "install");
+    const stderrPath = join(root, "stderr.log");
+    const argvLogPath = join(root, "upgrade-argv.log");
+    mkdirSync(home);
+    mkdirSync(workspace);
+    mkdirSync(installDir);
+    const installedFx = join(installDir, "fx");
+    copyFileSync(FX_BIN, installedFx);
+    chmodSync(installedFx, 0o755);
+
+    let active: TmuxSession | null = null;
+    let counterAsked = () => {};
+    const counterAskedModel = new Promise<void>((resolve) => { counterAsked = resolve; });
+    let releaseCounter = () => {};
+    const counterReleased = new Promise<void>((resolve) => { releaseCounter = resolve; });
+    const gateway = startDynamicFakeGateway(async (body) => {
+      // The subagent's own request carries its task but not main's call.
+      if (body.includes("COUNTER_TASK") && !body.includes('"main_counter"')) {
+        counterAsked();
+        await counterReleased;
+        return fakeGatewayFinalText("COUNTER_DONE");
+      }
+      if (body.includes("COUNTER_DONE")) return fakeGatewayFinalText("MAIN_SAW_COUNTER");
+      if (!body.includes('"main_counter"')) {
+        return fakeGatewayToolCall("main_counter", "subagent", { request: { action: "message", agent: "counter", message: "COUNTER_TASK" } });
+      }
+      return fakeGatewayFinalText("MAIN_COUNTER_STARTED");
+    });
+    const release = startUpgradeServer(root, argvLogPath);
+    const footerRow = (pane: string) => pane.split("\n").find((line) => line.includes("update ready: ctrl+g to reload")) ?? "";
+    const both = "update ready: ctrl+g to reload · 1 subagent working · main ↓";
+    const noticeOnly = "update ready: ctrl+g to reload · main ↓";
+
+    try {
+      writeFileSync(stderrPath, "");
+      active = await TmuxSession.create({
+        cmd: shellQuote(installedFx),
+        cwd: realpathSync(workspace),
+        env: { ...manualUpgradeEnv(home, gateway, release), FX_PERMISSION_MODE: "auto" },
+        stderrPath,
+        width: 140,
+        height: 32,
+      });
+      await active.waitForComposer(TIMEOUT);
+      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+
+      // Main's turn ends while its subagent still works.
+      await active.sendText("UPGRADE_MAIN start counter");
+      await active.waitForPane((pane) => pane.includes("MAIN_COUNTER_STARTED") && turnSettled(pane), TIMEOUT);
+      await counterAskedModel;
+      const wide = await active.waitForPane((pane) => footerRow(pane).endsWith(both), TIMEOUT);
+      expect(footerRow(wide)).toContain("gpt-5");
+
+      // Sixty-five columns cannot hold both beside the model name, so the
+      // count gives way and the notice stays.
+      await active.resizeWindow(65, 32);
+      const short = await active.waitForPane((pane) => footerRow(pane).endsWith(noticeOnly), TIMEOUT);
+      expect(footerRow(short)).not.toContain("subagent working");
+      expect(footerRow(short)).toContain("gpt-5");
+
+      await active.resizeWindow(140, 32);
+      await active.waitForPane((pane) => footerRow(pane).endsWith(both), TIMEOUT);
+
+      // When the subagent is done, the notice shows alone.
+      releaseCounter();
+      await active.waitForPane((pane) => pane.includes("MAIN_SAW_COUNTER") && footerRow(pane).endsWith(noticeOnly), TIMEOUT);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    } finally {
+      releaseCounter();
+      if (active) await active.kill();
+      release.stop();
+      gateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+  UPGRADE_TIMEOUT * 2,
+);
+
 // Ctrl+G on the first instance asks it for the resume handoff while fx 2
 // works. Closing the first instance then, with `/close` (which also lets the
 // restart wait for idle) or with Delete twice in the agent list (which leaves
