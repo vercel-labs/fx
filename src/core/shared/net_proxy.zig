@@ -90,11 +90,10 @@ fn parseInto(route: *Route, value: []const u8) Parsed {
     var host_tmp: [HostName.max_len]u8 = undefined;
     const host = HostName.fromUri(uri, &host_tmp) catch return .invalid;
     @memcpy(route.host_buf[0..host.bytes.len], host.bytes);
-    const authorization: ?[]const u8 = if (uri.user != null or uri.password != null) auth: {
-        const length = std.http.Client.basic_authorization.valueLengthFromUri(uri);
-        if (length > route.authorization_buf.len) return .invalid;
-        break :auth std.http.Client.basic_authorization.value(uri, route.authorization_buf[0..length]);
-    } else null;
+    const authorization: ?[]const u8 = if (uri.user != null or uri.password != null)
+        basicAuthorization(uri, &route.authorization_buf) orelse return .invalid
+    else
+        null;
     route.proxy = .{
         .protocol = protocol,
         .host = .{ .bytes = route.host_buf[0..host.bytes.len] },
@@ -105,6 +104,23 @@ fn parseInto(route: *Route, value: []const u8) Parsed {
         .supports_connect = false,
     };
     return .ok;
+}
+
+const basic = std.http.Client.basic_authorization;
+
+/// The `Basic` value for the URL's user and password, decoded first:
+/// `u%40x:p%3A` sends `u@x:p:`. std's own helper sends them still encoded.
+/// Null when either part is longer than 255 bytes.
+fn basicAuthorization(uri: std.Uri, out: *[basic.max_value_len]u8) ?[]const u8 {
+    var user_buf: [basic.max_user_len]u8 = undefined;
+    var password_buf: [basic.max_password_len]u8 = undefined;
+    const user = (uri.user orelse std.Uri.Component.empty).toRaw(&user_buf) catch return null;
+    const password = (uri.password orelse std.Uri.Component.empty).toRaw(&password_buf) catch return null;
+    // `toRaw` returns a part with no `%` as it is, at any length.
+    if (user.len > basic.max_user_len or password.len > basic.max_password_len) return null;
+    var pair_buf: [basic.max_user_len + 1 + basic.max_password_len]u8 = undefined;
+    const pair = std.mem.print(&pair_buf, "{s}:{s}", .{ user, password }) catch return null;
+    return std.mem.print(out, "Basic {b64}", .{pair}) catch null;
 }
 
 fn defaultPort(protocol: Protocol) u16 {
@@ -521,6 +537,23 @@ test "proxy URL: credentials become the Basic authorization and stay out of the 
     try std.testing.expectEqual(@as(u16, 8080), route.proxy.port);
     try std.testing.expectEqualStrings("Basic dXNlcjpzZWNyZXQ=", route.proxy.authorization.?);
     try std.testing.expect(std.mem.find(u8, route.proxy.host.bytes, "secret") == null);
+}
+
+test "proxy URL: percent-encoded credentials are decoded before the Basic value" {
+    var route: Route = .{};
+    try std.testing.expect(parseInto(&route, "http://u%40x:p%3Ass%2F%25@proxy.corp:8080") == .ok);
+    // base64("u@x:p:ss/%")
+    try std.testing.expectEqualStrings("Basic dUB4OnA6c3MvJQ==", route.proxy.authorization.?);
+    try std.testing.expectEqualStrings("proxy.corp", route.proxy.host.bytes);
+}
+
+test "proxy URL: a user name longer than Basic allows is not used" {
+    var url_buf: [400]u8 = undefined;
+    var route: Route = .{};
+    const longest = try std.mem.print(&url_buf, "http://{s}:p@proxy.corp:8080", .{@as([255]u8, @splat('u'))});
+    try std.testing.expect(parseInto(&route, longest) == .ok);
+    const too_long = try std.mem.print(&url_buf, "http://{s}:p@proxy.corp:8080", .{@as([256]u8, @splat('u'))});
+    try std.testing.expect(parseInto(&route, too_long) == .invalid);
 }
 
 test "proxy URL: an unsupported scheme is reported by name and not parsed" {

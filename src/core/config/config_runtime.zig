@@ -5,7 +5,7 @@ const command_auth = if (build_options.libfx) struct {} else @import("../auth/co
 const mods = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
-const net_proxy = @import("../shared/net_proxy.zig");
+const net_proxy = if (build_options.libfx) struct {} else @import("../shared/net_proxy.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const tool_result_limits = @import("../tooling/tool_result_limits.zig");
@@ -1122,9 +1122,11 @@ fn loadMergedSettingsDetailedWithOptionalHome(
         debug_trace.logf("config", "invalid FX_ULTRAFAST value err={s}", .{@errorName(err)});
         break :blk null;
     };
-    if (try net_proxy.ignoredProxyNote(alloc, io_mod.getenv)) |text| {
-        errdefer alloc.free(text);
-        try diagnostics.append(alloc, .{ .layer = .user, .cause = .unsupported_proxy, .message = text });
+    if (comptime !build_options.libfx) {
+        if (try net_proxy.ignoredProxyNote(alloc, io_mod.getenv)) |text| {
+            errdefer alloc.free(text);
+            try diagnostics.append(alloc, .{ .layer = .user, .cause = .unsupported_proxy, .message = text });
+        }
     }
 
     return .{

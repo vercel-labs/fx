@@ -81,21 +81,32 @@ const TunnelSlot = struct { port: u16, socket: net.Socket };
 const max_tunnels = 32;
 var tunnel_lock: std.Io.Mutex = .init;
 var tunnel_slots: [max_tunnels]?TunnelSlot = @splat(null);
-var next_tunnel_port: u16 = 1;
 
 /// Keeps `socket` until `takeTunnel` or `dropTunnel` and returns its port.
+/// The port is random and unused, so a host that also resolves to
+/// `tunnel_host` cannot name a live tunnel by counting.
 /// Fails when every slot is in use; the caller still owns `socket` then.
 pub fn putTunnel(io: std.Io, socket: net.Socket) error{TooManyTunnels}!u16 {
     tunnel_lock.lockUncancelable(io);
     defer tunnel_lock.unlock(io);
-    for (&tunnel_slots) |*slot| {
-        if (slot.* != null) continue;
-        const port = next_tunnel_port;
-        next_tunnel_port = if (next_tunnel_port == std.math.maxInt(u16)) 1 else next_tunnel_port + 1;
-        slot.* = .{ .port = port, .socket = socket };
-        return port;
+    const free = for (&tunnel_slots) |*slot| {
+        if (slot.* == null) break slot;
+    } else return error.TooManyTunnels;
+    const port = while (true) {
+        var bytes: [2]u8 = undefined;
+        io.random(&bytes);
+        const candidate = std.mem.readInt(u16, &bytes, .little);
+        if (candidate != 0 and !tunnelPortInUse(candidate)) break candidate;
+    };
+    free.* = .{ .port = port, .socket = socket };
+    return port;
+}
+
+fn tunnelPortInUse(port: u16) bool {
+    for (tunnel_slots) |slot| {
+        if (slot) |kept| if (kept.port == port) return true;
     }
-    return error.TooManyTunnels;
+    return false;
 }
 
 fn takeTunnel(io: std.Io, port: u16) ?net.Socket {
@@ -520,6 +531,34 @@ test "a kept tunnel socket goes to exactly one connect" {
     defer stream.close(io);
     try testing.expectEqual(client.handle, stream.socket.handle);
     try testing.expectError(error.ConnectionRefused, address.connect(io, .{ .mode = .stream }));
+}
+
+fn keepAndTakeTunnels(io: std.Io, handle: net.Socket.Handle, failures: *std.atomic.Value(u32)) void {
+    for (0..200) |_| {
+        const port = putTunnel(io, .{ .handle = handle, .address = loopback(0) }) catch {
+            _ = failures.fetchAdd(1, .monotonic);
+            continue;
+        };
+        const taken = takeTunnel(io, port) orelse {
+            _ = failures.fetchAdd(1, .monotonic);
+            continue;
+        };
+        if (taken.handle != handle) _ = failures.fetchAdd(1, .monotonic);
+    }
+}
+
+test "tunnels kept and taken from several threads at once each reach their own taker" {
+    // The handles are never closed, so they need not be real sockets.
+    if (comptime !supported) return error.SkipZigTest;
+    const io = testing.io;
+    var failures: std.atomic.Value(u32) = .init(0);
+    var threads: [4]std.Thread = undefined;
+    for (&threads, 0..) |*thread, i| {
+        thread.* = try std.Thread.spawn(.{}, keepAndTakeTunnels, .{ io, @as(net.Socket.Handle, @intCast(10_000 + i)), &failures });
+    }
+    for (threads) |thread| thread.join();
+    try testing.expectEqual(@as(u32, 0), failures.load(.monotonic));
+    for (tunnel_slots) |slot| try testing.expect(slot == null);
 }
 
 test "a tunnel socket no connect took is closed by dropTunnel" {
