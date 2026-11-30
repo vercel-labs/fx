@@ -387,8 +387,16 @@ fn pendingTailReservedRows(
     pending_submission_card: bool,
     activity_visible: bool,
 ) u16 {
+    // A queued card on a fresh row still paints after the user-turn separator
+    // when a transcript ends above it, since the frame prepares that transcript
+    // to end mid-row (`pendingCardLeadingAdvanceRows`). Reserve that separator
+    // whatever block ends the transcript, not only one with a footer gap.
+    const separator_rows: u16 = if (preview.tail_kind != null)
+        render_engine.transcript_blocks.blockGapRowsBetween(.unknown_raw, .user_turn)
+    else
+        0;
     const trailing_gap: u16 = if (!pending_submission_card and card.leading_advance_rows == 0)
-        @max(preview.trailing_boundary_blank_rows, preview.footer_boundary_gap_rows)
+        @max(@max(preview.trailing_boundary_blank_rows, preview.footer_boundary_gap_rows), separator_rows)
     else
         0;
     // The card keeps a blank row above the activity row. A card that starts
@@ -3243,9 +3251,7 @@ fn expectPendingCardFrames(
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "6m 25s"));
     // A wrapped card breaks its text across rows, so count its first row's
     // start, cut on a UTF-8 boundary.
-    var probe_end = @min(message.len, 40);
-    while (probe_end < message.len and probe_end > 0 and (message[probe_end] & 0xC0) == 0x80) probe_end -= 1;
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, message[0..probe_end]));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, message[0..text_utils.utf8BackwardBoundary(message, 40)]));
 }
 
 test "a pending card keeps the blank row above the thinking row" {
@@ -3297,13 +3303,32 @@ test "a wrapped pending card keeps its rows when the transcript writes it" {
         try expectPendingCardFrames(kind, 12, message, full, full);
         try expectPendingCardFrames(kind, 24, message, roomy, roomy);
     }
+    // Wide characters and an emoji: the card wraps by display width, and the
+    // transcript check cuts the message on a character boundary.
+    const wide = "日本語のとても長いプロンプトで、行を折り返す必要があります。絵文字🎉も含みますので、ちゃんと二行になります。";
+    const wide_frame = "previous answer\n" ++ "\n" ++
+        "  6m 25s (↑14 ↓30k)\n" ++
+        "\n" ++
+        "┃ 日本語のとても長いプロンプトで、行を折り返す必要があります。絵文字🎉も含みます\n" ++
+        "┃ ので、ちゃんと二行になります。\n" ++
+        "\n" ++
+        "• Thinking\n" ++
+        "\n" ++
+        "┃\n" ++
+        "\n" ++
+        "run /login · ask · test-model\n";
+    for ([_]PendingCardKind{ .submitted_prompt, .steering }) |kind| {
+        try expectPendingCardFrames(kind, 12, wide, wide_frame, wide_frame);
+    }
 }
 
 /// Shows `messages` as pending steering above the thinking row in the frame
 /// that resets the terminal. The reset puts the shell's cursor back at 1,1,
 /// as a resize or Ctrl+L does, while the transcript it reprints ends mid-row.
 /// Returns that frame's rows.
-fn pendingSteeringRowsAfterReset(alloc: std.mem.Allocator, rows: u16, messages: []const []const u8) ![]u8 {
+const TranscriptTail = enum { turn_summary, user_prompt };
+
+fn pendingSteeringRowsAfterReset(alloc: std.mem.Allocator, rows: u16, tail: TranscriptTail, messages: []const []const u8) ![]u8 {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var file = try tmp.dir.createFile(std.testing.io, "pending-steering-reset.log", .{ .read = true });
@@ -3317,7 +3342,15 @@ fn pendingSteeringRowsAfterReset(alloc: std.mem.Allocator, rows: u16, messages: 
     try app.shell.initBacking(alloc);
     try app.shell.enableShadowVt(alloc);
     _ = try app.shell.appendRawTranscriptEntryClassified(alloc, text_utils.repeat("previous answer\n", 10), .unknown_raw);
-    _ = try app.shell.appendRawTranscriptEntryClassified(alloc, "  6m 25s (↑14 ↓30k)", .turn_summary);
+    switch (tail) {
+        .turn_summary => _ = try app.shell.appendRawTranscriptEntryClassified(alloc, "  6m 25s (↑14 ↓30k)", .turn_summary),
+        // The prompt that started the turn the steering joins.
+        .user_prompt => {
+            const prompt = try alloc.dupe(u8, "run the tests");
+            defer alloc.free(prompt);
+            _ = try app.shell.writeUserPromptCard(alloc, &app.metrics, .{ .text = prompt }, true, &.{});
+        },
+    }
     app.shell.render_requests.request(.first_frame);
     app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
@@ -3339,7 +3372,7 @@ test "pending steering keeps every row above the thinking row after a terminal r
     const alloc = std.testing.allocator;
     const activity_and_footer = "\n• Thinking\n\n┃\n\nrun /login · ask · test-model\n";
     // Two queued messages, stacked.
-    const stacked = try pendingSteeringRowsAfterReset(alloc, 12, &.{ "SKILL_3_OLDER", "SKILL_4_NEWER" });
+    const stacked = try pendingSteeringRowsAfterReset(alloc, 12, .turn_summary, &.{ "SKILL_3_OLDER", "SKILL_4_NEWER" });
     defer alloc.free(stacked);
     try std.testing.expectEqualStrings(
         "\n" ++
@@ -3352,7 +3385,7 @@ test "pending steering keeps every row above the thinking row after a terminal r
         stacked,
     );
     // One message that wraps to two rows.
-    const wrapped = try pendingSteeringRowsAfterReset(alloc, 12, &.{"let's take it further though, and have astra implement it. have it be super careful, with lots of tests"});
+    const wrapped = try pendingSteeringRowsAfterReset(alloc, 12, .turn_summary, &.{"let's take it further though, and have astra implement it. have it be super careful, with lots of tests"});
     defer alloc.free(wrapped);
     try std.testing.expectEqualStrings(
         "previous answer\n" ++
@@ -3364,6 +3397,30 @@ test "pending steering keeps every row above the thinking row after a terminal r
             activity_and_footer,
         wrapped,
     );
+}
+
+test "pending steering after a reset keeps every row when the turn's prompt ends the transcript" {
+    const alloc = std.testing.allocator;
+    const wrapped_message = "let's take it further though, and have astra implement it. have it be super careful, with lots of tests";
+    const prompt_to_footer = "\n┃ run the tests\n\n";
+    const activity_and_footer = "\n• Thinking\n\n┃\n\nrun /login · ask · test-model\n";
+    const stacked_cards = "┃ SKILL_3_OLDER\n\n┃ SKILL_4_NEWER\n";
+    const wrapped_card =
+        "┃ let's take it further though, and have astra implement it. have it be super\n" ++
+        "┃ careful, with lots of tests\n";
+    const cases = [_]struct { rows: u16, messages: []const []const u8, expected: []const u8 }{
+        // A full pane scrolls the transcript up to fit every card row.
+        .{ .rows = 12, .messages = &.{ "SKILL_3_OLDER", "SKILL_4_NEWER" }, .expected = prompt_to_footer ++ stacked_cards ++ activity_and_footer },
+        .{ .rows = 12, .messages = &.{wrapped_message}, .expected = "previous answer\n" ++ prompt_to_footer ++ wrapped_card ++ activity_and_footer },
+        // A pane with room below the prompt: nothing scrolls.
+        .{ .rows = 24, .messages = &.{ "SKILL_3_OLDER", "SKILL_4_NEWER" }, .expected = text_utils.repeat("previous answer\n", 10) ++ prompt_to_footer ++ stacked_cards ++ activity_and_footer ++ "\n\n" },
+        .{ .rows = 24, .messages = &.{wrapped_message}, .expected = text_utils.repeat("previous answer\n", 10) ++ prompt_to_footer ++ wrapped_card ++ activity_and_footer ++ "\n\n\n" },
+    };
+    for (cases) |case| {
+        const frame = try pendingSteeringRowsAfterReset(alloc, case.rows, .user_prompt, case.messages);
+        defer alloc.free(frame);
+        try std.testing.expectEqualStrings(case.expected, frame);
+    }
 }
 
 test "pending steering on a full screen paints below the summary and leaves no fragment" {
