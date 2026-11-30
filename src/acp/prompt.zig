@@ -4367,12 +4367,16 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
     // v1 says an agent must not rely on a notice to report a fatal error,
     // and session/load replays what fx saved (`tests/tla/acp/AcpNotices.tla`
     // OperationalAsNotice, FailureReportIsMessage, ConversationStaysMessages).
+    // Display only: a failed send (a closed client or no memory) drops this text, but must not end the turn, which still answers session/prompt with its stop reason.
     switch (emission) {
-        // Display only: a failed send (a closed client or no memory) drops this text, but must not end the turn, which still answers session/prompt with its stop reason.
-        .assistant_restarted, .operational => if (ctx.state.client_notices) return ctx.sendNotice(.info, text) catch {},
+        .assistant_restarted, .operational => if (ctx.state.client_notices) return ctx.sendNotice(.info, text) catch |err| {
+            debug_trace.logf("acp", "dropped {s} notice for ACP: bytes={d}: {s}", .{ @tagName(emission), text.len, @errorName(err) });
+        },
         else => {},
     }
-    ctx.sendAgentText(message_id, text) catch {};
+    ctx.sendAgentText(message_id, text) catch |err| {
+        debug_trace.logf("acp", "dropped {s} text for ACP: bytes={d}: {s}", .{ @tagName(emission), text.len, @errorName(err) });
+    };
 }
 
 fn pushReasoningDelta(raw_ctx: *anyopaque, delta: []const u8) !void {
@@ -4430,10 +4434,10 @@ fn pushSystemNotice(raw_ctx: *anyopaque, text: []const u8) !void {
     // NoTurnEndingNotice).
     // Display only: a failed send (a closed client or no memory) drops this text, but must not end the turn, which still answers session/prompt with its stop reason.
     if (ctx.state.client_notices) return ctx.sendNotice(.warning, text) catch |err| {
-        debug_trace.logf("hooks", "dropped system notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
+        debug_trace.logf("acp", "dropped system notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
     };
     ctx.sendAgentText(message_id, text) catch |err| {
-        debug_trace.logf("hooks", "dropped system notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
+        debug_trace.logf("acp", "dropped system notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
     };
 }
 
@@ -4513,7 +4517,9 @@ fn pushDiffBlock(raw_ctx: *anyopaque, payload: agent_runtime.DiffEntryPayload) !
     const message_id = ctx.operationalMessageId();
     if (payload.preview.len == 0) return;
     // Display only: a failed send (a closed client or no memory) drops this text, but must not end the turn, which still answers session/prompt with its stop reason.
-    ctx.sendAgentText(message_id, payload.preview) catch {};
+    ctx.sendAgentText(message_id, payload.preview) catch |err| {
+        debug_trace.logf("acp", "dropped diff preview for ACP: bytes={d}: {s}", .{ payload.preview.len, @errorName(err) });
+    };
 }
 
 fn pushCommandOutputComplete(_: *anyopaque, _: ?types.ToolLifecycleId) !void {}
@@ -5812,6 +5818,68 @@ test "a settings hook notice reaches an ACP client only when it set notices" {
 test "a hook's tone is the ACP notice severity" {
     try std.testing.expectEqualStrings("info", hookNoticeSeverity(.neutral));
     try std.testing.expectEqualStrings("warning", hookNoticeSeverity(.warning));
+}
+
+/// A JSON-RPC writer whose every send fails, as one to a closed client does.
+fn failingAcpWrite(_: ?*anyopaque, _: []const u8) anyerror!void {
+    return error.BrokenPipe;
+}
+
+test "a failed ACP send of turn text, a diff, or a system notice is traced on the acp topic" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "acp-trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "acp");
+
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    state.writer = jsonrpc.Writer.initCallback(null, failingAcpWrite);
+    var ctx = AcpContext{
+        .alloc = alloc,
+        .state = &state,
+        .session_id = "session_1",
+    };
+
+    // Every push still returns: a dropped display write must not end the turn.
+    state.client_notices = false;
+    try pushText(@ptrCast(&ctx), .{ .assistant_source = "reply" });
+    try pushText(@ptrCast(&ctx), .{ .saved_reply = "Done." });
+    try pushSystemNotice(@ptrCast(&ctx), "plain warning");
+    state.client_notices = true;
+    try pushText(@ptrCast(&ctx), .{ .operational = "Asking it to continue." });
+    try pushSystemNotice(@ptrCast(&ctx), "warning");
+    try pushDiffBlock(@ptrCast(&ctx), .{ .preview = try std.heap.c_allocator.dupe(u8, "+ added line") });
+    debug_trace.shutdown();
+
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
+    defer alloc.free(trace);
+    // Each line without its timestamp. The trace says the kind and size of
+    // what was dropped, never the text (RULES.md R3.8).
+    var lines: std.ArrayList(u8) = .empty;
+    defer lines.deinit(alloc);
+    var it = std.mem.splitScalar(u8, trace, '\n');
+    while (it.next()) |line| {
+        const scope_at = std.mem.find(u8, line, "[") orelse continue;
+        try lines.appendSlice(alloc, line[scope_at..]);
+        try lines.append(alloc, '\n');
+    }
+    try std.testing.expectEqualStrings(
+        "[acp] dropped assistant_source text for ACP: bytes=5: BrokenPipe\n" ++
+            "[acp] dropped saved_reply text for ACP: bytes=5: BrokenPipe\n" ++
+            "[acp] dropped system notice for ACP: bytes=13: BrokenPipe\n" ++
+            "[acp] dropped operational notice for ACP: bytes=22: BrokenPipe\n" ++
+            "[acp] dropped system notice for ACP: bytes=7: BrokenPipe\n" ++
+            "[acp] dropped diff preview for ACP: bytes=12: BrokenPipe\n",
+        lines.items,
+    );
 }
 
 test "ACP message IDs rotate when the logical message kind resumes" {
