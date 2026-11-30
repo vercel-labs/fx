@@ -1753,10 +1753,14 @@ fn parseEscapeTeamPickerKey(bytes: []const u8) TeamPickerKey {
 /// and that run must end quietly instead of starting a sign-in
 /// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`). Only a descriptor
 /// that failed the terminal check is probed, so a live terminal never waits.
+/// Other systems still report such a pty as a terminal, and their `poll`
+/// calls devices such as `/dev/zero` gone, so only Linux probes.
 fn requireTerminals(in_fd: std.posix.fd_t, out_fd: std.posix.fd_t) error{ NotATerminal, TerminalHungUp }!void {
     for ([_]std.posix.fd_t{ in_fd, out_fd }) |fd| {
         if (std.c.isatty(fd) != 0) continue;
-        if (ui_terminal.terminalInputGone(fd)) return error.TerminalHungUp;
+        if (comptime builtin.target.os.tag == .linux) {
+            if (ui_terminal.terminalInputGone(fd)) return error.TerminalHungUp;
+        }
         return error.NotATerminal;
     }
 }
@@ -3259,6 +3263,13 @@ test "the picker's terminal check calls a hung-up pty a hang-up and a pipe not a
     // macOS still does. Either way it must not read as "not a terminal",
     // which would start a sign-in on a terminal that is gone.
     requireTerminals(pty.slave, pty.slave) catch |err| try std.testing.expectEqual(error.TerminalHungUp, err);
+}
+
+test "the picker's terminal check calls a character device that is not a terminal not a terminal" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const zero = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/zero", .{ .mode = .read_write });
+    defer zero.close(io_mod.getIo());
+    try std.testing.expectError(error.NotATerminal, requireTerminals(zero.handle, zero.handle));
 }
 
 test "login team picker readLineFromFile and readTeamPickerKeyFromFd return TerminalHungUp on a closed TestPty" {
