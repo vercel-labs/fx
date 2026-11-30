@@ -196,10 +196,9 @@ pub const WaitCardKey = union(enum) {
 pub fn waitCardKey(byte: u8, action: ?question_prompt.Action) WaitCardKey {
     if (action) |typed| switch (typed) {
         .cancel => return .cancel,
-        // The decoder reads Ctrl+J (raw and Kitty) as a question's submit,
-        // but only Enter runs the card's choice: Ctrl+J is an edit, so it
-        // passes through to be dropped with the other composer edits.
-        .submit => return if (byte == '\n') .pass_through else .run,
+        // The decoder submits only on Enter; Ctrl+J has no action, so it
+        // passes through below and is dropped with the other composer edits.
+        .submit => return .run,
         .select_ordinal => |index| return .{ .choose = index },
         else => {},
     };
@@ -3935,9 +3934,8 @@ test "wait card: digits choose, Enter runs, Esc and Ctrl+C cancel, Ctrl+V is ign
         else => return error.TestUnexpectedResult,
     }
     try std.testing.expectEqual(std.meta.Tag(Key).run, std.meta.activeTag(waitCardKey('\r', question.submit)));
-    // The decoder reads Ctrl+J (raw and Kitty) as a question's submit too, but
-    // only Enter runs the card's choice; Ctrl+J goes where every other edit goes.
-    try std.testing.expectEqual(std.meta.Tag(Key).pass_through, std.meta.activeTag(waitCardKey('\n', question.submit)));
+    // Ctrl+J has no question action, so it goes where every other edit goes.
+    try std.testing.expectEqual(std.meta.Tag(Key).pass_through, std.meta.activeTag(waitCardKey('\n', null)));
     // Ctrl+C is `.cancel` for the card exactly as it is for a question prompt
     // and the out-of-credits picker: the decoder maps byte 3 to it
     // (`src/ui/input/runtime.zig:141`), so the card changes no meaning.
@@ -12024,6 +12022,14 @@ test "app_input_runtime modal-only controls do not reach the composer" {
         .{ .kind = .question, .bytes = "\x1b[107;5u" },
         .{ .kind = .approval, .bytes = "\x0b" },
         .{ .kind = .approval, .bytes = "\x1b[107;5u" },
+        // Ctrl+J raw, in the Kitty protocol, and as modifyOtherKeys sends it:
+        // it is no Enter, so it answers neither prompt.
+        .{ .kind = .question, .bytes = "\x0a" },
+        .{ .kind = .question, .bytes = "\x1b[106;5u" },
+        .{ .kind = .question, .bytes = "\x1b[27;5;106~" },
+        .{ .kind = .approval, .bytes = "\x0a" },
+        .{ .kind = .approval, .bytes = "\x1b[106;5u" },
+        .{ .kind = .approval, .bytes = "\x1b[27;5;106~" },
     };
 
     for ([_]bool{ false, true }) |stacked_subagent| {
