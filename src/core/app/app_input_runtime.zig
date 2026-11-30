@@ -1956,7 +1956,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
             if (exitUsageMenuIfActive(app)) return;
-            if (agent.stream.active and draftHasState(app, agent)) {
+            if (agent.stream.active and composerShowsDraft(app, agent)) {
                 clearDraftState(app, agent, "ctrl_c");
                 app.shell.render_requests.request(.footer);
                 return;
@@ -1987,11 +1987,23 @@ pub fn Runtime(comptime App: type) type {
                 if (App.cancelPendingSubmission(app, agent)) return;
             }
 
-            if (draftHasState(app, agent)) clearDraftState(app, agent, "ctrl_c");
+            if (composerShowsDraft(app, agent)) clearDraftState(app, agent, "ctrl_c");
             app.shell.render_requests.request(.footer);
         }
 
+        /// True when the composer holds input or attached images, including a
+        /// draft that history browsing set aside behind it, which Down brings
+        /// back. A session switch or a bound command refuses over it, and
+        /// double Esc clears it.
         fn draftHasState(app: *App, agent: *AppAgent) bool {
+            return app.input_runtime.composerHoldsInput() or
+                agent.pending_images.items.len > 0;
+        }
+
+        /// Only the draft the composer shows. Ctrl+C also stops a turn and
+        /// arms exit, so over an empty composer it does that and leaves a
+        /// draft that history browsing set aside for Down.
+        fn composerShowsDraft(app: *App, agent: *AppAgent) bool {
             return app.input_runtime.edit_state.input.items.len > 0 or
                 app.input_runtime.entities.pasted_blocks.items.len > 0 or
                 agent.pending_images.items.len > 0;
@@ -2008,14 +2020,17 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn clearDraftState(app: *App, agent: *AppAgent, reason: []const u8) void {
+            // Clearing also ends history browsing, which drops the draft it set aside.
+            const browsed_draft_bytes = if (app.input_runtime.composer_history.draftView()) |draft| draft.text.len else 0;
             debug_trace.logf(
                 "input",
-                "draft cleared reason={s} input_bytes={d} pasted_blocks={d} images={d}",
+                "draft cleared reason={s} input_bytes={d} pasted_blocks={d} images={d} browsed_draft_bytes={d}",
                 .{
                     reason,
                     app.input_runtime.edit_state.input.items.len,
                     app.input_runtime.entities.pasted_blocks.items.len,
                     agent.pending_images.items.len,
+                    browsed_draft_bytes,
                 },
             );
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
@@ -11633,10 +11648,18 @@ const RoutingDraftKind = enum {
     text,
     paste,
     image,
+    /// Up recalled history over the typed draft and Ctrl+U cleared the
+    /// recalled text, so the draft waits behind an empty composer for Down.
+    browsed,
 };
 
 fn seedRoutingDraftForGuard(app: *RoutingFakeApp, kind: RoutingDraftKind) !void {
     switch (kind) {
+        .browsed => {
+            try primeComposerHistoryForTest(RoutingFakeApp, app, "guarded draft");
+            try feedRoutingBytes(app, "\x15");
+            try expectRoutingDraftForGuard(app, .browsed);
+        },
         .text => try app.input_runtime.textReplacementState().replace(app.alloc, "guarded draft"),
         .paste => try app.input_runtime.entities.pasted_blocks.append(app.alloc, .{
             .id = 1,
@@ -11653,6 +11676,11 @@ fn seedRoutingDraftForGuard(app: *RoutingFakeApp, kind: RoutingDraftKind) !void 
 
 fn expectRoutingDraftForGuard(app: *const RoutingFakeApp, kind: RoutingDraftKind) !void {
     switch (kind) {
+        .browsed => {
+            try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.input.items.len);
+            try std.testing.expectEqual(@as(?usize, 0), app.input_runtime.composer_history.activeIndex());
+            try std.testing.expectEqualStrings("guarded draft", app.input_runtime.composer_history.draftText().?);
+        },
         .text => try std.testing.expectEqualStrings("guarded draft", app.input_runtime.edit_state.input.items),
         .paste => {
             try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.input.items.len);
@@ -11707,9 +11735,9 @@ test "app_input_runtime ctrl+l does not invoke the clear command" {
     }
 }
 
-test "app_input_runtime cmd+r refuses to open sessions over text paste and image drafts" {
+test "app_input_runtime cmd+r refuses to open sessions over text paste image and browsed drafts" {
     const alloc = std.testing.allocator;
-    const draft_kinds = [_]RoutingDraftKind{ .text, .paste, .image };
+    const draft_kinds = [_]RoutingDraftKind{ .text, .paste, .image, .browsed };
 
     for (draft_kinds) |kind| {
         var app = try RoutingFakeApp.init(alloc);
@@ -11727,6 +11755,66 @@ test "app_input_runtime cmd+r refuses to open sessions over text paste and image
             "submit or clear the draft before switching sessions",
             app.notice_body.items,
         );
+    }
+}
+
+test "app_input_runtime a bound preview command refuses over text paste image and browsed drafts" {
+    const alloc = std.testing.allocator;
+    const draft_kinds = [_]RoutingDraftKind{ .text, .paste, .image, .browsed };
+
+    for (draft_kinds) |kind| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        defer app.clearPendingImages(app.agent());
+        try seedRoutingDraftForGuard(&app, kind);
+
+        try Runtime(RoutingFakeApp).runBoundCommand(&app, app.agent(), "/model provider/target-model");
+
+        try expectRoutingDraftForGuard(&app, kind);
+        try std.testing.expect(app.last_command == null);
+        try std.testing.expectEqualStrings("shortcut", app.notice_topic.items);
+        try std.testing.expectEqualStrings(
+            "clear the draft to use this shortcut's command; nothing changed",
+            app.notice_body.items,
+        );
+    }
+}
+
+test "app_input_runtime double Esc clears a draft history browsing set aside" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try seedRoutingDraftForGuard(&app, .browsed);
+
+    try feedRoutingBytes(&app, "\x1b[27u");
+    try std.testing.expect(app.input_runtime.gestures.escapeClearArmed());
+    try expectRoutingDraftForGuard(&app, .browsed);
+
+    try feedRoutingBytes(&app, "\x1b[27u");
+    try std.testing.expect(!app.input_runtime.gestures.escapeClearArmed());
+    try std.testing.expectEqual(@as(?usize, null), app.input_runtime.composer_history.activeIndex());
+    try std.testing.expect(app.input_runtime.composer_history.draftView() == null);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+}
+
+test "app_input_runtime Ctrl+C over an empty composer leaves a draft history browsing set aside for Down" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |stream_active| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try seedRoutingDraftForGuard(&app, .browsed);
+        app.agent().stream.active = stream_active;
+
+        try feedRoutingBytes(&app, "\x03");
+
+        // Ctrl+C acts on the screen: it stops the turn or arms exit.
+        try std.testing.expectEqual(stream_active, app.agent().worker.cancel_requested);
+        try std.testing.expect(app.input_runtime.gestures.ctrlCExitArmed());
+        try std.testing.expect(!app.should_exit);
+        try expectRoutingDraftForGuard(&app, .browsed);
+
+        try Runtime(RoutingFakeApp).routeComposerShortcutAction(&app, app.agent(), .history_next, 4096);
+        try std.testing.expectEqualStrings("guarded draft", app.input_runtime.edit_state.input.items);
     }
 }
 
