@@ -5,6 +5,7 @@ const skill_contract = @import("../skills/skill_contract.zig");
 const recovery = @import("../recovery/recovery.zig");
 const quiet_notice = @import("../execution/quiet_notice.zig");
 const json_decode = @import("json_decode.zig");
+const tls_roots = @import("tls_roots.zig");
 
 pub const Layout = struct {
     rows: u16,
@@ -514,7 +515,8 @@ pub fn plainErrorText(raw: []const u8, buf: []u8) []const u8 {
         .{ "ConnectionTimedOut", "connection timed out" },
         .{ "ConnectionSetupTimedOut", "connection took too long to open" },
         .{ "TlsInitializationFailed", "couldn't make a secure connection" },
-        .{ "CertificateBundleLoadFailure", "couldn't load trusted certificates" },
+        .{ "CertificateBundleLoadFailure", tls_roots.load_failed_text },
+        .{ "SslCertFileUnusable", tls_roots.unusable_file_text },
         .{ "Timeout", "timed out" },
         .{ "StreamStalled", "stream stalled" },
         .{ "UnknownHostName", "cannot resolve host" },
@@ -548,6 +550,8 @@ pub fn plainErrorText(raw: []const u8, buf: []u8) []const u8 {
         // A write to fx's own stdout or stderr, which a command reports in
         // place of `WriteFailed` (`cli_surface.runIfRequested`).
         .{ "OutputWriteFailed", "couldn't write the output" },
+        // A turn that needed a new summary a PreCompact hook blocked.
+        .{ "CompactionBlockedByHook", "a hook blocked the summary this session needs" },
     };
     inline for (pairs) |pair| {
         if (std.mem.eql(u8, raw, pair[0])) return pair[1];
@@ -1331,7 +1335,41 @@ pub const PersistedToolResult = struct {
     /// A `subagent` message that made a new subagent, which a v2 session
     /// saves as an item of its own beside the result (D101).
     subagent_started: bool = false,
+    /// What the saved call a `read_tool_result` call reopened did, which a v2
+    /// session saves as an item of its own beside the result (D105). Owned.
+    opened_record: ?OpenedRecord = null,
 };
+
+/// What the saved tool call a `read_tool_result` call reopened by its record
+/// ID did, read from the record's head when the call ran, so its row can say
+/// it the same way live and after a resume (D105). The model never sees it.
+pub const OpenedRecord = struct {
+    kind: Kind,
+    /// The one argument that names the saved call, such as the path it read
+    /// or the command it ran, as the call sent it.
+    target: []const u8,
+
+    pub const Kind = enum { read, search, run, fetch, edit, write, mcp };
+
+    /// The most bytes of a target fx saves; a call named by more gets no
+    /// record name.
+    pub const max_target_bytes = 1024;
+
+    /// Whether fx saves `target`, and reads it back on resume.
+    pub fn validTarget(target: []const u8) bool {
+        return target.len > 0 and target.len <= max_target_bytes and std.unicode.utf8ValidateSlice(target);
+    }
+};
+
+/// The caller owns the copy; free it with `freeOpenedRecord`.
+pub fn dupeOpenedRecord(alloc: std.mem.Allocator, record: ?OpenedRecord) !?OpenedRecord {
+    const value = record orelse return null;
+    return .{ .kind = value.kind, .target = try alloc.dupe(u8, value.target) };
+}
+
+pub fn freeOpenedRecord(alloc: std.mem.Allocator, record: ?OpenedRecord) void {
+    if (record) |value| alloc.free(value.target);
+}
 
 pub const CommandOutputReplayDescriptor = struct {
     handle: []const u8,
@@ -1440,6 +1478,10 @@ pub const deferred_tool_result_output = "Not executed";
 pub const context_deferred_tool_result_output = "Scoped project instructions were added before execution. Review them and reissue this tool call if it is still appropriate.";
 pub const context_deferred_tool_status_label = "Reading project instructions before continuing:";
 pub const scoped_instructions_pending_tool_result_output = "Not executed: new scoped project instructions apply to this path. Reissue this tool call so fx can load them before execution.";
+pub const target_changed_tool_result_output = "Not executed: the target of this call changed after this step was prepared. Reissue the call to run it on the current target.";
+pub const target_unavailable_tool_result_output = "Not executed: the target of this call was deleted or can no longer be resolved after this step was prepared. Reissue the call if you still want to run it.";
+pub const file_mutation_target_changed_tool_result_output = "Not executed: the file target of this mutation changed after this step was prepared. Reissue the call to prepare and run it on the current target.";
+pub const non_file_mutation_tool_result_output = "Not executed: this tool does not use built-in file-mutation target verification.";
 
 pub fn isContextDeferredToolResult(result: PersistedToolResult) bool {
     return result.status == .failure and
@@ -1450,7 +1492,11 @@ pub fn isDeferredToolResult(result: PersistedToolResult) bool {
     return result.status == .failure and
         (std.mem.eql(u8, result.output, deferred_tool_result_output) or
             std.mem.eql(u8, result.output, context_deferred_tool_result_output) or
-            std.mem.eql(u8, result.output, scoped_instructions_pending_tool_result_output));
+            std.mem.eql(u8, result.output, scoped_instructions_pending_tool_result_output) or
+            std.mem.eql(u8, result.output, target_changed_tool_result_output) or
+            std.mem.eql(u8, result.output, target_unavailable_tool_result_output) or
+            std.mem.eql(u8, result.output, file_mutation_target_changed_tool_result_output) or
+            std.mem.eql(u8, result.output, non_file_mutation_tool_result_output));
 }
 
 test "persisted deferred tool result classifier is exact" {
@@ -1494,6 +1540,45 @@ test "persisted deferred tool result classifier is exact" {
     result.status = .success;
     result.output = @constCast(scoped_instructions_pending_tool_result_output);
     try std.testing.expect(!isDeferredToolResult(result));
+
+    result.status = .failure;
+    for ([_][]const u8{
+        target_changed_tool_result_output,
+        target_unavailable_tool_result_output,
+        file_mutation_target_changed_tool_result_output,
+        non_file_mutation_tool_result_output,
+    }) |output| {
+        result.output = @constCast(output);
+        try std.testing.expect(isDeferredToolResult(result));
+        try std.testing.expect(!isContextDeferredToolResult(result));
+    }
+
+    result.status = .success;
+    result.output = @constCast(target_changed_tool_result_output);
+    try std.testing.expect(!isDeferredToolResult(result));
+}
+
+test "mid-step target freshness reasons stay true for both internal and external changes" {
+    try std.testing.expectEqualStrings(
+        "Not executed: the target of this call changed after this step was prepared. Reissue the call to run it on the current target.",
+        target_changed_tool_result_output,
+    );
+    try std.testing.expectEqualStrings(
+        "Not executed: the target of this call was deleted or can no longer be resolved after this step was prepared. Reissue the call if you still want to run it.",
+        target_unavailable_tool_result_output,
+    );
+    try std.testing.expectEqualStrings(
+        "Not executed: the file target of this mutation changed after this step was prepared. Reissue the call to prepare and run it on the current target.",
+        file_mutation_target_changed_tool_result_output,
+    );
+    for ([_][]const u8{
+        target_changed_tool_result_output,
+        target_unavailable_tool_result_output,
+        file_mutation_target_changed_tool_result_output,
+    }) |output| {
+        try std.testing.expect(std.mem.startsWith(u8, output, "Not executed: "));
+        try std.testing.expect(std.mem.find(u8, output, "an earlier call in this step") == null);
+    }
 }
 
 pub const ToolResultMemory = struct {
@@ -1522,6 +1607,8 @@ pub const ToolResultMemory = struct {
     /// A `subagent` message that made a new subagent, so its row reads
     /// "Started" rather than "Messaged". The model never sees it.
     subagent_started: bool = false,
+    /// What the saved call a `read_tool_result` call reopened did (D105).
+    opened_record: ?OpenedRecord = null,
     /// Where an admitted shell command ran, when admission placed it.
     /// Live memory only; saved sessions never write it (R3.5).
     command_placement: ?CommandPlacement = null,
@@ -1578,6 +1665,20 @@ pub const ModelCallPurpose = enum { turn, compaction };
 /// How a model call ended.
 pub const ModelCallOutcome = enum { completed, failed, cancelled };
 
+/// What fx estimated for one request before the provider answered: its
+/// serialized size, its uncalibrated text tokens, its estimated input tokens,
+/// and the identity of its images (null when it has none).
+pub const RequestEstimate = struct {
+    serialized_bytes: u64,
+    text_tokens: u64,
+    estimated_input_tokens: u64,
+    image_identity: ?[32]u8 = null,
+    /// How many compactions the request's conversation had been through. A
+    /// later compaction replaced what it measured. An estimate saved without
+    /// it counts as 0.
+    compaction_count: u64 = 0,
+};
+
 /// One settled model call, shown in Ctrl+O where it happened and never sent
 /// to the model. A turn's records sit at a tool step boundary, as context
 /// notes do: the calls made for step `after_tool_step_count`, which a
@@ -1594,6 +1695,9 @@ pub const ModelCallRecord = struct {
     provider: []const u8,
     model: []const u8,
     served_by: ?[]const u8 = null,
+    /// The model that answered in place of the requested one, when a custom
+    /// connection's reply named a different model. Null otherwise.
+    served_model: ?[]const u8 = null,
     /// The gateway's generation id, or the provider's response id.
     generation_id: ?[]const u8 = null,
     /// The finish reason's name for a completed call.
@@ -1608,6 +1712,10 @@ pub const ModelCallRecord = struct {
     /// its boundary, so a message delivered after it, at the same boundary,
     /// is saved after it.
     after_steering_count: usize = 0,
+    /// The estimate of the turn request this call measured, saved beside its
+    /// usage so a resumed process calibrates its first request the way the
+    /// process that made the call did. Absent in records an older fx wrote.
+    request_estimate: ?RequestEstimate = null,
 };
 
 pub const model_call_text_max_bytes = 256;
@@ -1646,6 +1754,8 @@ pub fn dupeModelCallRecord(alloc: std.mem.Allocator, record: ModelCallRecord) !M
     errdefer alloc.free(copy.model);
     copy.served_by = try dupeOptionalText(alloc, record.served_by);
     errdefer if (copy.served_by) |text| alloc.free(text);
+    copy.served_model = try dupeOptionalText(alloc, record.served_model);
+    errdefer if (copy.served_model) |text| alloc.free(text);
     copy.generation_id = try dupeOptionalText(alloc, record.generation_id);
     errdefer if (copy.generation_id) |text| alloc.free(text);
     copy.finish = try dupeOptionalText(alloc, record.finish);
@@ -1661,7 +1771,7 @@ fn dupeOptionalText(alloc: std.mem.Allocator, text: ?[]const u8) !?[]const u8 {
 pub fn freeModelCallRecordStrings(alloc: std.mem.Allocator, record: ModelCallRecord) void {
     alloc.free(record.provider);
     alloc.free(record.model);
-    inline for (.{ record.served_by, record.generation_id, record.finish, record.failure }) |text| {
+    inline for (.{ record.served_by, record.served_model, record.generation_id, record.finish, record.failure }) |text| {
         if (text) |value| alloc.free(value);
     }
 }
@@ -1792,6 +1902,16 @@ pub const ExecutionMemory = struct {
     toolbox_menu: ?SavedToolboxMenu = null,
     /// What this turn's toolbox change note told the conversation (D103).
     toolbox_noted: ?ToolboxNoted = null,
+    /// The reasoning effort this turn asked for, saved only for a model that
+    /// takes effort changes as messages (`vercel_model_policy.effortUpdates`).
+    /// Every save of the turn carries it. Every request names the session's
+    /// first saved effort as its own (D106).
+    turn_effort: ?ReasoningEffort = null,
+    /// The update this turn sent right before its message, decided once from
+    /// saved data, or null for none. Every later request sends it the same
+    /// way, so the turn's bytes never change (D106). Set only with
+    /// `turn_effort`.
+    effort_update: ?ReasoningEffort = null,
     turn_summary: ?TurnSummary = null,
     /// The turn's settled model calls, in order, for Ctrl+O. Display data:
     /// never part of what the model is sent.
@@ -1891,6 +2011,8 @@ pub fn dupeToolResultMemory(alloc: std.mem.Allocator, memory: ToolResultMemory) 
         .{ .command = try alloc.dupe(u8, crossing.command), .quiet_ms = crossing.quiet_ms, .activity = crossing.activity }
     else
         null;
+    errdefer if (quiet_crossing) |crossing| alloc.free(crossing.command);
+    const opened_record = try dupeOpenedRecord(alloc, memory.opened_record);
     return .{
         .review_feedback = memory.review_feedback,
         .tool_images = tool_images,
@@ -1907,6 +2029,7 @@ pub fn dupeToolResultMemory(alloc: std.mem.Allocator, memory: ToolResultMemory) 
         .terminal_action_presentation = memory.terminal_action_presentation,
         .quiet_crossing = quiet_crossing,
         .subagent_started = memory.subagent_started,
+        .opened_record = opened_record,
         .command_placement = memory.command_placement,
     };
 }
@@ -1921,6 +2044,7 @@ pub fn freeToolResultMemory(alloc: std.mem.Allocator, memory: ToolResultMemory) 
     if (memory.committed_file_presentation) |presentation| freeCommittedFilePresentation(alloc, presentation);
     if (memory.command_output_replay) |replay| freeCommandOutputReplay(alloc, replay);
     if (memory.quiet_crossing) |crossing| alloc.free(crossing.command);
+    freeOpenedRecord(alloc, memory.opened_record);
 }
 
 test "dupeToolResultMemory copies survive teardown of every source allocation" {
@@ -2145,6 +2269,10 @@ pub const ChatMessage = struct {
     /// provider's compaction block stands for, which only the model that
     /// wrote it can read (`tests/tla/compaction/ProviderCompaction.tla` Wire).
     replay_fallback: ?[]const u8 = null,
+    /// On a turn's first user message, for a model that takes effort changes
+    /// as messages: the update the turn sent, which the Gateway request
+    /// writer prints right before this message (D106).
+    effort_update: ?ReasoningEffort = null,
     /// The user's own answer to a question fx asked, which the security
     /// review and compaction take as the user's words. Set from the call
     /// that ran and its result (`isUserAnswer`), where the result is made and
@@ -2534,6 +2662,10 @@ pub const ModelCompletion = struct {
     /// gateway's routing finalProvider/resolvedProvider). Null when the
     /// provider did not report routing metadata.
     resolved_provider: ?[]const u8 = null,
+    /// Owned name of the model the reply said answered, from a custom
+    /// connection's reply (`config/served_model.zig` `fromReply`). Null when
+    /// the reply named none.
+    served_model: ?[]const u8 = null,
     /// Gateway-applied service tier. Null when the provider did not confirm it.
     service_tier: ?ProviderServiceTier = null,
     /// Gateway generation or resolved-model metadata was malformed or conflicting.
@@ -3102,6 +3234,10 @@ pub const CompactedSummaryHistoryTurn = struct {
     permission_feedback: [][]u8 = &.{},
     /// Legacy completeness marker retained for storage compatibility.
     permission_feedback_complete: bool = true,
+    /// The raw turns right after this summary that its compaction kept: the
+    /// log held them before it. Set when a session is restored from its log,
+    /// and never saved.
+    kept_turns: usize = 0,
 };
 
 pub const HistoryTurn = union(enum) {
@@ -3511,6 +3647,7 @@ pub fn dupeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) !HistoryTurn
                 .root_user_messages_complete = entry.root_user_messages_complete,
                 .permission_feedback = permission_feedback,
                 .permission_feedback_complete = entry.permission_feedback_complete,
+                .kept_turns = entry.kept_turns,
             } };
         },
         .assistant => |entry| blk: {
@@ -3691,6 +3828,8 @@ pub fn dupeExecutionMemory(alloc: std.mem.Allocator, memory: ExecutionMemory) !E
         .runtime_context = runtime_context,
         .toolbox_menu = toolbox_menu,
         .toolbox_noted = memory.toolbox_noted,
+        .turn_effort = memory.turn_effort,
+        .effort_update = memory.effort_update,
         .turn_summary = memory.turn_summary,
         .model_calls = model_calls,
         .bridge_calls = bridge_calls,
@@ -4032,6 +4171,8 @@ fn dupePersistedToolResult(alloc: std.mem.Allocator, result: PersistedToolResult
     errdefer if (command_output_replay) |replay| freeCommandOutputReplay(alloc, replay);
     const tool_image_handle = if (result.tool_image_handle) |handle| try alloc.dupe(u8, handle) else null;
     errdefer if (tool_image_handle) |handle| alloc.free(handle);
+    const opened_record = try dupeOpenedRecord(alloc, result.opened_record);
+    errdefer freeOpenedRecord(alloc, opened_record);
     const tool_images = try dupeToolImages(alloc, result.tool_images);
     return .{
         .tool_images = tool_images,
@@ -4054,6 +4195,7 @@ fn dupePersistedToolResult(alloc: std.mem.Allocator, result: PersistedToolResult
         .command_process_presentation = result.command_process_presentation,
         .terminal_action_presentation = result.terminal_action_presentation,
         .subagent_started = result.subagent_started,
+        .opened_record = opened_record,
     };
 }
 
@@ -4070,6 +4212,7 @@ pub fn freePersistedToolResult(alloc: std.mem.Allocator, result: PersistedToolRe
         freeCommittedFilePresentation(alloc, presentation);
     }
     if (result.command_output_replay) |replay| freeCommandOutputReplay(alloc, replay);
+    freeOpenedRecord(alloc, result.opened_record);
 }
 
 pub fn dupeCommandOutputReplay(

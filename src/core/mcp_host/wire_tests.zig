@@ -7,6 +7,7 @@ const mcp = @import("../../mcp/mcp.zig");
 
 const wire = mcp.wire;
 const core_mrtr = @import("../mcp/mrtr.zig");
+const url_authority = @import("../shared/url_authority.zig");
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
@@ -14,6 +15,101 @@ test "MCP wire decoding returns only whole JSON values from valid input" {
     try testing.fuzz({}, fuzzWire, .{
         .corpus = &(.{""} ++ @import("fuzz_corpus").mcp_wire.*),
     });
+}
+
+test "a URL the elicitation rule shows is one the old engine rule showed" {
+    try testing.fuzz({}, fuzzElicitationUrl, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "https://example.test/x",
+            "http://localhost:1/x",
+            "http://[::1]/x",
+            "http://%6cocalhost/x",
+            "https://[::1]\xc2\xa0",
+        }) ++ @import("fuzz_corpus").mcp_elicitation_url.*),
+    });
+}
+
+test "every saved input of the elicitation URL target starts with the length of the URL it holds" {
+    // The target's first read is a 4-byte little-endian length and then that many bytes (`sliceWeightedBytes`), so a plain URL
+    // replays as other bytes and checks nothing.
+    for (@import("fuzz_corpus").mcp_elicitation_url) |input| {
+        testing.expect(input.len >= 4 and std.mem.readInt(u32, input[0..4], .little) <= input.len - 4) catch |err| {
+            std.debug.print("saved input {s}\n", .{input});
+            return err;
+        };
+    }
+}
+
+const url_schemes = [_][]const u8{ "https", "HTTPS", "http", "HTTP", "ftp" };
+const url_hosts = [_][]const u8{
+    "example.test", "localhost",    "LocalHost",           "127.0.0.1",     "127.0.0.2",     "[::1]",
+    "[::2]",        "a.localhost",  "%6cocalhost",         "%6C%6F%63%61",  "127.0.0.%31",   "%5b::1%5d",
+    "[::1%25x]",    "localhost%2e", "[::1]x",              "[::1]\xc2\xa0", "ex ample.test", "\xc3\xa9.test",
+    "[]",           "[]:]",         "[::1]:foo]",          "[::1]:80]",     "[::1]:",        "[::1]:65536",
+    "[::1]]",       "[::1]::1]",    "[::1]evil.test:8080",
+};
+/// What an IPv6 literal is built from: its inside, what follows the first `]`, and so the empty `[]`, a second `]`, a
+/// port that is empty, too big or not digits, and junk after a port.
+const url_bracket_insides = [_][]const u8{ "", "::1", "::2", "fe80::1", "a", "[::1]" };
+const url_bracket_afters = [_][]const u8{
+    "", "]", "x", ":", ":80", ":0", ":65536", ":foo", ":+80", ":8_0", ":\xd9\xa8", ":]", ":80]", ":foo]", "]:80", ":80:80", "\xc2\xa0",
+};
+const url_tails = [_][]const u8{ "", "/x", ":8080/x", " ", "\xc2\xa0", "\\x", "?q", "#f", "/\xc3\xa9", "@evil.test/x", "x" };
+
+/// The engine used to show a URL question only when `discovery.parseUrl` read the URL and `secureOrLoopback` held. The
+/// rule it shares with core now (`mcp.elicitation_url.classify`) may show fewer URLs and must never show another one.
+/// Bytes given are the URL as written. With none, it is built from a scheme, a host and a tail that fuzzed bytes
+/// almost never spell: percent-encoded hosts, an IPv6 literal with junk after it or none inside it, and bytes outside
+/// printable ASCII.
+fn fuzzElicitationUrl(_: void, smith: *testing.Smith) !void {
+    var buffer: [512]u8 = undefined;
+    const given = buffer[0..smith.sliceWeightedBytes(&buffer, &.{
+        .rangeAtMost(u8, 0x21, 0x7e, 8),
+        .rangeAtMost(u8, 0x00, 0xff, 2),
+        .value(u8, '%', 6),
+        .value(u8, ':', 5),
+        .value(u8, '/', 5),
+        .value(u8, '[', 3),
+        .value(u8, ']', 3),
+        .value(u8, '@', 2),
+        .value(u8, '\\', 2),
+    })];
+    var built: [128]u8 = undefined;
+    const url = if (given.len > 0) given else if (smith.valueRangeAtMost(u8, 0, 1) == 0) try std.mem.print(&built, "{s}://{s}{s}", .{
+        url_schemes[smith.valueRangeAtMost(u8, 0, url_schemes.len - 1)],
+        url_hosts[smith.valueRangeAtMost(u8, 0, url_hosts.len - 1)],
+        url_tails[smith.valueRangeAtMost(u8, 0, url_tails.len - 1)],
+    }) else try std.mem.print(&built, "{s}://[{s}]{s}{s}", .{
+        url_schemes[smith.valueRangeAtMost(u8, 0, url_schemes.len - 1)],
+        url_bracket_insides[smith.valueRangeAtMost(u8, 0, url_bracket_insides.len - 1)],
+        url_bracket_afters[smith.valueRangeAtMost(u8, 0, url_bracket_afters.len - 1)],
+        url_tails[smith.valueRangeAtMost(u8, 0, url_tails.len - 1)],
+    });
+    // The engine's rule for a bracketed authority and core's are one rule.
+    try testing.expectEqual(mcp.elicitation_url.bracketedAuthorityIsBad(url), url_authority.bracketedAuthorityIsBad(url));
+    if (mcp.elicitation_url.classify(url) != .ok) return;
+    try testing.expect(mcp.auth.discovery.parseUrl(url) != null);
+    try testing.expect(mcp.auth.discovery.secureOrLoopback(url));
+}
+
+test "the engine's bracketed-authority rule and the one core and the gateway share answer alike on every form" {
+    for (url_authority.bad_forms ++ url_authority.good_forms) |url| {
+        testing.expectEqual(mcp.elicitation_url.bracketedAuthorityIsBad(url), url_authority.bracketedAuthorityIsBad(url)) catch |err| {
+            std.debug.print("url {s}\n", .{url});
+            return err;
+        };
+    }
+    // Every scheme, bracket content and tail the fuzz target builds.
+    for (url_schemes) |scheme| for (url_hosts) |host| for (url_tails) |tail| {
+        var built: [128]u8 = undefined;
+        const url = try std.mem.print(&built, "{s}://{s}{s}", .{ scheme, host, tail });
+        try testing.expectEqual(mcp.elicitation_url.bracketedAuthorityIsBad(url), url_authority.bracketedAuthorityIsBad(url));
+    };
+    for (url_schemes) |scheme| for (url_bracket_insides) |inside| for (url_bracket_afters) |after| for (url_tails) |tail| {
+        var built: [128]u8 = undefined;
+        const url = try std.mem.print(&built, "{s}://[{s}]{s}{s}", .{ scheme, inside, after, tail });
+        try testing.expectEqual(mcp.elicitation_url.bracketedAuthorityIsBad(url), url_authority.bracketedAuthorityIsBad(url));
+    };
 }
 
 test "the engine reads an object's field names as std.json decodes them" {

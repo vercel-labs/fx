@@ -22,6 +22,8 @@
 #   filter-answer-keeps-count  the user's answer keeps the blocks' count  AnswerGivesResends
 #   budget-on-unbudgeted  a non-budgeted host ends on the retry budget     BudgetOnlyForBudgeted
 #   budget-never-ends   a budgeted host keeps retrying past its budget     BudgetEnds
+#   updates-return      a send after a wait carries the refused effort
+#                       updates again                                      DropsUpdatesOnce
 #
 # RecoveryTimed.tla adds a discrete clock. recovery-timed.cfg must pass, and
 # each of its mutations plants one defect:
@@ -50,6 +52,7 @@
 #   cancel-strands      a cancelled restart leaves a held turn stopped     HeldOnlyWhileRestartWaits
 #   cancel-keeps-relaunch  a quit after a cancel relaunches                CancelledRestartStays
 #   cancel-unsaved      a held turn sends with its clean record            CrashLoopAsks
+#   fail-open           a turn that failed for good left open              CancelNeverResumes
 #
 # RestartWait.tla models one process's main loop against the workers it
 # asks to stop, subagents included, for the restart, and the cancel.
@@ -119,6 +122,7 @@ Recovery recovery-mutation-asking-host-resends AskingHostWaits
 Recovery recovery-mutation-filter-answer-keeps-count AnswerGivesResends
 Recovery recovery-mutation-budget-on-unbudgeted BudgetOnlyForBudgeted
 Recovery recovery-mutation-budget-never-ends temporal
+Recovery recovery-mutation-updates-return DropsUpdatesOnce
 RecoveryTimed recovery-timed -
 RecoveryTimed recovery-mutation-unbounded-wait WaitBounded
 RecoveryTimed recovery-mutation-frozen-countdown StatusFresh
@@ -142,11 +146,16 @@ Resume resume-mutation-yield-unsaved NoFalseCrashQuestion
 Resume resume-mutation-cancel-strands HeldOnlyWhileRestartWaits
 Resume resume-mutation-cancel-keeps-relaunch CancelledRestartStays
 Resume resume-mutation-cancel-unsaved CrashLoopAsks
+Resume resume-mutation-fail-open CancelNeverResumes
 RestartWait restart-wait -
 RestartWait restart-wait-current NoStopWhileCancellable
 RestartWait restart-wait-subagents-not-asked NoTurnPassesBoundaryWhileWaiting
 RestartWait restart-wait-mutation-hold-ignores-flag HeldOnlyWhileRestartWaits
 RestartWait restart-wait-mutation-cancel-while-releasing NoStopWhileCancellable
+RestartWait restart-wait-idle -
+RestartWait restart-wait-mutation-submit-keeps-asks IdleWaitHoldsNothing
+RestartWait restart-wait-mutation-idle-exit-early ExitOnlyWhenStopped
+RestartWait restart-wait-mutation-busy-ctrl-g-asks IdleWaitHoldsNothing
 RestartWait restart-wait-mutation-release-early NoUncancellableWait
 RestartWait restart-wait-mutation-cancel-skips-subagents HeldOnlyWhileRestartWaits
 RestartWait restart-wait-mutation-auto-ignores-draft AutoRestartOnlyWhenIdle

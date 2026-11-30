@@ -39,6 +39,10 @@ pub const Config = struct {
     auth: auth_client.Options = .{},
     /// This server's own limits; null for the engine's.
     timeouts: ?request.Timeouts = null,
+    /// Host-owned identifier passed back to `Host.slot_destroyed` when this
+    /// slot is destroyed (`tests/tla/mods/ModServe.tla` ServersPinned); ignored
+    /// by `same()`.
+    host_tag: u64 = 0,
 };
 
 pub const Options = struct {
@@ -48,6 +52,9 @@ pub const Options = struct {
     timeouts: request.Timeouts = .{},
     /// Listen for tool list changes on 2026 servers.
     listen_tools: bool = true,
+    /// The host's reading of each tool that passes the structure check: a tool it refuses is left out and takes no name,
+    /// so a later tool of the name can be kept. With none, the engine keeps every such tool.
+    judge: ?tools.Judge = null,
     trace: ?*trace.Writer = null,
 };
 
@@ -501,6 +508,9 @@ pub const Engine = struct {
                     .needs_auth => "needs_auth",
                     .auth_unavailable => "auth_unavailable",
                 };
+                // A request whose trusted roots did not load never reached the
+                // server, so that is why it failed, not what fx made of the silence.
+                if (slot.server.?.rootsError()) |err| slot.last_error = @errorName(err);
                 // One that needs a sign-in is dropped, as the host would,
                 // and what waits ends needs_auth; once signed in, the next
                 // need starts it again.
@@ -631,7 +641,7 @@ pub const Engine = struct {
         errdefer e.gpa.destroy(s);
         try s.init(e.io, e.gpa, .{
             .link = switch (slot.config.transport) {
-                .http => |h| .{ .http = .{ .url = h.url, .headers = h.headers, .bell = &e.bell } },
+                .http => |h| .{ .http = .{ .url = h.url, .headers = h.headers, .bell = &e.bell, .prepare_tls = e.host.prepare_tls } },
                 .stdio => |p| .{ .stdio = .{
                     .argv = p.argv,
                     .environ_map = p.environ_map,
@@ -645,6 +655,7 @@ pub const Engine = struct {
             .era = e.options.era,
             .auth = slot.config.auth,
             .listen_tools = e.options.listen_tools,
+            .judge = e.options.judge,
             .timeouts = slot.config.timeouts orelse e.options.timeouts,
             .trace = tracer,
         });
@@ -692,6 +703,7 @@ pub const Engine = struct {
             },
             .auth = c.auth,
             .timeouts = c.timeouts,
+            .host_tag = c.host_tag,
         };
         const auth = &slot.config.auth;
         auth.client_name = try a.dupe(u8, c.auth.client_name);
@@ -702,6 +714,7 @@ pub const Engine = struct {
     }
 
     fn destroySlot(e: *Engine, slot: *Slot) void {
+        const tag = slot.config.host_tag;
         if (slot.server) |s| {
             s.deinit();
             e.gpa.destroy(s);
@@ -710,6 +723,7 @@ pub const Engine = struct {
         slot.calls.deinit(e.gpa);
         slot.arena.deinit();
         e.gpa.destroy(slot);
+        if (e.host.slot_destroyed) |cb| cb(e.host.context, tag);
     }
 
     fn find(e: *Engine, name: []const u8) Error!*Slot {

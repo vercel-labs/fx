@@ -512,22 +512,7 @@ fn fallbackLogPathForMillis(alloc: Allocator, millis: i64) ![]u8 {
 
 fn ensureParentDir(path: []const u8) !void {
     const parent = std.Io.Dir.path.dirname(path) orelse return;
-    try makeAbsolutePath(parent);
-}
-
-fn makeAbsolutePath(path: []const u8) !void {
-    const zio = io_mod.getIo();
-    std.Io.Dir.createDirAbsolute(zio, path, .default_dir) catch |err| switch (err) {
-        error.PathAlreadyExists => {},
-        else => {
-            if (std.Io.Dir.path.dirname(path)) |parent| {
-                try makeAbsolutePath(parent);
-                try std.Io.Dir.createDirAbsolute(zio, path, .default_dir);
-            } else {
-                return err;
-            }
-        },
-    };
+    try io_mod.makeDirRecursive(parent);
 }
 
 fn tmpRoot(alloc: Allocator, tmp: std.testing.TmpDir) ![]u8 {
@@ -887,23 +872,18 @@ test "trace append refuses a FIFO that replaces the log after startup" {
     try std.testing.expect(isEnabled());
 }
 
-var cancel_gate_ready: std.atomic.Value(bool) = .init(false);
-var cancel_gate_open: std.atomic.Value(bool) = .init(false);
-
-/// Waits, without any Io call, until the test has asked this task to cancel,
-/// then writes a trace line and checks for the cancel.
+/// Waits for the test's cancel, which is the only thing that ends the wait, then takes that cancel again and writes
+/// a trace line with it pending. The line must leave it for the task's own check.
 fn logWhileCancelRequested(io: std.Io) error{Canceled}!void {
-    cancel_gate_ready.store(true, .release);
-    // A failed yield only makes this spin tighter; the loop still ends when the gate opens.
-    while (!cancel_gate_open.load(.acquire)) std.Thread.yield() catch {};
-    logf("test", "written while a cancel is pending", .{});
-    try io.checkCancel();
-}
-
-fn openCancelGateSoon(io: std.Io) void {
-    // Nothing cancels this task, and a sleep that failed would only open the gate sooner, which the test then reports.
-    io.sleep(.fromMilliseconds(100), .awake) catch {};
-    cancel_gate_open.store(true, .release);
+    var never_set: std.Io.Event = .unset;
+    never_set.wait(io) catch |err| switch (err) {
+        error.Canceled => {
+            io.recancel();
+            logf("test", "written while a cancel is pending", .{});
+            return io.checkCancel();
+        },
+    };
+    unreachable; // nothing sets `never_set`
 }
 
 test "a trace line is written and does not take the cancel that its task is waiting for" {
@@ -920,17 +900,9 @@ test "a trace line is written and does not take the cancel that its task is wait
     defer resetForTest();
     try configureForTest(alloc, path);
 
-    cancel_gate_ready.store(false, .release);
-    cancel_gate_open.store(false, .release);
     var task = try io.concurrent(logWhileCancelRequested, .{io});
-    while (!cancel_gate_ready.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
-    // The timer starts once the task is waiting: a task that took more than its 100 ms to start would find the gate
-    // open before the cancel was asked for, and end without one.
-    var opener = try io.concurrent(openCancelGateSoon, .{io});
-    // The cancel is requested while the task is between Io calls, so it is delivered at the first Io call after
-    // the gate opens: the trace write on an unprotected logger, the task's own check on a protected one.
+    // A task that has not started yet meets the cancel at its first wait, so the order of the two needs no help.
     const result = task.cancel(io);
-    opener.await(io);
     try std.testing.expectError(error.Canceled, result);
 
     const trace = try readFileForTest(alloc, path);
@@ -999,5 +971,61 @@ test "a cancel that arrives while a task writes trace lines reaches the task" {
         var task = try io.concurrent(logUntilCanceled, .{io});
         try io.sleep(.fromMilliseconds(cancel_after_ms), .awake);
         try std.testing.expectError(error.Canceled, task.cancel(io));
+    }
+}
+
+const parent_dir_race_threads = 8;
+const parent_dir_race_rounds = 100;
+
+const ParentDirRacer = struct {
+    path: []const u8,
+    go: *const std.atomic.Value(bool),
+    err: ?anyerror = null,
+
+    fn run(self: *ParentDirRacer) void {
+        while (!self.go.load(.acquire)) std.atomic.spinLoopHint();
+        ensureParentDir(self.path) catch |err| {
+            self.err = err;
+        };
+    }
+};
+
+/// Runs `ensureParentDir(path)` on several threads at once. Every thread is
+/// joined before this returns, and the first error any thread got is returned.
+fn ensureParentDirRace(path: []const u8) !void {
+    var go = std.atomic.Value(bool).init(false);
+    var racers: [parent_dir_race_threads]ParentDirRacer = undefined;
+    var threads: [parent_dir_race_threads]std.Thread = undefined;
+    var started: usize = 0;
+    defer {
+        go.store(true, .release);
+        for (threads[0..started]) |thread| thread.join();
+    }
+    for (&racers, &threads) |*racer, *thread| {
+        racer.* = .{ .path = path, .go = &go };
+        thread.* = try std.Thread.spawn(.{}, ParentDirRacer.run, .{racer});
+        started += 1;
+    }
+    go.store(true, .release);
+    for (threads[0..started]) |thread| thread.join();
+    started = 0;
+    for (racers) |racer| {
+        if (racer.err) |err| return err;
+    }
+}
+
+test "ensureParentDir: threads that create one deep trace folder at once all succeed" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(alloc, tmp);
+    defer alloc.free(root);
+
+    for (0..parent_dir_race_rounds) |round| {
+        const log_path = try alloc.print("{s}/round-{d}/a/b/c/trace.log", .{ root, round });
+        defer alloc.free(log_path);
+        try ensureParentDirRace(log_path);
+        var dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), std.Io.Dir.path.dirname(log_path).?, .{});
+        dir.close(io_mod.getIo());
     }
 }

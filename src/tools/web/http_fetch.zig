@@ -4,6 +4,7 @@ const build_options = @import("build_options");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const open_job = @import("../../core/shared/open_job.zig");
+const tls_roots = @import("../../core/shared/tls_roots.zig");
 const test_markers = @import("../../core/shared/test_markers.zig");
 const url_policy = @import("url_policy.zig");
 
@@ -360,6 +361,18 @@ var test_resolve_job_allocator: ?Allocator = null;
 const test_resolve_wait_limit_ms: i64 = 3_000;
 const test_resolve_wait_limit: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(test_resolve_wait_limit_ms), .clock = .awake } };
 
+/// Yields until `job` published its result, for at most
+/// `test_resolve_wait_limit_ms`. Returns whether it did.
+fn resolveJobPublishedForTest(job: *ResolveJob) bool {
+    const give_up_ms = monotonicMillis() + test_resolve_wait_limit_ms;
+    while (job.handoff.poll() != .take) {
+        if (monotonicMillis() >= give_up_ms) return false;
+        // A failed yield only polls once more.
+        std.Thread.yield() catch {};
+    }
+    return true;
+}
+
 /// Yields until `resolveWithDeadlineUsing` began a wait, for at most
 /// `test_resolve_wait_limit_ms`. Returns whether it began one.
 fn resolveWaitBeganForTest() bool {
@@ -639,7 +652,7 @@ fn fetchTls(alloc: Allocator, fd: posix.fd_t, target: PinnedTarget, options: Fet
     defer ca_bundle.deinit(alloc);
     var ca_lock: std.Io.RwLock = .init;
     const now = std.Io.Clock.real.now(zio);
-    ca_bundle.rescan(alloc, zio, now) catch |err| {
+    tls_roots.load(alloc, zio, now, &ca_bundle) catch |err| {
         traceFailure(.tls_handshake, err);
         return err;
     };
@@ -4328,7 +4341,9 @@ test "web_fetch ResolveJob walks away on cancel and late lookup frees its own re
 
     const CancelStarter = struct {
         fn run(f: *FakeLookup, flag: *std.atomic.Value(bool)) void {
-            f.started.waitUncancelable(io_mod.getIo());
+            // Cancels even when the lookup never started, so the join ends; a
+            // plain thread is never cancelled, and the started check then fails.
+            f.started.waitTimeout(io_mod.getIo(), test_resolve_wait_limit) catch {};
             flag.store(true, .seq_cst);
         }
     };
@@ -4346,6 +4361,7 @@ test "web_fetch ResolveJob walks away on cancel and late lookup frees its own re
         &fake,
         &destroyed,
     ));
+    try std.testing.expect(fake.started.isSet());
     // Caller frees its arena before the lookup thread finishes.
     caller_arena.deinit();
 
@@ -4371,7 +4387,9 @@ test "web_fetch resolve returns when the lookup ends, not at the next poll" {
     };
     const Releaser = struct {
         fn run(held: *HeldLookup) void {
-            held.started.waitUncancelable(io_mod.getIo());
+            // Releases even when the lookup never started, so the join ends; a
+            // plain thread is never cancelled, and the started check then fails.
+            held.started.waitTimeout(io_mod.getIo(), test_resolve_wait_limit) catch {};
             // Holds the lookup 50 ms. A loop that sleeps the old fixed 2 ms wakes
             // about 25 times in it; a wait the finished lookup wakes begins once.
             io_mod.sleep(50 * std.time.ns_per_ms);
@@ -4392,6 +4410,7 @@ test "web_fetch resolve returns when the lookup ends, not at the next poll" {
     const addresses = try resolveWithDeadlineUsing(alloc, host_name, 443, .{ .deadline_ms = monotonicMillis() + 30_000 }, .{}, HeldLookup.run, &held, null);
     defer alloc.free(addresses);
     const elapsed_ms = started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds();
+    try std.testing.expect(held.started.isSet());
     // Fails a wait that sleeps out the whole 60 s poll.
     try std.testing.expect(elapsed_ms < 5_000);
     // Fails the old loop, which slept a fixed 2 ms and never read the poll hook.
@@ -4517,11 +4536,13 @@ test "web_fetch ResolveJob frees result when lookup finishes just as cancel arri
         }
     };
     const host_name = try std.Io.net.HostName.init("example.com");
+    test_resolve_job_allocator = std.testing.allocator;
+    defer test_resolve_job_allocator = null;
     const job = try ResolveJob.start(host_name, 443, InstantLookup.run, null, null);
-    while (job.handoff.poll() != .take) {
-        try std.Thread.yield();
-    }
+    const published = resolveJobPublishedForTest(job);
+    // Walks away either way, so a failed check leaves no job to the test.
     try std.testing.expectEqual(error.Canceled, walkAwayResolve(job, error.Canceled));
+    try std.testing.expect(published);
 }
 
 test "web_fetch ResolveJob enforces deadline without cancel and resolveDefault routes cancel_flag with null deadline" {

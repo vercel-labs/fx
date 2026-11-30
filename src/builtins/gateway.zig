@@ -153,12 +153,13 @@ pub const agent_stream_provider = agent_stream_provider_contract.Provider{
     .build_request_fn = buildAgentRequestForProvider,
     .project_replay_fn = vercel_protocol.selectReplayParts,
     .provider_compaction_fn = vercel_model_policy.providerCompaction,
-    .binds_reasoning_fn = vercel_model_policy.bindsReasoning,
+    .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
     .holds_compaction_block_fn = vercel_protocol.holdsCompactionBlock,
+    .effort_updates_fn = vercel_model_policy.effortUpdates,
 };
 
 pub const provider_bundle = provider_set.Bundle{
-    .capabilities = .{ .gateway_prompt_caching = true, .fx_search = true, .vision_fallback = true, .declares_effort_levels = true },
+    .capabilities = .{ .gateway_prompt_caching = true, .fx_search = true, .vision_fallback = true, .authoritative_model_catalog = true, .declares_effort_levels = true },
     .presentation = provider_catalog.find(.gateway),
     .auth_strategy = .vercel,
     .title_model = title_model,
@@ -204,6 +205,9 @@ pub fn buildAgentRequest(
     var provider_options = request.provider_options;
     provider_options.cache_markers = vercel_model_policy.cacheMarkers(request.model);
     provider_options.single_system_message = vercel_model_policy.singleSystemMessage(request.model);
+    // An effort update is an OpenAI message: no other model gets one, even
+    // when the caller left the anchor's options on (D106).
+    if (!vercel_model_policy.effortUpdates(request.model)) provider_options.effort_updates = null;
 
     if (request.verified_images) |images| {
         const response_format = request.response_format orelse
@@ -381,13 +385,23 @@ fn finalizeAgentRequestBody(
     return identified;
 }
 
-test "the Gateway stream says which replies bind their reasoning, as it says which compact" {
-    const binds = agent_stream_provider.binds_reasoning_fn.?;
+test "the Gateway stream says which replies bind their reasoning in every form, as it says which compact for its own ids" {
+    // `vercel_model_policy` "every Gateway id binds its reasoning exactly when
+    // its provider compacts it" keeps the two answers equal for Gateway ids.
+    try std.testing.expect(agent_stream_provider.binds_reasoning_fn == &vercel_model_policy.bindsReasoningAnyForm);
     for ([_][]const u8{ "anthropic/claude-opus-5.1", "openai/gpt-6.1-sol", "google/gemini-3-pro", "anthropic/claude-sonnet-4.5", "xai/grok-4" }) |model| {
-        try std.testing.expectEqual(agent_stream_provider.providerCompaction(model) != null, binds(model));
+        try std.testing.expectEqual(agent_stream_provider.providerCompaction(model) != null, agent_stream_provider.bindsReasoning(model));
     }
-    try std.testing.expect(binds("anthropic/claude-opus-5.1"));
-    try std.testing.expect(!binds("google/gemini-3-pro"));
+    try std.testing.expect(agent_stream_provider.bindsReasoning("anthropic/claude-opus-5.1"));
+    try std.testing.expect(!agent_stream_provider.bindsReasoning("google/gemini-3-pro"));
+    // A reply a custom connection or Codex wrote names its model its own way.
+    for ([_][]const u8{ "claude-opus-4-6", "claude-opus-4-6@20260115", "gpt-6.1-sol" }) |model| {
+        try std.testing.expect(agent_stream_provider.bindsReasoning(model));
+        try std.testing.expect(agent_stream_provider.providerCompaction(model) == null);
+    }
+    for ([_][]const u8{ "claude-sonnet-4-5-20250929", "gemini-4-hydrogen", "grok-4.20", "local-model" }) |model| {
+        try std.testing.expect(!agent_stream_provider.bindsReasoning(model));
+    }
 }
 
 test "configured credentials cannot authorize the Gateway transport" {
@@ -437,6 +451,34 @@ test "agent request builder keeps default reasoning silent and emits output limi
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{});
     defer parsed.deinit();
     try std.testing.expect(parsed.value.object.get("providerOptions") == null);
+}
+
+test "agent request builder sends effort updates only to a model that takes them (D106)" {
+    const alloc = std.testing.allocator;
+    const effort = shared_types.ReasoningEffort.literal;
+    const listed = [_]shared_types.ReasoningEffort{ effort("low"), effort("high") };
+    const messages = [_]shared_types.ChatMessage{
+        .{ .role = .user, .content = "earlier" },
+        .{ .role = .assistant, .content = "answer" },
+        .{ .role = .user, .content = "question", .effort_update = effort("low") },
+    };
+    for ([_]struct { model: []const u8, updates: usize }{
+        .{ .model = "openai/gpt-6.1-sol", .updates = 1 },
+        .{ .model = "anthropic/claude-fable-5.2", .updates = 0 },
+        .{ .model = "openai/gpt-5.6-luna", .updates = 0 },
+    }) |case| {
+        var options = resolveGatewayProviderOptions(case.model, .auto, false);
+        options.effort_updates = .{ .listed = .fromSlice(&listed) };
+        const body = try buildAgentRequest(alloc, .{
+            .model = case.model,
+            .instructions = &.{},
+            .messages = &messages,
+            .tool_choice = .auto,
+            .provider_options = options,
+        });
+        defer alloc.free(body);
+        try std.testing.expectEqual(case.updates, std.mem.count(u8, body, "reasoningEffortUpdate"));
+    }
 }
 
 test "agent request builder sends stable cache markers in each family's syntax" {
@@ -833,7 +875,35 @@ fn fetchCredits(
         input.tenant,
         input.cancel_flag orelse &local_cancel,
         gateway_client.fetchGatewayGetResultCancellable,
+        gateway_client.sleepGatewayRetry,
     );
+}
+
+/// Waits `delay_ns` before the next try, or ends early with `error.Cancelled`.
+const CreditsRetryWaitFn = *const fn (delay_ns: u64, cancel_flag: *std.atomic.Value(bool)) (std.Io.Cancelable || error{Cancelled})!void;
+
+/// Fetches the credits answer. After each failed try, the plan in
+/// `catalog_fetch_failure.retryWaitNs` says whether to wait and try again;
+/// `retried` records that a retry ran.
+fn fetchCreditsAnswer(
+    alloc: Allocator,
+    api_key: ?[]const u8,
+    path: []const u8,
+    cancel_flag: *std.atomic.Value(bool),
+    fetch_fn: FetchGatewayGetResultFn,
+    wait_fn: CreditsRetryWaitFn,
+    retried: *bool,
+) !gateway_client.GetResult {
+    var tries_made: u32 = 0;
+    while (true) {
+        tries_made += 1;
+        const err = if (fetch_fn(alloc, api_key, path, cancel_flag)) |result| return result else |fetch_err| fetch_err;
+        const wait_ns = catalog_fetch_failure.retryWaitNs(err, tries_made) orelse return err;
+        if (cancel_flag.load(.seq_cst)) return err;
+        debug_trace.logf("credits", "retrying cut-off answer err={s}", .{@errorName(err)});
+        retried.* = true;
+        try wait_fn(wait_ns, cancel_flag);
+    }
 }
 
 /// An fx login can reach several teams, so `/v1/credits` rejects it outright
@@ -847,6 +917,7 @@ fn fetchCreditsWithFetch(
     gateway_team: ?[]const u8,
     cancel_flag: *std.atomic.Value(bool),
     fetch_fn: FetchGatewayGetResultFn,
+    wait_fn: CreditsRetryWaitFn,
 ) output_contracts.CreditsSnapshot {
     var team_path: ?[]u8 = null;
     defer if (team_path) |path| alloc.free(path);
@@ -860,8 +931,11 @@ fn fetchCreditsWithFetch(
         }
     }
 
-    var result = fetch_fn(alloc, api_key, team_path orelse credits_path, cancel_flag) catch {
-        return creditsErrorSnapshot(alloc, "failed to fetch credits from gateway");
+    var retried = false;
+    var result = fetchCreditsAnswer(alloc, api_key, team_path orelse credits_path, cancel_flag, fetch_fn, wait_fn, &retried) catch |err| {
+        const malformed = catalog_fetch_failure.classify(err).category == .malformed_response;
+        debug_trace.logf("credits", "fetch failed err={s} retried={}", .{ @errorName(err), retried });
+        return creditsErrorSnapshot(alloc, if (malformed) "unexpected response from gateway" else "failed to fetch credits from gateway");
     };
     defer result.deinit(alloc);
 
@@ -1058,6 +1132,13 @@ fn executeOAuthRequest(
         .alloc = alloc,
         .request = request,
     };
+    if (request.send_gate) |gate| return gateway_client.runBoundedSendGatedOperation(
+        oauth_transport.Response,
+        alloc,
+        gate,
+        deadline,
+        &operation,
+    );
     return gateway_client.runBoundedHttpOperation(
         oauth_transport.Response,
         alloc,
@@ -1083,7 +1164,7 @@ const OAuthHttpOperation = struct {
             break :blk extra_headers_buf[0..1];
         } else &.{};
 
-        var result = gateway_client.fetchOnOpenJobWithResponseHeaders(self.alloc, .{
+        var result = gateway_client.fetchOnOpenJobWithResponseHeaders(self.alloc, self.request.send_gate, .{
             .location = .{ .url = self.request.url },
             .method = switch (self.request.method) {
                 .get => .GET,
@@ -2302,6 +2383,7 @@ test "built-in credits provider names the team query only when valid" {
             case.team,
             &test_credits_never_cancelled,
             stubCaptureCreditsPath,
+            stubRecordCreditsWait,
         );
         defer snapshot.deinit(std.testing.allocator);
         try std.testing.expectEqualStrings(
@@ -2318,6 +2400,7 @@ test "built-in credits provider maps fetch failure" {
         null,
         &test_credits_never_cancelled,
         stubFetchCreditsError,
+        stubRecordCreditsWait,
     );
     defer snapshot.deinit(std.testing.allocator);
 
@@ -2330,6 +2413,133 @@ test "built-in credits provider maps fetch failure" {
     );
 }
 
+var test_credits_calls: usize = 0;
+var test_credits_waits: usize = 0;
+var test_credits_wait_ns: u64 = 0;
+
+fn stubRecordCreditsWait(delay_ns: u64, _: *std.atomic.Value(bool)) (std.Io.Cancelable || error{Cancelled})!void {
+    test_credits_waits += 1;
+    test_credits_wait_ns = delay_ns;
+}
+
+fn stubFetchCutOffOnceThenCredits(
+    alloc: Allocator,
+    _: ?[]const u8,
+    _: []const u8,
+    _: *std.atomic.Value(bool),
+) anyerror!gateway_client.GetResult {
+    test_credits_calls += 1;
+    if (test_credits_calls == 1) return error.HttpBodyCutOff;
+    return .{
+        .status = .ok,
+        .body = try alloc.dupe(u8, "{\"balance\":\"12.50\",\"total_used\":\"1.25\",\"plan\":\"pro\"}"),
+    };
+}
+
+fn stubFetchAlwaysCutOff(
+    _: Allocator,
+    _: ?[]const u8,
+    _: []const u8,
+    _: *std.atomic.Value(bool),
+) anyerror!gateway_client.GetResult {
+    test_credits_calls += 1;
+    return error.HttpBodyCutOff;
+}
+
+fn stubFetchBrokenAnswer(
+    _: Allocator,
+    _: ?[]const u8,
+    _: []const u8,
+    _: *std.atomic.Value(bool),
+) anyerror!gateway_client.GetResult {
+    test_credits_calls += 1;
+    return error.BadGzipHeader;
+}
+
+fn stubFetchRefusedConnection(
+    _: Allocator,
+    _: ?[]const u8,
+    _: []const u8,
+    _: *std.atomic.Value(bool),
+) anyerror!gateway_client.GetResult {
+    test_credits_calls += 1;
+    return error.ConnectionRefused;
+}
+
+fn stubFetchCutOffThenCancel(
+    _: Allocator,
+    _: ?[]const u8,
+    _: []const u8,
+    cancel_flag: *std.atomic.Value(bool),
+) anyerror!gateway_client.GetResult {
+    test_credits_calls += 1;
+    cancel_flag.store(true, .seq_cst);
+    return error.HttpBodyCutOff;
+}
+
+test "built-in credits provider retries a cut-off answer once and shows the whole answer" {
+    test_credits_calls = 0;
+    test_credits_waits = 0;
+    var cancel = std.atomic.Value(bool).init(false);
+    var snapshot = fetchCreditsWithFetch(std.testing.allocator, null, null, &cancel, stubFetchCutOffOnceThenCredits, stubRecordCreditsWait);
+    defer snapshot.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(@as(usize, 2), test_credits_calls);
+    try std.testing.expectEqual(@as(usize, 1), test_credits_waits);
+    try std.testing.expectEqual(@as(u64, 250 * std.time.ns_per_ms), test_credits_wait_ns);
+    try std.testing.expect(snapshot.err_message == null);
+    try std.testing.expectEqualStrings("12.50", snapshot.balance.?);
+    try std.testing.expectEqualStrings("1.25", snapshot.used.?);
+}
+
+test "built-in credits provider reports a cut-off answer that fails again as an unexpected response" {
+    test_credits_calls = 0;
+    test_credits_waits = 0;
+    var cancel = std.atomic.Value(bool).init(false);
+    var snapshot = fetchCreditsWithFetch(std.testing.allocator, null, null, &cancel, stubFetchAlwaysCutOff, stubRecordCreditsWait);
+    defer snapshot.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(@as(usize, 2), test_credits_calls);
+    try std.testing.expectEqual(@as(usize, 1), test_credits_waits);
+    try std.testing.expectEqual(@as(u64, 250 * std.time.ns_per_ms), test_credits_wait_ns);
+    try std.testing.expectEqualStrings("unexpected response from gateway", snapshot.err_message.?);
+}
+
+test "built-in credits provider reports a broken answer as an unexpected response without retrying" {
+    test_credits_calls = 0;
+    test_credits_waits = 0;
+    var cancel = std.atomic.Value(bool).init(false);
+    var snapshot = fetchCreditsWithFetch(std.testing.allocator, null, null, &cancel, stubFetchBrokenAnswer, stubRecordCreditsWait);
+    defer snapshot.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(@as(usize, 1), test_credits_calls);
+    try std.testing.expectEqual(@as(usize, 0), test_credits_waits);
+    try std.testing.expectEqualStrings("unexpected response from gateway", snapshot.err_message.?);
+}
+
+test "built-in credits provider does not retry a refused connection" {
+    test_credits_calls = 0;
+    test_credits_waits = 0;
+    var cancel = std.atomic.Value(bool).init(false);
+    var snapshot = fetchCreditsWithFetch(std.testing.allocator, null, null, &cancel, stubFetchRefusedConnection, stubRecordCreditsWait);
+    defer snapshot.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(@as(usize, 1), test_credits_calls);
+    try std.testing.expectEqual(@as(usize, 0), test_credits_waits);
+    try std.testing.expectEqualStrings("failed to fetch credits from gateway", snapshot.err_message.?);
+}
+
+test "built-in credits provider does not retry a cut-off answer after cancellation" {
+    test_credits_calls = 0;
+    test_credits_waits = 0;
+    var cancel = std.atomic.Value(bool).init(false);
+    var snapshot = fetchCreditsWithFetch(std.testing.allocator, null, null, &cancel, stubFetchCutOffThenCancel, stubRecordCreditsWait);
+    defer snapshot.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(@as(usize, 1), test_credits_calls);
+    try std.testing.expectEqual(@as(usize, 0), test_credits_waits);
+}
+
 test "built-in credits provider maps Gateway HTTP denial" {
     var snapshot = fetchCreditsWithFetch(
         std.testing.allocator,
@@ -2337,6 +2547,7 @@ test "built-in credits provider maps Gateway HTTP denial" {
         null,
         &test_credits_never_cancelled,
         stubFetchForbiddenCredits,
+        stubRecordCreditsWait,
     );
     defer snapshot.deinit(std.testing.allocator);
 
@@ -2356,6 +2567,7 @@ test "built-in credits provider rejects malformed JSON" {
         null,
         &test_credits_never_cancelled,
         stubFetchInvalidCreditsJson,
+        stubRecordCreditsWait,
     );
     defer snapshot.deinit(std.testing.allocator);
 
@@ -2387,6 +2599,7 @@ test "built-in credits provider returns owned string fields" {
         null,
         &test_credits_never_cancelled,
         stubFetchCreditsObject,
+        stubRecordCreditsWait,
     );
     defer snapshot.deinit(std.testing.allocator);
 
@@ -3670,8 +3883,12 @@ test "gateway catalog controls are explicit ordered and bounded" {
 test "an OAuth request stops at once when cancelled during a lookup that hangs" {
     const stuck_lookup_testing = @import("../gateway/stuck_lookup_testing.zig");
     var stuck = stuck_lookup_testing.StuckLookups.install();
-    defer gateway_client.waitForOwnClientOpenJobs() catch {};
-    defer stuck.deinit();
+    defer {
+        stuck.release();
+        // A job that is still open fails the test's leak check.
+        gateway_client.waitForOwnClientOpenJobs() catch {};
+        stuck.deinit();
+    }
     var cancel = std.atomic.Value(bool).init(false);
     const canceller = try stuck.cancelOnceStuck(&cancel);
     defer canceller.join();

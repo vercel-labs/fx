@@ -42,6 +42,7 @@
 #   note-after-take      the idle note is decided after the next turn took the
 #                        waiting messages, so it says idle while a turn starts   IdleNoteHonest
 #   names-busy           a new subagent's start names every other open one      NamesTheIdle
+#   no-cap               a subagent's turn is continued past the hook's cap     ContinueCapped
 #
 # stop-message-before-idle.cfg and -before-names.cfg are fx before the idle
 # note: no report says its subagent is idle, and no start names any.
@@ -226,6 +227,7 @@ StopMessage stop-message-before-idle IdleNoteHonest
 StopMessage stop-message-before-names NamesTheIdle
 StopMessage stop-message-mutation-note-after-take IdleNoteHonest
 StopMessage stop-message-mutation-names-busy NamesTheIdle
+StopMessage stop-message-mutation-no-cap ContinueCapped
 MainMail main-mail -
 MainMail main-mail-acp -
 MainMail main-mail-today JoinsOpenTurn
@@ -252,6 +254,7 @@ WaitNudge wait-nudge -
 WaitNudge wait-nudge-today deadlock
 WaitNudge wait-nudge-mutation-check-first deadlock
 ParentApproval parent-approval -
+ParentApproval parent-approval-acp -
 ParentApproval parent-approval-today deadlock
 ParentApproval parent-approval-mutation-final-answer Authority
 ParentApproval parent-approval-mutation-note-first NoLostApprove
@@ -259,6 +262,7 @@ ParentApproval parent-approval-mutation-early-stall FallbackOnlyAfterSeen
 ParentApproval parent-approval-mutation-no-fallback deadlock
 ParentApproval parent-approval-mutation-note-lost deadlock
 ParentApproval parent-approval-mutation-no-nudge deadlock
+ParentApproval parent-approval-mutation-acp-no-ask temporal
 # The TuiParentApproval configs:
 # The trial (step 3b) and a must break: the trial breaks NoStaleLent (a lent
 # copy outliving its wait), a breaks NoStalePrompt (the call frees its review).

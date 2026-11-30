@@ -1623,30 +1623,6 @@ pub fn parseHttpDate(raw: []const u8) ?i64 {
         @as(i64, second);
 }
 
-pub fn formatHttpDate(buf: *[http_date_len]u8, epoch_s: i64) []const u8 {
-    const clamped = @max(epoch_s, 0);
-    const days = @divFloor(clamped, std.time.s_per_day);
-    const rem = @mod(clamped, std.time.s_per_day);
-    const hour: u8 = @intCast(@divFloor(rem, std.time.s_per_hour));
-    const minute: u8 = @intCast(@divFloor(@mod(rem, std.time.s_per_hour), std.time.s_per_min));
-    const second: u8 = @intCast(@mod(rem, std.time.s_per_min));
-    const civil = civilFromDays(days);
-    const weekday_idx: usize = @intCast(@mod(days + 4, 7));
-    return std.mem.print(
-        buf,
-        "{s}, {d:0>2} {s} {d:0>4} {d:0>2}:{d:0>2}:{d:0>2} GMT",
-        .{
-            weekday_names[weekday_idx],
-            civil.day,
-            month_names[civil.month - 1],
-            civil.year,
-            hour,
-            minute,
-            second,
-        },
-    ) catch unreachable;
-}
-
 fn validWeekday(day: []const u8) bool {
     for (weekday_names) |name| {
         if (std.mem.eql(u8, day, name)) return true;
@@ -1680,30 +1656,6 @@ fn daysFromCivil(year: u16, month: u8, day: u8) i64 {
     const doy = @divFloor(153 * (m + (if (m > 2) @as(i64, -3) else @as(i64, 9))) + 2, 5) + d - 1;
     const doe = yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy;
     return era * 146097 + doe - 719468;
-}
-
-const CivilDate = struct {
-    year: u16,
-    month: u8,
-    day: u8,
-};
-
-fn civilFromDays(days_since_epoch: i64) CivilDate {
-    const z = days_since_epoch + 719468;
-    const era = @divFloor(z, 146097);
-    const doe = z - era * 146097;
-    const yoe = @divFloor(doe - @divFloor(doe, 1460) + @divFloor(doe, 36524) - @divFloor(doe, 146096), 365);
-    const y = yoe + era * 400;
-    const doy = doe - (365 * yoe + @divFloor(yoe, 4) - @divFloor(yoe, 100));
-    const mp = @divFloor(5 * doy + 2, 153);
-    const d = doy - @divFloor(153 * mp + 2, 5) + 1;
-    const m = mp + (if (mp < 10) @as(i64, 3) else @as(i64, -9));
-    const year: u16 = @intCast(y + (if (m <= 2) @as(i64, 1) else @as(i64, 0)));
-    return .{
-        .year = year,
-        .month = @intCast(m),
-        .day = @intCast(d),
-    };
 }
 
 // ---------------------------------------------------------------------------
@@ -2501,12 +2453,74 @@ test "HTTP-date parser handles valid IMF-fixdates and rejects invalid dates" {
     try testing.expect(parseHttpDate("") == null);
 }
 
+const TestCivilDate = struct {
+    year: u16,
+    month: u8,
+    day: u8,
+};
+
+fn civilFromDaysForTest(days_since_epoch: i64) error{YearOutOfRange}!TestCivilDate {
+    const z = std.math.add(i64, days_since_epoch, 719468) catch return error.YearOutOfRange;
+    const era = @divFloor(z, 146097);
+    const doe = z - era * 146097;
+    const yoe = @divFloor(doe - @divFloor(doe, 1460) + @divFloor(doe, 36524) - @divFloor(doe, 146096), 365);
+    const y = yoe + era * 400;
+    const doy = doe - (365 * yoe + @divFloor(yoe, 4) - @divFloor(yoe, 100));
+    const mp = @divFloor(5 * doy + 2, 153);
+    const d = doy - @divFloor(153 * mp + 2, 5) + 1;
+    const m = mp + (if (mp < 10) @as(i64, 3) else @as(i64, -9));
+    const year_i64 = y + (if (m <= 2) @as(i64, 1) else @as(i64, 0));
+    if (year_i64 < 0 or year_i64 > 9999) return error.YearOutOfRange;
+    return .{
+        .year = @intCast(year_i64),
+        .month = @intCast(m),
+        .day = @intCast(d),
+    };
+}
+
+fn formatHttpDateForTest(buf: *[http_date_len]u8, epoch_s: i64) ![]const u8 {
+    const clamped = @max(epoch_s, 0);
+    const days = @divFloor(clamped, std.time.s_per_day);
+    const rem = @mod(clamped, std.time.s_per_day);
+    const hour: u8 = @intCast(@divFloor(rem, std.time.s_per_hour));
+    const minute: u8 = @intCast(@divFloor(@mod(rem, std.time.s_per_hour), std.time.s_per_min));
+    const second: u8 = @intCast(@mod(rem, std.time.s_per_min));
+    const civil = try civilFromDaysForTest(days);
+    const weekday_idx: usize = @intCast(@mod(days + 4, 7));
+    return try std.mem.print(
+        buf,
+        "{s}, {d:0>2} {s} {d:0>4} {d:0>2}:{d:0>2}:{d:0>2} GMT",
+        .{
+            weekday_names[weekday_idx],
+            civil.day,
+            month_names[civil.month - 1],
+            civil.year,
+            hour,
+            minute,
+            second,
+        },
+    );
+}
+
+test "HTTP-date formatter rejects years after 9999 without panicking" {
+    var buf: [http_date_len]u8 = undefined;
+    // 9999-12-31 23:59:59 GMT formats inside 29 bytes.
+    const max_four_digit_s: i64 = 253_402_300_799;
+    const ok = try formatHttpDateForTest(&buf, max_four_digit_s);
+    try testing.expectEqualStrings("Fri, 31 Dec 9999 23:59:59 GMT", ok);
+
+    // 10000-01-01 00:00:00 GMT and larger epochs return YearOutOfRange cleanly.
+    const year_10000_s: i64 = 253_402_300_800;
+    try testing.expectError(error.YearOutOfRange, formatHttpDateForTest(&buf, year_10000_s));
+    try testing.expectError(error.YearOutOfRange, formatHttpDateForTest(&buf, std.math.maxInt(i64)));
+}
+
 fn fuzzHttpDate(_: void, smith: *testing.Smith) !void {
     var buffer: [128]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const parsed = parseHttpDate(buffer[0..len]) orelse return;
     var formatted_buf: [http_date_len]u8 = undefined;
-    const formatted = formatHttpDate(&formatted_buf, parsed);
+    const formatted = try formatHttpDateForTest(&formatted_buf, parsed);
     try testing.expectEqual(parsed, parseHttpDate(formatted).?);
 }
 

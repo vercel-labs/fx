@@ -66,7 +66,16 @@ pub const View = struct {
     }
 };
 
+pub const Availability = struct {
+    days_7: bool = true,
+    month: bool = true,
+};
+
 pub fn build(gpa: Allocator, entry: ?cache.Entry, period: Period, now_ms: i64) Allocator.Error!View {
+    return buildParts(gpa, entry, period, now_ms, .{});
+}
+
+pub fn buildParts(gpa: Allocator, entry: ?cache.Entry, period: Period, now_ms: i64, available: Availability) Allocator.Error!View {
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
     const alloc = arena.allocator();
@@ -74,15 +83,24 @@ pub fn build(gpa: Allocator, entry: ?cache.Entry, period: Period, now_ms: i64) A
     const e = entry orelse cache.Entry{};
 
     const today: ?cache.Today = if (e.today) |t| (if (t.day == day) t else null) else null;
-    const finished: []const report.ModelRow = switch (period) {
-        .today => &.{},
-        .days_7 => if (e.finished) |f| f.days_7 else &.{},
-        .month => if (e.finished) |f| f.month else &.{},
+    const visible_finished = cache.finishedBy(e.finished, now_ms);
+    const finished_today = if (visible_finished) |f| f.day == day else false;
+    const period_available = switch (period) {
+        .today => true,
+        .days_7 => available.days_7 and visible_finished != null,
+        .month => available.month and visible_finished != null,
     };
+    const finished: []const report.ModelRow = if (!period_available) &.{} else switch (period) {
+        .today => &.{},
+        .days_7 => if (visible_finished) |f| f.days_7 else &.{},
+        .month => if (visible_finished) |f| f.month else &.{},
+    };
+    const show_today = period == .today or (period_available and finished_today);
+    const today_rows: []const report.ModelRow = if (show_today and today != null) today.?.models else &.{};
 
     var merged: std.ArrayList(report.ModelRow) = .empty;
     var totals: report.Totals = .{};
-    for ([_][]const report.ModelRow{ finished, if (today) |t| t.models else &.{} }) |part| {
+    for ([_][]const report.ModelRow{ finished, today_rows }) |part| {
         for (part) |row| {
             totals.add(row.totals);
             if (find(merged.items, row.model)) |existing| {
@@ -99,9 +117,9 @@ pub fn build(gpa: Allocator, entry: ?cache.Entry, period: Period, now_ms: i64) A
         .period = period,
         .models = merged.items,
         .totals = totals,
-        .today_current = today != null,
-        .finished_current = if (e.finished) |f| f.day == day else false,
-        .fetched_at_ms = if (today) |t| t.at_ms else null,
+        .today_current = today != null and show_today,
+        .finished_current = period_available and finished_today,
+        .fetched_at_ms = if (today != null and show_today) today.?.at_ms else null,
         .budget = if (e.budget) |b| b.value else null,
     };
 }
@@ -169,4 +187,34 @@ test "periods cycle both ways" {
     try testing.expectEqual(Period.days_7, Period.today.next());
     try testing.expectEqual(Period.today, Period.month.next());
     try testing.expectEqual(Period.month, Period.today.previous());
+}
+
+test "1874_U3: unarrived periods have fetched_at_ms null and earlier cached finished days omit today rows" {
+    const now: i64 = 20737 * day_ms + 15 * std.time.ms_per_hour + 30 * std.time.ms_per_min;
+    const today_only: cache.Entry = .{
+        .today = .{ .day = 20737, .at_ms = now, .models = &.{testRow("a", 0.5, 2)} },
+    };
+    var week_unarrived = try buildParts(testing.allocator, today_only, .days_7, now, .{ .days_7 = false, .month = false });
+    defer week_unarrived.deinit();
+    try testing.expect(week_unarrived.empty());
+    try testing.expectEqual(@as(?i64, null), week_unarrived.fetched_at_ms);
+
+    var month_unarrived = try buildParts(testing.allocator, today_only, .month, now, .{ .days_7 = false, .month = false });
+    defer month_unarrived.deinit();
+    try testing.expect(month_unarrived.empty());
+    try testing.expectEqual(@as(?i64, null), month_unarrived.fetched_at_ms);
+
+    const with_yday_cache: cache.Entry = .{
+        .today = .{ .day = 20737, .at_ms = now, .models = &.{testRow("provider/today", 0.5, 2)} },
+        .finished = .{ .day = 20736, .at_ms = now - day_ms, .days_7 = &.{testRow("provider/week-cached", 10, 5)}, .month = &.{testRow("provider/month-cached", 30, 15)} },
+    };
+    var month_cached = try buildParts(testing.allocator, with_yday_cache, .month, now, .{ .days_7 = true, .month = true });
+    defer month_cached.deinit();
+    try testing.expect(!month_cached.empty());
+    try testing.expect(!month_cached.today_current);
+    try testing.expect(!month_cached.finished_current);
+    try testing.expectEqual(@as(?i64, null), month_cached.fetched_at_ms);
+    try testing.expectApproxEqAbs(@as(f64, 30), month_cached.totals.total_cost, 1e-9);
+    try testing.expectEqual(@as(usize, 1), month_cached.models.len);
+    try testing.expectEqualStrings("provider/month-cached", month_cached.models[0].model);
 }

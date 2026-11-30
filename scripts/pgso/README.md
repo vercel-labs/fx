@@ -253,7 +253,7 @@ Candidate behavior qualification records each scenario's debug trace under `cand
 
 Startup compares `help`, `--version`, `status --json`, and `sessions --json`. `doctor --json` is not timed, because it waits on network checks and exits 1 when a check fails. It first copies each verified immutable artifact into the measurement directory and checks that the copy's SHA-256 matches, so both binaries start from the same page-cache state: on Linux a binary whose pages were read back from disk can start 10 to 15 percent slower than one written moments ago. It then executes each copy once to require successful output and empty stderr. Timing then uses pinned Hyperfine with no intermediate shell, ten warmups per artifact in each of at least 100 alternating rounds, and at least 1,000 measured samples per artifact. No contiguous block exceeds ten measured runs, so short machine-noise bursts are distributed between control and candidate while p95 retains 50 tail observations. Startup measurement sets `FX_DISABLE_KEYCHAIN=1` so the compiler comparison cannot be dominated by host-global macOS Keychain subprocess latency; the deterministic behavior corpus remains responsible for exercising Keychain integration. No per-sample Python process management or evidence-file write is included in the timed boundary, and measurement never replaces `zig-out/bin/fx`. Heavy qualification compares file indexing at 100,000 paths, UI activity, and approval transcript, diff, combined, and large-payload workloads.
 
-Heavy comparisons use at least 50 measured samples for each artifact and alternate pair order AB then BA. Command failures and timeouts fail qualification and are never replaced. A candidate fails when either p50 or p95 is more than 10% slower than its matching control. When only that speed comparison fails, the startup command or heavy workload is measured once more, into a `retry` subdirectory of its logs, and the second measurement decides. Shared CI runners have brief slow periods that can push one measurement's p95 over the limit while its median is faster; a real regression fails both measurements. The first measurement's failed comparison stays in the evidence as `first_attempt`. A command failure or timeout is never measured again. The existing Linux startup workflow remains the authority for the repository's absolute 2 ms command budget.
+Heavy comparisons use at least 50 measured samples for each artifact and alternate pair order AB then BA. Command failures and timeouts fail qualification and are never replaced. A candidate fails when either p50 or p95 is more than 10% slower than its matching control. UI activity, whose run takes about 50 milliseconds, measures at least 1,000 samples for each artifact in the balanced rounds that startup uses, so its p95 rests on 50 tail observations. With 50 single-run rounds, three slow moments of a macOS runner set its p95, and about one first measurement in five failed while the median stayed within a few percent. When only that speed comparison fails, the startup command or heavy workload is measured once more, into a `retry` subdirectory of its logs, and the second measurement decides. Shared CI runners have brief slow periods that can push one measurement's p95 over the limit while its median is faster; a real regression fails both measurements. The first measurement's failed comparison stays in the evidence as `first_attempt`. A command failure or timeout is never measured again. The existing Linux startup workflow remains the authority for the repository's absolute 2 ms command budget.
 
 The heavy benchmarks are trained once by the candidate coordinator, not rebuilt
 by measurement jobs. For each benchmark, the coordinator selects only functions
@@ -296,15 +296,14 @@ Generated binaries, bitcode, objects, profiles, caches, measurements, and logs a
 
 The driver also streams operational progress to the invoking terminal or GitHub Actions log. Every stage announces its start and terminal status with elapsed time, every child command announces its start and terminal status, and child stdout and stderr remain visible while the process runs. A silent child emits a heartbeat every 30 seconds. JSON evidence normally retains at most the last 1,048,576 characters from each output stream per command. The candidate symbol census permits 8,388,608 characters and rejects truncated output. Records include total character counts and truncation status; no environment variables are printed.
 
-To compare a qualified PR merge with its exact main parent, or a qualified
-manual branch head with its exact main ancestor, dispatch the
+To compare a qualified branch head with its exact main ancestor, dispatch the
 **Benchmarks** workflow on the comparison branch with `pgso_control_artifact`
 and `pgso_candidate_artifact` set to the two qualified aggregate artifact IDs.
 The main control may come from the dedicated PGSO workflow or the Release
 workflow that invokes it. Release runs keep their aggregate evidence for 90
 days, so the last release can serve as the control. Both artifacts must have completed qualification.
-The candidate must come from the dedicated PGSO workflow. For source-only PRs,
-run that workflow manually on the PR branch. Its manifest source must match the
+The candidate must come from the dedicated PGSO workflow, which pull requests
+do not run: dispatch it on the branch. Its manifest source must match the
 run head, and GitHub's immutable SHA comparison must prove that exact control
 is both the base and merge base, with no behind commits and a complete nonempty
 ahead commit list ending at the candidate. Missing or truncated ancestry is
@@ -321,7 +320,7 @@ from a first-attempt run; attempt-qualified names must match the run attempt.
 Corpus scenarios inherit only a small operating-system environment allowlist. Credentials, live-test flags, tracing settings, and repository dotenv files are excluded unless a value is explicitly declared in the versioned corpus. The runner temporarily installs the assigned artifact at `zig-out/bin/fx` for E2E compatibility, then restores the prior file (or prior absence) after success, failure, timeout, or cancellation.
 
 The native workflow uploads bounded phase evidence rather than caches or
-intermediate compiler objects. Pull requests and manual runs have read-only
+intermediate compiler objects. Nightly and manual runs have read-only
 repository permissions and do not change release, dev-channel, CDN, tag, or
 GitHub Release state. The stable release workflow may call the same gate with
 release packaging enabled; only the candidate copied by the successful final

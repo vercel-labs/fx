@@ -27,10 +27,7 @@ fn captureToken(
             error.ProcessNotFound => error.ProcessNotFound,
             else => error.ProcessIdentityUnavailable,
         },
-        .macos => captureMacOSToken(pid) catch |err| switch (err) {
-            error.ProcessNotFound => error.ProcessNotFound,
-            else => error.ProcessIdentityUnavailable,
-        },
+        .macos => macOSProviderToken(SystemMacOS, pid),
         else => error.ProcessIdentityUnsupported,
     };
 }
@@ -41,7 +38,17 @@ fn matchToken(
     pid: []const u8,
     expected: process_identity.ProcessInstanceToken,
 ) process_identity.TokenMatch {
-    const actual = captureToken(context, alloc, pid) catch |err| {
+    return tokenMatch(captureToken(context, alloc, pid), expected);
+}
+
+/// Only a process that is gone is `.missing`. One that exists but cannot be
+/// read is `.unavailable`: the terminal store takes over a record whose owner
+/// is `.missing`, and leaves one whose owner is `.unavailable` alone.
+fn tokenMatch(
+    captured: process_provider.ProviderError!process_identity.ProcessInstanceToken,
+    expected: process_identity.ProcessInstanceToken,
+) process_identity.TokenMatch {
+    const actual = captured catch |err| {
         return if (err == error.ProcessNotFound) .missing else .unavailable;
     };
     return if (actual.eql(expected)) .matched else .mismatched;
@@ -135,68 +142,103 @@ fn captureLinuxToken(
     return process_identity.ProcessInstanceToken.parse(text);
 }
 
-fn captureMacOSToken(
+const MacOSBsdInfo = extern struct {
+    pbi_flags: u32,
+    pbi_status: u32,
+    pbi_xstatus: u32,
+    pbi_pid: u32,
+    pbi_ppid: u32,
+    pbi_uid: u32,
+    pbi_gid: u32,
+    pbi_ruid: u32,
+    pbi_rgid: u32,
+    pbi_svuid: u32,
+    pbi_svgid: u32,
+    rfu_1: u32,
+    pbi_comm: [16]u8,
+    pbi_name: [32]u8,
+    pbi_nfiles: u32,
+    pbi_pgid: u32,
+    pbi_pjobc: u32,
+    e_tdev: u32,
+    e_tpgid: u32,
+    pbi_nice: i32,
+    pbi_start_tvsec: u64,
+    pbi_start_tvusec: u64,
+};
+
+/// One `proc_pidinfo` call: the bytes it filled, and why it failed when it
+/// filled none.
+const PidInfoRead = struct {
+    len: c_int,
+    errno: std.c.E,
+};
+
+const SystemMacOS = struct {
+    extern "c" fn proc_pidinfo(
+        pid_value: c_int,
+        flavor: c_int,
+        arg: u64,
+        buffer: *anyopaque,
+        buffersize: c_int,
+    ) c_int;
+    extern "c" fn sysctlbyname(
+        name: [*:0]const u8,
+        oldp: ?*anyopaque,
+        oldlenp: *usize,
+        newp: ?*const anyopaque,
+        newlen: usize,
+    ) c_int;
+
+    fn bsdInfo(pid: std.posix.pid_t, info: *MacOSBsdInfo) PidInfoRead {
+        const len = proc_pidinfo(pid, 3, 0, info, @sizeOf(MacOSBsdInfo));
+        // Read at once: nothing else may run between the call and this read.
+        const errno: std.c.E = if (len == 0) @fromBackingInt(@intCast(std.c._errno().*)) else .SUCCESS;
+        return .{ .len = len, .errno = errno };
+    }
+
+    /// The text of `kern.bootsessionuuid` in `buffer`, or null when the read fails.
+    fn bootSessionUuid(buffer: *[64]u8) ?[]const u8 {
+        var len: usize = buffer.len;
+        if (sysctlbyname("kern.bootsessionuuid", buffer, &len, null, 0) != 0) return null;
+        return buffer[0..len];
+    }
+};
+
+/// The provider's error for one macOS capture. Only a process that is gone is
+/// `ProcessNotFound`.
+fn macOSProviderToken(
+    comptime Macos: type,
+    pid: std.posix.pid_t,
+) process_provider.ProviderError!process_identity.ProcessInstanceToken {
+    return captureMacOSTokenWith(Macos, pid) catch |err| switch (err) {
+        error.ProcessNotFound => error.ProcessNotFound,
+        else => error.ProcessIdentityUnavailable,
+    };
+}
+
+fn captureMacOSTokenWith(
+    comptime Macos: type,
     pid: std.posix.pid_t,
 ) !process_identity.ProcessInstanceToken {
-    if (builtin.target.os.tag != .macos) return error.ProcessIdentityUnsupported;
-    const ProcBsdInfo = extern struct {
-        pbi_flags: u32,
-        pbi_status: u32,
-        pbi_xstatus: u32,
-        pbi_pid: u32,
-        pbi_ppid: u32,
-        pbi_uid: u32,
-        pbi_gid: u32,
-        pbi_ruid: u32,
-        pbi_rgid: u32,
-        pbi_svuid: u32,
-        pbi_svgid: u32,
-        rfu_1: u32,
-        pbi_comm: [16]u8,
-        pbi_name: [32]u8,
-        pbi_nfiles: u32,
-        pbi_pgid: u32,
-        pbi_pjobc: u32,
-        e_tdev: u32,
-        e_tpgid: u32,
-        pbi_nice: i32,
-        pbi_start_tvsec: u64,
-        pbi_start_tvusec: u64,
+    var info: MacOSBsdInfo = undefined;
+    const read = Macos.bsdInfo(pid, &info);
+    // A zero return says why in errno: ESRCH means the process is gone.
+    // Anything else, such as EPERM for a process that a setuid program such as
+    // `sudo` owns, means it exists and this user cannot read it. It must not
+    // count as gone, because the terminal store ends a record whose owner is.
+    if (read.len == 0) return switch (read.errno) {
+        .SRCH => error.ProcessNotFound,
+        else => error.ProcessIdentityUnavailable,
     };
-    const Darwin = struct {
-        extern "c" fn proc_pidinfo(
-            pid_value: c_int,
-            flavor: c_int,
-            arg: u64,
-            buffer: *anyopaque,
-            buffersize: c_int,
-        ) c_int;
-        extern "c" fn sysctlbyname(
-            name: [*:0]const u8,
-            oldp: ?*anyopaque,
-            oldlenp: *usize,
-            newp: ?*const anyopaque,
-            newlen: usize,
-        ) c_int;
-    };
-
-    var info: ProcBsdInfo = undefined;
-    const read_len = Darwin.proc_pidinfo(pid, 3, 0, &info, @sizeOf(ProcBsdInfo));
-    if (read_len == 0) return error.ProcessNotFound;
-    if (read_len != @sizeOf(ProcBsdInfo)) return error.ProcessIdentityUnavailable;
+    if (read.len != @sizeOf(MacOSBsdInfo)) return error.ProcessIdentityUnavailable;
 
     var uuid_buf: [64]u8 = undefined;
-    var uuid_len: usize = uuid_buf.len;
-    if (Darwin.sysctlbyname(
-        "kern.bootsessionuuid",
-        &uuid_buf,
-        &uuid_len,
-        null,
-        0,
-    ) != 0) return error.ProcessIdentityUnavailable;
+    const uuid_text = Macos.bootSessionUuid(&uuid_buf) orelse
+        return error.ProcessIdentityUnavailable;
     var uuid: [32]u8 = undefined;
     var normalized_len: usize = 0;
-    for (uuid_buf[0..uuid_len]) |byte| {
+    for (uuid_text) |byte| {
         if (byte == 0) break;
         if (byte == '-') continue;
         const lower = std.ascii.toLower(byte);
@@ -232,13 +274,31 @@ fn signalProcess(
         return error.InvalidPid;
     var tracker = try process_tree.Tracker.init(alloc);
     defer tracker.deinit();
+    return terminateTracked(&tracker, pid);
+}
+
+/// Ends the tree under `pid`: SIGTERM, then SIGKILL for what outlives a short
+/// wait. A tree that no signal reached is gone only when the scan and the
+/// delivery were complete. A process that cannot be read, or whose signal is
+/// refused, as a root-owned one is for a user without the capability, still
+/// lives: the caller must not finish a close because of it. The tracker never
+/// tracks a process the scan could not read, so the SIGKILL never reaches one.
+/// `tracker` is a `process_tree.Tracker`, or a scripted one in tests.
+fn terminateTracked(
+    tracker: anytype,
+    pid: std.posix.pid_t,
+) process_provider.ProviderError!void {
     tracker.refresh(pid) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ProcessNotFound => return error.ProcessNotFound,
         else => return error.ProcessIdentityUnavailable,
     };
-    if (tracker.signalAll(std.posix.SIG.TERM) == 0) {
-        return error.ProcessNotFound;
+    const delivery = tracker.signalAllChecked(std.posix.SIG.TERM);
+    if (delivery.delivered == 0) {
+        return if (tracker.scan_incomplete or delivery.incomplete)
+            error.ProcessIdentityIndeterminate
+        else
+            error.ProcessNotFound;
     }
     const started_ms = io_mod.milliTimestamp();
     while (tracker.anyAlive() and io_mod.milliTimestamp() - started_ms < 250) {
@@ -252,4 +312,264 @@ test "native process provider delegates tree signaling to the neutral tracker" {
     try std.testing.expect(provider.capture_token_fn == captureToken);
     try std.testing.expect(provider.match_token_fn == matchToken);
     try std.testing.expect(provider.signal_process_fn == signalProcess);
+}
+
+const ScriptedRead = union(enum) {
+    filled,
+    short,
+    failed: std.c.E,
+};
+
+/// A `proc_pidinfo` and a boot session read that answer as the test scripted
+/// them, so the zero-return cases run on every platform.
+const ScriptedMacOS = struct {
+    var bsd: ScriptedRead = .filled;
+    var boot_session: ?[]const u8 = "00112233-4455-6677-8899-AABBCCDDEEFF";
+
+    fn reset() void {
+        bsd = .filled;
+        boot_session = "00112233-4455-6677-8899-AABBCCDDEEFF";
+    }
+
+    fn bsdInfo(_: std.posix.pid_t, info: *MacOSBsdInfo) PidInfoRead {
+        info.* = std.mem.zeroes(MacOSBsdInfo);
+        info.pbi_start_tvsec = 100;
+        info.pbi_start_tvusec = 7;
+        return switch (bsd) {
+            .filled => .{ .len = @sizeOf(MacOSBsdInfo), .errno = .SUCCESS },
+            .short => .{ .len = @sizeOf(MacOSBsdInfo) - 1, .errno = .SUCCESS },
+            .failed => |errno| .{ .len = 0, .errno = errno },
+        };
+    }
+
+    fn bootSessionUuid(buffer: *[64]u8) ?[]const u8 {
+        const text = boot_session orelse return null;
+        @memcpy(buffer[0..text.len], text);
+        return buffer[0..text.len];
+    }
+};
+
+const scripted_token = "macos:00112233445566778899aabbccddeeff:100:7";
+
+test "a macOS capture of a process that cannot be read says so, not that it is gone" {
+    ScriptedMacOS.reset();
+    ScriptedMacOS.bsd = .{ .failed = .PERM };
+    try std.testing.expectError(
+        error.ProcessIdentityUnavailable,
+        captureMacOSTokenWith(ScriptedMacOS, 7),
+    );
+    try std.testing.expectError(
+        error.ProcessIdentityUnavailable,
+        macOSProviderToken(ScriptedMacOS, 7),
+    );
+
+    ScriptedMacOS.bsd = .{ .failed = .NOMEM };
+    try std.testing.expectError(
+        error.ProcessIdentityUnavailable,
+        macOSProviderToken(ScriptedMacOS, 7),
+    );
+
+    ScriptedMacOS.bsd = .short;
+    try std.testing.expectError(
+        error.ProcessIdentityUnavailable,
+        macOSProviderToken(ScriptedMacOS, 7),
+    );
+}
+
+test "a macOS capture of a process that is gone says so" {
+    ScriptedMacOS.reset();
+    ScriptedMacOS.bsd = .{ .failed = .SRCH };
+    try std.testing.expectError(
+        error.ProcessNotFound,
+        captureMacOSTokenWith(ScriptedMacOS, 7),
+    );
+    try std.testing.expectError(
+        error.ProcessNotFound,
+        macOSProviderToken(ScriptedMacOS, 7),
+    );
+}
+
+test "a macOS capture that reads the process gives its token, and fails when the boot session cannot be read" {
+    ScriptedMacOS.reset();
+    const token = try macOSProviderToken(ScriptedMacOS, 7);
+    try std.testing.expectEqualStrings(scripted_token, token.view());
+
+    ScriptedMacOS.boot_session = null;
+    try std.testing.expectError(
+        error.ProcessIdentityUnavailable,
+        macOSProviderToken(ScriptedMacOS, 7),
+    );
+    ScriptedMacOS.boot_session = "not-a-boot-session";
+    try std.testing.expectError(
+        error.ProcessIdentityUnavailable,
+        macOSProviderToken(ScriptedMacOS, 7),
+    );
+}
+
+test "a macOS process that cannot be read matches as unavailable, and one that is gone as missing" {
+    const expected = try process_identity.ProcessInstanceToken.parse(scripted_token);
+
+    ScriptedMacOS.reset();
+    ScriptedMacOS.bsd = .{ .failed = .PERM };
+    try std.testing.expectEqual(
+        process_identity.TokenMatch.unavailable,
+        tokenMatch(macOSProviderToken(ScriptedMacOS, 7), expected),
+    );
+
+    ScriptedMacOS.bsd = .{ .failed = .SRCH };
+    try std.testing.expectEqual(
+        process_identity.TokenMatch.missing,
+        tokenMatch(macOSProviderToken(ScriptedMacOS, 7), expected),
+    );
+
+    ScriptedMacOS.reset();
+    try std.testing.expectEqual(
+        process_identity.TokenMatch.matched,
+        tokenMatch(macOSProviderToken(ScriptedMacOS, 7), expected),
+    );
+
+    const other = try process_identity.ProcessInstanceToken.parse(
+        "macos:00112233445566778899aabbccddeeff:100:8",
+    );
+    try std.testing.expectEqual(
+        process_identity.TokenMatch.mismatched,
+        tokenMatch(macOSProviderToken(ScriptedMacOS, 7), other),
+    );
+}
+
+test "macOS reports pid 1 as unreadable to a normal user, never as gone" {
+    if (builtin.target.os.tag != .macos) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    // pid 1 always exists. A macOS that lets this user read it has no denial
+    // to show.
+    _ = captureToken(null, std.testing.allocator, "1") catch |err| {
+        try std.testing.expect(err == error.ProcessIdentityUnavailable);
+        const expected = try process_identity.ProcessInstanceToken.parse(scripted_token);
+        try std.testing.expectEqual(
+            process_identity.TokenMatch.unavailable,
+            matchToken(null, std.testing.allocator, "1", expected),
+        );
+        return;
+    };
+    return error.SkipZigTest;
+}
+
+/// A tracker that answers as the test scripted it, so `terminateTracked` runs
+/// without a process that fx may not read or signal.
+const ScriptedTracker = struct {
+    scan_incomplete: bool = false,
+    refresh_error: ?anyerror = null,
+    delivered: usize = 0,
+    delivery_incomplete: bool = false,
+    alive: bool = false,
+    term_signals: usize = 0,
+    kill_signals: usize = 0,
+
+    fn refresh(self: *ScriptedTracker, _: std.posix.pid_t) !void {
+        if (self.refresh_error) |err| return err;
+    }
+
+    fn signalAllChecked(
+        self: *ScriptedTracker,
+        signal: std.posix.SIG,
+    ) process_tree.DeliverySummary {
+        if (signal == std.posix.SIG.KILL) {
+            self.kill_signals += 1;
+        } else {
+            self.term_signals += 1;
+        }
+        return .{ .delivered = self.delivered, .incomplete = self.delivery_incomplete };
+    }
+
+    fn signalAll(self: *ScriptedTracker, signal: std.posix.SIG) usize {
+        return self.signalAllChecked(signal).delivered;
+    }
+
+    fn anyAlive(self: *ScriptedTracker) bool {
+        return self.alive;
+    }
+};
+
+test "a signal that reaches no process and met a scan that skipped one is indeterminate, not gone" {
+    var tracker: ScriptedTracker = .{ .scan_incomplete = true };
+    try std.testing.expectError(
+        error.ProcessIdentityIndeterminate,
+        terminateTracked(&tracker, 7),
+    );
+    try std.testing.expectEqual(@as(usize, 1), tracker.term_signals);
+    try std.testing.expectEqual(@as(usize, 0), tracker.kill_signals);
+}
+
+test "a signal that reaches no process because the delivery was refused is indeterminate, not gone" {
+    // EPERM on the capture or on the kill, as for a root-owned process.
+    var tracker: ScriptedTracker = .{ .delivery_incomplete = true };
+    try std.testing.expectError(
+        error.ProcessIdentityIndeterminate,
+        terminateTracked(&tracker, 7),
+    );
+    try std.testing.expectEqual(@as(usize, 1), tracker.term_signals);
+    try std.testing.expectEqual(@as(usize, 0), tracker.kill_signals);
+
+    var both: ScriptedTracker = .{ .scan_incomplete = true, .delivery_incomplete = true };
+    try std.testing.expectError(
+        error.ProcessIdentityIndeterminate,
+        terminateTracked(&both, 7),
+    );
+    try std.testing.expectEqual(@as(usize, 0), both.kill_signals);
+}
+
+test "a signal that reaches no process, with nothing unreadable or refused, says it is gone" {
+    var tracker: ScriptedTracker = .{};
+    try std.testing.expectError(
+        error.ProcessNotFound,
+        terminateTracked(&tracker, 7),
+    );
+    try std.testing.expectEqual(@as(usize, 1), tracker.term_signals);
+    try std.testing.expectEqual(@as(usize, 0), tracker.kill_signals);
+}
+
+test "a signal that reaches the process returns, and sends no kill once it has ended" {
+    var tracker: ScriptedTracker = .{ .delivered = 1 };
+    try terminateTracked(&tracker, 7);
+    try std.testing.expectEqual(@as(usize, 1), tracker.term_signals);
+    try std.testing.expectEqual(@as(usize, 0), tracker.kill_signals);
+}
+
+test "a tracker that cannot refresh says gone for a missing process and unavailable for the rest" {
+    const cases = [_]struct {
+        refresh_error: anyerror,
+        expected: process_provider.ProviderError,
+    }{
+        .{ .refresh_error = error.ProcessNotFound, .expected = error.ProcessNotFound },
+        .{ .refresh_error = error.OutOfMemory, .expected = error.OutOfMemory },
+        .{ .refresh_error = error.PermissionDenied, .expected = error.ProcessIdentityUnavailable },
+        .{ .refresh_error = error.ProcessIdentityUnavailable, .expected = error.ProcessIdentityUnavailable },
+    };
+    for (cases) |case| {
+        var tracker: ScriptedTracker = .{ .refresh_error = case.refresh_error };
+        try std.testing.expectError(case.expected, terminateTracked(&tracker, 7));
+        try std.testing.expectEqual(@as(usize, 0), tracker.term_signals);
+        try std.testing.expectEqual(@as(usize, 0), tracker.kill_signals);
+    }
+}
+
+test "signalling a process this user owns ends it" {
+    if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) {
+        return error.SkipZigTest;
+    }
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sleep", "30" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer if (child.id != null) child.kill(io);
+    var pid_buffer: [24]u8 = undefined;
+    const pid_text = try std.mem.print(&pid_buffer, "{d}", .{child.id.?});
+    const token = try captureToken(null, alloc, pid_text);
+    try signalProcess(null, alloc, pid_text, token);
+    const term = try child.wait(io);
+    try std.testing.expect(term == .signal);
 }

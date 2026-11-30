@@ -1,14 +1,17 @@
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { afterEach, describe, expect, test } from "bun:test";
-import { processAlive } from "./process-alive";
-import { createConfiguredProviderFixture, completion as configuredCompletion, toolCompletion as configuredToolCompletion } from "./fixtures/chat-completions";
+import { processAlive, processGroupAlive } from "./process-alive";
+import { createConfiguredProviderFixture, completion as configuredCompletion, neverAnswers, toolCompletion as configuredToolCompletion } from "./fixtures/chat-completions";
 import { execFileSync, spawn as nodeSpawn, type ChildProcess } from "node:child_process";
 import {
   chmodSync,
+  closeSync,
+  constants,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   readdirSync,
   realpathSync,
@@ -213,6 +216,17 @@ function tokenPassCreditsReply(hasPass: boolean) {
   return (url: URL) => url.pathname === "/coding-agent/v1/credits"
     ? Response.json({ balance: "5.00", token_pass: hasPass ? { remaining: "79.92906" } : null })
     : null;
+}
+
+// Trusts the workspace's project hooks, as a person does with `fx hook trust --all`. An ACP session
+// runs only trusted hooks, so a test that expects a hook to run trusts it before the session starts.
+async function trustProjectHooks(root: ReturnType<typeof createIsolatedRoot>) {
+  const result = await runFx(["hook", "trust", "--all"], {
+    cwd: root.workspace,
+    env: { HOME: root.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" },
+    timeoutMs: TIMEOUT,
+  });
+  expect(result.code).toBe(0);
 }
 
 function fakeGatewayEnv(
@@ -447,9 +461,27 @@ function codexLatestToolResult(body: string): { callId: string; output: string }
   return { callId: result.call_id, output: result.output };
 }
 
+/** The distinct outputs the requests carry for one tool call; each later request replays earlier results. */
+function codexToolOutputs(requests: Array<{ body: string }>, callId: string): string[] {
+  const outputs = new Set<string>();
+  for (const request of requests) {
+    const parsed = JSON.parse(request.body) as {
+      input?: Array<{ type?: string; call_id?: string; output?: string }>;
+    };
+    for (const item of parsed.input ?? []) {
+      if (item.type === "function_call_output" && item.call_id === callId && item.output !== undefined) {
+        outputs.add(item.output);
+      }
+    }
+  }
+  return [...outputs];
+}
+
 function startAcpFakeCodex(options: {
   unauthorizedResponses?: number;
   route?: (body: string) => string | Promise<string>;
+  /** Restricts the served catalog to these slugs. Unset serves every built-in model. */
+  catalogSlugs?: string[];
 } = {}) {
   const accessToken = acpChatGptAccessToken("acct_acp_e2e", "stale");
   const refreshedAccessToken = acpChatGptAccessToken("acct_acp_e2e", "fresh");
@@ -467,10 +499,13 @@ function startAcpFakeCodex(options: {
       const recorded = { path, authorization: request.headers.get("authorization") };
       if (path === "/models") {
         modelRequests.push(recorded);
-        return Response.json({ models: [
+        const builtIn = [
           { slug: "gpt-5.6-sol", visibility: "list", supported_in_api: true, supported_reasoning_levels: [{ effort: "high" }], additional_speed_tiers: ["fast"], input_modalities: ["text", "image"], context_window: 272000 },
           { slug: "gpt-5.6-luna", visibility: "list", supported_in_api: true, supported_reasoning_levels: [{ effort: "medium" }], additional_speed_tiers: [], input_modalities: ["text"], context_window: 272000 },
           { slug: "gpt-5.4-mini", visibility: "list", supported_in_api: true, supported_reasoning_levels: [{ effort: "low" }], additional_speed_tiers: [], input_modalities: ["text"], context_window: 128000 },
+        ];
+        return Response.json({ models: [
+          ...builtIn.filter((model) => options.catalogSlugs === undefined || options.catalogSlugs.includes(model.slug)),
           ...extraModels.map((slug) => ({ slug, visibility: "list", supported_in_api: true })),
         ] });
       }
@@ -680,6 +715,7 @@ class AcpClient {
   private pendingNewSessions = new Set<number | string>();
   readonly rawLines: string[] = [];
   private permissionOptionId: "allow_once" | "allow_always" | "reject_once" = "reject_once";
+  private holdPermissionRequests = false;
   private elicitationHandler?: (
     params: Record<string, unknown>,
     id: number | string,
@@ -745,8 +781,18 @@ class AcpClient {
     return this._closed;
   }
 
+  // The pid of the fx process this client started, for a test that signals it.
+  get processId(): number {
+    if (!this.proc.pid) throw new Error("fx acp has no process id");
+    return this.proc.pid;
+  }
+
   setPermissionOption(optionId: "allow_once" | "allow_always" | "reject_once"): void {
     this.permissionOptionId = optionId;
+  }
+
+  setHoldPermissionRequests(hold: boolean): void {
+    this.holdPermissionRequests = hold;
   }
 
   setElicitationHandler(handler: (
@@ -819,11 +865,13 @@ class AcpClient {
       }
     }
     if (message.method === "session/request_permission" && message.id !== undefined) {
-      this.send({
-        jsonrpc: "2.0",
-        id: message.id,
-        result: { outcome: { outcome: "selected", optionId: this.permissionOptionId } },
-      });
+      if (!this.holdPermissionRequests) {
+        this.send({
+          jsonrpc: "2.0",
+          id: message.id,
+          result: { outcome: { outcome: "selected", optionId: this.permissionOptionId } },
+        });
+      }
     }
     if (message.method === "mcp/message" && message.id !== undefined) {
       this.mcpMessages.push(message);
@@ -950,6 +998,22 @@ test("configured provider ACP names a refused setting and what to do", async () 
   } finally { await client.close(); fixture.close(); }
 }, 30000);
 
+test("ACP session/new refuses an MCP server URL with a bracketed host that is no IPv6 literal and a port", async () => {
+  const fixture = createConfiguredProviderFixture();
+  const client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+  try {
+    await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+    for (const url of ["https://[::1]evil.test/mcp", "https://[]/mcp", "https://[::1]:foo]/mcp"]) {
+      const refused = await client.request("session/new", {
+        cwd: fixture.workspace,
+        mcpServers: [{ type: "http", name: "remote", url, headers: [] }],
+      }) as any;
+      expect(refused.result).toBeUndefined();
+      expect(refused.error.message).toBe("MCP server url must be a valid HTTPS or explicit loopback HTTP endpoint");
+    }
+  } finally { await client.close(); fixture.close(); }
+}, 30000);
+
 test("configured provider ACP loads no session whose connection changed, and says what to do", async () => {
   const fixture = createConfiguredProviderFixture();
   try {
@@ -969,6 +1033,40 @@ test("configured provider ACP loads no session whose connection changed, and say
       expect(fixture.requests).toHaveLength(1);
     } finally { await client.close(); }
   } finally { fixture.close(); }
+}, 40000);
+
+// ACP keeps retrying a connection that stays silent, so the status update,
+// not a final failure, says which setting to raise.
+test("configured provider ACP names a missing first response and its setting in the retry status", async () => {
+  const fixture = createConfiguredProviderFixture(() => neverAnswers());
+  (fixture.settings.providers.local as Record<string, unknown>).timeouts = { first_response_ms: 500 };
+  fixture.save();
+  const client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+  try {
+    await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+    const created = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }) as any;
+    if (created.error) throw new Error(JSON.stringify(created));
+    const promptId = 9101;
+    client.send({ jsonrpc: "2.0", id: promptId, method: "session/prompt", params: { prompt: [{ type: "text", text: "say hello" }] } });
+    let waiting: any = null;
+    while (waiting === null) {
+      const message = await client.readLine(20000) as any;
+      expect(message.id).not.toBe(promptId);
+      const recovery = message.params?.update?._meta?.fx?.modelResponseRecovery;
+      if (recovery?.state === "waiting") waiting = recovery;
+    }
+    expect(waiting.attempt).toBe(1);
+    expect(waiting.cause).toBe("dropped");
+    expect(waiting.message).toMatch(/^local did not send a first response within 500 ms; raise timeouts\.first_response_ms · next try in \d+s · attempt 1$/);
+    client.send({ jsonrpc: "2.0", method: "session/cancel", params: {} });
+    let ended: any = null;
+    while (ended === null) {
+      const message = await client.readLine(20000) as any;
+      if (message.id === promptId) ended = message;
+    }
+    expect(ended.result.stopReason).toBe("cancelled");
+    expect(client.stderr).toBe("");
+  } finally { await client.close(); fixture.close(); }
 }, 40000);
 
 test("configured provider ACP preserves reasoning between prompts", async () => {
@@ -1303,15 +1401,19 @@ test("ACP shell output after a yielded call keeps the run card completed", async
     return configuredCompletion(body.model, "done");
   });
   const gate = join(fixture.workspace, "release.fifo");
-  execFileSync("mkfifo", [gate]);
+  let gateCreated = false;
   let released = false;
+  let releaseProc: ChildProcess | undefined;
   const release = () => {
     if (released) return;
     released = true;
-    nodeSpawn("/bin/sh", ["-c", "printf go > \"$1\"", "sh", gate], { stdio: "ignore" });
+    releaseProc = nodeSpawn("/bin/sh", ["-c", "printf go > \"$1\"", "sh", gate], { stdio: "ignore" });
   };
   let client: AcpClient | undefined;
+  let testFailed = false;
   try {
+    execFileSync("mkfifo", [gate]);
+    gateCreated = true;
     client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
     await client.request("initialize", { protocolVersion: 1 }, 1);
     const created = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }, 2) as any;
@@ -1332,10 +1434,28 @@ test("ACP shell output after a yielded call keeps the run card completed", async
     expect(collected).toBeDefined();
     expect(JSON.stringify(collected.content)).toContain("LATE_STDOUT");
     expect(client.stderr).toBe("");
+  } catch (error) {
+    testFailed = true;
+    throw error;
   } finally {
-    release();
-    await client?.close();
-    fixture.close();
+    const wasReleased = released;
+    released = true;
+    try {
+      if (gateCreated && !wasReleased) {
+        try {
+          closeSync(openSync(gate, constants.O_WRONLY | constants.O_NONBLOCK));
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code !== "ENXIO" && code !== "ENOENT" && !testFailed) throw error;
+        }
+      }
+      if (releaseProc && releaseProc.exitCode === null && releaseProc.signalCode === null) {
+        releaseProc.kill();
+      }
+    } finally {
+      await client?.close();
+      fixture.close();
+    }
   }
 }, 45000);
 
@@ -1794,6 +1914,74 @@ async function runPromptBlocks(
   return { promptResult, messages };
 }
 
+// A reply with no text that stops for `other`: fx asks once more, then fails.
+function noticeEmptyReply() {
+  return fakeGatewaySse([{ type: "finish", finishReason: { unified: "other", raw: "UNEXPECTED_TOOL_CALL" } }]);
+}
+
+// A stream that ends after some text, without a finish: fx restarts the answer.
+function noticePartialReply(text: string) {
+  return new Response(`data: ${JSON.stringify({ type: "text-delta", id: "partial", delta: text })}\n\n`, {
+    headers: { "content-type": "text/event-stream" },
+  });
+}
+
+async function startNoticeSession(client: AcpClient, cwd: string, clientCapabilities: Record<string, unknown>) {
+  const init = await client.request("initialize", { protocolVersion: 1, clientCapabilities }, 1) as any;
+  expect(init.error).toBeUndefined();
+  const created = await client.request("session/new", { cwd, mcpServers: [] }, 2) as any;
+  expect(created.error).toBeUndefined();
+  await client.readLine();
+  await client.request("session/set_mode", { modeId: "auto" }, 3);
+}
+
+// One prompt's agent messages and notices, in the order they came.
+function noticeUpdates(messages: any[]) {
+  const updates = messages.map((message) => message.params?.update).filter(Boolean);
+  return {
+    messages: updates
+      .filter((update) => update.sessionUpdate === "agent_message_chunk")
+      .map((update) => ({ text: update.content?.text as string, messageId: update.messageId as string })),
+    notices: updates
+      .filter((update) => update.sessionUpdate === "notice")
+      .map((update) => ({ severity: update.severity, title: update.title })),
+  };
+}
+
+async function noticeTurn(client: AcpClient, text: string) {
+  const { promptResult, messages } = await runPrompt(client, text, TIMEOUT);
+  expect(promptResult.error).toBeUndefined();
+  return { stopReason: promptResult.result.stopReason as string, ...noticeUpdates(messages) };
+}
+
+// A prompt that ends on an error answers with a JSON-RPC error, not a stop
+// reason, so what the client got before it is the only reason the turn ended.
+async function noticeFailedTurn(client: AcpClient, text: string) {
+  const { promptResult, messages } = await runPrompt(client, text, TIMEOUT);
+  expect(promptResult.result).toBeUndefined();
+  return { error: promptResult.error as { code: number; message: string }, ...noticeUpdates(messages) };
+}
+
+// An invalid_request_error event is not retryable, so the turn ends on it.
+function noticeProviderErrorReply(message: string) {
+  return fakeGatewaySse([
+    { type: "error", error: { code: "invalid_request_error", message } },
+    { type: "finish", finishReason: { unified: "error" } },
+  ]);
+}
+
+// Han script against an English prompt: fx asks once more, then fails.
+function noticeWrongLanguageReply() {
+  return fakeGatewaySse([
+    { type: "text-delta", id: "wrong-language", delta: "我会先检查锁文件和依赖清单。" },
+    { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+  ]);
+}
+
+const PROVIDER_ERROR_TEXT = "invalid_request_error: ACP_TURN_ENDING_PROVIDER_ERROR";
+const LANGUAGE_FAILURE_TEXT =
+  "The model answered in a different language.\n└ Retry, or name the language in your message.";
+
 async function runMcpToolPrompt(
   client: AcpClient,
   gateway: ReturnType<typeof startFakeGateway>,
@@ -2225,6 +2413,385 @@ describe("acp: model-independent", () => {
         expect(client.stderr).toBe("");
       } finally {
         releaseCredits();
+        await client?.close();
+        client = undefined;
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP answers initialize, session/list, and requests it rejects before the model catalog arrives, and session/new waits for it",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-catalog-late-");
+      const tracePath = join(root.root, "trace.log");
+      const trace = () => existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+      let releaseCatalog = () => {};
+      const catalogReleased = new Promise<void>((resolve) => { releaseCatalog = resolve; });
+      const gateway = startDynamicFakeGateway(_raw => finalText("ACP_LATE_CATALOG_OK"), {
+        models: () => catalogReleased.then(() => [{
+          id: FAKE_GATEWAY_MODEL,
+          type: "language",
+          tags: ["tool-use"],
+          context_window: 128_000,
+          reasoning_options: [{ type: "effort", values: ["low", "high"] }],
+        }]),
+      });
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway" },
+        });
+        // The catalog is held, so a reply that waits for it times out here.
+        await client.request("initialize", { protocolVersion: 1 }, 1, 1_000);
+        await waitForCondition("the catalog request", () => gateway.modelRequests.length === 1);
+        const listed = await client.request("session/list", { cwd: root.workspace }, 2, 1_000) as any;
+        expect(listed.error).toBeUndefined();
+        // Requests whose checks reject them never wait for the catalog.
+        const badNew = await client.request("session/new", { mcpServers: [], systemPromptMode: "append" }, 4, 1_000) as any;
+        expect(badNew.error.message).toBe("systemPromptMode requires systemPrompt");
+        const badLoad = await client.request("session/load", { sessionId: "missing-session", cwd: root.workspace, mcpServers: [] }, 5, 1_000) as any;
+        expect(badLoad.error).toBeDefined();
+        expect(trace()).not.toContain("model catalog first load wait started");
+
+        let repliedAt = 0;
+        const created = (client.request("session/new", { mcpServers: [] }, 3) as Promise<any>)
+          .then((reply) => { repliedAt = Date.now(); return reply; });
+        await waitForCondition("session/new to wait for the catalog", () => trace().includes("model catalog first load wait started"));
+        const releasedAt = Date.now();
+        releaseCatalog();
+        const reply = await created;
+        expect(repliedAt).toBeGreaterThanOrEqual(releasedAt);
+        // The reply lists what the catalog says of the model.
+        const effort = reply.result.configOptions.find((option: any) => option.id === "effort");
+        expect(effort.options.map((option: any) => option.value)).toEqual(["auto", "low", "high"]);
+        // The start fetched the catalog once.
+        expect(gateway.modelRequests.length).toBe(1);
+        expect(client.stderr).toBe("");
+      } finally {
+        releaseCatalog();
+        await client?.close();
+        client = undefined;
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP exits at once on EOF while the model catalog's first load still runs",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-catalog-eof-");
+      // The catalog never answers.
+      const gateway = startDynamicFakeGateway(_raw => finalText("ACP_CATALOG_EOF_OK"), {
+        models: () => new Promise<never>(() => {}),
+      });
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await client.request("initialize", { protocolVersion: 1 }, 1, 1_000);
+        await waitForCondition("the catalog request", () => gateway.modelRequests.length === 1);
+        const closedAt = Date.now();
+        client.endStdin();
+        expect(await client.waitForExit(8_000)).toBe(0);
+        expect(Date.now() - closedAt).toBeLessThan(1_000);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        client = undefined;
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP session/new takes the Token Pass marks of a catalog that arrives after initialize, without waiting for the credits check",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-catalog-marks-late-");
+      const tracePath = join(root.root, "trace.log");
+      const trace = () => existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+      let releaseCatalog = () => {};
+      const catalogReleased = new Promise<void>((resolve) => { releaseCatalog = resolve; });
+      let releaseCredits = () => {};
+      const creditsReleased = new Promise<void>((resolve) => { releaseCredits = resolve; });
+      const gateway = startDynamicFakeGateway(_raw => finalText("ACP_LATE_MARKS_OK"), {
+        models: () => catalogReleased.then(() => tokenPassCatalog(true)),
+        usage: (url) => url.pathname === "/coding-agent/v1/credits"
+          ? creditsReleased.then(() => Response.json({ balance: "5.00", token_pass: { remaining: "79.92906" } }))
+          : null,
+      });
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_MODEL: undefined, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "token_pass,gateway" },
+        });
+        await client.request("initialize", { protocolVersion: 1 }, 1, 1_000);
+        const created = client.request("session/new", { mcpServers: [] }, 2) as Promise<any>;
+        await waitForCondition("session/new to wait for the catalog", () => trace().includes("model catalog first load wait started"));
+        const releasedAt = Date.now();
+        releaseCatalog();
+        const model = (await created).result.configOptions.find((option: any) => option.id === "model");
+        // The marks answer for the team, so the credits check, still held,
+        // holds nothing; waiting for it first would take 2 s.
+        expect(Date.now() - releasedAt).toBeLessThan(1_000);
+        expect(model.currentValue).toBe("deepseek/deepseek-v4.1-flash");
+        expect(trace()).toContain("check answered answer=has_pass source=catalog");
+        expect(trace()).not.toContain("check wait");
+        expect(client.stderr).toBe("");
+      } finally {
+        releaseCatalog();
+        releaseCredits();
+        await client?.close();
+        client = undefined;
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP checks --effort against the model catalog, which arrives after initialize starts",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-catalog-effort-flag-");
+      const tracePath = join(root.root, "trace.log");
+      const trace = () => existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+      let releaseCatalog = () => {};
+      const catalogReleased = new Promise<void>((resolve) => { releaseCatalog = resolve; });
+      const gateway = startDynamicFakeGateway(_raw => finalText("ACP_EFFORT_FLAG_OK"), {
+        models: () => catalogReleased.then(() => [{
+          id: FAKE_GATEWAY_MODEL,
+          type: "language",
+          tags: ["tool-use"],
+          reasoning_options: [{ type: "effort", values: ["low", "high"] }],
+        }]),
+      });
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway" },
+          args: ["acp", "--effort", "xhigh"],
+        });
+        const replied = client.request("initialize", { protocolVersion: 1 }, 1) as Promise<any>;
+        // The effort is checked against the model, so `initialize` waits for
+        // the catalog's first load.
+        await waitForCondition("--effort to wait for the catalog", () => trace().includes("model catalog first load wait started"));
+        releaseCatalog();
+        const reply = await replied;
+        expect(reply.error.message).toBe(`Reasoning effort "xhigh" is not available for model "${FAKE_GATEWAY_MODEL}" (available: low, high)`);
+        expect(gateway.modelRequests.length).toBe(1);
+        expect(client.stderr).toBe("");
+      } finally {
+        releaseCatalog();
+        await client?.close();
+        client = undefined;
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP checks --effort, --fast and ultrafast_mode against the Token Pass model the catalog starts the team on",
+    async () => {
+      // The start model takes low and high effort and fast mode; the Token
+      // Pass model takes low and medium effort and no fast mode. The credits
+      // check never answers, so the catalog's marks choose the model.
+      let releaseCredits = () => {};
+      const creditsReleased = new Promise<void>((resolve) => { releaseCredits = resolve; });
+      const gateway = startDynamicFakeGateway(_raw => finalText("ACP_TOKEN_PASS_CHECKS_OK"), {
+        models: [
+          {
+            id: "spacexai/grok-4.7",
+            type: "language",
+            tags: ["tool-use"],
+            pricing: { fast: { input: "0.1", output: "0.2" } },
+            reasoning_options: [{ type: "effort", values: ["low", "high"] }],
+          },
+          {
+            id: "deepseek/deepseek-v4.1-flash",
+            type: "language",
+            tags: ["tool-use"],
+            token_pass: true,
+            reasoning_options: [{ type: "effort", values: ["low", "medium"] }],
+          },
+        ],
+        usage: (url) => url.pathname === "/coding-agent/v1/credits"
+          ? creditsReleased.then(() => Response.json({ balance: "5.00", token_pass: { remaining: "79.92906" } }))
+          : null,
+      });
+      const cases: Array<{ args: string[]; settings?: object; error?: string; effort?: string }> = [
+        { args: ["acp", "--effort", "medium"], effort: "medium" },
+        { args: ["acp", "--effort", "high"], error: 'Reasoning effort "high" is not available for model "deepseek/deepseek-v4.1-flash" (available: low, medium)' },
+        { args: ["acp", "--fast"], error: 'Fast mode is not available for model "deepseek/deepseek-v4.1-flash"' },
+        // Token Pass turns ultrafast mode off, so the setting doesn't fail
+        // `initialize` on the start model.
+        { args: ["acp"], settings: { ultrafast_mode: true } },
+      ];
+      const roots: string[] = [];
+      // Every case runs before the check, so a failure shows all of them.
+      const outcomes: Array<Record<string, unknown>> = [];
+      try {
+        for (const testCase of cases) {
+          const root = createIsolatedRoot("fx-acp-token-pass-checks-");
+          roots.push(root.root);
+          if (testCase.settings) writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify(testCase.settings), { mode: 0o600 });
+          client = await AcpClient.create({
+            cwd: root.workspace,
+            env: { ...fakeGatewayEnv(root, gateway), FX_MODEL: undefined },
+            args: testCase.args,
+          });
+          const initialized = await client.request("initialize", { protocolVersion: 1 }, 1) as any;
+          const outcome: Record<string, unknown> = { args: testCase.args.join(" "), settings: testCase.settings ?? null };
+          if (initialized.error) {
+            outcome.error = initialized.error.message;
+          } else {
+            const created = await client.request("session/new", { mcpServers: [] }, 2) as any;
+            const option = (id: string) => created.result.configOptions.find((value: any) => value.id === id);
+            outcome.model = option("model").currentValue;
+            if (testCase.effort) outcome.effort = option("effort").currentValue;
+          }
+          outcome.stderr = client.stderr;
+          outcomes.push(outcome);
+          await client.close();
+          client = undefined;
+        }
+        expect(outcomes).toEqual(cases.map((testCase) => ({
+          args: testCase.args.join(" "),
+          settings: testCase.settings ?? null,
+          ...(testCase.error
+            ? { error: testCase.error }
+            : { model: "deepseek/deepseek-v4.1-flash", ...(testCase.effort ? { effort: testCase.effort } : {}) }),
+          stderr: "",
+        })));
+      } finally {
+        releaseCredits();
+        await client?.close();
+        client = undefined;
+        gateway.stop();
+        for (const root of roots) rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP session/new after opening another provider's saved chat takes AI Gateway's catalog and its Token Pass marks",
+    async () => {
+      const fixture = createConfiguredProviderFixture();
+      let releaseCatalog = () => {};
+      const catalogReleased = new Promise<void>((resolve) => { releaseCatalog = resolve; });
+      let releaseCredits = () => {};
+      const creditsReleased = new Promise<void>((resolve) => { releaseCredits = resolve; });
+      const gateway = startDynamicFakeGateway(_raw => finalText("ACP_GATEWAY_AFTER_SAVED_CHAT_OK"), {
+        models: () => catalogReleased.then(() => tokenPassCatalog(true)),
+        usage: (url) => url.pathname === "/coding-agent/v1/credits"
+          ? creditsReleased.then(() => Response.json({ balance: "5.00", token_pass: { remaining: "79.92906" } }))
+          : null,
+      });
+      const env = {
+        ...fixture.env,
+        AI_GATEWAY_API_KEY: "fake-acp-file-key",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      };
+      try {
+        // A chat saved on the configured provider.
+        client = await AcpClient.create({ cwd: fixture.workspace, env });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        const saved = await client.request("session/new", { mcpServers: [] }, 2) as any;
+        const sessionId = saved.result.sessionId as string;
+        sendPrompt(client, 3, "Save this chat.");
+        expect((await readResponse(client, 3)).result.stopReason).toBe("end_turn");
+        await client.close();
+        client = undefined;
+
+        // fx now starts on AI Gateway, whose catalog is held, and the client
+        // opens the saved chat first.
+        fixture.settings.provider = "gateway";
+        fixture.save();
+        client = await AcpClient.create({ cwd: fixture.workspace, env });
+        await client.request("initialize", { protocolVersion: 1 }, 1, 1_000);
+        const loaded = await client.request("session/load", { sessionId, cwd: fixture.workspace, mcpServers: [] }, 2) as any;
+        expect(loaded.error).toBeUndefined();
+        releaseCatalog();
+        const sentAt = Date.now();
+        const created = await client.request("session/new", { mcpServers: [] }, 3) as any;
+        const model = created.result.configOptions.find((option: any) => option.id === "model");
+        // AI Gateway's catalog answers for the team, so the credits check,
+        // still held, holds nothing; waiting for it would take 2 s.
+        expect(Date.now() - sentAt).toBeLessThan(1_000);
+        expect(model.currentValue).toBe("deepseek/deepseek-v4.1-flash");
+        expect(client.stderr).toBe("");
+      } finally {
+        releaseCatalog();
+        releaseCredits();
+        await client?.close();
+        client = undefined;
+        gateway.stop();
+        fixture.close();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP session/load and session/resume of a saved chat wait for the catalog's first load",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-catalog-saved-chat-wait-");
+      const tracePath = join(root.root, "trace.log");
+      const trace = () => existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+      let held = false;
+      let releaseCatalog = () => {};
+      let catalogRequests = 0;
+      const catalog = [{
+        id: FAKE_GATEWAY_MODEL,
+        type: "language",
+        tags: ["tool-use"],
+        reasoning_options: [{ type: "effort", values: ["low", "high"] }],
+      }];
+      const gateway = startDynamicFakeGateway(_raw => finalText("ACP_SAVED_CHAT_WAIT_OK"), {
+        models: () => {
+          catalogRequests += 1;
+          if (!held) return catalog;
+          return new Promise<void>((resolve) => { releaseCatalog = resolve; }).then(() => catalog);
+        },
+      });
+      const env = { ...fakeGatewayEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway" };
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        const saved = await client.request("session/new", { mcpServers: [] }, 2) as any;
+        const sessionId = saved.result.sessionId as string;
+        sendPrompt(client, 3, "Save this chat.");
+        expect((await readResponse(client, 3)).result.stopReason).toBe("end_turn");
+        await client.close();
+        client = undefined;
+
+        for (const method of ["session/load", "session/resume"]) {
+          held = true;
+          catalogRequests = 0;
+          rmSync(tracePath, { force: true });
+          client = await AcpClient.create({ cwd: root.workspace, env });
+          await client.request("initialize", { protocolVersion: 1 }, 1, 1_000);
+          const opened = client.request(method, { sessionId, cwd: root.workspace, mcpServers: [] }, 2) as Promise<any>;
+          await waitForCondition(`${method} to wait for the catalog`, () => trace().includes("model catalog first load wait started"));
+          releaseCatalog();
+          const reply = await opened;
+          const effort = reply.result.configOptions.find((option: any) => option.id === "effort");
+          expect([method, effort.options.map((option: any) => option.value)]).toEqual([method, ["auto", "low", "high"]]);
+          expect([method, catalogRequests]).toEqual([method, 1]);
+          expect(client.stderr).toBe("");
+          await client.close();
+          client = undefined;
+        }
+      } finally {
+        releaseCatalog();
         await client?.close();
         client = undefined;
         gateway.stop();
@@ -2923,8 +3490,6 @@ describe("acp: model-independent", () => {
     async () => {
       const root = createIsolatedRoot("fx-acp-read-file-fifo-");
       const fifoPath = join(root.workspace, "search-pipe");
-      const fifo = Bun.spawnSync(["mkfifo", fifoPath]);
-      expect(fifo.exitCode).toBe(0);
       const gateway = startFakeGateway([
         fakeGatewayToolCall("fifo_read_1", "read_file", {
           path: "search-pipe",
@@ -2932,6 +3497,8 @@ describe("acp: model-independent", () => {
         finalText("FIFO rejection handled."),
       ]);
       try {
+        const fifo = Bun.spawnSync(["mkfifo", fifoPath]);
+        expect(fifo.exitCode).toBe(0);
         client = await AcpClient.create({
           cwd: root.workspace,
           env: fakeGatewayEnv(root, gateway),
@@ -3308,6 +3875,64 @@ describe("acp: model-independent", () => {
         expect(loaded.error).toBeUndefined();
         expect(loaded.result.configOptions.find((option: any) => option.id === "effort").currentValue)
           .toBe("high");
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP effort change on GPT-6 keeps the session's first effort and sends the change as an update",
+    async () => {
+      // GPT-6 drops its whole prompt cache when the request's own effort
+      // changes (D106).
+      const model = "openai/gpt-6.1-sol";
+      const root = createIsolatedRoot("fx-acp-effort-update-");
+      const gateway = startFakeGateway(
+        [finalText("FIRST_DONE"), finalText("SECOND_DONE")],
+        {
+          models: [{
+            id: model,
+            type: "language",
+            tags: ["tool-use", "reasoning"],
+            context_window: 400_000,
+            reasoning_options: [{ type: "effort", values: ["low", "medium", "high", "xhigh"] }],
+          }],
+        },
+      );
+      let client: AcpClient | undefined;
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_MODEL: model },
+        });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        const created = await client.request("session/new", { mcpServers: [] }, 2) as any;
+        await client.readLine(); // consume session/update notification
+        await client.request("session/set_mode", { modeId: "auto" }, 3);
+        const sessionId = created.result.sessionId as string;
+
+        const low = await client.request("session/set_config_option", { sessionId, configId: "effort", value: "low" }, 4) as any;
+        expect(low.error).toBeUndefined();
+        const first = await runPrompt(client, "Say FIRST_DONE.", TIMEOUT);
+        expect(first.promptResult.result.stopReason).toBe("end_turn");
+        const high = await client.request("session/set_config_option", { sessionId, configId: "effort", value: "high" }, 5) as any;
+        expect(high.error).toBeUndefined();
+        const second = await runPrompt(client, "Say SECOND_DONE.", TIMEOUT);
+        expect(second.promptResult.result.stopReason).toBe("end_turn");
+
+        const bodies = gateway.requests.map((request) => JSON.parse(request.body) as { prompt: unknown[]; reasoning?: string });
+        expect(bodies).toHaveLength(2);
+        expect(bodies.map((body) => body.reasoning)).toEqual(["low", "low"]);
+        expect(bodies[1]!.prompt.slice(0, bodies[0]!.prompt.length)).toEqual(bodies[0]!.prompt);
+        const updates = bodies[1]!.prompt.filter((message) => JSON.stringify(message).includes("reasoningEffortUpdate"));
+        expect(updates).toEqual([{ role: "system", content: "", providerOptions: { openai: { reasoningEffortUpdate: "high" } } }]);
+        const at = bodies[1]!.prompt.indexOf(updates[0]);
+        expect(JSON.stringify(bodies[1]!.prompt[at + 1])).toContain("Say SECOND_DONE.");
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
@@ -4252,6 +4877,791 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "a failing hook reaches an editor that shows notices as an ACP v1 warning notice naming the hook",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-hook-notices-");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
+      mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+      writeFileSync(
+        join(root.workspace, ".fx", "hooks.json"),
+        JSON.stringify({
+          hooks: {
+            PostToolUse: [
+              {
+                matcher: "shell",
+                hooks: [{ type: "command", command: "echo 'hook broke' >&2; exit 1", id: "fail-open" }],
+              },
+            ],
+          },
+        }),
+      );
+      await trustProjectHooks(root);
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("call_hook_shell", "shell", { command: "echo hi" }),
+        finalText("hook notice complete"),
+      ]);
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway) },
+          args: ["acp"],
+        });
+        await client.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } }, 1);
+        const created = (await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2)) as any;
+        expect(created.error).toBeUndefined();
+        await client.readLine();
+        await client.request("session/set_mode", { modeId: "auto" }, 3);
+        const prompt = await runPrompt(client, "Run a shell command.", TIMEOUT);
+        expect(prompt.promptResult.result.stopReason).toBe("end_turn");
+        const updates = prompt.messages.map((message) => message.params?.update).filter(Boolean);
+        const failure = updates
+          .filter((update) => update.sessionUpdate === "notice")
+          .find((notice) => String(notice.title).includes("fail-open"));
+        expect(failure?.severity).toBe("warning");
+        expect(failure?.title).toContain("exited with code 1");
+        // The notice is a Session Notice, not agent text.
+        const texts = updates
+          .filter((update) => update.sessionUpdate === "agent_message_chunk")
+          .map((update) => update.content?.text ?? "");
+        expect(texts.join("")).not.toContain("fail-open");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "an ACP session tells the client once that hooks wait for trust, as a notice",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-hook-waiting-");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
+      mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+      writeFileSync(
+        join(root.workspace, ".fx", "hooks.json"),
+        JSON.stringify({
+          hooks: { PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", command: "exit 2", id: "guard" }] }] },
+        }),
+      );
+      const gateway = startFakeGateway([finalText("first answer"), finalText("second answer")]);
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway) },
+          args: ["acp"],
+        });
+        await client.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } }, 1);
+        const created = (await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2)) as any;
+        expect(created.error).toBeUndefined();
+        await client.readLine();
+        const noticeTitles = (prompt: any) =>
+          prompt.messages
+            .map((message: any) => message.params?.update)
+            .filter((update: any) => update?.sessionUpdate === "notice")
+            .map((update: any) => update.title);
+
+        const first = await runPrompt(client, "Say hello.", TIMEOUT);
+        expect(first.promptResult.result.stopReason).toBe("end_turn");
+        expect(noticeTitles(first)).toEqual([
+          "1 hook waits for trust and does not run. Run fx hook list to review it.",
+        ]);
+
+        const second = await runPrompt(client, "Say hello again.", TIMEOUT);
+        expect(second.promptResult.result.stopReason).toBe("end_turn");
+        expect(noticeTitles(second)).toEqual([]);
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "a PreToolUse hook denies a shell call in an ACP session",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-hook-deny-");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
+      mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+      const marker = join(root.workspace, "acp-marker");
+      const hookRan = join(root.workspace, "acp-hook-ran");
+      writeFileSync(
+        join(root.workspace, ".fx", "hooks.json"),
+        JSON.stringify({
+          hooks: {
+            PreToolUse: [
+              {
+                matcher: "shell",
+                hooks: [{ type: "command", command: `touch '${hookRan}'; echo 'no shell over acp' >&2; exit 2` }],
+              },
+            ],
+          },
+        }),
+      );
+      await trustProjectHooks(root);
+      // full-access: no permission prompt or review, so only the hook can stop the call.
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("call_acp_deny", "shell", { command: `touch '${marker}'` }),
+        finalText("the shell call was refused"),
+      ]);
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" },
+          args: ["acp"],
+        });
+        await client.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } }, 1);
+        const created = (await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2)) as any;
+        expect(created.error).toBeUndefined();
+        await client.readLine();
+        await client.request("session/set_mode", { modeId: "full-access" }, 3);
+        const prompt = await runPrompt(client, "Create the marker with the shell tool.", TIMEOUT);
+        expect(prompt.promptResult.result.stopReason).toBe("end_turn");
+        expect(existsSync(hookRan)).toBe(true);
+        expect(existsSync(marker)).toBe(false);
+        const updates = prompt.messages.map((message) => message.params?.update).filter(Boolean);
+        const toolUpdates = updates.filter((update) => update.sessionUpdate === "tool_call_update" && update.toolCallId === "call_acp_deny");
+        expect(toolUpdates.at(-1)?.status).toBe("failed");
+        const notice = updates.find((update) => update.sessionUpdate === "notice" && String(update.title).includes("blocked shell: no shell over acp"));
+        expect(notice?.severity).toBe("warning");
+        expect(gateway.requests).toHaveLength(2);
+        expect(gateway.requests[1]!.body).toContain("no shell over acp");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "an untrusted project PreToolUse hook does not run in an ACP session",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-hook-untrusted-");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
+      mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+      const marker = join(root.workspace, "acp-untrusted-marker");
+      const hookRan = join(root.workspace, "acp-untrusted-hook-ran");
+      writeFileSync(
+        join(root.workspace, ".fx", "hooks.json"),
+        JSON.stringify({
+          hooks: {
+            PreToolUse: [
+              {
+                matcher: "shell",
+                hooks: [{ type: "command", command: `touch '${hookRan}'; echo 'no shell over acp' >&2; exit 2` }],
+              },
+            ],
+          },
+        }),
+      );
+      // No trust step: the hook waits, so it does not run and the shell call goes ahead.
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("call_acp_untrusted", "shell", { command: `touch '${marker}'` }),
+        finalText("the shell call ran"),
+      ]);
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" },
+          args: ["acp"],
+        });
+        await client.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } }, 1);
+        const created = (await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2)) as any;
+        expect(created.error).toBeUndefined();
+        await client.readLine();
+        await client.request("session/set_mode", { modeId: "full-access" }, 3);
+        const prompt = await runPrompt(client, "Create the marker with the shell tool.", TIMEOUT);
+        expect(prompt.promptResult.result.stopReason).toBe("end_turn");
+        expect(existsSync(hookRan)).toBe(false);
+        expect(existsSync(marker)).toBe(true);
+        const updates = prompt.messages.map((message) => message.params?.update).filter(Boolean);
+        const toolUpdates = updates.filter(
+          (update) => update.sessionUpdate === "tool_call_update" && update.toolCallId === "call_acp_untrusted",
+        );
+        expect(toolUpdates.at(-1)?.status).toBe("completed");
+        expect(gateway.requests).toHaveLength(2);
+        expect(gateway.requests[1]!.body).not.toContain("no shell over acp");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "a UserPromptSubmit hook can block a prompt in an ACP session",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-hook-block-");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
+      mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+      writeFileSync(
+        join(root.workspace, ".fx", "hooks.json"),
+        JSON.stringify({
+          hooks: {
+            UserPromptSubmit: [{ hooks: [{ type: "command", command: "echo 'blocked over acp' >&2; exit 2" }] }],
+          },
+        }),
+      );
+      await trustProjectHooks(root);
+      const gateway = startFakeGateway([finalText("never sent")]);
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" },
+          args: ["acp"],
+        });
+        await client.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } }, 1);
+        const created = (await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2)) as any;
+        expect(created.error).toBeUndefined();
+        await client.readLine();
+        const prompt = await runPrompt(client, "Say hello.", TIMEOUT);
+        expect(gateway.requests).toHaveLength(0);
+        const updates = prompt.messages.map((message) => message.params?.update).filter(Boolean);
+        const notice = updates.find((update) => update.sessionUpdate === "notice" && update.title === "A hook blocked this prompt: blocked over acp");
+        expect(notice?.severity).toBe("warning");
+        // The blocked turn answers as a refused prompt, not as a JSON-RPC error.
+        expect(prompt.promptResult.error).toBeUndefined();
+        expect(prompt.promptResult.result).toEqual({ stopReason: "refused", usage: {} });
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "a SessionStart hook adds context once in an ACP session",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-hook-start-");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
+      mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+      const countFile = join(root.workspace, "acp-start-count");
+      const output = JSON.stringify({
+        hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: "ACP-START-5" },
+      });
+      writeFileSync(
+        join(root.workspace, ".fx", "hooks.json"),
+        JSON.stringify({
+          hooks: {
+            SessionStart: [{ hooks: [{ type: "command", command: `echo start >> '${countFile}'; printf '%s' '${output}'` }] }],
+          },
+        }),
+      );
+      await trustProjectHooks(root);
+      const gateway = startFakeGateway([finalText("first reply"), finalText("second reply")]);
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" },
+          args: ["acp"],
+        });
+        await client.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } }, 1);
+        const created = (await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2)) as any;
+        expect(created.error).toBeUndefined();
+        await client.readLine();
+        const first = await runPrompt(client, "First prompt.", TIMEOUT);
+        expect(first.promptResult.result.stopReason).toBe("end_turn");
+        const second = await runPrompt(client, "Second prompt.", TIMEOUT);
+        expect(second.promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(2);
+        for (const request of gateway.requests) expect(request.body).toContain("ACP-START-5");
+        expect(readFileSync(countFile, "utf8").split("\n").filter((line) => line.length > 0)).toHaveLength(1);
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "a ConfigChange hook refuses a mode change over ACP",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-hook-config-");
+      const settingsPath = join(root.home, ".fx", "settings.json");
+      writeFileSync(settingsPath, JSON.stringify({ experimental: { hooks: true }, permission_mode: "ask" }));
+      mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+      writeFileSync(
+        join(root.workspace, ".fx", "hooks.json"),
+        JSON.stringify({
+          hooks: { ConfigChange: [{ hooks: [{ type: "command", command: "echo 'mode stays' >&2; exit 2" }] }] },
+        }),
+      );
+      await trustProjectHooks(root);
+      const gateway = startFakeGateway([finalText("unused")]);
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" },
+          args: ["acp"],
+        });
+        await client.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } }, 1);
+        const created = (await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2)) as any;
+        expect(created.error).toBeUndefined();
+        await client.readLine();
+        expect(created.result.modes.currentModeId).toBe("ask");
+        // The hook refuses the change; the answer is an invalid-params error with the hook's reason.
+        const refused = (await client.request("session/set_mode", { modeId: "auto" }, 3)) as any;
+        expect(refused.result).toBeUndefined();
+        expect(refused.error).toMatchObject({ code: -32602, message: "A hook refused this setting change: mode stays" });
+        // The mode stays: a new session reads the old mode, and the profile still holds it.
+        const after = (await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 4)) as any;
+        await client.readLine();
+        expect(after.result.modes.currentModeId).toBe("ask");
+        expect(JSON.parse(readFileSync(settingsPath, "utf8")).permission_mode).toBe("ask");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  // A fake model that offers Fast (a toggle), Ultrafast (an OpenAI service tier), and two effort levels, so a change reaches its hooks.
+  function changeModels() {
+    return {
+      models: [
+        {
+          id: FAKE_GATEWAY_MODEL,
+          type: "language",
+          owned_by: "openai",
+          tags: ["tool-use"],
+          fast_options: [{ type: "toggle" }],
+          reasoning_options: [{ type: "effort", values: ["low", "high"] }],
+          pricing: {
+            input: "0.000001",
+            output: "0.000002",
+            service_tiers: { ultrafast: { input: "0.1", output: "0.2" } },
+          },
+        },
+      ],
+    };
+  }
+
+  // A trusted ConfigChange hook that copies the fields it receives to `inputFile`, then runs `answer`.
+  function writeConfigChangeHooks(root: { home: string; workspace: string }, inputFile: string, answer: string) {
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
+    mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+    writeFileSync(
+      join(root.workspace, ".fx", "hooks.json"),
+      JSON.stringify({
+        hooks: { ConfigChange: [{ hooks: [{ type: "command", command: `cat > '${inputFile}'; ${answer}` }] }] },
+      }),
+    );
+  }
+
+  // The effort option's current label, from a `configOptions` list.
+  function effortValue(options: any[]): string {
+    return options.find((o) => o.id === "effort").currentValue;
+  }
+
+  test(
+    "a ConfigChange hook refuses fast mode over ACP, and the session keeps it off",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-hook-fast-");
+      const hookInput = join(root.workspace, "fast-config-change.json");
+      writeConfigChangeHooks(root, hookInput, "echo 'fast stays off' >&2; exit 2");
+      await trustProjectHooks(root);
+      const gateway = startFakeGateway([finalText("unused")], changeModels());
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" },
+          args: ["acp"],
+        });
+        await client.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } }, 1);
+        const created = (await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2)) as any;
+        expect(created.error).toBeUndefined();
+        // The hook refuses: an invalid-params error with its reason, and the change does not apply.
+        const refused = (await client.request("session/set_config_option", { configId: "fast", value: "true" }, 3)) as any;
+        expect(refused.result).toBeUndefined();
+        expect(refused.error).toMatchObject({ code: -32602, message: "A hook refused this setting change: fast stays off" });
+        // The hook received the fields the TUI sends for /fast.
+        expect(JSON.parse(readFileSync(hookInput, "utf8"))).toMatchObject({
+          source: "settings",
+          key: "fast_mode",
+          old_value: "off",
+          new_value: "on",
+        });
+        // Read the session's options back: fast mode is still off.
+        const read = (await client.request("session/set_config_option", { configId: "model", value: FAKE_GATEWAY_MODEL }, 4)) as any;
+        expect(read.error).toBeUndefined();
+        expect(read.result.configOptions.find((o: any) => o.id === "fast").currentValue).toBe("false");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "an allowing ConfigChange hook lets ACP turn fast mode on, with the TUI's fields",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-hook-fast-allow-");
+      const hookInput = join(root.workspace, "fast-config-change.json");
+      writeConfigChangeHooks(root, hookInput, "exit 0");
+      await trustProjectHooks(root);
+      const gateway = startFakeGateway([finalText("unused")], changeModels());
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" },
+          args: ["acp"],
+        });
+        await client.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } }, 1);
+        const created = (await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2)) as any;
+        expect(created.error).toBeUndefined();
+        const changed = (await client.request("session/set_config_option", { configId: "fast", value: "true" }, 3)) as any;
+        expect(changed.error).toBeUndefined();
+        expect(changed.result.configOptions.find((o: any) => o.id === "fast").currentValue).toBe("true");
+        expect(JSON.parse(readFileSync(hookInput, "utf8"))).toMatchObject({
+          source: "settings",
+          key: "fast_mode",
+          old_value: "off",
+          new_value: "on",
+        });
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "a ConfigChange hook refuses ultrafast mode over ACP, and the session keeps it off",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-hook-ultrafast-");
+      const hookInput = join(root.workspace, "ultrafast-config-change.json");
+      writeConfigChangeHooks(root, hookInput, "echo 'ultrafast stays off' >&2; exit 2");
+      await trustProjectHooks(root);
+      const gateway = startFakeGateway([finalText("unused")], changeModels());
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" },
+          args: ["acp"],
+        });
+        await client.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } }, 1);
+        const created = (await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2)) as any;
+        expect(created.error).toBeUndefined();
+        const refused = (await client.request("session/set_config_option", { configId: "ultrafast", value: "true" }, 3)) as any;
+        expect(refused.result).toBeUndefined();
+        expect(refused.error).toMatchObject({
+          code: -32602,
+          message: "A hook refused this setting change: ultrafast stays off",
+        });
+        expect(JSON.parse(readFileSync(hookInput, "utf8"))).toMatchObject({
+          source: "settings",
+          key: "ultrafast_mode",
+          old_value: "off",
+          new_value: "on",
+        });
+        const read = (await client.request("session/set_config_option", { configId: "model", value: FAKE_GATEWAY_MODEL }, 4)) as any;
+        expect(read.error).toBeUndefined();
+        expect(read.result.configOptions.find((o: any) => o.id === "ultrafast").currentValue).toBe("false");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "a ConfigChange hook refuses an effort change over ACP, and the session keeps its effort",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-hook-effort-");
+      const hookInput = join(root.workspace, "effort-config-change.json");
+      writeConfigChangeHooks(root, hookInput, "echo 'effort stays' >&2; exit 2");
+      await trustProjectHooks(root);
+      const gateway = startFakeGateway([finalText("unused")], changeModels());
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" },
+          args: ["acp"],
+        });
+        await client.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } }, 1);
+        const created = (await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2)) as any;
+        expect(created.error).toBeUndefined();
+        await client.readLine();
+        // A model request returns the options, so it shows the effort the session has now.
+        const initial = (await client.request("session/set_config_option", { configId: "model", value: FAKE_GATEWAY_MODEL }, 3)) as any;
+        expect(initial.error).toBeUndefined();
+        const before = effortValue(initial.result.configOptions);
+        expect(before).not.toBe("high");
+        // The hook refuses: an invalid-params error with its reason, and the effort does not change.
+        const refused = (await client.request("session/set_config_option", { configId: "effort", value: "high" }, 4)) as any;
+        expect(refused.result).toBeUndefined();
+        expect(refused.error).toMatchObject({ code: -32602, message: "A hook refused this setting change: effort stays" });
+        // The hook received the fields the TUI sends for /effort.
+        expect(JSON.parse(readFileSync(hookInput, "utf8"))).toMatchObject({
+          source: "effort",
+          key: "effort",
+          old_value: before,
+          new_value: "high",
+        });
+        const read = (await client.request("session/set_config_option", { configId: "model", value: FAKE_GATEWAY_MODEL }, 5)) as any;
+        expect(read.error).toBeUndefined();
+        expect(effortValue(read.result.configOptions)).toBe(before);
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "an allowing ConfigChange hook lets ACP change the effort, with the TUI's fields",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-hook-effort-allow-");
+      const hookInput = join(root.workspace, "effort-config-change.json");
+      writeConfigChangeHooks(root, hookInput, "exit 0");
+      await trustProjectHooks(root);
+      const gateway = startFakeGateway([finalText("unused")], changeModels());
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" },
+          args: ["acp"],
+        });
+        await client.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } }, 1);
+        const created = (await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2)) as any;
+        expect(created.error).toBeUndefined();
+        await client.readLine();
+        const initial = (await client.request("session/set_config_option", { configId: "model", value: FAKE_GATEWAY_MODEL }, 3)) as any;
+        expect(initial.error).toBeUndefined();
+        const before = effortValue(initial.result.configOptions);
+        const changed = (await client.request("session/set_config_option", { configId: "effort", value: "high" }, 4)) as any;
+        expect(changed.error).toBeUndefined();
+        expect(effortValue(changed.result.configOptions)).toBe("high");
+        expect(JSON.parse(readFileSync(hookInput, "utf8"))).toMatchObject({
+          source: "effort",
+          key: "effort",
+          old_value: before,
+          new_value: "high",
+        });
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "a cancel stops a running PreToolUse hook over ACP",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-hook-cancel-");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
+      mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+      const pidFile = join(root.workspace, "hook.pid");
+      const childPidFile = join(root.workspace, "child.pid");
+      const marker = join(root.workspace, "acp-cancel-marker");
+      // The hook starts a background child and waits for it. The cancel must end the hook and the child:
+      // the child is in the hook's process group, which fx kills (process.zig, the kill of -pid).
+      writeFileSync(
+        join(root.workspace, ".fx", "hooks.json"),
+        JSON.stringify({
+          hooks: {
+            PreToolUse: [
+              {
+                matcher: "shell",
+                hooks: [
+                  {
+                    type: "command",
+                    command: `sleep 30 & echo $! > '${childPidFile}'; echo $$ > '${pidFile}'; wait`,
+                    timeout: 60,
+                  },
+                ],
+              },
+            ],
+          },
+        }),
+      );
+      await trustProjectHooks(root);
+      // full-access: no permission prompt or review, so the running hook is the only thing the call waits on.
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("call_acp_cancel", "shell", { command: `touch '${marker}'` }),
+        finalText("never reached"),
+      ]);
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" },
+          args: ["acp"],
+        });
+        await client.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } }, 1);
+        const created = (await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2)) as any;
+        expect(created.error).toBeUndefined();
+        const sessionId = created.result.sessionId as string;
+        await client.readLine();
+        await client.request("session/set_mode", { modeId: "full-access" }, 3);
+
+        const promptId = 40;
+        sendPrompt(client, promptId, "Create the marker with the shell tool.");
+        // The hook writes its pid before it sleeps: wait for that file, not for a fixed time.
+        await waitForPath(pidFile, TIMEOUT);
+        const pid = Number(readFileSync(pidFile, "utf8").trim());
+        const childPid = Number(readFileSync(childPidFile, "utf8").trim());
+        expect(processAlive(pid)).toBe(true);
+        expect(processAlive(childPid)).toBe(true);
+
+        const cancelledAt = Date.now();
+        client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+        const response = await readResponse(client, promptId, TIMEOUT);
+        expect(Date.now() - cancelledAt).toBeLessThan(10_000);
+        expect(response.error).toBeUndefined();
+        expect(response.result.stopReason).toBe("cancelled");
+        // The hook process ends with the turn: poll for it, with a deadline.
+        await waitForCondition("the cancelled hook process to end", () => !processAlive(pid), 5_000);
+        await waitForCondition("the hook's background child to end", () => !processAlive(childPid), 5_000);
+        expect(existsSync(marker)).toBe(false);
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "a SIGTERM to fx acp ends a running PreToolUse hook and its process group",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-hook-signal-");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
+      mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+      const pidFile = join(root.workspace, "hook.pid");
+      const marker = join(root.workspace, "acp-signal-marker");
+      writeFileSync(
+        join(root.workspace, ".fx", "hooks.json"),
+        JSON.stringify({
+          hooks: {
+            PreToolUse: [
+              {
+                matcher: "shell",
+                hooks: [{ type: "command", command: `echo $$ > '${pidFile}'; exec sleep 30`, timeout: 60 }],
+              },
+            ],
+          },
+        }),
+      );
+      await trustProjectHooks(root);
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("call_acp_signal", "shell", { command: `touch '${marker}'` }),
+        finalText("never reached"),
+      ]);
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" },
+          args: ["acp"],
+        });
+        await client.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } }, 1);
+        const created = (await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2)) as any;
+        expect(created.error).toBeUndefined();
+        await client.readLine();
+        await client.request("session/set_mode", { modeId: "full-access" }, 3);
+
+        sendPrompt(client, 40, "Create the marker with the shell tool.");
+        // The hook writes its pid before it sleeps: wait for that file, with a deadline.
+        await waitForPath(pidFile, TIMEOUT);
+        const pid = Number(readFileSync(pidFile, "utf8").trim());
+        expect(processGroupAlive(pid)).toBe(true);
+
+        const fxPid = client.processId;
+        process.kill(fxPid, "SIGTERM");
+        await waitForCondition("fx acp to end", () => !processAlive(fxPid), 10_000);
+        await waitForCondition("the hook's process group to end", () => !processGroupAlive(pid), 5_000);
+        expect(existsSync(marker)).toBe(false);
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "a hook with unreadable output fails open over ACP",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-hook-open-");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
+      mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+      const marker = join(root.workspace, "acp-open-marker");
+      writeFileSync(
+        join(root.workspace, ".fx", "hooks.json"),
+        JSON.stringify({
+          hooks: {
+            // fx reads output that starts with `{` and ends with `}` as JSON (protocol.zig readOutput); this is
+            // JSON-shaped and not parseable, so it is unreadable output. Output without the closing brace is ignored.
+            PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", command: "printf '%s' '{not json}'" }] }],
+          },
+        }),
+      );
+      await trustProjectHooks(root);
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("call_acp_open", "shell", { command: `touch '${marker}'` }),
+        finalText("the call went on"),
+      ]);
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" },
+          args: ["acp"],
+        });
+        await client.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } }, 1);
+        const created = (await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2)) as any;
+        expect(created.error).toBeUndefined();
+        await client.readLine();
+        await client.request("session/set_mode", { modeId: "full-access" }, 3);
+
+        const prompt = await runPrompt(client, "Create the marker with the shell tool.", TIMEOUT);
+        expect(prompt.promptResult.result.stopReason).toBe("end_turn");
+        // The unreadable answer does not stop the call: the marker exists and the call completed.
+        expect(existsSync(marker)).toBe(true);
+        const updates = prompt.messages.map((message) => message.params?.update).filter(Boolean);
+        const toolUpdates = updates.filter((update) => update.sessionUpdate === "tool_call_update" && update.toolCallId === "call_acp_open");
+        expect(toolUpdates.at(-1)?.status).toBe("completed");
+        const notice = updates.find(
+          (update) =>
+            update.sessionUpdate === "notice" &&
+            update.severity === "warning" &&
+            String(update.title).includes("returned output fx could not read"),
+        );
+        expect(notice).toBeDefined();
+        expect(gateway.requests).toHaveLength(2);
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
     "an editor that sets session.notices to false gets context notices as agent messages",
     async () => {
       // ACP v1 advertises notices only with an object, `{}`.
@@ -4291,6 +5701,252 @@ describe("acp: model-independent", () => {
         await client?.close();
         gateway.stop();
         httpFixture.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "an editor that shows notices gets fx's operational text as notices, one per message",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-operational-notices-");
+      const gateway = startFakeGateway([
+        noticeEmptyReply(),
+        finalText("ACP notices reply"),
+        fakeGatewaySse([
+          { type: "text-delta", id: "cut", delta: "ACP length reply" },
+          { type: "finish", finishReason: { unified: "length", raw: "length" } },
+        ]),
+        finalText("ACP continued reply"),
+        noticePartialReply("ACP partial reply"),
+        finalText("ACP restarted reply"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startNoticeSession(client, root.workspace, { session: { notices: {} } });
+
+        const nudged = await noticeTurn(client, "Answer after an empty reply.");
+        expect(nudged.stopReason).toBe("end_turn");
+        expect(nudged.notices).toEqual([{
+          severity: "info",
+          title: "The model stopped without a reply (provider reason: UNEXPECTED_TOOL_CALL). Asking it to continue.",
+        }]);
+        expect(nudged.messages.map((message) => message.text).join("")).toBe("ACP notices reply");
+
+        const cut = await noticeTurn(client, "Answer past the output limit.");
+        expect(cut.notices).toEqual([{
+          severity: "info",
+          title: "The reply reached its output limit and was cut off. Asking the model to continue from where it stopped. The next requests allow 32000 output tokens.",
+        }]);
+        expect(cut.messages.map((message) => message.text).join("")).toBe("ACP length replyACP continued reply");
+
+        const restarted = await noticeTurn(client, "Answer after a dropped stream.");
+        expect(restarted.stopReason).toBe("end_turn");
+        expect(restarted.notices).toEqual([{ severity: "info", title: "↻ Restarted the answer" }]);
+        expect(restarted.messages.map((message) => message.text)).toEqual(["ACP partial reply", "ACP restarted reply"]);
+        // The restarted answer is a new message, as it was when the restart
+        // line sat between them.
+        expect(restarted.messages[1]!.messageId).not.toBe(restarted.messages[0]!.messageId);
+
+        expect(gateway.requests).toHaveLength(6);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "an editor that shows notices keeps a failed turn's reason, \"Done.\", and an HTTP failure as agent messages",
+    async () => {
+      // ACP v1: an agent must not rely on a notice to report a fatal error,
+      // and a notice is not history, so these stay in the conversation.
+      const root = createIsolatedRoot("fx-acp-operational-messages-");
+      const gateway = startFakeGateway([
+        noticeEmptyReply(),
+        noticeEmptyReply(),
+        fakeGatewaySse([{ type: "finish", finishReason: { unified: "stop", raw: "stop" } }]),
+        new Response(JSON.stringify({ error: { message: "rejected fake key" } }), {
+          status: 401,
+          headers: { "content-type": "application/json" },
+        }),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startNoticeSession(client, root.workspace, { session: { notices: {} } });
+
+        const failed = await noticeTurn(client, "Fail after two empty replies.");
+        expect(failed.notices).toEqual([{
+          severity: "info",
+          title: "The model stopped without a reply (provider reason: UNEXPECTED_TOOL_CALL). Asking it to continue.",
+        }]);
+        expect(failed.messages.map((message) => message.text).join("").trim()).toBe(
+          "The model stopped without a reply (provider reason: UNEXPECTED_TOOL_CALL). Continue with a follow-up prompt if needed.",
+        );
+
+        const done = await noticeTurn(client, "Finish without text.");
+        expect(done.stopReason).toBe("end_turn");
+        expect(done.notices).toEqual([]);
+        expect(done.messages.map((message) => message.text).join("")).toBe("Done.");
+
+        const refused = await noticeTurn(client, "Fail on the key.");
+        expect(refused.notices).toEqual([]);
+        expect(refused.messages.map((message) => message.text)).toEqual(["AI_GATEWAY_API_KEY authentication failed · HTTP 401"]);
+
+        expect(gateway.requests).toHaveLength(4);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "an editor without notices gets fx's operational text as agent messages, as before",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-operational-plain-");
+      const gateway = startFakeGateway([
+        noticeEmptyReply(),
+        finalText("ACP plain reply"),
+        fakeGatewaySse([
+          { type: "text-delta", id: "cut", delta: "ACP plain length reply" },
+          { type: "finish", finishReason: { unified: "length", raw: "length" } },
+        ]),
+        finalText("ACP plain continued reply"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startNoticeSession(client, root.workspace, {});
+
+        const nudged = await noticeTurn(client, "Answer after an empty reply.");
+        expect(nudged.notices).toEqual([]);
+        expect(nudged.messages.map((message) => message.text)).toEqual([
+          "The model stopped without a reply (provider reason: UNEXPECTED_TOOL_CALL). Asking it to continue.",
+          "\n",
+          "ACP plain reply",
+        ]);
+
+        const cut = await noticeTurn(client, "Answer past the output limit.");
+        expect(cut.notices).toEqual([]);
+        expect(cut.messages.map((message) => message.text)).toEqual([
+          "ACP plain length reply",
+          "\n",
+          "The reply reached its output limit and was cut off. Asking the model to continue from where it stopped. The next requests allow 32000 output tokens.",
+          "\n",
+          "ACP plain continued reply",
+        ]);
+
+        expect(gateway.requests).toHaveLength(4);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  // A provider error event and a response-language failure end the turn on an
+  // error, so the prompt answers with a JSON-RPC error and the text fx shows
+  // is the only reason. ACP v1 says an agent must not rely on a notice for
+  // that, so a client that shows notices gets it as an agent message.
+  test(
+    "a turn-ending provider error reaches an editor that shows notices as an agent message, not a notice",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-turn-ending-provider-");
+      const gateway = startFakeGateway([noticeProviderErrorReply("ACP_TURN_ENDING_PROVIDER_ERROR")]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startNoticeSession(client, root.workspace, { session: { notices: {} } });
+
+        const failed = await noticeFailedTurn(client, "Fail on a provider error.");
+        expect(failed.error).toBeDefined();
+        expect(failed.notices).toEqual([]);
+        expect(failed.messages.map((message) => message.text)).toEqual([PROVIDER_ERROR_TEXT]);
+
+        expect(gateway.requests).toHaveLength(1);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "a turn-ending response-language failure reaches an editor that shows notices as an agent message, not a notice",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-turn-ending-language-");
+      const gateway = startFakeGateway([
+        noticeWrongLanguageReply(),
+        noticeWrongLanguageReply(),
+        // The correction works the second time: nothing ends the turn.
+        noticeWrongLanguageReply(),
+        finalText("ACP corrected reply"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startNoticeSession(client, root.workspace, { session: { notices: {} } });
+
+        const failed = await noticeFailedTurn(client, "The lockfile is broken again.");
+        expect(failed.error).toBeDefined();
+        expect(failed.notices).toEqual([]);
+        expect(failed.messages.map((message) => message.text)).toEqual([LANGUAGE_FAILURE_TEXT]);
+        // One correction request, then the failure.
+        expect(gateway.requests).toHaveLength(2);
+
+        const corrected = await noticeTurn(client, "Check the lockfile once more.");
+        expect(corrected.stopReason).toBe("end_turn");
+        expect(corrected.notices).toEqual([]);
+        expect(corrected.messages.map((message) => message.text).join("")).toBe("ACP corrected reply");
+        expect(gateway.requests).toHaveLength(4);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "an editor without notices gets a turn-ending provider error and language failure as one agent message each, as before",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-turn-ending-plain-");
+      const gateway = startFakeGateway([
+        noticeProviderErrorReply("ACP_TURN_ENDING_PROVIDER_ERROR"),
+        noticeWrongLanguageReply(),
+        noticeWrongLanguageReply(),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startNoticeSession(client, root.workspace, {});
+
+        // No chunk follows the text, such as a line break.
+        const provider = await noticeFailedTurn(client, "Fail on a provider error.");
+        expect(provider.notices).toEqual([]);
+        expect(provider.messages.map((message) => message.text)).toEqual([PROVIDER_ERROR_TEXT]);
+
+        const language = await noticeFailedTurn(client, "The lockfile is broken again.");
+        expect(language.notices).toEqual([]);
+        expect(language.messages.map((message) => message.text)).toEqual([LANGUAGE_FAILURE_TEXT]);
+
+        expect(gateway.requests).toHaveLength(3);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
         rmSync(root.root, { recursive: true, force: true });
       }
     },
@@ -7599,6 +9255,80 @@ describe("acp: model-independent", () => {
     LIVE_TIMEOUT,
   );
 
+  // An editor's answer in a `format: "uri"` field is held to the rule for an MCP server's URL: `std.Uri` alone took a
+  // bracketed host that is no IPv6 literal, and fx sent it to the server as the answer.
+  for (const row of [
+    { name: "takes", input: "http://[::1]:8080/x", refused: false },
+    { name: "refuses", input: "https://[]/x", refused: true },
+    { name: "refuses", input: "http://[::1]evil.test:8080/x", refused: true },
+  ]) {
+    test(
+      `an editor's answer ${JSON.stringify(row.input)} in a uri field is ${row.refused ? "refused, and the user is told" : "sent to the server"}`,
+      async () => {
+        const root = createIsolatedRoot("fx-acp-mcp-uri-field-");
+        const pidPath = join(root.root, "mcp-uri-field.pid");
+        const wirePath = join(root.root, "mcp-uri-field.wire.jsonl");
+        const gateway = startFakeGateway([
+          fakeGatewayToolCall("select_uri", "toolbox", { open: MCP_TOOL_NAME }),
+          fakeGatewayToolCall("call_uri", "toolbox", { run: MCP_TOOL_NAME, arguments: { text: "acp-uri" } }),
+          finalText("Uri field checked"),
+        ]);
+        const directRequests: Array<Record<string, any>> = [];
+        try {
+          client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+          await client.request("initialize", { protocolVersion: 1, clientCapabilities: { elicitation: { form: {} } } }, 1);
+          const created = await client.request(
+            "session/new",
+            {
+              cwd: root.workspace,
+              mcpServers: [acpStdioServer("unused", pidPath, "mrtr_input_required", {
+                FX_MCP_WIRE_LOG: wirePath,
+                FX_MCP_EXPECT_ELICITATION: "form",
+                FX_MCP_COMPACT_FIELD: JSON.stringify({ type: "string", format: "uri" }),
+              })],
+            },
+            2,
+          ) as any;
+          expect(created.error).toBeUndefined();
+          await client.readLine();
+          await client.request("session/set_mode", { modeId: "auto" }, 3);
+          client.setElicitationHandler((params) => {
+            directRequests.push(params);
+            return { action: "accept", content: { answer: row.input } };
+          });
+          const prompt = await runPrompt(client, "Call the MCP tool that asks for a URL.", TIMEOUT);
+          expect(prompt.promptResult.result.stopReason).toBe("end_turn");
+          expect(directRequests).toHaveLength(1);
+          const texts = prompt.messages
+            .map((message) => message.params?.update)
+            .filter((update) => update?.sessionUpdate === "agent_message_chunk")
+            .map((update) => update.content?.text ?? "");
+          const declined = "MCP server 'fixture' asked for input, and fx declined it: the answers did not fit the form.";
+          const calls = readFileSync(wirePath, "utf8")
+            .trim()
+            .split("\n")
+            .map((line) => JSON.parse(line).message as Record<string, any>)
+            .filter((message) => message.method === "tools/call");
+          if (row.refused) {
+            expect(texts.filter((text) => text.includes(declined))).toHaveLength(1);
+            // The server is not sent the answer.
+            expect(calls).toHaveLength(1);
+          } else {
+            expect(texts.join("")).not.toContain("fx declined it");
+            expect(calls).toHaveLength(2);
+            expect(calls[1]?.params?.inputResponses).toEqual({ confirm: { action: "accept", content: { answer: row.input } } });
+          }
+        } finally {
+          await client?.close();
+          if (existsSync(pidPath)) await expectMcpProcessExited(pidPath);
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      LIVE_TIMEOUT,
+    );
+  }
+
   test(
     "ACP EOF cancels a pending direct elicitation without hanging",
     async () => {
@@ -8011,6 +9741,216 @@ describe("acp: model-independent", () => {
           await client?.close();
           if (existsSync(pidPath)) await expectMcpProcessExited(pidPath);
           gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      LIVE_TIMEOUT,
+    );
+  }
+
+  // One rule reads the URL of a URL question, in the engine and in core: a URL fx will not open is declined and says why,
+  // and a string that is no URL is refused as unreadable. `127.0.0.2` and `a.localhost` were declined with a form's
+  // words, and `http://example.test/x` was refused as unreadable, before the engine took core's rule.
+  const urlQuestionRows = [
+    { url: "http://example.test/x", kind: "unsafe" },
+    { url: "ftp://example.test/x", kind: "unsafe" },
+    { url: "http://127.0.0.2/x", kind: "unsafe" },
+    { url: "http://a.localhost/x", kind: "unsafe" },
+    { url: "http://%6cocalhost/x", kind: "unsafe" },
+    { url: "https://example.test/x ", kind: "unreadable" },
+    { url: " https://example.test/x", kind: "unreadable" },
+    { url: "https://[::1]\u00a0", kind: "unreadable" },
+    { url: "https://u@example.test/x", kind: "unreadable" },
+    { url: "not a url", kind: "unreadable" },
+    { url: "https://[]/x", kind: "unreadable" },
+    { url: "https://[::1]:foo]", kind: "unreadable" },
+  ] as const;
+  const unsafeNotice = "MCP server 'fixture' asked for input, and fx declined it: the link in it is not a safe web address.";
+  for (const row of urlQuestionRows) {
+    for (const era of ["2026", "2025"] as const) {
+      test(
+        `a ${row.kind} URL question (${JSON.stringify(row.url)}) from a ${era} server is ${row.kind === "unsafe" ? "declined with its true words" : "refused as unreadable"}, and never shown`,
+        async () => {
+          const root = createIsolatedRoot("fx-acp-mcp-url-rule-");
+          const pidPath = join(root.root, "mcp-url-rule.pid");
+          const wirePath = join(root.root, "mcp-url-rule.wire.jsonl");
+          const fixture = era === "2025"
+            ? startLegacyStreamableHttpFixture("2025-11-25", { mode: "elicitation_url", elicitationUrl: row.url, manualUrlCompletion: true })
+            : null;
+          const gateway = startFakeGateway([
+            fakeGatewayToolCall("select_url", "toolbox", { open: MCP_TOOL_NAME }),
+            fakeGatewayToolCall("call_url", "toolbox", { run: MCP_TOOL_NAME, arguments: { text: "url-rule" } }),
+            finalText("URL rule checked"),
+          ]);
+          const directRequests: Array<Record<string, unknown>> = [];
+          try {
+            client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+            await client.request("initialize", { protocolVersion: 1, clientCapabilities: { elicitation: { url: {} } } }, 1);
+            const created = await client.request(
+              "session/new",
+              {
+                cwd: root.workspace,
+                mcpServers: [fixture
+                  ? acpRemoteServer("http", fixture.url, root.workspace)
+                  : acpStdioServer("unused", pidPath, "mrtr_url_required", {
+                    FX_MCP_WIRE_LOG: wirePath,
+                    FX_MCP_EXPECT_ELICITATION: "url",
+                    FX_MCP_ELICITATION_URL: row.url,
+                  })],
+              },
+              2,
+            ) as any;
+            expect(created.error).toBeUndefined();
+            await client.readLine();
+            await client.request("session/set_mode", { modeId: "auto" }, 3);
+            client.setElicitationHandler((params) => {
+              directRequests.push(params);
+              return { action: "accept" };
+            });
+
+            const prompt = await runPrompt(client, "Call the MCP tool that asks for a URL.", TIMEOUT);
+            expect(prompt.promptResult.result.stopReason).toBe("end_turn");
+            // The editor is never asked to open it.
+            expect(directRequests).toHaveLength(0);
+            const texts = prompt.messages
+              .map((message) => message.params?.update)
+              .filter((update) => update?.sessionUpdate === "agent_message_chunk")
+              .map((update) => update.content?.text ?? "");
+            if (row.kind === "unsafe") expect(texts.filter((text) => text.includes(unsafeNotice))).toHaveLength(1);
+            else expect(texts.join("")).not.toContain("fx declined it");
+            // What the server received.
+            if (fixture) {
+              expect(fixture.elicitationResponses).toHaveLength(1);
+              if (row.kind === "unsafe") {
+                expect(fixture.elicitationResponses[0]).toEqual({ jsonrpc: "2.0", id: 9001, result: { action: "decline" } });
+              } else {
+                expect(fixture.elicitationResponses[0]).toMatchObject({ jsonrpc: "2.0", id: 9001, error: { code: -32602 } });
+              }
+            } else {
+              const wire = readFileSync(wirePath, "utf8").trim().split("\n").map((line) => JSON.parse(line).message as Record<string, any>);
+              // No retry: the server is not answered a round fx did not take.
+              expect(wire.filter((message) => message.method === "tools/call")).toHaveLength(1);
+              const toolResult = acpToolResultText(gateway.requests[2]!.body, "call_url");
+              if (row.kind === "unsafe") expect(toolResult).toContain("the server asked for input fx can't give");
+              else expect(toolResult).toContain("the server's answer was malformed");
+            }
+          } finally {
+            await client?.close();
+            if (existsSync(pidPath)) await expectMcpProcessExited(pidPath);
+            gateway.stop();
+            fixture?.stop();
+            rmSync(root.root, { recursive: true, force: true });
+          }
+        },
+        LIVE_TIMEOUT,
+      );
+    }
+  }
+
+  // The same rule reads the URL of a 2025 server's -32042 error: an authority that only looks like an IPv6 literal is
+  // refused, and the editor is never asked to open it.
+  for (const url of ["https://[]/x", "https://[::1]:foo]"]) {
+    test(
+      `a -32042 URL question (${JSON.stringify(url)}) from a 2025-11-25 server is refused as unreadable, and never shown`,
+      async () => {
+        const root = createIsolatedRoot("fx-acp-mcp-url-32042-");
+        const fixture = startLegacyStreamableHttpFixture("2025-11-25", {
+          mode: "url_required_error",
+          elicitationUrl: url,
+          urlRequiredOperation: "tools",
+        });
+        const gateway = startFakeGateway([
+          fakeGatewayToolCall("select_url", "toolbox", { open: MCP_TOOL_NAME }),
+          fakeGatewayToolCall("call_url", "toolbox", { run: MCP_TOOL_NAME, arguments: { text: "url-rule" } }),
+          finalText("URL rule checked"),
+        ]);
+        const directRequests: Array<Record<string, unknown>> = [];
+        try {
+          client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+          await client.request("initialize", { protocolVersion: 1, clientCapabilities: { elicitation: { url: {} } } }, 1);
+          const created = await client.request(
+            "session/new",
+            { cwd: root.workspace, mcpServers: [acpRemoteServer("http", fixture.url, root.workspace)] },
+            2,
+          ) as any;
+          expect(created.error).toBeUndefined();
+          await client.readLine();
+          await client.request("session/set_mode", { modeId: "auto" }, 3);
+          client.setElicitationHandler((params) => {
+            directRequests.push(params);
+            return { action: "accept" };
+          });
+          const prompt = await runPrompt(client, "Call the MCP tool that asks for a URL.", TIMEOUT);
+          expect(prompt.promptResult.result.stopReason).toBe("end_turn");
+          expect(directRequests).toHaveLength(0);
+          const texts = prompt.messages
+            .map((message) => message.params?.update)
+            .filter((update) => update?.sessionUpdate === "agent_message_chunk")
+            .map((update) => update.content?.text ?? "");
+          expect(texts.join("")).not.toContain("fx declined it");
+        } finally {
+          await client?.close();
+          gateway.stop();
+          fixture.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      LIVE_TIMEOUT,
+    );
+  }
+
+  // A server older than 2025-11-25 has no URL questions, so one in its -32042 error is a mode fx cannot take. The user hears
+  // that, and not the words for a form fx cannot show; the call ends with the -32042 error, as it does for any question fx
+  // declines, and the server is sent no answer.
+  for (const version of ["2025-03-26", "2025-06-18"] as const) {
+    test(
+      `a -32042 URL question from a ${version} server is declined as input fx can't take here, and never shown`,
+      async () => {
+        const root = createIsolatedRoot("fx-acp-mcp-url-32042-old-");
+        const fixture = startLegacyStreamableHttpFixture(version, {
+          mode: "url_required_error",
+          elicitationUrl: "https://example.test/authorize",
+          urlRequiredOperation: "tools",
+        });
+        const gateway = startFakeGateway([
+          fakeGatewayToolCall("select_url", "toolbox", { open: MCP_TOOL_NAME }),
+          fakeGatewayToolCall("call_url", "toolbox", { run: MCP_TOOL_NAME, arguments: { text: "url-rule" } }),
+          finalText("URL rule checked"),
+        ]);
+        const directRequests: Array<Record<string, unknown>> = [];
+        try {
+          client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+          await client.request("initialize", { protocolVersion: 1, clientCapabilities: { elicitation: { url: {} } } }, 1);
+          const created = await client.request(
+            "session/new",
+            { cwd: root.workspace, mcpServers: [acpRemoteServer("http", fixture.url, root.workspace)] },
+            2,
+          ) as any;
+          expect(created.error).toBeUndefined();
+          await client.readLine();
+          await client.request("session/set_mode", { modeId: "auto" }, 3);
+          client.setElicitationHandler((params) => {
+            directRequests.push(params);
+            return { action: "accept" };
+          });
+          const prompt = await runPrompt(client, "Call the MCP tool that asks for a URL.", TIMEOUT);
+          expect(prompt.promptResult.result.stopReason).toBe("end_turn");
+          expect(directRequests).toHaveLength(0);
+          const texts = prompt.messages
+            .map((message) => message.params?.update)
+            .filter((update) => update?.sessionUpdate === "agent_message_chunk")
+            .map((update) => update.content?.text ?? "");
+          const declined = "MCP server 'fixture' asked for input, and fx declined it: it asks for input that fx can't take here.";
+          expect(texts.filter((text) => text.includes(declined))).toHaveLength(1);
+          expect(texts.join("")).not.toContain("fx can't show the form");
+          // What the server and the model got stays as it was.
+          expect(fixture.elicitationResponses).toHaveLength(0);
+          expect(fixture.toolCallCalls).toBe(1);
+          expect(acpToolResultText(gateway.requests[2]!.body, "call_url")).toContain("MCP protocol error -32042");
+        } finally {
+          await client?.close();
+          gateway.stop();
+          fixture.stop();
           rmSync(root.root, { recursive: true, force: true });
         }
       },
@@ -12954,6 +14894,595 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "ACP asks the client when the parent ends its turn without answering a subagent's approval",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-unanswered-allow-");
+      const target = join(root.workspace, "unanswered-allowed.txt");
+      writeAcpProfile(root.workspace, "writer", {
+        description: "Writes one file",
+        tools: ["write_file"],
+        permission_mode: "ask",
+      });
+      const childBodies: string[] = [];
+      const gateway = startDynamicFakeGateway((body) => {
+        if (!body.includes('"name":"subagent"')) {
+          childBodies.push(body);
+          if (childBodies.length === 1) {
+            return fakeGatewayToolCall("child_write", "write_file", { path: target, content: "ACP_UNANSWERED_ALLOWED\n" });
+          }
+          return finalText("CHILD_WROTE");
+        }
+        if (acpLatestUserIsReport(body)) return finalText("PARENT_DONE");
+        if (body.includes("I wait for your approval to run")) return finalText("MAIN_LEFT_UNANSWERED");
+        if (body.includes("main_delegate")) return finalText("MAIN_SENT");
+        return fakeGatewayToolCall("main_delegate", "subagent", {
+          request: { action: "message", agent: "writer", message: "Write the file." },
+        });
+      });
+      let client: AcpClient | undefined;
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        client.setPermissionOption("allow_once");
+
+        const run = await runPrompt(client, "Delegate the write.", 5_000);
+
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const permissions = run.messages.filter(
+          (message: any) => message.method === "session/request_permission",
+        );
+        expect(permissions).toHaveLength(1);
+        expect(permissions[0]!.params.toolCall.toolCallId).toBe("subagent:writer:child_write");
+        expect(permissions[0]!.params.toolCall.name).toBe("write_file");
+        expect(permissions[0]!.params.toolCall.rawInput).toEqual({
+          path: target,
+          content: "ACP_UNANSWERED_ALLOWED\n",
+        });
+        expect(readFileSync(target, "utf8")).toBe("ACP_UNANSWERED_ALLOWED\n");
+        expect(childBodies).toHaveLength(2);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP denies an unanswered subagent approval when the client rejects the request",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-unanswered-reject-");
+      const target = join(root.workspace, "unanswered-rejected.txt");
+      writeAcpProfile(root.workspace, "writer", {
+        description: "Writes one file",
+        tools: ["write_file"],
+        permission_mode: "ask",
+      });
+      const childBodies: string[] = [];
+      const gateway = startDynamicFakeGateway((body) => {
+        if (!body.includes('"name":"subagent"')) {
+          childBodies.push(body);
+          if (childBodies.length === 1) {
+            return fakeGatewayToolCall("child_write", "write_file", { path: target, content: "ACP_UNANSWERED_REJECTED\n" });
+          }
+          return finalText(body.includes("Permission denied by user") ? "CHILD_SAW_DENY" : "CHILD_NO_DENY");
+        }
+        if (acpLatestUserIsReport(body)) return finalText("PARENT_DONE");
+        if (body.includes("I wait for your approval to run")) return finalText("MAIN_LEFT_UNANSWERED");
+        if (body.includes("main_delegate")) return finalText("MAIN_SENT");
+        return fakeGatewayToolCall("main_delegate", "subagent", {
+          request: { action: "message", agent: "writer", message: "Write the file." },
+        });
+      });
+      let client: AcpClient | undefined;
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        client.setPermissionOption("reject_once");
+
+        const run = await runPrompt(client, "Delegate the write.", 5_000);
+
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const permissions = run.messages.filter(
+          (message: any) => message.method === "session/request_permission",
+        );
+        expect(permissions).toHaveLength(1);
+        expect(permissions[0]!.params.toolCall.toolCallId).toBe("subagent:writer:child_write");
+        expect(existsSync(target)).toBe(false);
+        expect(childBodies).toHaveLength(2);
+        expect(childBodies[1]!).toContain("Permission denied by user");
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP ends a prompt as cancelled when session/cancel arrives while an unanswered subagent approval waits",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-unanswered-cancel-");
+      const target = join(root.workspace, "unanswered-cancelled.txt");
+      writeAcpProfile(root.workspace, "writer", {
+        description: "Writes one file",
+        tools: ["write_file"],
+        permission_mode: "ask",
+      });
+      const childBodies: string[] = [];
+      const gateway = startDynamicFakeGateway((body) => {
+        if (!body.includes('"name":"subagent"')) {
+          childBodies.push(body);
+          if (childBodies.length === 1) {
+            return fakeGatewayToolCall("child_write", "write_file", { path: target, content: "ACP_UNANSWERED_CANCELLED\n" });
+          }
+          return finalText("CHILD_AFTER_CANCEL");
+        }
+        if (acpLatestUserIsReport(body)) return finalText("PARENT_DONE");
+        if (body.includes("I wait for your approval to run")) return finalText("MAIN_LEFT_UNANSWERED");
+        if (body.includes("main_delegate")) return finalText("MAIN_SENT");
+        return fakeGatewayToolCall("main_delegate", "subagent", {
+          request: { action: "message", agent: "writer", message: "Write the file." },
+        });
+      });
+      let client: AcpClient | undefined;
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        client.setHoldPermissionRequests(true);
+
+        sendPrompt(client, 9001, "Delegate the write.");
+        let permissionReq: any = null;
+        const deadline = Date.now() + 5_000;
+        while (Date.now() < deadline) {
+          const remaining = Math.max(100, deadline - Date.now());
+          const msg = await client.readLine(remaining).catch((err) => {
+            if (err instanceof AcpReadTimeoutError) {
+              throw new Error("Timed out waiting for session/request_permission on unanswered subagent approval");
+            }
+            throw err;
+          }) as any;
+          if (msg.method === "session/request_permission") {
+            permissionReq = msg;
+            break;
+          }
+        }
+        expect(permissionReq).not.toBeNull();
+        expect(permissionReq.params.toolCall.toolCallId).toBe("subagent:writer:child_write");
+
+        client.send({ jsonrpc: "2.0", id: 9002, method: "session/cancel", params: {} });
+        const ended = await readUntilResponses(client, [9001, 9002], 5_000);
+        expect(ended.responses.get(9001).result.stopReason).toBe("cancelled");
+        expect(ended.responses.get(9002).error).toBeUndefined();
+        expect(existsSync(target)).toBe(false);
+        client.endStdin();
+        expect(await client.waitForExit(5_000)).toBe(0);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP reuses allow_always on a second unanswered subagent shell command",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-unanswered-always-shell-");
+      writeAcpProfile(root.workspace, "runner", {
+        description: "Runs shell commands",
+        tools: ["shell"],
+        permission_mode: "ask",
+      });
+      let childStep = 0;
+      const gateway = startDynamicFakeGateway((body) => {
+        if (!body.includes('"name":"subagent"')) {
+          childStep++;
+          if (childStep === 1) {
+            return fakeGatewayToolCall("sh1", "shell", { action: "run", command: "printf hello-always" });
+          }
+          if (childStep === 2) {
+            return fakeGatewayToolCall("sh2", "shell", { action: "run", command: "printf hello-always" });
+          }
+          return finalText("CHILD_SHELL_DONE");
+        }
+        if (acpLatestUserIsReport(body)) return finalText("PARENT_DONE");
+        if (body.includes("I wait for your approval to run")) return finalText("LEFT_UNANSWERED");
+        if (body.includes("m_sh")) return finalText("SENT");
+        return fakeGatewayToolCall("m_sh", "subagent", {
+          request: { action: "message", agent: "runner", message: "Run the shell command twice." },
+        });
+      });
+      let client: AcpClient | undefined;
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        client.setPermissionOption("allow_always");
+
+        const run = await runPrompt(client, "Delegate two shell runs.", 8_000);
+
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const permissions = run.messages.filter(
+          (message: any) => message.method === "session/request_permission",
+        );
+        expect(permissions).toHaveLength(1);
+        expect(permissions[0]!.params.toolCall.toolCallId).toBe("subagent:runner:sh1");
+        expect(childStep).toBe(3);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP reuses unanswered subagent allow_always grant in main's report turn without stale pointer",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-unanswered-report-grant-");
+      const seedTarget = join(root.workspace, "seed.txt");
+      writeAcpProfile(root.workspace, "runner", {
+        description: "Runs shell commands",
+        tools: ["shell"],
+        permission_mode: "ask",
+      });
+      let childStep = 0;
+      let mainReportShellCalled = false;
+      const gateway = startDynamicFakeGateway((body) => {
+        if (!body.includes('"name":"subagent"')) {
+          childStep++;
+          if (childStep === 1) {
+            return fakeGatewayToolCall("sh_child", "shell", { action: "run", command: "printf report-grant-test" });
+          }
+          return finalText("CHILD_DONE");
+        }
+        if (body.includes("SEED_GRANT") && !body.includes("DELEGATE_SHELL")) {
+          if (body.includes("seed_write")) return finalText("SEEDED");
+          return fakeGatewayToolCall("seed_write", "write_file", { path: seedTarget, content: "seed\n" });
+        }
+        if (acpLatestUserIsReport(body)) {
+          if (!mainReportShellCalled) {
+            mainReportShellCalled = true;
+            return fakeGatewayToolCall("sh_main_report", "shell", { action: "run", command: "printf report-grant-test" });
+          }
+          return finalText("REPORT_SHELL_DONE");
+        }
+        if (body.includes("I wait for your approval to run")) return finalText("LEFT_UNANSWERED");
+        if (body.includes("m_sh")) return finalText("SENT");
+        return fakeGatewayToolCall("m_sh", "subagent", {
+          request: { action: "message", agent: "runner", message: "Run the shell command." },
+        });
+      });
+      let client: AcpClient | undefined;
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        client.setPermissionOption("allow_always");
+
+        const first = await runPrompt(client, "SEED_GRANT", 8_000);
+        expect(first.promptResult.result.stopReason).toBe("end_turn");
+
+        const second = await runPrompt(client, "DELEGATE_SHELL", 8_000);
+        expect(second.promptResult.result.stopReason).toBe("end_turn");
+        const permissions = second.messages.filter(
+          (message: any) => message.method === "session/request_permission",
+        );
+        expect(permissions.map((message: any) => message.params.toolCall.toolCallId)).toEqual([
+          "subagent:runner:sh_child",
+        ]);
+        expect(mainReportShellCalled).toBe(true);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP sends session/request_permission for an unanswered always-loaded MCP tool",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-unanswered-mcp-");
+      const httpFixture = startModernMcpHttpFixture("json");
+      writeAcpProfile(root.workspace, "caller", {
+        description: "Calls MCP tools",
+        permission_mode: "ask",
+      });
+      const childBodies: string[] = [];
+      const gateway = startDynamicFakeGateway((body) => {
+        if (!body.includes('"name":"subagent"')) {
+          childBodies.push(body);
+          if (childBodies.length === 1) {
+            return fakeGatewayToolCall("child_mcp_1", "toolbox", {
+              run: "mcp_fixture_echo",
+              arguments: { text: "hello-mcp" },
+            });
+          }
+          return finalText("CHILD_MCP_DONE");
+        }
+        if (acpLatestUserIsReport(body)) return finalText("PARENT_DONE");
+        if (body.includes("I wait for your approval to run")) return finalText("LEFT_UNANSWERED");
+        if (body.includes("m_mcp")) return finalText("SENT");
+        return fakeGatewayToolCall("m_mcp", "subagent", {
+          request: { action: "message", agent: "caller", message: "Call mcp_fixture_echo." },
+        });
+      });
+      let client: AcpClient | undefined;
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        await client.request(
+          "session/new",
+          {
+            cwd: root.workspace,
+            mcpServers: [
+              {
+                type: "http",
+                name: "fixture",
+                url: httpFixture.url,
+                headers: [{ name: "X-Workspace", value: "acp" }],
+              },
+            ],
+          },
+          2,
+        );
+        await client.readLine();
+        await client.request("session/set_mode", { modeId: "ask" }, 3);
+        client.setPermissionOption("allow_once");
+
+        const run = await runPrompt(client, "Delegate MCP call.", 8_000);
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const permissions = run.messages.filter(
+          (message: any) => message.method === "session/request_permission",
+        );
+        expect(permissions).toHaveLength(1);
+        expect(permissions[0]!.params.toolCall.toolCallId).toBe("subagent:caller:child_mcp_1");
+        expect(childBodies).toHaveLength(2);
+        expect(childBodies[1]!).toContain(MODERN_HTTP_TOOL_RESULT);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        httpFixture.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "2019_T1: parallel subagent approve with allow_always completes cleanly without race or crash",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-parallel-approve-2019-");
+      const w2Path = join(root.workspace, "w2.txt");
+      const w3Path = join(root.external, "w3.txt");
+      writeAcpProfile(root.workspace, "w1", { description: "Sheller", tools: ["shell"], permission_mode: "ask" });
+      writeAcpProfile(root.workspace, "w2", { description: "Writer 2", tools: ["write_file"], permission_mode: "ask" });
+      writeAcpProfile(root.workspace, "w3", { description: "Writer 3", tools: ["write_file"], permission_mode: "ask" });
+
+      let round = 0;
+      const steps: Record<string, number> = { w1: 0, w2: 0, w3: 0 };
+      let notesSeen = 0;
+      let parallelApproved = false;
+
+      const gateway = startDynamicFakeGateway((body) => {
+        if (!body.includes('"name":"subagent"')) {
+          if (body.includes("TASK_W1_")) {
+            steps.w1++;
+            const r = round;
+            if (steps.w1 === r) return fakeGatewayToolCall(`w1_sh_${r}`, "shell", { action: "run", command: `printf uaf_${r}` });
+            return finalText("W1_DONE");
+          }
+          if (body.includes("TASK_W2_")) {
+            steps.w2++;
+            const r = round;
+            if (steps.w2 === r) return fakeGatewayToolCall(`w2_wr_${r}`, "write_file", { path: w2Path, content: `w2_${r}\n` });
+            return finalText("W2_DONE");
+          }
+          steps.w3++;
+          const r = round;
+          if (steps.w3 === r) return fakeGatewayToolCall(`w3_wr_${r}`, "write_file", { path: w3Path, content: `w3_${r}\n` });
+          return finalText("W3_DONE");
+        }
+        if (body.includes("SEED_SHELL") && !body.includes("ROUND_")) {
+          if (body.includes("seed_sh")) return finalText("SEEDED");
+          return fakeGatewayToolCall("seed_sh", "shell", { action: "run", command: "printf seed_grant" });
+        }
+        if (acpLatestUserIsReport(body)) return finalText("REPORT_OK");
+        const latest = acpContentText(acpGatewayRequest(body).prompt.filter((m) => m.role === "user").at(-1)?.content);
+        if (latest.includes("I wait for your approval")) {
+          notesSeen++;
+          if (notesSeen >= 3 && !parallelApproved) {
+            parallelApproved = true;
+            return fakeGatewaySse([
+              { type: "tool-call", toolCallId: `app_w1_${round}`, toolName: "subagent", input: { request: { action: "approve", agent: "w1" } } },
+              { type: "tool-call", toolCallId: `app_w2_${round}`, toolName: "subagent", input: { request: { action: "approve", agent: "w2" } } },
+              { type: "tool-call", toolCallId: `app_w3_${round}`, toolName: "subagent", input: { request: { action: "approve", agent: "w3" } } },
+              { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+            ]);
+          }
+          return finalText("WAITING_FOR_ALL_THREE");
+        }
+        if (body.includes(`spawn_${round}_w1`)) return finalText("SPAWNED");
+        return fakeGatewaySse([
+          { type: "tool-call", toolCallId: `spawn_${round}_w1`, toolName: "subagent", input: { request: { action: "message", agent: "w1", message: `TASK_W1_${round}` } } },
+          { type: "tool-call", toolCallId: `spawn_${round}_w2`, toolName: "subagent", input: { request: { action: "message", agent: "w2", message: `TASK_W2_${round}` } } },
+          { type: "tool-call", toolCallId: `spawn_${round}_w3`, toolName: "subagent", input: { request: { action: "message", agent: "w3", message: `TASK_W3_${round}` } } },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      });
+      let client: AcpClient | undefined;
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        client.setPermissionOption("allow_always");
+
+        const seed = await runPrompt(client, "SEED_SHELL", 10_000);
+        expect(seed.promptResult.result.stopReason).toBe("end_turn");
+
+        for (let r = 1; r <= 2; r++) {
+          round = r;
+          notesSeen = 0;
+          parallelApproved = false;
+          const res = await runPrompt(client, `ROUND_${r}`, 15_000);
+          expect(res.promptResult.result.stopReason).toBe("end_turn");
+        }
+        expect(client.stderr).not.toContain("ThreadSanitizer");
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "2019_T2: same-turn subagent approve allow_always satisfies main shell call without second prompt",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-same-turn-approve-2019-");
+      writeAcpProfile(root.workspace, "runner", { description: "Runs shell", tools: ["shell"], permission_mode: "ask" });
+      let childStep = 0;
+      let approvedChild = false;
+      let mainCalledShell = false;
+      const gateway = startDynamicFakeGateway((body) => {
+        if (!body.includes('"name":"subagent"')) {
+          childStep++;
+          if (childStep === 1) return fakeGatewayToolCall("sh_child", "shell", { action: "run", command: "printf same-turn-grant" });
+          return finalText("CHILD_DONE");
+        }
+        if (acpLatestUserIsReport(body)) return finalText("PARENT_REPORT_DONE");
+        if (body.includes("I wait for your approval to run")) {
+          if (!approvedChild) {
+            approvedChild = true;
+            return fakeGatewayToolCall("app_1", "subagent", { request: { action: "approve", agent: "runner" } });
+          }
+          if (!mainCalledShell) {
+            mainCalledShell = true;
+            return fakeGatewayToolCall("sh_main_same_turn", "shell", { action: "run", command: "printf same-turn-grant" });
+          }
+          return finalText("MAIN_SAME_TURN_DONE");
+        }
+        if (body.includes("m_sh")) return finalText("SENT");
+        return fakeGatewayToolCall("m_sh", "subagent", {
+          request: { action: "message", agent: "runner", message: "Run shell." },
+        });
+      });
+      let client: AcpClient | undefined;
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        client.setPermissionOption("allow_always");
+
+        const run = await runPrompt(client, "Delegate and run same shell in same turn.", 12_000);
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const permissions = run.messages.filter((m: any) => m.method === "session/request_permission");
+        expect(permissions.map((p: any) => p.params.toolCall.toolCallId)).toEqual(["subagent:runner:sh_child"]);
+        expect(mainCalledShell).toBe(true);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "2019_T3: allow_always on subagent shell interact lets next interact and stop run without prompt",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-shell-interact-2019-");
+      writeAcpProfile(root.workspace, "term", { description: "Uses tty shell", tools: ["shell"], permission_mode: "ask" });
+      let childStep = 0;
+      let capturedSessionId = "";
+      let client: AcpClient | undefined;
+      const gateway = startDynamicFakeGateway((body) => {
+        if (!body.includes('"name":"subagent"')) {
+          childStep++;
+          if (childStep === 1) {
+            return fakeGatewayToolCall("tty_run", "shell", {
+              action: "run",
+              command: "cat",
+              tty: true,
+              yield_time_ms: 200,
+            });
+          }
+          const m = body.match(/session_id[^\w-]*([A-Za-z0-9_-]+)/);
+          if (m && !capturedSessionId) capturedSessionId = m[1]!;
+          const sid = capturedSessionId || "missing";
+          if (childStep === 2) {
+            client?.setPermissionOption("allow_always");
+            return fakeGatewayToolCall("tty_int1", "shell", {
+              action: "interact",
+              session_id: sid,
+              chars: "hi1\n",
+              yield_time_ms: 200,
+            });
+          }
+          if (childStep === 3) {
+            return fakeGatewayToolCall("tty_int2", "shell", {
+              action: "interact",
+              session_id: sid,
+              chars: "hi2\n",
+              yield_time_ms: 200,
+            });
+          }
+          if (childStep === 4) {
+            return fakeGatewayToolCall("tty_stop", "shell", { action: "stop", session_id: sid, force: true });
+          }
+          return finalText("CHILD_TTY_DONE");
+        }
+        if (acpLatestUserIsReport(body)) return finalText("PARENT_DONE");
+        if (body.includes("I wait for your approval")) return finalText("LEFT_UNANSWERED");
+        if (body.includes("m_tty")) return finalText("SENT");
+        return fakeGatewayToolCall("m_tty", "subagent", {
+          request: { action: "message", agent: "term", message: "Start cat tty and interact twice." },
+        });
+      });
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        client.setPermissionOption("allow_once");
+
+        const run = await runPrompt(client, "Delegate tty interact.", 15_000);
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const permissions = run.messages.filter((m: any) => m.method === "session/request_permission");
+        expect(permissions.map((p: any) => p.params.toolCall.toolCallId)).toEqual([
+          "subagent:term:tty_run",
+          "subagent:term:tty_int1",
+        ]);
+        expect(childStep).toBe(5);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "ACP gives a resumed subagent the prompt of its session's workspace, though fx acp started elsewhere",
     async () => {
       const root = createIsolatedRoot("fx-acp-session-profile-resume-");
@@ -13048,6 +15577,70 @@ describe("acp: model-independent", () => {
       } finally {
         await acp?.close();
         gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP rejects a Codex subagent model missing from the catalog before any child request",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-codex-subagent-model-");
+      const unlistedCallId = "acp_codex_unlisted_model";
+      const listedCallId = "acp_codex_listed_model";
+      const unlistedModel = "gpt-5.4-mini";
+      const listedModel = "gpt-5.6-luna";
+      const childPrompt = "Reply with the single word done.";
+      const route = (body: string) => {
+        if (!body.includes('"name":"subagent"')) return codexFinalText("child done");
+        if (body.includes("Subagent report (untrusted agent output")) return codexFinalText("ACP_CODEX_REPORT_TURN");
+        const result = codexLatestToolResult(body);
+        if (result?.callId === unlistedCallId) {
+          return codexToolCall(listedCallId, "subagent", {
+            request: { action: "message", agent: "listed-helper", model: listedModel, message: childPrompt },
+          });
+        }
+        if (result?.callId === listedCallId) return codexFinalText("ACP_CODEX_PARENT_DONE");
+        return codexToolCall(unlistedCallId, "subagent", {
+          request: { action: "message", agent: "unlisted-helper", model: unlistedModel, message: childPrompt },
+        });
+      };
+      const gateway = startFakeGateway([]);
+      // The served catalog lacks gpt-5.4-mini, so the override must fail before any child exists.
+      const codex = startAcpFakeCodex({ catalogSlugs: [listedModel, "gpt-5.6-sol"], route });
+      writeSeededAcpChatGptLogin(root.home, codex.accessToken);
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: {
+            ...fakeGatewayEnv(root, gateway),
+            FX_TEST_OPENAI_CODEX_RESPONSES_URL: codex.responsesUrl,
+            FX_TEST_OPENAI_CODEX_MODELS_URL: codex.modelsUrl,
+          },
+        });
+        await startAutoSession(client);
+        await client.request("session/set_config_option", { configId: "provider", value: "codex" }, 4);
+
+        const result = await runPrompt(client, "Delegate two replies.", TIMEOUT);
+        expect(result.promptResult.result.stopReason).toBe("end_turn");
+        await waitForCondition(
+          "the listed model's child request",
+          () => codex.requests.some((request) => JSON.parse(request.body).model === listedModel),
+          TIMEOUT,
+        );
+        const outputs = (callId: string) => codexToolOutputs(codex.requests, callId);
+        expect(outputs(unlistedCallId)).toHaveLength(1);
+        expect(outputs(unlistedCallId)[0]).toContain('"error_code":"unknown_model"');
+        expect(outputs(unlistedCallId)[0]).toContain(unlistedModel);
+        expect(outputs(listedCallId)).toHaveLength(1);
+        expect(outputs(listedCallId)[0]).toContain("Sent to listed-helper");
+        expect(codex.requests.map((request) => JSON.parse(request.body).model)).not.toContain(unlistedModel);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        codex.stop();
         rmSync(root.root, { recursive: true, force: true });
       }
     },
@@ -13293,11 +15886,10 @@ describe("acp: model-independent", () => {
   // side calls too: a turn is a request that is not a title call.
   const isTitleCall = (body: string) => body.includes(TITLE_GENERATION_MARKER);
 
-  // In ACP a subagent's approval request goes to main, so main gets a note
-  // turn and the fake answers it; its question still never goes to the client,
-  // and a cancel does not end the wait. A reload stops such a subagent, as it
-  // always did, so the session is not left with a turn that waits for ever
-  // (until #1722 closes a subagent's requests when its prompt ends).
+  // When `session/cancel` interrupts main's note turn, the subagent's
+  // unanswered approval stays waiting until the next prompt answers or
+  // cancels it; `session/load` stops that waiting subagent at once so the
+  // session is not left with an orphaned waiter across reload.
   test(
     "ACP session/load stops a subagent that waits for an approval, which session/cancel leaves waiting",
     async () => {
@@ -13310,11 +15902,12 @@ describe("acp: model-independent", () => {
           join(root.home, ".fx", "settings.json"),
           JSON.stringify({ permission: { edit: { [`${root.external}/**`]: "ask" } } }),
         );
+        const noteGate = deferred<Response>();
         const gateway = startDynamicFakeGateway((body) => {
           // The writer's one request: its write waits for an approval.
           if (!body.includes('"name":"subagent"')) return fileToolCall("child_write", target, "blocked\n");
           if (acpLatestUserIsReport(body)) return finalText("ACP_RELOAD_APPROVAL_REPORT_SEEN");
-          if (acpLatestPromptText(body).includes("I wait for your approval to run")) return finalText("ACP_RELOAD_APPROVAL_NOTE");
+          if (acpLatestPromptText(body).includes("I wait for your approval to run")) return noteGate.promise;
           if (acpLatestPromptText(body).includes("Report the writer's state")) return finalText("ACP_RELOAD_APPROVAL_NOTED");
           if (body.includes("reload_approval_call")) return finalText("ACP_RELOAD_APPROVAL_PARENT_DONE");
           return fakeGatewayToolCall("reload_approval_call", "subagent", {
@@ -13340,6 +15933,7 @@ describe("acp: model-independent", () => {
           acp.send(via === "session/cancel"
             ? { jsonrpc: "2.0", id: 7502, method: "session/cancel", params: {} }
             : { jsonrpc: "2.0", id: 7502, method: "session/load", params: { sessionId, mcpServers: [] } });
+          noteGate.resolve(finalText("ACP_RELOAD_APPROVAL_NOTE"));
           const stopped = await readUntilResponses(acp, [7501, 7502], TIMEOUT);
           expect(stopped.responses.get(7501).result.stopReason).toBe("cancelled");
           expect(stopped.responses.get(7502).error).toBeUndefined();
@@ -13347,12 +15941,23 @@ describe("acp: model-independent", () => {
           const outcomesBefore = reloadChildOutcomes(root.home, sessionId);
 
           const base = turns().length;
+          if (via === "session/cancel") acp.setHoldPermissionRequests(true);
           sendPrompt(acp, 7503, "Report the writer's state.");
           await waitForCondition("the next prompt's first request", () => turns().length > base, TIMEOUT);
           // Wherever the request puts the turn's list of subagents, it holds the writer's line.
           const note = JSON.stringify(acpGatewayRequest(turns()[base]!.body)).match(/- writer: [^\\"]*/)?.[0] ?? "";
           if (via === "session/cancel") {
-            // The wait goes on, so the prompt does too, until the user cancels it.
+            // The unanswered approval is now sent to the client and waits until the user cancels it.
+            let sawPermission = false;
+            const deadline = Date.now() + TIMEOUT;
+            while (Date.now() < deadline) {
+              const msg = await acp.readLine(Math.max(100, deadline - Date.now())) as any;
+              if (msg.method === "session/request_permission") {
+                sawPermission = true;
+                break;
+              }
+            }
+            expect(sawPermission).toBe(true);
             acp.send({ jsonrpc: "2.0", id: 7504, method: "session/cancel", params: {} });
           }
           const ended = await readUntilResponses(acp, via === "session/cancel" ? [7503, 7504] : [7503], TIMEOUT);
@@ -13369,6 +15974,7 @@ describe("acp: model-independent", () => {
           }
           expect(acp.stderr).toBe("");
         } finally {
+          noteGate.resolve(finalText("ACP_RELOAD_APPROVAL_NOTE"));
           await acp?.close();
           gateway.stop();
           rmSync(root.root, { recursive: true, force: true });
@@ -13653,6 +16259,7 @@ describe("acp: model-independent", () => {
         ["child_open_tool", "toolbox", { open: MCP_TOOL_NAME, kind: "tool" }],
         ["child_open_server", "toolbox", { open: "fixture", kind: "mcp_server" }],
         ["child_search", "toolbox", { search: "echo" }],
+        ["child_run_bash", "toolbox", { run: "bash", arguments: {} }],
       ];
       const gateway = startDynamicFakeGateway((body) => {
         if (!body.includes('"name":"subagent"')) {
@@ -13689,6 +16296,7 @@ describe("acp: model-independent", () => {
         const search = JSON.parse(reloadMcpResult(gateway, "child_search"));
         expect(search.mcp_state).toBe("servers_changed");
         expect(search.mcp_error).toBe(`MCP search is not available to this work: ${reason}`);
+        expect(reloadMcpResult(gateway, "child_run_bash")).toBe("No tool named bash is in the toolbox. Use toolbox search to find it.");
         expect(client.stderr).toBe("");
       } finally {
         writeFileSync(hold.release, "");

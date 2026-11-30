@@ -29,6 +29,10 @@
       "job": "diagnostics",
       "stability": "stable"
     },
+    "FX_DEBUG_REVIEW_RECORD": {
+      "job": "diagnostics",
+      "stability": "stable"
+    },
     "FX_DISABLE_KEYCHAIN": {
       "job": "credentials",
       "stability": "stable"
@@ -146,10 +150,6 @@
       "stability": "internal"
     },
     "FX_TEST_AUTH_LOCK_CONTENTION": {
-      "job": "test",
-      "stability": "internal"
-    },
-    "FX_TEST_C04_STREAM_ANSI_OSC8_FIXTURE": {
       "job": "test",
       "stability": "internal"
     },
@@ -285,6 +285,22 @@
       "job": "test",
       "stability": "internal"
     },
+    "FX_TEST_SESSION_FINALIZE_HELD": {
+      "job": "test",
+      "stability": "internal"
+    },
+    "FX_TEST_SESSION_FINALIZE_RELEASE": {
+      "job": "test",
+      "stability": "internal"
+    },
+    "FX_TEST_SESSION_OPEN_HELD": {
+      "job": "test",
+      "stability": "internal"
+    },
+    "FX_TEST_SESSION_OPEN_RELEASE": {
+      "job": "test",
+      "stability": "internal"
+    },
     "FX_TEST_SESSION_WRITE_HELD": {
       "job": "test",
       "stability": "internal"
@@ -318,10 +334,6 @@
       "stability": "internal"
     },
     "FX_TEST_SKIP_ONBOARDING": {
-      "job": "test",
-      "stability": "internal"
-    },
-    "FX_TEST_SKIP_WORKSPACE_TRUST": {
       "job": "test",
       "stability": "internal"
     },
@@ -494,14 +506,18 @@
     "FX_AI_GATEWAY_API_KEY": "Keychain service name for the AI Gateway API key, not an env var",
     "FX_GEMINI_API_KEY": "Keychain service name for the Gemini API key, not an env var",
     "FX_GOOGLE_SESSION_V1": "Keychain service name for Google AI Pro or Ultra plan sessions, not an env var",
+    "FX_HOOK_EVENT": "Set for each hook process; fx never reads it",
     "FX_MCP_OAUTH_CREDENTIALS_V3": "Keychain service name for MCP OAuth credentials, not an env var",
     "FX_MCP_PENDING_REVOCATIONS_V1": "Keychain service name for MCP logins' kept sign-outs, not an env var",
     "FX_OAUTH_PENDING_REVOCATIONS_V1": "Keychain service name for the fx login's kept sign-outs, not an env var",
     "FX_OAUTH_SESSION_V1": "Keychain service name for the fx OAuth session, not an env var",
     "FX_PARITY_LOG": "Set for the fake shell in a unit test; fx never reads it",
+    "FX_PROJECT_DIR": "Set for each hook process; fx never reads it",
+    "FX_SESSION_ID": "Set for each hook process; fx never reads it",
     "FX_TEST_AI_GATEWAY_API_KEY": "Keychain service name used by keychain tests, not an env var"
   },
   "external_env": [
+    "AI_AGENT",
     "AI_GATEWAY_API_KEY",
     "CMUX_WORKSPACE_ID",
     "COLORFGBG",
@@ -518,8 +534,12 @@
     "LANG",
     "NO_COLOR",
     "PATH",
+    "REX_BIN_DIR",
+    "REX_BLOCK",
+    "REX_SERVER",
     "SHELL",
     "SSH_CONNECTION",
+    "SSH_TTY",
     "TERM",
     "TERM_PROGRAM",
     "TMPDIR",
@@ -541,7 +561,6 @@
     "--version": "Detects a version request before any command parser runs.",
     "-v": "Short form of --version.",
     "--json": "Picks the error format when a command's own parser has rejected its arguments.",
-    "--stream-events": "Picks the stream-events error format when fx ask's own parser has rejected its arguments.",
     "--resume": "The fixed resume grammar: --resume takes an optional last or ID operand.",
     "--continue": "The fixed resume grammar.",
     "-c": "The fixed resume grammar.",
