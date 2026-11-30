@@ -1897,20 +1897,24 @@ pub fn Bindings(comptime App: type) type {
                 provider_runtime.supported(App) and
                 @hasDecl(App, "modelCompletions"))
             {
-                // The Ctrl+P picker or a card's picker owns the borrowed
-                // composer while a draft is stashed; seeding the inline
-                // "/model " flow there would overwrite the catalog query or
-                // the effort and fast stages.
+                // A card's picker owns the borrowed composer while a draft is
+                // stashed; seeding the inline "/model " flow there would
+                // overwrite its query or the effort and fast stages. A Ctrl+P
+                // picker already picks main's model for main's own worker.
                 const InputRuntime = @TypeOf(app.input_runtime);
                 if (comptime @hasField(InputRuntime, "model_picker_draft")) {
-                    if (app.input_runtime.model_picker_draft != null or app.input_runtime.card_model_picker_draft != null) return;
+                    if (app.input_runtime.card_model_picker_draft != null) return;
+                    if (app.input_runtime.model_picker_draft != null and agent.role != .subagent) return;
                 }
                 // A picker this agent's own worker opened changes that agent's
                 // model, so the choice reaches the subagent that waits, not
                 // the one on screen (`tests/tla/subagent/ViewWaits.tla`
-                // ActionReachesOwner).
+                // ActionReachesOwner). A Ctrl+P picker gives its draft back
+                // first, as it does for a card's "Change model".
                 if (comptime @hasField(App, "model_choice_target")) {
-                    if (agent.role == .subagent) app.model_choice_target = agent;
+                    if (agent.role == .subagent) {
+                        return input_completion_runtime.CompletionRuntime(App).openModelPickerForAgent(app, agent, "worker_model_picker");
+                    }
                 }
                 // The picker borrows the composer as its query box; the
                 // person's draft goes back when the pick or the close is done.
@@ -1927,11 +1931,20 @@ pub fn Bindings(comptime App: type) type {
                 @hasField(App, "auth") and
                 provider_picker_runtime.supported(App))
             {
+                const reason = "worker_google_api_key_prompt";
                 const InputRuntime = @TypeOf(app.input_runtime);
                 if (comptime @hasField(InputRuntime, "model_picker_draft")) {
-                    if (app.input_runtime.model_picker_draft != null or app.input_runtime.card_model_picker_draft != null) return;
+                    if (app.input_runtime.card_model_picker_draft != null) return;
+                    if (app.input_runtime.model_picker_draft != null) {
+                        // Main's own Ctrl+P picker already serves main's
+                        // worker. A hidden subagent's prompt takes the
+                        // composer, so the Ctrl+P flow gives its draft back.
+                        if (agent.role != .subagent) return;
+                        debug_trace.logf("input", "model picker closed and its query cleared reason={s} query_bytes={d}", .{ reason, app.input_runtime.edit_state.input.items.len });
+                        _ = app.input_runtime.restoreShortcutModelPickerDraft(app.alloc);
+                    }
                 }
-                input_completion_runtime.CompletionRuntime(App).closeComposerMenusForPicker(app, "worker_google_api_key_prompt");
+                input_completion_runtime.CompletionRuntime(App).closeComposerMenusForPicker(app, reason);
                 try provider_picker_runtime.Runtime(App).openGoogleApiKeyPrompt(app);
             }
         }
@@ -2322,19 +2335,23 @@ const FakeShell = struct {
     }
 };
 
+const FakeAgent = struct {
+    role: agents.Role = .instance,
+    change_tracker: change_tracker_mod.ChangeTracker = .{},
+    total_input_tokens: u64 = 0,
+    total_output_tokens: u64 = 0,
+    total_web_search_requests: u64 = 0,
+    session: FakeSession = .{},
+    worker: FakeWorker = .{},
+};
+
 const FakeApp = struct {
     alloc: std.mem.Allocator,
     input_runtime: core_input_runtime.Runtime = .{},
     selected_model: std.ArrayList(u8) = .empty,
     model_completion_values: []const []const u8 = &.{},
-    main_agent: struct {
-        change_tracker: change_tracker_mod.ChangeTracker = .{},
-        total_input_tokens: u64 = 0,
-        total_output_tokens: u64 = 0,
-        total_web_search_requests: u64 = 0,
-        session: FakeSession = .{},
-        worker: FakeWorker = .{},
-    } = .{},
+    main_agent: FakeAgent = .{},
+    model_choice_target: ?*FakeAgent = null,
     shell: FakeShell = .{},
     terminal: struct {
         alternate_screen_owner: enum { none, active } = .none,
@@ -3426,6 +3443,33 @@ test "worker bridge model picker callback stays out of the borrowed composer" {
     // The borrowed composer stays empty for the catalog menu's query box.
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.input_runtime.model_picker_draft != null);
+    try std.testing.expect(app.model_choice_target == null);
+}
+
+test "worker bridge model picker callback over a Ctrl+P picker serves a subagent and gives the draft back first" {
+    const current_model = "anthropic/claude-opus-4.8";
+    const completions = [_][]const u8{
+        "provider/model-0",
+        current_model,
+    };
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+    app.model_completion_values = &completions;
+    try app.selected_model.appendSlice(app.alloc, current_model);
+    app.agent().role = .subagent;
+    try app.input_runtime.textReplacementState().replace(app.alloc, "typed draft");
+    app.input_runtime.model_picker_draft = composer_stash.State.capture(
+        app.input_runtime.composerStashView(),
+    );
+    try app.input_runtime.textReplacementState().replace(app.alloc, "pro");
+    const deps = Bindings(FakeApp).workerEventHandlers((&app).agent());
+
+    try deps.open_model_picker(deps.ctx);
+
+    try std.testing.expect(app.model_choice_target == app.agent());
+    try std.testing.expect(app.input_runtime.model_picker_draft == null);
+    try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("typed draft", app.input_runtime.card_model_picker_draft.?.edit.input.items);
 }
 
 test "worker bridge model picker callback stays out of a card's model picker" {

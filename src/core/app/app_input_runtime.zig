@@ -1108,7 +1108,7 @@ pub fn Runtime(comptime App: type) type {
             }
 
             if (comptime runtime_profile.allows(App, .native_auth)) {
-                if (try app_auth_runtime.Runtime(App).routeAuthPickerByte(app, agent, byte)) return endArmedExitOnCtrlC(app, byte);
+                if (!modalPromptShows(app, agent) and try app_auth_runtime.Runtime(App).routeAuthPickerByte(app, agent, byte)) return endArmedExitOnCtrlC(app, byte);
             }
             if (try full_transcript_rt.routeByte(app, agent, byte)) return endArmedExitOnCtrlC(app, byte);
             if (try routeActiveModalInput(app, agent, raw, input_limits.decision_bytes)) return endArmedExitOnCtrlC(app, byte);
@@ -1177,7 +1177,13 @@ pub fn Runtime(comptime App: type) type {
                 return .done;
             }
 
-            if (app_auth_runtime.Runtime(App).routeAuthPickerEscapeAction(app, resolved)) {
+            // A paste still reaches an open sign-in code entry, which decides
+            // its own target, so a code pasted under a card is kept.
+            const auth_picker_hidden = switch (resolved) {
+                .paste_start, .paste_end => false,
+                else => modalPromptShows(app, agents.screenAgentOf(app)),
+            };
+            if (!auth_picker_hidden and app_auth_runtime.Runtime(App).routeAuthPickerEscapeAction(app, resolved)) {
                 return .done;
             }
 
@@ -2525,6 +2531,16 @@ pub fn Runtime(comptime App: type) type {
         fn waitCardHoldsKeys(app: *App, agent: *AppAgent) bool {
             if (comptime !agents.hasAgentField(App, "wait_card_prompt")) return false;
             return agent.wait_card_prompt.isActive() and !agentsMenuActive(app);
+        }
+
+        /// Whether a question, an approval, or a wait card shows on
+        /// `agent`'s screen. Each one hides the sign-in or key picker behind
+        /// it (`surface_frame`), so it takes the keys before the picker does.
+        /// The open agent list covers them all, as in `routeActiveModalInput`.
+        fn modalPromptShows(app: *App, agent: *AppAgent) bool {
+            if (agentsMenuActive(app)) return false;
+            if (agent.question_prompt.isActive() or approvalOwnsCurrentSurface(app, agent)) return true;
+            return waitCardHoldsKeys(app, agent);
         }
 
         fn forkMenuAsking(agent: *AppAgent) bool {
@@ -12173,6 +12189,39 @@ test "app_input_runtime a paste behind a wait card is dropped, and a sign-in cod
     try std.testing.expectEqual(paste_framing.Owner.auth_code, target.owner);
     try paste_rt.pasteDecodedText(&app, (&app).agent(), target, "secret-auth-code", RoutingFakeApp.input_byte_limit);
     try std.testing.expectEqualStrings("secret-auth-code", app.auth.sign_in_code_input.items);
+}
+
+test "app_input_runtime a wait card, question, or approval over the sign-in screen takes its keys before the hidden sign-in" {
+    const alloc = std.testing.allocator;
+    const Prompt = enum { wait_card, question, approval };
+    for ([_]Prompt{ .wait_card, .question, .approval }) |prompt| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try enterPendingDecodedTestSignIn(&app, alloc);
+        switch (prompt) {
+            .wait_card => app.agent().wait_card_prompt.active = true,
+            .question => try activateRoutingDecision(&app, .question),
+            .approval => try activateRoutingDecision(&app, .approval),
+        }
+        if (prompt == .wait_card) {
+            // Down moves the card's choice, and Tab, which would open the
+            // sign-in's code entry, is the card's to drop.
+            try feedRoutingBytes(&app, "\x1b[B");
+            try std.testing.expectEqual(@as(usize, 1), app.agent().wait_card_prompt.selected);
+            try feedRoutingBytes(&app, "\t");
+            try std.testing.expect(!app.auth.signInCodeEntryActive());
+        }
+
+        try feedRoutingBytes(&app, "\r");
+
+        switch (prompt) {
+            .wait_card => try std.testing.expectEqual(@as(usize, 1), app.wait_card_answers),
+            .question => try std.testing.expectEqual(@as(usize, 1), app.agent().worker.submitted_question_count),
+            .approval => try std.testing.expect(app.agent().worker.submitted_permission != null),
+        }
+        // The hidden sign-in is untouched until a picker closes it.
+        try std.testing.expect(app.auth.signInEntryActive());
+    }
 }
 
 const RoutingDraftKind = enum {

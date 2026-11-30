@@ -1371,20 +1371,21 @@ pub fn CompletionRuntime(comptime App: type) type {
 
         /// Opens the model picker for `agent`: the choice changes that
         /// agent's model, not the one on screen (`app.model_choice_target`).
-        pub fn openModelPickerForAgent(app: *App, agent: *AppAgent) !void {
+        /// `reason` names the opener in the traces of what it closes.
+        pub fn openModelPickerForAgent(app: *App, agent: *AppAgent, reason: []const u8) !void {
             if (comptime @hasField(App, "model_choice_target")) app.model_choice_target = agent;
             // The picker borrows the composer as its query box. The person's
             // draft goes back when the pick or the close is done, so a choice
             // made for a subagent never costs them what they typed.
             if (comptime @hasField(App, "input_runtime")) {
-                closeComposerMenusForPicker(app, "card_model_picker");
+                closeComposerMenusForPicker(app, reason);
                 // A Ctrl+P flow gives its draft back first, so the draft set
                 // aside below is the person's and not the catalog's query. A
                 // card picker already open keeps the draft it set aside.
                 const InputRuntime = @TypeOf(app.input_runtime);
                 if (comptime @hasField(InputRuntime, "model_picker_draft")) {
                     if (app.input_runtime.model_picker_draft != null) {
-                        debug_trace.logf("input", "model picker closed and its query cleared reason=card_model_picker query_bytes={d}", .{app.input_runtime.edit_state.input.items.len});
+                        debug_trace.logf("input", "model picker closed and its query cleared reason={s} query_bytes={d}", .{ reason, app.input_runtime.edit_state.input.items.len });
                         _ = app.input_runtime.restoreShortcutModelPickerDraft(app.alloc);
                     }
                 }
@@ -1419,15 +1420,26 @@ pub fn CompletionRuntime(comptime App: type) type {
             if (comptime @hasField(App, "skills")) {
                 if (app.skills.menu.active) app.skills.closeMenu();
             }
+            // The session picker, `/fork`, and a prompt that waits for a
+            // sign-in are the composer's agent's. A hidden subagent's events
+            // run with that subagent as the screen's owner (`visitScreen`), so
+            // `screenAgentOf` would name it.
+            const composer_agent: *AppAgent = if (comptime @hasField(App, "agent_on_screen"))
+                (if (app.agent_on_screen) |child| &child.agent else &app.main_agent)
+            else
+                agents.screenAgentOf(app);
+            if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "pickerView")) {
+                const auth_picker = app.auth.pickerView();
+                if (auth_picker.active) {
+                    // As Esc on it does, closing it ends a sign-in in progress
+                    // and clears a half-typed code or key, and a prompt that
+                    // waited for the sign-in is not sent; Up brings it back.
+                    debug_trace.logf("input", "auth picker closed reason={s} stage={s}", .{ reason, @tagName(auth_picker.stage) });
+                    if (comptime @hasDecl(App, "cancelPromptRetryAfterAuth")) app.cancelPromptRetryAfterAuth(composer_agent);
+                    app.auth.closePicker(app.alloc);
+                }
+            }
             if (comptime agents.hasAgentField(App, "session_persistence")) {
-                // The session picker and `/fork` are the composer's agent's.
-                // A hidden subagent's events run with that subagent as the
-                // screen's owner (`visitScreen`), so `screenAgentOf` would
-                // name it.
-                const composer_agent: *AppAgent = if (comptime @hasField(App, "agent_on_screen"))
-                    (if (app.agent_on_screen) |child| &child.agent else &app.main_agent)
-                else
-                    agents.screenAgentOf(app);
                 if (composer_agent.session_persistence.session_picker.active) {
                     app_session_runtime.Runtime(App).cancelSessionPickerToComposer(app, composer_agent);
                 }
