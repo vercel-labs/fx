@@ -304,8 +304,14 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
         },
     )
 
-    @staticmethod
-    def _eval_gha_value(raw_value: str, case: dict[str, object]) -> object:
+    @classmethod
+    def _eval_gha_value(
+        cls,
+        raw_value: str,
+        case: dict[str, object],
+        *,
+        status_calls: set[str] | None = None,
+    ) -> object:
         # Evaluate plain text or `${{ ... }}` / `prefix-${{ ... }}` templates.
         if "${{" not in raw_value:
             return raw_value
@@ -372,34 +378,42 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
                 left = parse_and()
                 while (tok := peek()) == ("OP", "||"):
                     consume()
-                    right = parse_and()
-                    left = left if truthy(left) else right
+                    if truthy(left):
+                        # Short-circuit without skipping syntax validation? Evaluate
+                        # only when reachable; discard status calls from dead branches.
+                        ignored_calls: set[str] = set()
+                        parse_and(ignored_calls)
+                    else:
+                        left = parse_and()
                 return left
 
-            def parse_and() -> object:
-                left = parse_cmp()
+            def parse_and(branch_calls: set[str] | None = status_calls) -> object:
+                left = parse_cmp(branch_calls)
                 while (tok := peek()) == ("OP", "&&"):
                     consume()
-                    right = parse_cmp()
-                    left = right if truthy(left) else left
+                    if not truthy(left):
+                        ignored_calls: set[str] = set()
+                        parse_cmp(ignored_calls)
+                    else:
+                        left = parse_cmp(branch_calls)
                 return left
 
-            def parse_cmp() -> object:
-                left = parse_unary()
+            def parse_cmp(branch_calls: set[str] | None = status_calls) -> object:
+                left = parse_unary(branch_calls)
                 while (tok := peek()) in (("OP", "=="), ("OP", "!=")):
                     op = consume()[1]
-                    right = parse_unary()
+                    right = parse_unary(branch_calls)
                     eq = left == right
                     left = eq if op == "==" else not eq
                 return left
 
-            def parse_unary() -> object:
+            def parse_unary(branch_calls: set[str] | None = status_calls) -> object:
                 if peek() == ("!", "!"):
                     consume()
-                    return not truthy(parse_unary())
-                return parse_primary()
+                    return not truthy(parse_unary(branch_calls))
+                return parse_primary(branch_calls)
 
-            def parse_primary() -> object:
+            def parse_primary(branch_calls: set[str] | None = status_calls) -> object:
                 tok = peek()
                 if tok is None:
                     raise AssertionError(f"unexpected end of {expr!r}")
@@ -422,6 +436,8 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
                                 args.append(parse_or())
                         consume(")")
                         if name == "always":
+                            if branch_calls is not None:
+                                branch_calls.add("always")
                             return True
                         if name == "format":
                             out = str(args[0])
@@ -457,14 +473,30 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
             idx = end + 2
         return "".join(out)
 
+    @classmethod
+    def _eval_job_if(
+        cls,
+        raw_value: str,
+        case: dict[str, object],
+        *,
+        upstream_ok: bool = True,
+    ) -> bool:
+        status_calls: set[str] = set()
+        cond = bool(cls._eval_gha_value(raw_value, case, status_calls=status_calls))
+        # GitHub Actions wraps `if:` in `success() && (...)` unless a status
+        # check function such as `always()` is called.
+        if not upstream_ok and "always" not in status_calls:
+            return False
+        return cond
+
     @staticmethod
     def _workflow_lines() -> list[str]:
         return (REPO_ROOT / ".github" / "workflows" / "macos.yml").read_text(encoding="utf-8").splitlines()
 
     @staticmethod
-    def _job_field(lines: list[str], job_id: str, key: str) -> str | None:
+    def _job_lines(lines: list[str], job_id: str) -> list[str]:
         in_job = False
-        prefix = f"    {key}:"
+        collected: list[str] = []
         for line in lines:
             if not line.strip() or line.lstrip().startswith("#"):
                 continue
@@ -474,8 +506,15 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
             if in_job:
                 if line.startswith("  ") and not line.startswith("    "):
                     break
-                if line.startswith(prefix):
-                    return line[len(prefix) :].strip()
+                collected.append(line)
+        return collected
+
+    @classmethod
+    def _job_field(cls, lines: list[str], job_id: str, key: str) -> str | None:
+        prefix = f"    {key}:"
+        for line in cls._job_lines(lines, job_id):
+            if line.startswith(prefix):
+                return line[len(prefix) :].strip()
         return None
 
     def test_a_concurrency_group_isolates_ignored_label_events(self) -> None:
@@ -529,23 +568,32 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
         self.assertIsNotNone(summary_name)
         self.assertIsNotNone(summary_if)
         assert summary_name is not None and summary_if is not None
+        # GitHub does not evaluate `${{ ... }}` in `jobs.<id>.name` for a skipped
+        # job, so keeping `name:` as an expression prevents a skipped run from
+        # emitting the literal `"macOS arm64"` check name.
+        self.assertTrue(summary_name.startswith("${{") and summary_name.endswith("}}"), summary_name)
 
         for case in self.CASES:
             with self.subTest(case=case["name"]):
                 name_val = self._eval_gha_value(summary_name, case)
-                if_val = bool(self._eval_gha_value(summary_if, case))
+                if_val = self._eval_job_if(summary_if, case, upstream_ok=True)
+                cancelled_if_val = self._eval_job_if(summary_if, case, upstream_ok=False)
                 if case["ignored"]:
                     self.assertNotEqual("macOS arm64", name_val)
                     self.assertFalse(if_val)
+                    self.assertFalse(cancelled_if_val)
                 else:
                     self.assertEqual("macOS arm64", name_val)
                     self.assertTrue(if_val)
+                    self.assertTrue(cancelled_if_val)
 
     def test_e_labeled_event_and_ci_macos_label_check_stay_intact(self) -> None:
         lines = self._workflow_lines()
         self.assertIn("    types: [opened, synchronize, reopened, labeled]", lines)
-        self.assertIn("ci:macos", lines[46])
-        self.assertIn("MACOS_REQUESTED:", lines[46])
+        detect_lines = self._job_lines(lines, "detect")
+        requested_lines = [line for line in detect_lines if line.lstrip().startswith("MACOS_REQUESTED:")]
+        self.assertEqual(1, len(requested_lines), requested_lines)
+        self.assertIn("ci:macos", requested_lines[0])
 
 
 if __name__ == "__main__":

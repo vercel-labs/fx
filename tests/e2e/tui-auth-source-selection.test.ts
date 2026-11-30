@@ -1607,7 +1607,7 @@ for (const gatewayState of ["absent", "rejected"] as const) {
       // The fallback to Grok loads its catalog after the sign-out notice.
       await waitForNewScrollbackText(session, "Switched to Grok subscription", grokSwitches);
       await openProviderPicker(session);
-      expect(await session.capturePane()).toContain("grok   · current");
+      expect(await session.capturePane()).toMatch(/\bgrok +· current/);
       await session.sendKeys("Escape");
       await session.sendKeys("C-u");
       await session.sendText("Use the remaining subscription.");
@@ -1721,9 +1721,7 @@ tmuxTest("provider recovery stays signed out when no replacement is connected", 
   await session.waitForText("Signed out of Codex.", TIMEOUT);
   await openProviderPicker(session);
   const pane = await session.capturePane();
-  expect(pane).not.toContain("codex  · current");
-  expect(pane).not.toContain("vercel · current");
-  expect(pane).not.toContain("grok   · current");
+  expect(pane).not.toMatch(/\b(vercel|codex|grok|google) +· /);
   expect(existsSync(join(home, ".fx", "chatgpt-auth.json"))).toBe(false);
   expect(gateway.requests).toHaveLength(0);
   expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -11372,10 +11370,10 @@ tmuxTest(
         pane.includes("vercel") &&
         pane.includes("codex") &&
         pane.includes("grok") &&
-        pane.includes("google · Google (AI Pro or Ultra plan, or Gemini API key)"),
+        /^\s*google\s*$/m.test(pane),
       TIMEOUT,
     );
-    expect(providerList).toContain("Google (AI Pro or Ultra plan, or Gemini API key)");
+    expect(providerList).not.toContain("Gemini API key");
 
     await session.sendKeys("Down");
     await session.sendKeys("Down");

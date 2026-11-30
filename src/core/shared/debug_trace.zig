@@ -512,22 +512,7 @@ fn fallbackLogPathForMillis(alloc: Allocator, millis: i64) ![]u8 {
 
 fn ensureParentDir(path: []const u8) !void {
     const parent = std.Io.Dir.path.dirname(path) orelse return;
-    try makeAbsolutePath(parent);
-}
-
-fn makeAbsolutePath(path: []const u8) !void {
-    const zio = io_mod.getIo();
-    std.Io.Dir.createDirAbsolute(zio, path, .default_dir) catch |err| switch (err) {
-        error.PathAlreadyExists => {},
-        else => {
-            if (std.Io.Dir.path.dirname(path)) |parent| {
-                try makeAbsolutePath(parent);
-                try std.Io.Dir.createDirAbsolute(zio, path, .default_dir);
-            } else {
-                return err;
-            }
-        },
-    };
+    try io_mod.makeDirRecursive(parent);
 }
 
 fn tmpRoot(alloc: Allocator, tmp: std.testing.TmpDir) ![]u8 {
@@ -986,5 +971,61 @@ test "a cancel that arrives while a task writes trace lines reaches the task" {
         var task = try io.concurrent(logUntilCanceled, .{io});
         try io.sleep(.fromMilliseconds(cancel_after_ms), .awake);
         try std.testing.expectError(error.Canceled, task.cancel(io));
+    }
+}
+
+const parent_dir_race_threads = 8;
+const parent_dir_race_rounds = 100;
+
+const ParentDirRacer = struct {
+    path: []const u8,
+    go: *const std.atomic.Value(bool),
+    err: ?anyerror = null,
+
+    fn run(self: *ParentDirRacer) void {
+        while (!self.go.load(.acquire)) std.atomic.spinLoopHint();
+        ensureParentDir(self.path) catch |err| {
+            self.err = err;
+        };
+    }
+};
+
+/// Runs `ensureParentDir(path)` on several threads at once. Every thread is
+/// joined before this returns, and the first error any thread got is returned.
+fn ensureParentDirRace(path: []const u8) !void {
+    var go = std.atomic.Value(bool).init(false);
+    var racers: [parent_dir_race_threads]ParentDirRacer = undefined;
+    var threads: [parent_dir_race_threads]std.Thread = undefined;
+    var started: usize = 0;
+    defer {
+        go.store(true, .release);
+        for (threads[0..started]) |thread| thread.join();
+    }
+    for (&racers, &threads) |*racer, *thread| {
+        racer.* = .{ .path = path, .go = &go };
+        thread.* = try std.Thread.spawn(.{}, ParentDirRacer.run, .{racer});
+        started += 1;
+    }
+    go.store(true, .release);
+    for (threads[0..started]) |thread| thread.join();
+    started = 0;
+    for (racers) |racer| {
+        if (racer.err) |err| return err;
+    }
+}
+
+test "ensureParentDir: threads that create one deep trace folder at once all succeed" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(alloc, tmp);
+    defer alloc.free(root);
+
+    for (0..parent_dir_race_rounds) |round| {
+        const log_path = try alloc.print("{s}/round-{d}/a/b/c/trace.log", .{ root, round });
+        defer alloc.free(log_path);
+        try ensureParentDirRace(log_path);
+        var dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), std.Io.Dir.path.dirname(log_path).?, .{});
+        dir.close(io_mod.getIo());
     }
 }

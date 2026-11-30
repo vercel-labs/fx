@@ -278,8 +278,7 @@ export async function runTask(
       exitedCleanly = result.code === 0;
       answer = finalOutput(result.stdout);
     }
-    // Let the proxy finish reading the last stream.
-    await Bun.sleep(2000);
+    await proxy.flush();
   } finally {
     proxy.stop();
     rmSync(root, { recursive: true, force: true });
