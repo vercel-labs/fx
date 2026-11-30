@@ -11829,6 +11829,51 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "a model tool call whose arguments nest past the stringify limit fails as invalid JSON does",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-deep-arguments-");
+      const target = join(root.workspace, "never-written.txt");
+      const deepCallId = "acp_deep_1";
+      const deepPad = `${"[".repeat(600)}${"]".repeat(600)}`;
+      const deepArguments = `{"path":${JSON.stringify(target)},"content":"x","pad":${deepPad}}`;
+      const gateway = startFakeGateway([
+        fakeGatewaySerializedToolCall(deepCallId, "write_file", deepArguments, "ACP needs one detail."),
+        finalText("ACP recovered normally."),
+      ]);
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: fakeGatewayEnv(root, gateway),
+        });
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        const result = await runPrompt(client, "Write the file with a deep argument.", TIMEOUT);
+
+        expect(result.promptResult.error).toBeUndefined();
+        expect(result.promptResult.result.stopReason).toBe("end_turn");
+        expect(JSON.stringify(result.messages)).toContain("ACP recovered normally.");
+        expect(
+          result.messages.some(
+            (message: any) => message.method === "session/request_permission",
+          ),
+        ).toBe(false);
+        expect(gateway.requests).toHaveLength(2);
+        expect(gateway.requests[1].body).toContain(`"toolCallId":"${deepCallId}"`);
+        expect(gateway.requests[1].body).toContain('"input":{}');
+        expect(gateway.requests[1].body).toContain("tool_execution_failed");
+        expect(gateway.requests[1].body).not.toContain(deepPad);
+        expect(existsSync(target)).toBe(false);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "missing API key returns JSON-RPC error on initialize",
     async () => {
       const root = createIsolatedRoot("fx-acp-missing-auth-");
