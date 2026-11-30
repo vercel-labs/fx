@@ -9372,24 +9372,31 @@ const BusySubagentCrash = struct {
     }
 };
 
+/// A subagent host whose children never run, for tests that use only its
+/// locks.
+const IdleSubagentHost = struct {
+    const authority = @import("core/subagent/authority.zig");
+
+    fn create(alloc: Allocator, parent: *@import("core/subagent/child_state.zig").TestParent) !*subagent_tool_host.Runtime {
+        return subagent_tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = resolve }, .{ .run_fn = run });
+    }
+
+    fn resolve(_: ?*anyopaque, a: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
+        return authority.HostAuthority.capture(a, &.{}, &.{}, .{}, &.{});
+    }
+
+    fn run(_: ?*anyopaque, _: *subagent_execution.TurnContext, _: subagent_domain.QueuedMessage, _: subagent_domain.AdmissionSnapshot, _: *std.atomic.Value(bool)) subagent_execution.ServiceError!subagent_execution.RunOutcome {
+        return error.ProviderFailed;
+    }
+};
+
 /// Saves a crash report while subagent `busy-child`, on screen or not, and
 /// its host are busy, and checks that the save does not wait for them and
 /// says what it could not read.
 fn expectCrashReportSkipsBusySubagent(on_screen: bool) !void {
     const alloc = std.testing.allocator;
     const child_state = @import("core/subagent/child_state.zig");
-    const authority = @import("core/subagent/authority.zig");
     const testing_event = @import("core/shared/testing_event.zig");
-    // A host whose children never run: only its locks are used.
-    const Idle = struct {
-        fn resolve(_: ?*anyopaque, a: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
-            return authority.HostAuthority.capture(a, &.{}, &.{}, .{}, &.{});
-        }
-
-        fn run(_: ?*anyopaque, _: *subagent_execution.TurnContext, _: subagent_domain.QueuedMessage, _: subagent_domain.AdmissionSnapshot, _: *std.atomic.Value(bool)) subagent_execution.ServiceError!subagent_execution.RunOutcome {
-            return error.ProviderFailed;
-        }
-    };
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
@@ -9399,7 +9406,7 @@ fn expectCrashReportSkipsBusySubagent(on_screen: bool) !void {
     var parent: child_state.TestParent = undefined;
     try parent.init(alloc);
     defer parent.deinit();
-    const parent_host = try subagent_tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = Idle.resolve }, .{ .run_fn = Idle.run });
+    const parent_host = try IdleSubagentHost.create(alloc, &parent);
     defer parent_host.deinit();
 
     var fixture: EndsFixture = undefined;
@@ -9479,6 +9486,283 @@ test "a crash report does not wait on a busy subagent that is not on screen" {
 
 test "a crash report does not wait on a busy subagent on screen" {
     try expectCrashReportSkipsBusySubagent(true);
+}
+
+/// Saves a crash report on a thread of its own, so a test can hold what the
+/// save must not wait on, see whether the save finished within the test limit,
+/// and then let go, so the thread always ends.
+const CrashSave = struct {
+    const testing_event = @import("core/shared/testing_event.zig");
+
+    app: *App,
+    thread: std.Thread = undefined,
+    finished: std.Io.Event = .unset,
+    saved: ?trace_report.SavedCrashReport = null,
+    failure: ?anyerror = null,
+
+    fn start(self: *CrashSave) !void {
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+    }
+
+    fn run(self: *CrashSave) void {
+        defer self.finished.set(io_mod.getIo());
+        self.saved = self.app.writeCrashReport(error.Unexpected) catch |err| {
+            self.failure = err;
+            return;
+        };
+    }
+
+    /// Whether the save finished within `testing_event.setInTime`'s limit.
+    fn finishedInTime(self: *CrashSave) bool {
+        return testing_event.setInTime(&self.finished);
+    }
+
+    /// Waits for the save to end and returns the report it saved, which the
+    /// caller owns.
+    fn report(self: *CrashSave, alloc: Allocator) ![]u8 {
+        self.thread.join();
+        if (self.failure) |err| return err;
+        const saved = self.saved.?;
+        defer alloc.free(saved.path);
+        return readSavedCrashReport(alloc, saved.path);
+    }
+};
+
+/// The crash report saved at `path`, read whole. The caller owns it.
+fn readSavedCrashReport(alloc: Allocator, path: []const u8) ![]u8 {
+    const report_max_bytes: usize = 16 * 1024 * 1024;
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{});
+    defer file.close(io_mod.getIo());
+    return io_mod.readFileToEnd(alloc, &file, report_max_bytes);
+}
+
+/// The records of a JSON Lines report, parsed into `arena`.
+fn reportRecords(arena: Allocator, report: []const u8) ![]const std.json.ObjectMap {
+    var records: std.ArrayList(std.json.ObjectMap) = .empty;
+    var lines = std.mem.splitScalar(u8, report, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{ .allocate = .alloc_always });
+        try records.append(arena, value.object);
+    }
+    return records.items;
+}
+
+/// The one record of type `kind`.
+fn reportRecord(records: []const std.json.ObjectMap, kind: []const u8) !std.json.ObjectMap {
+    return reportRecordWith(records, kind, "type", kind);
+}
+
+/// The one record of type `kind` whose text field `key` is `value`.
+fn reportRecordWith(records: []const std.json.ObjectMap, kind: []const u8, key: []const u8, value: []const u8) !std.json.ObjectMap {
+    var found: ?std.json.ObjectMap = null;
+    for (records) |record| {
+        if (!std.mem.eql(u8, try crashReportText(record, "type"), kind)) continue;
+        if (!std.mem.eql(u8, try crashReportText(record, key), value)) continue;
+        if (found != null) return error.TestExpectedOneRecord;
+        found = record;
+    }
+    return found orelse error.TestExpectedRecord;
+}
+
+fn reportRecordCount(records: []const std.json.ObjectMap, kind: []const u8) !usize {
+    var count: usize = 0;
+    for (records) |record| {
+        if (std.mem.eql(u8, try crashReportText(record, "type"), kind)) count += 1;
+    }
+    return count;
+}
+
+/// Checks that a report lists the one session approval the permission tests
+/// give: `shell` for `zig build`.
+fn expectReportListsApproval(report: []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const records = try reportRecords(arena_state.allocator(), report);
+    const permissions_record = try reportRecord(records, "permissions");
+    try std.testing.expectEqual(@as(i64, 1), (permissions_record.get("grants") orelse return error.TestExpectedField).integer);
+    try std.testing.expect(permissions_record.get("status") == null);
+    const grant = try reportRecord(records, "permission_grant");
+    try std.testing.expectEqualStrings("shell", try crashReportText(grant, "tool"));
+    try std.testing.expectEqualStrings("zig build", try crashReportText(grant, "target"));
+}
+
+test "a crash report does not wait on a busy permission authority lock" {
+    const alloc = std.testing.allocator;
+    const Permission = app_permission_runtime.Runtime(App);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const test_home = try TestHome.install(alloc, home);
+    defer test_home.deinit();
+    var fixture: EndsFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const app = &fixture.app;
+    try Permission.allowForSession(app, &app.main_agent, "shell", "zig build", 0);
+    defer Permission.deinitSessionGrants(app, &app.main_agent);
+
+    // Held as a subagent's worker holds it while it records an approval.
+    const authority = &app.permission_state.authority_mutex;
+    var save: CrashSave = .{ .app = app };
+    authority.lockUncancelable(io_mod.getIo());
+    const in_time = held: {
+        defer authority.unlock(io_mod.getIo());
+        try save.start();
+        break :held save.finishedInTime();
+    };
+    const report = try save.report(alloc);
+    defer alloc.free(report);
+    if (!in_time) return error.CrashReportWaitedOnAuthorityLock;
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const records = try reportRecords(arena_state.allocator(), report);
+    const permissions_record = try reportRecord(records, "permissions");
+    try std.testing.expectEqualStrings("unavailable", try crashReportText(permissions_record, "status"));
+    try std.testing.expectEqualStrings("lock_busy", try crashReportText(permissions_record, "reason"));
+    try std.testing.expect(permissions_record.get("grants") == null);
+    try std.testing.expectEqual(@as(usize, 0), try reportRecordCount(records, "permission_grant"));
+}
+
+test "a crash report lists the session approvals while the authority lock is free" {
+    const alloc = std.testing.allocator;
+    const Permission = app_permission_runtime.Runtime(App);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const test_home = try TestHome.install(alloc, home);
+    defer test_home.deinit();
+    var fixture: EndsFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const app = &fixture.app;
+    try Permission.allowForSession(app, &app.main_agent, "shell", "zig build", 0);
+    defer Permission.deinitSessionGrants(app, &app.main_agent);
+
+    const saved = try app.writeCrashReport(error.Unexpected);
+    defer alloc.free(saved.path);
+    const report = try readSavedCrashReport(alloc, saved.path);
+    defer alloc.free(report);
+    try expectReportListsApproval(report);
+}
+
+test "a /trace report lists the session approvals" {
+    const alloc = std.testing.allocator;
+    const Permission = app_permission_runtime.Runtime(App);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const test_home = try TestHome.install(alloc, home);
+    defer test_home.deinit();
+    var fixture: EndsFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const app = &fixture.app;
+    try Permission.allowForSession(app, &app.main_agent, "shell", "zig build", 0);
+    defer Permission.deinitSessionGrants(app, &app.main_agent);
+
+    const built = try trace_report.build(app);
+    defer alloc.free(built.bytes);
+    try expectReportListsApproval(built.bytes);
+}
+
+test "a crash report does not wait on a busy subagent host while the subagent's worker is free" {
+    const alloc = std.testing.allocator;
+    const child_state = @import("core/subagent/child_state.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const test_home = try TestHome.install(alloc, home);
+    defer test_home.deinit();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const parent_host = try IdleSubagentHost.create(alloc, &parent);
+    defer parent_host.deinit();
+    var fixture: EndsFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const app = &fixture.app;
+    const child = try addTestChildAgent(app, "free-child");
+    child.parent_host = parent_host;
+    App.AgentsAppRuntime.noteChildTurnFinished(app, &child.agent, .{ .turn_id = 1, .outcome = .failed });
+
+    // Only the host's admission lock is held, as a host call holds it. The
+    // worker lock stays free, so only a registry read could wait on it.
+    var save: CrashSave = .{ .app = app };
+    parent_host.admission_mutex.lockUncancelable(io_mod.getIo());
+    const in_time = held: {
+        defer parent_host.admission_mutex.unlock(io_mod.getIo());
+        try save.start();
+        break :held save.finishedInTime();
+    };
+    const report = try save.report(alloc);
+    defer alloc.free(report);
+    if (!in_time) return error.CrashReportWaitedOnSubagentHost;
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const records = try reportRecords(arena_state.allocator(), report);
+    const subagents = try reportRecord(records, "subagents");
+    const registry = (subagents.get("registry") orelse return error.TestExpectedRegistry).object;
+    try std.testing.expectEqualStrings("skipped", try crashReportText(registry, "status"));
+    try std.testing.expectEqualStrings("crash_report", try crashReportText(registry, "reason"));
+    // The free worker is read, so the row says how its turn ended.
+    const row = try reportRecordWith(records, "subagent", "session_id", "free-child");
+    try std.testing.expectEqualStrings("failed", try crashReportText(row, "state"));
+    try std.testing.expectEqualStrings("unknown", try crashReportText(row, "activity"));
+    try std.testing.expectEqualStrings("unknown", try crashReportText(row, "last_outcome"));
+}
+
+test "a crash report does not wait for a real MCP host to read the saved logins" {
+    const alloc = std.testing.allocator;
+    const Fixture = @import("core/mcp_host/fake_server.zig").Fixture;
+    const mcp_contract = @import("core/mcp/mcp_contract.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const test_home = try TestHome.install(alloc, home);
+    defer test_home.deinit();
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    const mcp = try mcp_host.Host.create(alloc, std.testing.io, &configs, &f.inherited, f.options(), .{});
+    defer mcp.destroy();
+    // The host's owner sets this once, after it gives the servers their saved
+    // logins. Unset again, it stands for a read that has not ended, as when
+    // the Keychain does not answer.
+    const restored = &mcp.runtime.credentials_restored;
+    restored.waitUncancelable(io_mod.getIo());
+    restored.reset();
+    defer restored.set(io_mod.getIo());
+    var fixture: EndsFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const app = &fixture.app;
+    app.mcp.host = mcp;
+    defer app.mcp.host = null;
+
+    var save: CrashSave = .{ .app = app };
+    try save.start();
+    const in_time = save.finishedInTime();
+    restored.set(io_mod.getIo());
+    const report = try save.report(alloc);
+    defer alloc.free(report);
+    if (!in_time) return error.CrashReportWaitedForMcpLogins;
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const records = try reportRecords(arena_state.allocator(), report);
+    const context = try reportRecord(records, "runtime_context");
+    try std.testing.expectEqual(@as(i64, 1), (context.get("mcp_servers") orelse return error.TestExpectedField).integer);
+    _ = try reportRecordWith(records, "mcp_server", "name", "fake");
 }
 
 test "an instance's row keeps its states whatever its turns did" {
