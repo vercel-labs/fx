@@ -142,7 +142,12 @@ def zig_files(paths, errors, warnings):
             errors.append(f"{display(p)}: {e.strerror or e}")
             continue
         if stat.S_ISLNK(st.st_mode):
-            if os.path.isdir(p):
+            try:
+                target = os.stat(p)
+            except OSError as e:
+                errors.append(f"{display(p)}: {e.strerror or e}")
+                continue
+            if stat.S_ISDIR(target.st_mode):
                 yield from _walk(p, errors, warnings)
             else:
                 errors.append(f"{display(p)}: is a symbolic link; pass the file it points to")
