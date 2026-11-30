@@ -1396,16 +1396,18 @@ pub fn CompletionRuntime(comptime App: type) type {
         /// A model picker or key prompt that a worker or a card opens takes
         /// the composer, so every menu that holds the composer or the footer
         /// closes first: one left open would hide it or take Enter, Esc, and
-        /// Ctrl+C ahead of it. `/effort`, `/usage`, and the agent list give
-        /// back the draft they set aside, so their query is never kept as the
-        /// draft. The other menus set nothing aside, so the composer keeps its
-        /// text: a shortcut bound to `/help` or `/status` opens it over the
-        /// person's draft, and a `$` skill list reads its query from the draft.
+        /// Ctrl+C ahead of it. `/effort`, `/usage`, help, and the agent list
+        /// give back the draft they set aside, so their query is never kept as
+        /// the draft. The other menus set nothing aside, so the composer keeps
+        /// its text: a shortcut bound to `/status` opens it over the person's
+        /// draft, and a `$` skill list reads its query from the draft.
         pub fn closeComposerMenusForPicker(app: *App, reason: []const u8) void {
             const InputRuntime = @TypeOf(app.input_runtime);
             if (comptime @hasDecl(InputRuntime, "cancelEffortMenu")) _ = app.input_runtime.cancelEffortMenu(app.alloc, reason);
             if (comptime @hasField(InputRuntime, "usage_menu")) app_commands.Handlers(App).closeUsageMenu(app, reason);
-            if (comptime @hasField(InputRuntime, "help_menu")) app.input_runtime.help_menu.close();
+            if (comptime @hasDecl(InputRuntime, "closeHelpMenu")) {
+                _ = app.input_runtime.closeHelpMenu(app.alloc, reason, false);
+            } else if (comptime @hasField(InputRuntime, "help_menu")) app.input_runtime.help_menu.close();
             if (comptime @hasField(InputRuntime, "settings_menu")) app.input_runtime.settings_menu.close();
             if (comptime @hasField(InputRuntime, "statusline_menu")) app.input_runtime.statusline_menu.close();
             if (comptime @hasField(InputRuntime, "info_panel")) app.input_runtime.info_panel.close();

@@ -5646,6 +5646,58 @@ describe.skipIf(SKIP)("tui: custom shortcuts", () => {
     TEST_TIMEOUT,
   );
 
+  test.each([
+    { draft: "typed", close: "Escape" },
+    { draft: "typed", close: "C-c" },
+    { draft: "browsed", close: "Escape" },
+  ])(
+    "custom shortcut to /help over a $draft draft sets it aside, and $close gives it back",
+    async ({ draft, close }) => {
+      const fixture = createModelsMenuFixture();
+      writeProfile(fixture.settingsPath, { shortcuts: { "ctrl+f": "/help" } });
+      const fake = startFakeGateway([fakeGatewayFinalText("PRIOR_REPLY_DONE")], { models: CURRENT_CATALOG });
+      session = await openShell(fixture, fake, CURRENT_FAST);
+      const liveComposer = (pane: string) => {
+        const grid = pane.split("\n");
+        return grid[composerRow(grid) - 1] ?? "";
+      };
+      await session.sendText("prior prompt");
+      await session.waitForPane(replySettled("PRIOR_REPLY_DONE"), TIMEOUT);
+
+      await session.sendLiteralText("keep my help draft");
+      await session.waitForPane((pane) => liveComposer(pane).includes("keep my help draft"), TIMEOUT);
+      if (draft === "browsed") {
+        // Up recalls the last prompt over the draft, and Ctrl+U clears it,
+        // so history browsing holds the draft behind an empty composer.
+        await session.sendKeys("C-a");
+        await session.sendKeys("Up");
+        await session.waitForPane((pane) => liveComposer(pane).includes("prior prompt"), TIMEOUT);
+        await session.sendKeys("C-u");
+        await session.waitForPane((pane) => liveComposer(pane).trim().length === 1, TIMEOUT);
+      }
+
+      // Help opens with an empty query, so the draft is not its search.
+      await session.sendHexBytes(["06"]);
+      await session.waitForPane(
+        (pane) => pane.includes("Commands ") && liveComposer(pane).trim().length === 1,
+        TIMEOUT,
+      );
+      await session.sendLiteral("mo");
+      await session.waitForPane((pane) => pane.includes("Commands ") && liveComposer(pane).includes("mo"), TIMEOUT);
+
+      await session.sendKeys(close);
+      await session.waitForPane((pane) => !pane.includes("Commands "), TIMEOUT);
+      if (draft === "browsed") {
+        await session.sendKeys("Down");
+      }
+      const pane = await session.waitForPane((current) => liveComposer(current).includes("keep my help draft"), TIMEOUT);
+      expect(liveComposer(pane)).not.toContain("mo");
+      expect(fake.requests).toHaveLength(1);
+      expect(session.isAlive()).toBe(true);
+    },
+    TEST_TIMEOUT,
+  );
+
   test(
     "custom shortcut ctrl+f during a running turn ends the double-Esc interrupt, so the turn keeps running",
     async () => {

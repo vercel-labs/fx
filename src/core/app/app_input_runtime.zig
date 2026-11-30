@@ -2729,13 +2729,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn closeHelpMenu(app: *App, clear_query: bool) bool {
-            if (!app.input_runtime.help_menu.active) return false;
-            app.input_runtime.help_menu.close();
-            if (clear_query) {
-                app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
-            }
-            return true;
+            return app.input_runtime.closeHelpMenu(app.alloc, "cancel", clear_query);
         }
 
         fn closeSettingsMenu(app: *App, clear_query: bool) bool {
@@ -3262,6 +3256,19 @@ pub fn Runtime(comptime App: type) type {
 
         fn submitHelpMenuSelection(app: *App, max_input_len: usize, max_prompt_history: usize) !bool {
             if (!app.input_runtime.help_menu.active) return false;
+            // A command picked in help replaces the composer, as a typed one
+            // does. Over a draft the menu set aside, Enter runs nothing and
+            // gives the draft back.
+            if (app.input_runtime.help_menu_draft != null) {
+                _ = app.input_runtime.closeHelpMenu(app.alloc, "enter_over_draft", true);
+                try app.writeDomainNotice(.{
+                    .topic = "help",
+                    .tone = .warning,
+                    .body = "clear the draft to run a command from help; nothing ran",
+                }, true);
+                app.shell.render_requests.request(.footer);
+                return true;
+            }
             if (app.slashRegistry().matchExact(app.input_runtime.edit_state.input.items) != null) {
                 app.input_runtime.help_menu.close();
                 return false;

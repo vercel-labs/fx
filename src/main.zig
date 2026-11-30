@@ -12318,6 +12318,131 @@ test "a wait card's Change model that opens over /help closes it and sets the dr
     try std.testing.expectEqualStrings("keep my draft", app.input_runtime.card_model_picker_draft.?.edit.input.items);
 }
 
+const HelpShortcutDraft = enum { typed, browsed };
+
+/// Binds Ctrl+F to `/help` and leaves "keep my draft" in the composer, or
+/// set aside by history browsing behind an empty composer.
+fn seedHelpShortcutDraft(app: *App, parsed: *const std.json.Parsed(std.json.Value), draft: HelpShortcutDraft) !void {
+    const shortcut_rules = @import("core/shortcuts/shortcuts.zig");
+    app.personal_shortcuts.map = try shortcut_rules.parseJsonObject(parsed.value);
+    try app.input_runtime.composer_history.installTextEntries(app.alloc, &.{"history entry"});
+    try app.input_runtime.textReplacementState().replace(app.alloc, "keep my draft");
+    if (draft == .browsed) {
+        // Ctrl+A puts the cursor at the start, so Up recalls the entry, and
+        // Ctrl+U clears it.
+        try sendTerminalBytes(app, "\x01");
+        try sendTerminalBytes(app, "\x1b[A");
+        try sendTerminalBytes(app, "\x15");
+        try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings("keep my draft", app.input_runtime.composer_history.draftText().?);
+    }
+}
+
+fn expectHelpShortcutDraft(app: *App, draft: HelpShortcutDraft) !void {
+    switch (draft) {
+        .typed => try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items),
+        .browsed => {
+            try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+            try std.testing.expectEqual(@as(?usize, 0), app.input_runtime.composer_history.activeIndex());
+            try std.testing.expectEqualStrings("keep my draft", app.input_runtime.composer_history.draftText().?);
+        },
+    }
+}
+
+test "a shortcut bound to /help sets the draft aside, and Esc or Ctrl+C gives it back" {
+    const alloc = std.testing.allocator;
+    const close_keys = [_][]const u8{ "\x1b[27u", "\x03" };
+    for ([_]HelpShortcutDraft{ .typed, .browsed }) |draft| {
+        for (close_keys) |close_key| {
+            var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+            defer sink.close(io_mod.getIo());
+            var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+            defer app.shell.deinit(alloc);
+            defer app.pacer.deinit(alloc);
+            defer app.input_runtime.deinit(alloc);
+            var parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"ctrl+f\":\"/help\"}", .{});
+            defer parsed.deinit();
+            try seedHelpShortcutDraft(&app, &parsed, draft);
+
+            try sendTerminalBytes(&app, "\x06");
+            // The menu's query starts empty, so help lists every command.
+            try std.testing.expect(app.input_runtime.help_menu.active);
+            try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+            try sendTerminalBytes(&app, "mo");
+
+            try sendTerminalBytes(&app, close_key);
+
+            try std.testing.expect(!app.input_runtime.help_menu.active);
+            try expectHelpShortcutDraft(&app, draft);
+        }
+    }
+}
+
+test "Enter in help opened over a draft runs nothing and gives the draft back" {
+    const alloc = std.testing.allocator;
+    for ([_]HelpShortcutDraft{ .typed, .browsed }) |draft| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"ctrl+f\":\"/help\"}", .{});
+        defer parsed.deinit();
+        try seedHelpShortcutDraft(&app, &parsed, draft);
+
+        try sendTerminalBytes(&app, "\x06");
+        try std.testing.expect(app.input_runtime.help_menu.active);
+        try sendTerminalBytes(&app, "\r");
+
+        try std.testing.expect(!app.input_runtime.help_menu.active);
+        try expectHelpShortcutDraft(&app, draft);
+    }
+}
+
+test "a failed prompt that lands while help holds a set-aside draft meets the draft" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"ctrl+f\":\"/help\"}", .{});
+    defer parsed.deinit();
+    try seedHelpShortcutDraft(&app, &parsed, .typed);
+    try sendTerminalBytes(&app, "\x06");
+    try std.testing.expect(app.input_runtime.help_menu.active);
+
+    try app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("failed prompt") });
+    try App.tickAgentInContext({}, &app, &app.main_agent);
+
+    // The draft comes back, so the failed prompt is not restored over it.
+    try std.testing.expect(!app.input_runtime.help_menu.active);
+    try expectHelpShortcutDraft(&app, .typed);
+}
+
+test "a typed /help opens over an empty composer and Esc clears only its query" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+
+    try sendTerminalBytes(&app, "/help\r");
+    try std.testing.expect(app.input_runtime.help_menu.active);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try sendTerminalBytes(&app, "mo");
+    try std.testing.expectEqualStrings("mo", app.input_runtime.edit_state.input.items);
+
+    try sendTerminalBytes(&app, "\x1b[27u");
+
+    try std.testing.expect(!app.input_runtime.help_menu.active);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+}
+
 test "a wait card's Change model over a Ctrl+P picker gives its draft back first, so the draft set aside is the person's" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });

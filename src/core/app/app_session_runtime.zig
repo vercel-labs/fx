@@ -2259,6 +2259,7 @@ pub fn Runtime(comptime App: type) type {
             const has_composer = comptime @hasField(App, "input_runtime");
             const has_images_owner = comptime agents.hasAgentField(App, "pending_images") and
                 agents.hasAgentField(App, "next_image_id");
+            if (has_composer) try returnToBrowsedDraft(app, agent, has_images_owner);
             const existing_len = if (has_composer) app.input_runtime.edit_state.input.items.len else 0;
             const base_offset: usize = if (existing_len > 0) existing_len + 2 else 0;
             var next_image_id: usize = if (has_images_owner) agent.next_image_id else 1;
@@ -2336,6 +2337,24 @@ pub fn Runtime(comptime App: type) type {
                     debug_trace.logf("session", "event=input_withdrawn_unreadable_failed count={d} err={s}", .{ pending.unreadable_ids.len, @errorName(err) });
                 };
             }
+        }
+
+        /// History browsing swaps the composer on Up and Down, which would
+        /// trade restored prompts for the draft it set aside. Over an empty
+        /// composer, that draft comes back first and the prompts follow it.
+        fn returnToBrowsedDraft(app: *App, agent: *AppAgent, comptime has_images_owner: bool) !void {
+            const input = &app.input_runtime;
+            if (input.edit_state.input.items.len > 0) return;
+            const result = try input.composer_history.returnToDraft(app.alloc, .{
+                .edit = &input.edit_state,
+                .entities = &input.entities,
+                .picker = &input.picker,
+                .vertical_navigation = &input.vertical_navigation,
+                .input_limit_rejection = &input.input_limit_rejection,
+                .images = if (has_images_owner) &agent.pending_images else null,
+            }, std.math.maxInt(usize));
+            if (result == .unchanged) return;
+            debug_trace.logf("session", "event=pending_input_restore_ended_history_browsing draft_bytes={d}", .{input.edit_state.input.items.len});
         }
 
         const MappedAcceptedImage = struct {
@@ -15017,6 +15036,53 @@ test "eb03-b4d: restore arriving after user typed appends after blank line" {
     var remaining = try app.agent().session_persistence.v2.?.pendingAcceptedInputs(alloc);
     defer remaining.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), remaining.ids.len);
+}
+
+test "eb03-b4d: restore over a draft history browsing set aside appends to that draft" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var writer = try TestApp.init(alloc, paths.workspace);
+    defer writer.deinit();
+    try configureTestPreferences(&writer);
+    try Runtime(TestApp).initializePersistence(&writer, (&writer).agent(), true);
+    try Runtime(TestApp).beginFresh(&writer, (&writer).agent(), .later, null);
+    const v2 = writer.agent().session_persistence.v2.?;
+    try v2.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("turn one") },
+        .assistant = @constCast("done"),
+    } }, types.ConversationLanguage.default());
+    _ = try v2.recordInputAccepted("restored prompt");
+    const sid = try alloc.dupe(u8, v2.id());
+    defer alloc.free(sid);
+    Runtime(TestApp).closeWritableSession(&writer, (&writer).agent());
+
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    const reopened = try session_adapter.Session.resumeSession(alloc, app.agent().session_persistence.v2_store.?, .{ .id = sid }, paths.workspace, .app);
+    try Runtime(TestApp).installResumedV2Session(&app, (&app).agent(), reopened, .session);
+
+    // Up recalled an entry over a typed draft, and the entry was cleared.
+    try app.input_runtime.composer_history.installTextEntries(alloc, &.{"history entry"});
+    app.input_runtime.composer_history.index = 0;
+    app.input_runtime.composer_history.draft = .{};
+    try app.input_runtime.composer_history.draft.?.text.appendSlice(alloc, "browsed draft");
+    try eb03DrainPendingInputRestore(&app, (&app).agent());
+
+    // Browsing ended, so Up and Down can no longer swap the restored prompt
+    // out for the draft.
+    try std.testing.expectEqualStrings("browsed draft\n\nrestored prompt", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(?usize, null), app.input_runtime.composer_history.activeIndex());
+    try std.testing.expect(app.input_runtime.composer_history.draftView() == null);
 }
 
 test "eb03: restore skips pending record with deleted blob, restores others, withdraws bad id, and adds sentence" {
