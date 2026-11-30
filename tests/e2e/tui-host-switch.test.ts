@@ -629,6 +629,28 @@ async function withFx(
   }
 }
 
+function expectCommittedBeforeNextTurn(traceText: string, completedTurnsBeforeReport: number) {
+  const rootSessionId = /\[wiring\] action=Open session=([^\s]+)/.exec(traceText)?.[1];
+  expect(rootSessionId).toBeDefined();
+  const lines = traceText.split("\n");
+  const commitLines: number[] = [];
+  const beginLines: number[] = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (line.includes(`[wiring] action=EndTurn session=${rootSessionId} end=commit`)) commitLines.push(i);
+    if (line.includes(`[wiring] action=BeginTurn session=${rootSessionId}`)) beginLines.push(i);
+  }
+  expect(commitLines.length).toBeGreaterThanOrEqual(completedTurnsBeforeReport);
+  expect(beginLines.length).toBeGreaterThanOrEqual(completedTurnsBeforeReport + 1);
+  const commitIdx = commitLines[completedTurnsBeforeReport - 1]!;
+  const nextBeginIdx = beginLines[completedTurnsBeforeReport]!;
+  expect(commitIdx).toBeLessThan(nextBeginIdx);
+  expect(lines.slice(commitIdx + 1, nextBeginIdx).some((line) => line.includes("[worker] event=worker_begin "))).toBe(true);
+  const heldCount = traceText.match(/event=commit_gate_held\b/g)?.length ?? 0;
+  const releasedCount = traceText.match(/event=commit_gate_released [^\n]*reason=committed/g)?.length ?? 0;
+  expect(releasedCount).toBe(heldCount);
+}
+
 // Main starts a writer and a helper that finishes. The writer's prompt (an
 // approval or a question) stays open on main's screen. The gateway holds main's
 // reply that ends its first turn until the prompt is on the screen, and the
@@ -746,8 +768,8 @@ async function reportWhilePromptStaysOpen(prompt: "approval" | "question" | "non
     if (prompt === "none") {
       await session.waitForText("SWITCH_MAIN_REPORT_1", 30_000);
     } else {
-      // It came with the prompt still open: the save released it.
-      expect(trace()).toMatch(/event=commit_gate_released [^\n]*reason=committed/);
+      // It came with the prompt still open: the turn committed before the report turn started.
+      expectCommittedBeforeNextTurn(trace(), 1);
       const open = await session.waitForPane((pane) => pane.includes("SWITCH_MAIN_ONE") && pane.includes(promptText), 15_000);
 
       // The first turn shows above the open prompt, once, and the prompt stays.
@@ -772,7 +794,7 @@ async function reportWhilePromptStaysOpen(prompt: "approval" | "question" | "non
       expectReportCarriesFirstTurn(reports[1]!, "SWITCH_MAIN_ONE", ["main_w", "main_h", "main_s"]);
       expect(reports[1]).toContain("SWITCH_MAIN_REPORT_1");
       expect(trace()).not.toContain("event=commit_gate_expired");
-      expect(trace().match(/event=commit_gate_released [^\n]*reason=committed/g)?.length).toBe(2);
+      expectCommittedBeforeNextTurn(trace(), 2);
       const second = await session.waitForPane((pane) => pane.includes("SWITCH_MAIN_REPORT_1") && pane.includes(promptText), 15_000);
       expect(second).not.toContain("SWITCH_MAIN_REPORT_2");
       expect((await session.captureFullScrollback()).split("SWITCH_MAIN_REPORT_1").length - 1).toBe(1);
@@ -6902,6 +6924,117 @@ describe("a subagent's wait shows in the view the person is on", () => {
         },
       );
       expect(childCalls).toBe(1);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S2e: the out-of-credits picker's Switch to another model closes the help a /help shortcut opened, and Enter picks a model",
+    async () => {
+      const secondModel = "openai/gpt-5-mini";
+      const childWaits = held();
+      let childCalls = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            if (childCalls === 1) return childWaits.promise.then(outOfCredits);
+            return text("child_again", "WAIT_S2E_CHILD_DONE");
+          }
+          if (!body.includes('"main_s2e"')) {
+            return toolCall("main_s2e", "subagent", { request: { action: "message", agent: "payer", message: "WAIT_S2E_CHILD" } });
+          }
+          return text("main_s2e_done", "WAIT_S2E_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_S2E_TASK");
+          await session.waitForText("WAIT_S2E_MAIN_DONE", 30_000);
+          await session.sendLiteral("SWITCH_USER WAIT_S2E_DRAFT");
+          await session.waitForPane((pane) => composerContains(pane, "WAIT_S2E_DRAFT"), 10_000);
+          // The key bound to /help opens help and keeps the draft.
+          await session.sendKeys("F8");
+          await session.waitForPane((pane) => /Commands \d+/.test(pane), 10_000);
+          childWaits.release();
+          const picker = await session.waitForPane(
+            (pane) => pane.includes("Out of credits. What should fx do?") && pane.includes("Switch to another model"),
+            30_000,
+          );
+          await session.sendKeys(cardDigit(picker, "Switch to another model"));
+          // The picker closes help, so its query box shows the catalog and
+          // not help's list searching `/model`.
+          await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane) && !/Commands \d+/.test(pane), 15_000);
+          // Enter reaches the picker, not help, and the draft comes back.
+          await session.sendKeys("Down");
+          await session.sendKeys("Enter");
+          await session.waitForPane((pane) => pane.includes(`payer continues with ${secondModel}`), 25_000);
+          await session.waitForPane((pane) => composerContains(pane, "SWITCH_USER WAIT_S2E_DRAFT"), 15_000);
+          await until("the subagent's next request", () => childCalls >= 2, 30_000);
+        },
+        (home) => {
+          writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", shortcuts: { F8: "/help" } }));
+        },
+        false,
+        {},
+        {
+          models: [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: secondModel, type: "language", tags: ["tool-use"] },
+          ],
+        },
+      );
+      expect(childCalls).toBe(2);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S2f: the out-of-credits picker's Switch to another model closes the session picker open on main's screen, and Enter picks a model",
+    async () => {
+      const secondModel = "openai/gpt-5-mini";
+      const childWaits = held();
+      let childCalls = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            if (childCalls === 1) return childWaits.promise.then(outOfCredits);
+            return text("child_again", "WAIT_S2F_CHILD_DONE");
+          }
+          if (!body.includes('"main_s2f"')) {
+            return toolCall("main_s2f", "subagent", { request: { action: "message", agent: "payer", message: "WAIT_S2F_CHILD" } });
+          }
+          return text("main_s2f_done", "WAIT_S2F_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_S2F_TASK");
+          await session.waitForText("WAIT_S2F_MAIN_DONE", 30_000);
+          await session.sendText("/resume");
+          await session.waitForPane((pane) => pane.includes("Sessions"), 10_000);
+          childWaits.release();
+          const picker = await session.waitForPane(
+            (pane) => pane.includes("Out of credits. What should fx do?") && pane.includes("Switch to another model"),
+            30_000,
+          );
+          // The subagent's worker opens the picker while main is on screen, so
+          // the session picker it closes is main's.
+          await session.sendKeys(cardDigit(picker, "Switch to another model"));
+          await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane) && !pane.includes("Sessions"), 15_000);
+          await session.sendKeys("Down");
+          await session.sendKeys("Enter");
+          await session.waitForPane((pane) => pane.includes(`payer continues with ${secondModel}`), 25_000);
+          await until("the subagent's next request", () => childCalls >= 2, 30_000);
+        },
+        undefined,
+        false,
+        {},
+        {
+          models: [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: secondModel, type: "language", tags: ["tool-use"] },
+          ],
+        },
+      );
+      expect(childCalls).toBe(2);
     },
     TIMEOUT,
   );

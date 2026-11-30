@@ -551,6 +551,43 @@ test "an owner wait that finds the owner still running keeps it" {
     try testing.expectEqual(@as(usize, 1), fake.calls);
 }
 
+/// Replays each of pids 1 to 5 its own waitpid replies and counts its calls.
+/// Past a pid's replies it reports ECHILD.
+const FakeOwnersWaitpid = struct {
+    replies: [6][]const child_wait.WaitpidResult,
+    calls: [6]usize = @splat(0),
+
+    pub fn waitpid(self: *FakeOwnersWaitpid, pid: std.posix.pid_t, _: *c_int) child_wait.WaitpidResult {
+        const index: usize = @intCast(pid);
+        self.calls[index] += 1;
+        const replies = self.replies[index];
+        if (self.calls[index] > replies.len) return .{ .waited = -1, .err = .CHILD };
+        return replies[self.calls[index] - 1];
+    }
+};
+
+test "dropping reaped owners asks each owner once a removal moves it and keeps only the running ones" {
+    const running: child_wait.WaitpidResult = .{ .waited = 0, .err = .SUCCESS };
+    const interrupted: child_wait.WaitpidResult = .{ .waited = -1, .err = .INTR };
+    var fake = FakeOwnersWaitpid{ .replies = .{
+        &.{},
+        &.{running},
+        &.{.{ .waited = 2, .err = .SUCCESS }},
+        &.{ interrupted, running },
+        &.{.{ .waited = -1, .err = .CHILD }},
+        &.{ interrupted, .{ .waited = 5, .err = .SUCCESS } },
+    } };
+    var spawned: std.ArrayList(std.c.pid_t) = .empty;
+    defer spawned.deinit(testing.allocator);
+    try spawned.appendSlice(testing.allocator, &.{ 1, 2, 3, 4, 5 });
+
+    dropReaped(&spawned, &fake);
+
+    // Removing 2 moves 5 into its slot, and removing 5 moves 4 there.
+    try testing.expectEqualSlices(std.c.pid_t, &.{ 1, 3 }, spawned.items);
+    try testing.expectEqualSlices(usize, &.{ 0, 1, 1, 2, 1, 2 }, &fake.calls);
+}
+
 /// The most a session queues from the owner: two frames of the largest size
 /// the owner can send, as the owner's own per-connection queue holds. Past it
 /// the session stops sharing and runs every server itself, so one that stops

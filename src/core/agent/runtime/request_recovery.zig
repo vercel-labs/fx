@@ -45,6 +45,8 @@ const runtime_deps = @import("deps.zig");
 
 pub const Failure = recovery.Failure;
 pub const Send = recovery.Send;
+/// The longest `Failure.cause_text` the status line shows.
+pub const max_cause_text_bytes = recovery.max_cause_text_bytes;
 
 /// The module expects `tick` at least once a second from `start` until
 /// `finish`; a send on the wire ticks this often.
@@ -374,8 +376,8 @@ pub const RequestRecovery = struct {
     }
 
     /// Reports a failed send. Returns the send the module asks for at once,
-    /// which only compaction and a sign-in failure the user already answered
-    /// do. Any other kind makes the module wait or ask the user; the caller
+    /// which only compaction, a sign-in failure the user already answered, a
+    /// blocked reply, and a refusal of the send's effort updates do. Any other kind makes the module wait or ask the user; the caller
     /// then calls `waitForSend`.
     pub fn failed(self: *RequestRecovery, failure: Failure) !?Send {
         // An answer given before this failure answers nothing, except a
@@ -710,12 +712,13 @@ pub const RequestRecovery = struct {
             self.responded = false;
         }
         if (plan.send != null or plan.status != null or plan.finish != null) {
-            debug_trace.eventf("recovery", "step", self.trace_ctx, "event={s} now_ms={d} attempt={d} send={s} no_fast={} status={s} finish={s}", .{
+            debug_trace.eventf("recovery", "step", self.trace_ctx, "event={s} now_ms={d} attempt={d} send={s} no_fast={} no_effort_updates={} status={s} finish={s}", .{
                 @tagName(value),
                 now_ms,
                 self.attempts,
                 if (plan.send != null) "true" else "false",
                 self.send.no_fast,
+                self.send.no_effort_updates,
                 if (plan.status) |status| @tagName(status.kind) else "none",
                 if (plan.finish) |finish| @tagName(finish) else "none",
             });
@@ -900,6 +903,19 @@ test "a transient failure waits with the module's status, then resends" {
     const retrying = fake.route_recovery_statuses.items[fake.route_recovery_statuses.items.len - 1];
     try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.retrying, retrying.kind);
     try std.testing.expect(std.mem.startsWith(u8, retrying.text.slice(), "Connection lost · retrying · attempt 2"));
+}
+
+test "a custom connection's longest words for a first response that ran out fit the status line" {
+    const configured_provider = @import("../../config/configured_provider.zig");
+    const text_utils = @import("../../shared/text_utils.zig");
+    var buf: [max_cause_text_bytes]u8 = undefined;
+    const longest = agent_stream_provider.expiredWaitCause(&buf, .{
+        .wait = .awaiting_head,
+        .connection = text_utils.repeat("a", configured_provider.max_id_bytes),
+        // The longest bound that is not whole seconds.
+        .bound_ms = configured_provider.max_timeout_ms - 1,
+    }) orelse return error.TestExpectedNamedWait;
+    try std.testing.expectEqual(@as(usize, 147), longest.len);
 }
 
 test "the first output clears the status and success reports the recovery" {

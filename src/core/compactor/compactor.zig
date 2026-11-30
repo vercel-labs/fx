@@ -169,6 +169,9 @@ pub const Request = struct {
     /// The toolbox menu the conversation sends. The checkpoint keeps it, so
     /// a resume after the compaction sends it too (D103).
     toolbox_menu: ?ToolboxMenu = null,
+    /// The effort the conversation's requests named, for a model that takes
+    /// effort changes as messages. A provider block keeps it (D106).
+    reasoning_anchor: ?[]const u8 = null,
     /// Compacts every turn into fx's own summary, whatever the size, and asks
     /// for no provider block: the repair of a session saved with raw turns
     /// after fx's summary whose reasoning a provider binds
@@ -201,8 +204,12 @@ pub const Result = struct {
 };
 
 /// Compacts the conversation. Null when nothing needs compacting. Blocks while
-/// the model writes the summary.
-pub fn compact(alloc: Allocator, request: Request) !?Result {
+/// the model writes the summary. `alloc` owns the result, which the caller
+/// frees with `Result.deinit`, or by freeing `alloc` when it is an arena.
+/// `work` must give back what is freed with it, so not an arena: the
+/// summary's working memory comes from it, can be many times what the result
+/// keeps, and is all freed before `compact` returns.
+pub fn compact(alloc: Allocator, work: Allocator, request: Request) !?Result {
     const caller = request.caller;
     const trace_ctx = request.trace_ctx;
     const arena = try alloc.create(std.heap.ArenaAllocator);
@@ -244,7 +251,7 @@ pub fn compact(alloc: Allocator, request: Request) !?Result {
         if (caller.compactsWithProvider()) {
             const provider_window = try window.atTurnStart(out, request.history, request.active, chosen);
             const provider_turns = try turnsFrom(out, provider_window.older, request.append_messages);
-            if (try compactWithProvider(alloc, request, arena, provider_window, earlier, provider_turns)) |result| return result;
+            if (try compactWithProvider(work, request, arena, provider_window, earlier, provider_turns)) |result| return result;
             if (request.cancel_flag.load(.seq_cst)) return error.Cancelled;
         } else {
             // Overflow recovery has no request the provider could compact.
@@ -277,9 +284,9 @@ pub fn compact(alloc: Allocator, request: Request) !?Result {
         .on_text = if (counts) counter.textSink() else null,
     };
     trace.info(trace_ctx, .provider_start, "model={s} turns={d} earlier={} store={}", .{ caller.model, turns.len, chosen_fx.earlier != null, request.records != null });
-    // The caller's allocator, so the summary gives its working memory back
-    // when it is done instead of keeping it in this result.
-    var summary = try summarize.compact(alloc, .{
+    // `work`, so the summary gives its working memory back as it goes
+    // instead of keeping it in this result.
+    var summary = try summarize.compact(work, .{
         .model = caller.model,
         .earlier = earlier,
         .turns = turns,
@@ -366,7 +373,7 @@ fn boundReasoningModel(binds: anytype, turns: []const types.HistoryTurn) ?[]cons
 /// Null when the provider writes no block; nothing is saved but the turn and
 /// tool call records.
 fn compactWithProvider(
-    alloc: Allocator,
+    work: Allocator,
     request: Request,
     arena: *std.heap.ArenaAllocator,
     chosen: window.Window,
@@ -377,7 +384,7 @@ fn compactWithProvider(
     const caller = request.caller;
     const trace_ctx = request.trace_ctx;
     var summarizer: model.Summarizer = .{ .caller = caller, .cancel_flag = request.cancel_flag, .trace_ctx = trace_ctx };
-    var exact = try summarize.compact(alloc, .{
+    var exact = try summarize.compact(work, .{
         .model = caller.model,
         .earlier = earlier,
         .turns = turns,
@@ -417,6 +424,7 @@ fn compactWithProvider(
         .parts_json = block.parts_json,
         .kept_turns = chosen.retained_history.len,
         .runtime_context = request.runtime_context,
+        .reasoning_anchor = request.reasoning_anchor,
     };
     payload.toolbox_menu = request.toolbox_menu;
     trace.info(trace_ctx, .provider_completed, "model={s} path=provider_block text_bytes={d} parts_bytes={d} turns={d} tools={d}", .{ caller.model, block.text.len, block.parts_json.len, exact.compacted.turn_count, exact.compacted.tool_count });
@@ -807,6 +815,7 @@ fn fuzzProviderBlock(_: void, smith: *std.testing.Smith) anyerror!void {
 test {
     _ = window;
     _ = summarize;
+    _ = @import("lint.zig");
     _ = ledger;
     _ = model;
     _ = checkpoint;
