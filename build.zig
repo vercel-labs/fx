@@ -257,6 +257,17 @@ pub fn build(b: *std.Build) void {
     );
     flight_recorder_lab_step.dependOn(&install_flight_recorder_lab.step);
 
+    const flight_recorder_lab_tests = b.addTest(.{
+        .root_module = flight_recorder_lab.root_module,
+    });
+    const run_flight_recorder_lab_tests = b.addRunArtifact(flight_recorder_lab_tests);
+    test_step.dependOn(&run_flight_recorder_lab_tests.step);
+    const test_flight_recorder_lab_step = b.step(
+        "test-flight-recorder-lab",
+        "Run the flight recorder lab tests",
+    );
+    test_flight_recorder_lab_step.dependOn(&run_flight_recorder_lab_tests.step);
+
     const run_bench = b.addRunArtifact(file_index_bench);
     run_bench.step.dependOn(&install_bench.step);
     run_bench.addPassthruArgs();

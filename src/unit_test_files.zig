@@ -44,6 +44,7 @@ test {
     _ = @import("core/agent/runtime/cache_warming.zig");
     _ = @import("core/agent/runtime/checkpoint.zig");
     _ = @import("core/agent/runtime/deps.zig");
+    _ = @import("core/agent/runtime/effort_anchor.zig");
     _ = @import("core/agent/runtime/execution_memory.zig");
     _ = @import("core/agent/runtime/finalization.zig");
     _ = @import("core/agent/runtime/gateway_step.zig");
@@ -215,7 +216,9 @@ test {
     _ = @import("core/flight_recorder/flight_recorder.zig");
     _ = @import("core/flight_recorder/format.zig");
     _ = @import("core/flight_recorder/gaps.zig");
+    _ = @import("core/flight_recorder/gaps_fuzz.zig");
     _ = @import("core/flight_recorder/reader.zig");
+    _ = @import("core/flight_recorder/reader_fuzz.zig");
     _ = @import("core/flight_recorder/segment.zig");
     _ = @import("core/flight_recorder/writer.zig");
     _ = @import("core/gateway/gateway_provider.zig");
@@ -309,6 +312,7 @@ test {
     _ = @import("core/mcp/json_schema_pattern.zig");
     _ = @import("core/mcp/json_schema_unicode_letter.zig");
     _ = @import("core/mcp/mcp_contract.zig");
+    _ = @import("core/mcp/mcp_json.zig");
     _ = @import("core/mcp/mrtr.zig");
     _ = @import("core/mcp/project_config.zig");
     _ = @import("core/mcp/selected_schema.zig");
@@ -499,6 +503,7 @@ test {
     _ = @import("core/shared/text_utils.zig");
     _ = @import("core/shared/theme.zig");
     _ = @import("core/shared/theme_retint.zig");
+    _ = @import("core/shared/tls_roots.zig");
     _ = @import("core/shared/token_estimate.zig");
     _ = @import("core/shared/types.zig");
     _ = @import("core/shared/url_authority.zig");
