@@ -25,6 +25,7 @@ import {
   runFx,
 } from "../evals/eval-helpers";
 import { liveVercelChildEnv } from "../evals/live-vercel-runner";
+import { completion, createConfiguredProviderFixture, neverAnswers } from "./fixtures/chat-completions";
 import { parseCompleteJsonlLines } from "./saved-sessions";
 import { savedSessionIds, storeRoot } from "./saved-sessions";
 import {
@@ -1000,8 +1001,8 @@ test("FXC-1250: turnSettled is false for every live turn row and true once settl
   }
 });
 
-// Exact JS replica of wrappedStaticActivityLabel (src/ui/transcript/shimmer_runtime.zig:91-151)
-// + fitStatusLabel (src/ui/footer/render_input.zig:847-853) so narrow-pane wrap tests match real panes.
+// Exact JS replica of `wrappedStaticActivityLabel` (`src/ui/transcript/shimmer_runtime.zig`)
+// + `fitStatusLabel` (`src/ui/footer/render_input.zig`) so narrow-pane wrap tests match real panes.
 function wrapCut(text: string, maxWidth: number): string {
   if (text.length <= maxWidth) return text;
   const prefix = text.slice(0, maxWidth);
@@ -1208,10 +1209,179 @@ test("FXC-2117: turnSettled still settles on non-live terminal failure and finis
 });
 
 test("FXC-2117: parseCompleteJsonlLines ignores a half-written trailing JSONL line", () => {
+  expect(parseCompleteJsonlLines("")).toEqual([]);
   expect(parseCompleteJsonlLines('{"seq":1,"kind":"meta"}\n{"seq":2,"kind":"it')).toEqual([
     { seq: 1, kind: "meta" },
   ]);
+  expect(parseCompleteJsonlLines('{"seq":1,"kind":"meta"}\r\n{"seq":2,"kind":"item"}\r\n')).toEqual([
+    { seq: 1, kind: "meta" },
+    { seq: 2, kind: "item" },
+  ]);
+  expect(parseCompleteJsonlLines('{"seq":1,"kind":"meta"}\r\n{"seq":2,"kind":"it')).toEqual([
+    { seq: 1, kind: "meta" },
+  ]);
   expect(parseCompleteJsonlLines('{"seq":1')).toEqual([]);
+});
+
+test("FXC-2279: turnSettled keeps without_effort_updates and cause_text live rows unsettled across 200/80/60/40/32 cols and blink forms while settling terminal rows", () => {
+  const widths = [200, 80, 60, 40, 32] as const;
+  const clocks = ["1s", "1m 12s", "1h 02m"] as const;
+  const causeText = "local did not send a first response within 500 ms; raise timeouts.first_response_ms";
+
+  const liveFailures: Array<{ name: string; cols: number; blinkOff: boolean; rendered: string }> = [];
+  for (const cols of widths) {
+    for (const blinkOff of [false, true]) {
+      const noEffort = wrapStaticActivityRow("• Retrying without the effort change", cols, {
+        preserveTrailingContext: false,
+        blinkOff,
+      });
+      if (turnSettled(`${noEffort}\n\n┃`)) {
+        liveFailures.push({ name: "without_effort_updates", cols, blinkOff, rendered: noEffort });
+      }
+
+      const causeRetry = wrapStaticActivityRow(`• ${causeText} · retrying · attempt 1`, cols, {
+        preserveTrailingContext: false,
+        blinkOff,
+      });
+      if (turnSettled(`${causeRetry}\n\n┃`)) {
+        liveFailures.push({ name: "retrying cause_text", cols, blinkOff, rendered: causeRetry });
+      }
+    }
+
+    for (const clock of clocks) {
+      const causeWait = wrapStaticActivityRow(`⚠ ${causeText} · next try in ${clock} · attempt 1`, cols, {
+        preserveTrailingContext: true,
+      });
+      if (turnSettled(`${causeWait}\n\n┃`)) {
+        liveFailures.push({ name: `waiting cause_text (${clock})`, cols, blinkOff: false, rendered: causeWait });
+      }
+    }
+  }
+  expect(liveFailures).toEqual([]);
+
+  const terminalRows = [
+    `⚠ ${causeText} for this connection in settings`,
+    `⚠ Gateway stream timed out · ${causeText} for this connection in settings · stopped after 2 attempts`,
+    `✗ Request failed: ${causeText} for this connection in settings`,
+    "⚠ Provider unavailable · stopped after 3 attempts",
+  ];
+  const unexpectedUnsettled: Array<{ row: string; cols: number; rendered: string }> = [];
+  for (const row of terminalRows) {
+    for (const cols of widths) {
+      const rendered = wrapStaticActivityRow(row, cols, { preserveTrailingContext: true });
+      if (!turnSettled(`${rendered}\n\n┃`)) {
+        unexpectedUnsettled.push({ row, cols, rendered });
+      }
+    }
+  }
+  expect(unexpectedUnsettled).toEqual([]);
+});
+
+test.skipIf(!tmuxAvailable())(
+  "FXC-2279: turnSettled stays false on a live first-response timeout row at 200 and 60 columns and settles once the turn ends",
+  async () => {
+    let calls = 0;
+    const f = createConfiguredProviderFixture((body) => {
+      calls += 1;
+      return calls <= 3 ? neverAnswers() : completion(body.model, "FIRST_RESPONSE_RECOVERED");
+    });
+    let tui: TmuxSession | null = null;
+    try {
+      f.settings.providers.local.timeouts = { first_response_ms: 500 };
+      f.save();
+      tui = await TmuxSession.create({ cwd: f.workspace, env: f.env, width: 200, height: 30 });
+      await tui.waitForComposer(15_000);
+      await tui.sendText("hello");
+      await tui.sendKeys("Enter");
+
+      const widePane = await tui.waitForPane(
+        (pane) => /⚠ local did not send a first response within 500 ms; raise timeouts\.first_response_ms · next try in \d+s · attempt \d+/.test(pane),
+        20_000,
+      );
+      expect(turnSettled(widePane)).toBe(false);
+
+      await tui.resizeWindow(60, 30);
+      const narrowPane = await tui.waitForPane(
+        (pane) => /⚠ local did not send a first response within 500 ms; raise\s*\n\s*timeouts\.first_response_ms · next try in \d+s · attempt \d+/.test(pane),
+        20_000,
+      );
+      expect(turnSettled(narrowPane)).toBe(false);
+
+      await tui.waitForReplyAndTurnEnd("FIRST_RESPONSE_RECOVERED", 30_000);
+      const settledPane = await tui.capturePane();
+      expect(turnSettled(settledPane)).toBe(true);
+      expect(calls).toBe(4);
+    } finally {
+      await tui?.kill();
+      f.close();
+    }
+  },
+  60_000,
+);
+
+test("FXC-2279: turnSettled stays true when a finished reply quotes live waiting or retrying suffix text", () => {
+  const c2Pane200 = [
+    "𝒇x v0.0.18 · Run /help for commands",
+    "",
+    "┃ explain the status line",
+    "",
+    "  The status line said: local did not send a first response within 500 ms; raise timeouts.first_response_ms · retrying · attempt 2.",
+    "",
+    "  • local did not send a first response within 500 ms; raise timeouts.first_response_ms",
+    "  • ollama did not send a first response within 120 s; raise timeouts.first_response_ms for this connection in settings",
+    "",
+    "  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+    "  local did not send a first response within 500 ms; raise timeouts.first_response_ms · next try in 1s · attempt 1",
+    "",
+    "  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+    "",
+    "  QUOTE_DONE",
+    "",
+    "  0s (↑6 ↓3)",
+    "",
+    "┃",
+    "",
+    "ask · local-model",
+    "",
+  ].join("\n");
+
+  const c2Pane32 = [
+    "  retrying · attempt 2.",
+    "",
+    "  • local did not send a first",
+    "    response within 500 ms; raise",
+    "    timeouts.first_response_ms",
+    "  • ollama did not send a first",
+    "    response within 120 s; raise",
+    "    timeouts.first_response_ms",
+    "    for this connection",
+    "    in settings",
+    "",
+    "  ──────────────────────────────",
+    "  local did not send a first res",
+    "  ponse within 500 ms; raise tim",
+    "  eouts.first_response_ms · next",
+    "   try in 1s · attempt 1",
+    "",
+    "  ──────────────────────────────",
+    "",
+    "  QUOTE_DONE",
+    "",
+    "  0s (↑6 ↓3)",
+    "",
+    "┃",
+    "",
+    "ask · local-model",
+    "",
+  ].join("\n");
+
+  expect({
+    wide: turnSettled(c2Pane200),
+    narrow: turnSettled(c2Pane32),
+  }).toEqual({
+    wide: true,
+    narrow: true,
+  });
 });
 
 test("lastComposerLine returns the final unindented composer line or undefined", () => {

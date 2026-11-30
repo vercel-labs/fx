@@ -14,8 +14,8 @@ with `imports` before each shard builds, so a new test file needs no update to
 the copy in git; the full `zig build test` reaches every file without it.
 `check` fails when the copy names a file that is gone, which breaks every
 test build, or a file without named tests, or imports anything outside its
-list, since the module boundary checks skip this file. Files whose tests run in another build are listed in
-OUTSIDE_FX_TESTS.
+list, since the module boundary checks skip this file. Files whose tests run
+in another build are listed in OUTSIDE_FX_TESTS.
 
 The script groups the test files by folder, gives each group the filter of its
 path, and keeps groups whose filters can match each other's test names in the
@@ -224,7 +224,30 @@ def imports_problems(src: pathlib.Path = SRC, files: dict[str, int] | None = Non
     return found
 
 
+def usage_error(argv: list[str]) -> str | None:
+    """Why the shard index or count in `argv` is not usable, if it is not."""
+    numbers = argv[2:]
+    if not all(re.fullmatch(r"-?[0-9]+", value) for value in numbers):
+        return f"the shard index and count must be whole numbers, not {' '.join(numbers)}"
+    count = int(numbers[-1])
+    if count < 1:
+        return "the shard count must be at least 1"
+    if len(numbers) == 2 and not 0 <= int(numbers[0]) < count:
+        return f"the shard index must be from 0 to {count - 1}"
+    return None
+
+
 def main(argv: list[str]) -> int:
+    if (len(argv) == 4 and argv[1] == "filters") or (len(argv) == 3 and argv[1] == "check"):
+        problem = usage_error(argv)
+        if problem is not None:
+            print(f"error: {problem}", file=sys.stderr)
+            print(__doc__, file=sys.stderr)
+            return 2
+    return run(argv)
+
+
+def run(argv: list[str]) -> int:
     if len(argv) == 4 and argv[1] == "filters":
         for value in filters(test_files(), int(argv[2]), int(argv[3])):
             print(f"-Dtest-filter={value}")

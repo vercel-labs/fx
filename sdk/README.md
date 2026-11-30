@@ -76,7 +76,7 @@ A turn's result says how it ended:
 const { stopReason, usage, error } = await turn.result;
 ```
 
-`stopReason` is `end_turn`, `max_output_tokens`, `max_model_turns`, `refused` or `cancelled`. It's `error` when the turn failed, with the reason in `error`, and `unknown` when the process running it stopped before recording how it ended.
+`stopReason` is `end_turn`, `max_output_tokens`, `max_model_turns`, `refused` or `cancelled`. It's `error` when the turn failed, with the reason in `error`, and `unknown` when the process running it stopped before recording how it ended. A turn that stops at its step limit ends with `max_model_turns`. Earlier versions of libfx reported it as `refused`, so code that checks for `refused` to catch a step limit should check for `max_model_turns` too.
 
 ### Streaming to a browser
 
@@ -388,7 +388,7 @@ const agent = createFxAgent({
 });
 ```
 
-Name a Gemini model such as `gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, or `gemini-3.5-flash-lite`, here or in `agent.session(id, { model })`. Requests go to `/v1beta/interactions` with `x-goog-api-key`. Keys aren't refreshed, so `onCredentials` and `refreshLock` don't apply. In libfx, only the Gemini API key route is supported; the Google AI Pro or Ultra plan sign-in is available in the fx CLI and TUI.
+Name a Gemini model such as `gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, or `gemini-3.5-flash-lite`, here or in `agent.session(id, { model })`. Requests go to `/v1beta/interactions` with `x-goog-api-key`. Keys aren't refreshed, so `onCredentials` and `refreshLock` don't apply. In libfx, only the Gemini API key route is supported; the Google AI Ultra plan sign-in is available in the fx CLI and TUI.
 
 ### Several servers, one account
 

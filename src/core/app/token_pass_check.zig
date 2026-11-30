@@ -13,6 +13,7 @@ const builtin = @import("builtin");
 const agents = @import("../agents/agents.zig");
 const credentials = @import("../auth/credentials.zig");
 const jwt_claims = @import("../auth/jwt_claims.zig");
+const secret = @import("../auth/secret.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const gateway_provider = @import("../gateway/gateway_provider.zig");
@@ -82,7 +83,8 @@ const max_oidc_token_bytes: usize = 16 * 1024;
 /// Caller owns the result.
 fn oidcSubject(alloc: Allocator, token: []const u8) ?[]u8 {
     if (token.len > max_oidc_token_bytes) return null;
-    var parsed = jwt_claims.parse(alloc, token) catch return null;
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = jwt_claims.parse(&wiping, token) catch return null;
     defer parsed.deinit();
     const owner = claimString(parsed.value.object, "owner_id") orelse return null;
     const project = claimString(parsed.value.object, "project_id") orelse return null;
@@ -601,13 +603,16 @@ pub fn Runtime(comptime App: type) type {
             const state = &app.token_pass_check;
             const model_is_default = std.mem.eql(u8, provider_runtime.modelOf(app, &app.main_agent), token_pass.default_model);
             if (!state.shouldNoteDefault(state.lookup.task != null, app.model_cache.tokenPassStatus() == .active, model_is_default)) return;
-            state.default_noted = true;
-            debug_trace.logf("token_pass", "start model noted model={s}", .{token_pass.default_model});
             try app.writeDomainNotice(.{
                 .topic = "",
                 .tone = .neutral,
                 .body = token_pass.default_model_notice,
             }, true);
+            // Marked only once written: a notice that failed is tried again,
+            // and the "not active" line above never follows one the
+            // transcript does not show.
+            state.default_noted = true;
+            debug_trace.logf("token_pass", "start model noted model={s}", .{token_pass.default_model});
         }
     };
 }
@@ -663,6 +668,24 @@ test "token pass check: an OIDC token is saved under the team and project it nam
     try std.testing.expect(!std.mem.eql(u8, &named.saved_as.?, &name(alloc, .vercel_oidc_token, other, null, null).?.saved_as.?));
     try std.testing.expect(name(alloc, .vercel_oidc_token, partial, null, null).?.saved_as == null);
     try std.testing.expect(name(alloc, .vercel_oidc_token, "header.%%%.sig", null, null).?.saved_as == null);
+}
+
+test "token pass check: naming an OIDC token gives back no block that still holds its claims" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    var named_buf: [512]u8 = undefined;
+    var partial_buf: [512]u8 = undefined;
+    const named = testOidcToken(&named_buf, "{\"sub\":\"SECRET_MARK\",\"owner_id\":\"team_example\",\"project_id\":\"prj_example\",\"exp\":1}");
+    const partial = testOidcToken(&partial_buf, "{\"sub\":\"SECRET_MARK\",\"owner_id\":\"team_example\",\"exp\":1}");
+    {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        try std.testing.expect(name(scan.allocator(), .vercel_oidc_token, named, null, null).?.saved_as != null);
+        try scan.expectWiped();
+    }
+    {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        try std.testing.expect(name(scan.allocator(), .vercel_oidc_token, partial, null, null).?.saved_as == null);
+        try scan.expectWiped();
+    }
 }
 
 test "token pass check: a credits reply answers only when it names Token Pass" {
@@ -841,6 +864,41 @@ test "token pass check: the transcript says Token Pass is active only once it is
     state = .{ .heard = true, .fx_moved_to_default = true, .start_settled = true };
     state.settle("model_choice");
     try std.testing.expect(!state.shouldNoteDefault(false, true, true));
+}
+
+test "token pass check: a Token Pass notice that could not be written counts as not shown" {
+    const FakeApp = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        token_pass_check: State = .{ .heard = true, .fx_moved_to_default = true },
+        main_agent: struct {} = .{},
+        selected_model: std.ArrayList(u8) = .empty,
+        model_cache: struct {
+            pub fn tokenPassStatus(_: *const @This()) token_pass.Status {
+                return .active;
+            }
+        } = .{},
+        fail_notice: bool = true,
+        notices: usize = 0,
+
+        pub fn writeDomainNotice(self: *@This(), notice: anytype, _: bool) !void {
+            if (self.fail_notice) return error.InjectedNoticeFailure;
+            try std.testing.expectEqualStrings(token_pass.default_model_notice, notice.body);
+            self.notices += 1;
+        }
+    };
+    var app: FakeApp = .{};
+    defer app.token_pass_check.deinit();
+    defer app.selected_model.deinit(std.testing.allocator);
+    try app.selected_model.appendSlice(std.testing.allocator, token_pass.default_model);
+
+    try std.testing.expectError(error.InjectedNoticeFailure, Runtime(FakeApp).noteStartModel(&app));
+    try std.testing.expect(!app.token_pass_check.default_noted);
+
+    app.fail_notice = false;
+    try Runtime(FakeApp).noteStartModel(&app);
+    try Runtime(FakeApp).noteStartModel(&app);
+    try std.testing.expectEqual(@as(usize, 1), app.notices);
+    try std.testing.expect(app.token_pass_check.default_noted);
 }
 
 test "token pass check: collectPendingPrompt settles at once when a model was already chosen" {

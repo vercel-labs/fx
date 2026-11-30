@@ -5,6 +5,7 @@ const skill_contract = @import("../skills/skill_contract.zig");
 const recovery = @import("../recovery/recovery.zig");
 const quiet_notice = @import("../execution/quiet_notice.zig");
 const json_decode = @import("json_decode.zig");
+const json_depth = @import("json_depth.zig");
 const tls_roots = @import("tls_roots.zig");
 
 pub const Layout = struct {
@@ -517,6 +518,8 @@ pub fn plainErrorText(raw: []const u8, buf: []u8) []const u8 {
         .{ "TlsInitializationFailed", "couldn't make a secure connection" },
         .{ "CertificateBundleLoadFailure", tls_roots.load_failed_text },
         .{ "SslCertFileUnusable", tls_roots.unusable_file_text },
+        .{ "ProxyAuthenticationRequired", "the proxy rejected its credentials (407); check the user and password in HTTPS_PROXY" },
+        .{ "ProxyConnectFailed", "the proxy refused the connection" },
         .{ "Timeout", "timed out" },
         .{ "StreamStalled", "stream stalled" },
         .{ "UnknownHostName", "cannot resolve host" },
@@ -1016,6 +1019,8 @@ pub const ToolArgumentIntegrity = enum {
         alloc: std.mem.Allocator,
         serialized: []const u8,
     ) std.mem.Allocator.Error!ToolArgumentIntegrity {
+        // Deeper arguments cannot be stringified into a session or an ACP frame, so they fail as invalid JSON, before the parse.
+        if (json_depth.exceedsDepth(serialized, json_depth.stringify_max_depth)) return .malformed_json;
         var parsed = std.json.parseFromSlice(std.json.Value, alloc, serialized, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return .malformed_json,
@@ -1034,6 +1039,19 @@ pub const ToolArgumentIntegrity = enum {
         return if (std.mem.trimStart(u8, serialized, " \t\r\n")[0] == '{') .valid else .non_object_json;
     }
 };
+
+pub const SavedArguments = struct {
+    arguments_json: []const u8,
+    argument_integrity: ToolArgumentIntegrity,
+};
+
+/// Arguments a saved call hands back, with the depth limit applied. A saved call was valid JSON when fx wrote it, so only the depth limit can refuse it now. Scanning depth alone keeps the load cheap, and the result matches parseToolCall in session_codec.zig.
+pub fn savedArguments(arguments_json: []const u8, argument_integrity: ToolArgumentIntegrity) SavedArguments {
+    if (argument_integrity == .valid and json_depth.exceedsDepth(arguments_json, json_depth.stringify_max_depth)) {
+        return .{ .arguments_json = "{}", .argument_integrity = .malformed_json };
+    }
+    return .{ .arguments_json = arguments_json, .argument_integrity = argument_integrity };
+}
 
 /// Explains why raw function arguments were `malformed_json`, captured before
 /// fx replaces them with `{}`. It carries positions only: rejected argument
@@ -2664,7 +2682,7 @@ pub const ModelCompletion = struct {
     resolved_provider: ?[]const u8 = null,
     /// Owned name of the model the reply said answered, from a custom
     /// connection's reply (`config/served_model.zig` `fromReply`). Null when
-    /// the reply named none.
+    /// the reply named none or the requested model.
     served_model: ?[]const u8 = null,
     /// Gateway-applied service tier. Null when the provider did not confirm it.
     service_tier: ?ProviderServiceTier = null,
@@ -2769,6 +2787,16 @@ pub const ProviderCompletionDisposition = enum {
     interrupted,
     provider_failure,
     invalid_completion,
+    /// The turn stopped at the agent step limit. No model request has this
+    /// disposition: only the step-limit finish passes it, so a host can tell
+    /// the stop from every other failed turn.
+    step_limited,
+    /// The turn ended as failed and fx saved it, so the history holds its
+    /// prompt, its tool calls, and the notice. No model request has this
+    /// disposition: `TurnFinalizationGuard.finish` sets it for a failed finish
+    /// that carries a finished prompt and no disposition of its own, so a host
+    /// can tell the turn from one fx left out of the history.
+    kept_failure,
 };
 
 pub fn allToolCallsProviderExecuted(tool_calls: []const ToolCall) bool {
@@ -4507,6 +4535,28 @@ test "dupeToolCall keeps the argument diagnostic" {
     const copy = try dupeToolCall(std.testing.allocator, source);
     defer freeToolCall(std.testing.allocator, copy);
     try std.testing.expectEqual(diagnostic, copy.argument_diagnostic.?);
+}
+
+test "classifySerialized refuses arguments nested past the stringify limit, as invalid JSON" {
+    const at_limit = "{\"a\":" ++ text_utils.repeat("[", 255) ++ text_utils.repeat("]", 255) ++ "}";
+    const past_limit = "{\"a\":" ++ text_utils.repeat("[", 256) ++ text_utils.repeat("]", 256) ++ "}";
+    try std.testing.expectEqual(ToolArgumentIntegrity.valid, try ToolArgumentIntegrity.classifySerialized(std.testing.allocator, at_limit));
+    try std.testing.expectEqual(ToolArgumentIntegrity.malformed_json, try ToolArgumentIntegrity.classifySerialized(std.testing.allocator, past_limit));
+    try std.testing.expectEqual(ToolArgumentIntegrity.malformed_json, try ToolArgumentIntegrity.classifyFunctionInput(std.testing.allocator, past_limit));
+}
+
+test "savedArguments keeps depth 256 and stores depth 257 as malformed JSON" {
+    const at_limit = "{\"a\":" ++ text_utils.repeat("[", 255) ++ text_utils.repeat("]", 255) ++ "}";
+    const past_limit = "{\"a\":" ++ text_utils.repeat("[", 256) ++ text_utils.repeat("]", 256) ++ "}";
+    const kept = savedArguments(at_limit, .valid);
+    try std.testing.expectEqualStrings(at_limit, kept.arguments_json);
+    try std.testing.expectEqual(ToolArgumentIntegrity.valid, kept.argument_integrity);
+    const stored = savedArguments(past_limit, .valid);
+    try std.testing.expectEqualStrings("{}", stored.arguments_json);
+    try std.testing.expectEqual(ToolArgumentIntegrity.malformed_json, stored.argument_integrity);
+    const already_malformed = savedArguments(past_limit, .malformed_json);
+    try std.testing.expectEqualStrings(past_limit, already_malformed.arguments_json);
+    try std.testing.expectEqual(ToolArgumentIntegrity.malformed_json, already_malformed.argument_integrity);
 }
 
 fn fuzzToolArgumentDiagnostic(_: void, smith: *std.testing.Smith) anyerror!void {

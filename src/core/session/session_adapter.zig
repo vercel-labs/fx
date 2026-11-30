@@ -3792,8 +3792,7 @@ pub const Session = struct {
     }
 
     fn isRunning(self: *const Session, call_id: []const u8) bool {
-        for (self.running.items) |running_id| if (std.mem.eql(u8, running_id, call_id)) return true;
-        return false;
+        return containsId(self.running.items, call_id);
     }
 
     /// A copy of `execution` in which each tool result has what the commit
@@ -6698,26 +6697,42 @@ fn hasUnfinishedRunning(running: []const session_event.ConversationToolCall, rep
     return false;
 }
 
-/// A superseded turn the skipped compaction kept: its prompt, and the ids of
-/// the calls it saved. The write that supersedes it, as fx did before it
-/// saved a cut turn whole, or when a cut's view no longer matches the stream
-/// (`writeSupersededReference`, `writeCutCopy`), starts a fresh copy: the
-/// same prompt and calls under a new number, so the copy is the kept turn. A
-/// turn that only supersedes a failed one has another prompt or other calls,
+/// A superseded turn the skipped compaction kept: its prompt, the ids of the
+/// calls it saved, and the replies it saved with the provider's state. The
+/// write that supersedes it, as fx did before it saved a cut turn whole, or
+/// when a cut's view no longer matches the stream (`writeSupersededReference`,
+/// `writeCutCopy`), starts a fresh copy: the same prompt, calls, and replies
+/// under a new number, so the copy is the kept turn. A turn that only
+/// supersedes a failed one has another prompt, or other calls and replies,
 /// and is not.
 const KeptCopy = struct {
     prompt: []const u8,
     call_ids: []const []const u8,
+    /// `replyDigest` of each reply. A reply's text can repeat, as "Done."
+    /// does; the provider's state holds its signed reasoning, which no other
+    /// reply has. A reply without that state binds nothing to refold.
+    replies: []const []const u8,
 
     /// Copies what `builder`, the superseded turn, and its `running` calls
     /// hold, into `arena`.
     fn of(arena: Allocator, builder: *const session_log.ConversationTurnBuilder, running: []const session_event.ConversationToolCall) !KeptCopy {
         var ids: std.ArrayList([]const u8) = .empty;
-        for (builder.steps.items) |step| for (step.tool_calls) |call| try ids.append(arena, try arena.dupe(u8, call.id));
+        var replies: std.ArrayList([]const u8) = .empty;
+        for (builder.steps.items) |step| {
+            for (step.tool_calls) |call| try ids.append(arena, try arena.dupe(u8, call.id));
+            if (step.provider_replay) |state| try replies.append(arena, try arena.dupe(u8, &replyDigest(state)));
+        }
         for (builder.calls.items) |call| try ids.append(arena, try arena.dupe(u8, call.id));
         for (running) |call| try ids.append(arena, try arena.dupe(u8, call.call_id));
+        if (builder.pending_replay) |state| try replies.append(arena, try arena.dupe(u8, &replyDigest(state)));
         const prompt = if (builder.user) |user| user.text else "";
-        return .{ .prompt = try arena.dupe(u8, prompt), .call_ids = ids.items };
+        return .{ .prompt = try arena.dupe(u8, prompt), .call_ids = ids.items, .replies = replies.items };
+    }
+
+    fn replyDigest(state: types.ProviderReplay) [std.crypto.hash.sha2.Sha256.digest_length]u8 {
+        var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(state.parts_json, &digest, .{});
+        return digest;
     }
 };
 
@@ -7064,9 +7079,14 @@ noinline fn replay(
                     const ta = turn_arena.allocator();
                     if (std.mem.eql(u8, piece.type, running_type)) {
                         // Kept for the whole turn: copies, not views of the page.
-                        const call = try decodePiece(ta, .tool_call, try src.pieceData(ta, piece), .alloc_always);
-                        try running.append(ta, call.tool_call);
-                        if (copy_prompt and containsId(kept_copy.?.call_ids, call.tool_call.call_id)) open_kept = true;
+                        const decoded = try decodePiece(ta, .tool_call, try src.pieceData(ta, piece), .alloc_always);
+                        // The same depth rule the session builder applies, so a resumed call never holds arguments stringify cannot write.
+                        var call = decoded.tool_call;
+                        const saved = types.savedArguments(call.arguments_json, call.argument_integrity);
+                        call.arguments_json = saved.arguments_json;
+                        call.argument_integrity = saved.argument_integrity;
+                        try running.append(ta, call);
+                        if (copy_prompt and containsId(kept_copy.?.call_ids, call.call_id)) open_kept = true;
                         continue;
                     }
                     if (std.mem.eql(u8, piece.type, running_assistant_type)) {
@@ -7132,7 +7152,7 @@ noinline fn replay(
                         // line, so it is a kept one only as a copy of one: a
                         // continuation in the copy format holds its kept held
                         // turn's pieces again, and a fresh copy of a superseded
-                        // kept turn its prompt and calls (`KeptCopy`).
+                        // kept turn its prompt, calls, and replies (`KeptCopy`).
                         open_turn = piece.turn;
                         open_kept = continued_kept;
                         if (kept_copy) |copy| {
@@ -7162,6 +7182,10 @@ noinline fn replay(
                         .assistant => |value| {
                             running_text = null;
                             try builder.appendAssistant(value);
+                            if (copy_prompt and value.provider_replay != null) {
+                                const digest = KeptCopy.replyDigest(value.provider_replay.?);
+                                if (containsId(kept_copy.?.replies, &digest)) open_kept = true;
+                            }
                         },
                         .tool_call => |value| {
                             try builder.appendToolCall(value);
@@ -11133,6 +11157,188 @@ test "a continuation in the copy format of a turn that yielded before a compacti
     try testing.expectEqual(@as(usize, 1), cut_counted.kept);
 }
 
+/// A reply without tool calls whose reasoning `signature` signs, as steering
+/// and a Stop hook's continuation save one, in `a`.
+fn signedReply(a: Allocator, text: []const u8, signature: []const u8) !types.ToolExecutionStep {
+    return .{
+        .assistant = try a.dupe(u8, text),
+        .provider_replay = .{
+            .source = .{ .provider = .gateway, .model = "anthropic/claude-sonnet-4.6" },
+            .parts_json = try a.print("[{{\"type\":\"reasoning\",\"signature\":\"{s}\"}}]", .{signature}),
+        },
+    };
+}
+
+test "a fresh copy counts as kept when the step it kept from before the summary is a reply without tool calls" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model = "m".*;
+    var summary = "summary".*;
+    const user: types.UserTurn = .{ .text = @constCast("work") };
+    const tools = try stepsUpTo(a, 3);
+    const reply = try signedReply(a, "step 2", "SIG_reply");
+
+    // Turn 2 saves a tool step and a reply. The cut covers the tool step and
+    // keeps the reply; fx's view after it, the reply and step 3, no longer
+    // matches the stream, so turn 2 is superseded and its copy holds them.
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    try commitPlainTurn(s, "first");
+    try s.appendProgress(user, .{ .tool_steps = try a.dupe(types.ToolExecutionStep, &.{ tools[0], reply }) }, .{});
+    try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1, .tool_steps = 1 });
+    const view = try a.dupe(types.ToolExecutionStep, &.{ reply, tools[2] });
+    try s.appendProgress(user, .{ .tool_steps = view }, .{});
+    try s.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{ .tool_steps = view } } }, types.ConversationLanguage.default());
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+    try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, superseded_type));
+    var counted = try restoredKeptTurns(&t, id);
+    try testing.expectEqual(@as(usize, 1), counted.after);
+    try testing.expectEqual(@as(usize, 1), counted.kept);
+
+    // A later turn with the same prompt and the same reply is a new turn.
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    var restored = try r.restore(testing.allocator);
+    restored.deinit(testing.allocator);
+    try r.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("again"), .execution = .{ .tool_steps = try a.dupe(types.ToolExecutionStep, &.{reply}) } } }, types.ConversationLanguage.default());
+    r.close();
+    counted = try restoredKeptTurns(&t, id);
+    try testing.expectEqual(@as(usize, 2), counted.after);
+    try testing.expectEqual(@as(usize, 1), counted.kept);
+}
+
+test "a fresh copy counts as kept when a reply without tool calls is the only step from before the summary" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model = "m".*;
+    var summary = "summary".*;
+    const user: types.UserTurn = .{ .text = @constCast("work") };
+    const tools = try stepsUpTo(a, 1);
+    const reply = try signedReply(a, "step 1", "SIG_only");
+    var drifted = reply;
+    drifted.assistant = try a.dupe(u8, "step 1, as a bug saved it");
+
+    // Turn 2 saves only the reply before the cut, which covers none of its
+    // steps. The whole turn fx gives next no longer matches the stream, so
+    // turn 2 is superseded and its copy holds fx's view: the reply and a
+    // tool step.
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    try commitPlainTurn(s, "first");
+    try s.appendProgress(user, .{ .tool_steps = try a.dupe(types.ToolExecutionStep, &.{reply}) }, .{});
+    try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1 });
+    try s.commitTurn(.{ .assistant = .{
+        .user = user,
+        .assistant = @constCast("done"),
+        .execution = .{ .tool_steps = try a.dupe(types.ToolExecutionStep, &.{ reply, tools[0] }) },
+        .saved_execution = .{ .tool_steps = try a.dupe(types.ToolExecutionStep, &.{ drifted, tools[0] }) },
+    } }, types.ConversationLanguage.default());
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+    try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, superseded_type));
+    const counted = try restoredKeptTurns(&t, id);
+    try testing.expectEqual(@as(usize, 1), counted.after);
+    try testing.expectEqual(@as(usize, 1), counted.kept);
+}
+
+test "a turn that supersedes a failed kept turn with a reply is its copy only with the same prompt and the same signed reply" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model = "m".*;
+    var summary = "summary".*;
+    const language = types.ConversationLanguage.default();
+    const reply = try signedReply(a, "step 1", "SIG_failed");
+    // Another reply with the same text: only its signature differs.
+    const retried = try signedReply(a, "step 1", "SIG_retried");
+    const Next = struct { prompt: []const u8, reply: types.ToolExecutionStep };
+    for ([_]Next{
+        // A new prompt that repeats the reply.
+        .{ .prompt = "other", .reply = reply },
+        // The same prompt run again, which writes a new reply.
+        .{ .prompt = "work", .reply = retried },
+    }) |next| {
+        // Turn 2 saves the reply and a capture, and the cut keeps the reply;
+        // then turn 2 fails, and the next turn supersedes it.
+        const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+        try commitPlainTurn(s, "first");
+        const failed = s.beginCaptureTurn();
+        try s.appendProgress(.{ .text = @constCast("work") }, .{ .tool_steps = try a.dupe(types.ToolExecutionStep, &.{reply}) }, .{});
+        try testing.expect(try s.saveWorkspaceCapture(failed, capture_start_a, .start));
+        try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1 });
+        const later = s.beginCaptureTurnKeeping(null);
+        const user: types.UserTurn = .{ .text = @constCast(next.prompt) };
+        const steps = try a.dupe(types.ToolExecutionStep, &.{next.reply});
+        try s.appendProgress(user, .{ .tool_steps = steps }, .{});
+        _ = try s.saveWorkspaceCapture(later, capture_end_b, .end);
+        try s.commitTurnWithCaptures(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{ .tool_steps = steps } } }, language, later);
+        const id = try testing.allocator.dupe(u8, s.id());
+        defer testing.allocator.free(id);
+        s.close();
+        try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, superseded_type));
+        const counted = try restoredKeptTurns(&t, id);
+        try testing.expectEqual(@as(usize, 1), counted.after);
+        try testing.expectEqual(@as(usize, 0), counted.kept);
+    }
+}
+
+test "a fresh copy counts as kept when the reply it kept from before the summary was still pending" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model = "m".*;
+    var summary = "summary".*;
+    const language = types.ConversationLanguage.default();
+    const user: types.UserTurn = .{ .text = @constCast("work") };
+    const reply = (try signedReply(a, "done", "SIG_pending")).provider_replay.?;
+    const Next = struct { reply: types.ProviderReplay, kept: usize };
+    for ([_]Next{
+        // The fresh copy: the same prompt and the same signed reply.
+        .{ .reply = reply, .kept = 1 },
+        // The same prompt run again, which writes a new reply with the same
+        // text: only its signature differs.
+        .{ .reply = (try signedReply(a, "done", "SIG_retried")).provider_replay.?, .kept = 0 },
+    }) |next| {
+        // Turn 2 saves its last reply, which is not a step of its own: only
+        // the turn's end takes it, so the reader still holds it pending when
+        // the cut keeps it and when the next turn supersedes the failed turn.
+        // No call follows it, so only the reply can make that turn its copy.
+        const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+        try commitPlainTurn(s, "first");
+        const failed = s.beginCaptureTurn();
+        try s.appendProgress(user, .{}, .{});
+        const pending = try encodePiece(a, .{ .assistant = .{ .text = "done", .provider_replay = reply } });
+        _ = try s.write(&.{.{ .item = try s.item(a, .assistant, pending) }});
+        try testing.expect(try s.saveWorkspaceCapture(failed, capture_start_a, .start));
+        try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1 });
+        const later = s.beginCaptureTurnKeeping(null);
+        try s.appendProgress(user, .{}, .{});
+        _ = try s.saveWorkspaceCapture(later, capture_end_b, .end);
+        try s.commitTurnWithCaptures(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{}, .provider_replay = next.reply } }, language, later);
+        const id = try testing.allocator.dupe(u8, s.id());
+        defer testing.allocator.free(id);
+        s.close();
+        try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, superseded_type));
+        const counted = try restoredKeptTurns(&t, id);
+        try testing.expectEqual(@as(usize, 1), counted.after);
+        try testing.expectEqual(next.kept, counted.kept);
+    }
+}
+
 fn expectLines(expected: []const []const u8, actual: []const []const u8) !void {
     const same = expected.len == actual.len and for (expected, actual) |want, got| {
         if (!std.mem.eql(u8, want, got)) break false;
@@ -12600,6 +12806,45 @@ test "a crash answers only the running calls its turn does not already hold" {
     try testing.expectEqualStrings("call_2", step.tool_calls[0].id);
     try testing.expectEqualStrings("call_2", step.tool_results[0].tool_call_id);
     try testing.expectEqualStrings(unfinished_tool_output, step.tool_results[0].output);
+}
+
+/// A running item whose call's arguments nest `depth` levels, the shape an older fx saved.
+fn nestedRunningPiece(alloc: Allocator, call_id: []const u8, depth: usize) ![]u8 {
+    const opening = try alloc.alloc(u8, depth - 1);
+    @memset(opening, '[');
+    const closing = try alloc.alloc(u8, depth - 1);
+    @memset(closing, ']');
+    return alloc.print("{{\"call_id\":\"{s}\",\"tool_name\":\"read_file\",\"arguments_json\":\"{{\\\"nest\\\":{s}{s}}}\"}}", .{ call_id, opening, closing });
+}
+
+test "a crash answers a running call saved past the stringify limit as malformed JSON" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const user_piece = try encodePiece(a, .{ .user = .{ .text = "deep call" } });
+    const deep_piece = try nestedRunningPiece(a, "call_deep", 257);
+    const imported = try t.store.manager.openImport(.{ .id = "1786460757753-deep", .workspace = "/w", .host = .ask, .created_ms = 1000 });
+    _ = try imported.appendAt(&.{
+        .turn_started,
+        .{ .item = .{ .type = "user", .data = user_piece } },
+        .{ .item = .{ .type = running_type, .data = deep_piece } },
+        .{ .turn_interrupted = .crash },
+    }, 2000);
+    try imported.publishImport();
+    imported.release();
+
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = "1786460757753-deep" }, "/w", .ask);
+    defer r.close();
+    var restored = try r.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    const turn = restored.history[0].interrupted;
+    const call = turn.execution.tool_steps[0].tool_calls[0];
+    try testing.expectEqualStrings("call_deep", call.id);
+    try testing.expectEqualStrings("{}", call.arguments_json);
+    try testing.expectEqual(types.ToolArgumentIntegrity.malformed_json, call.argument_integrity);
 }
 
 fn countTitleSets(manager: *sm.Manager, id: []const u8) !usize {

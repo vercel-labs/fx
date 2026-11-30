@@ -7169,6 +7169,9 @@ test "processQueuedPrompt stops repeated distinct terminal corrections after the
     // The turn fails with the notice as its text, as the other loop stops
     // do, so a parent agent's report says why it ended.
     try std.testing.expectEqual(types.TurnPresentationOutcome.failed, deps.finalized_outcome.?);
+    // fx saved the failed turn, so the host hears that it kept it.
+    try std.testing.expectEqual(@as(?types.ProviderCompletionDisposition, .kept_failure), deps.finalized_disposition);
+    try std.testing.expectEqual(@as(usize, 1), deps.finish_event_count);
     try std.testing.expect(textContains(&deps, "no shell effect"));
     try std.testing.expect(std.mem.find(u8, deps.history_assistant_text.?, "no shell effect") != null);
     try std.testing.expectEqual(@as(usize, 0), deps.system_notices.items.len);
@@ -9601,6 +9604,7 @@ const FileRevalidationAdmission = struct {
     tools: []const tool_dispatch.Tool,
     auto_classifier: ?permission_auto_classifier.Classifier = null,
     initial_grant_scope: ?file_mutation_contract.FileApprovalScope = null,
+    permission_request_hook: ?permission_auto_classifier.PermissionRequestHook = null,
 
     fn request(
         raw: *anyopaque,
@@ -9614,6 +9618,8 @@ const FileRevalidationAdmission = struct {
         advertised_dynamic_tool_names: []const []const u8,
     ) !command_admission.PermissionOutcome {
         const self: *@This() = @ptrCast(@alignCast(raw));
+        var turn = review_turn;
+        if (self.permission_request_hook) |hook| turn.permission_request_hook = hook;
         const input: tooling_tool_admission.Input = .{
             .workspace_root = self.workspace_root,
             .access_scope = self.access_scope,
@@ -9625,7 +9631,7 @@ const FileRevalidationAdmission = struct {
             .mcp_runtime = .{},
             .auto_classifier = self.auto_classifier orelse permission_auto_classifier.Classifier.disabled(),
             .permission_prompter = self.prompter.prompter(),
-            .permission_review_turn = review_turn,
+            .permission_review_turn = turn,
         };
         if (revalidation) |rev| return switch (rev) {
             .action => |action| tooling_tool_admission.revalidateLiveActionPermissionOutcome(
@@ -11545,10 +11551,164 @@ test "FXC-2158_O3: reveal-once on ext_a retargeted to ext_b in auto never passes
     const ext_b_other = try std.Io.Dir.path.join(alloc, &.{ ext_b, "other.txt" });
     defer alloc.free(ext_b_other);
     try std.testing.expectEqual(@as(usize, 0), hooks.propagated_grants.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hooks.last_execute_grants.items.len);
     for (hooks.last_execute_grants.items) |grant| {
         try std.testing.expectEqualStrings("read", grant.tool_name);
     }
     try std.testing.expect(!permissions.sessionGrantAllowed(hooks.last_execute_grants.items, "write_file", ext_a_note));
     try std.testing.expect(!permissions.sessionGrantAllowed(hooks.last_execute_grants.items, "write_file", ext_a_other));
     try std.testing.expect(!permissions.sessionGrantAllowed(hooks.last_execute_grants.items, "write_file", ext_b_other));
+}
+
+/// Answers every PermissionRequest prompt with `allow` and counts the asks.
+const AllowingPermissionRequestHook = struct {
+    calls: usize = 0,
+
+    fn run(
+        raw: *anyopaque,
+        _: std.mem.Allocator,
+        _: ToolCall,
+        _: []const u8,
+    ) ?permission_auto_classifier.PermissionRequestVerdict {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        self.calls += 1;
+        return .allow;
+    }
+
+    fn asHook(self: *@This()) permission_auto_classifier.PermissionRequestHook {
+        return .{ .context = @ptrCast(self), .run = run };
+    }
+};
+
+test "FXC-2336_O1: a PermissionRequest hook allow passes the exact target grant, not the folder offer, to the executor" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    try tmp.dir.createDirPath(std.testing.io, "external");
+    {
+        var f = try tmp.dir.createFile(std.testing.io, "external/secret.txt", .{});
+        defer f.close(std.testing.io);
+        try f.writeStreamingAll(std.testing.io, "before\n");
+    }
+    {
+        var f = try tmp.dir.createFile(std.testing.io, "external/other.txt", .{});
+        defer f.close(std.testing.io);
+        try f.writeStreamingAll(std.testing.io, "other\n");
+    }
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const external = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "external");
+    defer alloc.free(external);
+    const secret_path = try std.Io.Dir.path.join(alloc, &.{ external, "secret.txt" });
+    defer alloc.free(secret_path);
+    const other_path = try std.Io.Dir.path.join(alloc, &.{ external, "other.txt" });
+    defer alloc.free(other_path);
+
+    const mutate_args = try alloc.print("{{\"path\":\"{s}\",\"content\":\"changed\\n\"}}", .{secret_path});
+    defer alloc.free(mutate_args);
+    const call1 = [_]ToolCall{toolCall("fxc2336-o1-hook-allow", "write_file", mutate_args)};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &call1 },
+        .{ .content = "done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.exec_plans = &.{.{ .result = .{ .model_output = "matches" } }};
+
+    // The person would deny, so an executed call proves the hook answered in their place.
+    var prompter = FileRevalidationPrompter{ .decisions = &.{.deny} };
+    var worker: worker_runtime.WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    const write_tools = [_]tool_dispatch.Tool{builtin_tools.write_file};
+    var permission_hook = AllowingPermissionRequestHook{};
+    var admission = FileRevalidationAdmission{
+        .workspace_root = workspace,
+        .worker = &worker,
+        .prompter = &prompter,
+        .tools = &write_tools,
+        .permission_request_hook = permission_hook.asHook(),
+    };
+    hooks.permission_request_override = .{
+        .context = &admission,
+        .request_fn = FileRevalidationAdmission.request,
+    };
+
+    var fixture = PromptFixture{ .workspace_root = workspace };
+    var job = fixture.job();
+    job.permission_mode = .ask;
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try std.testing.expectEqual(@as(usize, 1), permission_hook.calls);
+    try std.testing.expectEqual(@as(usize, 0), prompter.prompts);
+    try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
+    try std.testing.expect(permissions.sessionGrantAllowed(hooks.last_execute_grants.items, "write_file", secret_path));
+    try std.testing.expect(!permissions.sessionGrantAllowed(hooks.last_execute_grants.items, "write_file", other_path));
+}
+
+test "FXC-2336_O2: a person's Allow once on a changing write passes only the exact target grant" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    try tmp.dir.createDirPath(std.testing.io, "external");
+    {
+        var f = try tmp.dir.createFile(std.testing.io, "external/secret.txt", .{});
+        defer f.close(std.testing.io);
+        try f.writeStreamingAll(std.testing.io, "before\n");
+    }
+    {
+        var f = try tmp.dir.createFile(std.testing.io, "external/other.txt", .{});
+        defer f.close(std.testing.io);
+        try f.writeStreamingAll(std.testing.io, "other\n");
+    }
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const external = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "external");
+    defer alloc.free(external);
+    const secret_path = try std.Io.Dir.path.join(alloc, &.{ external, "secret.txt" });
+    defer alloc.free(secret_path);
+    const other_path = try std.Io.Dir.path.join(alloc, &.{ external, "other.txt" });
+    defer alloc.free(other_path);
+
+    const mutate_args = try alloc.print("{{\"path\":\"{s}\",\"content\":\"changed\\n\"}}", .{secret_path});
+    defer alloc.free(mutate_args);
+    const call1 = [_]ToolCall{toolCall("fxc2336-o2-person-once", "write_file", mutate_args)};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &call1 },
+        .{ .content = "done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.exec_plans = &.{.{ .result = .{ .model_output = "matches" } }};
+
+    var prompter = FileRevalidationPrompter{ .decisions = &.{.once} };
+    var worker: worker_runtime.WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    const write_tools = [_]tool_dispatch.Tool{builtin_tools.write_file};
+    var admission = FileRevalidationAdmission{
+        .workspace_root = workspace,
+        .worker = &worker,
+        .prompter = &prompter,
+        .tools = &write_tools,
+    };
+    hooks.permission_request_override = .{
+        .context = &admission,
+        .request_fn = FileRevalidationAdmission.request,
+    };
+
+    var fixture = PromptFixture{ .workspace_root = workspace };
+    var job = fixture.job();
+    job.permission_mode = .ask;
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try std.testing.expectEqual(@as(usize, 1), prompter.prompts);
+    try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
+    try std.testing.expect(permissions.sessionGrantAllowed(hooks.last_execute_grants.items, "write_file", secret_path));
+    try std.testing.expect(!permissions.sessionGrantAllowed(hooks.last_execute_grants.items, "write_file", other_path));
 }

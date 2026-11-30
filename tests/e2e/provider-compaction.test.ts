@@ -537,6 +537,50 @@ describe("provider compaction", () => {
     }, (turn) => ["--effort", turn === 1 ? "high" : "low"]);
   }, 240_000);
 
+  test("a GPT-6 compaction during the lower-effort resend after a cut reply names the session's first effort it saves (D106)", async () => {
+    // Turn 7 asks for medium. Its first reply spends its output limit
+    // reasoning and reports a nearly full window, so fx sends the step again
+    // at low (FXC-1415) and compacts first. The compaction request names the
+    // session's first effort, high, which the block saves; the resend keeps
+    // its own low.
+    const model = FAMILIES.openai.model;
+    let cut = false;
+    await withSession(model, {
+      models: effortModels(() => 400_000),
+      step: (request) => {
+        if (!cut && lastUserText(request.body).includes("TURN 7")) {
+          cut = true;
+          return { kind: "length", inputTokens: 390_000 };
+        }
+        return step(request);
+      },
+    }, async (session, { observed, counts, edits }) => {
+      const { root, home, cwd, env, sessionId, sixthTurns, before } = session;
+      const seventh = await ask(env, cwd, root, "t7", ["--resume", sessionId, "--effort", "medium"], "TURN 7 What did the first turns cover?");
+      expect(seventh.code).toBe(0);
+      expect({ provider: counts.provider, blocks: counts.blocks, fx: counts.fx }).toEqual({ provider: 1, blocks: 1, fx: 0 });
+
+      const requests = observed.slice(before).map((request) => ({ kind: request.kind, body: request.body as Body & { reasoning?: string } }));
+      expect(requests.map((request) => request.kind)).toEqual(["agent", "compaction", "agent"]);
+      const [cutRequest, compaction, resend] = requests.map((request) => request.body);
+      expect(cutRequest!.reasoning).toBe("high");
+      expect(effortUpdates(cutRequest!)).toEqual(["low before TURN 2", "medium before TURN 7"]);
+      // The running turn stays after the block, so its update is not compacted.
+      expect(compaction!.reasoning).toBe("high");
+      expect(effortUpdates(compaction!)).toEqual(["low before TURN 2"]);
+      expect(savedText(home, sessionId)).toMatch(/reasoning_anchor\\*":\\*"high/);
+
+      // The resend runs at its own lowered effort after the block and the
+      // kept turns, unchanged.
+      expect(resend!.reasoning).toBe("low");
+      expect(effortUpdates(resend!)).toEqual([]);
+      const conversation = conversationOf(resend!);
+      expect(blockKeyOf(conversation[0]!)).not.toBeNull();
+      expect(conversation.slice(1, 1 + sixthTurns.length).map(withoutCacheMarkers)).toEqual(sixthTurns.map(withoutCacheMarkers));
+      expect(edits).toEqual([]);
+    }, (turn) => ["--effort", turn === 1 ? "high" : "low"]);
+  }, 240_000);
+
   test("a second GPT-6 block keeps turns with and without their own update unchanged (D106)", async () => {
     // Block 1 replaces turns 1 and 2 and keeps 3 to 5, which went out with no
     // update; turn 6 is new after it and sends `low`. A smaller context window
@@ -1073,6 +1117,141 @@ describe("provider compaction", () => {
   }, 240_000);
 
   /**
+   * The resumed session of the test above, saved with ESC bytes in the model
+   * of its Claude replays (`provider_replay.source.model`), with a trusted
+   * PreCompact hook that blocks every compaction. Every other model name is
+   * the bound one, so the next Claude turn needs the new summary the hook
+   * blocks. Returns the model a turn on the session runs as.
+   */
+  async function blockedRepairWithEscapedModel(session: Session, poisoned: string) {
+    const sonnet = "anthropic/claude-sonnet-4.5", haiku = "anthropic/claude-haiku-4.5", gemini = "google/gemini-3-pro";
+    const boundSonnet = "anthropic/claude-sonnet-4.6", boundHaiku = "anthropic/claude-haiku-4.6";
+    const { root, home, cwd, env, sessionId } = session;
+    expect((await ask({ ...env, FX_MODEL: gemini, FX_AUTO_COMPACT_PERCENT: "10" }, cwd, root, "t7", ["--resume", sessionId, "--model", gemini], "TURN 7 Continue.")).code).toBe(0);
+    expect((await ask({ ...env, FX_MODEL: haiku }, cwd, root, "t8", ["--resume", sessionId, "--model", haiku], "TURN 8 Continue.")).code).toBe(0);
+    const rename = (value: any, inReplay: boolean): any => {
+      if (typeof value === "string") {
+        return inReplay ? value.replaceAll(sonnet, poisoned).replaceAll(haiku, poisoned) : value.replaceAll(sonnet, boundSonnet).replaceAll(haiku, boundHaiku);
+      }
+      if (Array.isArray(value)) return value.map((item) => rename(item, inReplay));
+      if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, rename(item, inReplay || key === "provider_replay")]));
+      return value;
+    };
+    rebuildLog(home, sessionId, (line) => rename(line, false));
+    expect(savedText(home, sessionId)).toContain(JSON.stringify(poisoned).slice(1, -1));
+    const settingsPath = join(home, ".fx", "settings.json");
+    const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
+    writeFileSync(settingsPath, JSON.stringify({ ...settings, experimental: { ...(settings.experimental ?? {}), hooks: true } }));
+    mkdirSync(join(cwd, ".fx"), { recursive: true });
+    writeFileSync(join(cwd, ".fx", "hooks.json"), JSON.stringify({ hooks: { PreCompact: [{ hooks: [{ type: "command", command: "echo 'repair deny' >&2; exit 2" }] }] } }));
+    expect(Bun.spawnSync([binary, "hook", "trust", "--all"], { cwd, env, stdout: "pipe", stderr: "pipe" }).exitCode).toBe(0);
+    return boundSonnet;
+  }
+
+  const injected = "anthropic/claude-sonnet-4.6\x1b[31mINJECTED\x1b[0m";
+  // What fx shows for it: each ESC as the four characters `\x1b` (R4.6).
+  const injectedShown = "anthropic/claude-sonnet-4.6\\x1b[31mINJECTED\\x1b[0m";
+
+  test("a saved model with terminal escapes shows escaped in the notice of a turn a PreCompact hook stops", async () => {
+    const models = ["anthropic/claude-sonnet-4.5", "anthropic/claude-haiku-4.5", "anthropic/claude-sonnet-4.6", "anthropic/claude-haiku-4.6", "google/gemini-3-pro"].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
+    await withSession("anthropic/claude-sonnet-4.5", { models }, async (session, { observed, edits }) => {
+      const { root, cwd, env, sessionId } = session;
+      const model = await blockedRepairWithEscapedModel(session, injected);
+      const from = observed.length;
+      // Plain `fx ask`, as a person runs it: the notices go to stderr.
+      const stderrPath = join(root, "t9.stderr");
+      const child = Bun.spawn([binary, "ask", "--full-access", "--resume", sessionId, "--model", model, "TURN 9 Continue."], { cwd, env: { ...env, FX_MODEL: model }, stdin: "ignore", stdout: "ignore", stderr: Bun.file(stderrPath) });
+      expect(await child.exited).not.toBe(0);
+      const stderr = readFileSync(stderrPath);
+      expect(stderr.includes(0x1b)).toBe(false);
+      expect(stderr.toString("utf8")).toContain(`This session needs a new summary before ${injectedShown} can continue; a PreCompact hook blocked it.`);
+      expect(observed.slice(from)).toEqual([]);
+      expect(edits).toEqual([]);
+    });
+  }, 240_000);
+
+  test("an ACP client that takes notices gets the reason a PreCompact hook stopped the turn as an agent message", async () => {
+    const models = ["anthropic/claude-sonnet-4.5", "anthropic/claude-haiku-4.5", "anthropic/claude-sonnet-4.6", "anthropic/claude-haiku-4.6", "google/gemini-3-pro"].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
+    await withSession("anthropic/claude-sonnet-4.5", { models }, async (session, { observed, edits }) => {
+      const { cwd, env, sessionId } = session;
+      const model = await blockedRepairWithEscapedModel(session, injected);
+      const acp = Bun.spawn([binary, "acp", "--full-access", "--model", model], { cwd, env: { ...env, FX_MODEL: model }, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+      const messages: any[] = [];
+      const reader = acp.stdout.getReader();
+      const decoder = new TextDecoder();
+      let buffered = "";
+      const send = (message: object) => acp.stdin.write(JSON.stringify(message) + "\n");
+      const answerTo = async (id: number) => {
+        const deadline = Date.now() + 30_000;
+        while (Date.now() < deadline) {
+          const end = buffered.indexOf("\n");
+          if (end >= 0) {
+            const line = buffered.slice(0, end).trim();
+            buffered = buffered.slice(end + 1);
+            if (!line) continue;
+            const message = JSON.parse(line);
+            messages.push(message);
+            if (message.id === id) return message;
+            continue;
+          }
+          const read = await reader.read();
+          if (read.done) break;
+          buffered += decoder.decode(read.value, { stream: true });
+        }
+        throw new Error(`no ACP answer to ${id}: ${JSON.stringify(messages)}`);
+      };
+      try {
+        // The client shows ACP v1 Session Notices, so fx sends its notices as
+        // notices, and only an agent message may say why the turn ended.
+        send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } } });
+        await answerTo(1);
+        send({ jsonrpc: "2.0", id: 2, method: "session/load", params: { sessionId, cwd, mcpServers: [] } });
+        await answerTo(2);
+        const mark = messages.length, from = observed.length;
+        send({ jsonrpc: "2.0", id: 3, method: "session/prompt", params: { sessionId, prompt: [{ type: "text", text: "TURN 9 Continue." }] } });
+        const answer = await answerTo(3);
+        expect(answer.error?.message).toBe("CompactionBlockedByHook");
+        const updates = messages.slice(mark).filter((message) => message.method === "session/update").map((message) => message.params.update);
+        const said = updates.filter((update) => update.sessionUpdate === "agent_message_chunk").map((update) => update.content?.text ?? "").join("");
+        expect(said).toContain(`This session needs a new summary before ${injectedShown} can continue; a PreCompact hook blocked it.`);
+        expect(said).not.toContain("\x1b");
+        expect(updates.some((update) => update.sessionUpdate === "notice" && JSON.stringify(update).includes("A hook blocked this compaction: repair deny"))).toBe(true);
+        expect(observed.slice(from)).toEqual([]);
+        expect(edits).toEqual([]);
+      } finally {
+        acp.stdin.end();
+        acp.kill();
+        await acp.exited;
+      }
+    });
+  }, 240_000);
+
+  test.skipIf(!tmuxAvailable())("a saved model with terminal escapes shows escaped on the screen when a PreCompact hook stops the turn", async () => {
+    const models = ["anthropic/claude-sonnet-4.5", "anthropic/claude-haiku-4.5", "anthropic/claude-sonnet-4.6", "anthropic/claude-haiku-4.6", "google/gemini-3-pro"].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
+    await withSession("anthropic/claude-sonnet-4.5", { models }, async (session, { observed, edits }) => {
+      const { root, home, cwd, env, sessionId } = session;
+      const model = await blockedRepairWithEscapedModel(session, injected);
+      const tuiEnv = { ...env, FX_MODEL: model, FX_TEST_SKIP_ONBOARDING: "1" };
+      const command = `/usr/bin/env -i ${Object.entries(tuiEnv).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(binary)} --full-access --resume ${shellQuote(sessionId)} --model ${shellQuote(model)}`;
+      const terminal = await TmuxSession.create({ cmd: command, cwd, env: { HOME: home, FX_SOUND: "0" }, isolated: true, stderrPath: join(root, "tui.stderr"), width: 160, height: 40, startupWaitMs: 0 });
+      try {
+        await terminal.waitForStableComposer(20_000);
+        const from = observed.length;
+        await terminal.sendText("TURN 9 Continue.");
+        // An escape that reached the terminal would color the text, and the
+        // pane would show `4.6INJECTED` with no `\x1b` between.
+        const pane = await terminal.waitForPane((text) => text.includes("a PreCompact hook blocked it"), 30_000);
+        expect(pane.replace(/\s+/g, "")).toContain(injectedShown.replace(/\s+/g, ""));
+        expect(pane).not.toContain("4.6INJECTED");
+        expect(observed.slice(from)).toEqual([]);
+        expect(edits).toEqual([]);
+      } finally {
+        await terminal.kill();
+      }
+    });
+  }, 240_000);
+
+  /**
    * A session on `model` through the fake gateway with no turn yet, then
    * `body` with it. The gateway's evidence is kept when `body` fails.
    */
@@ -1268,6 +1447,79 @@ describe("provider compaction", () => {
       await expectRefoldedResume(session, gateway, sessionId, boundSonnet, 4, true);
     });
   }, 240_000);
+
+  for (const shape of ["after a covered tool step", "as its only step"] as const) {
+    test(`a session whose turn cut inside kept a signed reply without tool calls ${shape}, then was superseded and copied, writes a new summary first on resume, and Claude accepts the turn`, async () => {
+      // The same cut and copy as above, with the kept step a reply without
+      // tool calls, as steering or a Stop hook's continuation saves one.
+      // After a covered tool step, the copy holds only the reply; as the
+      // turn's only step before the cut, the cut covers nothing.
+      const sonnet = "anthropic/claude-sonnet-4.5", boundSonnet = "anthropic/claude-sonnet-4.6";
+      const models = [sonnet, boundSonnet].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
+      const steps = shape === "after a covered tool step" ? 2 : 1;
+      let secondTurnRequests = 0;
+      let checking = false;
+      const cutStep = (request: { body: Body }) => {
+        const turn = Number(lastUserText(request.body).match(/TURN (\d+)/)?.[1] ?? 0);
+        if (turn !== 2) return { kind: "final" as const, text: turn === 1 ? `Turn 1 done. ${OLDER_TEXT}` : `Turn ${turn} done.` };
+        secondTurnRequests += 1;
+        if (secondTurnRequests <= steps) return { kind: "tool" as const, text: `Step ${secondTurnRequests}.` };
+        if (secondTurnRequests === steps + 1) return { kind: "overflow" as const };
+        return { kind: "final" as const, text: "Turn 2 done." };
+      };
+      await withEmptySession(sonnet, { models, step: cutStep, checksSignatures: () => checking }, async (session, gateway) => {
+        const { root, home, cwd, env } = session;
+        const first = await ask(env, cwd, root, "t1", [], "TURN 1 Start the work.");
+        expect(first.code).toBe(0);
+        const sessionId: string = first.json.session_id;
+        expect((await ask(env, cwd, root, "t2", ["--resume", sessionId], "TURN 2 Work in steps.")).code).toBe(0);
+        const original = logLines(home, sessionId) as any[];
+        const compacted = original.find((line) => line.kind === "compacted");
+        const later = (line: any, turn: number) => {
+          const { crc: _crc, ...rest } = line;
+          return { ...rest, turn, ts: compacted.ts };
+        };
+        const rename = (line: any) => JSON.parse(renameReplies(JSON.stringify(line), sonnet, boundSonnet));
+        const before = original.filter((line) => line.turn === 2 && line.seq < compacted.seq && line.kind === "item");
+        const replies = before.filter((line) => line.type === "assistant");
+        expect(replies.length).toBe(steps);
+        // The last step before the cut loses its tool call and becomes the kept reply.
+        const { crc: _crc, ...keptReply } = replies[steps - 1];
+        const replay = keptReply.data.provider_replay;
+        const parts = JSON.parse(replay.parts_json).filter((part: { type: string }) => part.type !== "tool-call");
+        const standalone = { ...keptReply, data: { ...keptReply.data, provider_replay: { ...replay, parts_json: JSON.stringify(parts) }, standalone_response: true } };
+        const dropped = new Set(before.filter((line) => (line.type === "tool_call" || line.type === "tool_result") && line.seq > keptReply.seq).map((line) => line.seq));
+        const started = original.find((line) => line.turn === 2 && line.kind === "turn_started");
+        const user = original.find((line) => line.turn === 2 && line.type === "user");
+        const end = original.find((line) => line.turn === 2 && line.type === "turn_end");
+        const committed = original.find((line) => line.turn === 2 && line.kind === "turn_committed");
+        rebuildLog(home, sessionId, (line) => {
+          if (line.seq === keptReply.seq) return rename(standalone);
+          if (dropped.has(line.seq)) return null;
+          if (line.kind === "compacted") {
+            const data = { ...line.data, keep_from_turn: 2, keep_tool_steps: steps - 1 };
+            return [
+              rename({ ...line, data }),
+              { v: line.v, seq: 0, ts: line.ts, kind: "item", turn: 2, type: "superseded", data: {} },
+              { ...later(committed, 2), kind: "turn_interrupted", reason: "failed" },
+              later(started, 3),
+              rename(later(user, 3)),
+              rename(later(standalone, 3)),
+              rename(later(end, 3)),
+              later(committed, 3),
+            ];
+          }
+          return line.turn === 2 && line.seq > compacted.seq ? null : rename(line);
+        });
+        const rebuilt = logLinesWithCopies(home, sessionId) as any[];
+        expect(rebuilt.filter((line) => line.type === "superseded").length).toBe(1);
+        expect(rebuilt.filter((line) => line.turn === 3 && (line.type === "tool_call" || line.type === "tool_result")).length).toBe(0);
+        expect(rebuilt.some((line) => line.turn === 3 && line.seq !== keptReply.seq && JSON.stringify(line.data) === JSON.stringify(rename(standalone).data))).toBe(true);
+        checking = true;
+        await expectRefoldedResume(session, gateway, sessionId, boundSonnet, 4, true);
+      });
+    }, 240_000);
+  }
 
   test("a session whose turn yielded before the compaction and was continued in the copy format writes a new summary first on resume, and Claude accepts the turn", async () => {
     // The same yield as above; rebuilt as an older fx continued it after

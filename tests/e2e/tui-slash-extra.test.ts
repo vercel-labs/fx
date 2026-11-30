@@ -18,6 +18,7 @@ import {
 } from "../evals/eval-helpers";
 import { readTrace } from "./tui-render-assertions";
 import {
+  composerContains,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   hasEmptyComposer,
@@ -300,6 +301,138 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
       }
     },
     TIMEOUT,
+  );
+});
+
+/// The copy deadline in src/core/hosts/native.zig is 2 s. The bound leaves room
+/// for the trace poll, and fails the old behavior, where each resize restarted it.
+const COPY_FAILURE_BOUND_MS = 5_000;
+const COPY_STALL_REPLY_BYTES = 80 * 1024;
+const COPY_STALL_END = "COPY_STALL_END";
+const COPY_WRITE_FAILED_TRACE = "clipboard copy write failed err=WriteTimeout";
+const COPY_WRITE_FAILED_LINE =
+  /clipboard copy write failed err=WriteTimeout written_bytes=(\d+) total_bytes=(\d+)/;
+
+function processIsGone(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ESRCH";
+  }
+}
+
+function stopStuckHelper(pidPath: string): void {
+  if (!existsSync(pidPath)) return;
+  const pid = Number(readFileSync(pidPath, "utf8").trim());
+  if (!Number.isInteger(pid) || pid <= 1 || processIsGone(pid)) return;
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch {
+    // The helper exited between the check and the kill, so there is nothing left to stop.
+  }
+}
+
+describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard copy under resize", () => {
+  test(
+    "/copy of a reply over 64 KiB to a helper that never reads fails within its bound while the pane resizes",
+    async () => {
+      if (CLIPBOARD_PROGRAM === null) throw new Error("unsupported clipboard platform");
+
+      const workDir = mkdtempSync(join(tmpdir(), "fx-copy-stall-"));
+      const homeDir = join(workDir, "home");
+      const binDir = join(workDir, "bin");
+      const helperPidPath = join(workDir, "helper.pid");
+      const tracePath = join(workDir, "trace.log");
+      const stderrPath = join(workDir, "stderr.log");
+      mkdirSync(homeDir);
+      mkdirSync(binDir);
+      const clipboardPath = join(binDir, CLIPBOARD_PROGRAM);
+      // Records its pid, then sleeps without reading stdin, so the pipe fills.
+      writeFileSync(
+        clipboardPath,
+        "#!/bin/sh\necho $$ > \"$FX_TEST_CLIPBOARD_PID\"\nexec sleep 600\n",
+      );
+      chmodSync(clipboardPath, 0o755);
+
+      const reply = `${"copy stall line\n".repeat(COPY_STALL_REPLY_BYTES / 16)}${COPY_STALL_END}`;
+      const replyBytes = Buffer.byteLength(reply);
+      const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText(reply));
+      try {
+        session = await TmuxSession.create({
+          cwd: workDir,
+          stderrPath,
+          env: {
+            HOME: homeDir,
+            AI_GATEWAY_API_KEY: "copy-stall-fake-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_TRACE_SCOPES: "host",
+            FX_TRACE_LOG: tracePath,
+            FX_TEST_CLIPBOARD_PID: helperPidPath,
+            PATH: `${binDir}:${process.env.PATH ?? ""}`,
+          },
+          width: 100,
+          height: 28,
+        });
+        await session.waitForComposer(10_000);
+
+        await session.sendText("reply for copy stall");
+        await session.waitForReplyAndTurnEnd(COPY_STALL_END, LONG_TIMEOUT);
+        await session.waitForComposer(10_000);
+
+        const copyStartedMs = Date.now();
+        await session.sendText("/copy");
+        // Each resize sends SIGWINCH while the copy waits for room in the helper's pipe.
+        let failedAtMs: number | null = null;
+        let cols = 100;
+        let resizes = 0;
+        while (failedAtMs === null && Date.now() - copyStartedMs < COPY_FAILURE_BOUND_MS) {
+          cols = cols === 100 ? 101 : 100;
+          await session.resizeWindow(cols, 28);
+          resizes += 1;
+          if (readTrace(tracePath).includes(COPY_WRITE_FAILED_TRACE)) failedAtMs = Date.now();
+        }
+        if (failedAtMs === null) {
+          const helperPid = existsSync(helperPidPath) ? Number(readFileSync(helperPidPath, "utf8").trim()) : NaN;
+          const helper = Number.isInteger(helperPid)
+            ? `helper pid ${helperPid} ${processIsGone(helperPid) ? "gone" : "running"}`
+            : "helper not started";
+          throw new Error(
+            `The copy did not fail within ${COPY_FAILURE_BOUND_MS} ms of /copy (${helper}, ${resizes} resizes).\nTrace:\n${readTrace(tracePath)}`,
+          );
+        }
+        expect(failedAtMs - copyStartedMs).toBeLessThan(COPY_FAILURE_BOUND_MS);
+
+        const failure = COPY_WRITE_FAILED_LINE.exec(readTrace(tracePath));
+        if (failure === null) throw new Error(`Missing copy failure trace:\n${readTrace(tracePath)}`);
+        expect(Number(failure[2])).toBe(replyBytes);
+        expect(Number(failure[1])).toBeLessThan(replyBytes);
+
+        // The notice follows the failure by about 2 s (FXC-2215), so it waits on its own timeout.
+        await session.waitForText("Failed to copy to clipboard.", 15_000);
+        const helperPid = Number(readFileSync(helperPidPath, "utf8").trim());
+        expect(processIsGone(helperPid)).toBe(true);
+
+        expect(session.isAlive()).toBe(true);
+        await session.sendKeys("typingcheck");
+        const typed = await session.waitForText("typingcheck", 5_000);
+        expect(composerContains(typed, "typingcheck")).toBe(true);
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        stopStuckHelper(helperPidPath);
+        rmSync(workDir, { recursive: true, force: true });
+      }
+    },
+    LONG_TIMEOUT,
   );
 });
 

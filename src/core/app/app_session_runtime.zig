@@ -732,7 +732,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn syncAcceptedInputHooks(agent: *AppAgent) void {
-            if (comptime !@hasField(AppAgent, "worker") or
+            if (comptime !agents.hasAgentField(App, "worker") or
                 !@hasField(@FieldType(AppAgent, "worker"), "accepted_input_hooks") or
                 !@hasDecl(@FieldType(AppAgent, "worker"), "setAcceptedInputHooks"))
             {
@@ -755,7 +755,7 @@ pub fn Runtime(comptime App: type) type {
 
         fn clearAcceptedInputHooks(agent: *AppAgent) void {
             if (comptime !runtime_profile.allows(App, .durable_sessions)) return;
-            if (comptime !@hasField(AppAgent, "worker") or
+            if (comptime !agents.hasAgentField(App, "worker") or
                 !@hasField(@FieldType(AppAgent, "worker"), "accepted_input_hooks") or
                 !@hasDecl(@FieldType(AppAgent, "worker"), "setAcceptedInputHooks"))
             {
@@ -902,7 +902,6 @@ pub fn Runtime(comptime App: type) type {
                 try warnNonDurable(app, "session creation failed", err);
                 return;
             };
-            agent.session_persistence.degraded_warning_emitted = false;
         }
 
         /// The preferences `agent`'s JS-host session has saved, or null when
@@ -3112,7 +3111,7 @@ pub fn Runtime(comptime App: type) type {
             committed: ?types.HistoryTurn,
             ownership: ?types.SnapshotFileOwnership,
         ) void {
-            if (comptime @hasField(AppAgent, "worker") and
+            if (comptime agents.hasAgentField(App, "worker") and
                 @hasDecl(@TypeOf(agent.worker), "acknowledgeFinishCommitted"))
             {
                 if (comptime @hasDecl(@TypeOf(agent.worker), "acknowledgeFinishCommittedTurn")) {
@@ -3462,7 +3461,7 @@ pub fn Runtime(comptime App: type) type {
         /// cancel that stops its turn, never by a steer or a subagent's report
         /// that only interrupts the model (`WorkerRuntime.turn_cancel_requested`).
         fn captureCancelFlag(agent: *AppAgent) ?*const std.atomic.Value(bool) {
-            if (comptime !@hasField(AppAgent, "worker") or !@hasField(@FieldType(AppAgent, "worker"), "turn_cancel_requested")) return null;
+            if (comptime !agents.hasAgentField(App, "worker") or !@hasField(@FieldType(AppAgent, "worker"), "turn_cancel_requested")) return null;
             return &agent.worker.turn_cancel_requested;
         }
 
@@ -5824,7 +5823,7 @@ pub fn Runtime(comptime App: type) type {
                     action_arena.allocator(),
                     call,
                     action_target,
-                    try tooling_presentation.subagentFailureLabel(action_arena.allocator(), call, result.output),
+                    try tooling_presentation.subagentFailureLabel(call, result.output),
                     &.{},
                 );
             // A failed MCP call's line says why, as it did live
@@ -6392,6 +6391,9 @@ pub fn Runtime(comptime App: type) type {
             agent.session_persistence.resumed_archive_boundary = null;
             agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
             defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
+            // The degraded warning is about this session: the next one that
+            // opens, new, resumed, forked, or picked, warns again.
+            agent.session_persistence.degraded_warning_emitted = false;
             discardAnyPendingCancelledCommand(app, agent, "writable_session_close");
             if (comptime runtime_profile.allows(App, .durable_sessions)) {
                 agent.session_persistence.pending_input_restore.onSessionClosed();
@@ -6984,8 +6986,10 @@ pub fn Runtime(comptime App: type) type {
                 );
                 return;
             }
-            agent.session_persistence.degraded_warning_emitted = true;
             try warnNonDurable(app, "session persistence degraded", err);
+            // Marked only once written: the callers drop a failed write, so
+            // marking it first would hide the warning for the rest of the run.
+            agent.session_persistence.degraded_warning_emitted = true;
         }
 
         fn warnNonDurable(
@@ -15436,4 +15440,77 @@ test "eb03: failed restore notice still withdraws accepted inputs" {
     var remaining = try app.agent().session_persistence.v2.?.pendingAcceptedInputs(alloc);
     defer remaining.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), remaining.ids.len);
+}
+
+test "app_session_runtime says again that persistence is degraded when the warning could not be written" {
+    const FakeApp = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        main_agent: struct {
+            session_persistence: struct { degraded_warning_emitted: bool = false } = .{},
+        } = .{},
+        fail_notice: bool = true,
+        notices: usize = 0,
+
+        pub fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
+            if (self.fail_notice) return error.InjectedNoticeFailure;
+            try std.testing.expectEqualStrings("session", notice.topic);
+            try std.testing.expectEqualStrings("session persistence degraded: DiskQuota; continuing non-durably", notice.body);
+            self.notices += 1;
+        }
+    };
+    var app: FakeApp = .{};
+
+    try std.testing.expectError(error.InjectedNoticeFailure, Runtime(FakeApp).warnDegraded(&app, &app.main_agent, error.DiskQuota));
+    try std.testing.expect(!app.main_agent.session_persistence.degraded_warning_emitted);
+
+    app.fail_notice = false;
+    try Runtime(FakeApp).warnDegraded(&app, &app.main_agent, error.DiskQuota);
+    try Runtime(FakeApp).warnDegraded(&app, &app.main_agent, error.DiskQuota);
+    try std.testing.expectEqual(@as(usize, 1), app.notices);
+    try std.testing.expect(app.main_agent.session_persistence.degraded_warning_emitted);
+}
+
+test "app_session_runtime warns again about degraded persistence after resuming another session" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var writer = try TestApp.init(alloc, paths.workspace);
+    defer writer.deinit();
+    try configureTestPreferences(&writer);
+    try Runtime(TestApp).initializePersistence(&writer, (&writer).agent(), true);
+    try Runtime(TestApp).beginFresh(&writer, (&writer).agent(), .later, null);
+    const v2 = writer.agent().session_persistence.v2.?;
+    try v2.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("turn one") },
+        .assistant = @constCast("done"),
+    } }, types.ConversationLanguage.default());
+    const sid = try alloc.dupe(u8, v2.id());
+    defer alloc.free(sid);
+    Runtime(TestApp).closeWritableSession(&writer, (&writer).agent());
+
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    try Runtime(TestApp).warnDegraded(&app, (&app).agent(), error.DiskQuota);
+    try std.testing.expect(app.agent().session_persistence.degraded_warning_emitted);
+
+    const reopened = try session_adapter.Session.resumeSession(alloc, app.agent().session_persistence.v2_store.?, .{ .id = sid }, paths.workspace, .app);
+    try Runtime(TestApp).installResumedV2Session(&app, (&app).agent(), reopened, .session);
+    try std.testing.expect(!app.agent().session_persistence.degraded_warning_emitted);
+
+    const before = app.notices.items.len;
+    try Runtime(TestApp).warnDegraded(&app, (&app).agent(), error.DiskQuota);
+    try std.testing.expectEqual(before + 1, app.notices.items.len);
+
+    try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
+    try std.testing.expect(!app.agent().session_persistence.degraded_warning_emitted);
 }
