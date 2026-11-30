@@ -12698,6 +12698,33 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "a mixed frame with a method and a too-deep result gets an invalid request answer with a null id, before the next answer",
+    async () => {
+      client = await AcpClient.create({
+        env: { AI_GATEWAY_API_KEY: "", VERCEL_OIDC_TOKEN: "" },
+      });
+      const deep = `${"[".repeat(300)}${"]".repeat(300)}`;
+      (client as any).proc.stdin!.write(`{"jsonrpc":"2.0","method":"foo","result":${deep}}\n`);
+      client.send({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "initialize",
+        params: { protocolVersion: 1, clientCapabilities: {} },
+      });
+      // A frame that also carries a result is not a notification, so it is answered even with no id.
+      const refused = await client.readLine() as any;
+      expect(refused.id).toBeNull();
+      expect(refused.error.code).toBe(-32600);
+      expect(refused.error.message).toBe("Frame nests too deeply");
+      const answered = await client.readLine() as any;
+      expect(answered.id).toBe(2);
+      expect(client.closed).toBe(false);
+      expect(client.stderr).toBe("");
+    },
+    TIMEOUT,
+  );
+
+  test(
     "invalid JSON returns parse error without stderr",
     async () => {
       client = await AcpClient.create({

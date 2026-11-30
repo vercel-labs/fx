@@ -1279,17 +1279,21 @@ pub fn runWithTransport(
         };
         defer alloc.free(line);
 
-        var msg = jsonrpc.parseMessage(alloc, line) catch |err| {
-            if (err == error.NestingTooDeep) {
-                answerTooDeepFrame(&state, alloc, line) catch break;
-                continue;
-            }
+        const frame = jsonrpc.parseFrame(alloc, line) catch |err| {
             const code = switch (err) {
                 error.ParseError => ErrorCode.parse_error,
                 else => ErrorCode.invalid_request,
             };
             state.writer.writeError(alloc, null, .{ .code = code, .message = "Parse error" }) catch break;
             continue;
+        };
+        var msg = switch (frame) {
+            .message => |message| message,
+            .too_deep => |too_deep| {
+                defer jsonrpc.freeTooDeep(alloc, too_deep);
+                answerTooDeepFrame(&state, alloc, too_deep, line.len) catch break;
+                continue;
+            },
         };
         defer jsonrpc.freeMessage(alloc, &msg);
 
@@ -1329,19 +1333,17 @@ fn endOfInput(state: *ServerState) void {
 /// an Invalid Request that keeps its id, so the client can match it. A
 /// notification gets no answer, since JSON-RPC 2.0 forbids a reply to one, and
 /// a trace line records it. A frame with no readable id gets a null id.
-fn answerTooDeepFrame(state: *ServerState, alloc: Allocator, line: []const u8) !void {
-    if (jsonrpc.refusedNotificationMethod(alloc, line)) |method| {
-        defer alloc.free(method);
-        const shown = method[0..@min(method.len, 64)];
-        debug_trace.logf("acp", "too-deep notification dropped method={s} bytes={d} reason=nests deeper than {d} levels", .{ shown, line.len, jsonrpc.max_value_depth });
-        return;
+fn answerTooDeepFrame(state: *ServerState, alloc: Allocator, too_deep: jsonrpc.TooDeep, frame_len: usize) !void {
+    switch (too_deep) {
+        .notification => |method| {
+            const shown = method[0..@min(method.len, 64)];
+            debug_trace.logf("acp", "too-deep notification dropped method={s} bytes={d} reason=nests deeper than {d} levels", .{ shown, frame_len, jsonrpc.max_value_depth });
+        },
+        .answer => |id| try state.writer.writeError(alloc, id, .{
+            .code = ErrorCode.invalid_request,
+            .message = "Frame nests too deeply",
+        }),
     }
-    const id = jsonrpc.requestIdOf(alloc, line);
-    defer if (id) |value| jsonrpc.freeRequestId(alloc, value);
-    try state.writer.writeError(alloc, id, .{
-        .code = ErrorCode.invalid_request,
-        .message = "Frame nests too deeply",
-    });
 }
 
 fn shouldRespondToMessage(msg: *const jsonrpc.Message) bool {
