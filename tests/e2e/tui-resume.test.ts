@@ -6578,6 +6578,12 @@ for (const blocker of ["queued", "draft", "image"] as const) {
           });
         }
         return fakeGatewayFinalText("Local title");
+      }, {
+        // An image prompt goes to a model that takes images natively, so fx
+        // sends the image itself and does not need a vision tool call first.
+        models: blocker === "image"
+          ? [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use", "vision"] }]
+          : undefined,
       });
       const release = startUpgradeServer(root, argvLogPath);
       const relaunched = () => existsSync(argvLogPath) && readFileSync(argvLogPath, "utf8").includes("\t--upgrade-relaunch");
