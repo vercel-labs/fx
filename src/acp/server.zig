@@ -1322,10 +1322,10 @@ fn handleClientResponse(state: *ServerState, alloc: Allocator, msg: *const jsonr
         .integer => |value| if (value > 0) @intCast(value) else return,
         else => return,
     };
-    const result_copy = if (msg.result_raw) |raw| alloc.dupe(u8, raw) catch return else null;
+    const result_copy = if (msg.result_raw) |raw| alloc.dupe(u8, raw) catch return traceDroppedResponse(numeric_id, raw) else null;
     const error_copy = if (msg.error_raw) |raw| alloc.dupe(u8, raw) catch {
         if (result_copy) |value| alloc.free(value);
-        return;
+        return traceDroppedResponse(numeric_id, raw);
     } else null;
 
     state.outbound_mutex.lockUncancelable(io_mod.getIo());
@@ -1345,6 +1345,12 @@ fn handleClientResponse(state: *ServerState, alloc: Allocator, msg: *const jsonr
         .error_json = error_copy,
     };
     state.outbound_cond.broadcast(io_mod.getIo());
+}
+
+/// A response that cannot be copied is lost, and the request it answers waits
+/// for a cancel or the end of input, so the trace says so (R3.8).
+fn traceDroppedResponse(id: u64, raw: []const u8) void {
+    debug_trace.logf("acp", "event=client_response_dropped id={d} bytes={d} err=OutOfMemory", .{ id, raw.len });
 }
 
 fn parsePermissionDecision(root: std.json.Value) ?types.ToolPermissionDecision {
