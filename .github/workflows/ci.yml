@@ -866,6 +866,11 @@ jobs:
           path: size-report
           merge-multiple: true
 
+      # The report below is information only, but this test is not: it
+      # checks that the script still reads small valid and malformed files.
+      - name: Test the code size report
+        run: node sdk/tests/test-report-namespace-sizes.mjs
+
       - name: Report code size per area
         continue-on-error: true
         run: node sdk/scripts/report-namespace-sizes.mjs size-report/fx-core.wasm size-report/libfx.node
