@@ -4723,8 +4723,8 @@ fn writeSessionDetailFailure(
 }
 
 /// `message` can name a file in a v1 session's folder, which may hold any
-/// bytes, so its line shows them as text (R4.6). JSON keeps them raw: its
-/// encoder escapes them.
+/// bytes, so its line shows them as text (R4.6). JSON keeps the name as it
+/// is: its encoder escapes the bytes below U+0020, and a reader decodes it.
 fn writeSessionReasonLine(alloc: Allocator, deps: RunDeps, message: []const u8) !void {
     const line = try alloc.print("fx session: {f}\n", .{text_utils.terminalSafeTextLine(message)});
     defer alloc.free(line);

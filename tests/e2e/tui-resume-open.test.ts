@@ -516,10 +516,11 @@ type WaitCardRun = {
 /// Main starts subagent "payer", whose first request waits until a row of
 /// `/resume` opens on main and its finalize is held. The answer `childAnswer`
 /// gives makes payer wait for the person: its card is lent to main's screen,
-/// over the picker. `answer` presses the card's choice named `choice`.
+/// over the picker. `choice` names the card's choice to press, if any, and
+/// `answer` checks what follows.
 async function withWaitCardOverOpeningRow(
   childAnswer: () => Response,
-  choice: string,
+  choice: string | null,
   answer: (run: WaitCardRun) => Promise<void>,
   prepare: (home: string) => Record<string, string | undefined> = () => ({}),
 ): Promise<void> {
@@ -581,8 +582,10 @@ async function withWaitCardOverOpeningRow(
 
     releaseChild();
     await waitForTrace(fixture.tracePath, "wait_card_lent");
-    const card = await active.waitForPane((pane) => stripAnsi(pane).includes(choice), TIMEOUT);
-    await active.sendKeys(cardDigit(card, choice));
+    if (choice !== null) {
+      const card = await active.waitForPane((pane) => stripAnsi(pane).includes(choice), TIMEOUT);
+      await active.sendKeys(cardDigit(card, choice));
+    }
     await answer({ active, fixture, finalizeRelease });
     expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
     passed = true;
@@ -613,13 +616,15 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "signing in from a subagent's wait card while a row opens closes the picker the sign-in opens over",
+  "a subagent's sign-in wait while a row opens closes the picker its sign-in opens over",
   async () => {
     const issuer = startFakeIssuer({ refresh: () => Response.json({ error: "invalid_grant" }, { status: 400 }) });
     try {
+      // The wait opens the sign-in on the instance on screen by itself, as
+      // the card's Sign in does.
       await withWaitCardOverOpeningRow(
         unauthorized,
-        "Sign in",
+        null,
         async ({ active, fixture }) => {
           await waitForTrace(fixture.tracePath, "event=picker_open_cancelled reason=picker_closed stage=finalize");
           await active.waitForPane((pane) => !stripAnsi(pane).includes("enter resume"), TIMEOUT);

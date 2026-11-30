@@ -2681,12 +2681,25 @@ pub fn Runtime(comptime App: type) type {
             const source = app.auth.credentialSource() orelse return;
             debug_trace.logf("auth", "request waits for sign-in source={t}", .{source});
             switch (source) {
+                .fx_login, .chatgpt_subscription, .grok_subscription, .google_subscription => closeSessionPickerForSignIn(app),
+                .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key, .host_managed, .configured => {},
+            }
+            switch (source) {
                 .fx_login => try beginSignIn(app, agent, false),
                 .chatgpt_subscription => try beginChatGptSignIn(app, agent),
                 .grok_subscription => try beginGrokSignIn(app, agent),
                 .google_subscription => try beginGoogleSignIn(app, agent),
                 .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key, .host_managed, .configured => {},
             }
+        }
+
+        /// The sign-in picker takes the footer and Enter, as the model picker
+        /// a card opens does (`closeComposerMenusForPicker`), so the session
+        /// picker on screen closes and drops its open first. A sign-in opened
+        /// for a hidden subagent's request shows on the instance on screen.
+        fn closeSessionPickerForSignIn(app: *App) void {
+            if (comptime !@hasDecl(App, "closeSessionMenu")) return;
+            app.closeSessionMenu(if (app.agent_on_screen) |child| &child.agent else &app.main_agent);
         }
 
         /// The request that waits for a sign-in took a login another fx

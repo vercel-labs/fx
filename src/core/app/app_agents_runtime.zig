@@ -1624,10 +1624,6 @@ pub fn Runtime(comptime App: type) type {
                 .retry => try visit(app, child, {}, continueInContext),
                 .cancel => try visit(app, child, {}, cancelInContext),
                 .sign_in => {
-                    // The sign-in picker takes the footer and Enter, as the
-                    // model picker below does, so the session picker the card
-                    // was lent over closes and drops its open first.
-                    if (comptime @hasDecl(App, "closeSessionMenu")) app.closeSessionMenu(rootInstance(app, child));
                     if (comptime @hasDecl(App, "beginRecoverySignIn")) try app.beginRecoverySignIn(&child.agent);
                 },
                 .change_model => {
