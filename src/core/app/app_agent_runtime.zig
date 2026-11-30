@@ -1555,7 +1555,9 @@ pub fn Runtime(comptime App: type) type {
                 agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op });
                 return;
             }
-            const result = agent_runtime.compactContext(arena, &deps, .{
+            // The summary works in the allocator under the arena, which
+            // frees as the summary goes (`compactor.compact`).
+            const result = agent_runtime.compactContext(arena, std.heap.c_allocator, &deps, .{
                 .operation_id = operation_id,
                 .activity_origin = .manual,
                 .instructions = pre_compact.instructions,

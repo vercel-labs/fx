@@ -1661,6 +1661,16 @@ pub const ModelCallPurpose = enum { turn, compaction };
 /// How a model call ended.
 pub const ModelCallOutcome = enum { completed, failed, cancelled };
 
+/// What fx estimated for one request before the provider answered: its
+/// serialized size, its uncalibrated text tokens, its estimated input tokens,
+/// and the identity of its images (null when it has none).
+pub const RequestEstimate = struct {
+    serialized_bytes: u64,
+    text_tokens: u64,
+    estimated_input_tokens: u64,
+    image_identity: ?[32]u8 = null,
+};
+
 /// One settled model call, shown in Ctrl+O where it happened and never sent
 /// to the model. A turn's records sit at a tool step boundary, as context
 /// notes do: the calls made for step `after_tool_step_count`, which a
@@ -1694,6 +1704,10 @@ pub const ModelCallRecord = struct {
     /// its boundary, so a message delivered after it, at the same boundary,
     /// is saved after it.
     after_steering_count: usize = 0,
+    /// The estimate of the turn request this call measured, saved beside its
+    /// usage so a resumed process calibrates its first request the way the
+    /// process that made the call did. Absent in records an older fx wrote.
+    request_estimate: ?RequestEstimate = null,
 };
 
 pub const model_call_text_max_bytes = 256;

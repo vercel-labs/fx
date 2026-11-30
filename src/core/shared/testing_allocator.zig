@@ -1,4 +1,6 @@
-//! Allocator for tests that depend on a repeatable allocation sequence.
+//! Allocators for tests: one with a repeatable allocation sequence, one
+//! that counts what code holds, and one that checks what code wipes before
+//! it gives a block back.
 
 const std = @import("std");
 
@@ -29,11 +31,69 @@ fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usi
     std.testing.allocator.rawFree(memory, alignment, ret_addr);
 }
 
+/// Counts the bytes `child` holds for its user, now and at most, for tests
+/// that bound what code keeps while it works and after.
+pub const LiveBytes = struct {
+    child: std.mem.Allocator,
+    live: usize = 0,
+    peak: usize = 0,
+
+    pub fn allocator(self: *LiveBytes) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    const vtable: std.mem.Allocator.VTable = .{ .alloc = liveAlloc, .resize = liveResize, .remap = liveRemap, .free = liveFree };
+
+    fn change(self: *LiveBytes, from: usize, to: usize) void {
+        self.live = self.live - from + to;
+        self.peak = @max(self.peak, self.live);
+    }
+
+    fn liveAlloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *LiveBytes = @ptrCast(@alignCast(context));
+        const memory = self.child.rawAlloc(len, alignment, ret_addr) orelse return null;
+        self.change(0, len);
+        return memory;
+    }
+
+    fn liveResize(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *LiveBytes = @ptrCast(@alignCast(context));
+        if (!self.child.rawResize(memory, alignment, new_len, ret_addr)) return false;
+        self.change(memory.len, new_len);
+        return true;
+    }
+
+    fn liveRemap(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *LiveBytes = @ptrCast(@alignCast(context));
+        const moved = self.child.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+        self.change(memory.len, new_len);
+        return moved;
+    }
+
+    fn liveFree(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *LiveBytes = @ptrCast(@alignCast(context));
+        self.child.rawFree(memory, alignment, ret_addr);
+        self.change(memory.len, 0);
+    }
+};
+
 test "no_resize refuses in-place growth" {
     const memory = try no_resize.alloc(u8, 4);
     defer no_resize.free(memory);
     try std.testing.expect(!no_resize.resize(memory, 8));
     try std.testing.expect(no_resize.remap(memory, 8) == null);
+}
+
+test "LiveBytes counts what its child holds now and at most" {
+    var counted: LiveBytes = .{ .child = std.testing.allocator };
+    const counting = counted.allocator();
+    const first = try counting.alloc(u8, 10);
+    const second = try counting.alloc(u8, 30);
+    counting.free(first);
+    try std.testing.expectEqual(@as(usize, 30), counted.live);
+    try std.testing.expectEqual(@as(usize, 40), counted.peak);
+    counting.free(second);
+    try std.testing.expectEqual(@as(usize, 0), counted.live);
 }
 
 /// `std.testing.allocator` that looks at each block as it is given back and
