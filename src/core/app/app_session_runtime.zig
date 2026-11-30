@@ -15087,6 +15087,171 @@ test "eb03: with a snapshot from an fx before open_inputs, the restore reads the
 
 extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
 
+/// Commits `count` turns, so a snapshot follows whatever came before them.
+fn eb03CommitLongReplies(v2: *session_adapter.Session, count: usize) !void {
+    const reply = "a reply long enough to fill the log a reply long enough to fill the log a reply long enough to fill the log a reply long enough to fill the log a reply long enough to fill the log a reply long enough to fill the log a reply long enough to fill the log a reply long enough to fill the log a reply long enough to fill the log a reply long enough to fill the log a reply long enough to fill the log a reply long enough to fill the log a reply long enough to fill the log a reply long enough to fill the log a reply long enough to fill the log a reply long enough to fill the log";
+    for (0..count) |_| {
+        try v2.commitTurn(.{ .assistant = .{
+            .user = .{ .text = @constCast("another turn") },
+            .assistant = @constCast(reply),
+        } }, types.ConversationLanguage.default());
+    }
+}
+
+/// Damages the line that holds `needle` and checks that it sits before the newest snapshot. The
+/// open reads the snapshot and its tail only, so a line before it is damage the open skips.
+fn eb03DamageBeforeSnapshot(tmp: *std.testing.TmpDir, log_rel: []const u8, saved: []const u8, needle: []const u8) !void {
+    const line_at = eb03LineStart(saved, needle) orelse return error.TestNoDamageLine;
+    const snapshot_at = std.mem.findLast(u8, saved, "\"kind\":\"snapshot\"") orelse return error.TestNoSnapshot;
+    try std.testing.expect(line_at < snapshot_at);
+    try eb03DamageAt(tmp, log_rel, line_at);
+}
+
+test "eb03: damage before an open input's accept line restores the input and shows no failure notice" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var writer = try TestApp.init(alloc, paths.workspace);
+    defer writer.deinit();
+    try configureTestPreferences(&writer);
+    try Runtime(TestApp).initializePersistence(&writer, (&writer).agent(), true);
+    try Runtime(TestApp).beginFresh(&writer, (&writer).agent(), .later, null);
+    const v2 = writer.agent().session_persistence.v2.?;
+    try v2.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("turn one") },
+        .assistant = @constCast("done"),
+    } }, types.ConversationLanguage.default());
+    _ = try v2.recordInputAccepted("pending after the damage");
+    try eb03CommitLongReplies(v2, 200);
+    const sid = try alloc.dupe(u8, v2.id());
+    defer alloc.free(sid);
+    Runtime(TestApp).closeWritableSession(&writer, (&writer).agent());
+
+    const log_rel = try std.Io.Dir.path.join(alloc, &.{ "home", ".fx", "sessions", "v2", sid, "log.jsonl" });
+    defer alloc.free(log_rel);
+    const saved_log = try tmp.dir.readFileAlloc(io_mod.getIo(), log_rel, alloc, .limited(1 << 20));
+    defer alloc.free(saved_log);
+    // The damaged line is the first turn, before the input's accept line.
+    try eb03DamageBeforeSnapshot(&tmp, log_rel, saved_log, "turn one");
+
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    const reopened = try session_adapter.Session.resumeSession(alloc, app.agent().session_persistence.v2_store.?, .{ .id = sid }, paths.workspace, .app);
+    try Runtime(TestApp).installResumedV2Session(&app, (&app).agent(), reopened, .session);
+
+    try eb03DrainPendingInputRestore(&app, (&app).agent());
+    try std.testing.expectEqualStrings("pending after the damage", app.input_runtime.edit_state.input.items);
+    for (app.notices.items) |notice| {
+        try std.testing.expect(std.mem.find(u8, notice, "Couldn't restore prompts sent before fx stopped:") == null);
+    }
+}
+
+test "eb03: damage after an open input's accept line restores the input and shows no failure notice" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var writer = try TestApp.init(alloc, paths.workspace);
+    defer writer.deinit();
+    try configureTestPreferences(&writer);
+    try Runtime(TestApp).initializePersistence(&writer, (&writer).agent(), true);
+    try Runtime(TestApp).beginFresh(&writer, (&writer).agent(), .later, null);
+    const v2 = writer.agent().session_persistence.v2.?;
+    try v2.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("turn one") },
+        .assistant = @constCast("done"),
+    } }, types.ConversationLanguage.default());
+    _ = try v2.recordInputAccepted("pending before the damage");
+    try eb03CommitLongReplies(v2, 200);
+    const sid = try alloc.dupe(u8, v2.id());
+    defer alloc.free(sid);
+    Runtime(TestApp).closeWritableSession(&writer, (&writer).agent());
+
+    const log_rel = try std.Io.Dir.path.join(alloc, &.{ "home", ".fx", "sessions", "v2", sid, "log.jsonl" });
+    defer alloc.free(log_rel);
+    const saved_log = try tmp.dir.readFileAlloc(io_mod.getIo(), log_rel, alloc, .limited(1 << 20));
+    defer alloc.free(saved_log);
+    // The damaged line is a turn after the input's accept line, and before the snapshot.
+    const accept_at = eb03LineStart(saved_log, "\"kind\":\"input_accepted\"") orelse return error.TestNoInputLine;
+    const damaged_at = eb03LineStart(saved_log, "another turn") orelse return error.TestNoDamageLine;
+    try std.testing.expect(damaged_at > accept_at);
+    try eb03DamageBeforeSnapshot(&tmp, log_rel, saved_log, "another turn");
+
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    const reopened = try session_adapter.Session.resumeSession(alloc, app.agent().session_persistence.v2_store.?, .{ .id = sid }, paths.workspace, .app);
+    try Runtime(TestApp).installResumedV2Session(&app, (&app).agent(), reopened, .session);
+
+    try eb03DrainPendingInputRestore(&app, (&app).agent());
+    try std.testing.expectEqualStrings("pending before the damage", app.input_runtime.edit_state.input.items);
+    for (app.notices.items) |notice| {
+        try std.testing.expect(std.mem.find(u8, notice, "Couldn't restore prompts sent before fx stopped:") == null);
+    }
+}
+
+test "eb03: damage with no open input shows no failure notice" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var writer = try TestApp.init(alloc, paths.workspace);
+    defer writer.deinit();
+    try configureTestPreferences(&writer);
+    try Runtime(TestApp).initializePersistence(&writer, (&writer).agent(), true);
+    try Runtime(TestApp).beginFresh(&writer, (&writer).agent(), .later, null);
+    const v2 = writer.agent().session_persistence.v2.?;
+    try v2.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("turn one") },
+        .assistant = @constCast("done"),
+    } }, types.ConversationLanguage.default());
+    try eb03CommitLongReplies(v2, 200);
+    const sid = try alloc.dupe(u8, v2.id());
+    defer alloc.free(sid);
+    Runtime(TestApp).closeWritableSession(&writer, (&writer).agent());
+
+    const log_rel = try std.Io.Dir.path.join(alloc, &.{ "home", ".fx", "sessions", "v2", sid, "log.jsonl" });
+    defer alloc.free(log_rel);
+    const saved_log = try tmp.dir.readFileAlloc(io_mod.getIo(), log_rel, alloc, .limited(1 << 20));
+    defer alloc.free(saved_log);
+    try eb03DamageBeforeSnapshot(&tmp, log_rel, saved_log, "turn one");
+
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    const reopened = try session_adapter.Session.resumeSession(alloc, app.agent().session_persistence.v2_store.?, .{ .id = sid }, paths.workspace, .app);
+    try Runtime(TestApp).installResumedV2Session(&app, (&app).agent(), reopened, .session);
+
+    try eb03DrainPendingInputRestore(&app, (&app).agent());
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    for (app.notices.items) |notice| {
+        try std.testing.expect(std.mem.find(u8, notice, "Couldn't restore prompts sent before fx stopped:") == null);
+    }
+}
+
 test "eb03: restore with FIFO at snapshot path does not block and counts image not restored" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;

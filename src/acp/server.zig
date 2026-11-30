@@ -994,7 +994,7 @@ fn destroyActiveSession(state: *ServerState) void {
     state.alloc.free(active.model);
     if (active.client_system_prompt.len > 0) state.alloc.free(active.client_system_prompt);
     active.tool_identities.deinit(state.alloc);
-    if (active.read_targets) |*targets| targets.deinit();
+    if (comptime !host_target.is_wasm) if (active.read_targets) |*targets| targets.deinit();
     active.steering.deinit(state.alloc);
     if (active.journal) |*journal| journal.deinit(state.alloc);
     active.staged_images.deinit(state.alloc);
@@ -1831,7 +1831,10 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
         .libfx_snapshot => handleKernelSnapshot(state, alloc, msg),
         .libfx_journal_open => handleKernelJournalOpen(state, alloc, msg),
         .libfx_journal_images => handleKernelJournalImages(state, alloc, msg),
-        .fx_session_history => sessions.handleHistoryPage(state, alloc, msg),
+        .fx_session_history => if (comptime host_target.is_wasm) state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.method_not_found,
+            .message = "Method not found",
+        }) else sessions.handleHistoryPage(state, alloc, msg),
         .initialize,
         .request_cancel,
         .session_cancel,

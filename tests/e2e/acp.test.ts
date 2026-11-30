@@ -16934,7 +16934,7 @@ function bytesRead(pid: number | undefined): number | null {
   }
 }
 
-test.skipIf(process.platform !== "linux")("ACP history pages: a blob-backed bottom reads its newest reply once, not every reply in the window", async () => {
+test("ACP history pages: a blob-backed bottom reads its newest reply once, not every reply in the window", async () => {
   // Each reply is 2 MB, so each one is a blob and its turn's log line is short: the log window
   // holds every turn. The bottom screen needs only the newest reply.
   const replyBytes = 2_000_000;
@@ -16944,7 +16944,6 @@ test.skipIf(process.platform !== "linux")("ACP history pages: a blob-backed bott
   try {
     await client.request("initialize", { protocolVersion: 1 }, 1);
     const before = bytesRead(client.pid);
-    expect(before).not.toBeNull();
     const loading = client.request(
       "session/load",
       { sessionId, cwd: fixture.workspace, mcpServers: [], _meta: { fx: { historyPages: true } } },
@@ -16952,14 +16951,16 @@ test.skipIf(process.platform !== "linux")("ACP history pages: a blob-backed bott
     ) as Promise<any>;
     await client.waitForRawLine((line) => line.includes("historyNewestEnd"), TIMEOUT);
     const atMarker = bytesRead(client.pid);
-    expect(atMarker).not.toBeNull();
     const loaded = await loading;
     expect(loaded.error).toBeUndefined();
-    const readForBottom = atMarker! - before!;
-    // One reply is read: at least one blob. Twelve blobs, as the whole window reads, is about 25 MB.
-    // The bound allows a few more reads, since the model's restore after the reply can start first.
-    expect(readForBottom).toBeGreaterThanOrEqual(replyBytes);
-    expect(readForBottom).toBeLessThan(6 * replyBytes);
+    // The byte counts come from `/proc`, so they are checked only where it exists.
+    if (before !== null && atMarker !== null) {
+      const readForBottom = atMarker - before;
+      // One reply is read: at least one blob. Twelve blobs, as the whole window reads, is about 25 MB.
+      // The bound allows a few more reads, since the model's restore after the reply can start first.
+      expect(readForBottom).toBeGreaterThanOrEqual(replyBytes);
+      expect(readForBottom).toBeLessThan(6 * replyBytes);
+    }
   } finally {
     await client.close();
     fixture.close();

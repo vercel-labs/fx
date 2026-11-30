@@ -869,8 +869,8 @@ fn handleRestoreSession(
     var v2_resumed: ?session_adapter.Resumed = null;
     defer if (v2_resumed) |*value| value.deinit(alloc);
     // A client that asks for it gets the newest turns first, and older ones by
-    // `_fx/session/history` (`history_pages.zig`).
-    const tail_first = kind == .load and parsed.value == .object and (acp_types.fxMetaBool(parsed.value.object, "historyPages") orelse false);
+    // `_fx/session/history` (`history_pages.zig`). WebAssembly hosts never send pages.
+    const tail_first = !host_target.is_wasm and kind == .load and parsed.value == .object and (acp_types.fxMetaBool(parsed.value.object, "historyPages") orelse false);
     const v2_store = server.sessionsStore(state) orelse return state.writer.writeError(alloc, msg.id, .{
         .code = ErrorCode.internal_error,
         .message = "Session store not available",
@@ -2311,7 +2311,7 @@ fn sendSteeringHistoryChunk(state: *server.ServerState, alloc: Allocator, sessio
 /// A history update: to the client, or to the page being built
 /// (`history_pages.zig`), whose updates go in its reply.
 fn writeHistoryUpdate(state: *server.ServerState, alloc: Allocator, params: []const u8) !void {
-    if (state.history_capture) |capture| return capture.add(params);
+    if (comptime !host_target.is_wasm) if (state.history_capture) |capture| return capture.add(params);
     try state.writer.writeNotification(alloc, "session/update", params);
 }
 
