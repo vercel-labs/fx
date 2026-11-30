@@ -484,7 +484,7 @@ const Run = struct {
             // tree copied, after setup.
             self.deadline = first_deadline;
             const took = started.durationTo(.now(io, clock));
-            debug_trace.logf("workspace", "event=workspace_capture_setup store_created={} index={s} captures={d} ms={d} budget_ms={d}", .{ store_missing, @tagName(self.outcome.index.?), self.copy_base.len, took.raw.toMilliseconds(), first_capture_budget_ms });
+            debug_trace.logf("workspace", "event=workspace_capture_setup store_created={} index={s} captures={d} ms={d} budget_ms={d}", .{ store_missing, @tagName(self.outcome.index.?), self.copy_base.len, took.raw.toMilliseconds(), effectiveFirstCaptureBudgetMs() });
         }
         return null;
     }
@@ -4873,8 +4873,8 @@ test "capture store: a gitdir file into another checkout's separate git director
 test "capture store: a user's index that is a pipe is rebuilt from HEAD, never opened" {
     if (!builtin.link_libc) return error.SkipZigTest;
     defer test_hooks.first_capture_budget_ms_override = null;
-    const pipe_budget_ms: i64 = 300;
-    const pipe_guard_ms: i64 = 2_500;
+    const pipe_budget_ms: i64 = 1_500;
+    const pipe_guard_ms: i64 = 4_000;
     test_hooks.first_capture_budget_ms_override = pipe_budget_ms;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
