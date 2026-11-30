@@ -11656,56 +11656,11 @@ const short_plain_answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\
 
 /// Serves one loopback answer, then fetches it with `fetchWholeBodyOnOpenJob`.
 fn fetchOneLoopbackAnswer(answer: []const u8) !std.http.Client.FetchResult {
-    const zio = io_mod.getIo();
     const alloc = std.testing.allocator;
-    const address: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
-    var server = try std.Io.net.IpAddress.listen(&address, zio, .{ .reuse_address = true });
-    defer server.deinit(zio);
-
-    const ServeOnce = struct {
-        server: *std.Io.net.Server,
-        answer: []const u8,
-        failure: ?anyerror = null,
-
-        fn run(self: *@This()) void {
-            const inner_zio = io_mod.getIo();
-            const stream = self.server.accept(inner_zio) catch |err| {
-                self.failure = err;
-                return;
-            };
-            defer stream.close(inner_zio);
-
-            var read_buf: [4096]u8 = undefined;
-            var reader = stream.reader(inner_zio, &read_buf);
-            var request: [16 * 1024]u8 = undefined;
-            var request_len: usize = 0;
-            while (request_len < request.len) {
-                request[request_len] = reader.interface.takeByte() catch |err| {
-                    self.failure = err;
-                    return;
-                };
-                request_len += 1;
-                if (std.mem.endsWith(u8, request[0..request_len], "\r\n\r\n")) break;
-            } else {
-                self.failure = error.TestRequestTooLarge;
-                return;
-            }
-
-            var write_buf: [4096]u8 = undefined;
-            var writer = stream.writer(inner_zio, &write_buf);
-            writer.interface.writeAll(self.answer) catch |err| {
-                self.failure = err;
-                return;
-            };
-            writer.interface.flush() catch |err| {
-                self.failure = err;
-            };
-        }
-    };
-    var serve = ServeOnce{ .server = &server, .answer = answer };
-    const thread = try std.Thread.spawn(.{}, ServeOnce.run, .{&serve});
-
-    const url = try alloc.print("http://127.0.0.1:{d}/v1/models", .{server.socket.address.getPort()});
+    var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+    var finished = false;
+    errdefer if (!finished) server.abandon();
+    const url = try server.url(alloc, "/v1/models");
     defer alloc.free(url);
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
@@ -11716,9 +11671,10 @@ fn fetchOneLoopbackAnswer(answer: []const u8) !std.http.Client.FetchResult {
         .redirect_behavior = .unhandled,
         .response_writer = &out.writer,
     };
+    // fetchWholeBodyOnOpenJob closes its request before it returns, so `server.finish` never waits on an open client.
     const result = fetchWholeBodyOnOpenJob(options);
-    thread.join();
-    if (serve.failure) |err| return err;
+    finished = true;
+    try server.finish();
     return result;
 }
 
