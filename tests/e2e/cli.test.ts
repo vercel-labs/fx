@@ -9979,7 +9979,7 @@ describe.skipIf(process.platform !== "linux")("fx ask on a revoked terminal, Lin
     expect(built.exitCode).toBe(0);
     const arm = join(dir, "stdin-eio.arm");
     const record = join(dir, "stdin-eio.record");
-    const errPath = join(dir, "fx.stderr");
+    const trace = join(home, "trace.log");
     const wireLog = join(home, "mcp-wire.jsonl");
     mkdirSync(join(home, ".fx"), { recursive: true });
     writeFileSync(
@@ -10018,11 +10018,15 @@ describe.skipIf(process.platform !== "linux")("fx ask on a revoked terminal, Lin
       },
       fakeGatewayFinalText("Team saved.\n"),
     ]);
+    // The question needs a terminal on stdin, stdout and stderr, as fx ask asks for one only then.
     mkdirSync(join(dir, "holder"));
+    mkdirSync(join(dir, "holder-err"));
     const holder = await PtySession.launch({ bin: "/bin/sleep", args: ["600"], env: {}, cwd: home, dir: join(dir, "holder") });
+    const holderErr = await PtySession.launch({ bin: "/bin/sleep", args: ["600"], env: {}, cwd: home, dir: join(dir, "holder-err") });
     try {
       const ttyPath = readFileSync(join(dir, "holder", "tty"), "utf8").trim();
-      const fx = Bun.spawn(["/bin/sh", "-c", 'exec "$1" ask --auto --no-save "Choose the team." 0<"$2" 2>"$3"', "sh", FX_BIN, ttyPath, errPath], {
+      const errTtyPath = readFileSync(join(dir, "holder-err", "tty"), "utf8").trim();
+      const fx = Bun.spawn(["/bin/sh", "-c", 'exec "$1" ask --auto --no-save "Choose the team." 0<"$2" 1>"$3" 2>"$3"', "sh", FX_BIN, ttyPath, errTtyPath], {
         cwd: home,
         env: fxChildEnv({
           HOME: home,
@@ -10040,9 +10044,11 @@ describe.skipIf(process.platform !== "linux")("fx ask on a revoked terminal, Lin
           LD_PRELOAD: library,
           FX_STDIN_EIO_ARM: arm,
           FX_STDIN_EIO_RECORD: record,
+          FX_TRACE_LOG: trace,
+          FX_TRACE_SCOPES: "mcp",
         }),
         stdin: "ignore",
-        stdout: "pipe",
+        stdout: "ignore",
         stderr: "ignore",
       });
       let timedOut = false;
@@ -10052,18 +10058,17 @@ describe.skipIf(process.platform !== "linux")("fx ask on a revoked terminal, Lin
       }, 45_000);
       try {
         const exitCode = await fx.exited;
-        const stdout = await new Response(fx.stdout).text();
         expect(timedOut).toBe(false);
         expect(exitCode).toBe(129);
-        expect(readFileSync(errPath, "utf8")).toBe("");
         expect(readFileSync(record, "utf8")).toContain("readv-eio");
-        expect(stdout).not.toContain("Team saved.");
+        expect(readFileSync(trace, "utf8")).toContain("MCP question not answered server=fixture err=TerminalHungUp");
         expect(gateway.requests.length).toBe(2);
       } finally {
         clearTimeout(timer);
       }
     } finally {
       await holder.dispose();
+      await holderErr.dispose();
       gateway.stop();
       cleanupIsolatedTestHome(home);
     }
