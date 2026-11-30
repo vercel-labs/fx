@@ -3189,6 +3189,20 @@ fn expectPendingCardFrames(
     expected_pending: []const u8,
     expected_written: []const u8,
 ) !void {
+    return expectPendingCardFramesAfter(.turn_summary, kind, rows, message, expected_pending, expected_written);
+}
+
+/// What the transcript holds before the pending card shows.
+const PendingCardHistory = enum { turn_summary, empty };
+
+fn expectPendingCardFramesAfter(
+    history_kind: PendingCardHistory,
+    kind: PendingCardKind,
+    rows: u16,
+    message: []const u8,
+    expected_pending: []const u8,
+    expected_written: []const u8,
+) !void {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3208,8 +3222,10 @@ fn expectPendingCardFrames(
     var history: std.ArrayList(u8) = .empty;
     defer history.deinit(alloc);
     var offset: u64 = 0;
-    _ = try app.shell.appendRawTranscriptEntryClassified(alloc, text_utils.repeat("previous answer\n", 10), .unknown_raw);
-    _ = try app.shell.appendRawTranscriptEntryClassified(alloc, "  6m 25s (↑14 ↓30k)", .turn_summary);
+    if (history_kind == .turn_summary) {
+        _ = try app.shell.appendRawTranscriptEntryClassified(alloc, text_utils.repeat("previous answer\n", 10), .unknown_raw);
+        _ = try app.shell.appendRawTranscriptEntryClassified(alloc, "  6m 25s (↑14 ↓30k)", .turn_summary);
+    }
     app.shell.render_requests.request(.first_frame);
     app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
@@ -3248,7 +3264,9 @@ fn expectPendingCardFrames(
     try std.testing.expectEqualStrings(expected_written, written);
     const transcript = try rewritePublicationText(alloc, &physical, history.items);
     defer alloc.free(transcript);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "6m 25s"));
+    if (history_kind == .turn_summary) {
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "6m 25s"));
+    }
     // A wrapped card breaks its text across rows, so count its first row's
     // start, cut on a UTF-8 boundary.
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, message[0..text_utils.utf8BackwardBoundary(message, 40)]));
@@ -3277,6 +3295,23 @@ test "a pending card keeps the blank row above the thinking row" {
             summary ++ "\n" ++ card ++ "\n" ++ activity_and_footer,
             summary ++ "\n" ++ card ++ "\n" ++ activity_and_footer,
         );
+    }
+}
+
+test "a pending card on an empty transcript keeps the blank row above the thinking row" {
+    const message = "the first prompt of the session";
+    // The card starts at the top row, with no separator above it, and the
+    // transcript writes it at the same rows.
+    const frame = "┃ the first prompt of the session\n" ++
+        "\n" ++
+        "• Thinking\n" ++
+        "\n" ++
+        "┃\n" ++
+        "\n" ++
+        "run /login · ask · test-model\n" ++
+        text_utils.repeat("\n", 17);
+    for ([_]PendingCardKind{ .submitted_prompt, .steering }) |kind| {
+        try expectPendingCardFramesAfter(.empty, kind, 24, message, frame, frame);
     }
 }
 
