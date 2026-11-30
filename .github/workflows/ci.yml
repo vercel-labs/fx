@@ -221,7 +221,7 @@ jobs:
         run: python3 -m unittest scripts.tests.test_merge_group scripts.tests.test_merge_group_base
 
       - name: Test CI and release scripts
-        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_workflow_temp_paths scripts.tests.test_dev_release scripts.tests.test_pgso_concurrency scripts.tests.test_cdn_backfill scripts.tests.test_unit_test_shards scripts.tests.test_ci_job_limits scripts.tests.test_shellcheck_list scripts.tests.test_workflow_text
+        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_workflow_temp_paths scripts.tests.test_dev_release scripts.tests.test_pgso_concurrency scripts.tests.test_cdn_backfill scripts.tests.test_unit_test_shards scripts.tests.test_ci_job_limits scripts.tests.test_shellcheck_list scripts.tests.test_workflow_text scripts.tests.test_sdk_package_sizes
 
       - name: Test benchmark scripts
         run: python3 -m unittest benchmarks.shell_command_overhead_test benchmarks.mcp_tools_ready_test benchmarks.first_frame_test
@@ -810,8 +810,17 @@ jobs:
     needs: [sdk-wasm, sdk-napi]
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # The size check downloads the base commit's sizes (actions) and reads a
+    # pull request's labels (pull-requests).
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The size check diffs a pull request against its first parent.
+          fetch-depth: 2
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -864,8 +873,50 @@ jobs:
       - name: Check browser bundles
         run: node sdk/tests/test-browser-bundles.mjs "$RUNNER_TEMP/libfx-package.tgz"
 
+      - name: Test the package size rules
+        run: node sdk/tests/test-package-size-rules.mjs
+
+      # Each push to main uploads its sizes below. A pull request or a merge
+      # queue commit checks its growth against the sizes of its base.
+      - name: Find the base package sizes
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/sdk-package-size-base.sh "$RUNNER_TEMP/package-size-base.json"
+
+      # The rules are in sdk/tests/package-size-rules.mjs, and the ceilings in
+      # sdk/tests/package-size-ceilings.json.
       - name: Check package sizes
-        run: node sdk/tests/test-package-size.mjs "$RUNNER_TEMP/libfx-package.tgz" --native-dir "$RUNNER_TEMP/libfx-native"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          args=(--event "$GITHUB_EVENT_NAME" --sizes-out "$RUNNER_TEMP/package-sizes.json")
+          if [ -f "$RUNNER_TEMP/package-size-base.json" ]; then
+            args+=(--base "$RUNNER_TEMP/package-size-base.json")
+          fi
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            # Read the labels now: a re-run of the job keeps the old event payload.
+            labels="$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels" --jq '.[].name')"
+            if grep -qxF ci:size-growth <<< "$labels"; then
+              args+=(--growth-label)
+            fi
+            git diff --name-status --no-renames "$(scripts/ci-diff-base.sh)" HEAD > "$RUNNER_TEMP/changed-files.txt"
+            args+=(--changed-files "$RUNNER_TEMP/changed-files.txt")
+          fi
+          node sdk/tests/test-package-size.mjs "$RUNNER_TEMP/libfx-package.tgz" --native-dir "$RUNNER_TEMP/libfx-native" "${args[@]}"
+
+      # The sizes are written before they are judged, so a main commit over a
+      # ceiling still gives the pull requests after it a base.
+      - name: Upload the package sizes of this main commit
+        if: ${{ !cancelled() && github.event_name == 'push' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-package-sizes-${{ github.sha }}
+          path: ${{ runner.temp }}/package-sizes.json
+          retention-days: 30
+          overwrite: true
+          if-no-files-found: warn
 
       # Information only: which areas the libfx builds ship, as code bytes
       # per Zig namespace, in the job summary.
@@ -1494,6 +1545,7 @@ jobs:
             scripts/detect-macos-need.sh
             scripts/dev-channel-forward.sh
             scripts/pgso/collect-crash-reports.sh
+            scripts/sdk-package-size-base.sh
             scripts/sign-and-notarize-macos.sh
             scripts/smoke-binary.sh
             tests/e2e/ci-run-files.sh
