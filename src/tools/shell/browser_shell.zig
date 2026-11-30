@@ -1,4 +1,5 @@
 const std = @import("std");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const js_host_workspace = @import("../../core/hosts/js_host_workspace.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 
@@ -17,8 +18,9 @@ pub fn decode(
     ctx: tool_dispatch.DispatchContext,
     args_json: []const u8,
 ) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
-    var parsed = std.json.parseFromSlice(std.json.Value, ctx.allocator, args_json, .{}) catch {
-        return failure(ctx.allocator, "browser shell arguments must be valid JSON");
+    var parsed = std.json.parseFromSlice(std.json.Value, ctx.allocator, args_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return failure(ctx.allocator, "browser shell arguments must be valid JSON"),
     };
     defer parsed.deinit();
     if (parsed.value != .object) {
@@ -97,6 +99,61 @@ test "browser shell accepts only completion run input" {
     const rejected = try decode(ctx, "{\"action\":\"wait\",\"session_id\":\"x\"}");
     switch (rejected) {
         .failure => |body| alloc.free(body),
+        .input => |input| {
+            input.deinit(alloc);
+            return error.TestUnexpectedResult;
+        },
+    }
+}
+
+test "FXC-2206: decode returns OutOfMemory instead of invalid JSON on parse OOM" {
+    const alloc = testing_allocator.no_resize;
+    const FailOnce = struct {
+        backing: Allocator,
+        armed: bool = true,
+
+        fn allocator(self: *@This()) Allocator {
+            return .{ .ptr = self, .vtable = &.{ .alloc = allocFn, .resize = resizeFn, .remap = remapFn, .free = freeFn } };
+        }
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.armed) {
+                self.armed = false;
+                return null;
+            }
+            return self.backing.rawAlloc(len, alignment, ret_addr);
+        }
+        fn resizeFn(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawResize(mem, alignment, new_len, ret_addr);
+        }
+        fn remapFn(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawRemap(mem, alignment, new_len, ret_addr);
+        }
+        fn freeFn(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(mem, alignment, ret_addr);
+        }
+    };
+    var fail_once = FailOnce{ .backing = alloc };
+    const decoded = decode(.{ .allocator = fail_once.allocator() }, "{\"action\":\"run\",\"command\":\"pwd\"}");
+    if (decoded) |res| {
+        switch (res) {
+            .failure => |body| fail_once.allocator().free(body),
+            .input => |input| input.deinit(fail_once.allocator()),
+        }
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expectEqual(error.OutOfMemory, err);
+    }
+
+    const bad = try decode(.{ .allocator = alloc }, "{not json");
+    switch (bad) {
+        .failure => |body| {
+            defer alloc.free(body);
+            try std.testing.expectEqualStrings("browser shell arguments must be valid JSON", body);
+        },
         .input => |input| {
             input.deinit(alloc);
             return error.TestUnexpectedResult;

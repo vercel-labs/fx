@@ -2072,6 +2072,63 @@ pub fn revalidateLiveActionPermissionOutcome(
             break :blk refreshed;
         },
     };
+    if (authority == .file_mutation and
+        human_approval.kind == .once and
+        authority.file_mutation.read_disclosure_required and
+        authority.file_mutation.approval_intent == .equality_disclosure and
+        !outcome.decision.isDenied() and
+        outcome.tool_failure == null and
+        outcome.human_approval.kind == .none and
+        outcome.decision != .permission_required)
+    {
+        const still_noop = if (outcome.execution_authority) |*exec_auth| switch (exec_auth.*) {
+            .file_mutation => |*new_auth| blk: {
+                if (new_auth.prepared == null) {
+                    switch (try file_mutation.prepare(
+                        arena,
+                        call,
+                        new_auth.input,
+                        new_auth.policy_targets,
+                        new_auth.edit_failure_detail,
+                    )) {
+                        .prepared => |prep| new_auth.prepared = prep,
+                        .semantic_failure => {},
+                    }
+                }
+                break :blk if (new_auth.prepared) |prep|
+                    file_mutation_contract.preparedMutationIsNoop(prep)
+                else
+                    false;
+            },
+            else => false,
+        } else false;
+
+        if (!still_noop) {
+            // A "Reveal once" disclosure grant covers only the unchanged no-op
+            // it showed. When disk changes turn it into a mutation, drop
+            // approved_once_grants so read_disclosure_required stays true and
+            // auto-review or prompting runs.
+            var strict_outcome = try requestPermissionOutcome(
+                input,
+                arena,
+                call,
+                permission_mode,
+                local_grants,
+            );
+            if (strict_outcome.human_approval.kind != .none or
+                strict_outcome.denial_reason == .user_denied or
+                strict_outcome.decision == .permission_required)
+            {
+                debug_trace.logf(
+                    "permission",
+                    "revalidation_reprompt call_id={s} tool_name={s} authority=file_mutation reason=reveal_once_changed_to_mutation decision={s}",
+                    .{ call.id, call.name, @tagName(strict_outcome.decision) },
+                );
+            }
+            _ = &strict_outcome;
+            return strict_outcome;
+        }
+    }
     if (human_approval.kind != .none and
         (outcome.human_approval.kind != .none or
             outcome.denial_reason == .user_denied or
@@ -10749,4 +10806,139 @@ test "remote runner cwd refusal encodes control bytes and quotes in workspace_ro
         try arena.print("{s}a remote run needs a cwd inside the workspace {s}.", .{ refusal_prefix, plain_repo }),
         plain_refusal,
     );
+}
+
+test "2090_U1: workspace reveal-once in auto mode fails closed and reviews or prompts after disk change" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    {
+        var f = try tmp.dir.createFile(std.testing.io, "workspace/secret.txt", .{});
+        defer f.close(std.testing.io);
+        try f.writeStreamingAll(std.testing.io, "same\n");
+    }
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake_classifier = FakeAutoClassifier{
+        .decision = .caution,
+        .risk = .high,
+        .rationale = "Workspace read-protected overwrite requires review.",
+    };
+    var seq = SequencePrompter{ .decisions = &.{ .once, .deny } };
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(
+            @ptrCast(&fake_classifier),
+            FakeAutoClassifier.classify,
+        ),
+    );
+    input.workspace_root = workspace;
+    input.permission_prompter = seq.prompter();
+    var rules = [_]types.PermissionRule{.{
+        .permission = @constCast("read_file"),
+        .pattern = @constCast("*"),
+        .action = .ask,
+    }};
+    input.permission_rules = .{ .rules = &rules };
+    const call: ToolCall = .{
+        .id = "2090-u1",
+        .name = "write_file",
+        .arguments_json = "{\"path\":\"secret.txt\",\"content\":\"same\\n\"}",
+    };
+
+    const initial = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    try std.testing.expectEqual(@as(usize, 1), seq.calls);
+    try std.testing.expectEqual(@as(usize, 0), fake_classifier.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.once, initial.decision);
+    try std.testing.expect(initial.execution_authority.?.file_mutation.read_disclosure_required);
+    try std.testing.expectEqual(
+        @as(?file_mutation_contract.FileApprovalIntent, .equality_disclosure),
+        initial.execution_authority.?.file_mutation.approval_intent,
+    );
+
+    // Disk changes before recheck: write becomes a real mutation and must NOT run unreviewed/unprompted.
+    {
+        var f = try tmp.dir.createFile(std.testing.io, "workspace/secret.txt", .{ .truncate = true });
+        defer f.close(std.testing.io);
+        try f.writeStreamingAll(std.testing.io, "different\n");
+    }
+    const recheck = try revalidateLiveActionPermissionOutcome(
+        input,
+        arena,
+        call,
+        .auto,
+        &.{},
+        initial.execution_authority.?,
+        initial.human_approval,
+    );
+    try std.testing.expect(fake_classifier.calls >= 1 or seq.calls >= 2);
+    try std.testing.expect(recheck.decision != .once);
+}
+
+test "2090_U5: read_file deny rule is not bypassed on always no-op recheck" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    try tmp.dir.createDirPath(std.testing.io, "external");
+    {
+        var f = try tmp.dir.createFile(std.testing.io, "external/secret.txt", .{});
+        defer f.close(std.testing.io);
+        try f.writeStreamingAll(std.testing.io, "same\n");
+    }
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const external = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "external");
+    defer alloc.free(external);
+    const secret_path = try std.Io.Dir.path.join(alloc, &.{ external, "secret.txt" });
+    defer alloc.free(secret_path);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var seq = SequencePrompter{ .decisions = &.{ .always, .deny } };
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.workspace_root = workspace;
+    input.permission_prompter = seq.prompter();
+    var ask_rules = [_]types.PermissionRule{.{
+        .permission = @constCast("read_file"),
+        .pattern = @constCast("*"),
+        .action = .ask,
+    }};
+    input.permission_rules = .{ .rules = &ask_rules };
+    const call: ToolCall = .{
+        .id = "2090-u5",
+        .name = "write_file",
+        .arguments_json = try arena.print("{{\"path\":\"{s}\",\"content\":\"same\\n\"}}", .{secret_path}),
+    };
+
+    const initial = try requestPermissionOutcome(input, arena, call, .ask, &.{});
+    try std.testing.expectEqual(@as(usize, 1), seq.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.always, initial.decision);
+
+    var deny_rules = [_]types.PermissionRule{.{
+        .permission = @constCast("read_file"),
+        .pattern = @constCast("*"),
+        .action = .deny,
+    }};
+    input.permission_rules = .{ .rules = &deny_rules };
+    const recheck = try revalidateLiveActionPermissionOutcome(
+        input,
+        arena,
+        call,
+        .ask,
+        initial.execution_authority.?.file_mutation.grant_offer.?.grants,
+        initial.execution_authority.?,
+        initial.human_approval,
+    );
+    try std.testing.expect(recheck.decision.isDenied());
 }

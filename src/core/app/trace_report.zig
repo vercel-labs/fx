@@ -6321,6 +6321,7 @@ test "trace network calls keep web search counts, stop reasons, and schema diagn
     // A call whose reply reported no cache use and streamed nothing leaves
     // the three fields out.
     try expectAbsent(first, "cache_read_tokens");
+    try expectAbsent(first, "cache_write_tokens");
     try expectAbsent(first, "first_output_ms");
     const third = try trace.nth("network_call", 2);
     try std.testing.expectEqual(@as(i64, 400), try testInt(third, "status"));

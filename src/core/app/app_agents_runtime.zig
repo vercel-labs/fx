@@ -1571,7 +1571,7 @@ pub fn Runtime(comptime App: type) type {
         /// footer. The alternate screen does, so the card waits for it to
         /// close (`tests/tla/subagent/ViewWaits.tla` HeldUnderAltScreen).
         pub fn waitCardFor(app: *const App, agent: *const AppAgent) ?*const wait_card.WaitCardPrompt {
-            if (comptime @hasField(AppAgent, "wait_card_prompt")) {
+            if (comptime agents.hasAgentField(App, "wait_card_prompt")) {
                 if (alternateScreenOwned(app)) return null;
                 if (!agent.wait_card_prompt.isActive()) return null;
                 return &agent.wait_card_prompt;

@@ -1127,10 +1127,13 @@ pub fn foldedClosed(entry: session_adapter.Child) bool {
 /// Pure: the name folded child `entry` goes by, from its newest spawn's
 /// data, or null for a one-off, a name that is not an agent name, or data
 /// this fx can't read. The name is copied into `arena`.
-pub fn foldedName(arena: Allocator, entry: session_adapter.Child) ?[]const u8 {
+pub fn foldedName(arena: Allocator, entry: session_adapter.Child) Allocator.Error!?[]const u8 {
     const bytes = entry.spawn_data orelse return null;
     const Wire = struct { agent: ?[]const u8 = null };
-    const wire = json_decode.parseFromSliceLeaky(Wire, arena, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return null;
+    const wire = json_decode.parseFromSliceLeaky(Wire, arena, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
     const name = wire.agent orelse return null;
     return if (domain.validAgentName(name)) name else null;
 }
@@ -1140,14 +1143,54 @@ test "a folded child's name is its spawn's agent, when it is an agent name" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var entry: session_adapter.Child = .{ .id = @constCast("c"), .work_id = @constCast("w"), .open = false, .outcome = .ok, .spawn_data = null, .finish_data = null, .seq = 1 };
-    try std.testing.expectEqual(@as(?[]const u8, null), foldedName(arena, entry));
+    try std.testing.expectEqual(@as(?[]const u8, null), try foldedName(arena, entry));
     entry.spawn_data = @constCast("{\"agent\":\"reviewer\",\"fingerprint\":\"ab\"}");
-    try std.testing.expectEqualStrings("reviewer", foldedName(arena, entry).?);
+    try std.testing.expectEqualStrings("reviewer", (try foldedName(arena, entry)).?);
     // A one-off, a name fx never gives, and data it can't read have none.
     for ([_][]const u8{ "{\"fingerprint\":\"ab\"}", "{\"agent\":\"Bad Name\"}", "{\"agent\":\"a\\u001b[31m\"}", "not json", "{\"agent\":7}" }) |data| {
         entry.spawn_data = @constCast(data);
-        try std.testing.expectEqual(@as(?[]const u8, null), foldedName(arena, entry));
+        try std.testing.expectEqual(@as(?[]const u8, null), try foldedName(arena, entry));
     }
+}
+
+test "FXC-2206: foldedName returns OutOfMemory on parse OOM and null on malformed JSON" {
+    const alloc = testing_allocator.no_resize;
+    const entry: session_adapter.Child = .{
+        .id = @constCast("c"),
+        .work_id = @constCast("w"),
+        .open = false,
+        .outcome = .ok,
+        .spawn_data = @constCast("{\"agent\":\"reviewer\",\"fingerprint\":\"ab\"}"),
+        .finish_data = null,
+        .seq = 1,
+    };
+
+    var fail_index: usize = 0;
+    var saw_oom = false;
+    while (fail_index < 16) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        var arena_state = std.heap.ArenaAllocator.init(failing.allocator());
+        defer arena_state.deinit();
+        const res: anyerror!?[]const u8 = foldedName(arena_state.allocator(), entry);
+        if (res) |maybe_name| {
+            if (maybe_name) |name| {
+                try std.testing.expectEqualStrings("reviewer", name);
+                break;
+            }
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            saw_oom = true;
+        }
+    }
+    try std.testing.expect(saw_oom);
+
+    var ok_arena = std.heap.ArenaAllocator.init(alloc);
+    defer ok_arena.deinit();
+    var bad_entry = entry;
+    bad_entry.spawn_data = @constCast("not json");
+    const bad_res: anyerror!?[]const u8 = foldedName(ok_arena.allocator(), bad_entry);
+    try std.testing.expectEqual(@as(?[]const u8, null), try bad_res);
 }
 
 /// Pure: the batch that closes idle child `child` for good in its parent's
@@ -3058,9 +3101,9 @@ test "FXC-2112: V2Children.closedName returns OutOfMemory on parse OOM and null 
     const bad_id = "1786460757753-kid2";
     const valid_spawn =
         "{\"agent\":\"reviewer\",\"fingerprint\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"purpose\":\"a\\nb\"}";
-    // session_manager validates child_spawned.data as JSON on write and when
-    // reading stored lines, so broken JSON syntax cannot reach closedName;
-    // "{}" exercises invalid SpawnData decoding (missing required fields).
+    // session_manager validates child_spawned.data as JSON on write, so broken
+    // JSON syntax cannot reach closedName; "{}" exercises invalid SpawnData
+    // decoding (missing required fields).
     try tp.parent.appendChildLines(&.{
         .{ .spawned = .{ .child = good_id, .work_id = "w1", .data = valid_spawn } },
         .{ .finished = .{ .child = good_id, .work_id = "w1", .outcome = .cancelled, .data = "{\"closed\":true}" } },
