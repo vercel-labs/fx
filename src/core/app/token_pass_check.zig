@@ -740,6 +740,24 @@ test "token pass check: a run that saves nothing takes the catalog's marks as th
 }
 
 const HeldCredits = @import("credits_lookup_testing.zig").HeldCredits;
+/// How long a test waits for a released credits lookup to end.
+const test_lookup_limit_ms: i64 = 10_000;
+
+fn expectLookupDone(done: *std.Io.Event) !void {
+    const zio = io_mod.getIo();
+    const started = std.Io.Clock.Timestamp.now(zio, .awake);
+    const limit: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(test_lookup_limit_ms), .clock = .awake } };
+    const deadline = limit.toDeadline(zio);
+    while (!done.isSet()) {
+        done.waitTimeout(zio, deadline) catch |err| switch (err) {
+            // A spurious wakeup also ends the wait, before the deadline.
+            error.Timeout => if (started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds() >= test_lookup_limit_ms) {
+                return error.CreditsLookupDidNotFinish;
+            },
+            error.Canceled => return err,
+        };
+    }
+}
 
 fn readSavedAnswers(alloc: Allocator, dir: std.Io.Dir) ![]u8 {
     var file = try dir.openFile(io_mod.getIo(), ".fx/token-pass.json", .{});
@@ -775,8 +793,8 @@ test "token pass check: a run that saves nothing starts from the saved answer an
         try std.testing.expect(!check.hasPass());
 
         credits.release();
-        // A failed yield only spins once more.
-        while (!check.lookup.task.?.done.isSet()) std.Thread.yield() catch {};
+        const lookup = check.lookup.task orelse return error.CreditsLookupNotStarted;
+        try expectLookupDone(&lookup.done);
         check.finish(alloc, "test_finished");
         // The check's answer counts for this run either way.
         try std.testing.expect(check.answered and check.has_pass);
