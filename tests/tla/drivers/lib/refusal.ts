@@ -1,8 +1,18 @@
 // Runs a driver with arguments it must refuse, for the driver tests under
 // tests/tla/drivers/ that check a driver refuses its arguments.
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 
 export type Refusal = { exit: number | null; output: string };
+
+/// An executable stand-in for fx that appends a line to `started` each time it
+/// runs. A refusal test passes `bin` as FX_BIN and asserts `started` does not exist.
+export function loggingStub(root: string): { bin: string; started: string } {
+  const started = join(root, "started.log");
+  const bin = join(root, "fx");
+  writeFileSync(bin, `#!/bin/sh\necho started >> '${started}'\n`, { mode: 0o755 });
+  return { bin, started };
+}
 
 /// Runs `bun driver args` with its output in `log`, so no pipe can hold the
 /// test. A driver that accepts its arguments runs its plans instead, which
