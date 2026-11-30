@@ -1187,13 +1187,14 @@ pub fn Runtime(comptime App: type) type {
             // A semantic key, such as an arrow, Home, or Ctrl+T, ends every
             // armed double press, as a typed key does, so Esc, Left, Esc keeps
             // the draft. Esc ends only the Ctrl+C exit: it is the second press
-            // of its own two. Mouse reports are not keys, and a remapped byte
-            // or a paste marker is routed as its byte later, so they leave
-            // every armed press as it is.
+            // of its own two. A remapped byte is routed as its byte later,
+            // and a named key that fx ignores ends the armed presses where
+            // its chord is read, so neither ends them here. Mouse reports and
+            // paste markers are no key at all (`notAKey`).
             switch (resolved) {
-                .remapped_byte, .paste_start, .paste_end, .ignore, .mouse_wheel, .mouse_pointer => {},
+                .remapped_byte, .ignore => {},
                 .escape => disarmCtrlCExit(app, "semantic_action"),
-                else => endArmedPresses(app, "semantic_action"),
+                else => if (!notAKey(resolved)) endArmedPresses(app, "semantic_action"),
             }
 
             if (resolved == .escape) {
@@ -2344,11 +2345,10 @@ pub fn Runtime(comptime App: type) type {
                 .raw => true,
                 .action => |decoded| switch (decoded.action) {
                     .ignore => named_key,
-                    // A paste marker is not a key either, as for the armed
-                    // presses outside the list: a paste's start closes the
-                    // list, and a stray end keeps what is armed.
-                    .mouse_wheel, .mouse_pointer, .paste_start, .paste_end => false,
-                    else => true,
+                    // The same list as for the armed presses outside the
+                    // list: a paste's start closes the list, and a stray end
+                    // or a mouse report keeps what is armed.
+                    else => !notAKey(decoded.action),
                 },
             };
         }
@@ -3715,6 +3715,16 @@ pub fn Runtime(comptime App: type) type {
         /// again instead of quitting fx.
         fn endArmedExitOnCtrlC(app: *App, byte: u8) void {
             if (byte == 3) disarmCtrlCExit(app, "modal_ctrl_c");
+        }
+
+        /// Whether `action` is no key at all: a mouse report or a paste
+        /// marker. It ends no armed double press, in the agent list or
+        /// outside it, so both read this one list (R1.8).
+        fn notAKey(action: input_action.Action) bool {
+            return switch (action) {
+                .mouse_wheel, .mouse_pointer, .paste_start, .paste_end => true,
+                else => false,
+            };
         }
 
         /// Ends the armed Ctrl+C exit and both double-Esc gestures, as a key
@@ -9922,11 +9932,13 @@ test "an Alt chord that fx ignores ends an armed double-Esc clear or interrupt" 
     }
 }
 
-test "a mouse wheel or pointer report keeps every armed double press" {
+test "a mouse report or a stray paste end keeps every armed double press" {
     const alloc = std.testing.allocator;
     const esc = "\x1b[27u";
-    // SGR wheel, pointer press, drag, and release, and a legacy X10 wheel.
-    const reports = [_][]const u8{ "\x1b[<64;10;10M", "\x1b[<0;5;2M", "\x1b[<32;6;2M", "\x1b[<0;6;2m", "\x1b[M`!!" };
+    // SGR wheel, pointer press, drag, and release, a legacy X10 wheel, and a
+    // bracketed paste end with no paste: none is a key (`notAKey`), here as in
+    // the agent list.
+    const reports = [_][]const u8{ "\x1b[<64;10;10M", "\x1b[<0;5;2M", "\x1b[<32;6;2M", "\x1b[<0;6;2m", "\x1b[M`!!", "\x1b[201~" };
 
     for (reports) |report| {
         var app = try RoutingFakeApp.init(alloc);
