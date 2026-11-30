@@ -3,7 +3,7 @@ import { writeFile } from "node:fs/promises";
 import { EventEmitter } from "node:events";
 import { afterEach, describe, expect, test } from "bun:test";
 import { processAlive, processGroupAlive } from "./process-alive";
-import { createConfiguredProviderFixture, completion as configuredCompletion, toolCompletion as configuredToolCompletion } from "./fixtures/chat-completions";
+import { createConfiguredProviderFixture, completion as configuredCompletion, neverAnswers, toolCompletion as configuredToolCompletion } from "./fixtures/chat-completions";
 import { execFileSync, spawn as nodeSpawn, type ChildProcess } from "node:child_process";
 import {
   chmodSync,
@@ -1060,6 +1060,40 @@ test("configured provider ACP loads no session whose connection changed, and say
   } finally { fixture.close(); }
 }, 40000);
 
+// ACP keeps retrying a connection that stays silent, so the status update,
+// not a final failure, says which setting to raise.
+test("configured provider ACP names a missing first response and its setting in the retry status", async () => {
+  const fixture = createConfiguredProviderFixture(() => neverAnswers());
+  (fixture.settings.providers.local as Record<string, unknown>).timeouts = { first_response_ms: 500 };
+  fixture.save();
+  const client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+  try {
+    await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+    const created = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }) as any;
+    if (created.error) throw new Error(JSON.stringify(created));
+    const promptId = 9101;
+    client.send({ jsonrpc: "2.0", id: promptId, method: "session/prompt", params: { prompt: [{ type: "text", text: "say hello" }] } });
+    let waiting: any = null;
+    while (waiting === null) {
+      const message = await client.readLine(20000) as any;
+      expect(message.id).not.toBe(promptId);
+      const recovery = message.params?.update?._meta?.fx?.modelResponseRecovery;
+      if (recovery?.state === "waiting") waiting = recovery;
+    }
+    expect(waiting.attempt).toBe(1);
+    expect(waiting.cause).toBe("dropped");
+    expect(waiting.message).toMatch(/^local did not send a first response within 500 ms; raise timeouts\.first_response_ms · next try in \d+s · attempt 1$/);
+    client.send({ jsonrpc: "2.0", method: "session/cancel", params: {} });
+    let ended: any = null;
+    while (ended === null) {
+      const message = await client.readLine(20000) as any;
+      if (message.id === promptId) ended = message;
+    }
+    expect(ended.result.stopReason).toBe("cancelled");
+    expect(client.stderr).toBe("");
+  } finally { await client.close(); fixture.close(); }
+}, 40000);
+
 test("configured provider ACP preserves reasoning between prompts", async () => {
   const fixture = createConfiguredProviderFixture(async body => {
     const response = configuredCompletion(body.model, "reasoned answer");
@@ -1394,12 +1428,14 @@ test("ACP shell output after a yielded call keeps the run card completed", async
   const gate = join(fixture.workspace, "release.fifo");
   let gateCreated = false;
   let released = false;
+  let releaseProc: ChildProcess | undefined;
   const release = () => {
     if (released) return;
     released = true;
-    nodeSpawn("/bin/sh", ["-c", "printf go > \"$1\"", "sh", gate], { stdio: "ignore" });
+    releaseProc = nodeSpawn("/bin/sh", ["-c", "printf go > \"$1\"", "sh", gate], { stdio: "ignore" });
   };
   let client: AcpClient | undefined;
+  let testFailed = false;
   try {
     execFileSync("mkfifo", [gate]);
     gateCreated = true;
@@ -1423,16 +1459,26 @@ test("ACP shell output after a yielded call keeps the run card completed", async
     expect(collected).toBeDefined();
     expect(JSON.stringify(collected.content)).toContain("LATE_STDOUT");
     expect(client.stderr).toBe("");
+  } catch (error) {
+    testFailed = true;
+    throw error;
   } finally {
-    if (gateCreated && !released) {
-      try {
-        closeSync(openSync(gate, constants.O_WRONLY | constants.O_NONBLOCK));
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENXIO") throw error;
+    try {
+      if (gateCreated && !released) {
+        try {
+          closeSync(openSync(gate, constants.O_WRONLY | constants.O_NONBLOCK));
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code !== "ENXIO" && code !== "ENOENT" && !testFailed) throw error;
+        }
       }
+      if (releaseProc && releaseProc.exitCode === null && releaseProc.signalCode === null) {
+        releaseProc.kill();
+      }
+    } finally {
+      await client?.close();
+      fixture.close();
     }
-    await client?.close();
-    fixture.close();
   }
 }, 45000);
 
@@ -1890,6 +1936,74 @@ async function runPromptBlocks(
   if (!promptResult) throw new Error(`ACP prompt timed out; messages=${JSON.stringify(messages)}`);
   return { promptResult, messages };
 }
+
+// A reply with no text that stops for `other`: fx asks once more, then fails.
+function noticeEmptyReply() {
+  return fakeGatewaySse([{ type: "finish", finishReason: { unified: "other", raw: "UNEXPECTED_TOOL_CALL" } }]);
+}
+
+// A stream that ends after some text, without a finish: fx restarts the answer.
+function noticePartialReply(text: string) {
+  return new Response(`data: ${JSON.stringify({ type: "text-delta", id: "partial", delta: text })}\n\n`, {
+    headers: { "content-type": "text/event-stream" },
+  });
+}
+
+async function startNoticeSession(client: AcpClient, cwd: string, clientCapabilities: Record<string, unknown>) {
+  const init = await client.request("initialize", { protocolVersion: 1, clientCapabilities }, 1) as any;
+  expect(init.error).toBeUndefined();
+  const created = await client.request("session/new", { cwd, mcpServers: [] }, 2) as any;
+  expect(created.error).toBeUndefined();
+  await client.readLine();
+  await client.request("session/set_mode", { modeId: "auto" }, 3);
+}
+
+// One prompt's agent messages and notices, in the order they came.
+function noticeUpdates(messages: any[]) {
+  const updates = messages.map((message) => message.params?.update).filter(Boolean);
+  return {
+    messages: updates
+      .filter((update) => update.sessionUpdate === "agent_message_chunk")
+      .map((update) => ({ text: update.content?.text as string, messageId: update.messageId as string })),
+    notices: updates
+      .filter((update) => update.sessionUpdate === "notice")
+      .map((update) => ({ severity: update.severity, title: update.title })),
+  };
+}
+
+async function noticeTurn(client: AcpClient, text: string) {
+  const { promptResult, messages } = await runPrompt(client, text, TIMEOUT);
+  expect(promptResult.error).toBeUndefined();
+  return { stopReason: promptResult.result.stopReason as string, ...noticeUpdates(messages) };
+}
+
+// A prompt that ends on an error answers with a JSON-RPC error, not a stop
+// reason, so what the client got before it is the only reason the turn ended.
+async function noticeFailedTurn(client: AcpClient, text: string) {
+  const { promptResult, messages } = await runPrompt(client, text, TIMEOUT);
+  expect(promptResult.result).toBeUndefined();
+  return { error: promptResult.error as { code: number; message: string }, ...noticeUpdates(messages) };
+}
+
+// An invalid_request_error event is not retryable, so the turn ends on it.
+function noticeProviderErrorReply(message: string) {
+  return fakeGatewaySse([
+    { type: "error", error: { code: "invalid_request_error", message } },
+    { type: "finish", finishReason: { unified: "error" } },
+  ]);
+}
+
+// Han script against an English prompt: fx asks once more, then fails.
+function noticeWrongLanguageReply() {
+  return fakeGatewaySse([
+    { type: "text-delta", id: "wrong-language", delta: "我会先检查锁文件和依赖清单。" },
+    { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+  ]);
+}
+
+const PROVIDER_ERROR_TEXT = "invalid_request_error: ACP_TURN_ENDING_PROVIDER_ERROR";
+const LANGUAGE_FAILURE_TEXT =
+  "The model answered in a different language.\n└ Retry, or name the language in your message.";
 
 async function runMcpToolPrompt(
   client: AcpClient,
@@ -3579,6 +3693,64 @@ describe("acp: model-independent", () => {
         expect(loaded.error).toBeUndefined();
         expect(loaded.result.configOptions.find((option: any) => option.id === "effort").currentValue)
           .toBe("high");
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP effort change on GPT-6 keeps the session's first effort and sends the change as an update",
+    async () => {
+      // GPT-6 drops its whole prompt cache when the request's own effort
+      // changes (D106).
+      const model = "openai/gpt-6.1-sol";
+      const root = createIsolatedRoot("fx-acp-effort-update-");
+      const gateway = startFakeGateway(
+        [finalText("FIRST_DONE"), finalText("SECOND_DONE")],
+        {
+          models: [{
+            id: model,
+            type: "language",
+            tags: ["tool-use", "reasoning"],
+            context_window: 400_000,
+            reasoning_options: [{ type: "effort", values: ["low", "medium", "high", "xhigh"] }],
+          }],
+        },
+      );
+      let client: AcpClient | undefined;
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_MODEL: model },
+        });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        const created = await client.request("session/new", { mcpServers: [] }, 2) as any;
+        await client.readLine(); // consume session/update notification
+        await client.request("session/set_mode", { modeId: "auto" }, 3);
+        const sessionId = created.result.sessionId as string;
+
+        const low = await client.request("session/set_config_option", { sessionId, configId: "effort", value: "low" }, 4) as any;
+        expect(low.error).toBeUndefined();
+        const first = await runPrompt(client, "Say FIRST_DONE.", TIMEOUT);
+        expect(first.promptResult.result.stopReason).toBe("end_turn");
+        const high = await client.request("session/set_config_option", { sessionId, configId: "effort", value: "high" }, 5) as any;
+        expect(high.error).toBeUndefined();
+        const second = await runPrompt(client, "Say SECOND_DONE.", TIMEOUT);
+        expect(second.promptResult.result.stopReason).toBe("end_turn");
+
+        const bodies = gateway.requests.map((request) => JSON.parse(request.body) as { prompt: unknown[]; reasoning?: string });
+        expect(bodies).toHaveLength(2);
+        expect(bodies.map((body) => body.reasoning)).toEqual(["low", "low"]);
+        expect(bodies[1]!.prompt.slice(0, bodies[0]!.prompt.length)).toEqual(bodies[0]!.prompt);
+        const updates = bodies[1]!.prompt.filter((message) => JSON.stringify(message).includes("reasoningEffortUpdate"));
+        expect(updates).toEqual([{ role: "system", content: "", providerOptions: { openai: { reasoningEffortUpdate: "high" } } }]);
+        const at = bodies[1]!.prompt.indexOf(updates[0]);
+        expect(JSON.stringify(bodies[1]!.prompt[at + 1])).toContain("Say SECOND_DONE.");
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
@@ -5347,6 +5519,252 @@ describe("acp: model-independent", () => {
         await client?.close();
         gateway.stop();
         httpFixture.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "an editor that shows notices gets fx's operational text as notices, one per message",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-operational-notices-");
+      const gateway = startFakeGateway([
+        noticeEmptyReply(),
+        finalText("ACP notices reply"),
+        fakeGatewaySse([
+          { type: "text-delta", id: "cut", delta: "ACP length reply" },
+          { type: "finish", finishReason: { unified: "length", raw: "length" } },
+        ]),
+        finalText("ACP continued reply"),
+        noticePartialReply("ACP partial reply"),
+        finalText("ACP restarted reply"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startNoticeSession(client, root.workspace, { session: { notices: {} } });
+
+        const nudged = await noticeTurn(client, "Answer after an empty reply.");
+        expect(nudged.stopReason).toBe("end_turn");
+        expect(nudged.notices).toEqual([{
+          severity: "info",
+          title: "The model stopped without a reply (provider reason: UNEXPECTED_TOOL_CALL). Asking it to continue.",
+        }]);
+        expect(nudged.messages.map((message) => message.text).join("")).toBe("ACP notices reply");
+
+        const cut = await noticeTurn(client, "Answer past the output limit.");
+        expect(cut.notices).toEqual([{
+          severity: "info",
+          title: "The reply reached its output limit and was cut off. Asking the model to continue from where it stopped. The next requests allow 32000 output tokens.",
+        }]);
+        expect(cut.messages.map((message) => message.text).join("")).toBe("ACP length replyACP continued reply");
+
+        const restarted = await noticeTurn(client, "Answer after a dropped stream.");
+        expect(restarted.stopReason).toBe("end_turn");
+        expect(restarted.notices).toEqual([{ severity: "info", title: "↻ Restarted the answer" }]);
+        expect(restarted.messages.map((message) => message.text)).toEqual(["ACP partial reply", "ACP restarted reply"]);
+        // The restarted answer is a new message, as it was when the restart
+        // line sat between them.
+        expect(restarted.messages[1]!.messageId).not.toBe(restarted.messages[0]!.messageId);
+
+        expect(gateway.requests).toHaveLength(6);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "an editor that shows notices keeps a failed turn's reason, \"Done.\", and an HTTP failure as agent messages",
+    async () => {
+      // ACP v1: an agent must not rely on a notice to report a fatal error,
+      // and a notice is not history, so these stay in the conversation.
+      const root = createIsolatedRoot("fx-acp-operational-messages-");
+      const gateway = startFakeGateway([
+        noticeEmptyReply(),
+        noticeEmptyReply(),
+        fakeGatewaySse([{ type: "finish", finishReason: { unified: "stop", raw: "stop" } }]),
+        new Response(JSON.stringify({ error: { message: "rejected fake key" } }), {
+          status: 401,
+          headers: { "content-type": "application/json" },
+        }),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startNoticeSession(client, root.workspace, { session: { notices: {} } });
+
+        const failed = await noticeTurn(client, "Fail after two empty replies.");
+        expect(failed.notices).toEqual([{
+          severity: "info",
+          title: "The model stopped without a reply (provider reason: UNEXPECTED_TOOL_CALL). Asking it to continue.",
+        }]);
+        expect(failed.messages.map((message) => message.text).join("").trim()).toBe(
+          "The model stopped without a reply (provider reason: UNEXPECTED_TOOL_CALL). Continue with a follow-up prompt if needed.",
+        );
+
+        const done = await noticeTurn(client, "Finish without text.");
+        expect(done.stopReason).toBe("end_turn");
+        expect(done.notices).toEqual([]);
+        expect(done.messages.map((message) => message.text).join("")).toBe("Done.");
+
+        const refused = await noticeTurn(client, "Fail on the key.");
+        expect(refused.notices).toEqual([]);
+        expect(refused.messages.map((message) => message.text)).toEqual(["AI_GATEWAY_API_KEY authentication failed · HTTP 401"]);
+
+        expect(gateway.requests).toHaveLength(4);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "an editor without notices gets fx's operational text as agent messages, as before",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-operational-plain-");
+      const gateway = startFakeGateway([
+        noticeEmptyReply(),
+        finalText("ACP plain reply"),
+        fakeGatewaySse([
+          { type: "text-delta", id: "cut", delta: "ACP plain length reply" },
+          { type: "finish", finishReason: { unified: "length", raw: "length" } },
+        ]),
+        finalText("ACP plain continued reply"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startNoticeSession(client, root.workspace, {});
+
+        const nudged = await noticeTurn(client, "Answer after an empty reply.");
+        expect(nudged.notices).toEqual([]);
+        expect(nudged.messages.map((message) => message.text)).toEqual([
+          "The model stopped without a reply (provider reason: UNEXPECTED_TOOL_CALL). Asking it to continue.",
+          "\n",
+          "ACP plain reply",
+        ]);
+
+        const cut = await noticeTurn(client, "Answer past the output limit.");
+        expect(cut.notices).toEqual([]);
+        expect(cut.messages.map((message) => message.text)).toEqual([
+          "ACP plain length reply",
+          "\n",
+          "The reply reached its output limit and was cut off. Asking the model to continue from where it stopped. The next requests allow 32000 output tokens.",
+          "\n",
+          "ACP plain continued reply",
+        ]);
+
+        expect(gateway.requests).toHaveLength(4);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  // A provider error event and a response-language failure end the turn on an
+  // error, so the prompt answers with a JSON-RPC error and the text fx shows
+  // is the only reason. ACP v1 says an agent must not rely on a notice for
+  // that, so a client that shows notices gets it as an agent message.
+  test(
+    "a turn-ending provider error reaches an editor that shows notices as an agent message, not a notice",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-turn-ending-provider-");
+      const gateway = startFakeGateway([noticeProviderErrorReply("ACP_TURN_ENDING_PROVIDER_ERROR")]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startNoticeSession(client, root.workspace, { session: { notices: {} } });
+
+        const failed = await noticeFailedTurn(client, "Fail on a provider error.");
+        expect(failed.error).toBeDefined();
+        expect(failed.notices).toEqual([]);
+        expect(failed.messages.map((message) => message.text)).toEqual([PROVIDER_ERROR_TEXT]);
+
+        expect(gateway.requests).toHaveLength(1);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "a turn-ending response-language failure reaches an editor that shows notices as an agent message, not a notice",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-turn-ending-language-");
+      const gateway = startFakeGateway([
+        noticeWrongLanguageReply(),
+        noticeWrongLanguageReply(),
+        // The correction works the second time: nothing ends the turn.
+        noticeWrongLanguageReply(),
+        finalText("ACP corrected reply"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startNoticeSession(client, root.workspace, { session: { notices: {} } });
+
+        const failed = await noticeFailedTurn(client, "The lockfile is broken again.");
+        expect(failed.error).toBeDefined();
+        expect(failed.notices).toEqual([]);
+        expect(failed.messages.map((message) => message.text)).toEqual([LANGUAGE_FAILURE_TEXT]);
+        // One correction request, then the failure.
+        expect(gateway.requests).toHaveLength(2);
+
+        const corrected = await noticeTurn(client, "Check the lockfile once more.");
+        expect(corrected.stopReason).toBe("end_turn");
+        expect(corrected.notices).toEqual([]);
+        expect(corrected.messages.map((message) => message.text).join("")).toBe("ACP corrected reply");
+        expect(gateway.requests).toHaveLength(4);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "an editor without notices gets a turn-ending provider error and language failure as one agent message each, as before",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-turn-ending-plain-");
+      const gateway = startFakeGateway([
+        noticeProviderErrorReply("ACP_TURN_ENDING_PROVIDER_ERROR"),
+        noticeWrongLanguageReply(),
+        noticeWrongLanguageReply(),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startNoticeSession(client, root.workspace, {});
+
+        // No chunk follows the text, such as a line break.
+        const provider = await noticeFailedTurn(client, "Fail on a provider error.");
+        expect(provider.notices).toEqual([]);
+        expect(provider.messages.map((message) => message.text)).toEqual([PROVIDER_ERROR_TEXT]);
+
+        const language = await noticeFailedTurn(client, "The lockfile is broken again.");
+        expect(language.notices).toEqual([]);
+        expect(language.messages.map((message) => message.text)).toEqual([LANGUAGE_FAILURE_TEXT]);
+
+        expect(gateway.requests).toHaveLength(3);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
         rmSync(root.root, { recursive: true, force: true });
       }
     },
@@ -9214,6 +9632,65 @@ describe("acp: model-independent", () => {
             .filter((update) => update?.sessionUpdate === "agent_message_chunk")
             .map((update) => update.content?.text ?? "");
           expect(texts.join("")).not.toContain("fx declined it");
+        } finally {
+          await client?.close();
+          gateway.stop();
+          fixture.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      LIVE_TIMEOUT,
+    );
+  }
+
+  // A server older than 2025-11-25 has no URL questions, so one in its -32042 error is a mode fx cannot take. The user hears
+  // that, and not the words for a form fx cannot show; the call ends with the -32042 error, as it does for any question fx
+  // declines, and the server is sent no answer.
+  for (const version of ["2025-03-26", "2025-06-18"] as const) {
+    test(
+      `a -32042 URL question from a ${version} server is declined as input fx can't take here, and never shown`,
+      async () => {
+        const root = createIsolatedRoot("fx-acp-mcp-url-32042-old-");
+        const fixture = startLegacyStreamableHttpFixture(version, {
+          mode: "url_required_error",
+          elicitationUrl: "https://example.test/authorize",
+          urlRequiredOperation: "tools",
+        });
+        const gateway = startFakeGateway([
+          fakeGatewayToolCall("select_url", "toolbox", { open: MCP_TOOL_NAME }),
+          fakeGatewayToolCall("call_url", "toolbox", { run: MCP_TOOL_NAME, arguments: { text: "url-rule" } }),
+          finalText("URL rule checked"),
+        ]);
+        const directRequests: Array<Record<string, unknown>> = [];
+        try {
+          client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+          await client.request("initialize", { protocolVersion: 1, clientCapabilities: { elicitation: { url: {} } } }, 1);
+          const created = await client.request(
+            "session/new",
+            { cwd: root.workspace, mcpServers: [acpRemoteServer("http", fixture.url, root.workspace)] },
+            2,
+          ) as any;
+          expect(created.error).toBeUndefined();
+          await client.readLine();
+          await client.request("session/set_mode", { modeId: "auto" }, 3);
+          client.setElicitationHandler((params) => {
+            directRequests.push(params);
+            return { action: "accept" };
+          });
+          const prompt = await runPrompt(client, "Call the MCP tool that asks for a URL.", TIMEOUT);
+          expect(prompt.promptResult.result.stopReason).toBe("end_turn");
+          expect(directRequests).toHaveLength(0);
+          const texts = prompt.messages
+            .map((message) => message.params?.update)
+            .filter((update) => update?.sessionUpdate === "agent_message_chunk")
+            .map((update) => update.content?.text ?? "");
+          const declined = "MCP server 'fixture' asked for input, and fx declined it: it asks for input that fx can't take here.";
+          expect(texts.filter((text) => text.includes(declined))).toHaveLength(1);
+          expect(texts.join("")).not.toContain("fx can't show the form");
+          // What the server and the model got stays as it was.
+          expect(fixture.elicitationResponses).toHaveLength(0);
+          expect(fixture.toolCallCalls).toBe(1);
+          expect(acpToolResultText(gateway.requests[2]!.body, "call_url")).toContain("MCP protocol error -32042");
         } finally {
           await client?.close();
           gateway.stop();

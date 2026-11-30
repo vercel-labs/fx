@@ -548,9 +548,13 @@ const PercentDecodeDetailedError = std.mem.Allocator.Error || error{
     InvalidPercentDigit,
 };
 
+/// The value can be an authorization code, so the buffer it is decoded into is
+/// wiped when it is refused or shrunk. The result comes straight from `alloc`.
 fn percentDecodeAllocDetailed(alloc: Allocator, value: []const u8) PercentDecodeDetailedError![]u8 {
-    var out = try alloc.alloc(u8, value.len);
-    errdefer alloc.free(out);
+    var wiping: secret.Wiping = .init(alloc);
+    const wiping_alloc = wiping.allocator();
+    var out = try wiping_alloc.alloc(u8, value.len);
+    errdefer wiping_alloc.free(out);
     var read_index: usize = 0;
     var write_index: usize = 0;
     while (read_index < value.len) {
@@ -568,7 +572,7 @@ fn percentDecodeAllocDetailed(alloc: Allocator, value: []const u8) PercentDecode
         }
         write_index += 1;
     }
-    return alloc.realloc(out, write_index);
+    return wiping_alloc.realloc(out, write_index);
 }
 
 pub const FormCallback = struct {
@@ -626,7 +630,7 @@ fn decodeFormCallbackComponent(
         else
             error.InvalidPercentEncoding,
     };
-    errdefer alloc.free(decoded);
+    errdefer secret.zeroAndFree(alloc, decoded);
     if (context.require_visible_ascii) {
         for (decoded) |byte| if (byte < 0x21 or byte > 0x7e) return context.invalid_error;
     }
@@ -1111,6 +1115,29 @@ test "an OAuth reply refused after its token was copied gives back no block that
     try std.testing.expectError(OAuthError.InvalidOAuthResponse, parseTokenSet(alloc,
         \\{"access_token":"SECRET_MARK_access","token_type":"mac","expires_in":3600}
     ));
+    try scan.expectWiped();
+}
+
+test "decoding a callback value gives back no block that still holds it, also when it is refused" {
+    // Safe build modes overwrite every block `free` gives back, so the wipes of
+    // the refused values show only in ReleaseFast and ReleaseSmall builds. The
+    // decoded code shrinks by realloc, which shows in every mode.
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "AUTH_CODE_MARK" };
+    const alloc = scan.allocator();
+    const code = try queryValueNonEmptyAlloc(alloc, "state=S1&code=AUTH_CODE_MARK%2Bplus", "code");
+    try std.testing.expectEqualStrings("AUTH_CODE_MARK+plus", code);
+    secret.zeroAndFree(alloc, code);
+    try std.testing.expectError(error.InvalidPercentEncoding, percentDecodeAlloc(alloc, "AUTH_CODE_MARK%2"));
+    var context: FormCallbackContext = .{
+        .expected_state = "S1",
+        .invalid_error = error.InvalidTestFormCallback,
+        .require_visible_ascii = true,
+        .max_value_bytes = 256,
+    };
+    switch (parseFormCallback(&context, alloc, "state=S1&code=AUTH_CODE_MARK%20x")) {
+        .failed => |err| try std.testing.expectEqual(@as(anyerror, error.InvalidTestFormCallback), err),
+        else => return error.TestUnexpectedResult,
+    }
     try scan.expectWiped();
 }
 

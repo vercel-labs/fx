@@ -8,8 +8,9 @@
 //! "Enter on a slow session shows Opening… on its row, a second Enter opens
 //! nothing extra, and keys stay responsive"). `FX_TEST_SESSION_FINALIZE_HELD`
 //! and `FX_TEST_SESSION_FINALIZE_RELEASE` hold the worker's finalize of the
-//! replayed transcript the same way ("a theme change while the open
-//! finalizes waits for the install"). Only tests set the controls, so test
+//! replayed transcript the same way, except that a cancel does not end the
+//! hold, as it does not stop a finalize midway ("a theme change while the
+//! open finalizes waits for the install"). Only tests set the controls, so test
 //! builds and the libfx artifacts leave them out.
 const std = @import("std");
 const builtin = @import("builtin");
@@ -28,8 +29,8 @@ pub fn holdOpen(cancel: *const std.atomic.Value(bool)) void {
 }
 
 /// Called by the open's worker before it finalizes the replayed transcript.
-pub fn holdFinalize(cancel: *const std.atomic.Value(bool)) void {
-    hold("FX_TEST_SESSION_FINALIZE_HELD", "FX_TEST_SESSION_FINALIZE_RELEASE", &finalize_holds, "session_finalize held", cancel);
+pub fn holdFinalize() void {
+    hold("FX_TEST_SESSION_FINALIZE_HELD", "FX_TEST_SESSION_FINALIZE_RELEASE", &finalize_holds, "session_finalize held", null);
 }
 
 fn hold(
@@ -37,7 +38,7 @@ fn hold(
     comptime release_env: []const u8,
     count: *std.atomic.Value(u32),
     marker_text: []const u8,
-    cancel: *const std.atomic.Value(bool),
+    cancel: ?*const std.atomic.Value(bool),
 ) void {
     if (comptime build_options.libfx or builtin.is_test) return;
     const held = io_mod.getenvAbsolutePath(held_env) orelse return;
@@ -52,7 +53,7 @@ fn hold(
     hold_marker.write(marker, marker_text) catch return;
     const deadline = io_mod.milliTimestamp() + max_hold_ms;
     while (!pathExists(release) and !pathExists(own_release) and
-        !cancel.load(.acquire) and io_mod.milliTimestamp() < deadline)
+        !(if (cancel) |flag| flag.load(.acquire) else false) and io_mod.milliTimestamp() < deadline)
     {
         io_mod.sleep(std.time.ns_per_ms);
     }

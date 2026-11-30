@@ -582,6 +582,15 @@ pub fn appendTerminalSafeText(
     }
 }
 
+/// `appendTerminalSafeText` as an owned copy, for outside text that goes
+/// into a notice, such as a saved session's title. Caller owns it.
+pub fn dupeTerminalSafeText(alloc: std.mem.Allocator, raw: []const u8) error{OutOfMemory}![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try appendTerminalSafeText(alloc, &out, raw);
+    return out.toOwnedSlice(alloc);
+}
+
 test "terminal-safe text keeps its lines and tabs and shows every other control as an escape" {
     const alloc = std.testing.allocator;
     var out: std.ArrayList(u8) = .empty;

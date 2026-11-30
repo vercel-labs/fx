@@ -1312,7 +1312,6 @@ export async function runOne(arm: Arm, model: string, task: Task, trial: number,
   }, (timeoutSec + 60) * 1000);
   const exit: number | null = await new Promise((done) => child.on("close", (code) => done(code)));
   clearTimeout(timer);
-  await Bun.sleep(300);
   await proxy.stop();
 
   let output = "";
