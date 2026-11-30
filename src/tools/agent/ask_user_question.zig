@@ -1047,8 +1047,7 @@ test "ask_user_question full batch frees every allocation when any allocation fa
             alloc.free(output);
             break :blk !failing.has_induced_failure;
         } else |err| switch (err) {
-            // The answer encoder reports allocation failure as a write failure.
-            error.OutOfMemory, error.WriteFailed => blk: {
+            error.OutOfMemory => blk: {
                 try std.testing.expect(failing.has_induced_failure);
                 break :blk false;
             },
@@ -1059,6 +1058,98 @@ test "ask_user_question full batch frees every allocation when any allocation fa
     }
     // The requester alone allocates one answer per question.
     try std.testing.expect(fail_index > question_answer.max_questions);
+}
+
+test "FXC-2231: ask_user_question.call allocation sweep returns OutOfMemory instead of invalid-arguments text" {
+    const valid_args = "{\"questions\":[{\"question\":\"Continue?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}]}";
+    const decoded = try decode(.{ .allocator = std.testing.allocator }, valid_args);
+    const input = switch (decoded) {
+        .failure => |body| {
+            defer std.testing.allocator.free(body);
+            return error.TestExpectedEqual;
+        },
+        .input => |owned| owned,
+    };
+    defer input.deinit(std.testing.allocator);
+
+    const CallSweep = struct {
+        fn run(alloc: Allocator, in: tool_dispatch.ToolInput) !void {
+            var fake = FakeRequester{};
+            const result = try call(.{
+                .allocator = alloc,
+                .ask_question_ctx = &fake,
+                .ask_question_batch = FakeRequester.request,
+            }, in);
+            defer result.deinit(alloc);
+            switch (result) {
+                .success => |body| {
+                    try std.testing.expect(!std.mem.eql(u8, body, invalid_args_sentinel));
+                    try std.testing.expectEqualStrings("[{\"question\":\"Continue?\",\"answer\":\"Yes\"}]", body);
+                },
+                .failure, .rich => return error.TestUnexpectedResult,
+            }
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, CallSweep.run, .{input});
+
+    // Also test a single-allocation failure (e.g. parse buffer fails while a small
+    // invalid-arguments reply would succeed if OOM were turned into InvalidArguments).
+    const SingleFail = struct {
+        backing: Allocator,
+        alloc_index: usize = 0,
+        fail_index: usize,
+        failed: bool = false,
+
+        fn allocator(self: *@This()) Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = allocFn,
+                    .resize = resizeFn,
+                    .remap = remapFn,
+                    .free = freeFn,
+                },
+            };
+        }
+
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const idx = self.alloc_index;
+            self.alloc_index += 1;
+            if (idx == self.fail_index) {
+                self.failed = true;
+                return null;
+            }
+            return self.backing.rawAlloc(len, alignment, ra);
+        }
+
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawResize(memory, alignment, new_len, ra);
+        }
+
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawRemap(memory, alignment, new_len, ra);
+        }
+
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(memory, alignment, ra);
+        }
+    };
+
+    var count_probe = SingleFail{ .backing = testing_allocator.no_resize, .fail_index = std.math.maxInt(usize) };
+    try CallSweep.run(count_probe.allocator(), input);
+    for (0..count_probe.alloc_index) |fail_idx| {
+        var single = SingleFail{ .backing = testing_allocator.no_resize, .fail_index = fail_idx };
+        if (CallSweep.run(single.allocator(), input)) |_| {
+            return error.SwallowedOutOfMemoryError;
+        } else |err| switch (err) {
+            error.OutOfMemory => try std.testing.expect(single.failed),
+            else => return err,
+        }
+    }
 }
 
 test "ask_user_question cancellation returns sentinel" {
