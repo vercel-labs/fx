@@ -11939,6 +11939,29 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "a notification whose params nest 600 levels deep gets no answer, and the next request gets its own",
+    async () => {
+      client = await AcpClient.create({
+        env: { AI_GATEWAY_API_KEY: "", VERCEL_OIDC_TOKEN: "" },
+      });
+      const deep = `${"[".repeat(600)}${"]".repeat(600)}`;
+      (client as any).proc.stdin!.write(`{"jsonrpc":"2.0","method":"session/cancel","params":${deep}}\n`);
+      client.send({
+        jsonrpc: "2.0",
+        id: 9999,
+        method: "initialize",
+        params: { protocolVersion: 1, clientCapabilities: {} },
+      });
+      // The first line fx writes must answer the request: a notification gets no reply.
+      const first = await client.readLine() as any;
+      expect(first.id).toBe(9999);
+      expect(client.closed).toBe(false);
+      expect(client.stderr).toBe("");
+    },
+    TIMEOUT,
+  );
+
+  test(
     "invalid JSON returns parse error without stderr",
     async () => {
       client = await AcpClient.create({
