@@ -2856,7 +2856,7 @@ fn startPromptWithInputId(
     };
     if (!try requireActiveSessionTarget(state, alloc, msg)) return;
     const session = if (state.active_session) |*active| active else unreachable;
-    const accepts_steering = !prompt_handler.isManualCompactParams(state, session, alloc, msg.params_raw);
+    const accepts_steering = !try prompt_handler.isManualCompactParams(state, session, alloc, msg.params_raw);
     const active = try alloc.create(ActivePrompt);
     errdefer alloc.destroy(active);
     active.* = .{

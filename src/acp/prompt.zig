@@ -1582,27 +1582,35 @@ fn withdrawUnusedV2Input(session: *server.ActiveSessionState, maybe_id: ?u64) vo
 
 /// Pure, I/O-free check for a bare `/compact` ACP prompt. Rejects any prompt
 /// with non-text content blocks (images, resources, resource links, etc.) or
-/// recovery metadata, so the reader thread never touches the filesystem or
-/// decodes attachments (`RULES.md` R2.1, R2.4).
+/// recovery/rerun metadata (`continueRecovery`, `freshOutput`, `rerun`), and
+/// fast-paths out without JSON parsing when `"compact"` does not appear in
+/// `params_raw`, so the reader thread never touches the filesystem or decodes
+/// attachments (`RULES.md` R2.1, R2.4).
 pub fn isManualCompactParams(
     state: *const server.ServerState,
     session: *const server.ActiveSessionState,
     alloc: Allocator,
     params_raw: ?[]const u8,
-) bool {
+) Allocator.Error!bool {
     if (comptime host_target.is_wasm) return false;
     if (state.cfg.minimalKernel() or session.journal != null) return false;
     const raw = params_raw orelse return false;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch return false;
+    if (std.mem.find(u8, raw, "compact") == null) return false;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
     defer parsed.deinit();
     if (parsed.value != .object) return false;
     const obj = parsed.value.object;
-    if (acp_types.fxMetaBool(obj, "continueRecovery") orelse false) return false;
+    if ((acp_types.fxMetaBool(obj, "continueRecovery") orelse false) or
+        (acp_types.fxMetaBool(obj, "freshOutput") orelse false) or
+        (acp_types.fxMetaBool(obj, "rerun") orelse false)) return false;
     const prompt_arr = obj.get("prompt") orelse return false;
     if (prompt_arr != .array or prompt_arr.array.items.len == 0) return false;
 
-    var text: std.ArrayList(u8) = .empty;
-    defer text.deinit(alloc);
+    var buf: ["/compact".len]u8 = undefined;
+    var len: usize = 0;
     for (prompt_arr.array.items) |block| {
         if (block != .object) return false;
         const kind = block.object.get("type") orelse return false;
@@ -1611,11 +1619,16 @@ pub fn isManualCompactParams(
         if (content != .string) return false;
         const trimmed = std.mem.trim(u8, content.string, " \t\r\n");
         if (trimmed.len == 0) continue;
-        if (text.items.len > 0) text.append(alloc, '\n') catch return false;
-        if (text.items.len + trimmed.len > "/compact".len) return false;
-        text.appendSlice(alloc, trimmed) catch return false;
+        if (len > 0) {
+            if (len + 1 > buf.len) return false;
+            buf[len] = '\n';
+            len += 1;
+        }
+        if (len + trimmed.len > buf.len) return false;
+        @memcpy(buf[len..][0..trimmed.len], trimmed);
+        len += trimmed.len;
     }
-    return std.mem.eql(u8, text.items, "/compact");
+    return std.mem.eql(u8, buf[0..len], "/compact");
 }
 
 fn disarmManualCompactWarmer(raw_ctx: *anyopaque) anyerror!void {
@@ -1957,7 +1970,7 @@ pub fn handlePromptWithInputId(
         };
     }
 
-    if (isManualCompactParams(state, session, alloc, msg.params_raw)) {
+    if (try isManualCompactParams(state, session, alloc, msg.params_raw)) {
         withdrawUnusedV2Input(session, unused_v2_input_id);
         unused_v2_input_id = null;
         return handleManualCompact(state, alloc, msg, session, captured_mode, captured_permission_mode, &prompt_input, usage_total);
@@ -8868,12 +8881,14 @@ test "ACP isManualCompactParams matches only bare text /compact on native non-jo
         .pending_prompt_id = null,
     };
     const bare = "{\"prompt\":[{\"type\":\"text\",\"text\":\"  /compact \\n\"}]}";
-    try std.testing.expect(isManualCompactParams(&state, &session, alloc, bare));
-    try std.testing.expect(!isManualCompactParams(&state, &session, alloc, "{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact keep plan\"}]}"));
-    try std.testing.expect(!isManualCompactParams(&state, &session, alloc, "{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"}],\"_meta\":{\"fx\":{\"continueRecovery\":true}}}"));
-    try std.testing.expect(!isManualCompactParams(&state, &session, alloc, "{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"},{\"type\":\"resource_link\",\"uri\":\"file:///Users/example/work/a.txt\",\"name\":\"a.txt\"}]}"));
-    try std.testing.expect(!isManualCompactParams(&state, &session, alloc, "{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"},{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"AA==\"}]}"));
+    try std.testing.expect(try isManualCompactParams(&state, &session, alloc, bare));
+    try std.testing.expect(!try isManualCompactParams(&state, &session, alloc, "{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact keep plan\"}]}"));
+    try std.testing.expect(!try isManualCompactParams(&state, &session, alloc, "{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"}],\"_meta\":{\"fx\":{\"continueRecovery\":true}}}"));
+    try std.testing.expect(!try isManualCompactParams(&state, &session, alloc, "{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"}],\"_meta\":{\"fx\":{\"freshOutput\":true}}}"));
+    try std.testing.expect(!try isManualCompactParams(&state, &session, alloc, "{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"}],\"_meta\":{\"fx\":{\"rerun\":true}}}"));
+    try std.testing.expect(!try isManualCompactParams(&state, &session, alloc, "{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"},{\"type\":\"resource_link\",\"uri\":\"file:///Users/example/work/a.txt\",\"name\":\"a.txt\"}]}"));
+    try std.testing.expect(!try isManualCompactParams(&state, &session, alloc, "{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"},{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"AA==\"}]}"));
 
     state.cfg.minimal_kernel = true;
-    try std.testing.expect(!isManualCompactParams(&state, &session, alloc, bare));
+    try std.testing.expect(!try isManualCompactParams(&state, &session, alloc, bare));
 }
