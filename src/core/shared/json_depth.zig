@@ -10,6 +10,10 @@ const text_utils = @import("text_utils.zig");
 /// under Stringify's 256 levels that fx can wrap a value when it saves it.
 pub const max_depth = 64;
 
+/// The most arrays and objects one value may nest and still be stringified:
+/// std.json.Stringify aborts past this depth in safe builds.
+pub const stringify_max_depth = 256;
+
 /// Whether `text` nests objects and arrays deeper than `max_depth`. Brackets
 /// inside strings do not count, and a stray closer never drops below zero.
 pub fn exceeds(text: []const u8) bool {

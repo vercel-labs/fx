@@ -2,6 +2,7 @@ const std = @import("std");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const io_mod = @import("../core/shared/io.zig");
 const host_target = @import("../core/hosts/target.zig");
+const json_depth = @import("../core/shared/json_depth.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -130,7 +131,7 @@ pub fn parseMessage(alloc: Allocator, line: []const u8) !Message {
 /// The most arrays and objects one value may nest. std.json.Stringify aborts
 /// past this depth, so every value that came from outside is checked with
 /// `exceedsValueDepth` before it is stringified.
-pub const max_value_depth: usize = 256;
+pub const max_value_depth: usize = json_depth.stringify_max_depth;
 
 /// Whether `value` nests more than `max_value_depth` arrays or objects. The walk
 /// stops at the limit, so a deeper value is never followed past it.
