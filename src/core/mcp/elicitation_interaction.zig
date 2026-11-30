@@ -114,6 +114,35 @@ pub fn declinedText(alloc: Allocator, server: []const u8, err: anyerror) Allocat
     return try alloc.print("MCP server '{s}' asked for input, and fx declined it: {s}.", .{ name, reason });
 }
 
+fn hangUpAsk(_: *anyopaque, _: Allocator, _: []const types.QuestionBatchEntry, _: i64, _: ?*const std.atomic.Value(bool)) anyerror!?[][]u8 {
+    return error.TerminalHungUp;
+}
+
+fn failedAsk(_: *anyopaque, _: Allocator, _: []const types.QuestionBatchEntry, _: i64, _: ?*const std.atomic.Value(bool)) anyerror!?[][]u8 {
+    return error.ReadFailed;
+}
+
+test "a question that meets a hang-up stays a hang-up, and any other failure is a decline" {
+    var context: u8 = 0;
+    const hung_up: Questioner = .{ .context = &context, .ask_fn = hangUpAsk };
+    if (hung_up.ask(std.testing.allocator, &.{}, 0, null)) |_| {
+        return error.TestExpectedError;
+    } else |err| {
+        try std.testing.expectEqual(@as(anyerror, error.TerminalHungUp), err);
+    }
+
+    const failed: Questioner = .{ .context = &context, .ask_fn = failedAsk };
+    if (failed.ask(std.testing.allocator, &.{}, 0, null)) |_| {
+        return error.TestExpectedError;
+    } else |err| {
+        try std.testing.expectEqual(@as(anyerror, error.QuestionFailed), err);
+    }
+
+    const notice = try declinedText(std.testing.allocator, "fixture", error.TerminalHungUp);
+    defer if (notice) |text| std.testing.allocator.free(text);
+    try std.testing.expect(notice == null);
+}
+
 pub fn respond(
     alloc: Allocator,
     origin: tool_mcp_runtime.InputOrigin,
