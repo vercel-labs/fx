@@ -898,7 +898,7 @@ pub const Tracker = struct {
         return count;
     }
 
-    const macos_lineage_prune_interval_ms: i64 = 250;
+    pub const macos_lineage_prune_interval_ms: i64 = 250;
 
     /// Drops tracked descendants that have exited or whose PID was reused.
     /// Keeps entries that temporarily cannot be read so cleanup still tries to
@@ -915,8 +915,8 @@ pub const Tracker = struct {
         _ = self.compactTrackedProcesses(false);
     }
 
-    const SystemLineageScan = struct {
-        fn run(tracker: *Tracker) !void {
+    pub const SystemLineageScan = struct {
+        pub fn run(tracker: *Tracker) !void {
             return tracker.refreshLineageProcesses();
         }
     };
@@ -926,7 +926,7 @@ pub const Tracker = struct {
         return now_ms -% last_ms >= macos_lineage_prune_interval_ms;
     }
 
-    fn pruneMacOSExitedAt(self: *Tracker, now_ms: i64, comptime LineageScan: type) void {
+    pub fn pruneMacOSExitedAt(self: *Tracker, now_ms: i64, comptime LineageScan: type) void {
         var any_exited = false;
         for (self.processes.items) |*process| {
             if (process.exited) {

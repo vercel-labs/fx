@@ -7538,7 +7538,7 @@ test "refreshForegroundTargetTree prunes exited short-lived children while keepi
         .argv = &.{
             "sh",
             "-c",
-            "i=0; while [ \"$i\" -lt 30 ]; do sh -c 'printf C; exec sleep 30' </dev/null & cpid=$!; read ack; kill \"$cpid\" 2>/dev/null || true; wait \"$cpid\" 2>/dev/null || true; printf D; i=$((i+1)); done; exec sleep 30",
+            "i=0; while [ \"$i\" -lt 30 ]; do sh -c 'printf C; exec sleep 30' </dev/null & cpid=$!; read ack; kill \"$cpid\" 2>/dev/null || true; wait \"$cpid\" 2>/dev/null || true; printf D; i=$((i+1)); done",
         },
         .stdin = .pipe,
         .stdout = .pipe,
@@ -7580,6 +7580,14 @@ test "refreshForegroundTargetTree prunes exited short-lived children while keepi
         descendants.last_macos_lineage_scan_ms = null;
     }
     try refreshForegroundTargetTreeWithAdditionalRoot(&descendants, parent.id.?, own_root.id.?);
+    if (comptime builtin.target.os.tag == .macos) {
+        // The root may exit before refresh(), which scans first and starts the cooldown.
+        const due_ms = if (descendants.last_macos_lineage_scan_ms) |last_ms|
+            last_ms +% process_tree.Tracker.macos_lineage_prune_interval_ms
+        else
+            0;
+        descendants.pruneMacOSExitedAt(due_ms, process_tree.Tracker.SystemLineageScan);
+    }
     try std.testing.expect(descendants.root != null);
     try std.testing.expectEqual(parent.id.?, descendants.root.?.pid);
     try std.testing.expectEqual(@as(usize, 0), descendants.processes.items.len);
