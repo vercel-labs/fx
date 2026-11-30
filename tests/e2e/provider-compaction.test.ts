@@ -551,7 +551,14 @@ describe("provider compaction", () => {
       expect(first.code).toBe(0);
       const sessionId: string = first.json.session_id;
       for (let turn = 2; turn <= 7; turn += 1) {
-        if (turn === 7) contextWindow = 60_000;
+        if (turn === 7) {
+          contextWindow = 60_000;
+          // Turn 7 fetches the catalog again: a young saved one would answer
+          // at start, so the run would never see the smaller window.
+          const catalogPath = join(home, ".fx", "cache", "model-catalog-v1.json");
+          expect(existsSync(catalogPath)).toBe(true);
+          rmSync(catalogPath);
+        }
         const compact = turn >= 6 ? { FX_AUTO_COMPACT_PERCENT: "10" } : {};
         const next = await ask({ ...env, ...compact }, cwd, root, `t${turn}`, ["--resume", sessionId, "--effort", "low"], `TURN ${turn} Continue.`);
         expect(next.code).toBe(0);
