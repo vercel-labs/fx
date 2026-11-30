@@ -178,8 +178,15 @@ class PublishQueueTests(unittest.TestCase):
         workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
         block = re.search(r"^concurrency:\n((?:  .*\n)+)", workflow, re.MULTILINE)
         self.assertIsNotNone(block)
-        self.assertTrue(has_line(block.group(1), "cancel-in-progress: false"))
-        self.assertTrue(has_line(block.group(1), "queue: max"))
+        self.assertTrue(has_line(block.group(1), "cancel-in-progress: false", indent="  "))
+        self.assertTrue(has_line(block.group(1), "queue: max", indent="  "))
+
+    def test_a_deeper_queue_line_does_not_count(self) -> None:
+        workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+        block = re.search(r"^concurrency:\n((?:  .*\n)+)", workflow, re.MULTILINE).group(1)
+        deeper = block.replace("  queue: max", "    queue: max", 1)
+        self.assertNotEqual(deeper, block)
+        self.assertFalse(has_line(deeper, "queue: max", indent="  "))
 
 
 class WaitForPublishedPackagesTests(unittest.TestCase):

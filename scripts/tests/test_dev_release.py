@@ -114,7 +114,8 @@ for page in pages if paginate else pages[:1]:
 
 
 def top_level_block(workflow: str, key: str) -> str:
-    match = re.search(rf"^{re.escape(key)}:\n((?:[ \n].*\n?)*)", workflow, re.MULTILINE)
+    # Each line of the block is blank or indented; the next top-level key ends it.
+    match = re.search(rf"^{re.escape(key)}:\n((?:(?:[ \t].*)?\n)*)", workflow, re.MULTILINE)
     if match is None:
         raise AssertionError(f"the workflow has no top-level '{key}'")
     return match.group(1)
@@ -175,6 +176,18 @@ class DevReleaseScheduleTests(unittest.TestCase):
         concurrency = top_level_block(self.workflow, "concurrency")
         self.assertIn("github.sha", concurrency)
         self.assertTrue(has_line(concurrency, "cancel-in-progress: false"))
+
+    def test_the_top_level_block_ends_at_the_next_top_level_key(self) -> None:
+        workflow = "concurrency:\n  group: g\n\njobs:\n  publish:\n    cancel-in-progress: false\n"
+        self.assertEqual(top_level_block(workflow, "concurrency"), "  group: g\n\n")
+
+    def test_a_commented_out_top_level_cancel_is_caught(self) -> None:
+        # The publish job has its own copy of this line, which must not stand
+        # in for the top-level one.
+        broken = comment_out(self.workflow, "cancel-in-progress: false")
+        self.assertNotEqual(broken, self.workflow)
+        self.assertIn("\n  # cancel-in-progress: false", top_level_block(broken, "concurrency"))
+        self.assertFalse(has_line(top_level_block(broken, "concurrency"), "cancel-in-progress: false"))
 
     def test_the_gate_is_ci_in_dev_gate_mode(self) -> None:
         gate = self.jobs["gate"]

@@ -32,6 +32,12 @@ class HasLineTests(unittest.TestCase):
 
 
 class CommentOutTests(unittest.TestCase):
+    def test_an_indent_pins_the_line_to_that_depth(self) -> None:
+        self.assertTrue(has_line("  queue: max\n", "queue: max", indent="  "))
+        self.assertTrue(has_line("  queue: max  # why\n", "queue: max", indent="  "))
+        self.assertFalse(has_line("    queue: max\n", "queue: max", indent="  "))
+        self.assertFalse(has_line("queue: max\n", "queue: max", indent="  "))
+
     def test_it_comments_out_the_line_and_keeps_its_comment(self) -> None:
         text = "jobs:\n  publish:\n    permissions:\n      actions: read  # why\n      contents: read\n"
         broken = comment_out(text, "actions: read")

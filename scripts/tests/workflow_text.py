@@ -37,11 +37,13 @@ def workflow_job(workflow: str, name: str) -> str:
     return workflow[header.end() : len(workflow) if end is None else end.start()]
 
 
-def has_line(text: str, line: str) -> bool:
+def has_line(text: str, line: str, indent: str | None = None) -> bool:
     """Whether `line` is a whole YAML line of `text`, maybe with a comment
     after it. A commented-out line, a line with more text, and a `#` glued to
-    the value, which YAML reads as part of the value, do not count."""
-    return re.search(rf"(?m)^[ \t]*{re.escape(line)}(?:[ \t]+(?:#.*)?)?$", text) is not None
+    the value, which YAML reads as part of the value, do not count. With
+    `indent`, the line must have exactly that indent."""
+    start = "[ \t]*" if indent is None else re.escape(indent)
+    return re.search(rf"(?m)^{start}{re.escape(line)}(?:[ \t]+(?:#.*)?)?$", text) is not None
 
 
 def comment_out(text: str, line: str) -> str:
