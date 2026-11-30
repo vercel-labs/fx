@@ -3311,6 +3311,38 @@ test "team picker reads a seekable choices file as one stream, so an invalid lin
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.buffered(), "Enter a team number"));
 }
 
+test "team picker on a file with an invalid line then end of input takes the default, as an empty line does" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "choices.txt", .data = "99\n" });
+    const choices = try tmp.dir.openFile(std.testing.io, "choices.txt", .{});
+    defer choices.close(std.testing.io);
+
+    var out_buf: [4096]u8 = undefined;
+    var out = std.Io.Writer.fixed(&out_buf);
+    var teams = testTeams();
+    const index = try pickTeamFromLines(alloc, &teams, 0, choices, .{ .ctx = &out, .write = writeTeamOutputForTest });
+    try std.testing.expectEqual(@as(usize, 0), index);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.buffered(), "Enter a team number"));
+}
+
+test "team picker on a file whose last choice has no newline reads that choice" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "choices.txt", .data = "99\n2" });
+    const choices = try tmp.dir.openFile(std.testing.io, "choices.txt", .{});
+    defer choices.close(std.testing.io);
+
+    var out_buf: [4096]u8 = undefined;
+    var out = std.Io.Writer.fixed(&out_buf);
+    var teams = testTeams();
+    const index = try pickTeamFromLines(alloc, &teams, 0, choices, .{ .ctx = &out, .write = writeTeamOutputForTest });
+    try std.testing.expectEqual(@as(usize, 1), index);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.buffered(), "Enter a team number"));
+}
+
 test "team picker reads a pipe as one stream, so a line buffered past the first is not lost" {
     const alloc = std.testing.allocator;
     const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
@@ -3318,6 +3350,40 @@ test "team picker reads a pipe as one stream, so a line buffered past the first 
     defer reader_end.close(std.testing.io);
     const writer_end: std.Io.File = .{ .handle = pipe[1], .flags = .{ .nonblocking = false } };
     try writer_end.writeStreamingAll(std.testing.io, "99\n2\n");
+    writer_end.close(std.testing.io);
+
+    var out_buf: [4096]u8 = undefined;
+    var out = std.Io.Writer.fixed(&out_buf);
+    var teams = testTeams();
+    const index = try pickTeamFromLines(alloc, &teams, 0, reader_end, .{ .ctx = &out, .write = writeTeamOutputForTest });
+    try std.testing.expectEqual(@as(usize, 1), index);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.buffered(), "Enter a team number"));
+}
+
+test "team picker on a pipe with an invalid line then end of input takes the default, as an empty line does" {
+    const alloc = std.testing.allocator;
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    const reader_end: std.Io.File = .{ .handle = pipe[0], .flags = .{ .nonblocking = false } };
+    defer reader_end.close(std.testing.io);
+    const writer_end: std.Io.File = .{ .handle = pipe[1], .flags = .{ .nonblocking = false } };
+    try writer_end.writeStreamingAll(std.testing.io, "99\n");
+    writer_end.close(std.testing.io);
+
+    var out_buf: [4096]u8 = undefined;
+    var out = std.Io.Writer.fixed(&out_buf);
+    var teams = testTeams();
+    const index = try pickTeamFromLines(alloc, &teams, 0, reader_end, .{ .ctx = &out, .write = writeTeamOutputForTest });
+    try std.testing.expectEqual(@as(usize, 0), index);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.buffered(), "Enter a team number"));
+}
+
+test "team picker on a pipe whose last choice has no newline reads that choice" {
+    const alloc = std.testing.allocator;
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    const reader_end: std.Io.File = .{ .handle = pipe[0], .flags = .{ .nonblocking = false } };
+    defer reader_end.close(std.testing.io);
+    const writer_end: std.Io.File = .{ .handle = pipe[1], .flags = .{ .nonblocking = false } };
+    try writer_end.writeStreamingAll(std.testing.io, "99\n2");
     writer_end.close(std.testing.io);
 
     var out_buf: [4096]u8 = undefined;

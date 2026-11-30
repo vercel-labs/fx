@@ -10883,6 +10883,74 @@ describe.skipIf(process.platform !== "linux")("fx ask on a revoked terminal, Lin
   }, 60_000);
 });
 
+describe.skipIf(process.platform !== "linux")("fx mcp call on a revoked terminal, Linux", () => {
+  test.each([
+    ["a read error", {}, "readv-eio"],
+    ["end of input", { FX_STDIN_HANGUP_EOF: "1" }, "readv-eof"],
+  ])("fx mcp call with its arguments on stdin revoked as %s ends quietly with 129 and sends no call", async (_how, mode, recorded) => {
+    const home = realpathSync(createIsolatedTestHome());
+    const dir = join(home, "pty");
+    mkdirSync(dir);
+    const library = join(dir, "stdin-eio-linux.so");
+    const built = Bun.spawnSync(["cc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", join(import.meta.dirname, "fixtures", "stdin-eio-linux.c"), "-o", library, "-ldl"]);
+    expect(built.stderr.toString()).toBe("");
+    expect(built.exitCode).toBe(0);
+    const arm = join(dir, "stdin-eio.arm");
+    const record = join(dir, "stdin-eio.record");
+    const errPath = join(dir, "fx.stderr");
+    const bridgePath = join(dir, "bridge.sock");
+    let connections = 0;
+    // A bridge that counts connections: a call that reaches it would show here.
+    const bridge = Bun.listen({ unix: bridgePath, socket: { open() { connections += 1; }, data() {} } });
+    // The terminal is revoked from the start, so fx's stdin reads fail or end, as the mode says.
+    writeFileSync(arm, "");
+    mkdirSync(join(dir, "holder"));
+    const holder = await PtySession.launch({ bin: "/bin/sleep", args: ["600"], env: {}, cwd: home, dir: join(dir, "holder") });
+    try {
+      const ttyPath = readFileSync(join(dir, "holder", "tty"), "utf8").trim();
+      const fx = Bun.spawn(["/bin/sh", "-c", 'exec "$1" mcp call mcp_fixture_echo - 0<"$2" 2>"$3"', "sh", FX_BIN, ttyPath, errPath], {
+        cwd: home,
+        env: fxChildEnv({
+          HOME: home,
+          FX_HOME: join(home, ".fx"),
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_MCP_CALL_SOCKET: bridgePath,
+          ...mode,
+          LD_PRELOAD: library,
+          FX_STDIN_EIO_ARM: arm,
+          FX_STDIN_EIO_RECORD: record,
+        }),
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "ignore",
+      });
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        fx.kill("SIGKILL");
+      }, 45_000);
+      try {
+        const exitCode = await fx.exited;
+        const stdout = await new Response(fx.stdout).text();
+        expect(timedOut).toBe(false);
+        expect(exitCode).toBe(129);
+        expect(stdout).toBe("");
+        expect(readFileSync(errPath, "utf8")).toBe("");
+        expect(readFileSync(record, "utf8")).toContain(recorded);
+        expect(connections).toBe(0);
+      } finally {
+        clearTimeout(timer);
+      }
+    } finally {
+      bridge.stop(true);
+      await holder.dispose();
+      cleanupIsolatedTestHome(home);
+    }
+  }, 60_000);
+});
+
 describe.skipIf(process.platform !== "linux")("fx ask prompt on a revoked terminal, Linux", () => {
   test("fx ask --no-save with stdin revoked ends quietly with 129 and writes nothing to stderr", async () => {
     const home = realpathSync(createIsolatedTestHome());
