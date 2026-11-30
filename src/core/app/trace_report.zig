@@ -516,6 +516,16 @@ const Records = struct {
         if (value.len > 0) try self.masked(name, value);
     }
 
+    /// A tool payload masked as `maskToolText` masks it.
+    fn maskedTool(self: *Records, name: []const u8, value: []const u8) !void {
+        try self.text(name, try maskToolText(self.arena, value));
+    }
+
+    /// A masked tool payload that is left out when it is empty.
+    fn optionalMaskedTool(self: *Records, name: []const u8, value: []const u8) !void {
+        if (value.len > 0) try self.maskedTool(name, value);
+    }
+
     fn number(self: *Records, name: []const u8, value: anytype) !void {
         // Text goes through `text`, which makes it valid UTF-8.
         comptime std.debug.assert(@typeInfo(@TypeOf(value)) == .int or @typeInfo(@TypeOf(value)) == .comptime_int);
@@ -1540,7 +1550,7 @@ fn writeInterruptedTurn(r: *Records, history: []const types.HistoryTurn) !void {
     if (entry.tool_call) |call| {
         try r.text("in_flight_tool", traceToolDisplayName(call.name));
         if (call.arguments_json.len > 0) {
-            try r.masked("in_flight_args", call.arguments_json[0..text_utils.secretSafePrefixLen(call.arguments_json, tool_args_max_bytes)]);
+            try r.maskedTool("in_flight_args", call.arguments_json[0..text_utils.secretSafePrefixLen(call.arguments_json, tool_args_max_bytes)]);
             try r.number("in_flight_args_bytes", call.arguments_json.len);
         }
     }
@@ -2296,11 +2306,11 @@ fn isTraceWordSeparator(byte: u8) bool {
 /// the kept bytes, `<name>_omitted_bytes` and `<name>_tail` (masked).
 fn writeKeptText(r: *Records, comptime name: []const u8, kept: *const diagnostics.KeptText) !void {
     if (kept.total_bytes == 0) return;
-    try r.masked(name, kept.head());
+    try r.maskedTool(name, kept.head());
     try r.number(name ++ "_bytes", kept.total_bytes);
     if (kept.omittedBytes() == 0) return;
     try r.number(name ++ "_omitted_bytes", kept.omittedBytes());
-    try r.optionalMasked(name ++ "_tail", kept.tail());
+    try r.optionalMaskedTool(name ++ "_tail", kept.tail());
 }
 
 /// Writes `<name>` (masked), `<name>_bytes`, and `<name>_omitted_bytes` when
@@ -4629,6 +4639,17 @@ test "trace transcript masks a secret that a line break splits" {
             .body = "Saved key " ++ api_head ++ "\n" ++ api_tail ++ " ok",
             .visibility = .compact_and_full,
         } },
+        // A secret that starts the line after a whole one keeps its prefix.
+        .{ .raw_bytes = .{ .id = 6, .bytes = "Two keys " ++ api_head ++ "\n  Bearer LEAKADJBEARER444TOKEN ok" } },
+        .{ .raw_bytes = .{ .id = 7, .bytes = "Two keys " ++ api_head ++ "\n  API_KEY='LEAKQUOTED888PASS' ok" } },
+        .{ .raw_bytes = .{ .id = 8, .bytes = api_head ++ "\nBearer HEADPART1234567890\nLEAKCHAIN555 end" } },
+        // A code block draws a rule before each line.
+        .{ .assistant_code_block = .{ .id = 9, .block = .{
+            .language = @constCast("sh"),
+            .code = @constCast("token = " ++ api_head ++ "\n" ++ api_tail ++ "LEAKCODE\n"),
+        } } },
+        // A token longer than a kilobyte, as an OIDC token can be.
+        .{ .raw_bytes = .{ .id = 10, .bytes = "Authorization: Bearer " ++ text_utils.repeat("J", 1100) ++ "\nLEAKLONGJWT333 ok" } },
     };
     const w = try TestWriter.create();
     defer w.destroy();
@@ -4654,6 +4675,14 @@ test "trace transcript masks a secret that a line break splits" {
         try std.testing.expect(std.mem.find(u8, own, "HEADPART") == null);
     }
     try std.testing.expect(std.mem.find(u8, try testString(try trace.nth("transcript_entry", 2), "text"), "Here is my key") != null);
+    try expectNotIn(w.out.written(), "LEAK");
+    try expectNotIn(w.out.written(), "BBBB");
+    try expectNotIn(w.out.written(), "JJJJ");
+    for ([_]usize{ 5, 6 }) |index| {
+        const text = try testString(try trace.nth("transcript_entry", index), "text");
+        try std.testing.expect(std.mem.find(u8, text, "Two keys") != null);
+        try std.testing.expect(std.mem.find(u8, text, " ok") != null);
+    }
 }
 
 test "trace transcript strips escapes, drops banner lines, masks secrets, and counts empty entries" {
@@ -6104,6 +6133,21 @@ test "trace tool payloads mask a secret that a line break splits" {
     shell.setArgs("{\"command\":\"curl -H 'Authorization: Bearer HEADPART1234567890\\nLIVEQARGS2233' x\"}");
     shell.setResult("ok");
     diagnostics.recordToolCall(shell);
+    // A secret that starts the line after a whole one keeps its prefix, and a
+    // token longer than a kilobyte is still read whole.
+    const key = "sk-ant-api03-" ++ text_utils.repeat("A", 40);
+    for ([_][]const u8{
+        "{\"command\":\"true '" ++ key ++ "\\n  Bearer LIVEQREGSECOND9999'\"}",
+        "{\"command\":\"true \\\"" ++ key ++ "\\n  API_KEY='LIVEQREGQUOTED8888'\\\"\"}",
+        "{\"command\":\"curl -H 'Authorization: Bearer " ++ text_utils.repeat("J", 1100) ++ "\\nLIVEQLONGARG' x\"}",
+        "{\"command\":\"echo ok # " ++ key ++ "\\nBearer LIVEQNOINDENT9999\\nAPI_KEY='LIVEQNOINDENT8888'\"}",
+    }, 3002..) |args, started| {
+        var call: diagnostics.ToolCallMetric = .{ .started_at_ms = @intCast(started), .duration_ms = 1, .outcome = .succeeded };
+        call.setName("shell");
+        call.setArgs(args);
+        call.setResult("ok");
+        diagnostics.recordToolCall(call);
+    }
 
     const w = try TestWriter.create();
     defer w.destroy();
@@ -7079,6 +7123,31 @@ test "trace last shutdown reads a report or says why it cannot" {
     try std.testing.expectEqual(@as(i64, 12), try testInt(stages[0].object, "step_ms"));
     try std.testing.expectEqual(@as(usize, 0), stages[1].object.count());
     try std.testing.expectEqualStrings("exit", try testString(stages[2].object, "name"));
+}
+
+test "trace failed calls and in-flight arguments mask a secret that a line break splits" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    const key = "sk-ant-api03-" ++ text_utils.repeat("A", 40);
+    recordTraceTestRun(
+        "call_split",
+        "{\"action\":\"run\",\"command\":\"echo " ++ key ++ "\\nLEAKFAILARG777\"}",
+        "FAIL_OUT " ++ key ++ "\nLEAKFAILRES666\n",
+    );
+    const history = [_]types.HistoryTurn{.{ .interrupted = .{
+        .user = .{ .text = @constCast("go") },
+        .tool_call = .{ .id = "call_2", .name = "shell", .arguments_json = "{\"command\":\"echo " ++ key ++ "\\nLEAKINFLIGHT222\"}" },
+        .completed_tool_names = &.{},
+    } }};
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeToolCalls(&w.records, &.{}, null);
+    try writeInterruptedTurn(&w.records, &history);
+    var trace = try w.trace();
+    defer trace.deinit();
+    try std.testing.expectEqual(@as(usize, 1), trace.count("failed_tool_call"));
+    try expectNotIn(w.out.written(), "LEAK");
+    try expectNotIn(w.out.written(), "AAAA");
 }
 
 test "trace interrupted turn keeps the in-flight tool and masks its arguments" {
