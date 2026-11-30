@@ -729,6 +729,10 @@ pub const FakeAgentRuntimeDeps = struct {
     recovery_record_save_failures: usize = 0,
     /// The turn has pieces on disk, so a save between sends lands.
     recovery_turn_written: bool = true,
+    /// Wires `append_turn_piece` as a session log that keeps the turn open
+    /// until its end (`session_log_turns`), counting the pieces it takes.
+    enable_session_log: bool = false,
+    session_log_pieces: usize = 0,
     /// How many times the turn was marked as yielded (`mark_turn_yielded`).
     turn_yielded_marks: usize = 0,
     /// The host marks a yielded turn; false is a host that saves no session.
@@ -922,6 +926,8 @@ pub const FakeAgentRuntimeDeps = struct {
             .continue_selection = if (self.continue_model != null) continueSelection else null,
             .ask_daily_limit = askDailyLimit,
             .save_recovery_record = if (self.enable_recovery_record) saveRecoveryRecord else null,
+            .append_turn_piece = if (self.enable_session_log) appendSessionLogPiece else null,
+            .session_log_turns = self.enable_session_log,
             .mark_turn_yielded = if (self.enable_turn_yield_marks) markTurnYielded else null,
             .hold_for_restart = if (self.restart_hold_end != null) holdForRestart else null,
             .available_model_capabilities = availableModelCapabilities,
@@ -1130,6 +1136,11 @@ pub const FakeAgentRuntimeDeps = struct {
             .handoff => .handoff,
             .interrupt => .interrupt,
         };
+    }
+
+    fn appendSessionLogPiece(raw: *anyopaque, _: runtime_deps.TurnProgress) !void {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        self.session_log_pieces += 1;
     }
 
     fn saveRecoveryRecord(raw: *anyopaque, write: types.RecoveryRecordWrite) !bool {

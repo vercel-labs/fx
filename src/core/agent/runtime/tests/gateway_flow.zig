@@ -10233,7 +10233,7 @@ fn expectOneFailedTurn(hooks: *const FakeAgentRuntimeDeps) !void {
 test "processQueuedPrompt saves the turn as failed when the account must change" {
     var hooks = FakeAgentRuntimeDeps.init(std.testing.allocator);
     defer hooks.deinit();
-    hooks.enable_recovery_checkpoint = true;
+    hooks.enable_session_log = true;
 
     try std.testing.expectEqual(@as(usize, 1), try runAccountChangeFailure(&hooks, .root));
     try expectOneFailedTurn(&hooks);
@@ -10243,7 +10243,7 @@ test "processQueuedPrompt saves the turn as failed when the account must change"
 test "processQueuedPrompt saves the turn a retry left open as failed when the account must change" {
     var hooks = FakeAgentRuntimeDeps.init(std.testing.allocator);
     defer hooks.deinit();
-    hooks.enable_recovery_checkpoint = true;
+    hooks.enable_session_log = true;
 
     try std.testing.expectEqual(@as(usize, 2), try runAccountChangeCompletions(&hooks, .root, &.{
         .{ .status = .service_unavailable },
@@ -10254,12 +10254,13 @@ test "processQueuedPrompt saves the turn a retry left open as failed when the ac
     try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
 }
 
-/// Runs one prompt on a host that saves the turn as it goes, as the TUI,
-/// fx ask, and ACP do, and that can ask the user when `can_ask` is set.
+/// Runs one prompt on a host whose session log takes the turn as it goes,
+/// as the TUI, fx ask, and ACP do, and that can ask the user when
+/// `can_ask` is set.
 fn runSavedTurnFailure(hooks: *FakeAgentRuntimeDeps, completions: []const FakeCompletion, can_ask: bool) !void {
     var gateway = FakeGateway.init(hooks.alloc, completions);
     defer gateway.deinit();
-    hooks.enable_recovery_checkpoint = true;
+    hooks.enable_session_log = true;
     var fixture = PromptFixture{};
     var continue_flag: std.atomic.Value(bool) = .init(false);
     var config = fixture.config();
@@ -10350,6 +10351,23 @@ test "processQueuedPrompt keeps the turn open when the window closes during a wa
     }, true);
     // The close saved a clean record, so the next launch resumes the turn
     // (`tests/tla/recovery/Resume.tla` Close).
+    try std.testing.expectEqual(@as(usize, 0), hooks.history_turns.items.len);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+}
+
+test "processQueuedPrompt leaves a failed turn to a store that ends it itself" {
+    var hooks = FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer hooks.deinit();
+    const completions = [_]FakeCompletion{.{ .status = .bad_request, .err_body = "bad request" }};
+    var gateway = FakeGateway.init(hooks.alloc, &completions);
+    defer gateway.deinit();
+    // The libfx journal takes the turn only as its recovery checkpoint and
+    // ends a failed one without a history entry (`turn_progress_cleared`).
+    hooks.enable_recovery_checkpoint = true;
+    var fixture = PromptFixture{};
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+    try std.testing.expect(hooks.recovery_checkpoint_calls > 0);
     try std.testing.expectEqual(@as(usize, 0), hooks.history_turns.items.len);
     try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
 }

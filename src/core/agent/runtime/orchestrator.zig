@@ -4943,7 +4943,7 @@ fn persistRecoveryCheckpointWithAction(
     // Every completed piece reaches the session before the next request.
     if (deps.append_turn_piece) |append| {
         try append(deps.ctx, .{ .user = user, .execution = projected, .saved_execution = finalization.savedExecution(execution), .recovery_record = record });
-        finalization.turn_saved = true;
+        if (deps.session_log_turns) finalization.turn_saved = true;
     }
     const effect = deps.recovery_checkpoint orelse return;
     try effect.set(deps.ctx, .{
@@ -4974,7 +4974,6 @@ fn persistRecoveryCheckpointWithAction(
         .consumed_provider_attempts = consumed_attempts,
         .outstanding_reservation = outstanding_reservation,
     });
-    finalization.turn_saved = true;
     debug_trace.eventf(
         "agent",
         "recovery_checkpoint_set",
@@ -5154,7 +5153,6 @@ const CompactionSource = struct {
             .consumed_provider_attempts = self.consumed_attempts,
             .outstanding_reservation = false,
         });
-        self.finalization.turn_saved = true;
         compactor.traceEvent(self.trace_ctx, .source_checkpointed, "tool_steps={d} source_messages={d}", .{ execution.tool_steps.len, self.current_turn_messages.len });
     }
 };
