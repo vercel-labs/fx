@@ -123,6 +123,7 @@ const subagent_reports = @import("core/subagent/reports.zig");
 const agent_frame = @import("core/shared/agent_frame.zig");
 const subagent_tool_host = @import("core/subagent/tool_host.zig");
 const types = @import("core/shared/types.zig");
+const text_utils = @import("core/shared/text_utils.zig");
 const image_attachments = @import("core/images/image_attachments.zig");
 const clipboard_read_mod = @import("core/images/clipboard_read.zig");
 const permissions = @import("core/permissions/permissions.zig");
@@ -8775,6 +8776,118 @@ test "an idle agent's waiting row counts a subagent until its finished turn is a
     defer app.approval_lender = null;
     try std.testing.expectEqualStrings("needs approval", try menuRowState(runtime.menuProjection(&app), "asking"));
     try std.testing.expectEqual(@as(usize, 1), waitCountOwnedByMain(&app, &children));
+}
+
+/// The screen's rows as the shell last drew them, one line each. The activity
+/// row's bullet blinks with the clock, so it reads as `*`, and the thinking
+/// row's clock is left out.
+fn screenRowsForTest(alloc: std.mem.Allocator, app: *App) ![]u8 {
+    const grid = app.shell.shadow_vt.?;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var row_text: std.ArrayList(u8) = .empty;
+    defer row_text.deinit(alloc);
+    for (1..grid.rows + 1) |row| {
+        row_text.clearRetainingCapacity();
+        try grid.rowTextTrimmed(@intCast(row), &row_text);
+        if (std.mem.startsWith(u8, row_text.items, "  waiting on ")) row_text.items[0] = '*';
+        if (std.mem.startsWith(u8, row_text.items, "• waiting on ")) try row_text.replaceRange(alloc, 0, "•".len, "*");
+        if (std.mem.startsWith(u8, row_text.items, "  Thinking")) row_text.items[0] = '*';
+        if (std.mem.startsWith(u8, row_text.items, "• Thinking")) try row_text.replaceRange(alloc, 0, "•".len, "*");
+        if (std.mem.startsWith(u8, row_text.items, "* Thinking")) row_text.shrinkRetainingCapacity("* Thinking".len);
+        try out.appendSlice(alloc, row_text.items);
+        try out.append(alloc, '\n');
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+fn flushFrameForTest(app: *App) !void {
+    app.shell.render_requests.request(.footer);
+    app.shell.render_requests.consecutive_input_pending_aborts = @import("ui/render_request.zig").max_consecutive_input_pending_aborts;
+    try app.flushRequestedFrame();
+}
+
+test "main's waiting row holds its place until the turn a subagent's message starts shows" {
+    const alloc = std.testing.allocator;
+    const gpa = std.heap.c_allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    const rows = 14;
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = .{
+        .cols = 80,
+        .rows = rows,
+        .content_bottom = rows - 4,
+        .divider_top_row = rows - 3,
+        .input_row = rows - 2,
+        .divider_bottom_row = rows - 1,
+        .hint_row = rows,
+    } } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer app.main_agent.worker.deinit(gpa);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.instances.agents_menu.deinit(alloc);
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    _ = try app.shell.appendRawTranscriptEntryClassified(alloc, text_utils.repeat("previous answer\n", 12), .unknown_raw);
+    _ = try app.shell.appendRawTranscriptEntryClassified(alloc, "  6m 25s (↑14 ↓30k)", .turn_summary);
+
+    // Astra is main's own subagent and still works.
+    const astra = try addTestChildAgent(&app, "astra");
+    defer astra.agent.session.agent.history.deinit(alloc);
+    var owner_host: subagent_tool_host.Runtime = undefined;
+    app.main_agent.session_persistence.subagent_host = &owner_host;
+    astra.parent_host = &owner_host;
+    defer {
+        app.main_agent.session_persistence.subagent_host = null;
+        astra.parent_host = null;
+    }
+    astra.agent.worker.worker_processing = true;
+    defer astra.agent.worker.worker_processing = false;
+
+    app.shell.render_requests.request(.first_frame);
+    try flushFrameForTest(&app);
+    const idle = try screenRowsForTest(alloc, &app);
+    defer alloc.free(idle);
+    const footer = "run /login · ask                                     1 subagent working · main ↓\n";
+    const summary_to_wait =
+        "previous answer\n" ++
+        "previous answer\n" ++
+        "\n" ++
+        "  6m 25s (↑14 ↓30k)\n" ++
+        "\n" ++
+        "* waiting on 1 subagent · ↓ to view\n";
+    try std.testing.expectEqualStrings(
+        text_utils.repeat("previous answer\n", 4) ++ summary_to_wait ++ "\n" ++ "┃\n" ++ "\n" ++ footer,
+        idle,
+    );
+
+    // Astra's message reaches main's worker, which starts a turn before the
+    // loop applies its start. The waiting row keeps its place meanwhile.
+    app.main_agent.worker.worker_processing = true;
+    defer app.main_agent.worker.worker_processing = false;
+    try flushFrameForTest(&app);
+    const taken = try screenRowsForTest(alloc, &app);
+    defer alloc.free(taken);
+    try std.testing.expectEqualStrings(idle, taken);
+
+    // The loop applies the start: the message's row joins the transcript and
+    // the turn's own row takes the waiting row's place, so the composer and
+    // the footer stay where they were.
+    const message = try subagent_reports.messageText(alloc, "astra", "astra", "Astra has a note.", 4096, null, &.{});
+    defer alloc.free(message);
+    try app.main_agent.worker.pushEvent(gpa, .{
+        .begin_prompt = try types.dupeUserTurn(gpa, .{ .text = message, .images = &.{}, .author = .child }),
+    });
+    try App.tickAgentInContext({}, &app, &app.main_agent);
+    try flushFrameForTest(&app);
+    const started = try screenRowsForTest(alloc, &app);
+    defer alloc.free(started);
+    try std.testing.expectEqualStrings(
+        text_utils.repeat("previous answer\n", 4) ++ "\n" ++ "  6m 25s (↑14 ↓30k)\n" ++ "\n" ++ "● Message from astra\n" ++ "\n" ++ "* Thinking\n" ++ "\n" ++ "┃\n" ++ "\n" ++ footer,
+        started,
+    );
 }
 
 test "a working subagent's row shows how long its turn has run, with no call open" {
