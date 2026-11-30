@@ -1114,7 +1114,8 @@ pub const Reader = struct {
     }
 
     /// A confirmed busy notice ends when the open listing ends, and it settles
-    /// as `.busy` before the listing's own outcome (RULES R3.8).
+    /// as `.busy`. The listing's own outcome then takes the slot, so it shows
+    /// first and the busy notice follows (`finishPasteEvent`, RULES R3.8).
     fn settleConfirmedBusy(self: *Reader, alloc: Allocator) void {
         const confirmed = self.busy_listing == .confirmed;
         self.busy_listing = .none;
