@@ -47,11 +47,16 @@ export function savedText(home: string, id: string): string {
 
 export type LogLine = { seq: number; kind: string; role?: string; type?: string; reason?: string; key?: string };
 
+/// Parse every complete newline-terminated JSONL line so live pollers ignore
+/// a trailing partial write while fx is still appending.
+export function parseCompleteJsonlLines<T = LogLine>(text: string): T[] {
+  return text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+}
+
 /// Every complete line of a session's log. A line fx is still appending is
 /// left out, so a test may read the log while fx runs.
 function readLog(home: string, id: string): LogLine[] {
-  const text = readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8");
-  return text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  return parseCompleteJsonlLines<LogLine>(readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8"));
 }
 
 /// Every line of a session's log. A streamed turn always matches its

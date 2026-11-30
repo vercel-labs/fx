@@ -343,6 +343,21 @@ def checkout_fetches_full_history(workflow: str) -> bool:
     return re.search(r"^          fetch-depth: 0(?:[ \t]+(?:#.*)?)?$", workflow, re.MULTILINE) is not None
 
 
+# The step gates the workflow tests check: the cache save on a push, the
+# base measurement, and the comparison.
+GATE_LINES = (
+    "if: github.event_name == 'push'",
+    "if: steps.base-cache.outputs.cache-hit == 'true' || steps.base-build.outputs.built == 'true'",
+    "if: steps.base.outcome == 'success'",
+)
+
+
+def has_line(text: str, line: str) -> bool:
+    """Whether `line` is a whole YAML line of `text`, maybe with a comment
+    after it; a commented-out line does not count."""
+    return re.search(rf"(?m)^[ \t]*{re.escape(line)}(?:[ \t]+(?:#.*)?)?$", text) is not None
+
+
 def reads_contents(workflow: str) -> bool:
     """The workflow token gets read access to the repository contents."""
     return re.search(r"^permissions:\n  contents: read(?:[ \t]+(?:#.*)?)?$", workflow, re.MULTILINE) is not None
@@ -388,7 +403,7 @@ class BinarySizeWorkflowTests(unittest.TestCase):
             keys,
         )
         save = self.workflow.index("uses: actions/cache/save@v4")
-        self.assertIn("if: github.event_name == 'push'", self.workflow[save - 200 : save])
+        self.assertTrue(has_line(self.workflow[save - 200 : save], "if: github.event_name == 'push'"))
 
     def test_main_saves_from_the_path_pull_requests_restore(self) -> None:
         # actions/cache folds the path list into the cache version, so a save
@@ -411,11 +426,19 @@ class BinarySizeWorkflowTests(unittest.TestCase):
     def test_a_base_that_does_not_build_warns_and_skips_the_comparison(self) -> None:
         self.assertIn("::warning title=Base commit does not build::", self.workflow)
         self.assertIn('echo "built=false" >> "$GITHUB_OUTPUT"', self.workflow)
-        self.assertIn(
-            "if: steps.base-cache.outputs.cache-hit == 'true' || steps.base-build.outputs.built == 'true'",
-            self.workflow,
-        )
-        self.assertIn("if: steps.base.outcome == 'success'", self.workflow)
+        for gate in GATE_LINES[1:]:
+            self.assertTrue(has_line(self.workflow, gate), gate)
+
+    def test_a_commented_out_step_gate_is_not_a_gate(self) -> None:
+        save = self.workflow.index("uses: actions/cache/save@v4")
+        push_gate = self.workflow.rindex(GATE_LINES[0], 0, save)
+        broken = self.workflow[:push_gate] + "# " + self.workflow[push_gate:]
+        self.assertFalse(has_line(broken[save - 200 : save + 2], GATE_LINES[0]))
+        for gate in GATE_LINES[1:]:
+            with self.subTest(gate):
+                broken = re.sub(rf"(?m)^([ \t]+){re.escape(gate)}$", lambda m: f"{m.group(1)}# {gate}", self.workflow, count=1)
+                self.assertNotEqual(self.workflow, broken)
+                self.assertFalse(has_line(broken, gate))
 
     def test_the_full_history_check_sees_a_commented_out_depth(self) -> None:
         self.assertFalse(checkout_fetches_full_history(self.workflow.replace("fetch-depth: 0", "# fetch-depth: 0")))

@@ -53,9 +53,10 @@ jobs:
             base="$(git merge-base origin/main HEAD)"
             scripts/detect-macos-need.sh "$base" HEAD
           else
-            # A pull request's merge commit, like a merge queue commit, has the
-            # base branch as its first parent.
-            scripts/detect-macos-need.sh HEAD^1 HEAD
+            # The merge commit's first parent on a pull request, the queue's
+            # base on a merge queue run.
+            base="$(scripts/ci-diff-base.sh)"
+            scripts/detect-macos-need.sh "$base" HEAD
           fi
 
   unit:
