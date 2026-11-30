@@ -174,7 +174,9 @@ test "app_mods_runtime drops notices pushed after stop and waits for running job
 
         fn run(ctx: *@This()) void {
             ctx.started.store(true, .release);
+            const deadline = io_mod.milliTimestamp() + 5_000;
             while (!ctx.state.closing.load(.acquire)) {
+                if (io_mod.milliTimestamp() >= deadline) return;
                 // Test poll: an interrupted sleep only checks `closing` sooner.
                 io_mod.getIo().sleep(.fromMilliseconds(5), .awake) catch {};
             }
@@ -186,7 +188,12 @@ test "app_mods_runtime drops notices pushed after stop and waits for running job
     var state: State = .{};
     var task_ctx: TaskCtx = .{ .state = &state };
     try state.jobs.concurrent(io_mod.getIo(), TaskCtx.run, .{&task_ctx});
+    const started_deadline = io_mod.milliTimestamp() + 5_000;
     while (!task_ctx.started.load(.acquire)) {
+        if (io_mod.milliTimestamp() >= started_deadline) {
+            state.stop();
+            return error.TestWorkerDidNotStart;
+        }
         // Test poll: an interrupted sleep only checks `started` sooner.
         io_mod.getIo().sleep(.fromMilliseconds(2), .awake) catch {};
     }

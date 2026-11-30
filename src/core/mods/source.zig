@@ -98,12 +98,13 @@ fn splitRef(arg: []const u8) Split {
 }
 
 fn splitAfterPathStart(arg: []const u8, path_start: usize) Split {
-    var pos = path_start;
-    while (std.mem.findScalarPos(u8, arg, pos, '@')) |at| {
-        if (at > path_start and arg[at - 1] != '/' and arg[at - 1] != ':') {
+    var end = arg.len;
+    while (std.mem.findScalarLast(u8, arg[0..end], '@')) |at| {
+        if (at <= path_start) break;
+        if (arg[at - 1] != '/' and arg[at - 1] != ':') {
             return .{ .url = arg[0..at], .ref = arg[at + 1 ..] };
         }
-        pos = at + 1;
+        end = at;
     }
     return .{ .url = arg, .ref = null };
 }
@@ -503,6 +504,7 @@ test "parse splits git refs that contain slashes" {
     try expectGit("https://example.com/@org/glm@release/v1", "https://example.com/@org/glm", "release/v1");
     try expectGit("https://example.com/@org/glm", "https://example.com/@org/glm", null);
     try expectGit("git@host:org/repo@feat/x", "git@host:org/repo", "feat/x");
+    try expectGit("https://example.com/a@b/repo.git@feat/x", "https://example.com/a@b/repo.git", "feat/x");
 
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -535,7 +537,7 @@ test "parse refuses bad refs, control bytes, spaces and long arguments" {
     try std.testing.expectEqual(Problem.bad_ref, parse("https://example.com/org/glm@").invalid);
     try std.testing.expectEqual(Problem.bad_ref, parse("https://example.com/org/glm@-x").invalid);
     try std.testing.expectEqual(Problem.bad_ref, parse("https://example.com/org/glm@a..b").invalid);
-    try std.testing.expectEqual(Problem.bad_ref, parse("git@host:org/repo@v1@v2").invalid);
+    try expectGit("git@host:org/repo@v1@v2", "git@host:org/repo@v1", "v2");
     try std.testing.expectEqual(Problem.bad_characters, parse("https://example.com/org/glm@v1 x").invalid);
     try std.testing.expectEqual(Problem.bad_characters, parse("https://example.com/org/glm\n").invalid);
     try std.testing.expectEqual(Problem.bad_characters, parse("./glm\x1b[31m").invalid);
