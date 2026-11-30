@@ -13061,6 +13061,33 @@ test "steering delivered after a saved call at the same step goes after it, so t
     try testing.expectEqual(@as(usize, 1), saved[1].after_steering_count);
 }
 
+test "a model call record keeps its request estimate through the session log" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const identity: [32]u8 = @splat(7);
+    const record: types.ModelCallRecord = .{
+        .at_ms = 1,
+        .provider = "gateway",
+        .model = "m",
+        .input_tokens = 12,
+        .request_estimate = .{ .serialized_bytes = 4000, .text_tokens = 900, .estimated_input_tokens = 950, .image_identity = identity },
+    };
+    var out: std.Io.Writer.Allocating = .init(a);
+    try std.json.Stringify.value(record, .{}, &out.writer);
+    const decoded = decodeModelCall(a, out.written()) orelse return error.TestUnexpectedResult;
+    const estimate = decoded.request_estimate orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 4000), estimate.serialized_bytes);
+    try testing.expectEqual(@as(u64, 900), estimate.text_tokens);
+    try testing.expectEqual(@as(u64, 950), estimate.estimated_input_tokens);
+    try testing.expectEqual(@as(?[32]u8, identity), estimate.image_identity);
+
+    // A record an older fx wrote has no estimate, and still reads.
+    const older = decodeModelCall(a, "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"input_tokens\":12}") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(?types.RequestEstimate, null), older.request_estimate);
+    try testing.expectEqual(@as(?u64, 12), older.input_tokens);
+}
+
 test "replay keeps a model call record a newer fx wrote and leaves out one it can't show" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
