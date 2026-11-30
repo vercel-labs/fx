@@ -53,7 +53,7 @@
   { "file": "tui-file-picker.test.ts", "weight": 63 },
   { "file": "tui-full-detail.test.ts", "weight": 26 },
   { "file": "tui-full-transcript-brutal.test.ts", "weight": 39 },
-  { "file": "tui-gateway-stream-lifecycle.test.ts", "weight": 474 },
+  { "file": "tui-gateway-stream-lifecycle.test.ts", "weight": 485 },
   { "file": "tui-host-instances.test.ts", "weight": 227 },
   { "file": "tui-input-line-delete.test.ts", "weight": 27 },
   { "file": "tui-input-navigation.test.ts", "weight": 78 },
