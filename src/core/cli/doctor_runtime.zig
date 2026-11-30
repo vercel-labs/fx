@@ -721,15 +721,24 @@ fn appendInstallCheck(checks: *std.ArrayList(Check), alloc: Allocator, version: 
         defer alloc.free(candidate);
         if (!pathExists(candidate)) continue;
         const real = io_mod.realpathAlloc(alloc, candidate) catch continue;
-        var known = std.mem.eql(u8, real, self_real);
-        for (seen.items) |item| known = known or std.mem.eql(u8, item, real);
-        if (known) {
-            alloc.free(real);
-            continue;
-        }
-        try seen.append(alloc, real);
-        try appendOtherFxCheck(checks, alloc, candidate);
+        try noteOtherFx(checks, alloc, &seen, self_real, candidate, real);
     }
+}
+
+/// Notes the fx at `candidate`, which resolves to `real`, unless that is the running fx (`self_real`) or one already
+/// noted. Takes `real`: it is freed, or kept in `seen`, which the caller frees.
+fn noteOtherFx(checks: *std.ArrayList(Check), alloc: Allocator, seen: *std.ArrayList([]u8), self_real: []const u8, candidate: []const u8, real: []u8) !void {
+    var known = std.mem.eql(u8, real, self_real);
+    for (seen.items) |item| known = known or std.mem.eql(u8, item, real);
+    if (known) {
+        alloc.free(real);
+        return;
+    }
+    seen.append(alloc, real) catch |err| {
+        alloc.free(real);
+        return err;
+    };
+    try appendOtherFxCheck(checks, alloc, candidate);
 }
 
 fn appendOtherFxCheck(checks: *std.ArrayList(Check), alloc: Allocator, candidate: []const u8) !void {
@@ -769,20 +778,23 @@ fn appendEnvChecks(
 fn appendSkillChecks(checks: *std.ArrayList(Check), alloc: Allocator, workspace_root: []const u8, root_policy: skill_contract.RootPolicy) !void {
     var loaded = try app_runtime_setup.loadSkills(alloc, workspace_root, root_policy);
     defer loaded.deinit(alloc);
-    for (loaded.diagnostics) |diagnostic| {
-        const why: struct { []const u8, []const u8 } = switch (diagnostic.scope) {
-            .root => .{ "could not be read, so some skills may be missing", "fix access to that folder" },
-            .candidate => switch (diagnostic.cause) {
-                .invalid_metadata => .{ "was skipped: its SKILL.md frontmatter is invalid", "use one safe name and a short description in its frontmatter" },
-                .linked_candidate_unavailable => .{ "was skipped: its link does not lead to a readable folder", "repair or remove the link" },
-                .unreadable => .{ "was skipped: SKILL.md cannot be read", "fix the file type or permissions of SKILL.md" },
-                .oversized => .{ "was skipped: its frontmatter is too large", "shorten its name and description" },
-            },
-        };
-        const place = try skillDiagnosticPlace(alloc, diagnostic);
-        defer alloc.free(place);
-        try appendCheckOwnedFix(checks, alloc, "skills", .warn, try alloc.print("{s} {s}", .{ place, why[0] }), try alloc.dupe(u8, why[1]));
-    }
+    for (loaded.diagnostics) |diagnostic| try appendSkillDiagnosticCheck(checks, alloc, diagnostic);
+}
+
+/// The warning for one skill file that discovery skips. Its fix is fixed text, so only the detail is allocated.
+fn appendSkillDiagnosticCheck(checks: *std.ArrayList(Check), alloc: Allocator, diagnostic: skill_runtime.SkillDiagnostic) !void {
+    const why: struct { []const u8, []const u8 } = switch (diagnostic.scope) {
+        .root => .{ "could not be read, so some skills may be missing", "fix access to that folder" },
+        .candidate => switch (diagnostic.cause) {
+            .invalid_metadata => .{ "was skipped: its SKILL.md frontmatter is invalid", "use one safe name and a short description in its frontmatter" },
+            .linked_candidate_unavailable => .{ "was skipped: its link does not lead to a readable folder", "repair or remove the link" },
+            .unreadable => .{ "was skipped: SKILL.md cannot be read", "fix the file type or permissions of SKILL.md" },
+            .oversized => .{ "was skipped: its frontmatter is too large", "shorten its name and description" },
+        },
+    };
+    const place = try skillDiagnosticPlace(alloc, diagnostic);
+    defer alloc.free(place);
+    try appendCheckOwnedStaticFix(checks, alloc, "skills", .warn, try alloc.print("{s} {s}", .{ place, why[0] }), why[1]);
 }
 
 /// The place a skill diagnostic names. A mod's skill names its mod, so the
@@ -1546,6 +1558,56 @@ test "the install check names another fx on PATH, with the fix" {
     try appendInstallCheck(&checks, alloc, "1.2.3", "stable");
     try std.testing.expectEqual(@as(usize, 2), checks.items.len);
     try std.testing.expectEqualStrings("remove the copy you do not use, so one fx is on PATH", checks.items[1].fix.?);
+}
+
+fn checkOtherFxNotes(alloc: Allocator) !void {
+    var checks: std.ArrayList(Check) = .empty;
+    defer releaseChecks(alloc, &checks);
+    var seen: std.ArrayList([]u8) = .empty;
+    defer {
+        for (seen.items) |item| alloc.free(item);
+        seen.deinit(alloc);
+    }
+    // The running fx, two others, and one of those again: only the two others are noted, and every path is freed once.
+    for ([_][]const u8{ "/opt/self/fx", "/opt/a/fx", "/opt/b/fx", "/opt/a/fx" }) |real| {
+        const owned = try alloc.dupe(u8, real);
+        try noteOtherFx(&checks, alloc, &seen, "/opt/self/fx", "/usr/local/bin/fx", owned);
+    }
+    try std.testing.expectEqual(@as(usize, 2), checks.items.len);
+    try std.testing.expectEqual(@as(usize, 2), seen.items.len);
+}
+
+test "the install check that runs out of memory at any allocation leaks none of the paths it resolved" {
+    try std.testing.checkAllAllocationFailures(checks_oom_allocator, checkOtherFxNotes, .{});
+}
+
+fn checkEverySkillDiagnostic(alloc: Allocator) !void {
+    var checks: std.ArrayList(Check) = .empty;
+    defer releaseChecks(alloc, &checks);
+    var count: usize = 0;
+    for ([_]skill_runtime.SkillDiagnosticScope{ .root, .candidate }) |scope| {
+        const causes = [_]skill_runtime.SkillDiagnosticCause{ .{ .invalid_metadata = .missing_name }, .linked_candidate_unavailable, .unreadable, .oversized };
+        for (causes) |cause| {
+            // A mod's skill names its mod, so the place is a second allocation before the detail.
+            const places = [_]struct { []const u8, skill_runtime.SkillSource }{
+                .{ "/h/.fx/skills/bad", .global_fx },
+                .{ "/h/.fx/mods/.store/glm-0123456789abcdef/skills/bad", .mod },
+            };
+            for (places) |place| {
+                try appendSkillDiagnosticCheck(&checks, alloc, .{ .path = place[0], .source = place[1], .scope = scope, .cause = cause });
+                count += 1;
+            }
+        }
+    }
+    try std.testing.expectEqual(count, checks.items.len);
+    try std.testing.expectEqualStrings("fix access to that folder", checks.items[0].fix.?);
+    try std.testing.expectEqualStrings("use one safe name and a short description in its frontmatter", checks.items[8].fix.?);
+    try std.testing.expectEqualStrings("shorten its name and description", checks.items[14].fix.?);
+    try std.testing.expectEqualStrings("mod glm: /h/.fx/mods/.store/glm-0123456789abcdef/skills/bad could not be read, so some skills may be missing", checks.items[1].detail);
+}
+
+test "the skill checks that run out of memory at any allocation leak nothing, whatever the diagnostic" {
+    try std.testing.checkAllAllocationFailures(checks_oom_allocator, checkEverySkillDiagnostic, .{});
 }
 
 fn checkBadEnv(alloc: Allocator, default_steps: usize) !void {
