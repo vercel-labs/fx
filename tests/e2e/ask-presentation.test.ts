@@ -2640,9 +2640,13 @@ describe("slice 4 break-it: results as files", () => {
 
   test("4a: 50 MB output cuts file to first and last 8 MiB with one cut line, bounded preview, and header", async () => {
     const root = createRoot();
+    // Each bash call waits up to 30 s, so the program has three calls, about 90 s, as the elapsed bound below
+    // allows. A wait_more after the program ended answers "Nothing is running." and the script goes on.
+    const calls = ["b50", "b50w", "b50w2"];
     const gateway = startFakeGateway([
       fakeGatewayToolCall("b50", "bash", { command: "yes | head -c 50000000" }),
       fakeGatewayToolCall("b50w", "bash", { command: "wait_more" }),
+      fakeGatewayToolCall("b50w2", "bash", { command: "wait_more" }),
       fakeGatewayFinalText("Large done.\n"),
     ]);
     gateways.push(gateway);
@@ -2656,11 +2660,20 @@ describe("slice 4 break-it: results as files", () => {
     const elapsedMs = Date.now() - startedAt;
 
     expect(result.code).toBe(0);
+    // The program's result is in the first call that does not report it still running. This runs before the
+    // elapsed check, since three 30 s calls of a program that never ended always pass 90 s.
+    let finalOut: string | undefined;
+    for (const [index, callId] of calls.entries()) {
+      const out = bashResultText(gateway.requests[index + 1]!.body, callId);
+      if (!out.includes("still running")) {
+        finalOut = out;
+        break;
+      }
+    }
+    if (finalOut === undefined) {
+      throw new Error(`yes | head -c 50000000 was still running after all ${calls.length} bash calls (${calls.join(", ")}) of up to 30 s each`);
+    }
     expect(elapsedMs).toBeLessThan(90_000);
-    const firstOut = bashResultText(gateway.requests[1]!.body, "b50");
-    const finalOut = firstOut.includes("still running")
-      ? bashResultText(gateway.requests[2]!.body, "b50w")
-      : firstOut;
     const header = finalOut.split("\n")[0]!;
     expect(header).toBe("[exit 0, 25000000 lines, 47 MB, $FX_OUT/1.txt, the file keeps the first and last 8 MiB]");
     expect(finalOut.length).toBeLessThan(2500);
@@ -4527,3 +4540,451 @@ describe("slice 6 break-it", () => {
 });
 
 
+
+describe("slice 9: fx tool tty", () => {
+  const BASH_SETTING = ["--config", "experimental.bash_tool=true"];
+  const FX = JSON.stringify(FX_BIN);
+  const TTY_TIMEOUT = 60_000;
+
+  // The terminal ID a start printed on its first line, read from its tool result.
+  function ttyIdFrom(body: string, callId: string): string {
+    const id = /shell-[A-Za-z0-9_-]+/.exec(toolResultText(body, callId))?.[0];
+    if (!id) throw new Error(`no terminal ID in the ${callId} result`);
+    return id;
+  }
+
+  function bodyWith(gateway: { requests: Array<{ body: string }> }, marker: string): string {
+    const request = gateway.requests.find((item) => item.body.includes(marker));
+    if (!request) throw new Error(`no request carries ${marker}`);
+    return request.body;
+  }
+
+  test("start, send, and stop drive one program across three bash calls", async () => {
+    const root = createRoot();
+    const gateway = startDynamicFakeGateway((body) => {
+      if (body.includes('"name":"permission_decision"')) return fakeGatewayPermissionDecision("clear");
+      if (body.includes('"toolCallId":"b_stop"')) return fakeGatewayFinalText("Stopped.\n");
+      if (body.includes('"toolCallId":"b_send"')) {
+        return fakeGatewayToolCall("b_stop", "bash", { command: `${FX} tool tty stop ${ttyIdFrom(body, "b_start")}; echo "exit=$?"` });
+      }
+      if (body.includes('"toolCallId":"b_start"')) {
+        return fakeGatewayToolCall("b_send", "bash", { command: `${FX} tool tty send ${ttyIdFrom(body, "b_start")} $'hi\\n'; echo "exit=$?"` });
+      }
+      return fakeGatewayToolCall("b_start", "bash", { command: `${FX} tool tty start 'read x; echo got:$x; read y'; echo "exit=$?"` });
+    });
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--json", "--auto", ...BASH_SETTING, "Drive the program."], {
+      cwd: root.workspace,
+      env: gatewayEnv(root.home, gateway),
+      timeoutMs: TTY_TIMEOUT,
+    });
+
+    expect(result.code).toBe(0);
+    const started = toolResultText(bodyWith(gateway, '"toolCallId":"b_send"'), "b_start");
+    expect(started).toContain("shell-");
+    expect(started).toContain("exit=0");
+    const sent = toolResultText(bodyWith(gateway, '"toolCallId":"b_stop"'), "b_send");
+    expect(sent).toContain("got:hi");
+    expect(sent).toContain("exit=0");
+    const stopped = toolResultText(bodyWith(gateway, '"toolCallId":"b_stop"'), "b_stop");
+    expect(stopped).toContain("stopped shell-");
+    expect(stopped).toContain("exit=0");
+  }, TTY_TIMEOUT);
+
+  test("the auto-mode review of a send carries the session's launch command, ID, and screen", async () => {
+    const root = createRoot();
+    const gateway = startDynamicFakeGateway((body) => {
+      if (body.includes('"name":"permission_decision"')) return fakeGatewayPermissionDecision("clear");
+      if (body.includes('"toolCallId":"b_send"')) return fakeGatewayFinalText("Sent.\n");
+      if (body.includes('"toolCallId":"b_start"')) {
+        return fakeGatewayToolCall("b_send", "bash", { command: `${FX} tool tty send ${ttyIdFrom(body, "b_start")} $'hi\\n'; echo "exit=$?"` });
+      }
+      return fakeGatewayToolCall("b_start", "bash", { command: `${FX} tool tty start 'printf PROMPT-ZQ-; read x; echo got:$x; read y'; echo "exit=$?"` });
+    });
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--json", "--auto", ...BASH_SETTING, "Send a line."], {
+      cwd: root.workspace,
+      env: gatewayEnv(root.home, gateway),
+      timeoutMs: TTY_TIMEOUT,
+    });
+
+    expect(result.code).toBe(0);
+    const id = ttyIdFrom(bodyWith(gateway, '"toolCallId":"b_send"'), "b_start");
+    const sendReview = gateway.classifierRequests.find(
+      (item) => item.body.includes('"name":"permission_decision"') && item.body.includes("action: shell_input"),
+    );
+    expect(sendReview).toBeDefined();
+    expect(sendReview!.body).toContain(`receiver_session_id: ${id}`);
+    expect(sendReview!.body).toContain("receiver_launch_command: printf PROMPT-ZQ-; read x; echo got:$x; read y");
+    expect(sendReview!.body).toContain("receiver_screen_untrusted: ");
+    expect(sendReview!.body).toContain("PROMPT-ZQ-");
+  }, TTY_TIMEOUT);
+
+  test("a send to a terminal whose program ended exits 6 with the next step", async () => {
+    const root = createRoot();
+    const gateway = startDynamicFakeGateway((body) => {
+      if (body.includes('"toolCallId":"b_again"')) return fakeGatewayFinalText("Refused.\n");
+      if (body.includes('"toolCallId":"b_send"')) {
+        return fakeGatewayToolCall("b_again", "bash", { command: `${FX} tool tty send ${ttyIdFrom(body, "b_start")} $'x\\n'; echo "exit=$?"` });
+      }
+      if (body.includes('"toolCallId":"b_start"')) {
+        return fakeGatewayToolCall("b_send", "bash", { command: `${FX} tool tty send ${ttyIdFrom(body, "b_start")} $'hi\\n'; echo "exit=$?"` });
+      }
+      return fakeGatewayToolCall("b_start", "bash", { command: `${FX} tool tty start 'read x'; echo "exit=$?"` });
+    });
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--json", "--auto", ...BASH_SETTING, "Send twice."], {
+      cwd: root.workspace,
+      env: gatewayEnv(root.home, gateway),
+      timeoutMs: TTY_TIMEOUT,
+    });
+
+    expect(result.code).toBe(0);
+    const again = toolResultText(bodyWith(gateway, '"toolCallId":"b_again"'), "b_again");
+    expect(again).toContain("exit=6");
+    expect(again).toContain("no running terminal session");
+    expect(again).toContain("fx tool tty start");
+  }, TTY_TIMEOUT);
+
+  test("fx ask --no-save refuses tty start with exit 6 and the next step", async () => {
+    const root = createRoot();
+    const gateway = startDynamicFakeGateway((body) => {
+      if (body.includes('"name":"permission_decision"')) return fakeGatewayPermissionDecision("clear");
+      if (body.includes('"toolCallId":"b_start"')) return fakeGatewayFinalText("Refused.\n");
+      return fakeGatewayToolCall("b_start", "bash", { command: `${FX} tool tty start 'read x'; echo "exit=$?"` });
+    });
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--json", "--no-save", "--auto", ...BASH_SETTING, "Start a terminal."], {
+      cwd: root.workspace,
+      env: gatewayEnv(root.home, gateway),
+      timeoutMs: TTY_TIMEOUT,
+    });
+
+    expect(result.code).toBe(0);
+    const out = toolResultText(bodyWith(gateway, '"toolCallId":"b_start"'), "b_start");
+    expect(out).toContain("exit=6");
+    expect(out).toContain("no saved session");
+    expect(out).toContain("one bash call");
+  }, TTY_TIMEOUT);
+
+  test("tty -s and a bare tty still run the real tty utility", async () => {
+    const root = createRoot();
+    const gateway = startDynamicFakeGateway((body) => {
+      if (body.includes('"name":"permission_decision"')) return fakeGatewayPermissionDecision("clear");
+      if (body.includes('"toolCallId":"b_tty"')) return fakeGatewayFinalText("Checked.\n");
+      return fakeGatewayToolCall("b_tty", "bash", { command: `tty -s </dev/null; echo "s=$?"; tty </dev/null; echo "bare=$?"` });
+    });
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--json", "--yolo", ...BASH_SETTING, "Check tty."], {
+      cwd: root.workspace,
+      env: gatewayEnv(root.home, gateway),
+      timeoutMs: TTY_TIMEOUT,
+    });
+
+    expect(result.code).toBe(0);
+    const out = toolResultText(bodyWith(gateway, '"toolCallId":"b_tty"'), "b_tty");
+    expect(out).toContain("s=1");
+    expect(out).toContain("not a tty");
+    expect(out).toContain("bare=1");
+  }, TTY_TIMEOUT);
+
+  test("a subagent child starts a terminal and sends to it in its own bash calls", async () => {
+    const root = createRoot();
+    mkdirSync(join(root.home, ".fx", "agents", "helper"), { recursive: true });
+    writeFileSync(join(root.home, ".fx", "agents", "helper", "profile.json"), JSON.stringify({ description: "Helper agent" }));
+    mkdirSync(join(root.home, ".fx"), { recursive: true });
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission: { bash: "allow" } }));
+    let step = 0;
+    const gateway = startDynamicFakeGateway((body) => {
+      if (body.includes('"name":"permission_decision"')) return fakeGatewayPermissionDecision("clear");
+      if (!body.includes('"name":"subagent"')) {
+        if (body.includes('"toolCallId":"child_send"')) return fakeGatewayFinalText("CHILD_DONE");
+        if (body.includes('"toolCallId":"child_start"')) {
+          return fakeGatewayToolCall("child_send", "bash", { command: `${FX} tool tty send ${ttyIdFrom(body, "child_start")} $'hi\\n'; echo "exit=$?"` });
+        }
+        return fakeGatewayToolCall("child_start", "bash", { command: `${FX} tool tty start 'read x; echo got:$x; read y'; echo "exit=$?"` });
+      }
+      step += 1;
+      if (step === 1) return fakeGatewayToolCall("spawn", "subagent", { action: "message", agent: "helper", message: "run bash" });
+      if (step === 2) return fakeGatewayToolCall("wait_sub", "subagent", { action: "wait" });
+      return fakeGatewayFinalText("Subagent done.\n");
+    });
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--json", "--auto", ...BASH_SETTING, "Have the helper drive a terminal."], {
+      cwd: root.workspace,
+      env: gatewayEnv(root.home, gateway),
+      timeoutMs: TTY_TIMEOUT,
+    });
+
+    expect(result.code).toBe(0);
+    const sent = toolResultText(bodyWith(gateway, '"toolCallId":"child_send"'), "child_send");
+    expect(sent).toContain("got:hi");
+    expect(sent).toContain("exit=0");
+  }, TTY_TIMEOUT);
+  test("a start whose program exits at once prints its ID and last output, and the notice names code 3", async () => {
+    const root = createRoot();
+    const gateway = startDynamicFakeGateway((body) => {
+      if (body.includes('"toolCallId":"b_exit"')) return fakeGatewayFinalText("Exited.\n");
+      return fakeGatewayToolCall("b_exit", "bash", { command: `${FX} tool tty start 'echo hi; exit 3'; echo "exit=$?"` });
+    });
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--json", "--auto", ...BASH_SETTING, "Start a short program."], {
+      cwd: root.workspace,
+      env: gatewayEnv(root.home, gateway),
+      timeoutMs: TTY_TIMEOUT,
+    });
+
+    expect(result.code).toBe(0);
+    const out = toolResultText(bodyWith(gateway, '"toolCallId":"b_exit"'), "b_exit");
+    expect(out).toContain("shell-");
+    expect(out).toContain("hi");
+    expect(out).toContain("exited with code 3");
+    expect(out).toContain("exit=0");
+  }, TTY_TIMEOUT);
+
+  test("tty send with empty keys returns the screen with no review, and writes no input", async () => {
+    const root = createRoot();
+    let reviewsBeforeRead = -1;
+    const gateway = startDynamicFakeGateway((body) => {
+      if (body.includes('"toolCallId":"b_read"')) return fakeGatewayFinalText("Read.\n");
+      if (body.includes('"toolCallId":"b_start"')) {
+        reviewsBeforeRead = gateway.classifierRequests.length;
+        return fakeGatewayToolCall("b_read", "bash", { command: `${FX} tool tty send ${ttyIdFrom(body, "b_start")} ""; echo "exit=$?"` });
+      }
+      return fakeGatewayToolCall("b_start", "bash", { command: `${FX} tool tty start 'printf PROMPT-ZQ-; read x; echo got:$x; read y'; echo "exit=$?"` });
+    });
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--json", "--auto", ...BASH_SETTING, "Read the screen."], {
+      cwd: root.workspace,
+      env: gatewayEnv(root.home, gateway),
+      timeoutMs: TTY_TIMEOUT,
+    });
+
+    expect(result.code).toBe(0);
+    const screen = toolResultText(bodyWith(gateway, '"toolCallId":"b_read"'), "b_read");
+    expect(screen).toContain("PROMPT-ZQ-");
+    expect(screen).not.toContain("got:");
+    expect(screen).toContain("exit=0");
+    // Auto mode reviews the bash program itself, so one review falls in this window. The send's
+    // own input review must not: an empty send writes nothing and asks nothing.
+    const during = gateway.classifierRequests.slice(reviewsBeforeRead);
+    expect(during).toHaveLength(1);
+    expect(during[0]!.body).toContain("tool tty send");
+    expect(during.some((item) => item.body.includes("action: shell_input"))).toBe(false);
+  }, TTY_TIMEOUT);
+  test("two sends at once: one exits 0, the other exits 4 with nothing typed, and the next send reaches the program's next read", async () => {
+    const root = createRoot();
+    const gateway = startDynamicFakeGateway((body) => {
+      if (body.includes('"toolCallId":"b_third"')) return fakeGatewayFinalText("Raced.\n");
+      if (body.includes('"toolCallId":"b_race"')) {
+        return fakeGatewayToolCall("b_third", "bash", { command: `${FX} tool tty send ${ttyIdFrom(body, "b_start")} $'c\\n'; echo "exit=$?"` });
+      }
+      if (body.includes('"toolCallId":"b_start"')) {
+        return fakeGatewayToolCall("b_race", "bash", {
+          command: `(${FX} tool tty send ${ttyIdFrom(body, "b_start")} $'a\\n' > race-a.txt 2>&1; echo $? > race-a.code) & (${FX} tool tty send ${ttyIdFrom(body, "b_start")} $'b\\n' > race-b.txt 2>&1; echo $? > race-b.code) & wait; echo "a=$(cat race-a.code) b=$(cat race-b.code)"; cat race-a.txt race-b.txt`,
+        });
+      }
+      return fakeGatewayToolCall("b_start", "bash", { command: `${FX} tool tty start 'read x; echo got:$x; read y; echo y:$y'; echo "exit=$?"` });
+    });
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--json", "--auto", ...BASH_SETTING, "Race two sends."], {
+      cwd: root.workspace,
+      env: gatewayEnv(root.home, gateway),
+      timeoutMs: TTY_TIMEOUT,
+    });
+
+    expect(result.code).toBe(0);
+    const race = toolResultText(bodyWith(gateway, '"toolCallId":"b_third"'), "b_race");
+    const codes = /a=(\d+) b=(\d+)/.exec(race)!;
+    expect([codes[1], codes[2]].sort()).toEqual(["0", "4"]);
+    const busy = codes[1] === "4" ? "a" : "b";
+    expect(race).toContain("another call is waiting on");
+    expect(race).toContain("nothing was typed");
+    const third = toolResultText(bodyWith(gateway, '"toolCallId":"b_third"'), "b_third");
+    expect(third).toContain("exit=0");
+    const winner = busy === "a" ? "b" : "a";
+    // The winner's echo is in the race's own reply; the third send shows only what came after it.
+    expect(race).toContain(`got:${winner}`);
+    expect(race).not.toContain(`got:${busy}`);
+    expect(third).toContain("y:c");
+    expect(third).not.toContain(`got:${busy}`);
+    expect(third).not.toContain(`y:${busy}`);
+  }, TTY_TIMEOUT);
+
+  // A bash function that waits until fx has recorded that terminal $1's program exited. fx writes the
+  // exit to the terminal's record under the same lock that makes every later call see it ended
+  // (`setTerm` in src/core/terminal/native_session.zig), so a send after this finds the program ended.
+  const WAIT_EXITED = `wait_exited() { n=0; until grep -qs '"lifecycle":"exited"' "$HOME"/.fx/terminal/*/terminal/state/record-"$1".json; do n=$((n+1)); if [ "$n" -gt 500 ]; then echo "WAIT_EXITED_TIMEOUT $1"; return 1; fi; sleep 0.02; done; }`;
+  // A terminal program that runs until the bash program creates the file go, then prints its last
+  // line and exits 7: it ends after the start returned and before the next call.
+  const START_ASYNC = `id=$(${FX} tool tty start 'while [ ! -e go ]; do sleep 0.02; done; echo ASYNC_SECRET_42; exit 7' | sed -n 1p); touch go; wait_exited "$id"`;
+
+  function oneBashCall(callId: string, command: string) {
+    return startDynamicFakeGateway((body) => {
+      if (body.includes(`"toolCallId":"${callId}"`)) return fakeGatewayFinalText("Done.\n");
+      return fakeGatewayToolCall(callId, "bash", { command });
+    });
+  }
+
+  test("an empty send to a terminal whose program ended after the last call prints its last output and exit code, and finishes it", async () => {
+    const root = createRoot();
+    const gateway = oneBashCall("b_async", [
+      WAIT_EXITED,
+      START_ASYNC,
+      `${FX} tool tty send "$id" ""; echo "read=$?"`,
+      `${FX} tool tty send "$id" ""; echo "again=$?"`,
+    ].join("\n"));
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--json", "--yolo", ...BASH_SETTING, "Read an ended terminal."], {
+      cwd: root.workspace,
+      env: gatewayEnv(root.home, gateway),
+      timeoutMs: TTY_TIMEOUT,
+    });
+
+    expect(result.code).toBe(0);
+    const out = bashResultText(bodyWith(gateway, '"toolCallId":"b_async"'), "b_async");
+    expect(out).not.toContain("WAIT_EXITED_TIMEOUT");
+    const read = out.slice(0, out.indexOf("read="));
+    expect(read).toContain("ASYNC_SECRET_42");
+    expect(read).toMatch(/shell-[A-Za-z0-9_-]+ exited with code 7/);
+    expect(out).toContain("read=0");
+    // The send finished the session, so the next one is refused.
+    expect(out).toContain("again=6");
+    expect(out.slice(out.indexOf("read="))).toContain("no running terminal session");
+  }, TTY_TIMEOUT);
+
+  test("a stop of a terminal whose program ended after the last call prints its last output and exit code, and finishes it", async () => {
+    const root = createRoot();
+    const gateway = oneBashCall("b_async_stop", [
+      WAIT_EXITED,
+      START_ASYNC,
+      `${FX} tool tty stop "$id"; echo "stop=$?"`,
+      `${FX} tool tty send "$id" ""; echo "again=$?"`,
+    ].join("\n"));
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--json", "--yolo", ...BASH_SETTING, "Stop an ended terminal."], {
+      cwd: root.workspace,
+      env: gatewayEnv(root.home, gateway),
+      timeoutMs: TTY_TIMEOUT,
+    });
+
+    expect(result.code).toBe(0);
+    const out = bashResultText(bodyWith(gateway, '"toolCallId":"b_async_stop"'), "b_async_stop");
+    expect(out).not.toContain("WAIT_EXITED_TIMEOUT");
+    const stopped = out.slice(0, out.indexOf("stop="));
+    expect(stopped).toContain("ASYNC_SECRET_42");
+    expect(stopped).toMatch(/shell-[A-Za-z0-9_-]+ exited with code 7/);
+    expect(out).toContain("stop=0");
+    expect(out).toContain("again=6");
+  }, TTY_TIMEOUT);
+
+  test("in auto mode, a send with keys to a terminal whose program ended types nothing, exits 6 with the next step, and an empty send then finishes it", async () => {
+    const root = createRoot();
+    const gateway = oneBashCall("b_async_keys", [
+      WAIT_EXITED,
+      START_ASYNC,
+      `${FX} tool tty send "$id" $'x\\\\n'; echo "keys=$?"`,
+      `${FX} tool tty send "$id" ""; echo "read=$?"`,
+      `${FX} tool tty send "$id" ""; echo "again=$?"`,
+    ].join("\n"));
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--json", "--auto", ...BASH_SETTING, "Type into an ended terminal."], {
+      cwd: root.workspace,
+      env: gatewayEnv(root.home, gateway),
+      timeoutMs: TTY_TIMEOUT,
+    });
+
+    expect(result.code).toBe(0);
+    const out = bashResultText(bodyWith(gateway, '"toolCallId":"b_async_keys"'), "b_async_keys");
+    expect(out).not.toContain("WAIT_EXITED_TIMEOUT");
+    const id = /shell-[A-Za-z0-9_-]+/.exec(out)![0];
+    const keys = out.slice(0, out.indexOf("keys="));
+    expect(keys).toContain("is no longer running");
+    expect(keys).toContain("Nothing was sent.");
+    expect(keys).toContain(`Run tty send ${id} "" to read its last output and exit code.`);
+    // Nothing was denied: the session ended, so the send is a tool error.
+    expect(out).toContain("keys=6");
+    const read = out.slice(out.indexOf("keys="), out.indexOf("read="));
+    expect(read).toContain("ASYNC_SECRET_42");
+    expect(read).toContain(`${id} exited with code 7`);
+    expect(out).toContain("read=0");
+    expect(out).toContain("again=6");
+  }, TTY_TIMEOUT);
+
+  test("65 terminals whose programs ended after their start, each sent an empty send, free their slots, so a 66th start runs", async () => {
+    const root = createRoot();
+    const command = [
+      WAIT_EXITED,
+      "ok=0",
+      "for i in $(seq 1 65); do",
+      `  id=$(${FX} tool tty start "while [ ! -e go-$i ]; do sleep 0.02; done; exit 0" 2>start-err | sed -n 1p)`,
+      `  if [ -z "$id" ]; then echo "START_FAILED $i $(cat start-err)"; break; fi`,
+      `  touch "go-$i"; wait_exited "$id" || break`,
+      `  if ${FX} tool tty send "$id" "" >/dev/null 2>send-err && grep -q "exited with code 0" send-err; then ok=$((ok+1)); fi`,
+      "done",
+      `echo "SENT_OK=$ok"`,
+      `${FX} tool tty start 'printf SLOT_66_OK; read x'; echo "start66=$?"`,
+    ].join("\n");
+    // The loop can outlast one 30 s bash call, so wait_more follows until the program ends.
+    let waits = 0;
+    let finalOut = "";
+    const gateway = startDynamicFakeGateway((body) => {
+      const last = waits === 0 ? "b_slots" : `b_slots_w${waits}`;
+      if (body.includes(`"toolCallId":"${last}"`)) {
+        const out = bashResultText(body, last);
+        if (out.includes("still running") && waits < 4) {
+          waits += 1;
+          return fakeGatewayToolCall(`b_slots_w${waits}`, "bash", { command: "wait_more" });
+        }
+        finalOut = out;
+        return fakeGatewayFinalText("Slots.\n");
+      }
+      return fakeGatewayToolCall("b_slots", "bash", { command });
+    });
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--json", "--yolo", ...BASH_SETTING, "Use 66 terminals."], {
+      cwd: root.workspace,
+      env: gatewayEnv(root.home, gateway),
+      timeoutMs: 150_000,
+    });
+
+    expect(result.code).toBe(0);
+    expect(finalOut).not.toContain("WAIT_EXITED_TIMEOUT");
+    expect(finalOut).not.toContain("START_FAILED");
+    expect(finalOut).toContain("SENT_OK=65");
+    expect(finalOut).toContain("SLOT_66_OK");
+    expect(finalOut).toContain("start66=0");
+  }, 160_000);
+
+  test("under set -u, a bare tty runs the real tty utility, as command tty does", async () => {
+    const root = createRoot();
+    const gateway = oneBashCall("b_setu", `(set -u; tty </dev/null); echo "fn=$?"; (set -u; command tty </dev/null); echo "real=$?"`);
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--json", "--yolo", ...BASH_SETTING, "Check tty under set -u."], {
+      cwd: root.workspace,
+      env: gatewayEnv(root.home, gateway),
+      timeoutMs: TTY_TIMEOUT,
+    });
+
+    expect(result.code).toBe(0);
+    const out = bashResultText(bodyWith(gateway, '"toolCallId":"b_setu"'), "b_setu");
+    expect(out).not.toContain("unbound variable");
+    const real = /real=(\d+)/.exec(out)![1];
+    expect(out).toContain(`fn=${real}`);
+    expect(out.split("not a tty").length - 1).toBe(2);
+  }, TTY_TIMEOUT);
+});

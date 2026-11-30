@@ -138,9 +138,31 @@ pub const BashToolRequest = union(enum) {
     web_search: WebSearchRequest,
     view: ViewRequest,
     ask: AskRequest,
+    tty_start: TtyStartRequest,
+    tty_send: TtySendRequest,
+    tty_stop: TtyStopRequest,
 };
 
-pub const CallStatus = enum { ok, tool_error, failed };
+/// `fx tool tty start CMD`: the command, and the directory it runs in, resolved by the CLI.
+pub const TtyStartRequest = struct {
+    command: []const u8,
+    cwd: []const u8,
+};
+
+/// `fx tool tty send ID KEYS`: the bytes to type into a running terminal session. Empty keys
+/// send nothing and return the screen.
+pub const TtySendRequest = struct {
+    session_id: []const u8,
+    keys: []const u8,
+};
+
+/// `fx tool tty stop ID`: stop a running terminal session.
+pub const TtyStopRequest = struct {
+    session_id: []const u8,
+};
+
+/// `busy`: the handler decided nothing ran, because its target is held by another call.
+pub const CallStatus = enum { ok, tool_error, failed, busy };
 
 pub const CallOutcome = struct {
     status: CallStatus,

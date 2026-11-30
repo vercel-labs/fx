@@ -228,6 +228,72 @@ pub fn observe(
     };
 }
 
+/// `observe` for a caller that shows a running session's screen, not its
+/// output: a bridged `fx tool tty` start or send. While the session runs, its
+/// output journal is not read, because under a flood each page of that read
+/// waits for the output thread's lock and the read takes seconds. The cursor
+/// still moves past that output, so a later read starts after this screen, and
+/// the stored output leaves it out. A session that has ended is observed in
+/// full. Caller owns the result.
+pub fn observeScreen(
+    ctx: Context,
+    session_id: []const u8,
+    current_state: managed_execution.SnapshotState,
+    previous_cursor: ?managed_execution.TtyCursor,
+) !Observation {
+    if (current_state != .running) return observe(ctx, session_id, current_state, previous_cursor);
+    const seen = try glance(ctx, session_id);
+    if (seen.state != .running) return observe(ctx, session_id, current_state, previous_cursor);
+    const output = try ctx.alloc.alloc(u8, 0);
+    errdefer ctx.alloc.free(output);
+    return .{
+        .state = .running,
+        .output = output,
+        .replay_output = try ctx.alloc.alloc(u8, 0),
+        .next_cursor = .{
+            .segment = seen.output_cursor.segment,
+            .offset = seen.output_cursor.offset,
+        },
+        .output_incomplete = true,
+        .timed_out = seen.timed_out,
+    };
+}
+
+/// Whether the terminal reports session `session_id` as running, read without
+/// its output.
+pub fn isRunning(ctx: Context, session_id: []const u8) !bool {
+    return (try glance(ctx, session_id)).state == .running;
+}
+
+/// A session's state and output cursor, from one inspect.
+const Glance = struct {
+    state: managed_execution.SnapshotState,
+    output_cursor: contracts.RawCursor,
+    timed_out: bool,
+};
+
+fn glance(ctx: Context, session_id: []const u8) !Glance {
+    var authority = try reloadAuthority(ctx, session_id);
+    defer authority.deinit();
+    var inspected = try execute(ctx, .{ .inspect = .{
+        .session_id = session_id,
+        .authority = authority.view(),
+    } });
+    defer inspected.deinit(ctx.alloc);
+    const facts = switch (inspected.view()) {
+        .failure => |failure| return mapTerminalFailure(failure),
+        .success => |success| switch (success) {
+            .inspect => |value| value.session,
+            else => return error.InvalidTerminalResult,
+        },
+    };
+    return .{
+        .state = snapshotState(facts, null),
+        .output_cursor = facts.output_cursor,
+        .timed_out = facts.timed_out,
+    };
+}
+
 pub const SyncOutcome = enum {
     /// The requested terminal is indexed, or this owner has no such terminal.
     indexed,

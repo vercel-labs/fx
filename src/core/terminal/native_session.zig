@@ -35,6 +35,8 @@ const launcher_config_bytes: usize = contracts.max_command_bytes * 6 +
     contracts.max_shell_path_bytes * 2 +
     4096;
 const wait_poll_ns: u64 = 5 * std.time.ns_per_ms;
+const write_deadline_ms: i64 = 10_000;
+const write_poll_ms: i32 = 50;
 const graceful_close_ms: i64 = 800;
 /// Total time terminals get to leave after a hangup when fx exits.
 const exit_grace_ms: i64 = 500;
@@ -675,6 +677,7 @@ const SupportedRegistry = struct {
     /// Set once by `closeAllForExit`, under `mutex`. Later starts are refused
     /// so no terminal can outlive a clean exit of its owning process.
     exiting: bool = false,
+    write_deadline_ms: i64 = write_deadline_ms,
 
     /// Performs no I/O. Records left by earlier processes are reconciled only
     /// when their owner session lists its terminals, never at startup.
@@ -1099,7 +1102,25 @@ const SupportedRegistry = struct {
     ) Allocator.Error!contracts.OwnedResult {
         if (self.find(request.session_id)) |reference| {
             defer self.releaseReference(reference.index, reference.session);
-            return writeAction(reference.session, request, cancelled) catch |err| {
+            var written_bytes: usize = 0;
+            return writeAction(
+                reference.session,
+                request,
+                cancelled,
+                self.write_deadline_ms,
+                &written_bytes,
+            ) catch |err| {
+                if (err == error.WriteTimedOut) {
+                    return contracts.OwnedResult.init(
+                        self.alloc,
+                        .{ .failure = .{
+                            .action = .write,
+                            .code = .write_timed_out,
+                            .session_id = request.session_id,
+                            .accepted_bytes = @intCast(written_bytes),
+                        } },
+                    ) catch return error.OutOfMemory;
+                }
                 return self.actionError(.write, request.session_id, err);
             };
         }
@@ -2316,6 +2337,13 @@ const Session = struct {
         }
     }
 
+    fn isWritableMaster(self: *Session, fd: std.posix.fd_t) bool {
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        defer self.mutex.unlock(zio);
+        return self.lifecycle == .running and !self.input_quiesced and self.master_fd == fd;
+    }
+
     fn appendScreenTextLocked(
         self: *Session,
         engine: *const terminal_engine.Grid,
@@ -3059,6 +3087,8 @@ fn writeAction(
     session: *Session,
     request: contracts.WriteRequest,
     cancelled: *const std.atomic.Value(bool),
+    deadline_ms: i64,
+    written_out: *usize,
 ) !contracts.OwnedResult {
     const zio = io_mod.getIo();
     session.write_mutex.lockUncancelable(zio);
@@ -3126,7 +3156,7 @@ fn writeAction(
     session.mutex.unlock(zio);
     if (!running or master_fd == null) return error.InvalidLifecycle;
 
-    try writeAllFd(master_fd.?, encoded.items, true);
+    try writeMasterFd(session, master_fd.?, encoded.items, cancelled, deadline_ms, written_out);
 
     session.mutex.lockUncancelable(zio);
     defer session.mutex.unlock(zio);
@@ -3619,6 +3649,59 @@ fn receiveSocketExact(
         if (incoming.data.len == 0) return error.EndOfStream;
         offset += incoming.data.len;
     }
+}
+
+fn writeMasterFd(
+    session: *Session,
+    fd: std.posix.fd_t,
+    bytes: []const u8,
+    cancelled: *const std.atomic.Value(bool),
+    deadline_ms: i64,
+    written_out: *usize,
+) !void {
+    const zio = io_mod.getIo();
+    const file = std.Io.File{
+        .handle = fd,
+        .flags = .{ .nonblocking = true },
+    };
+    const start_ms = io_mod.milliTimestamp();
+    var offset: usize = 0;
+    errdefer written_out.* = offset;
+    while (offset < bytes.len) {
+        if (cancelled.load(.acquire)) return error.Cancelled;
+        if (!session.isWritableMaster(fd)) return error.InvalidLifecycle;
+
+        const count = file.writeStreaming(zio, &.{}, &.{bytes[offset..]}, 1) catch |err| switch (err) {
+            error.WouldBlock => {
+                const elapsed_ms = io_mod.milliTimestamp() - start_ms;
+                if (elapsed_ms >= deadline_ms) return error.WriteTimedOut;
+                const remaining_ms = deadline_ms - elapsed_ms;
+                const poll_ms: i32 = @intCast(@min(remaining_ms, @as(i64, write_poll_ms)));
+                var poll_fds = [_]std.posix.pollfd{.{
+                    .fd = fd,
+                    .events = std.posix.POLL.OUT,
+                    .revents = 0,
+                }};
+                _ = std.posix.poll(&poll_fds, poll_ms) catch |poll_err| switch (poll_err) {
+                    error.SystemResources => continue,
+                    else => return poll_err,
+                };
+                const revents = poll_fds[0].revents;
+                if ((revents & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL)) != 0 and
+                    (revents & std.posix.POLL.OUT) == 0)
+                {
+                    return error.InvalidLifecycle;
+                }
+                continue;
+            },
+            error.BrokenPipe, error.InputOutput => return error.InvalidLifecycle,
+            error.Canceled => return error.Cancelled,
+            else => return err,
+        };
+        if (count == 0) return error.InvalidLifecycle;
+        offset += count;
+    }
+    written_out.* = offset;
 }
 
 fn writeAllFd(
@@ -5073,4 +5156,244 @@ test "a referenced slot is never recycled out from under its holder" {
     const reservation = registry.reserve(&incoming) orelse
         return error.TestExpectedRecycle;
     try std.testing.expectEqual(@as(?*Session, &resident), reservation.evicted);
+}
+
+const test_process_provider = if (builtin.is_test)
+    @import("../../tools/shell/process_provider.zig").provider
+else
+    process_provider_mod.process_identity_test_provider;
+
+fn testRealDurableFixture(alloc: Allocator) !TestDurableFixture {
+    var fixture = try TestDurableFixture.init(alloc);
+    fixture.profile.process_provider = test_process_provider;
+    return fixture;
+}
+
+fn testBashStart(
+    alloc: Allocator,
+    registry: *SupportedRegistry,
+    cwd: []const u8,
+    persistence: contracts.StartPersistence,
+    command: []const u8,
+    cancelled: *const std.atomic.Value(bool),
+) ![]u8 {
+    var started = try registry.executeAuthorized(.{ .start = .{
+        .cwd = cwd,
+        .command = command,
+        .shell = .{ .executable = .{ .path = "/bin/bash", .clean_start = true } },
+        .backend = .native,
+        .return_when = .{ .match = "READY" },
+        .wait_ceiling_ms = 15_000,
+        .persistence = persistence,
+    } }, cancelled);
+    defer started.deinit(alloc);
+    return switch (started.view()) {
+        .success => |success| switch (success) {
+            .start => |value| alloc.dupe(u8, value.session.session_id),
+            else => error.TestUnexpectedResult,
+        },
+        .failure => error.TestTerminalStartFailed,
+    };
+}
+
+fn testClaim(persistence: contracts.StartPersistence) contracts.AuthorityClaim {
+    return .{
+        .principal = persistence.grant.principal,
+        .actor = persistence.grant.actor,
+        .generation = persistence.grant.generation,
+        .proof = persistence.proof,
+    };
+}
+
+test "nonblocking pty write drains 64 KiB to a slow reader" {
+    if (!isSupported()) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture = try testRealDurableFixture(alloc);
+    defer fixture.deinit();
+    var probe: WorkProbe = .{};
+    var registry = SupportedRegistry.init(
+        alloc,
+        .{ .context = &probe, .update_fn = WorkProbe.update },
+        &fixture.profile,
+        "test-host",
+    );
+    defer registry.deinit();
+
+    const persistence = testPersistence(fixture.home);
+    const claim = testClaim(persistence);
+    var cancelled = std.atomic.Value(bool).init(false);
+
+    const session_id = try testBashStart(
+        alloc,
+        &registry,
+        fixture.home,
+        persistence,
+        "stty raw -echo; printf 'READY\\n'; sleep 0.15; head -c 65536 | wc -c",
+        &cancelled,
+    );
+    defer alloc.free(session_id);
+
+    var acquired = try registry.executeAuthorized(.{ .write = .{
+        .session_id = session_id,
+        .lease = .acquire,
+        .authority = claim,
+    } }, &cancelled);
+    defer acquired.deinit(alloc);
+    try std.testing.expect(acquired.view() == .success);
+
+    const payload: [contracts.max_write_bytes]u8 = @splat('b');
+    var written = try registry.executeAuthorized(.{ .write = .{
+        .session_id = session_id,
+        .payload = .{ .text = &payload },
+        .lease = .use,
+        .authority = claim,
+    } }, &cancelled);
+    defer written.deinit(alloc);
+    switch (written.view()) {
+        .success => |success| switch (success) {
+            .write => |value| try std.testing.expectEqual(@as(u32, contracts.max_write_bytes), value.accepted_bytes),
+            else => return error.TestUnexpectedResult,
+        },
+        .failure => return error.TestUnexpectedResult,
+    }
+
+    var released = try registry.executeAuthorized(.{ .write = .{
+        .session_id = session_id,
+        .lease = .release,
+        .authority = claim,
+    } }, &cancelled);
+    defer released.deinit(alloc);
+    try std.testing.expect(released.view() == .success);
+
+    var waited = try registry.executeAuthorized(.{ .wait = .{
+        .session_id = session_id,
+        .return_when = .exit,
+        .safety_ceiling_ms = 15_000,
+        .authority = claim,
+    } }, &cancelled);
+    defer waited.deinit(alloc);
+    switch (waited.view()) {
+        .success => |success| switch (success) {
+            .wait => |value| try std.testing.expectEqual(contracts.ReturnOutcome{ .exited = 0 }, value.outcome),
+            else => return error.TestUnexpectedResult,
+        },
+        .failure => return error.TestUnexpectedResult,
+    }
+
+    var read_res = try registry.executeAuthorized(.{ .read = .{
+        .session_id = session_id,
+        .cursor = .{ .segment = 1, .offset = 0 },
+        .authority = claim,
+    } }, &cancelled);
+    defer read_res.deinit(alloc);
+    const output = switch (read_res.view()) {
+        .success => |success| switch (success) {
+            .read => |value| value.output,
+            else => return error.TestUnexpectedResult,
+        },
+        .failure => return error.TestUnexpectedResult,
+    };
+    try std.testing.expect(std.mem.find(u8, output, "65536") != null);
+
+    var closed = try registry.executeAuthorized(.{ .close = .{
+        .session_id = session_id,
+        .policy = .graceful,
+        .authority = claim,
+    } }, &cancelled);
+    defer closed.deinit(alloc);
+    try std.testing.expect(closed.view() == .success);
+}
+
+test "nonblocking pty write returns write_timed_out with partial count when reader stalls" {
+    if (!isSupported()) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture = try testRealDurableFixture(alloc);
+    defer fixture.deinit();
+    var probe: WorkProbe = .{};
+    var registry = SupportedRegistry.init(
+        alloc,
+        .{ .context = &probe, .update_fn = WorkProbe.update },
+        &fixture.profile,
+        "test-host",
+    );
+    registry.write_deadline_ms = 120;
+    defer registry.deinit();
+
+    const persistence = testPersistence(fixture.home);
+    const claim = testClaim(persistence);
+    var cancelled = std.atomic.Value(bool).init(false);
+
+    const session_id = try testBashStart(
+        alloc,
+        &registry,
+        fixture.home,
+        persistence,
+        "stty raw -echo; printf 'READY\\n'; sleep 30",
+        &cancelled,
+    );
+    defer alloc.free(session_id);
+
+    var acquired = try registry.executeAuthorized(.{ .write = .{
+        .session_id = session_id,
+        .lease = .acquire,
+        .authority = claim,
+    } }, &cancelled);
+    defer acquired.deinit(alloc);
+    try std.testing.expect(acquired.view() == .success);
+
+    const payload: [contracts.max_write_bytes]u8 = @splat('b');
+    const started_ms = io_mod.milliTimestamp();
+    var written = try registry.executeAuthorized(.{ .write = .{
+        .session_id = session_id,
+        .payload = .{ .text = &payload },
+        .lease = .use,
+        .authority = claim,
+    } }, &cancelled);
+    defer written.deinit(alloc);
+    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
+    try std.testing.expect(elapsed_ms < 2_000);
+
+    switch (written.view()) {
+        .failure => |failure| {
+            try std.testing.expectEqual(contracts.Action.write, failure.action);
+            try std.testing.expectEqual(contracts.StructuredErrorCode.write_timed_out, failure.code);
+            const partial = failure.accepted_bytes orelse return error.TestExpectedPartialBytes;
+            try std.testing.expect(partial > 0);
+            try std.testing.expect(partial < contracts.max_write_bytes);
+        },
+        .success => return error.TestUnexpectedResult,
+    }
+
+    var released = try registry.executeAuthorized(.{ .write = .{
+        .session_id = session_id,
+        .lease = .release,
+        .authority = claim,
+    } }, &cancelled);
+    defer released.deinit(alloc);
+    try std.testing.expect(released.view() == .success);
+
+    var signaled = try registry.executeAuthorized(.{ .signal = .{
+        .session_id = session_id,
+        .signal = .kill,
+        .authority = claim,
+    } }, &cancelled);
+    defer signaled.deinit(alloc);
+    try std.testing.expect(signaled.view() == .success);
+
+    var waited = try registry.executeAuthorized(.{ .wait = .{
+        .session_id = session_id,
+        .return_when = .exit,
+        .safety_ceiling_ms = 5_000,
+        .authority = claim,
+    } }, &cancelled);
+    defer waited.deinit(alloc);
+    try std.testing.expect(waited.view() == .success);
+
+    var closed = try registry.executeAuthorized(.{ .close = .{
+        .session_id = session_id,
+        .policy = .force,
+        .authority = claim,
+    } }, &cancelled);
+    defer closed.deinit(alloc);
+    try std.testing.expect(closed.view() == .success);
 }

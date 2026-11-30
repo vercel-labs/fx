@@ -1332,6 +1332,7 @@ pub const TerminalFailurePresentation = enum {
     protocol_incompatible,
     capacity_exceeded,
     cancelled,
+    write_timed_out,
 
     pub fn detail(self: TerminalFailurePresentation) []const u8 {
         return switch (self) {
@@ -1353,6 +1354,7 @@ pub const TerminalFailurePresentation = enum {
             .protocol_incompatible => "terminal protocol is incompatible",
             .capacity_exceeded => "terminal capacity exceeded",
             .cancelled => "terminal action was cancelled",
+            .write_timed_out => "terminal input write timed out",
         };
     }
 };

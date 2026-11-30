@@ -19,11 +19,20 @@ const Writer = std.Io.Writer;
 /// change travels in one request line.
 pub const max_input_bytes: usize = wire.max_request_bytes;
 
+/// `fx tool tty start CMD`. The CLI fills `cwd` with its own directory before the request goes out.
+pub const TtyStartCommand = struct { command: []const u8, cwd: []const u8 = "" };
+
+/// `fx tool tty send ID KEYS`.
+pub const TtySendCommand = struct { session_id: []const u8, keys: []const u8 };
+
 pub const Command = union(enum) {
     edit: []const u8,
     write: []const u8,
     view: []const u8,
     ask: AskCommand,
+    tty_start: TtyStartCommand,
+    tty_send: TtySendCommand,
+    tty_stop: []const u8,
     skill_list,
     skill_open: capability.SkillOpenRequest,
     agent_message: capability.AgentMessageRequest,
@@ -40,6 +49,9 @@ pub const Command = union(enum) {
             .write => "write",
             .view => "view",
             .ask => "ask",
+            .tty_start => "tty start",
+            .tty_send => "tty send",
+            .tty_stop => "tty stop",
             .skill_list => "skill list",
             .skill_open => "skill open",
             .agent_message => "agent message",
@@ -55,7 +67,7 @@ pub const Command = union(enum) {
     fn readsStdin(self: Command) bool {
         return switch (self) {
             .edit, .write => true,
-            .view, .ask, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .web_fetch, .web_search => false,
+            .view, .ask, .tty_start, .tty_send, .tty_stop, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .web_fetch, .web_search => false,
         };
     }
 };
@@ -187,6 +199,7 @@ pub fn parse(args: []const []const u8) ParseError!Command {
         return error.UnknownCommand;
     }
     if (std.mem.eql(u8, verb, "view")) return parseView(args);
+    if (std.mem.eql(u8, verb, "tty")) return parseTty(args);
     if (std.mem.eql(u8, verb, "ask")) return parseAsk(args);
     if (std.mem.eql(u8, verb, "web")) return parseWeb(args);
     if (std.mem.eql(u8, verb, "search")) return parseSearch(args);
@@ -220,6 +233,44 @@ fn parseAsk(args: []const []const u8) ParseError!Command {
     if (command.options.len < capability.min_ask_options) return error.InvalidOptionCount;
     command.question = text;
     return .{ .ask = command };
+}
+
+/// `fx tool tty start CMD`, `fx tool tty send ID KEYS`, and `fx tool tty stop ID`. A `--` ends
+/// the options, so keys may start with a dash. Empty keys are allowed: they return the screen.
+fn parseTty(args: []const []const u8) ParseError!Command {
+    if (args.len < 2) return error.MissingArgument;
+    const sub = args[1];
+    var words: [2][]const u8 = undefined;
+    var count: usize = 0;
+    var positional_only = false;
+    for (args[2..]) |arg| {
+        if (!positional_only and std.mem.eql(u8, arg, "--")) {
+            positional_only = true;
+            continue;
+        }
+        if (!positional_only and arg.len > 0 and arg[0] == '-') return error.UnknownOption;
+        if (count == words.len) return error.TooManyArguments;
+        words[count] = arg;
+        count += 1;
+    }
+    if (std.mem.eql(u8, sub, "start")) {
+        if (count == 0) return error.MissingArgument;
+        if (count > 1) return error.TooManyArguments;
+        if (words[0].len == 0) return error.MissingArgument;
+        return .{ .tty_start = .{ .command = words[0] } };
+    }
+    if (std.mem.eql(u8, sub, "send")) {
+        if (count < 2) return error.MissingArgument;
+        if (words[0].len == 0) return error.MissingArgument;
+        return .{ .tty_send = .{ .session_id = words[0], .keys = words[1] } };
+    }
+    if (std.mem.eql(u8, sub, "stop")) {
+        if (count == 0) return error.MissingArgument;
+        if (count > 1) return error.TooManyArguments;
+        if (words[0].len == 0) return error.MissingArgument;
+        return .{ .tty_stop = words[0] };
+    }
+    return error.UnknownCommand;
 }
 
 /// `fx tool view PATH`: one image path. A `--` ends the options, so a path may start with a dash.
@@ -367,7 +418,7 @@ fn matchOptionValue(args: []const []const u8, index: *usize, comptime flag: []co
 
 /// The words `fx tool` runs, in the order its usage lists them. The unknown-command
 /// text is built from this list, so a new word appears there without an edit.
-const verbs = [_][]const u8{ "edit", "write", "view", "ask", "skill", "agent", "web", "search" };
+const verbs = [_][]const u8{ "edit", "write", "view", "ask", "skill", "agent", "web", "search", "tty" };
 
 /// The verbs as a sentence's list: "a, b, or c".
 const verbs_text: []const u8 = blk: {
@@ -379,11 +430,23 @@ const verbs_text: []const u8 = blk: {
     break :blk text;
 };
 
+/// Says what `fx tool tty` needs, for any refusal of its three words.
+fn writeTtyUsage(w: *Writer, err: ParseError) Writer.Error!void {
+    const usage_line = "Usage: fx tool tty start CMD | fx tool tty send ID KEYS | fx tool tty stop ID\n";
+    switch (err) {
+        error.MissingArgument => try w.print("fx tool tty: missing required argument.\n{s}", .{usage_line}),
+        error.TooManyArguments => try w.print("fx tool tty: too many arguments.\n{s}", .{usage_line}),
+        error.UnknownOption => try w.print("fx tool tty: unexpected option.\n{s}", .{usage_line}),
+        else => try w.print("fx tool tty: unknown command.\n{s}", .{usage_line}),
+    }
+}
+
 /// Writes why `err` refused `args`, in the words of the command line.
 pub fn writeUsage(w: *Writer, err: ParseError, args: []const []const u8) Writer.Error!void {
     const verb = if (args.len > 0) args[0] else "";
     const sub = if (args.len > 1) args[1] else "";
     if (std.mem.eql(u8, verb, "view")) return writeViewUsage(w, err);
+    if (std.mem.eql(u8, verb, "tty")) return writeTtyUsage(w, err);
     if (std.mem.eql(u8, verb, "ask")) return writeAskUsage(w, err);
     if (std.mem.eql(u8, verb, "web")) return writeWebUsage(w, err);
     if (std.mem.eql(u8, verb, "search")) return writeSearchUsage(w, err);
@@ -535,7 +598,8 @@ pub fn run(arena: Allocator, io: std.Io, out: *Writer, err: *Writer, command: Co
         .edit => |path| .{ .edit = try resolveCommandPath(arena, cwd, path) },
         .view => |path| .{ .view = try resolveCommandPath(arena, cwd, path) },
         .write => |path| .{ .write = try resolveCommandPath(arena, cwd, path) },
-        .ask, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .web_fetch, .web_search => command,
+        .tty_start => |start| .{ .tty_start = .{ .command = start.command, .cwd = cwd } },
+        .ask, .tty_send, .tty_stop, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .web_fetch, .web_search => command,
     };
     return send(arena, io, out, err, resolved_command, input, bridge, socket_caller);
 }
@@ -620,6 +684,9 @@ pub fn send(
             break :blk .{ .write = .{ .path = path, .content = input } };
         },
         .view => |path| .{ .view = .{ .path = path } },
+        .tty_start => |start| .{ .tty_start = .{ .command = start.command, .cwd = start.cwd } },
+        .tty_send => |sent| .{ .tty_send = .{ .session_id = sent.session_id, .keys = sent.keys } },
+        .tty_stop => |session_id| .{ .tty_stop = .{ .session_id = session_id } },
         .ask => |req| .{ .ask = .{ .question = req.question, .options = try arena.dupe([]const u8, req.options.slice()) } },
         .skill_list => .skill_list,
         .skill_open => |req| .{ .skill_open = req },
@@ -695,6 +762,7 @@ fn printReply(arena: Allocator, out: *Writer, err: *Writer, command: Command, re
         .tool_error => return refusal(arena, err, command, reply.bytes, client.exit.tool_error),
         .failed => return refusal(arena, err, command, reply.bytes, client.exit.failed),
         .denied => return refusal(arena, err, command, reply.bytes, client.exit.denied),
+        .busy => return refusal(arena, err, command, reply.bytes, client.exit.busy),
         .refused => {
             // The reason decides fx tool's text: a call that has returned, or a token
             // the bridge does not hold, cannot be reviewed; a command that is not a bash
@@ -741,7 +809,7 @@ const FakeBridge = struct {
             .write => |write| self.written = write.content,
             .web_fetch => |value| self.fetched = value,
             .web_search => |value| self.searched = value,
-            .call, .list, .search, .help, .view, .ask, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close => {},
+            .call, .list, .search, .help, .view, .ask, .tty_start, .tty_send, .tty_stop, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close => {},
         }
         return self.reply;
     }
@@ -1045,6 +1113,7 @@ test "a multi-block edit is one request, and each reply status gives its exit co
         .{ .status = .ok, .text = "edited app.py +2 -2", .code = client.exit.ok, .stdout = "edited app.py +2 -2\n", .stderr = "" },
         .{ .status = .tool_error, .text = "No match", .code = client.exit.tool_error, .stdout = "", .stderr = "fx tool edit: No match\n" },
         .{ .status = .denied, .text = "Denied by a rule", .code = client.exit.denied, .stdout = "", .stderr = "fx tool edit: Denied by a rule\n" },
+        .{ .status = .busy, .text = "another call is waiting on shell-1; nothing was typed. Send again after it returns.", .code = client.exit.busy, .stdout = "", .stderr = "fx tool edit: another call is waiting on shell-1; nothing was typed. Send again after it returns.\n" },
         .{ .status = .failed, .text = "boom", .code = client.exit.failed, .stdout = "", .stderr = "fx tool edit: boom\n" },
         .{ .status = .refused, .reason = .busy, .text = "busy", .code = client.exit.busy, .stdout = "", .stderr = "fx tool edit: too many fx tool calls are running in this session. Nothing changed; try again when one finishes.\n" },
         .{ .status = .refused, .reason = .malformed, .text = "bad", .code = client.exit.usage, .stdout = "", .stderr = "fx tool edit: bad\n" },
@@ -1135,7 +1204,7 @@ test "the unknown-command text names every word fx tool runs, and each named wor
     const arena = arena_state.allocator();
     var out: std.Io.Writer.Allocating = .init(arena);
     try writeUsage(&out.writer, error.UnknownCommand, &.{"nope"});
-    try std.testing.expect(std.mem.find(u8, out.written(), "Use edit, write, view, ask, skill, agent, web, or search.") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "Use edit, write, view, ask, skill, agent, web, search, or tty.") != null);
 
     const words = [_][]const []const u8{
         &.{ "edit", "x" },
@@ -1146,6 +1215,7 @@ test "the unknown-command text names every word fx tool runs, and each named wor
         &.{ "agent", "wait" },
         &.{ "web", "https://a.example" },
         &.{ "search", "zig" },
+        &.{ "tty", "stop", "shell-abc" },
     };
     try std.testing.expectEqual(verbs.len, words.len);
     for (words, verbs) |args, verb| {
@@ -1250,6 +1320,31 @@ test "view's usage error says what to give, and the exit code is usage" {
     var out: std.Io.Writer.Allocating = .init(arena_state.allocator());
     try writeUsage(&out.writer, error.MissingPath, &.{"view"});
     try std.testing.expect(std.mem.find(u8, out.written(), "give the image to view, as in fx tool view PATH.") != null);
+}
+
+test "fx tool tty parses start, send, and stop, and refuses bad usage" {
+    try std.testing.expectEqualStrings("sh -c 'read x'", (try parse(&.{ "tty", "start", "sh -c 'read x'" })).tty_start.command);
+    const sent = (try parse(&.{ "tty", "send", "shell-abc", "hi\n" })).tty_send;
+    try std.testing.expectEqualStrings("shell-abc", sent.session_id);
+    try std.testing.expectEqualStrings("hi\n", sent.keys);
+    try std.testing.expectEqualStrings("", (try parse(&.{ "tty", "send", "shell-abc", "" })).tty_send.keys);
+    try std.testing.expectEqualStrings("shell-abc", (try parse(&.{ "tty", "stop", "shell-abc" })).tty_stop);
+    try std.testing.expectError(error.MissingArgument, parse(&.{"tty"}));
+    try std.testing.expectError(error.MissingArgument, parse(&.{ "tty", "start" }));
+    try std.testing.expectError(error.MissingArgument, parse(&.{ "tty", "send", "shell-abc" }));
+    try std.testing.expectError(error.MissingArgument, parse(&.{ "tty", "stop", "" }));
+    try std.testing.expectError(error.TooManyArguments, parse(&.{ "tty", "stop", "shell-abc", "extra" }));
+    try std.testing.expectError(error.UnknownCommand, parse(&.{ "tty", "reattach", "shell-abc" }));
+}
+
+test "tty's usage error names its three words, and the exit code is usage" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var out: std.Io.Writer.Allocating = .init(arena_state.allocator());
+    try writeUsage(&out.writer, error.MissingArgument, &.{ "tty", "send", "shell-abc" });
+    try std.testing.expect(std.mem.find(u8, out.written(), "fx tool tty start CMD") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "fx tool tty send ID KEYS") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "fx tool tty stop ID") != null);
 }
 
 test "parse reads skill and agent verbs with options, and rejects bad usage" {

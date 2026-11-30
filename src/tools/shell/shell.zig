@@ -699,18 +699,81 @@ pub fn call(
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const input = erased.as(OwnedInput).value;
     return switch (input.action) {
-        .run => callRun(ctx, runInputFor(ctx, input)),
-        .interact => callInteract(ctx, input),
-        .stop => callStop(ctx, input),
+        .run => callRun(ctx, runInputFor(ctx, input), null),
+        .interact => callInteract(ctx, input, null),
+        .stop => callStop(ctx, input, null),
+    };
+}
+
+/// The tty session a bridged start, send, or stop reports: its ID, whether it
+/// still runs, its exit code once it ended, and its screen. A start, a send,
+/// and a stop that found its program ended own their strings in the call's
+/// allocator; another stop's `session_id` is the request's own, which lives as
+/// long as the call.
+pub const BridgeTty = struct {
+    session_id: []const u8 = "",
+    running: bool = false,
+    exit_code: ?i64 = null,
+    screen: []const u8 = "",
+    /// Set only when a send was refused before anything was typed, because another call holds the session; `session_id` then names it.
+    busy: bool = false,
+    /// Set only by a stop that found the program had already ended: its reply is then the last output and exit code, as a send's.
+    ended: bool = false,
+};
+
+fn freeBridgeTty(alloc: Allocator, session: BridgeTty) void {
+    alloc.free(session.session_id);
+    alloc.free(session.screen);
+}
+
+/// Whether `session_id` is a tty session of this agent that fx has not
+/// finished. Its program may have ended since the last call: the shell tool's
+/// own interact or stop then reads its last output and finishes it. Nothing is
+/// read here, so no output is used up or dropped. Each agent has its own
+/// managed runtime, so an entry there is this agent's.
+pub fn ttySessionOpen(ctx: tool_dispatch.DispatchContext, session_id: []const u8) bool {
+    const runtime = ctx.managed_executions orelse return false;
+    return runtime.backendFor(session_id) == .tty and !runtime.isTombstone(session_id);
+}
+
+/// Whether `session_id` is an unfinished tty session of this agent whose
+/// program the terminal reports ended, read without its output.
+pub fn ttySessionEnded(ctx: tool_dispatch.DispatchContext, session_id: []const u8) bool {
+    if (!ttySessionOpen(ctx, session_id)) return false;
+    const observer = ttyObserverContext(ctx, ctx.managed_executions.?) orelse return false;
+    const running = terminal_managed_observer.isRunning(observer, session_id) catch |err| {
+        // Unreadable is not ended, so no hint names an empty send that may not apply.
+        debug_trace.logf("shell", "tty session state unreadable session_id={s} err={s}", .{ session_id, @errorName(err) });
+        return false;
+    };
+    return !running;
+}
+
+/// Runs a tty start, send, or stop that a bridged request made (`fx tool tty`),
+/// as the shell tool runs it. A start or send fills `out` with its session.
+pub fn callBridgedTty(
+    ctx: tool_dispatch.DispatchContext,
+    erased: tool_dispatch.ToolInput,
+    out: *BridgeTty,
+) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    const input = erased.as(OwnedInput).value;
+    return switch (input.action) {
+        .run => callRun(ctx, runInputFor(ctx, input), out),
+        .interact => callInteract(ctx, input, out),
+        .stop => {
+            out.session_id = input.session_id orelse "";
+            return callStop(ctx, input, out);
+        },
     };
 }
 
 fn callRun(
     ctx: tool_dispatch.DispatchContext,
     input: Input,
+    bridged: ?*BridgeTty,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     if (input.tty) {
-        return callTtyRun(ctx, input);
+        return callTtyRun(ctx, input, bridged);
     }
     const runtime = ctx.managed_executions orelse return unavailable(ctx);
     const execution_authority = ctx.execution_authority orelse return unavailable(ctx);
@@ -1317,7 +1380,7 @@ const DetachedStopRun = struct {
             .action = .stop,
             .session_id = self.session_id,
             .force = self.force,
-        }) catch |err| switch (err) {
+        }, null) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 debug_trace.logf(
@@ -1394,6 +1457,7 @@ fn stopFailure(alloc: Allocator, result: tool_dispatch.ToolResult, code_buffer: 
 fn callInteract(
     ctx: tool_dispatch.DispatchContext,
     input: Input,
+    bridged: ?*BridgeTty,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const runtime = ctx.managed_executions orelse return unavailable(ctx);
     const session_id = input.session_id orelse return unavailable(ctx);
@@ -1415,7 +1479,7 @@ fn callInteract(
         }
     }
     if (runtime.backendFor(session_id) == .tty) {
-        return callTtyInteract(ctx, input, yield_time_ms);
+        return callTtyInteract(ctx, input, yield_time_ms, bridged);
     }
     if (chars.len != 0) return runtimeFailure(ctx, error.InvalidBackend);
     var prepared = runtime.waitOrYield(
@@ -1432,6 +1496,7 @@ fn callInteract(
 fn callStop(
     ctx: tool_dispatch.DispatchContext,
     input: Input,
+    bridged: ?*BridgeTty,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const runtime = ctx.managed_executions orelse return unavailable(ctx);
     const session_id = input.session_id orelse return unavailable(ctx);
@@ -1452,14 +1517,14 @@ fn callStop(
     if (runtime.backendFor(session_id) == .tty) {
         if (runtime.stateFor(session_id)) |state| {
             if (state != .running) {
-                return finishTerminalTtyStop(ctx, runtime, session_id, state);
+                return finishTerminalTtyStop(ctx, runtime, session_id, state, bridged);
             }
         }
         refreshTtyExecution(ctx, runtime, session_id, "") catch |err|
             return runtimeFailure(ctx, err);
         if (runtime.stateFor(session_id)) |state| {
             if (state != .running) {
-                return finishTerminalTtyStop(ctx, runtime, session_id, state);
+                return finishTerminalTtyStop(ctx, runtime, session_id, state, bridged);
             }
         }
         return callTtyStop(ctx, input);
@@ -1485,6 +1550,7 @@ const ParsedTerminalExecution = struct {
 fn callTtyRun(
     ctx: tool_dispatch.DispatchContext,
     input: Input,
+    bridged: ?*BridgeTty,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const runtime = ctx.managed_executions orelse return unavailable(ctx);
     const owner = ctx.session_child_capability orelse return unavailable(ctx);
@@ -1534,7 +1600,7 @@ fn callTtyRun(
     // With a steering yield flag, the start returns once the command runs
     // and a separate wait, which steering can end, waits for its exit.
     // Cancelling the start itself would end the command.
-    const split_wait = ctx.tool_yield_flag != null and input.yield_time_ms != 0;
+    const split_wait = bridged != null or (ctx.tool_yield_flag != null and input.yield_time_ms != 0);
     const request = terminal_contracts.ActionRequest{ .start = .{
         .cwd = cwd,
         .command = command,
@@ -1559,20 +1625,29 @@ fn callTtyRun(
     defer if (session_owned) closeTtyBestEffort(ctx, started.session.session_id);
     var initial_state = terminal_managed_observer.snapshotState(started.session, started.outcome);
     if (split_wait and initial_state == .running) {
-        switch (try waitTtyExitOrYield(ctx, started.session.session_id, input.yield_time_ms)) {
+        switch (try waitTtyReturn(ctx, started.session.session_id, bridged != null, input.yield_time_ms)) {
             .state => |state| initial_state = state,
             .failure => |failure| return failure,
         }
     }
-    var observed = terminal_managed_observer.observe(
+    var observed = observeTty(
         ttyObserverContext(ctx, runtime) orelse return unavailable(ctx),
         started.session.session_id,
         initial_state,
         null,
+        bridged != null,
     ) catch |err| return runtimeFailure(ctx, err);
     defer observed.deinit(ctx.allocator);
+    // The reply reaches `bridged` only once the session is recorded: the bridge answers a session it
+    // got, so a failure after this must leave it empty.
+    var reply: ?BridgeTty = if (bridged != null)
+        bridgeReply(ctx, runtime, started.session.session_id, null, &observed) catch |err| return runtimeFailure(ctx, err)
+    else
+        null;
+    defer if (reply) |owned| freeBridgeTty(ctx.allocator, owned);
     finalizeCompletedTty(ctx, started.session.session_id, observed.state) catch |err|
         return runtimeFailure(ctx, err);
+    if (builtin.is_test and bridged != null and bridge_test_seams.fail_record) return runtimeFailure(ctx, error.InjectedFailure);
     var prepared = runtime.registerTty(ctx.allocator, .{
         .execution_id = started.session.session_id,
         .command = command,
@@ -1591,6 +1666,10 @@ fn callTtyRun(
     capacity_reserved = false;
     session_owned = false;
     defer prepared.deinit(ctx.allocator);
+    if (bridged) |out| {
+        out.* = reply.?;
+        reply = null;
+    }
     _ = owner;
     return finishPrepared(withoutSteeringYield(ctx, input.yield_time_ms), runtime, &prepared, .run);
 }
@@ -1599,12 +1678,22 @@ fn callTtyInteract(
     ctx: tool_dispatch.DispatchContext,
     input: Input,
     yield_time_ms: u32,
+    bridged: ?*BridgeTty,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const runtime = ctx.managed_executions orelse return unavailable(ctx);
     const session_id = input.session_id orelse return unavailable(ctx);
     if (runtime.isTombstone(session_id)) {
         return runtimeFailure(ctx, error.ExecutionTerminal);
     }
+    // Claimed before anything is typed, so a send another call holds fails with nothing written.
+    const waiter_id = runtime.reserveExternalWait(session_id) catch |err| {
+        if (bridged) |out| if (err == error.ExecutionBusy) {
+            out.busy = true;
+            out.session_id = session_id;
+        };
+        return runtimeFailure(ctx, err);
+    };
+    defer runtime.releaseExternalWait(session_id, waiter_id);
     var state: managed_execution.SnapshotState = .running;
     var accepted_bytes: ?u32 = null;
     const chars = input.chars orelse "";
@@ -1677,31 +1766,38 @@ fn callTtyInteract(
         release_needed = false;
         state = terminal_managed_observer.snapshotState(facts, null);
     }
-    const waiter_id = runtime.reserveExternalWait(session_id) catch |err|
-        return runtimeFailure(ctx, err);
-    defer runtime.releaseExternalWait(session_id, waiter_id);
-    if (state == .running and yield_time_ms != 0) {
-        switch (try waitTtyExitOrYield(ctx, session_id, yield_time_ms)) {
+    // The shell tool's pause: a bridged send waits 100 ms so the echo of its keys is read before the quiet wait; a slower answer shows on the next send or on a `send ID ""`.
+    if (accepted_bytes != null and (yield_time_ms == 0 or bridged != null)) {
+        io_mod.sleep(100 * std.time.ns_per_ms);
+    }
+    if (state == .running and (yield_time_ms != 0 or bridged != null)) {
+        switch (try waitTtyReturn(ctx, session_id, bridged != null, yield_time_ms)) {
             .state => |waited_state| state = waited_state,
             .failure => |failure| return failure,
         }
     }
-    if (accepted_bytes != null and yield_time_ms == 0) {
-        io_mod.sleep(100 * std.time.ns_per_ms);
-    }
-    var observed = terminal_managed_observer.observe(
+    const cursor = runtime.ttyCursorFor(session_id);
+    var observed = observeTty(
         ttyObserverContext(ctx, runtime) orelse return unavailable(ctx),
         session_id,
         state,
-        runtime.ttyCursorFor(session_id),
+        cursor,
+        bridged != null,
     ) catch |err|
         return runtimeFailure(ctx, err);
     defer observed.deinit(ctx.allocator);
     if (runtime.externalWaitPreempted(session_id, waiter_id)) {
         return runtimeFailure(ctx, error.WaitPreempted);
     }
+    // The reply reaches `bridged` only once the session is recorded, as in callTtyRun.
+    var reply: ?BridgeTty = if (bridged != null)
+        bridgeReply(ctx, runtime, session_id, cursor, &observed) catch |err| return runtimeFailure(ctx, err)
+    else
+        null;
+    defer if (reply) |owned| freeBridgeTty(ctx.allocator, owned);
     finalizeCompletedTty(ctx, session_id, observed.state) catch |err|
         return runtimeFailure(ctx, err);
+    if (builtin.is_test and bridged != null and bridge_test_seams.fail_record) return runtimeFailure(ctx, error.InjectedFailure);
     var prepared = runtime.updateTty(ctx.allocator, .{
         .execution_id = session_id,
         .command = "",
@@ -1715,6 +1811,10 @@ fn callTtyInteract(
         .published_running = true,
     }) catch |err| return runtimeFailure(ctx, err);
     defer prepared.deinit(ctx.allocator);
+    if (bridged) |out| {
+        out.* = reply.?;
+        reply = null;
+    }
     const finish_ctx = withoutSteeringYield(ctx, yield_time_ms);
     return if (accepted_bytes) |count|
         finishPreparedWithAccepted(finish_ctx, runtime, &prepared, count)
@@ -1891,12 +1991,36 @@ const TtyWaitOutcome = union(enum) {
     failure: tool_dispatch.ToolResult,
 };
 
-/// Waits up to `ceiling_ms` for tty session `session_id` to exit. Steering
-/// (`ctx.tool_yield_flag`) ends the wait early with the session still
-/// running; only the wait is cancelled, never the session.
-fn waitTtyExitOrYield(
+/// How long a bridged tty start or send waits for the screen to go quiet,
+/// and the most it waits. Quiet is the terminal module's `.quiet` condition.
+pub const tty_settle_quiet_ms: u64 = 300;
+pub const tty_settle_ceiling_ms: u32 = 5_000;
+
+test "the tty settle waits for 300 ms of quiet, and gives up after 5 s" {
+    try std.testing.expectEqual(@as(u64, 300), tty_settle_quiet_ms);
+    try std.testing.expectEqual(@as(u32, 5_000), tty_settle_ceiling_ms);
+}
+
+/// The wait a tty start or send makes before it returns: a bridged call
+/// returns once the screen settles, and a direct call waits for the program
+/// to exit, up to its yield time.
+fn waitTtyReturn(
     ctx: tool_dispatch.DispatchContext,
     session_id: []const u8,
+    bridged: bool,
+    yield_time_ms: u32,
+) tool_dispatch.DispatchError!TtyWaitOutcome {
+    if (bridged) return waitTtyUntil(ctx, session_id, .{ .quiet = tty_settle_quiet_ms }, tty_settle_ceiling_ms);
+    return waitTtyUntil(ctx, session_id, .exit, yield_time_ms);
+}
+
+/// Waits up to `ceiling_ms` for tty session `session_id` to reach
+/// `return_when`. Steering (`ctx.tool_yield_flag`) ends the wait early with
+/// the session still running; only the wait is cancelled, never the session.
+fn waitTtyUntil(
+    ctx: tool_dispatch.DispatchContext,
+    session_id: []const u8,
+    return_when: terminal_contracts.ReturnCondition,
     ceiling_ms: u32,
 ) tool_dispatch.DispatchError!TtyWaitOutcome {
     var authority = reloadTerminalAuthority(ctx, session_id) catch |err|
@@ -1911,7 +2035,7 @@ fn waitTtyExitOrYield(
         .yield_grace_ms = managed_execution.steerYieldGraceMs(),
     }, .{ .wait = .{
         .session_id = session_id,
-        .return_when = .exit,
+        .return_when = return_when,
         .safety_ceiling_ms = ceiling_ms,
         .authority = authority.view(),
     } }) catch |err| return .{ .failure = try runtimeFailure(ctx, err) } };
@@ -1959,7 +2083,7 @@ fn cloneTerminalFailure(
     if (result == .success) return runtimeFailure(ctx, error.InvalidTerminalResult);
     var out: std.Io.Writer.Allocating = .init(ctx.allocator);
     errdefer out.deinit();
-    std.json.Stringify.value(result, .{}, &out.writer) catch
+    std.json.Stringify.value(result, .{ .emit_null_optional_fields = false }, &out.writer) catch
         return error.OutOfMemory;
     return .{ .failure = try out.toOwnedSlice() };
 }
@@ -2205,11 +2329,96 @@ fn ttyObserverContext(
     };
 }
 
+/// Observes tty session `session_id` after a start or send. The shell tool's
+/// reply is the output since `cursor`; a bridged reply is a running session's
+/// screen, so its observation skips that output (`observeScreen`).
+fn observeTty(
+    observer: terminal_managed_observer.Context,
+    session_id: []const u8,
+    state: managed_execution.SnapshotState,
+    cursor: ?managed_execution.TtyCursor,
+    bridged: bool,
+) !terminal_managed_observer.Observation {
+    if (bridged) return terminal_managed_observer.observeScreen(observer, session_id, state, cursor);
+    return terminal_managed_observer.observe(observer, session_id, state, cursor);
+}
+
+/// Test seams for a bridged tty start or send. Tests set them and reset them
+/// with a defer; outside tests nothing reads them.
+const BridgeTestSeams = struct {
+    /// Runs after the call saw a running session and before it reads the screen.
+    before_screen: ?*const fn (ctx: tool_dispatch.DispatchContext, session_id: []const u8) void = null,
+    /// Makes recording the session in the managed runtime fail.
+    fail_record: bool = false,
+};
+var bridge_test_seams: BridgeTestSeams = .{};
+
+/// The reply of a bridged start or send. A running session reports its
+/// screen. An ended one cannot be inspected any more, so it reports its output
+/// since `cursor`, the last read, which is what its last words were. A program
+/// that ends after `observed` and before its screen is read is observed again
+/// in full from `cursor`, and `observed` is replaced, so the caller finishes
+/// and records the session as ended. This runs before the session closes. The
+/// caller owns the reply's strings, in `ctx.allocator`.
+fn bridgeReply(
+    ctx: tool_dispatch.DispatchContext,
+    runtime: *managed_execution.Runtime,
+    session_id: []const u8,
+    cursor: ?managed_execution.TtyCursor,
+    observed: *terminal_managed_observer.Observation,
+) !BridgeTty {
+    const observer = ttyObserverContext(ctx, runtime) orelse return error.TerminalAuthorityUnavailable;
+    if (observed.state == .running) {
+        if (builtin.is_test) if (bridge_test_seams.before_screen) |hook| hook(ctx, session_id);
+        if (terminal_managed_observer.inspectInput(observer, session_id)) |inspected| {
+            var review = inspected;
+            defer review.deinit(ctx.allocator);
+            return ownedBridgeTty(ctx.allocator, session_id, observed.state, review.screen);
+        } else |err| if (err != error.TerminalSessionEnded) return err;
+        const ended = try terminal_managed_observer.observe(observer, session_id, observed.state, cursor);
+        observed.deinit(ctx.allocator);
+        observed.* = ended;
+    }
+    return ownedBridgeTty(ctx.allocator, session_id, observed.state, observed.output);
+}
+
+/// A reply for session `session_id` in `state`, with `screen`. The caller owns
+/// its strings, in `alloc`.
+fn ownedBridgeTty(
+    alloc: Allocator,
+    session_id: []const u8,
+    state: managed_execution.SnapshotState,
+    screen: []const u8,
+) !BridgeTty {
+    const screen_copy = try alloc.dupe(u8, screen);
+    errdefer alloc.free(screen_copy);
+    return .{
+        .session_id = try alloc.dupe(u8, session_id),
+        .running = state == .running,
+        .exit_code = exitCodeOf(state),
+        .screen = screen_copy,
+    };
+}
+
+fn exitCodeOf(state: managed_execution.SnapshotState) ?i64 {
+    return switch (state) {
+        .completed => |status| switch (status) {
+            .exit_code => |code| code,
+            .signal, .finished, .indeterminate => null,
+        },
+        .running, .stopped, .lost => null,
+    };
+}
+
+/// Finishes a stop of a session whose program had already ended. A bridged
+/// stop of a program that completed reports its last output and exit code, as
+/// the shell tool's own stop result does; a lost one stays the failure it is.
 fn finishTerminalTtyStop(
     ctx: tool_dispatch.DispatchContext,
     runtime: *managed_execution.Runtime,
     session_id: []const u8,
     state: managed_execution.SnapshotState,
+    bridged: ?*BridgeTty,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     finalizeCompletedTty(ctx, session_id, state) catch |err|
         return runtimeFailure(ctx, err);
@@ -2221,6 +2430,15 @@ fn finishTerminalTtyStop(
         .published_running = true,
     }) catch |err| return runtimeFailure(ctx, err);
     defer prepared.deinit(ctx.allocator);
+    if (bridged) |out| if (state == .completed) {
+        out.* = ownedBridgeTty(ctx.allocator, session_id, state, prepared.snapshot.output_delta) catch |err| {
+            // The reply is lost, so the result is not delivered, as finishPrepared cancels a result it
+            // cannot build. A failed cancel leaves the same undelivered result, so nothing more can be done.
+            runtime.cancelDelivery(prepared.snapshot.execution_id, prepared.reservation_id) catch {};
+            return err;
+        };
+        out.ended = true;
+    };
     return finishPrepared(ctx, runtime, &prepared, .stop);
 }
 
@@ -5044,4 +5262,215 @@ test "process exit during a busy-client retry of the unpublished tty close ends 
     defer t.alloc.free(trace);
     _ = try traceLineWith(trace, "unpublished TTY cleanup refused session_id=", " reason=terminal_busy");
     _ = try traceLineWith(trace, "unpublished TTY cleanup gave up session_id=", " reason=runtime_stopping dropped=unpublished_tty_close");
+}
+
+/// Sends `chars`, given as a JSON string body, to tty session `session_id`
+/// through the shell tool's interact action, and returns the reply body.
+fn interactForTest(t: *TtySteeringCancelTest, session_id: []const u8, chars: []const u8) ![]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(t.alloc);
+    defer arena_state.deinit();
+    const arguments = try arena_state.allocator().print(
+        "{{\"action\":\"interact\",\"session_id\":\"{s}\",\"chars\":\"{s}\",\"yield_time_ms\":300}}",
+        .{ session_id, chars },
+    );
+    var ctx = t.context();
+    ctx.tool_call_id = "interact-for-test";
+    const result = try tool_dispatch.dispatchAuthorizedToolCall(
+        ctx,
+        SteeringCancelTest.registry,
+        .{ .id = "interact-for-test", .name = "shell", .arguments_json = arguments },
+    );
+    defer result.deinit(t.alloc);
+    return t.alloc.dupe(u8, result.body);
+}
+
+test "a tty send to a session another call holds is refused busy, and types nothing" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    var t: TtySteeringCancelTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const session_id = try t.run("cat", 8);
+    defer t.alloc.free(session_id);
+
+    {
+        const waiter = try t.runtime.reserveExternalWait(session_id);
+        defer t.runtime.releaseExternalWait(session_id, waiter);
+        const refused = try interactForTest(&t, session_id, "Zq9Kw\\n");
+        defer t.alloc.free(refused);
+        try std.testing.expect(std.mem.find(u8, refused, "ExecutionBusy") != null);
+    }
+
+    const screen = try interactForTest(&t, session_id, "");
+    defer t.alloc.free(screen);
+    try std.testing.expect(std.mem.find(u8, screen, "Zq9Kw") == null);
+
+    // The same key, sent once the waiter is released, shows on the screen: the check above can see a write.
+    const sent = try interactForTest(&t, session_id, "Zq9Kw\\n");
+    defer t.alloc.free(sent);
+    try std.testing.expect(std.mem.find(u8, sent, "Zq9Kw") != null);
+}
+
+/// Sends `chars`, given as a JSON string body, to tty session `session_id` as
+/// a bridged `fx tool tty send` does, and returns the session it reports. The
+/// caller frees its `session_id` and `screen`.
+fn bridgedSendForTest(t: *TtySteeringCancelTest, session_id: []const u8, chars: []const u8) !BridgeTty {
+    var arena_state = std.heap.ArenaAllocator.init(t.alloc);
+    defer arena_state.deinit();
+    const arguments = try arena_state.allocator().print(
+        "{{\"action\":\"interact\",\"session_id\":\"{s}\",\"chars\":\"{s}\"}}",
+        .{ session_id, chars },
+    );
+    var ctx = t.context();
+    ctx.tool_call_id = "bridged-send-for-test";
+    const input = try decodeOrFail(ctx, arguments);
+    defer input.deinit(ctx.allocator);
+    var session: BridgeTty = .{};
+    const result = try callBridgedTty(ctx, input, &session);
+    defer result.deinit(ctx.allocator);
+    return session;
+}
+
+test "a bridged tty send shows a running session's screen, and its reply once the program ends starts after that screen" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    var t: TtySteeringCancelTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const session_id = try t.run("read a; printf Qa7Before$a; read b; printf Qa7After$b", 8);
+    defer t.alloc.free(session_id);
+
+    // The output of a running session is skipped, not read (`observeScreen`); the screen shows it.
+    const first = try bridgedSendForTest(&t, session_id, "1\\n");
+    defer t.alloc.free(first.session_id);
+    defer t.alloc.free(first.screen);
+    try std.testing.expect(first.running);
+    try std.testing.expect(std.mem.find(u8, first.screen, "Qa7Before1") != null);
+
+    // An ended session has no screen, so its reply is its output since the cursor, which the skip moved past the first screen.
+    const last = try bridgedSendForTest(&t, session_id, "2\\n");
+    defer t.alloc.free(last.session_id);
+    defer t.alloc.free(last.screen);
+    try std.testing.expect(!last.running);
+    try std.testing.expect(std.mem.find(u8, last.screen, "Qa7After2") != null);
+    try std.testing.expect(std.mem.find(u8, last.screen, "Qa7Before1") == null);
+}
+
+/// Starts `command` in a tty as a bridged `fx tool tty start` does, and returns
+/// the session it reports, or an empty one when the start failed. The caller
+/// frees its `session_id` and `screen`.
+fn bridgedStartForTest(t: *TtySteeringCancelTest, command: []const u8) !BridgeTty {
+    var arena_state = std.heap.ArenaAllocator.init(t.alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var login_shell_buffer: [4096]u8 = undefined;
+    const environment = try shell_resolver.environmentForShellSpec(
+        arena,
+        shell_resolver.configuredLoginShellInto(&login_shell_buffer),
+        .{ .executable = .{ .path = TtySteeringCancelTest.shell_path, .clean_start = true } },
+    );
+    const authority = command_admission.CommandExecutionAuthority{ .shell_allowed = .{
+        .fingerprint = .init(.{
+            .command = command,
+            .resolved_cwd = t.home,
+            .target_os = builtin.target.os.tag,
+            .environment = environment,
+            .execution_mode = .tty,
+        }),
+        .source = .yolo,
+    } };
+    const arguments = try arena.print(
+        "{{\"action\":\"run\",\"tty\":true,\"command\":\"{s}\",\"shell\":{{\"kind\":\"executable\",\"path\":\"{s}\",\"clean_start\":true}}}}",
+        .{ command, TtySteeringCancelTest.shell_path },
+    );
+    var ctx = t.context();
+    ctx.tool_call_id = "bridged-start-for-test";
+    ctx.execution_authority = .{ .run_command = authority };
+    const input = try decodeOrFail(ctx, arguments);
+    defer input.deinit(ctx.allocator);
+    var session: BridgeTty = .{};
+    const result = try callBridgedTty(ctx, input, &session);
+    defer result.deinit(ctx.allocator);
+    return session;
+}
+
+/// `bridge_test_seams.before_screen` for the exit race: it stops the program
+/// with TERM and waits for its exit, so the screen read that follows finds the
+/// session ended. A failed step shows as the test's own failure, since the
+/// program then still runs.
+fn endProgramBeforeScreen(ctx: tool_dispatch.DispatchContext, session_id: []const u8) void {
+    var signaled = executeAuthorizedTerminal(ctx, session_id, .{ .signal = .{
+        .session_id = session_id,
+        .signal = .terminate,
+        .authority = null,
+    } }) catch return;
+    signaled.deinit(ctx.allocator);
+    var waited = executeAuthorizedTerminal(ctx, session_id, .{ .wait = .{
+        .session_id = session_id,
+        .return_when = .exit,
+        .safety_ceiling_ms = 5_000,
+        .authority = null,
+    } }) catch return;
+    waited.deinit(ctx.allocator);
+}
+
+/// A program that runs until TERM, and then prints its last words and exits 4.
+const trapped_program = "trap 'printf Qe9Last; exit 4' TERM; while :; do sleep 0.05; done";
+
+test "a bridged tty send whose program exits before its screen is read answers with the last output and exit code, and finishes the session" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    var t: TtySteeringCancelTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const session_id = try t.run(trapped_program, 8);
+    defer t.alloc.free(session_id);
+
+    bridge_test_seams = .{ .before_screen = endProgramBeforeScreen };
+    defer bridge_test_seams = .{};
+    const sent = try bridgedSendForTest(&t, session_id, "");
+    defer t.alloc.free(sent.session_id);
+    defer t.alloc.free(sent.screen);
+
+    try std.testing.expectEqualStrings(session_id, sent.session_id);
+    try std.testing.expect(!sent.running);
+    try std.testing.expectEqual(@as(?i64, 4), sent.exit_code);
+    try std.testing.expect(std.mem.find(u8, sent.screen, "Qe9Last") != null);
+    try std.testing.expect(t.runtime.isTombstone(session_id));
+}
+
+test "a bridged tty start whose program exits before its screen is read answers with the last output and exit code, and records the session finished" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    var t: TtySteeringCancelTest = undefined;
+    try t.init();
+    defer t.deinit();
+
+    bridge_test_seams = .{ .before_screen = endProgramBeforeScreen };
+    defer bridge_test_seams = .{};
+    const started = try bridgedStartForTest(&t, trapped_program);
+    defer t.alloc.free(started.session_id);
+    defer t.alloc.free(started.screen);
+
+    try std.testing.expect(started.session_id.len != 0);
+    try std.testing.expect(!started.running);
+    try std.testing.expectEqual(@as(?i64, 4), started.exit_code);
+    try std.testing.expect(std.mem.find(u8, started.screen, "Qe9Last") != null);
+    // A start that ended never published a running session, so its entry is removed, not kept as a tombstone.
+    try std.testing.expect(!ttySessionOpen(t.context(), started.session_id));
+}
+
+test "a bridged tty start or send whose session fx fails to record reports no session" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    var t: TtySteeringCancelTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const session_id = try t.run("cat", 8);
+    defer t.alloc.free(session_id);
+
+    bridge_test_seams = .{ .fail_record = true };
+    defer bridge_test_seams = .{};
+    // The caller reports a session it got as a success, so a failed recording must leave it empty.
+    const sent = try bridgedSendForTest(&t, session_id, "");
+    try std.testing.expectEqualStrings("", sent.session_id);
+    try std.testing.expectEqualStrings("", sent.screen);
+    const started = try bridgedStartForTest(&t, "cat");
+    try std.testing.expectEqualStrings("", started.session_id);
+    try std.testing.expectEqualStrings("", started.screen);
 }

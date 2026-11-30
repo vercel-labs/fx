@@ -74,7 +74,7 @@
     {
       "id": "S11",
       "breaks": "A result whose client left is dropped without a log.",
-      "find": "/\\ out' = IF o = \"failed\" THEN {} ELSE {Log(i, \"result_dropped\")}",
+      "find": "/\\ out' = IF o \\in NoResult THEN {} ELSE {Log(i, \"result_dropped\")}",
       "replace": "/\\ out' = {}",
       "expect": "DroppedStateIsLogged"
     },
@@ -195,7 +195,7 @@
     {
       "id": "C10",
       "breaks": "A result whose client left is dropped without a log.",
-      "find": "            if (outcome != .failed) out.push(.{ .log = .{ .id = id, .drop = .result_dropped } });\n",
+      "find": "            if (outcome != .failed and outcome != .busy) out.push(.{ .log = .{ .id = id, .drop = .result_dropped } });\n",
       "replace": "",
       "expect": "DroppedStateIsLogged"
     },

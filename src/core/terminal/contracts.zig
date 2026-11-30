@@ -1755,6 +1755,7 @@ pub const StructuredErrorCode = enum {
     protocol_incompatible,
     capacity_exceeded,
     cancelled,
+    write_timed_out,
 };
 
 pub const StructuredError = struct {
@@ -1762,6 +1763,7 @@ pub const StructuredError = struct {
     code: StructuredErrorCode,
     session_id: ?[]const u8 = null,
     retryable: bool = false,
+    accepted_bytes: ?u32 = null,
 
     pub fn validate(self: StructuredError) error{InvalidSessionId}!void {
         if (self.session_id) |session_id| try validate_session_id(session_id);
@@ -2091,6 +2093,7 @@ pub const OwnedResult = union(enum) {
                     else
                         null,
                     .retryable = failure.retryable,
+                    .accepted_bytes = failure.accepted_bytes,
                 },
             },
         };

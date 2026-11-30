@@ -327,6 +327,12 @@ function reportUpdatesFor(messages: any[], callId: string): any[] {
     message.params.update.toolCallId === callId);
 }
 
+function acpTtyId(body: string, callId: string): string {
+  const id = /shell-[A-Za-z0-9_-]+/.exec(acpToolResultText(body, callId))?.[0];
+  if (!id) throw new Error(`no terminal ID in the ${callId} result`);
+  return id;
+}
+
 function acpToolResultText(body: string, callId: string): string {
   const parts = acpGatewayRequest(body).prompt.flatMap((message) =>
     Array.isArray(message.content) ? message.content : []
@@ -11887,6 +11893,54 @@ describe("acp: model-independent", () => {
         expect(output).toContain("exit=0");
         expect(output).toContain("img.png (image/png,");
         expect(request!.body).toContain(png.toString("base64"));
+
+        client.endStdin();
+        expect(await client.waitForExit()).toBe(0);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    60_000,
+  );
+
+  test(
+    "ACP bash runs fx tool tty start, send, and stop across three bash calls",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-bash-tty-");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { bash_tool: true } }));
+      const gateway = startDynamicFakeGateway((body) => {
+        if (body.includes('"toolCallId":"acp_tty_stop"')) return finalText("ACP_TTY_DONE");
+        if (!body.includes("Drive a terminal through ACP.")) return finalText("ACP_OTHER");
+        if (body.includes('"toolCallId":"acp_tty_send"')) {
+          return fakeGatewayToolCall("acp_tty_stop", "bash", { command: `${JSON.stringify(FX_BIN)} tool tty stop ${acpTtyId(body, "acp_tty_start")}; echo "exit=$?"` });
+        }
+        if (body.includes('"toolCallId":"acp_tty_start"')) {
+          return fakeGatewayToolCall("acp_tty_send", "bash", { command: `${JSON.stringify(FX_BIN)} tool tty send ${acpTtyId(body, "acp_tty_start")} $'hi\\n'; echo "exit=$?"` });
+        }
+        return fakeGatewayToolCall("acp_tty_start", "bash", { command: `${JSON.stringify(FX_BIN)} tool tty start 'read x; echo got:$x; read y'; echo "exit=$?"` });
+      });
+      let client: AcpClient | undefined;
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" },
+        });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        await client.request("session/new", { mcpServers: [] }, 2);
+        await client.readLine(); // consume session/update notification
+        await client.request("session/set_mode", { modeId: "auto" }, 3);
+        const run = await runPrompt(client, "Drive a terminal through ACP.", 60_000);
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+
+        const sent = acpToolResultText(gateway.requests.find((entry) => entry.body.includes('"toolCallId":"acp_tty_stop"'))!.body, "acp_tty_send");
+        expect(sent).toContain("got:hi");
+        expect(sent).toContain("exit=0");
+        const stopped = acpToolResultText(gateway.requests.find((entry) => entry.body.includes('"toolCallId":"acp_tty_stop"'))!.body, "acp_tty_stop");
+        expect(stopped).toContain("stopped shell-");
+        expect(stopped).toContain("exit=0");
 
         client.endStdin();
         expect(await client.waitForExit()).toBe(0);

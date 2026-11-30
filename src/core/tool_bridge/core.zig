@@ -68,9 +68,9 @@ pub const Decision = enum { allow, deny };
 pub const Delivery = enum { delivered, lost };
 
 /// How an MCP call ended. A cancelled call ends `failed`.
-pub const Outcome = enum { ok, tool_error, failed };
+pub const Outcome = enum { ok, tool_error, failed, busy };
 
-pub const ReplyOutcome = enum { ok, tool_error, failed, denied };
+pub const ReplyOutcome = enum { ok, tool_error, failed, denied, busy };
 
 /// Why a request was not admitted, in the order the checks run.
 pub const Refusal = enum { closed, unauthorized, unsupported_version, busy };
@@ -297,7 +297,7 @@ fn onCallFinished(state: State, id: RequestId, outcome: Outcome) Output {
         },
         .abandoned_call => {
             out.state.slots[index] = null;
-            if (outcome != .failed) out.push(.{ .log = .{ .id = id, .drop = .result_dropped } });
+            if (outcome != .failed and outcome != .busy) out.push(.{ .log = .{ .id = id, .drop = .result_dropped } });
         },
         .authorizing, .replying, .abandoned_auth => return logged(state, id, .stale),
     }
@@ -351,6 +351,7 @@ fn replyOutcome(outcome: Outcome) ReplyOutcome {
         .ok => .ok,
         .tool_error => .tool_error,
         .failed => .failed,
+        .busy => .busy,
     };
 }
 
