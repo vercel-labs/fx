@@ -15517,3 +15517,81 @@ test "file mutation execution freshness gives true reasons for host tools and de
         missing_reason.model_output,
     );
 }
+
+test "FXC-2262: resolveLiveToolAuthority resolves toolbox_lookup calls with target_kind none" {
+    const builtin_tools = @import("../../../builtins/tools.zig");
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const Probe = struct {
+        hooks: support.FakeAgentRuntimeDeps,
+        seen_kinds: std.ArrayList(tool_dispatch.PermissionTargetKind) = .empty,
+
+        fn resolve(
+            raw: *anyopaque,
+            _: Allocator,
+            _: ToolCall,
+            _: []const u8,
+            _: []const u8,
+            target_kind: tool_dispatch.PermissionTargetKind,
+        ) !runtime_deps.ResolvedLiveToolAuthority {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.seen_kinds.append(self.hooks.alloc, target_kind);
+            return .{
+                .authority = .{
+                    .generation = 1,
+                    .root_id = "root",
+                    .tools = &.{"shell"},
+                    .integrations = &.{},
+                    .rules = .{},
+                    .grants = &.{},
+                    .permission_mode = .ask,
+                },
+                .decision = .allow,
+            };
+        }
+    };
+
+    var probe = Probe{ .hooks = support.FakeAgentRuntimeDeps.init(alloc) };
+    defer probe.hooks.deinit();
+    defer probe.seen_kinds.deinit(alloc);
+    var deps = probe.hooks.deps();
+    deps.tool_registry = .{ .tools = &.{builtin_tools.shell} };
+    deps.live_tool_authority = .{ .context = &probe, .resolve_fn = Probe.resolve };
+
+    const plain_res = try resolveLiveToolAuthority(
+        &deps,
+        arena,
+        .{
+            .id = "call-run",
+            .name = "shell",
+            .arguments_json = "{\"action\":\"run\",\"command\":\"echo hi\"}",
+        },
+        "/tmp/workspace",
+        &.{},
+        "/tmp/workspace::echo hi",
+    );
+    try std.testing.expect(plain_res == .resolved);
+
+    const lookup_res = try resolveLiveToolAuthority(
+        &deps,
+        arena,
+        .{
+            .id = "call-lookup",
+            .name = "shell",
+            .arguments_json = "{\"action\":\"run\",\"command\":\"echo hi\"}",
+            .toolbox_lookup = .{ .permission = "terminal", .target = "*" },
+        },
+        "/tmp/workspace",
+        &.{},
+        "*",
+    );
+    try std.testing.expect(lookup_res == .resolved);
+
+    try std.testing.expectEqual(@as(usize, 2), probe.seen_kinds.items.len);
+    try std.testing.expectEqual(tool_dispatch.PermissionTargetKind.command_cwd, probe.seen_kinds.items[0]);
+    try std.testing.expectEqual(tool_dispatch.PermissionTargetKind.none, probe.seen_kinds.items[1]);
+}
