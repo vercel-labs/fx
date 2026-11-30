@@ -390,6 +390,7 @@ fn ownerHint(key: []const u8) []const u8 {
         .{ .keys = &.{"permission_mode"}, .hint = "use /permissions in a session, or --permission-mode for one run" },
         .{ .keys = &.{"permission"}, .hint = "use /permissions in a session" },
         .{ .keys = &.{"credential_source"}, .hint = "use fx login" },
+        .{ .keys = &.{"review_mode"}, .hint = profile_paths.displayText("edit ~/.fx/settings.json, or set FX_REVIEW_MODE for one run") },
         .{ .keys = &.{"review_model"}, .hint = profile_paths.displayText("edit ~/.fx/settings.json, or set FX_REVIEW_MODEL for one run") },
         .{ .keys = &.{ "workspaces", "additional_directories" }, .hint = "use fx workspace" },
         .{ .keys = &.{ "enabledMcpjsonServers", "disabledMcpjsonServers" }, .hint = "use fx mcp approve or reject" },
@@ -597,12 +598,12 @@ pub const resolved_keys = [_][]const u8{
     "fast_mode",             "first_call_tool_choice",         "max_agent_steps",
     "max_tool_result_bytes", "permission_mode",                "prompt_history.enabled",
     "provider",              "provider_order",                 "provider_strict",
-    "review_model",          "rex_resume_rule",                "rex_session_rename",
-    "sandbox_project",       "sandbox_team",                   "session_titles",
-    "slash_menu_categories", "sound.attention_required",       "sound.max",
-    "sound.turn_end",        "status_line.context",            "status_line.session",
-    "status_line.workspace", "theme",                          "ultrafast_mode",
-    "update_channel",
+    "review_mode",           "review_model",                   "rex_resume_rule",
+    "rex_session_rename",    "sandbox_project",                "sandbox_team",
+    "session_titles",        "slash_menu_categories",          "sound.attention_required",
+    "sound.max",             "sound.turn_end",                 "status_line.context",
+    "status_line.session",   "status_line.workspace",          "theme",
+    "ultrafast_mode",        "update_channel",
 };
 
 /// Keys `fx config` shows as the files set them: objects fx checks with its
@@ -649,6 +650,7 @@ pub fn effectiveValue(
         return .{ .value = .{ .array = array } };
     }
     if (eql(u8, key, "provider_strict")) return boolean(state.provider_strict);
+    if (eql(u8, key, "review_mode")) return string(state.review_mode.label());
     if (eql(u8, key, "review_model")) return if (state.review_model.len == 0) .none else string(state.review_model);
     if (eql(u8, key, "rex_resume_rule")) return boolean(state.rex_resume_rule);
     if (eql(u8, key, settings_keys.sandbox_project_key)) return if (state.sandbox_project.len == 0) .none else string(state.sandbox_project);

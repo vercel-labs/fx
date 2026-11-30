@@ -106,6 +106,8 @@ test {
     _ = @import("gateway/tool_call_ids.zig");
     _ = @import("gateway/vercel_model_policy.zig");
     _ = @import("gateway/vercel_protocol.zig");
+    _ = @import("builtins/gateway/review_model_catalog.zig");
+    _ = @import("builtins/gateway/decision_provider.zig");
     _ = @import("main.zig");
     _ = @import("tools/agent/ask_user_question.zig");
     _ = @import("tools/capabilities/toolbox.zig");

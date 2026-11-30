@@ -3361,6 +3361,31 @@ pub const PermissionMode = enum {
     }
 };
 
+/// Selects whether auto-mode permission review uses a language-model chat
+/// reviewer or a first-class Decision Model provider.
+pub const ReviewMode = enum {
+    language_model,
+    decision_model,
+
+    pub fn parse(raw: []const u8) ?ReviewMode {
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (std.ascii.eqlIgnoreCase(trimmed, "language_model") or std.ascii.eqlIgnoreCase(trimmed, "language-model")) {
+            return .language_model;
+        }
+        if (std.ascii.eqlIgnoreCase(trimmed, "decision_model") or std.ascii.eqlIgnoreCase(trimmed, "decision-model")) {
+            return .decision_model;
+        }
+        return null;
+    }
+
+    pub fn label(self: ReviewMode) []const u8 {
+        return switch (self) {
+            .language_model => "language_model",
+            .decision_model => "decision_model",
+        };
+    }
+};
+
 pub const RuleDecision = enum {
     none,
     allow,

@@ -91,6 +91,11 @@ pub fn collect(arena: Allocator, provider: model_provider.ProviderId) ![]Overrid
             } else |_| {}
         }
     }
+    if (getenv("FX_REVIEW_MODE")) |raw| {
+        if (types.ReviewMode.parse(raw)) |mode| {
+            try list.append(arena, .{ .variable = "FX_REVIEW_MODE", .key = "review_mode", .value = .{ .string = mode.label() } });
+        }
+    }
     if (getenv("FX_PROVIDER_ORDER")) |raw| {
         switch (config_runtime.parseProviderOrderList(arena, raw)) {
             .ok => |maybe_order| if (maybe_order) |order| {

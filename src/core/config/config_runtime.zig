@@ -90,6 +90,9 @@ pub const Settings = struct {
     /// Optional review-model override for automatic permission review. Owned by
     /// this Settings; freed in deinit. Null keeps the provider's default.
     review_model: ?[]const u8 = null,
+    /// Optional review-mode override (`language_model` or `decision_model`) for
+    /// automatic permission review. Null keeps `language_model`.
+    review_mode: ?types.ReviewMode = null,
     /// Vercel team slug the remote runner copies a repository into, owned. Null
     /// leaves the team to the Vercel CLI. Profile-only.
     sandbox_team: ?[]const u8 = null,
@@ -1961,6 +1964,16 @@ pub fn applyEnvSettingOverrides(alloc: Allocator, settings: *Settings) !void {
             }
         }
     }
+    if (io_mod.getenv("FX_REVIEW_MODE")) |mode_override| {
+        const trimmed = std.mem.trim(u8, mode_override, " \t\r\n");
+        if (trimmed.len > 0) {
+            if (types.ReviewMode.parse(trimmed)) |mode| {
+                settings.review_mode = mode;
+            } else {
+                debug_trace.logf("config", "ignoring invalid FX_REVIEW_MODE value", .{});
+            }
+        }
+    }
 }
 
 pub fn applySettingOverrides(alloc: Allocator, settings: *Settings, overrides: []const SettingOverride) !void {
@@ -2297,6 +2310,14 @@ fn parseProfileOnlyFields(
                 return error.InvalidReviewModelValue;
             };
             settings.review_model = try alloc.dupe(u8, trimmed);
+        }
+    }
+
+    if (root.object.get("review_mode")) |review_mode_value| {
+        if (review_mode_value != .string) return error.InvalidReviewModeType;
+        const trimmed = std.mem.trim(u8, review_mode_value.string, " \t\r\n");
+        if (trimmed.len > 0) {
+            settings.review_mode = types.ReviewMode.parse(trimmed) orelse return error.InvalidReviewModeValue;
         }
     }
 
@@ -2673,6 +2694,7 @@ fn mergeSettings(target: *Settings, incoming: *Settings, alloc: Allocator) !void
         target.review_model = value;
         incoming.review_model = null;
     }
+    if (incoming.review_mode) |value| target.review_mode = value;
     if (incoming.sandbox_team) |value| {
         if (target.sandbox_team) |old| alloc.free(old);
         target.sandbox_team = value;

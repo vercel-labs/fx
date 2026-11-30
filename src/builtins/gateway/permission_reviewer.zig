@@ -7,6 +7,8 @@ const stream_provider = @import("../../core/agent/stream_provider.zig");
 const vercel_protocol = @import("../../gateway/vercel_protocol.zig");
 const vercel_model_policy = @import("../../gateway/vercel_model_policy.zig");
 const typesafe_permission_reviewer = @import("typesafe_permission_reviewer.zig");
+const review_model_catalog = @import("review_model_catalog.zig");
+const io_mod = @import("../../core/shared/io.zig");
 const token_pass = @import("../../core/gateway/token_pass.zig");
 const token_pass_team = @import("../../core/gateway/token_pass_team.zig");
 
@@ -61,6 +63,19 @@ fn reviewGateway(
     if (typesafe_permission_reviewer.isJevModelId(selected)) {
         debug_trace.logf("permission", "event=auto_review_provider_selected provider={s}", .{typesafe_permission_reviewer.review_model_id});
         return typesafe_permission_reviewer.review(null, alloc, input, request);
+    }
+    // The default and Token Pass selection are the built-in language route.
+    // An explicit override instead needs positive evidence of its model type.
+    if (input.reviewer_model.len > 0) {
+        var fallback_cancel = std.atomic.Value(bool).init(false);
+        const cancel = input.cancel_flag orelse &fallback_cancel;
+        const deadline: std.Io.Clock.Timestamp = .fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(permission_auto_classifier.Reviewer.default_timeout_ms) });
+        const kind = review_model_catalog.lookup(alloc, input.endpoint, selected, cancel, deadline) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (cancel.load(.seq_cst)) return error.Cancelled;
+            return .{ .invalid = .provider_failed };
+        };
+        if (kind != .language) return .{ .invalid = .review_model_mode_mismatch };
     }
     return reviewGatewayConfig(.{
         .api_key = if (input.credential_source == .host_managed) null else input.credential,

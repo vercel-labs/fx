@@ -30,6 +30,7 @@ const file_mutation_contract = @import("file_mutation_contract.zig");
 const hooks = @import("../hooks/hooks.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const permission_auto_classifier = @import("../permissions/auto_classifier.zig");
+const decision_api = @import("../decision/decision.zig");
 const permissions = @import("../permissions/permissions.zig");
 const glob_pattern = @import("../workspace/glob_pattern.zig");
 const permission_prompter = @import("../permissions/permission_prompter.zig");
@@ -174,6 +175,7 @@ pub const Context = struct {
     /// Resolved review-model override for automatic permission review. Empty
     /// keeps the reviewer provider's compiled default.
     reviewer_model: []const u8 = "",
+    review_mode: types.ReviewMode = .language_model,
     permission_review_turn: ?permission_auto_classifier.ReviewTurnContext = null,
     root_user_intent_context: []const u8 = "",
     root_user_messages: []const []const u8 = &.{},
@@ -261,6 +263,8 @@ pub const Context = struct {
     /// The MCP servers the toolbox menu lists.
     toolbox_mcp_servers: []const []const u8 = &.{},
     permission_reviewer_provider: ?permission_auto_classifier.Provider = null,
+    decision_model_provider: ?decision_api.Provider = null,
+    default_decision_model: ?[]const u8 = null,
     auto_classifier: permission_auto_classifier.Classifier =
         permission_auto_classifier.Classifier.disabled(),
     web_fetch_runtime: ?*web_fetch_runtime.Runtime = null,
@@ -373,17 +377,24 @@ pub const Context = struct {
 
     fn admissionAutoClassifier(self: Context) permission_auto_classifier.Classifier {
         if (self.auto_classifier.enabled()) return self.auto_classifier;
-        const provider = self.permission_reviewer_provider orelse
+        if (self.review_mode == .language_model and self.permission_reviewer_provider == null) {
             return permission_auto_classifier.Classifier.disabled();
-        return permission_auto_classifier.Classifier.withProvider(provider, .{
-            .credential = self.api_key,
-            .credential_source = self.credential_source,
-            .account_id = self.account_id,
-            .tenant = self.gateway_team,
-            .endpoint = self.gateway_chat_url,
-            .reviewer_model = self.reviewer_model,
-            .cancel_flag = self.cancel_flag,
-        });
+        }
+        return permission_auto_classifier.Classifier.withProviders(
+            self.permission_reviewer_provider,
+            self.decision_model_provider,
+            self.default_decision_model,
+            .{
+                .credential = self.api_key,
+                .credential_source = self.credential_source,
+                .account_id = self.account_id,
+                .tenant = self.gateway_team,
+                .endpoint = self.gateway_chat_url,
+                .reviewer_model = self.reviewer_model,
+                .review_mode = self.review_mode,
+                .cancel_flag = self.cancel_flag,
+            },
+        );
     }
 };
 

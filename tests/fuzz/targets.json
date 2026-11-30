@@ -147,6 +147,8 @@
     {"name": "vercel_config_remote", "module": "fx", "test": "a remote section parses or is refused on fuzzed bytes, and a parsed remote keeps the strings its JSON gave", "iterations": 200000},
     {"name": "vercel_consent_record", "module": "fx", "test": "a consent record parses or is refused on fuzzed bytes, and what parses writes back the same", "iterations": 300000},
     {"name": "vercel_wait_answer", "module": "fx", "test": "a wait answer parses or is refused, and a parsed exit code holds when it is written back, on fuzzed bytes", "iterations": 200000},
+    {"name": "review_model_catalog", "module": "fx", "test": "review catalog parses fuzzed model metadata without inferring a type", "iterations": 200000},
+    {"name": "gateway_decision_envelope", "module": "fx", "test": "fuzzed gateway decision envelopes preserve answer identity", "iterations": 200000},
     {"name": "gateway_json_decode", "module": "fx", "test": "gateway JSON body decode stays bounded and round-trips gzip on fuzzed bytes", "iterations": 20000},
     {"name": "next_word_piece_end", "module": "fx", "test": "nextWordPieceEnd stays within bounds and preserves UTF-8 and ANSI escape boundaries", "iterations": 620000},
     {"name": "hook_file_parse", "module": "fx", "test": "a hook file parses into owned hooks and diagnostics for fuzzed bytes", "iterations": 500000},

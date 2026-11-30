@@ -537,6 +537,8 @@ export type FakeGatewayModelRequest = {
 };
 
 export type FakeGatewayOptions = {
+  // Public /v1/models catalog, distinct from the coding-agent model picker.
+  publicModels?: Array<{ id: string; type: string }>;
   models?:
     | FakeGatewayModel[]
     | ((request: Request) =>
@@ -596,10 +598,15 @@ function serveFakeGateway(
   const titleRequests: Array<{ body: string; headers: Headers }> = [];
   const titleResponses = [...(options.titleResponses ?? [])];
   const modelRequests: FakeGatewayModelRequest[] = [];
+  const publicModelRequests: FakeGatewayModelRequest[] = [];
   const server = Bun.serve({
     port: 0,
     idleTimeout: 0,
     async fetch(req) {
+      if (req.method === "GET" && new URL(req.url).pathname === "/v1/models" && options.publicModels) {
+        publicModelRequests.push({ headers: new Headers(req.headers), url: req.url });
+        return Response.json({ data: options.publicModels });
+      }
       if (new URL(req.url).pathname === "/coding-agent/v1/models") {
         modelRequests.push({ headers: new Headers(req.headers), url: req.url });
         const models = typeof options.models === "function"
@@ -685,6 +692,7 @@ function serveFakeGateway(
     evaluationRequests,
     titleRequests,
     modelRequests,
+    publicModelRequests,
     requestCount() {
       return requests.length;
     },

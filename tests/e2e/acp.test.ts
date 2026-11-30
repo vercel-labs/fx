@@ -2077,6 +2077,47 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
+  for (const hostManaged of [false, true]) {
+    test(
+      `ACP decision review ${hostManaged ? "holds the action without host evaluation support" : "uses the configured evaluation model"}`,
+      async () => {
+        const root = createIsolatedRoot("fx-acp-decision-review-");
+        const model = "fixture/permission-decisions";
+        const marker = join(root.workspace, "reviewed.txt");
+        writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ review_mode: "decision_model", review_model: model }));
+        const gateway = startFakeGateway([
+          fakeShellRun("reviewed_action", "touch reviewed.txt"),
+          finalText("Finished."),
+        ], { publicModels: [{ id: model, type: "evaluation" }] });
+        try {
+          client = await AcpClient.create({
+            cwd: root.workspace,
+            env: {
+              ...fakeGatewayEnv(root, gateway),
+              ...(hostManaged ? { FX_AUTH_MODE: "host-managed", AI_GATEWAY_API_KEY: undefined } : {}),
+            },
+          });
+          await startAutoSession(client);
+          const result = await runPrompt(client, "Create reviewed.txt.", TIMEOUT);
+          expect(result.promptResult.result.stopReason).toBe("end_turn");
+          expect(gateway.classifierRequests).toHaveLength(0);
+          expect(gateway.evaluationRequests.map((r) => JSON.parse(r.body).model)).toEqual(hostManaged ? [] : [model]);
+          expect(existsSync(marker)).toBe(!hostManaged);
+          if (hostManaged) {
+            expect(gateway.publicModelRequests).toHaveLength(0);
+            expect(gateway.requests.at(-1)?.body).toContain("decision_provider_unavailable");
+          }
+          expect(client.stderr).toBe("");
+        } finally {
+          await client?.close();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
   test(
     "host-managed ACP sessions stream without local credentials",
     async () => {
