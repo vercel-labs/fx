@@ -3,6 +3,8 @@
 
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
+const poll_once = @import("../shared/poll_once.zig");
+const signal_storm = @import("../shared/testing_signal_storm.zig");
 
 extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
 
@@ -47,7 +49,11 @@ pub const Signal = struct {
             const left = deadline - std.Io.Clock.awake.now(io).toMilliseconds();
             if (left <= 0) return error.Timeout;
             var fds = [_]std.posix.pollfd{.{ .fd = self.file.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-            if (try std.posix.poll(&fds, @intCast(left)) == 0) return error.Timeout;
+            switch (try poll_once.pollOnce(&fds, left)) {
+                .interrupted => continue,
+                .timed_out => return error.Timeout,
+                .ready => {},
+            }
             const n = try std.posix.read(self.file.handle, buf[filled..]);
             if (n == 0) return error.EndOfStream;
             filled += n;
@@ -84,4 +90,26 @@ test "a signal with no writer times out" {
 
     var buf: [64]u8 = undefined;
     try std.testing.expectError(error.Timeout, signal.waitLine(&buf, 10));
+}
+
+test "a signal with no writer keeps its deadline while SIGUSR1 interrupts the wait" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    var signal = try Signal.create(alloc, dir, "pid");
+    defer signal.deinit(alloc);
+
+    var storm: signal_storm.Storm = .{};
+    try storm.start();
+    defer storm.stop();
+    var buf: [64]u8 = undefined;
+    const started_ms = io_mod.milliTimestamp();
+    try std.testing.expectError(error.Timeout, signal.waitLine(&buf, 300));
+    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
+    std.testing.expect(elapsed_ms < 1_000) catch |err| {
+        std.debug.print("the line wait took {d} ms against its 300 ms deadline\n", .{elapsed_ms});
+        return err;
+    };
 }

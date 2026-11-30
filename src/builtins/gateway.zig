@@ -863,7 +863,7 @@ fn fetchCredits(
         return creditsErrorSnapshot(alloc, "AI Gateway credits are unavailable for a Grok subscription.");
     }
     if (input.credential_source == .google_subscription) {
-        return creditsErrorSnapshot(alloc, "AI Gateway credits are unavailable for a Google AI Pro or Ultra plan.");
+        return creditsErrorSnapshot(alloc, "AI Gateway credits are unavailable for a Google AI Ultra plan.");
     }
     if (input.credential_source == .gemini_api_key) {
         return creditsErrorSnapshot(alloc, "AI Gateway credits are unavailable for a Gemini API key.");
@@ -1132,6 +1132,13 @@ fn executeOAuthRequest(
         .alloc = alloc,
         .request = request,
     };
+    if (request.send_gate) |gate| return gateway_client.runBoundedSendGatedOperation(
+        oauth_transport.Response,
+        alloc,
+        gate,
+        deadline,
+        &operation,
+    );
     return gateway_client.runBoundedHttpOperation(
         oauth_transport.Response,
         alloc,
@@ -1157,7 +1164,7 @@ const OAuthHttpOperation = struct {
             break :blk extra_headers_buf[0..1];
         } else &.{};
 
-        var result = gateway_client.fetchOnOpenJobWithResponseHeaders(self.alloc, .{
+        var result = gateway_client.fetchOnOpenJobWithResponseHeaders(self.alloc, self.request.send_gate, .{
             .location = .{ .url = self.request.url },
             .method = switch (self.request.method) {
                 .get => .GET,
@@ -2975,7 +2982,7 @@ fn fetchCatalogFromLoopbackAnswer(alloc: std.mem.Allocator, answer: []const u8) 
     var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
     const models_url = try server.url(alloc, models_path);
     defer alloc.free(models_url);
-    const env = try ModelsUrlTestEnv.install(alloc, models_url);
+    const env = try raw_answer_testing.Env.install(alloc, &.{.{ e2e_gateway_models_url_env, models_url }});
     defer env.deinit();
     const result = try model_catalog_provider.fetch(alloc, .{
         .access = .{ .public_only = .no_credential },
@@ -3076,7 +3083,7 @@ test "AI Gateway catalog keeps a refused connection transport and not retryable"
     const port = try closedLoopbackPort();
     const models_url = try alloc.print("http://127.0.0.1:{d}{s}", .{ port, models_path });
     defer alloc.free(models_url);
-    const env = try ModelsUrlTestEnv.install(alloc, models_url);
+    const env = try raw_answer_testing.Env.install(alloc, &.{.{ e2e_gateway_models_url_env, models_url }});
     defer env.deinit();
     var result = try model_catalog_provider.fetch(alloc, .{
         .access = .{ .public_only = .no_credential },
@@ -3096,38 +3103,13 @@ fn modelCatalogUrl(alloc: Allocator, path: []const u8, base_url_override: ?[]con
     return alloc.print("{s}{s}", .{ base_url, path });
 }
 
-const ModelsUrlTestEnv = struct {
-    alloc: std.mem.Allocator,
-    map: std.process.Environ.Map,
-
-    fn install(alloc: std.mem.Allocator, models_url: []const u8) !*ModelsUrlTestEnv {
-        const self = try alloc.create(ModelsUrlTestEnv);
-        errdefer alloc.destroy(self);
-        self.* = .{
-            .alloc = alloc,
-            .map = std.process.Environ.Map.init(alloc),
-        };
-        errdefer self.map.deinit();
-        try self.map.put(e2e_gateway_models_url_env, models_url);
-        io_mod.setEnvironMap(&self.map);
-        return self;
-    }
-
-    fn deinit(self: *ModelsUrlTestEnv) void {
-        io_mod.resetEnvironForTest();
-        self.map.deinit();
-        const alloc = self.alloc;
-        alloc.destroy(self);
-    }
-};
-
-fn installLoopbackModelsEnv(alloc: std.mem.Allocator, port: u16) !*ModelsUrlTestEnv {
+fn installLoopbackModelsEnv(alloc: std.mem.Allocator, port: u16) !*raw_answer_testing.Env {
     const models_url = try alloc.print(
         "http://127.0.0.1:{d}/v1/models",
         .{port},
     );
     defer alloc.free(models_url);
-    return ModelsUrlTestEnv.install(alloc, models_url);
+    return raw_answer_testing.Env.install(alloc, &.{.{ e2e_gateway_models_url_env, models_url }});
 }
 
 test "Gateway catalog provider rejects subscription credentials before HTTP" {
@@ -3876,8 +3858,12 @@ test "gateway catalog controls are explicit ordered and bounded" {
 test "an OAuth request stops at once when cancelled during a lookup that hangs" {
     const stuck_lookup_testing = @import("../gateway/stuck_lookup_testing.zig");
     var stuck = stuck_lookup_testing.StuckLookups.install();
-    defer gateway_client.waitForOwnClientOpenJobs() catch {};
-    defer stuck.deinit();
+    defer {
+        stuck.release();
+        // A job that is still open fails the test's leak check.
+        gateway_client.waitForOwnClientOpenJobs() catch {};
+        stuck.deinit();
+    }
     var cancel = std.atomic.Value(bool).init(false);
     const canceller = try stuck.cancelOnceStuck(&cancel);
     defer canceller.join();

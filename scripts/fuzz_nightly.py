@@ -14,6 +14,10 @@ the output folder with the log and `result.json`.
 `report` opens the target's GitHub issue, or comments on it when one is
 already open.
 
+`check` runs one Debug fuzz search (`zig build fuzz --fuzz=<iterations>`,
+without `-Doptimize=`) and verifies the registered `Fuzz test:` and a
+non-zero `Coverage:` line, used by `.github/workflows/fuzz-debug-search.yml`.
+
 Two Zig 0.17 behaviors shape this script. `zig build --fuzz` exits 0 even
 when it finds a failure, so a round is judged by its `error: test` line. The
 input it copies to `.zig-cache/f/crash` can be empty, so the inputs are also
@@ -46,6 +50,7 @@ INPUT_HEADER = struct.Struct("<QIII")
 INPUT_FILE_NAME = re.compile(r"in[0-9a-f]+")
 
 DEFAULT_BUDGET_SECONDS = 20 * 60
+DEFAULT_CHECK_ITERATIONS = 1000
 # Compiling the instrumented test binary has taken up to about seven minutes
 # on a hosted runner, so it gets its own limit instead of a round's.
 DEFAULT_BUILD_TIMEOUT_SECONDS = 15 * 60
@@ -182,7 +187,7 @@ def check_debug_fuzz(
     target: Target,
     root: pathlib.Path,
     *,
-    iterations: int = 1000,
+    iterations: int = DEFAULT_CHECK_ITERATIONS,
     timeout: float = DEFAULT_BUILD_TIMEOUT_SECONDS,
     runner: Runner = run_process,
 ) -> tuple[str, Outcome]:
@@ -420,6 +425,24 @@ def report(
     return "opened an issue"
 
 
+def _run_debug_check(
+    target_name: str,
+    iterations: int,
+) -> int:
+    target = find_target(load_targets(), target_name)
+    status, outcome = check_debug_fuzz(
+        target, REPO_ROOT, iterations=iterations, runner=run_process
+    )
+    if outcome.output:
+        sys.stdout.write(outcome.output)
+        if not outcome.output.endswith("\n"):
+            sys.stdout.write("\n")
+    if status != STATUS_OK:
+        print(f"error: Debug fuzz check failed ({status}) for {target.name}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python3 -m scripts.fuzz_nightly")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -442,7 +465,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     check = commands.add_parser("check", help="run one Debug fuzz search and verify output and coverage")
     check.add_argument("--target", required=True)
-    check.add_argument("--iterations", type=int, default=1000)
+    check.add_argument("--iterations", type=int, default=DEFAULT_CHECK_ITERATIONS)
 
     args = parser.parse_args(argv)
     try:
@@ -451,16 +474,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"targets={json.dumps(names)}")
             return 0
         if args.command == "check":
-            target = find_target(load_targets(), args.target)
-            status, outcome = check_debug_fuzz(target, REPO_ROOT, iterations=args.iterations)
-            if outcome.output:
-                sys.stdout.write(outcome.output)
-                if not outcome.output.endswith("\n"):
-                    sys.stdout.write("\n")
-            if status != STATUS_OK:
-                print(f"error: Debug fuzz check failed ({status}) for {target.name}", file=sys.stderr)
-                return 1
-            return 0
+            return _run_debug_check(args.target, args.iterations)
         if args.command == "run":
             target = find_target(load_targets(), args.target)
             result = fuzz_target(

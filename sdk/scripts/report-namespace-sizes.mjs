@@ -53,6 +53,7 @@ const WASM_TAG_ATTRIBUTE_BYTES = 1;
 
 const ELF_MAGIC = [0x7f, 0x45, 0x4c, 0x46];
 const ELF64_HEADER_BYTES = 64;
+const ELF64_SECTION_HEADER_BYTES = 64;
 const ELF_CLASS_OFFSET = 4;
 const ELF_CLASS_64 = 2;
 const ELF_DATA_OFFSET = 5;
@@ -268,6 +269,9 @@ function readElfSection(bytes, at) {
 function readElfSections(bytes) {
   const tableOffset = Number(bytes.readBigUInt64LE(ELF_SECTION_TABLE_OFFSET_AT));
   const entryBytes = bytes.readUInt16LE(ELF_SECTION_ENTRY_BYTES_AT);
+  if (entryBytes < ELF64_SECTION_HEADER_BYTES) {
+    throw new Error("an ELF section header is smaller than 64 bytes");
+  }
   const count = bytes.readUInt16LE(ELF_SECTION_COUNT_AT);
   if (tableOffset + count * entryBytes > bytes.length) {
     throw new Error("the section header table runs past the end of the file");
@@ -297,7 +301,7 @@ function readElfSymbol(bytes, at) {
 function readStringTableName(bytes, strtab, nameOffset) {
   const start = strtab.offset + nameOffset;
   const end = bytes.indexOf(0, start);
-  if (end === -1 || end > strtab.offset + strtab.size) {
+  if (nameOffset >= strtab.size || end === -1 || end >= strtab.offset + strtab.size) {
     throw new Error("a symbol name runs past its string table");
   }
   return bytes.toString("utf8", start, end);

@@ -5,10 +5,9 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
 import {
   fakeGatewayFinalText,
-  isComposerLine,
   isEmptyComposerLine,
   lastComposerLine,
   startDynamicFakeGateway,
@@ -58,8 +57,7 @@ function rows(start: string): ReportRow[] {
 }
 
 function liveComposerLine(pane: string): string {
-  const lines = pane.split("\n").filter(isComposerLine);
-  return lines[lines.length - 1] ?? "";
+  return lastComposerLine(pane) ?? "";
 }
 
 function composerText(pane: string): string {
@@ -1025,7 +1023,12 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       };
 
       const seedProc = Bun.spawn([FX_BIN, "usage", "--period", "month"], {
-        env,
+        env: fxChildEnv({
+          ...usageEnv(gateway.baseUrl, clock),
+          HOME: realpathSync(home),
+          AI_GATEWAY_API_KEY: "e2e-usage-key",
+          FX_SOUND: "0",
+        }),
         stdout: "pipe",
         stderr: "pipe",
       });
@@ -1488,12 +1491,12 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       // Another fx process writes Day 2's cache file while its clock is Day 2.
       allowDay2 = true;
       const seedProc = Bun.spawn([FX_BIN, "usage", "--period", "month"], {
-        env: {
+        env: fxChildEnv({
           ...usageEnv(gateway.baseUrl, clock2),
           HOME: realpathSync(home),
           AI_GATEWAY_API_KEY: "e2e-usage-key",
-          VERCEL_OIDC_TOKEN: undefined,
-        },
+          FX_SOUND: "0",
+        }),
         stdout: "pipe",
         stderr: "pipe",
       });
@@ -1517,6 +1520,82 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       expect(reopened).not.toContain("$40.50");
       expect(reopened).not.toContain("$40.00");
       expect(reopened).not.toContain("$22.50");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "2236_E1: /usage with unwritable cache drops Day 2 month after clock moves back to Day 1 and today returns 500",
+    async () => {
+      const DAY_MS = 24 * 60 * 60 * 1000;
+      const DAY1_MS = USAGE_NOW_MS - DAY_MS;
+      const DAY1 = utcDate(DAY1_MS);
+      const DAY2 = TODAY;
+      const root = mkdtempSync(join(tmpdir(), "fx-tui-usage-today500-"));
+      const home = join(root, "home");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      // Block ~/.fx/usage-cache with a regular file so Day 2 lives only in memory.
+      writeFileSync(join(home, ".fx", "usage-cache"), "not-a-directory\n");
+      const clock = join(root, "clock");
+      writeUsageClock(clock, USAGE_NOW_MS);
+
+      let phase: "day2" | "day1" = "day2";
+      let day1TodayCalls = 0;
+      const fake = usageFake({
+        report: (from) => {
+          if (phase === "day2") {
+            if (from === DAY2) {
+              return [{ model: "provider/day2-today", request_count: 2, input_tokens: 10, output_tokens: 5, total_cost: 0.5 }];
+            }
+            if (from === "2026-10-06") {
+              return [{ model: "provider/week-d2", request_count: 6, input_tokens: 60, output_tokens: 20, total_cost: 22.5 }];
+            }
+            if (from === "2026-10-01") {
+              return [{ model: "provider/month-d2", request_count: 15, input_tokens: 150, output_tokens: 60, total_cost: 40.0 }];
+            }
+            return [];
+          }
+          if (from === DAY1) day1TodayCalls += 1;
+          return new Response("gateway error", { status: 500 });
+        },
+      });
+      const gateway = startFakeGateway([], { usage: fake.handler });
+      stop = () => {
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      };
+      const env = {
+        ...usageEnv(gateway.baseUrl, clock),
+        HOME: realpathSync(home),
+        AI_GATEWAY_API_KEY: "e2e-usage-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+      };
+
+      session = await TmuxSession.create({ env });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("/usage");
+      const day2Pane = await session.waitForPane(
+        (pane) => pane.includes("provider/month-d2") && !pane.includes("updating"),
+        TIMEOUT,
+      );
+      expect(day2Pane).toMatch(/month\s+\$40\.50/);
+
+      // Step clock back to Day 1 and refresh while Day 1 today fails with 500 (no partial entry).
+      phase = "day1";
+      writeUsageClock(clock, DAY1_MS);
+      await session.sendHexBytes(["12"]);
+
+      const day1Pane = await session.waitForPane(
+        (pane) => day1TodayCalls >= 1 && pane.includes("AI Gateway error") && !pane.includes("updating"),
+        TIMEOUT,
+      );
+      expect(day1Pane).toContain("(press ctrl+r to retry)");
+      expect(day1Pane).not.toContain("provider/month-d2");
+      expect(day1Pane).not.toContain("provider/week-d2");
+      expect(day1Pane).not.toContain("$40.50");
+      expect(day1Pane).not.toContain("$40.00");
+      expect(day1Pane).not.toContain("$22.50");
     },
     TIMEOUT * 2,
   );

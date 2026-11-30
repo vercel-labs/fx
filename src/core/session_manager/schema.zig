@@ -402,6 +402,7 @@ pub const Fields = struct {
             values[n] = object[i..value_end];
             n += 1;
             i = value_end;
+            if (i >= object.len) return error.Unusual;
             if (i == object.len - 1) break;
             if (object[i] != ',') return error.Unusual;
             i += 1;
@@ -416,6 +417,9 @@ pub const Fields = struct {
         switch (bytes[i]) {
             '"' => return stringEnd(bytes, i),
             '{', '[' => {
+                // Bit `d` of `arrays` is 1 when the bracket open at depth `d` is `[`.
+                const max_nesting = @bitSizeOf(u64);
+                var arrays: u64 = 0;
                 var depth: usize = 0;
                 var j = i;
                 while (j < bytes.len) {
@@ -424,9 +428,16 @@ pub const Fields = struct {
                             j = stringEnd(bytes, j) orelse return null;
                             continue;
                         },
-                        '{', '[' => depth += 1,
+                        '{', '[' => {
+                            if (depth == max_nesting) return null;
+                            const bit = @as(u64, 1) << @intCast(depth);
+                            arrays = if (bytes[j] == '[') arrays | bit else arrays & ~bit;
+                            depth += 1;
+                        },
                         '}', ']' => {
                             depth -= 1;
+                            const opened_array = (arrays & (@as(u64, 1) << @intCast(depth))) != 0;
+                            if (opened_array != (bytes[j] == ']')) return null;
                             if (depth == 0) return j + 1;
                         },
                         else => {},
@@ -518,7 +529,13 @@ pub fn rawElements(arena: std.mem.Allocator, array: []const u8) BodyError![]cons
     var out: std.ArrayList([]const u8) = .empty;
     var scanner = std.json.Scanner.initCompleteInput(arena, array);
     if ((scanner.next() catch return error.BadBody) != .array_begin) return error.BadBody;
-    while ((scanner.peekNextTokenType() catch return error.BadBody) != .array_end) {
+    while (true) {
+        switch (scanner.peekNextTokenType() catch return error.BadBody) {
+            .array_end => break,
+            // skipValue is unreachable at a closer or the end, so refuse them here.
+            .object_end, .end_of_document => return error.BadBody,
+            else => {},
+        }
         const start = scanner.cursor;
         scanner.skipValue() catch return error.BadBody;
         try out.append(arena, std.mem.trimStart(u8, array[start..scanner.cursor], ", \t\r\n"));
@@ -951,6 +968,27 @@ fn fuzzHeader(_: void, smith: *testing.Smith) anyerror!void {
         try testing.expect(h.len <= bytes.len);
         try testing.expect(h.seq >= 1 and h.v >= 1);
     } else |_| {}
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    if (rawElements(arena_state.allocator(), bytes)) |_| {} else |_| {}
+}
+
+test "rawElements refuses an array that closes with another bracket or ends early" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const broken = [_][]const u8{ "[\"S256\"}", "[1}", "[}", "[[1}]", "[\"a\"", "[", "[\"a\"," };
+    for (broken) |array| try testing.expectError(error.BadBody, rawElements(arena_state.allocator(), array));
+}
+
+test "rawElements returns each element's raw bytes from a valid array" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const elements = try rawElements(arena, "[[1,[2]],{\"k\":\"v\\u0041\"},\"e\\\"s\",true,null,-1.5e3]");
+    const expected = [_][]const u8{ "[1,[2]]", "{\"k\":\"v\\u0041\"}", "\"e\\\"s\"", "true", "null", "-1.5e3" };
+    try testing.expectEqual(expected.len, elements.len);
+    for (expected, elements) |want, got| try testing.expectEqualStrings(want, got);
+    try testing.expectEqual(@as(usize, 0), (try rawElements(arena, "[]")).len);
 }
 
 test "Fields fast paths decode exactly what the full parse decodes" {
@@ -976,6 +1014,64 @@ test "Fields fast paths decode exactly what the full parse decodes" {
     try std.testing.expectEqual(@as(?u64, 42), fastValue(u64, "42"));
     try std.testing.expectEqualStrings("plain", fastValue([]const u8, "\"plain\"").?);
     try std.testing.expect(fastValue([]const u8, "\"a\\nb\"") == null);
+}
+
+test "Fields fast path refuses damaged objects and never disagrees with the strict parse" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Same = struct {
+        fn check(a: std.mem.Allocator, object: []const u8) !void {
+            const want = Fields.parseObjectStrict(a, object);
+            const got = Fields.parseObject(a, object);
+            if (want) |w| {
+                const g = try got;
+                try std.testing.expectEqual(w.names.len, g.names.len);
+                for (w.names, g.names, w.values, g.values) |wn, gn, wv, gv| {
+                    try std.testing.expectEqualStrings(wn, gn);
+                    try std.testing.expectEqualStrings(wv, gv);
+                }
+            } else |want_err| {
+                try std.testing.expectError(want_err, got);
+            }
+        }
+    };
+    const damaged = [_][]const u8{
+        "{\"a\":[1}",
+        "{\"a\":[}",
+        "{\"a\":[\"x\"}",
+        "{\"b\":1,\"a\":[1,2}",
+        "{\"a\":{\"b\":[1}}",
+        "{\"a\":[{\"b\":1}}",
+        "{\"a\":{\"b\":1]}",
+        "{\"a\":{\"b\":1}",
+    };
+    for (damaged) |object| {
+        try std.testing.expectError(error.Unusual, Fields.splitObject(arena, object));
+        try Same.check(arena, object);
+    }
+    const nested = [_][]const u8{
+        "{\"a\":[{\"b\":[1,{\"c\":[]}]}],\"d\":{\"e\":[2]}}",
+        "{\"s\":\"x]}\",\"t\":[\"]\",\"}\"],\"u\":\"q\\\"]\"}",
+        "{\"n\":[\"a\\\"[\",\"b\"],\"m\":{\"k\":\"}\"}}",
+    };
+    for (nested) |object| {
+        _ = try Fields.splitObject(arena, object);
+        try Same.check(arena, object);
+    }
+    const first = try Fields.splitObject(arena, nested[0]);
+    try std.testing.expectEqualStrings("{\"e\":[2]}", first.raw("d").?);
+    const deep = comptime blk: {
+        var open: []const u8 = "";
+        var close: []const u8 = "";
+        for (0..65) |_| {
+            open = open ++ "[";
+            close = close ++ "]";
+        }
+        break :blk "{\"a\":" ++ open ++ "1" ++ close ++ "}";
+    };
+    try std.testing.expectError(error.Unusual, Fields.splitObject(arena, deep));
+    try Same.check(arena, deep);
 }
 
 test "validItemType: short lowercase names only" {

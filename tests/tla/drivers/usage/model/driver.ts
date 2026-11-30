@@ -336,7 +336,7 @@ async function perform(env: Env, action: Action, s: State, t: State, procs: Reco
       return;
     case "Open": {
       await session.sendText("/usage");
-      const shown = await until(async () => (await session.capturePane()).includes("usage: API key"));
+      const shown = await until(async () => (await session.capturePane()).includes("API key (AI_GATEWAY_API_KEY)"));
       if (!shown) throw new Divergence(`${action.p}: /usage did not open`);
       const f = fetchOf(s, action.p) === null ? fetchOf(t, action.p) : null;
       if (f) await proc.claimStart(f);
@@ -344,12 +344,12 @@ async function perform(env: Env, action: Action, s: State, t: State, procs: Reco
     }
     case "Close": {
       await session.sendKeys("Escape");
-      const closed = await until(async () => !(await session.capturePane()).includes("usage: API key"));
+      const closed = await until(async () => !(await session.capturePane()).includes("API key (AI_GATEWAY_API_KEY)"));
       if (!closed) throw new Divergence(`${action.p}: /usage did not close`);
       return;
     }
     case "Manual":
-      await session.sendKeys("r");
+      await session.sendKeys("C-r");
       await proc.claimStart(fetchOf(t, action.p)!);
       return;
     case "Timer":

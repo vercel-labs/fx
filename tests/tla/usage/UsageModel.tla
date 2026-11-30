@@ -63,12 +63,13 @@ Opt(S) == S \cup {None}
 EmptyRec == [todayDay |-> None, todayAt |-> None, finDay |-> None]
 Recs == [todayDay : Opt(Days), todayAt : Opt(Times), finDay : Opt(Days)]
 
-\* view.build: today counts only on its own UTC day; finished rows count
-\* whatever their day (the 7d row is finished + today).
+\* view.buildParts: today counts only on its own UTC day; a finished day counts
+\* only when it is not after w's day (cache.finishedBy). The 7d row is
+\* finished + today.
 ViewOf(r, i, w) ==
     [ident |-> i,
      today |-> IF r.todayDay = Day(w) THEN r.todayAt ELSE None,
-     fin |-> r.finDay]
+     fin |-> IF r.finDay # None /\ r.finDay <= Day(w) THEN r.finDay ELSE None]
 
 Hidden == [ident |-> None, today |-> None, fin |-> None]
 
@@ -270,7 +271,7 @@ ClockBack ==
 \* A new sign-in: installCredentialLocked reads the new identity's file,
 \* clears the floor (it is per sign-in), and owes the first fetch.
 Switch(p, j) ==
-    LET m == IF corrupt[j] THEN EmptyRec ELSE cache[j] IN
+    LET m == Reload(EmptyRec, j) IN
     /\ j # ident[p]
     /\ ident' = [ident EXCEPT ![p] = j]
     /\ mem' = [mem EXCEPT ![p] = m]
