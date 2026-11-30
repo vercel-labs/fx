@@ -37,6 +37,7 @@ import {
   tokenPassCatalog,
 } from "./tmux-helpers";
 import { onlySessionId, savedSession, savedText, sessionDir } from "./saved-sessions";
+import { PtySession } from "./pty-session";
 import {
   codexBreakdownBody,
   codexProfileBody,
@@ -242,6 +243,27 @@ function snapshotTree(root: string): string[] {
   return entries;
 }
 
+// Resolves once `ready()` holds, checking again on each change in `dir`, and
+// rejects after `timeoutMs` with what it waited for.
+function untilChangeWithin(dir: string, ready: () => boolean, timeoutMs: number, waitedFor: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const deadline = AbortSignal.timeout(timeoutMs);
+    const watcher = watch(dir, () => {
+      if (ready()) settle();
+    });
+    const settle = (error?: Error) => {
+      watcher.close();
+      if (error) reject(error);
+      else resolve();
+    };
+    deadline.addEventListener("abort", () => settle(new Error(`Timed out after ${timeoutMs} ms waiting for ${waitedFor}`)), {
+      once: true,
+    });
+    watcher.on("error", settle);
+    if (ready()) settle();
+  });
+}
+
 function writeLegacySession(
   home: string,
   workspaceRoot: string,
@@ -380,13 +402,13 @@ describe("cli: help", () => {
       expect(stdout).toContain("Set name=bytes|off; repeatable");
       expect(stdout).toContain("--add-dir <path>");
       expect(stdout).toContain("-c, --continue");
-      expect(stdout).toContain("-r, --resume [last|<id>]");
+      expect(stdout).toContain("-r, --resume [last|<id>|<folder>]");
       expect(stdout).toContain("Pick a saved session, or resume");
       expect(stdout).not.toContain("-c, -r, --continue");
       expect(stdout).toContain('fx [flags] "<prompt>"');
       expect(stdout).not.toContain("--resume-last");
       expect(stdout).not.toContain("--resume-<id>");
-      expect(stdout).toContain("session resume [last|id]");
+      expect(stdout).toContain("session resume [last|id|folder]");
       expect(stdout).toContain("-v, --version");
       expect(stdout).toContain("Print the fx version and exit");
       expect(stdout).not.toContain("Must appear before the command");
@@ -415,36 +437,36 @@ describe("cli: help", () => {
 Run one noninteractive request
 
 Usage:
-  fx ask [--permission-mode <mode>|--ask|--auto|--full-access] [--provider <name>] [--model <id>] [--effort <level>] [--fast|--no-fast] [--ultrafast|--no-ultrafast] [--provider-order <a,b,...>] [--provider-strict|--no-provider-strict] [--image PATH] [--system TEXT] [--json] [--stream-events] [--quiet] [--prompt-permissions] [--timeout <seconds>] [--config <key=value>] [--no-save] [--no-color] [--resume <last|<id>>] [--] <prompt>
+  fx ask [--permission-mode <mode>|--ask|--auto|--full-access] [--provider <name>] [--model <id>] [--effort <level>] [--fast|--no-fast] [--ultrafast|--no-ultrafast] [--provider-order <a,b,...>] [--provider-strict|--no-provider-strict] [--image PATH] [--system TEXT] [--json] [--stream-events] [--quiet] [--prompt-permissions] [--timeout <seconds>] [--config <key=value>] [--no-save] [--no-color] [--resume <last|<id>|<folder>>] [--] <prompt>
 
 Options:
-  --permission-mode <mode>    Set the permission mode for this request: ask, auto, or full-access
-  --ask                       Ask before each action that needs permission
-  --auto                      Automatically review unresolved permission requests
-  --full-access               Disable fx permission checks
-  --yolo                      Alias for --full-access
-  --provider <name>           Override the model provider for this request (gateway, codex, grok, google, or a configured name)
-  --model <id>                Override the model for this request
-  --effort <level>            Override the reasoning effort for this request
-  --fast                      Enable Fast mode for this request when the model supports it
-  --no-fast                   Disable Fast mode for this request
-  --ultrafast                 Request Ultrafast mode for this request when the model supports it
-  --no-ultrafast              Disable Ultrafast mode for this request
-  --provider-order <a,b,...>  Prefer these gateway providers in order for this request
-  --provider-strict           Restrict this request to only the providers in --provider-order
-  --no-provider-strict        Clear the provider restriction for this request
-  --image PATH                Attach an image file; repeat for multiple images
-  --system TEXT               Replace the built-in system prompt for this request
-  --json                      Emit machine-readable JSON instead of text
-  --stream-events             Stream JSON Lines lifecycle events on stdout as they happen
-  --quiet                     Suppress assistant output
-  --prompt-permissions        Prompt for Y/N permission approval when stdin is a TTY
-  --timeout <seconds>         Time limit for each shell command the agent runs
-  --config <key=value>        Override a setting for this request, with the keys fx config set takes; repeatable
-  --no-save                   Do not save the session; incompatible with --resume
-  --no-color                  Render TTY output without colors or hyperlinks; NO_COLOR or TERM=dumb also turns color off
-  --resume <last|<id>>        Continue the last session or a session by id
-  --                          Treat every following argument as prompt text
+  --permission-mode <mode>       Set the permission mode for this request: ask, auto, or full-access
+  --ask                          Ask before each action that needs permission
+  --auto                         Automatically review unresolved permission requests
+  --full-access                  Disable fx permission checks
+  --yolo                         Alias for --full-access
+  --provider <name>              Override the model provider for this request (gateway, codex, grok, google, or a configured name)
+  --model <id>                   Override the model for this request
+  --effort <level>               Override the reasoning effort for this request
+  --fast                         Enable Fast mode for this request when the model supports it
+  --no-fast                      Disable Fast mode for this request
+  --ultrafast                    Request Ultrafast mode for this request when the model supports it
+  --no-ultrafast                 Disable Ultrafast mode for this request
+  --provider-order <a,b,...>     Prefer these gateway providers in order for this request
+  --provider-strict              Restrict this request to only the providers in --provider-order
+  --no-provider-strict           Clear the provider restriction for this request
+  --image PATH                   Attach an image file; repeat for multiple images
+  --system TEXT                  Replace the built-in system prompt for this request
+  --json                         Emit machine-readable JSON instead of text
+  --stream-events                Stream JSON Lines lifecycle events on stdout as they happen
+  --quiet                        Suppress assistant output
+  --prompt-permissions           Prompt for Y/N permission approval when stdin is a TTY
+  --timeout <seconds>            Time limit for each shell command the agent runs
+  --config <key=value>           Override a setting for this request, with the keys fx config set takes; repeatable
+  --no-save                      Do not save the session; incompatible with --resume
+  --no-color                     Render TTY output without colors or hyperlinks; NO_COLOR or TERM=dumb also turns color off
+  --resume <last|<id>|<folder>>  Continue the last session, a session by id, or a session's folder
+  --                             Treat every following argument as prompt text
 
 The prompt may be passed as arguments or piped on stdin when no prompt args are given.
 TTY stdout uses the Minimal transcript presentation; redirected stdout emits raw assistant Markdown.
@@ -477,7 +499,7 @@ With --prompt-permissions, JSON and quiet requests may prompt on stderr only whe
         expect(r.stderr).toBe("");
         expect(r.stdout).toContain("Inspect, resume, fork, or recover saved sessions");
         expect(r.stdout).toContain("session <last|id|id/agent>|--id <id> [--tail <1-1000>]");
-        expect(r.stdout).toContain("session resume [last|<id>]");
+        expect(r.stdout).toContain("session resume [last|<id>|<folder>]");
         expect(r.stdout).toContain("session fork <last|id>|--id <id>");
         expect(r.stdout).toContain("session recover <id>|--id <id>");
         // Sessions convert on open; there is nothing to migrate by hand.
@@ -802,7 +824,7 @@ describe("cli: closed output pipe", () => {
 
 describe("cli: closed terminal", () => {
   const PTY_HELPER = [
-    "import fcntl, json, os, pty, select, struct, subprocess, sys, termios, time",
+    "import fcntl, json, os, pty, select, signal, struct, subprocess, sys, termios, time",
     "ctty = sys.argv[1].endswith('+ctty')",
     "mode = sys.argv[1].split('+')[0]",
     "fx_bin = sys.argv[2]",
@@ -893,10 +915,16 @@ describe("cli: closed terminal", () => {
     "try:",
     "    rc = proc.wait(timeout=2.0)",
     "except subprocess.TimeoutExpired:",
-    "    proc.kill()",
+    "    try:",
+    "        os.killpg(proc.pid, signal.SIGKILL)",
+    "    except (ProcessLookupError, PermissionError):",
+    "        try:",
+    "            proc.kill()",
+    "        except ProcessLookupError:",
+    "            pass",
     "    rc = proc.wait(timeout=2.0)",
     "if err_master is not None:",
-    "    stderr_txt = drain(err_master).decode('utf-8', 'replace')",
+    "    stderr_txt = (bytes(buf) + drain(err_master)).decode('utf-8', 'replace')",
     "    os.close(err_master)",
     "else:",
     "    stderr_txt = open(stderr_path, encoding='utf-8', errors='replace').read()",
@@ -1559,6 +1587,55 @@ describe("cli: status", () => {
         expect(doctorText.stdout).toContain(`  \u2717 mcp_config ${note}\n               fix: ${fix}\n`);
         expect(doctorText.stdout).not.toContain("failed to load");
         expect(gateway.requestCount()).toBe(0);
+      } finally {
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "status lists a plain http loopback entry with no port, and reports no configuration issue",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-mcp-loopback-no-port-")));
+      const gateway = startFakeGateway([]);
+      try {
+        const home = join(root, "home");
+        const workspace = join(root, "workspace");
+        mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+        mkdirSync(workspace);
+        // Disabled, so status makes no connection: the entry shows as configured.
+        writeFileSync(
+          join(home, ".fx", "mcp.json"),
+          JSON.stringify({ mcp: { local: { type: "http", url: "http://localhost/mcp", enabled: false } } }) + "\n",
+          { mode: 0o600 },
+        );
+        const env = {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "mcp-loopback-no-port-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        };
+        const statusText = await runFx(["status"], { cwd: workspace, env });
+        const statusJson = await runFx(["status", "--json"], { cwd: workspace, env });
+
+        expect(statusText.code, statusText.stderr).toBe(0);
+        expect(statusText.stderr).toBe("");
+        expect(statusText.stdout).toContain("[status] mcp_servers=1 mcp_configuration_issues=0\n");
+        expect(statusText.stdout).not.toContain("mcp_configuration_issue=");
+
+        expect(statusJson.code, statusJson.stderr).toBe(0);
+        const status = JSON.parse(statusJson.stdout);
+        expect(status.mcp.servers.map((server: { source: string; name: string }) => `${server.source}:${server.name}`)).toEqual([
+          "profile:local",
+        ]);
+        expect(status.mcp.configuration_issues).toEqual([]);
+        expect(status.mcp.inspection_error).toBeNull();
       } finally {
         gateway.stop();
         rmSync(root, { recursive: true, force: true });
@@ -2745,6 +2822,249 @@ describe("cli: status", () => {
   );
 });
 
+describe("cli: resumed token calibration", () => {
+  // Each `fx ask` is its own process, so a resumed one starts without the
+  // calibration the first one measured. It must take that calibration from the
+  // saved model call, or it compacts on fx's raw estimate.
+  test(
+    "fx ask --resume calibrates its first request from the saved calls and does not compact early",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = join(home, "workspace");
+      mkdirSync(workspace);
+      // The reply is about 153 KB of words, which fx estimates at about one
+      // token per 3.6 bytes. The fake reports one input token per 16 request
+      // bytes, so the measured count is far below the raw estimate.
+      const reply = "calibration words ".repeat(8_500);
+      const gateway = startDynamicFakeGateway(
+        (body) =>
+          fakeGatewaySse([
+            { type: "text-delta", id: "answer_1", delta: reply },
+            {
+              type: "finish",
+              finishReason: { unified: "stop", raw: "stop" },
+              usage: { inputTokens: { total: Math.ceil(body.length / 16) }, outputTokens: { total: 10 } },
+            },
+          ]),
+        { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 200_000 }] },
+      );
+      const env = fxChildEnv({
+        HOME: home,
+        AI_GATEWAY_API_KEY: "resume-calibration-key",
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_AUTO_COMPACT_PERCENT: "20",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      });
+      const ask = async (args: string[], prompt: string) => {
+        const proc = Bun.spawn([FX_BIN, "ask", "--json", "--auto", ...args, prompt], {
+          cwd: workspace,
+          env,
+          stdin: "ignore",
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+        expect(await proc.exited, stderr).toBe(0);
+        return JSON.parse(stdout) as { session_id: string };
+      };
+      try {
+        const first = await ask([], "CALIBRATION_FIRST Write the long reply.");
+        const beforeResume = gateway.requestCount();
+        await ask(["--resume", first.session_id], "CALIBRATION_SECOND Continue.");
+        expect(gateway.requestCount() - beforeResume).toBe(1);
+        // A compacted request carries its summary block. A plain turn compacts
+        // without a model call, so the resumed request is what shows it.
+        expect(gateway.requests.at(-1)!.body).not.toContain("compacted_conversation");
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    60_000,
+  );
+
+  // About 238 KB of words, which fx estimates at about 66,000 tokens. Sent
+  // without usage, so the turn after it starts uncalibrated.
+  const longReply = "alpha beta gamma ".repeat(14_000);
+  const refused = () =>
+    new Response(JSON.stringify({ error: { message: "request refused", type: "invalid_request_error" } }), {
+      status: 400,
+      headers: { "content-type": "application/json" },
+    });
+  const answer = (text: string, inputTokens?: number) =>
+    fakeGatewaySse([
+      { type: "text-delta", id: "answer_1", delta: text },
+      {
+        type: "finish",
+        finishReason: { unified: "stop", raw: "stop" },
+        ...(inputTokens === undefined ? {} : { usage: { inputTokens: { total: inputTokens }, outputTokens: { total: 5 } } }),
+      },
+    ]);
+  const readNote = (inputTokens: number) =>
+    fakeGatewaySse([
+      { type: "tool-call", toolCallId: "read_note_1", toolName: "read_file", input: { path: "note.txt" } },
+      {
+        type: "finish",
+        finishReason: { unified: "tool-calls", raw: "tool-calls" },
+        usage: { inputTokens: { total: inputTokens }, outputTokens: { total: 5 } },
+      },
+    ]);
+  const calibrationModels = {
+    models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 200_000, max_tokens: 8_192 }],
+  };
+
+  // Each run is its own `fx ask` process with its own trace of the
+  // compaction decisions, compacting at `percent` of the usable input.
+  function tracedAsk(home: string, gateway: { baseUrl: string; chatUrl: string }) {
+    const workspace = join(home, "workspace");
+    mkdirSync(workspace);
+    writeFileSync(join(workspace, "note.txt"), "a short note\n");
+    let runs = 0;
+    return async (percent: number, args: string[], prompt: string) => {
+      runs += 1;
+      const tracePath = join(home, `trace-${runs}.log`);
+      const env = fxChildEnv({
+        HOME: home,
+        AI_GATEWAY_API_KEY: "resume-calibration-key",
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_AUTO_COMPACT_PERCENT: String(percent),
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "context_compaction",
+      });
+      const proc = Bun.spawn([FX_BIN, "ask", "--json", "--auto", ...args, prompt], {
+        cwd: workspace,
+        env,
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+      const code = await proc.exited;
+      const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+      return { code, stdout, stderr, trace };
+    };
+  }
+
+  // The provider's count the run's first request was calibrated with, as
+  // its compaction decision traces it: "null" when it had none.
+  const firstPriorInputTokens = (trace: string) => trace.match(/event=decision .*?prior_input_tokens=(\S+)/)?.[1];
+
+  test(
+    "fx ask --resume starts uncalibrated after a compaction that kept a turn and a failed request",
+    async () => {
+      const home = createIsolatedTestHome();
+      let phase: "long" | "kept" | "refuse" | "after" = "long";
+      const gateway = startDynamicFakeGateway((_body) => {
+        if (phase === "long") return answer(longReply);
+        if (phase === "kept") return answer("KEPT_TURN_REPLY", 60_000);
+        if (phase === "refuse") return refused();
+        return answer("AFTER_REPLY", 500);
+      }, calibrationModels);
+      const ask = tracedAsk(home, gateway);
+      try {
+        const first = await ask(80, [], "CALIBRATION_LONG Write the long reply.");
+        expect(first.code, first.stderr).toBe(0);
+        const sessionId = (JSON.parse(first.stdout) as { session_id: string }).session_id;
+        phase = "kept";
+        const kept = await ask(80, ["--resume", sessionId], "CALIBRATION_KEPT Reply briefly.");
+        expect(kept.code, kept.stderr).toBe(0);
+        // Measured at 60,000 tokens, the next request is past 25%: it
+        // compacts the long turn, keeps the short one, and is refused.
+        phase = "refuse";
+        const failed = await ask(25, ["--resume", sessionId], "CALIBRATION_REFUSED Go on.");
+        expect(failed.code, failed.stderr).not.toBe(0);
+        expect(failed.trace).toMatch(/event=committed .*removed_turns=1\b/);
+        phase = "after";
+        const resumed = await ask(80, ["--resume", sessionId], "CALIBRATION_AFTER Go on.");
+        expect(resumed.code, resumed.stderr).toBe(0);
+        const sent = gateway.requests.at(-1)!.body;
+        expect(sent).toContain("compacted_conversation");
+        expect(sent).toContain("KEPT_TURN_REPLY");
+        // The kept turn was measured before the compaction, so it does not
+        // calibrate the request after it.
+        expect(firstPriorInputTokens(resumed.trace), resumed.trace).toBe("null");
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    60_000,
+  );
+
+  type TracedRun = Awaited<ReturnType<ReturnType<typeof tracedAsk>>>;
+
+  // A turn that reads a note, measured high enough that its next request
+  // compacts the long turn and keeps this one whole, without asking a model
+  // for the summary. `next` answers that request; `check` gets the turn and
+  // the resumed run after it.
+  async function compactInsideTurn(next: () => Response, check: (turn: TracedRun, resumed: TracedRun) => void) {
+    const home = createIsolatedTestHome();
+    let phase: "long" | "turn" | "resume" = "long";
+    let turnRequests = 0;
+    const gateway = startDynamicFakeGateway((_body) => {
+      if (phase === "long") return answer(longReply);
+      if (phase === "resume") return answer("RESUMED_REPLY", 500);
+      turnRequests += 1;
+      return turnRequests === 1 ? readNote(170_000) : next();
+    }, calibrationModels);
+    const ask = tracedAsk(home, gateway);
+    try {
+      const first = await ask(80, [], "CALIBRATION_LONG Write the long reply.");
+      expect(first.code, first.stderr).toBe(0);
+      const sessionId = (JSON.parse(first.stdout) as { session_id: string }).session_id;
+      phase = "turn";
+      const turn = await ask(80, ["--resume", sessionId], "CALIBRATION_TOOL Read note.txt, then reply.");
+      expect(turn.trace).toMatch(/event=committed .*removed_turns=1\b/);
+      expect(turnRequests).toBe(2);
+      phase = "resume";
+      const resumed = await ask(80, ["--resume", sessionId], "CALIBRATION_RESUMED Go on.");
+      expect(resumed.code, resumed.stderr).toBe(0);
+      check(turn, resumed);
+    } finally {
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }
+
+  test(
+    "fx ask --resume starts uncalibrated after a compaction inside a turn whose next request failed",
+    async () => {
+      await compactInsideTurn(refused, (turn, resumed) => {
+        expect(turn.code, turn.stderr).not.toBe(0);
+        // The turn's first request went out before the compaction, so it
+        // does not calibrate the request after it.
+        expect(firstPriorInputTokens(resumed.trace), resumed.trace).toBe("null");
+      });
+    },
+    60_000,
+  );
+
+  test(
+    "fx ask --resume calibrates from the request a turn sent after compacting",
+    async () => {
+      await compactInsideTurn(
+        () => answer("AFTER_COMPACTION_REPLY", 777),
+        (turn, resumed) => {
+          expect(turn.code, turn.stderr).toBe(0);
+          expect(firstPriorInputTokens(resumed.trace), resumed.trace).toBe("777");
+        },
+      );
+    },
+    60_000,
+  );
+});
+
 describe("cli: usage", () => {
   const today = utcDate(USAGE_NOW_MS);
   const reportRow = (start: string, end: string): ReportRow[] => {
@@ -3036,6 +3356,69 @@ describe("cli: usage", () => {
         const json = await runFx(["usage", "--json"], { env });
         expect(JSON.parse(json.stdout)).toMatchObject({ source: "grok", status: "ready" });
       } finally {
+        fixture.stop();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "1874_E2: fx usage keeps cached month on failed day-2 refresh and omits updated/fetched_at_ms when uncached month fails",
+    async () => {
+      const yesterday = utcDate(USAGE_NOW_MS - DAY_MS);
+      let failDay2 = false;
+      const fixture = usageFixture("fx-e2e-usage-1874-", {
+        report: (from) => {
+          if (!failDay2) {
+            if (from === yesterday) {
+              return [{ model: "provider/yday", request_count: 1, input_tokens: 10, output_tokens: 5, total_cost: 1.0 }];
+            }
+            if (from === "2026-10-05") {
+              return [{ model: "provider/week-cached", request_count: 5, input_tokens: 50, output_tokens: 20, total_cost: 10.0 }];
+            }
+            if (from === "2026-10-01") {
+              return [{ model: "provider/month-cached", request_count: 15, input_tokens: 150, output_tokens: 60, total_cost: 30.0 }];
+            }
+          } else {
+            if (from === today) {
+              return [{ model: "provider/today", request_count: 2, input_tokens: 10, output_tokens: 5, total_cost: 0.5 }];
+            }
+            return new Response("gateway error", { status: 500 });
+          }
+          return [];
+        },
+      });
+      writeUsageClock(fixture.clock, USAGE_NOW_MS - DAY_MS);
+      const env = { ...fixture.env, AI_GATEWAY_API_KEY: "e2e-usage-key" };
+      const emptyHome = createIsolatedTestHome();
+      try {
+        const seed = await runFx(["usage", "--period", "month"], { env });
+        expect(seed.code).toBe(0);
+        expect(seed.stdout).toContain("provider/month-cached");
+
+        writeUsageClock(fixture.clock, USAGE_NOW_MS);
+        failDay2 = true;
+
+        const cachedJson = await runFx(["usage", "--period", "month", "--json"], { env });
+        expect(cachedJson.code).toBe(1);
+        const cachedParsed = JSON.parse(cachedJson.stdout);
+        expect(cachedParsed.status).toBe("failed");
+        expect(cachedParsed.totals.spend).toBeCloseTo(30.0, 6);
+        expect(cachedParsed.models.map((m: { model: string }) => m.model)).toEqual(["provider/month-cached"]);
+
+        const noCacheEnv = { ...env, HOME: emptyHome };
+        const noCacheText = await runFx(["usage", "--period", "month"], { env: noCacheEnv });
+        expect(noCacheText.code).toBe(1);
+        expect(noCacheText.stdout).not.toContain(", updated ");
+        expect(noCacheText.stdout).toContain("Usage (month, UTC) from AI Gateway\n");
+
+        const noCacheJson = await runFx(["usage", "--period", "month", "--json"], { env: noCacheEnv });
+        expect(noCacheJson.code).toBe(1);
+        const noCacheParsed = JSON.parse(noCacheJson.stdout);
+        expect(noCacheParsed.status).toBe("failed");
+        expect(noCacheParsed.fetched_at_ms).toBeNull();
+      } finally {
+        cleanupIsolatedTestHome(emptyHome);
         fixture.stop();
       }
     },
@@ -5529,7 +5912,9 @@ describe("cli: credits", () => {
           FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
         };
         const ask = async (args: string[], answer: string) => {
-          const result = await runFx(["ask", "--json", "--no-save", ...args, "Which model answers?"], { env, timeoutMs: TIMEOUT });
+          // Runs that save their session save the answer too; a --no-save run
+          // leaves the profile as it was.
+          const result = await runFx(["ask", "--json", ...args, "Which model answers?"], { env, timeoutMs: TIMEOUT });
           expect(result.code, result.stderr).toBe(0);
           expect(result.stdout).toContain(answer);
         };
@@ -5556,6 +5941,248 @@ describe("cli: credits", () => {
       } finally {
         gateway.stop();
         cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx ask --no-save leaves the profile as it was when the Token Pass check answers",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-e2e-no-save-token-pass-"));
+      const home = join(root, "home");
+      mkdirSync(home);
+      let creditsAnswered = 0;
+      const gateway = startFakeGateway([fakeGatewayFinalText("NO_PROFILE_ASK"), fakeGatewayFinalText("PROFILE_ASK")], {
+        usage: (url) => {
+          if (url.pathname !== "/coding-agent/v1/credits") return null;
+          creditsAnswered += 1;
+          return Response.json({ balance: "5.00", token_pass: { remaining: "79.92906" } });
+        },
+      });
+      try {
+        const env = {
+          AI_GATEWAY_API_KEY: "fake-no-save-token-pass-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          HOME: home,
+          FX_MODEL: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+          FX_AUTO_UPGRADE: "0",
+        };
+        // With no saved answer the run waits for the check, which answers
+        // that the team has Token Pass, and starts on the Token Pass default.
+        const first = await runFx(["ask", "--json", "--no-save", "Which model answers?"], { env, timeoutMs: TIMEOUT });
+        expect(first.code, first.stderr).toBe(0);
+        expect(first.stdout).toContain("NO_PROFILE_ASK");
+        expect(creditsAnswered).toBe(1);
+        expect(gateway.requests[0]!.headers.get("ai-language-model-id")).toBe("deepseek/deepseek-v4.1-flash");
+        expect(existsSync(join(home, ".fx"))).toBe(false);
+
+        // With a profile, the run leaves every file in it as it was.
+        mkdirSync(join(home, ".fx"), { mode: 0o700 });
+        writeFileSync(join(home, ".fx", "settings.json"), "{}\n", { mode: 0o600 });
+        const before = snapshotTree(home);
+        const second = await runFx(["ask", "--json", "--no-save", "Which model answers?"], { env, timeoutMs: TIMEOUT });
+        expect(second.code, second.stderr).toBe(0);
+        expect(second.stdout).toContain("PROFILE_ASK");
+        expect(creditsAnswered).toBe(2);
+        expect(snapshotTree(home)).toEqual(before);
+      } finally {
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx ask --no-save starts on the saved Token Pass answer and leaves it as it was when the check answers otherwise or late",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-e2e-no-save-saved-token-pass-"));
+      const home = join(root, "home");
+      mkdirSync(home);
+      const savedPath = join(home, ".fx", "token-pass.json");
+      let tracePath = "";
+      const trace = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
+      const hasPass = () => Response.json({ balance: "5.00", token_pass: { remaining: "79.92906" } });
+      const noPass = () => Response.json({ balance: "5.00", token_pass: null });
+      // Each run sets how the credits check answers; a held answer is sent
+      // when the run's model request arrives, or after the run.
+      let credits: () => Response | Promise<Response> = hasPass;
+      const held: Array<() => void> = [];
+      const hold = (answer: () => Response) => () =>
+        new Promise<Response>((resolve) => held.push(() => resolve(answer())));
+      const releaseHeld = () => {
+        for (const send of held.splice(0)) send();
+      };
+      let lookupFinished: Promise<void> = Promise.resolve();
+      const gateway = startFakeGateway([
+        fakeGatewayFinalText("SAVING_ASK"),
+        async () => {
+          // fx chose the model before the check answered. Send the answer,
+          // and reply once the lookup has it, so the run takes it at its end.
+          releaseHeld();
+          lookupFinished = untilChangeWithin(
+            root,
+            () => trace().includes("[credits] lookup finished"),
+            10_000,
+            "`[credits] lookup finished` in the trace",
+          );
+          await lookupFinished.catch(() => {});
+          return fakeGatewayFinalText("NO_PASS_ASK");
+        },
+        fakeGatewayFinalText("LATE_ASK"),
+      ], {
+        usage: (url) => url.pathname === "/coding-agent/v1/credits" ? credits() : null,
+      });
+      try {
+        const ask = async (args: string[], answer: string) => {
+          tracePath = join(root, `${answer}.trace.log`);
+          const result = await runFx(["ask", "--json", ...args, "Which model answers?"], {
+            env: {
+              AI_GATEWAY_API_KEY: "fake-no-save-saved-answer-key",
+              VERCEL_OIDC_TOKEN: undefined,
+              HOME: home,
+              FX_MODEL: undefined,
+              FX_DISABLE_KEYCHAIN: "1",
+              FX_GATEWAY_BASE_URL: gateway.baseUrl,
+              FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+              FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+              FX_AUTO_UPGRADE: "0",
+              FX_TRACE_LOG: tracePath,
+              FX_TRACE_SCOPES: "credits,token_pass",
+            },
+            timeoutMs: TIMEOUT,
+          });
+          expect(result.code, result.stderr).toBe(0);
+          expect(result.stdout).toContain(answer);
+        };
+        const models = () => gateway.requests.map((request) => request.headers.get("ai-language-model-id"));
+
+        // A run that saves its session saves that the team has Token Pass.
+        await ask([], "SAVING_ASK");
+        expect(models()).toEqual(["deepseek/deepseek-v4.1-flash"]);
+        expect(Object.values(JSON.parse(readFileSync(savedPath, "utf8")).teams)).toEqual(["has_pass"]);
+        const savedBytes = readFileSync(savedPath);
+        const before = snapshotTree(home);
+
+        // The team lost Token Pass. The run starts on the saved answer, takes
+        // the check's answer, and saves nothing.
+        credits = hold(noPass);
+        await ask(["--no-save"], "NO_PASS_ASK");
+        await lookupFinished;
+        expect(models()[1]).toBe("deepseek/deepseek-v4.1-flash");
+        expect(trace()).toContain("check answered answer=no_pass");
+        expect(readFileSync(savedPath).equals(savedBytes)).toBe(true);
+        expect(snapshotTree(home)).toEqual(before);
+
+        // The check answers only after the run: the run neither waits for it
+        // nor saves anything. The trace, not a time limit, shows it did not
+        // wait.
+        credits = hold(noPass);
+        await ask(["--no-save"], "LATE_ASK");
+        releaseHeld();
+        expect(models()[2]).toBe("deepseek/deepseek-v4.1-flash");
+        expect(trace()).not.toContain("check wait started");
+        expect(trace()).toContain("check dropped reason=ask_finished");
+        expect(readFileSync(savedPath).equals(savedBytes)).toBe(true);
+        expect(snapshotTree(home)).toEqual(before);
+      } finally {
+        releaseHeld();
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx ask --no-save leaves the saved Token Pass answer as it was when the credits check fails and the model list's marks answer",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-e2e-no-save-credits-down-"));
+      const home = join(root, "home");
+      mkdirSync(home);
+      const savedPath = join(home, ".fx", "token-pass.json");
+      let tracePath = "";
+      const trace = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
+      let creditsDown = false;
+      let creditsFailed = 0;
+      let lookupFinished: Promise<void> = Promise.resolve();
+      const gateway = startFakeGateway([
+        fakeGatewayFinalText("SAVING_ASK"),
+        async () => {
+          // Reply once the lookup has the 503, so it fails during the run.
+          lookupFinished = untilChangeWithin(
+            root,
+            () => trace().includes("[credits] lookup finished"),
+            10_000,
+            "`[credits] lookup finished` in the trace",
+          );
+          await lookupFinished.catch(() => {});
+          return fakeGatewayFinalText("CREDITS_DOWN_ASK");
+        },
+      ], {
+        // AI Gateway marks Token Pass models only for a team with a pass.
+        models: tokenPassCatalog(true),
+        usage: (url) => {
+          if (url.pathname !== "/coding-agent/v1/credits") return null;
+          if (!creditsDown) return Response.json({ balance: "5.00", token_pass: null });
+          creditsFailed += 1;
+          return new Response("unavailable", { status: 503 });
+        },
+      });
+      try {
+        const ask = async (args: string[], answer: string) => {
+          tracePath = join(root, `${answer}.trace.log`);
+          const result = await runFx(["ask", "--json", ...args, "Which model answers?"], {
+            env: {
+              AI_GATEWAY_API_KEY: "fake-no-save-credits-down-key",
+              VERCEL_OIDC_TOKEN: undefined,
+              HOME: home,
+              FX_MODEL: undefined,
+              FX_DISABLE_KEYCHAIN: "1",
+              FX_GATEWAY_BASE_URL: gateway.baseUrl,
+              FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+              FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+              FX_AUTO_UPGRADE: "0",
+              FX_TRACE_LOG: tracePath,
+              FX_TRACE_SCOPES: "credits,token_pass",
+            },
+            timeoutMs: TIMEOUT,
+          });
+          expect(result.code, result.stderr).toBe(0);
+          expect(result.stdout).toContain(answer);
+        };
+        const models = () => gateway.requests.map((request) => request.headers.get("ai-language-model-id"));
+
+        // A run that saves its session waits for the check, which says the
+        // team has no Token Pass, and saves that.
+        await ask([], "SAVING_ASK");
+        expect(models()).toEqual(["spacexai/grok-4.7"]);
+        expect(Object.values(JSON.parse(readFileSync(savedPath, "utf8")).teams)).toEqual(["no_pass"]);
+        const savedBytes = readFileSync(savedPath);
+        const before = snapshotTree(home);
+
+        // The credits check fails. The model list's marks say the team has
+        // Token Pass, so the run starts on the Token Pass default and saves
+        // nothing.
+        creditsDown = true;
+        await ask(["--no-save"], "CREDITS_DOWN_ASK");
+        await lookupFinished;
+        expect(creditsFailed).toBe(1);
+        expect(models()[1]).toBe("deepseek/deepseek-v4.1-flash");
+        expect(trace()).toContain("check answered answer=has_pass source=catalog");
+        expect(readFileSync(savedPath).equals(savedBytes)).toBe(true);
+        expect(snapshotTree(home)).toEqual(before);
+      } finally {
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
       }
     },
     TIMEOUT,
@@ -5623,6 +6250,65 @@ describe("cli: credits", () => {
     TIMEOUT,
   );
 
+  test(
+    "fx ask --model does not wait for a slow credits check before sending the first model request",
+    async () => {
+      const home = createIsolatedTestHome();
+      const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
+      let creditsResponded = false;
+      let creditsRespondedAtFirstRequest: boolean | null = null;
+      let startedAt = 0;
+      let firstRequestMs: number | null = null;
+      const gateway = startDynamicFakeGateway(() => {
+        if (firstRequestMs === null) {
+          firstRequestMs = performance.now() - startedAt;
+          creditsRespondedAtFirstRequest = creditsResponded;
+        }
+        return fakeGatewayFinalText("FAST_CREDITS_ASK");
+      }, {
+        usage: (url) => {
+          if (url.pathname !== "/coding-agent/v1/credits") return null;
+          return new Promise<Response>((resolve) => {
+            const timer = setTimeout(() => {
+              pendingTimers.delete(timer);
+              creditsResponded = true;
+              resolve(Response.json({ balance: "5.00", token_pass: { remaining: "79.92906" } }));
+            }, 1_500);
+            pendingTimers.add(timer);
+          });
+        },
+      });
+      try {
+        const env = {
+          AI_GATEWAY_API_KEY: "fake-slow-credits-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          HOME: home,
+          FX_MODEL: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+        };
+        startedAt = performance.now();
+        const result = await runFx(
+          ["ask", "--json", "--no-save", "--model", FAKE_GATEWAY_MODEL, "Fast start?"],
+          { env, timeoutMs: TIMEOUT },
+        );
+        expect(result.code, result.stderr).toBe(0);
+        expect(result.stdout).toContain("FAST_CREDITS_ASK");
+        expect(creditsRespondedAtFirstRequest).toBe(false);
+        expect(firstRequestMs).not.toBeNull();
+        expect(firstRequestMs!).toBeLessThan(1_200);
+      } finally {
+        for (const timer of pendingTimers) clearTimeout(timer);
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
   test.skipIf(!HAS_API_KEY)(
     "fx credits --json returns credits JSON or exits non-zero",
     async () => {
@@ -5668,6 +6354,17 @@ describe("cli: replay failures", () => {
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx replay --golden --json treats --json as the golden path value and reports text error on stderr",
+    async () => {
+      const res = await runFx(["replay", "--golden", "--json"]);
+      expect(res.code).toBe(2);
+      expect(res.stdout).toBe("");
+      expect(res.stderr).toContain("fx replay: missing tape path");
     },
     TIMEOUT,
   );
@@ -6413,7 +7110,7 @@ describe("cli: ask success", () => {
         expect(jsonResult.code).toBe(1);
         expect(jsonResult.stderr).toBe("");
         expect(jsonResult.stdout).toBe(
-          '{"output":"","final_output":"","exit_code":1,"model":"","resolved_provider":null,"session_id":"","steps":0,"tool_calls":[],"usage":{"input_tokens":null,"output_tokens":null},"error":"PromptResourceLimitExceeded"}\n',
+          '{"output":"","final_output":"","exit_code":1,"model":"","resolved_provider":null,"session_id":"","steps":0,"tool_calls":[],"usage":{"input_tokens":null,"output_tokens":null},"error":"PromptResourceLimitExceeded","notices":[]}\n',
         );
       } finally {
         cleanupIsolatedTestHome(home);
@@ -6498,6 +7195,174 @@ describe("cli: ask success", () => {
       }
     },
     60_000,
+  );
+
+  // GPT-6 loses the whole prompt cache when the request's own `reasoning`
+  // changes, so a session keeps its first effort there and sends each later
+  // change as an update message before that turn's user message (D106).
+  for (const family of [
+    { model: "openai/gpt-6.1-sol", updates: true },
+    { model: "anthropic/claude-fable-5.2", updates: false },
+  ]) {
+    test(
+      `fx ask --resume --effort on ${family.model} ${family.updates ? "keeps the first effort and extends the prompt" : "sends each turn's own effort"}`,
+      async () => {
+        const root = mkdtempSync(join(tmpdir(), "fx-e2e-ask-effort-updates-"));
+        const home = join(root, "home");
+        const workspace = join(root, "workspace");
+        const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("turn done"), {
+          models: [{
+            id: family.model,
+            type: "language",
+            tags: ["reasoning", "tool-use"],
+            context_window: 400_000,
+            max_tokens: 64_000,
+            reasoning_options: [{ type: "effort", values: ["low", "medium", "high", "xhigh"] }],
+          }],
+        });
+        try {
+          mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+          mkdirSync(workspace);
+          writeFileSync(join(home, ".fx", "settings.json"), `${JSON.stringify({ model: family.model, auto_upgrade: false })}\n`);
+          const env = {
+            HOME: home,
+            AI_GATEWAY_API_KEY: "fake-effort-updates-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+            FX_AUTO_UPGRADE: "0",
+          };
+          const ask = async (args: string[]) => {
+            const result = await runFx(["ask", "--json", "--auto", ...args], { cwd: realpathSync(workspace), env, timeoutMs: 60_000 });
+            expect(result.code).toBe(0);
+            return JSON.parse(result.stdout);
+          };
+          const first = await ask(["--effort", "low", "TURN 1 start."]);
+          const sessionId: string = first.session_id;
+          await ask(["--resume", sessionId, "--effort", "high", "TURN 2 more."]);
+          await ask(["--resume", sessionId, "--effort", "high", "TURN 3 again."]);
+
+          const bodies = gateway.requests.map((request) => JSON.parse(request.body) as { prompt: unknown[]; reasoning?: string });
+          expect(bodies).toHaveLength(3);
+          const updates = bodies.map((body) => body.prompt.filter((message) => JSON.stringify(message).includes("reasoningEffortUpdate")));
+          if (!family.updates) {
+            expect(bodies.map((body) => body.reasoning)).toEqual(["low", "high", "high"]);
+            expect(updates.flat()).toEqual([]);
+            return;
+          }
+          // Each request starts with the one before it, whole, and every
+          // request-level field stays the same, so the provider reads it all
+          // from its cache.
+          for (let index = 1; index < bodies.length; index += 1) {
+            const earlier = bodies[index - 1]!, later = bodies[index]!;
+            expect(later.prompt.slice(0, earlier.prompt.length)).toEqual(earlier.prompt);
+            expect({ ...later, prompt: null }).toEqual({ ...earlier, prompt: null });
+          }
+          expect(bodies.map((body) => body.reasoning)).toEqual(["low", "low", "low"]);
+          const update = { role: "system", content: "", providerOptions: { openai: { reasoningEffortUpdate: "high" } } };
+          expect(updates).toEqual([[], [update], [update]]);
+          // The update sits right before turn 2's message; turn 3 asked for
+          // the same effort, so it has none.
+          const third = bodies[2]!.prompt;
+          const at = third.findIndex((message) => JSON.stringify(message).includes("reasoningEffortUpdate"));
+          expect(JSON.stringify(third[at + 1])).toContain("TURN 2 more.");
+          expect(JSON.stringify(third[at - 1])).toContain("turn done");
+        } finally {
+          gateway.stop();
+          rmSync(root, { recursive: true, force: true });
+        }
+      },
+      120_000,
+    );
+  }
+
+  test(
+    "fx ask on GPT-6 sends a request again once without its effort update when the Gateway's fallback refuses it, and the next turn sends the update again (D106)",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-e2e-ask-effort-update-refused-"));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const model = "openai/gpt-6.1-sol";
+      // The 400 the AI Gateway returns when OpenAI fails and its fallback,
+      // which takes no effort update messages, answers instead.
+      const refusal = {
+        error: {
+          message: "Configuration updates are only supported by GPT-6 and later models",
+          type: "AI_UnsupportedFunctionalityError",
+          param: {
+            error: "Configuration updates are only supported by GPT-6 and later models",
+            statusCode: 400,
+            name: "AI_UnsupportedFunctionalityError",
+            message: "Configuration updates are only supported by GPT-6 and later models",
+            functionality: "Message-level reasoningEffortUpdate",
+            type: "AI_UnsupportedFunctionalityError",
+          },
+        },
+        providerMetadata: { gateway: { routing: { originalModelId: model, resolvedProvider: "openai", fallbacksAvailable: ["bedrock"] } } },
+      };
+      let outage = false;
+      const gateway = startDynamicFakeGateway((body) => {
+        if (outage && body.includes("reasoningEffortUpdate")) return Response.json(refusal, { status: 400 });
+        return fakeGatewayFinalText("turn done");
+      }, {
+        models: [{
+          id: model,
+          type: "language",
+          tags: ["reasoning", "tool-use"],
+          context_window: 400_000,
+          max_tokens: 64_000,
+          reasoning_options: [{ type: "effort", values: ["low", "medium", "high", "xhigh"] }],
+        }],
+      });
+      try {
+        mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+        mkdirSync(workspace);
+        writeFileSync(join(home, ".fx", "settings.json"), `${JSON.stringify({ model, auto_upgrade: false })}\n`);
+        const env = {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-effort-update-refused-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_AUTO_UPGRADE: "0",
+        };
+        const ask = async (args: string[]) => {
+          const result = await runFx(["ask", "--json", "--auto", ...args], { cwd: realpathSync(workspace), env, timeoutMs: 60_000 });
+          return { code: result.code, json: result.code === 0 ? JSON.parse(result.stdout) : null, stderr: result.stderr };
+        };
+        const first = await ask(["--effort", "high", "TURN 1 start."]);
+        expect(first.code).toBe(0);
+        const sessionId: string = first.json.session_id;
+        outage = true;
+        const second = await ask(["--resume", sessionId, "--effort", "low", "TURN 2 lower."]);
+        // The status the recovery module shows for the request it sends again.
+        expect(second.stderr).toBe("[notice] Retrying without the effort change\n");
+        expect(second.code).toBe(0);
+        outage = false;
+        const third = await ask(["--resume", sessionId, "--effort", "low", "TURN 3 again."]);
+        expect(third.code).toBe(0);
+
+        const bodies = gateway.requests.map((request) => JSON.parse(request.body) as { prompt: unknown[]; reasoning?: string });
+        const updates = bodies.map((body) => body.prompt.filter((message) => JSON.stringify(message).includes("reasoningEffortUpdate")));
+        const update = { role: "system", content: "", providerOptions: { openai: { reasoningEffortUpdate: "low" } } };
+        // Turn 2's request goes out with the anchor and its update, is
+        // refused, and goes again once with the turn's own effort and no
+        // update. Turn 3 sends the anchor and turn 2's saved update again.
+        expect(bodies.map((body) => body.reasoning)).toEqual(["high", "high", "low", "high"]);
+        expect(updates).toEqual([[], [update], [], [update]]);
+        const fourth = bodies[3]!.prompt;
+        const at = fourth.findIndex((message) => JSON.stringify(message).includes("reasoningEffortUpdate"));
+        expect(JSON.stringify(fourth[at + 1])).toContain("TURN 2 lower.");
+        // The request sent again has the same messages, without the update.
+        expect(bodies[2]!.prompt).toEqual(bodies[1]!.prompt.filter((message) => !JSON.stringify(message).includes("reasoningEffortUpdate")));
+      } finally {
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    120_000,
   );
 
   test(
@@ -8049,8 +8914,126 @@ describe("cli: completion", () => {
   }, TIMEOUT);
 });
 
+describe.skipIf(process.platform !== "linux")("fx login team picker on a revoked terminal", () => {
+  function startTeamPickerIssuer(armPath: string) {
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        const url = new URL(request.url);
+        const issuer = `http://127.0.0.1:${server.port}`;
+        if (url.pathname === "/.well-known/openid-configuration") {
+          return Response.json({
+            issuer,
+            device_authorization_endpoint: `${issuer}/oauth/device`,
+            token_endpoint: `${issuer}/oauth/token`,
+            revocation_endpoint: `${issuer}/oauth/revoke`,
+          });
+        }
+        if (url.pathname === "/oauth/device") {
+          return Response.json({
+            device_code: "picker-device-code",
+            user_code: "TEST-1234",
+            verification_uri: `${issuer}/device`,
+            verification_uri_complete: `${issuer}/device?code=TEST-1234`,
+            expires_in: 300,
+            interval: 1,
+          });
+        }
+        if (url.pathname === "/oauth/token") {
+          return Response.json({
+            access_token: "picker-login-token",
+            refresh_token: "picker-refresh-token",
+            expires_in: 3600,
+            scope: "openid offline_access use:ai-gateway",
+            token_type: "Bearer",
+          });
+        }
+        if (url.pathname === "/v2/teams") {
+          // The terminal fails from here on: the picker's read gets EIO, as a revoked terminal's does.
+          writeFileSync(armPath, "");
+          return Response.json({
+            teams: [
+              { id: "team_alpha", slug: "alpha", name: "Alpha" },
+              { id: "team_beta", slug: "beta", name: "Beta" },
+            ],
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    return {
+      issuerUrl: `http://127.0.0.1:${server.port}`,
+      stop() {
+        server.stop(true);
+      },
+    };
+  }
+
+  test("fx login on a revoked terminal with its output piped ends quietly with 129 and saves no team", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-login-picker-eio-")));
+    const dir = join(home, "pty");
+    mkdirSync(dir);
+    const library = join(dir, "stdin-eio-linux.so");
+    const built = Bun.spawnSync(["cc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", join(import.meta.dirname, "fixtures", "stdin-eio-linux.c"), "-o", library, "-ldl"]);
+    expect(built.stderr.toString()).toBe("");
+    expect(built.exitCode).toBe(0);
+    const arm = join(dir, "stdin-eio.arm");
+    const record = join(dir, "stdin-eio.record");
+    const errPath = join(dir, "fx.stderr");
+    const issuer = startTeamPickerIssuer(arm);
+    // A holder keeps the terminal open, as a shell does, so fx's stdin stays a live terminal until the shim fails it.
+    mkdirSync(join(dir, "holder"));
+    const holder = await PtySession.launch({ bin: "/bin/sleep", args: ["600"], env: {}, cwd: home, dir: join(dir, "holder") });
+    const ttyPath = readFileSync(join(dir, "holder", "tty"), "utf8").trim();
+    const fx = Bun.spawn(["/bin/sh", "-c", 'exec "$1" login vercel 0<"$2" 2>"$3"', "sh", FX_BIN, ttyPath, errPath], {
+      cwd: home,
+      env: {
+        HOME: home,
+        PATH: "/usr/bin:/bin",
+        TERM: "xterm-256color",
+        FX_HOME: join(home, ".fx"),
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_SOUND: "0",
+        FX_AUTO_UPGRADE: "0",
+        FX_NO_OPEN_BROWSER: "1",
+        FX_OAUTH_CLIENT_ID: "test-client",
+        FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+        LD_PRELOAD: library,
+        FX_STDIN_EIO_ARM: arm,
+        FX_STDIN_EIO_RECORD: record,
+      },
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      fx.kill("SIGKILL");
+    }, 45_000);
+    try {
+      const exitCode = await fx.exited;
+      const stdout = await new Response(fx.stdout).text();
+      expect(timedOut).toBe(false);
+      expect(exitCode).toBe(129);
+      expect(readFileSync(errPath, "utf8")).toBe("");
+      const passes = readFileSync(record, "utf8");
+      expect(passes).toContain("readv-eio");
+      expect(passes).toContain("isatty-0");
+      expect(stdout).toContain("Team [1]: ");
+      expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+    } finally {
+      clearTimeout(timer);
+      await holder.dispose();
+      issuer.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 60_000);
+});
+
 describe("fx login Token Pass status", () => {
-  function startCliLoginIssuer(team: { id: string; slug: string; name: string }) {
+  function startCliLoginIssuer(team: { id: string; slug: string; name: string }, options: { teamsStatus?: number } = {}) {
     const server = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
@@ -8085,6 +9068,7 @@ describe("fx login Token Pass status", () => {
           });
         }
         if (url.pathname === "/v2/teams") {
+          if (options.teamsStatus) return new Response("teams unavailable", { status: options.teamsStatus });
           return Response.json({ teams: [team] });
         }
         return new Response("not found", { status: 404 });
@@ -8196,6 +9180,66 @@ describe("fx login Token Pass status", () => {
       expect(r.stdout).toContain("Signed in to Vercel.\nAI Gateway access may still require billing or API setup for the selected account.\n");
       expect(r.stdout).not.toContain("Get $150 of tokens");
       expect(r.stdout).not.toContain("Vercel Token Pass is active");
+    } finally {
+      gateway.stop();
+      issuer.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
+  test("fx login fails and saves nothing when the Vercel team list cannot be loaded", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-login-teams-failed-")));
+    const issuer = startCliLoginIssuer({ id: "team_x", slug: "x-team", name: "X Team" }, { teamsStatus: 500 });
+    const gateway = startFakeGateway([], {
+      models: () => [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }],
+    });
+    try {
+      const r = await runFx(["login"], {
+        env: {
+          ...NO_GATEWAY_AUTH,
+          HOME: home,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_NO_OPEN_BROWSER: "1",
+          FX_OAUTH_CLIENT_ID: "test-client",
+          FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        },
+      });
+      expect(r.code).toBe(1);
+      expect(r.stderr).toContain("fx login: Vercel teams could not be loaded");
+      expect(r.stdout).not.toContain("Signed in to Vercel.");
+      expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+    } finally {
+      gateway.stop();
+      issuer.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
+  test("fx login keeps an older saved login byte for byte when the Vercel team list cannot be loaded", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-login-teams-kept-")));
+    const issuer = startCliLoginIssuer({ id: "team_x", slug: "x-team", name: "X Team" }, { teamsStatus: 500 });
+    const gateway = startFakeGateway([], {
+      models: () => [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }],
+    });
+    try {
+      writeSeededFxAuth(home, "team_old", issuer.issuerUrl);
+      const authPath = join(home, ".fx", "auth.json");
+      const before = readFileSync(authPath, "utf8");
+      const r = await runFx(["login"], {
+        env: {
+          ...NO_GATEWAY_AUTH,
+          HOME: home,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_NO_OPEN_BROWSER: "1",
+          FX_OAUTH_CLIENT_ID: "test-client",
+          FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        },
+      });
+      expect(r.code).toBe(1);
+      expect(r.stderr).toContain("Vercel teams could not be loaded");
+      expect(readFileSync(authPath, "utf8")).toBe(before);
     } finally {
       gateway.stop();
       issuer.stop();
@@ -8788,6 +9832,7 @@ describe("cli: ask stream events", () => {
             steps: 1,
             tool_calls: [{ name: "read_file", status: "success" }],
             usage: { input_tokens: 3, output_tokens: 5 },
+            notices: [],
           }) + "\n",
         );
 
@@ -9487,6 +10532,10 @@ describe("cli: ask stream events", () => {
         fakeGatewayFinalText("DONE_AFTER_WRITE_FAIL"),
       ]);
       try {
+        // The file-size limit below also cuts off an instrumented build's
+        // profile, so LLVM_PROFILE_FILE points into this test's home: the
+        // broken profile then stays out of the PGSO training profiles, as in
+        // tui-startup.test.ts "a debug recording that cannot start says why".
         const env = fxChildEnv({
           HOME: home,
           AI_GATEWAY_API_KEY: "test-key",
@@ -9495,6 +10544,7 @@ describe("cli: ask stream events", () => {
           FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
           FX_TRACE_STDERR: "1",
           FX_TRACE_SCOPES: "cli_ask,core",
+          LLVM_PROFILE_FILE: join(home, "limited-%p.profraw"),
         });
         const pyScript = [
           "import resource, signal, subprocess, sys",

@@ -36,6 +36,7 @@ import termios
 import time
 
 DEFAULT_MARKER = "Run /help"
+EOF_EXIT_TIMEOUT_S = 10.0
 
 # (pattern, reply). A None reply answers DECRQM for the captured mode.
 QUERY_REPLIES = [
@@ -72,7 +73,17 @@ def percentile(values, p):
     return ordered[max(1, math.ceil(p / 100 * len(ordered))) - 1]
 
 
-def run_once(binary, cwd, env, window_s, marker, rows, cols, background_reply=True):
+def kill_process_group(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+
+
+def run_once(binary, cwd, env, window_s, marker, rows, cols, background_reply=True, eof_timeout_s=EOF_EXIT_TIMEOUT_S):
     master, slave = os.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
@@ -111,17 +122,13 @@ def run_once(binary, cwd, env, window_s, marker, rows, cols, background_reply=Tr
                     first_frame = stamp
         pid, status, rusage = os.wait4(proc.pid, os.WNOHANG)
         if pid:
+            proc.returncode = os.waitstatus_to_exitcode(status)
             exited = time.perf_counter()
             break
-        if eof_sent is not None and time.perf_counter() - eof_sent > 10:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                try:
-                    proc.kill()
-                except ProcessLookupError:
-                    pass
+        if eof_sent is not None and time.perf_counter() - eof_sent > eof_timeout_s:
+            kill_process_group(proc)
             _, status, rusage = os.wait4(proc.pid, 0)
+            proc.returncode = -signal.SIGKILL
             exited = time.perf_counter()
             status = -9
             break

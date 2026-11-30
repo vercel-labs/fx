@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
+import { parseCompleteJsonlLines } from "./saved-sessions";
 import { startFakeIssuer, writeFxLogin } from "./fx-login-fakes";
 import {
   composerContains,
@@ -87,21 +88,36 @@ async function showNamedAgent(session: TmuxSession, name: string) {
 // Opens the agent list and selects the row `name` that follows `anchor`, for a
 // host whose instances each have a subagent of the same name.
 async function showAgentAfter(session: TmuxSession, anchor: string, name: string) {
+  const rowAfter = (rows: Array<{ name: string }>) => {
+    const under = rows.findIndex((row) => row.name === anchor);
+    return under < 0 ? -1 : rows.findIndex((row, index) => index > under && row.name === name);
+  };
   await session.sendKeys("C-x");
   await session.waitForText(LIST_HINT, 10_000);
+  // As in showNamedAgent, the row of a subagent the parent started a moment
+  // ago is drawn when the list redraws.
+  await waitShows(session, `${name}'s row after ${anchor}`, (pane) => rowAfter(agentRows(pane)) >= 0);
   const rows = agentRows(await session.capturePaneEscapes());
   const from = rows.findIndex((row) => row.selected);
-  const under = rows.findIndex((row) => row.name === anchor);
-  const to = under < 0 ? -1 : rows.findIndex((row, index) => index > under && row.name === name);
+  const to = rowAfter(rows);
   if (to < 0) throw new Error(`no ${name} row after ${anchor}`);
   for (let step = 0; step < Math.abs(to - from); step += 1) await session.sendKeys(to > from ? "Down" : "Up");
   await session.sendKeys("Enter");
   await session.waitForPane((value) => !value.includes(LIST_HINT), 10_000);
 }
 
+// The parent's row for its message to subagent `name` once the message is
+// sent: "Started alpha" when it made the subagent, "Messaged alpha" after.
+function sentRow(name: string): RegExp {
+  return new RegExp(`^\\s*\\S+ (?:Started|Messaged) ${name}\\s*$`, "m");
+}
+
 // The person types the task on the subagent's own screen, so its turn is theirs
-// and its approval is answered there.
+// and its approval is answered there. The parent on screen starts `agent` a
+// moment after the prompt that asks it to, and until then Ctrl+X opens no
+// list: fx drops the key while only one agent is open.
 async function typeChildTask(session: TmuxSession, agent: string, ready: string, task: string) {
+  await waitShows(session, `the parent's message to ${agent}`, (pane) => sentRow(agent).test(pane));
   await showNamedAgent(session, agent);
   await session.waitForPane((pane) => pane.includes(ready), 30_000);
   await session.sendText(task);
@@ -759,6 +775,45 @@ async function waitShows(session: TmuxSession, what: string, test: (pane: string
 
 const countLines = (path: string) => (existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(Boolean).length : 0);
 
+async function reloadShell(session: TmuxSession) {
+  await session.waitForComposer(15_000);
+  await session.sendText("/shell reload");
+  await waitShows(session, "the reload notice", (pane) => pane.includes("Remembered command approvals were reset"), 15_000);
+}
+
+describe.skipIf(!tmuxAvailable())("shell approval grants across instances", () => {
+  test(
+    "a shell refresh retires the grant for every instance: another instance's later grant does not revive the first's",
+    async () => {
+      await withHost(runThenAnswer, { instances: 2, env: { FX_PERMISSION_MODE: "ask" } }, async ({ workspace, session }) => {
+        const marker = join(workspace, "m1");
+        expect(await runTurn(session, 1, "touch m1")).toBe("asked");
+        await approve(session, 1, "2");
+        expect(existsSync(marker)).toBe(true);
+        rmSync(marker);
+        // Before a refresh the session grant still matches.
+        expect(await runTurn(session, 2, "touch m1")).toBe("done");
+        expect(existsSync(marker)).toBe(true);
+        rmSync(marker);
+        await reloadShell(session);
+        await switchAgent(session, "next");
+        await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+        expect(await runTurn(session, 3, "touch m1")).toBe("asked");
+        await approve(session, 3, "2");
+        expect(existsSync(marker)).toBe(true);
+        rmSync(marker);
+        await switchAgent(session, "previous");
+        await session.waitForPane((pane) => pane.includes("fx 1/2"), 15_000);
+        expect(await runTurn(session, 4, "touch m1")).toBe("asked");
+        expect(existsSync(marker)).toBe(false);
+        await approve(session, 4, "1");
+        expect(existsSync(marker)).toBe(true);
+      });
+    },
+    TIMEOUT,
+  );
+});
+
 describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
   test(
     "three instances started together each keep their own conversation",
@@ -873,10 +928,9 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
           for (let attempt = 0; attempt < 100; attempt += 1) {
             const ids = existsSync(sessions) ? readdirSync(sessions).filter((name) => existsSync(join(sessions, name, "log.jsonl"))) : [];
             if (ids.length === 1) {
-              const records = readFileSync(join(sessions, ids[0]!, "log.jsonl"), "utf8")
-                .split("\n")
-                .filter(Boolean)
-                .map((line) => JSON.parse(line))
+              const records = parseCompleteJsonlLines<{ kind?: string; type?: string; data: unknown }>(
+                readFileSync(join(sessions, ids[0]!, "log.jsonl"), "utf8"),
+              )
                 .filter((line) => line.kind === "item" && line.type === "workspace_capture")
                 .map((line) => (typeof line.data === "string" ? JSON.parse(line.data) : line.data));
               if (records.length === 2) return records;

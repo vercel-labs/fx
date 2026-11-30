@@ -41,6 +41,9 @@ pub const TurnFinalizationGuard = struct {
     lifecycle: LifecycleContext,
     state: State = .open,
     outcome: ?types.TurnPresentationOutcome = null,
+    /// The user stopped the turn with a cancel, not a steering message. Set in `finish`
+    /// once the host has said so; `processAgentPrompt` runs the user's Interrupt hooks for it.
+    ended_by_user: bool = false,
     compacted_execution: execution_memory.CompactedExecutionBoundary = .{},
     /// The runtime context this turn captured for the session, if it did.
     /// Every save of the turn carries it, so a streamed turn keeps one prefix
@@ -51,6 +54,11 @@ pub const TurnFinalizationGuard = struct {
     /// them (D103). Borrowed from the turn's arena.
     saved_toolbox_menu: ?types.SavedToolboxMenu = null,
     toolbox_noted: ?types.ToolboxNoted = null,
+    /// The effort this turn asked for, for a model that takes effort changes
+    /// as messages, and the update it sends before its message. Every save of
+    /// the turn carries them, from the first (D106).
+    turn_effort: ?types.ReasoningEffort = null,
+    effort_update: ?types.ReasoningEffort = null,
     lease_allocator: Allocator = std.heap.c_allocator,
     agent_terminal_leases: std.ArrayList([]u8) = .empty,
     /// The turn's settled model calls, in the order they settled, for
@@ -76,7 +84,8 @@ pub const TurnFinalizationGuard = struct {
 
     /// The execution memory fx's history and the recovery checkpoint keep of
     /// this turn: the part after any in-turn compaction cut, with the runtime
-    /// context the turn captured and the model calls it made. `execution`
+    /// context the turn captured, the effort it asked for and the model calls
+    /// it made. `execution`
     /// holds the whole turn; a call settled since the last save is placed
     /// after the steps it holds. Borrows `execution`, the captured texts and
     /// the call records.
@@ -105,6 +114,8 @@ pub const TurnFinalizationGuard = struct {
         with_records.runtime_context = self.captured_runtime_context;
         with_records.toolbox_menu = self.saved_toolbox_menu;
         with_records.toolbox_noted = self.toolbox_noted;
+        with_records.turn_effort = self.turn_effort;
+        with_records.effort_update = self.effort_update;
         return with_records;
     }
 
@@ -170,13 +181,21 @@ pub const TurnFinalizationGuard = struct {
         }
     }
 
-    /// Whether the turn's end must stop the commands steering moved to the
-    /// background: only when the user cancelled it.
-    fn stops_steering_detached_commands(self: *TurnFinalizationGuard, outcome: types.TurnPresentationOutcome) bool {
+    /// Whether the turn ended because the user cancelled it. Only an interrupted
+    /// turn can be one, and the host must confirm it: steering that hands the turn
+    /// off also ends it interrupted. A host without the callback gives no answer,
+    /// so its interruption is not counted as the user's. The host is asked at most
+    /// once per finish, while the turn is still the active one.
+    fn endsByUserCancel(self: *TurnFinalizationGuard, outcome: types.TurnPresentationOutcome) bool {
         if (outcome != .interrupted) return false;
-        if (self.deps.stop_steering_detached_commands == null) return false;
         const explicit = self.deps.turn_ends_by_explicit_cancel orelse return false;
         return explicit(self.deps.ctx, self.turn_id);
+    }
+
+    /// Whether the turn's end must stop the commands steering moved to the
+    /// background: only when the user cancelled it.
+    fn stops_steering_detached_commands(self: *TurnFinalizationGuard, ended_by_user: bool) bool {
+        return ended_by_user and self.deps.stop_steering_detached_commands != null;
     }
 
     fn stop_steering_detached_commands(self: *TurnFinalizationGuard) void {
@@ -223,7 +242,9 @@ pub const TurnFinalizationGuard = struct {
         // it and run in the background: a command that ignores SIGTERM takes
         // seconds to stop, and neither the turn's end nor the next prompt
         // waits for it.
-        const stop_detached = self.stops_steering_detached_commands(outcome);
+        const ended_by_user = self.endsByUserCancel(outcome);
+        self.ended_by_user = ended_by_user;
+        const stop_detached = self.stops_steering_detached_commands(ended_by_user);
 
         self.deps.finalize_turn(self.deps.ctx, self.turn_id, outcome, disposition) catch |err| {
             self.state = .fatal;
@@ -332,6 +353,41 @@ pub fn finishExecutionOnlyFailureIfNeeded(
     );
     if (execution.isEmpty()) return false;
 
+    try finishFailedTurn(deps, finalization, job, execution, summary, finish_trace, terminal_materializing, trace_outcome);
+    return true;
+}
+
+/// A turn that a hook stopped before its first request is saved as a failed
+/// turn with its prompt even when it did nothing else, so each stopped turn
+/// keeps its prompt, not only one that happened to hold a turn note.
+pub fn finishFailureKeepingPrompt(
+    deps: *const AgentRuntimeDeps,
+    finalization: *TurnFinalizationGuard,
+    arena: Allocator,
+    job: QueuedPrompt,
+    current_turn_messages: []const ChatMessage,
+    summary: *TurnSummaryAccumulator,
+    finish_trace: *PromptFinishTrace,
+    terminal_materializing: *bool,
+    trace_outcome: []const u8,
+) !void {
+    const execution = try execution_memory.buildExecutionMemory(
+        arena,
+        current_turn_messages,
+    );
+    try finishFailedTurn(deps, finalization, job, execution, summary, finish_trace, terminal_materializing, trace_outcome);
+}
+
+fn finishFailedTurn(
+    deps: *const AgentRuntimeDeps,
+    finalization: *TurnFinalizationGuard,
+    job: QueuedPrompt,
+    execution: types.ExecutionMemory,
+    summary: *TurnSummaryAccumulator,
+    finish_trace: *PromptFinishTrace,
+    terminal_materializing: *bool,
+    trace_outcome: []const u8,
+) !void {
     terminal_materializing.* = true;
     try finishAssistantTerminalWithExecution(
         deps,
@@ -347,7 +403,6 @@ pub fn finishExecutionOnlyFailureIfNeeded(
         null,
         null,
     );
-    return true;
 }
 
 pub fn finalizeRetainedCandidateFailure(

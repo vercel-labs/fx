@@ -16,7 +16,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
+const child_wait = @import("../shared/child_wait.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const tls_roots = @import("../shared/tls_roots.zig");
 const mcp = @import("../../mcp/mcp.zig");
 const core = @import("owner_core.zig");
 const owner_test_controls = @import("owner_test_controls.zig");
@@ -421,6 +423,11 @@ const Owner = struct {
             conn.queue.deinit(o.gpa);
             conn.stream.close(o.io);
             o.gpa.destroy(conn);
+        }
+        if (comptime builtin.is_test) {
+            if (count > 0) {
+                if (owner_test_controls.on_connections_reaped) |hook| hook(o.io, count);
+            }
         }
     }
 
@@ -962,7 +969,7 @@ fn ownerLoop(owner: *Owner) void {
     const io = owner.io;
     const gpa = owner.gpa;
     var engine_value: engine.Engine = undefined;
-    engine_value.init(io, gpa, .{ .context = owner, .allow = allowAll, .log = logStderr }, .{
+    engine_value.init(io, gpa, .{ .context = owner, .prepare_tls = &tls_roots.prepareAnyClient, .allow = allowAll, .log = logStderr }, .{
         .client = .{ .info = .{ .name = "fx", .version = owner.client_version }, .capabilities = "{\"elicitation\":{\"form\":{},\"url\":{}}}" },
         .gate = mcp.core.engine.limitsFor(idle_control.idleMs()),
         .judge = dropped_tools.judge(&owner.gpa),
@@ -1012,7 +1019,8 @@ fn ownerLoop(owner: *Owner) void {
                 holdEvent(owner, &held, shell_event.*);
             }
         }
-        if (engine_value.next(poll_ms)) |maybe| {
+        const loop_poll_ms: u32 = if (comptime builtin.is_test) owner_test_controls.poll_ms_override orelse poll_ms else poll_ms;
+        if (engine_value.next(loop_poll_ms)) |maybe| {
             if (maybe) |event| {
                 stepEngineEvent(owner, &state, &engine_value, &scratch, event);
             }
@@ -1130,7 +1138,15 @@ fn apply(owner: *Owner, state: *core.State, engine_value: *engine.Engine, scratc
         .need => |need| {
             engine_value.needTools(&need.key) catch |err| {
                 debug_trace.logf("mcp-owner", "owner tool list not started err={s}", .{@errorName(err)});
+                continue;
             };
+            // A ready server that lists its first tools again (its first list
+            // was refused) makes no engine event, so its clients hear the
+            // pending list only from this status. The list's end sends the
+            // next one (test "a need that lists a ready server's tools again
+            // tells its clients the list is pending, and its end clears it").
+            const index = liveSlotOf(owner, engine_value, need.key) orelse continue;
+            if (engine_value.status(index).tools_pending) owner.push(.{ .core = .{ .engine_status = .{ .key = need.key } } });
         },
         .call => |call| {
             const handle = engine_value.call(&call.key, call.tool, call.arguments) catch |err| {
@@ -1756,26 +1772,64 @@ test "an owner takes 300 connections in turn and still serves a new one" {
     var fixture: fake_server.Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
+    const reap_timeout_ms: i64 = 5_000;
+    const ReapSignal = struct {
+        var mutex: std.Io.Mutex = .init;
+        var cond: std.Io.Condition = .init;
+        var reaped_total: usize = 0;
+
+        fn onReaped(io: std.Io, reaped: usize) void {
+            mutex.lockUncancelable(io);
+            reaped_total += reaped;
+            cond.broadcast(io);
+            mutex.unlock(io);
+        }
+    };
+    ReapSignal.mutex.lockUncancelable(testing.io);
+    ReapSignal.reaped_total = 0;
+    ReapSignal.mutex.unlock(testing.io);
+    // Set hooks before starting the owner thread and clear them only after join.
+    owner_test_controls.on_connections_reaped = ReapSignal.onReaped;
+    owner_test_controls.poll_ms_override = 1;
+
     var stop = std.atomic.Value(bool).init(false);
     const thread = try std.Thread.spawn(.{}, serveThread, .{ testing.io, alloc, home, &stop });
     var joined = false;
-    defer if (!joined) {
-        stop.store(true, .release);
-        thread.join();
-    };
+    defer {
+        if (!joined) {
+            stop.store(true, .release);
+            thread.join();
+        }
+        owner_test_controls.on_connections_reaped = null;
+        owner_test_controls.poll_ms_override = null;
+    }
     const path = try socketPath(alloc, home);
     defer alloc.free(path);
     try waitForSocket(path);
 
     // More connections than the table holds: each one's state is freed and
     // its id used again once both its tasks ended and the leave was applied.
-    for (0..300) |_| {
+    for (0..300) |i| {
         var client = try TestClient.connect(path);
         defer client.close();
         try registerFor(&client, fixture.server);
         try client.send(.bye);
-        // The owner loop ends the tasks and applies the leave on its next turn.
-        try testing.io.sleep(.fromMilliseconds(30), .awake);
+        // Wait until the owner loop has ended both tasks, applied the leave, and freed the slot.
+        const expected = i + 1;
+        const reap_deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + reap_timeout_ms;
+        ReapSignal.mutex.lockUncancelable(testing.io);
+        defer ReapSignal.mutex.unlock(testing.io);
+        while (ReapSignal.reaped_total < expected) {
+            const now_ms = std.Io.Clock.awake.now(testing.io).toMilliseconds();
+            if (now_ms >= reap_deadline) return error.ConnectionNeverReaped;
+            ReapSignal.cond.waitTimeout(testing.io, &ReapSignal.mutex, .{ .duration = .{
+                .raw = .fromMilliseconds(reap_deadline - now_ms),
+                .clock = .awake,
+            } }) catch |err| switch (err) {
+                error.Timeout => return error.ConnectionNeverReaped,
+                error.Canceled => return err,
+            };
+        }
     }
 
     var client = try TestClient.connect(path);
@@ -2426,6 +2480,112 @@ test "a registered client hears connecting and ready before the tool list" {
     return error.NoToolsFrame;
 }
 
+/// A 2025 server in sh that refuses its first tool list and answers the next
+/// one only once the file `<script>.go` exists.
+const refuse_then_gate_script =
+    \\#!/bin/sh
+    \\lists=0
+    \\while IFS= read -r line; do
+    \\  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+    \\  case "$line" in
+    \\    *'"method":"server/discover"'*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"Method not found"}}\n' "$id" ;;
+    \\    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"refuser","version":"1"}}}\n' "$id" ;;
+    \\    *'"method":"tools/list"'*)
+    \\      lists=$((lists + 1))
+    \\      if [ "$lists" = 1 ]; then
+    \\        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"no list yet"}}\n' "$id"
+    \\      else
+    \\        while [ ! -e "$0.go" ]; do sleep 0.02; done
+    \\        printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"echo","description":"Echoes","inputSchema":{"type":"object"}}]}}\n' "$id"
+    \\      fi ;;
+    \\  esac
+    \\done
+    \\
+;
+
+test "a need that lists a ready server's tools again tells its clients the list is pending, and its end clears it" {
+    // A server whose first list was refused stays ready while a later need
+    // lists again, so no engine event says so: the owner sends the status
+    // itself, or a session shows no loading marker for that list.
+    const alloc = testing.allocator;
+    const home = try shortHome(alloc);
+    defer removeHome(alloc, home);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "server", .data = refuse_then_gate_script, .flags = .{ .permissions = .executable_file } });
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const server = try std.Io.Dir.path.join(alloc, &.{ dir, "server" });
+    defer alloc.free(server);
+
+    var stop = std.atomic.Value(bool).init(false);
+    const thread = try std.Thread.spawn(.{}, serveThread, .{ testing.io, alloc, home, &stop });
+    var joined = false;
+    defer if (!joined) {
+        stop.store(true, .release);
+        thread.join();
+    };
+    const path = try socketPath(alloc, home);
+    defer alloc.free(path);
+    try waitForSocket(path);
+    var client = try TestClient.connect(path);
+    defer client.close();
+    try registerFor(&client, server);
+    var arena: std.heap.ArenaAllocator = .init(alloc);
+    defer arena.deinit();
+
+    // The first list is refused.
+    try client.send(.{ .need = .{ .key = test_key } });
+    const refused = try nextOwnerFrame(&client, arena.allocator(), .tools);
+    try testing.expect(!refused.tools.ok);
+
+    // A second need lists again: a status says the list is on its way.
+    try client.send(.{ .need = .{ .key = test_key } });
+    while (true) {
+        switch (try nextOwnerFrame(&client, arena.allocator(), null)) {
+            .status => |status| if (status.tools_pending) break,
+            .tools => return error.ListEndedBeforePendingStatus,
+            else => {},
+        }
+    }
+
+    // The list comes: a status that says nothing waits arrives before it.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "server.go", .data = "" });
+    var cleared = false;
+    while (true) {
+        switch (try nextOwnerFrame(&client, arena.allocator(), null)) {
+            .status => |status| cleared = !status.tools_pending,
+            .tools => |tools| {
+                try testing.expect(tools.ok);
+                try testing.expect(cleared);
+                break;
+            },
+            else => {},
+        }
+    }
+    client.close();
+    stop.store(true, .release);
+    thread.join();
+    joined = true;
+}
+
+/// The next frame the owner sends, of `kind` when one is given, within 10 s.
+fn nextOwnerFrame(client: *TestClient, a: Allocator, kind: ?std.meta.Tag(wire.OwnerMessage)) !wire.OwnerMessage {
+    const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 10_000;
+    while (std.Io.Clock.awake.now(testing.io).toMilliseconds() < deadline) {
+        const message = client.receive(a, 200) catch |err| switch (err) {
+            error.Timeout => continue,
+            else => return err,
+        };
+        const owner = switch (message) {
+            .owner => |owner| owner,
+            .client => continue,
+        };
+        if (kind == null or std.meta.activeTag(owner) == kind.?) return owner;
+    }
+    return error.NoOwnerFrame;
+}
+
 test "the owner's list holds the first tool that passes both checks, and its count has the tool the reading refused" {
     const alloc = testing.allocator;
     const home = try shortHome(alloc);
@@ -2570,7 +2730,7 @@ test "a spawned owner writes the ready byte when stdout is a FIFO, then points s
     defer {
         if (child.id) |pid| {
             _ = std.c.kill(@intCast(pid), std.posix.SIG.TERM);
-            _ = std.c.waitpid(@intCast(pid), null, 0);
+            child_wait.reapBlocking(@intCast(pid));
         }
     }
     const out = child.stdout orelse return error.MissingStdoutPipe;
@@ -2672,7 +2832,7 @@ test "a server process spawned by the owner starts with the default SIGPIPE disp
     defer {
         if (child.id) |pid| {
             _ = std.c.kill(@intCast(pid), std.posix.SIG.TERM);
-            _ = std.c.waitpid(@intCast(pid), null, 0);
+            child_wait.reapBlocking(@intCast(pid));
         }
     }
     const out = child.stdout orelse return error.MissingStdoutPipe;

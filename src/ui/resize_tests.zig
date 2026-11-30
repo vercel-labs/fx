@@ -3651,6 +3651,9 @@ test "completed presentation tail keeps activity slot until turn summary" {
 
     var ctx = defaultFooterContext(&input);
     ctx.stream.active = true;
+    ctx.stream.turn_started_ms = 1_000;
+    ctx.stream.token_progress = .{ .input_tokens = 200, .output_tokens = 118 };
+    ctx.now_ms = 5_000;
     h.frame_redraw = true;
     try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
     try h.flush();
@@ -3671,8 +3674,11 @@ test "completed presentation tail keeps activity slot until turn summary" {
 
     const assistant_row = try findRowContaining(&h, "assistant starts here");
     try expectGridNotContains(&h, "Thinking");
-    const footer_after_assistant = try findFirstDividerRowAfter(&h, assistant_row);
-    try expectOnlyBlankRowsBetween(&h, assistant_row, footer_after_assistant);
+    try expectGridContains(&h, "• Generating (4s) (↑200 ↓118)");
+    const generating_row = try findRowContaining(&h, "• Generating (4s) (↑200 ↓118)");
+    try expectOnlyBlankRowsBetween(&h, assistant_row, generating_row);
+    const footer_after_assistant = try findFirstDividerRowAfter(&h, generating_row);
+    try expectExactlyOneBlankRowBetween(&h, generating_row, footer_after_assistant);
 
     try std.testing.expect(!h.shell.transcript_band_dirty);
     try std.testing.expect(!h.shell.render_requests.hasPending());
@@ -3690,6 +3696,7 @@ test "completed presentation tail keeps activity slot until turn summary" {
     try h.flush();
 
     try expectGridNotContains(&h, "Thinking");
+    try expectGridNotContains(&h, "Generating");
     const summary_row = try findRowContaining(&h, "  4s (↑200 ↓118)");
     const footer_after_summary = try findFirstDividerRowAfter(&h, summary_row);
     try expectExactlyOneBlankRowBetween(&h, summary_row, footer_after_summary);
@@ -4261,6 +4268,71 @@ test "cancel notice keeps one blank row before idle footer" {
     const footer_row = try findFirstDividerRowAfter(&h, cancel_row);
     try expectExactlyOneBlankRowBetween(&h, before_row, cancel_row);
     try expectExactlyOneBlankRowBetween(&h, cancel_row, footer_row);
+}
+
+const answered_question = "Should the whole monitor tool stay behind the experimental flag until the 日本語の team approves it, or only the new indicator?";
+const answered_answer = "Whole tool behind the flag for now, and remove the flag once the team approves the functionality in a later café review";
+
+/// Reads the answered question block on the grid: its first row opens with
+/// the ordinal, every later row hangs under the question text, and the words
+/// read in order, so no word was split across rows. Returns its row count.
+fn expectAnsweredBlockRows(h: *Harness) !usize {
+    var expected: std.ArrayList([]const u8) = .empty;
+    defer expected.deinit(h.alloc);
+    var expected_words = std.mem.tokenizeScalar(u8, answered_question ++ " " ++ answered_answer, ' ');
+    while (expected_words.next()) |word| try expected.append(h.alloc, word);
+
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(h.alloc);
+    var row = try findRowContaining(h, "  1) ");
+    var rows: usize = 0;
+    var row_text: std.ArrayList(u8) = .empty;
+    defer row_text.deinit(h.alloc);
+    while (row <= h.vt.rows) : (row += 1) {
+        row_text.clearRetainingCapacity();
+        try h.vt.rowTextTrimmed(row, &row_text);
+        if (row_text.items.len == 0) break;
+        if (rows == 0) {
+            try std.testing.expect(std.mem.startsWith(u8, row_text.items, "  1) "));
+            try text.appendSlice(h.alloc, row_text.items["  1) ".len..]);
+        } else {
+            if (!std.mem.startsWith(u8, row_text.items, "     ") or row_text.items[5] == ' ') {
+                std.debug.print("row {d} does not hang under the question: '{s}'\n", .{ row, row_text.items });
+                return error.TestExpectedHangingRow;
+            }
+            try text.append(h.alloc, ' ');
+            try text.appendSlice(h.alloc, row_text.items);
+        }
+        rows += 1;
+    }
+
+    var words = std.mem.tokenizeScalar(u8, text.items, ' ');
+    for (expected.items) |want| {
+        const got = words.next() orelse return error.TestExpectedMoreWords;
+        try std.testing.expectEqualStrings(want, got);
+    }
+    try std.testing.expect(words.next() == null);
+    return rows;
+}
+
+test "answered question block re-wraps at word boundaries when the terminal resizes" {
+    var h = try Harness.init(std.testing.allocator, 72, 30, 4);
+    defer h.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+
+    const answers = [_]types.QuestionAnswer{.{ .question = answered_question, .answer = answered_answer }};
+    _ = try h.shell.appendQuestionAnswers(h.alloc, &answers);
+    _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, "after the answer\n", .subagent_status);
+    try h.renderTranscriptFrame();
+    try h.flush();
+    const wide_rows = try expectAnsweredBlockRows(&h);
+
+    try h.driveResize(40, 30, 4, true);
+    const narrow_rows = try expectAnsweredBlockRows(&h);
+    try std.testing.expect(narrow_rows > wide_rows);
+
+    try h.driveResize(72, 30, 4, true);
+    try std.testing.expectEqual(wide_rows, try expectAnsweredBlockRows(&h));
 }
 
 test "settled cancel projection keeps the retained transcript aligned with the footer" {
@@ -7586,7 +7658,7 @@ test "slash main page renders header categories selection range and contextual c
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
 
-    try expectGridContains(&h, "Commands 41 · type to filter");
+    try expectGridContains(&h, "Commands 44 · type to filter");
     try expectGridContains(&h, "1–6");
     try expectGridContains(&h, "/help");
     try expectGridContains(&h, "General");
@@ -7607,7 +7679,7 @@ test "slash main page renders header categories selection range and contextual c
 
     try expectGridContains(&h, "ask");
     try expectGridContains(&h, "test-model");
-    try expectGridNotContains(&h, "Commands 41");
+    try expectGridNotContains(&h, "Commands 44");
     try expectGridNotContains(&h, "↑↓ navigate");
 }
 
@@ -7628,7 +7700,7 @@ test "slash main page drops categories and ellipsizes descriptions when narrow" 
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
 
-    try expectGridContains(&h, "Commands 1");
+    try expectGridContains(&h, "Commands 2");
     try expectGridContains(&h, "/model");
     try expectGridContains(&h, "…");
     try expectGridNotContains(&h, "Model");

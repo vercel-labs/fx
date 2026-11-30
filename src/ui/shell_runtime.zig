@@ -1,8 +1,10 @@
 const std = @import("std");
 const activity_runtime = @import("../core/output/activity_runtime.zig");
 const builtin = @import("builtin");
+const clipboard_protocol = @import("terminal/clipboard_protocol.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const io_mod = @import("../core/shared/io.zig");
+const child_wait = @import("../core/shared/child_wait.zig");
 const terminal_env = @import("../core/shared/terminal_env.zig");
 const types = @import("../core/shared/types.zig");
 const transcript_runtime = @import("transcript/runtime.zig");
@@ -122,6 +124,7 @@ pub const TerminalState = struct {
     alternate_mouse_tracking_active: bool = false,
     signal_handler_installed: bool = false,
     old_winch_action: ?std.posix.Sigaction = null,
+    test_write_sink: if (builtin.is_test) ?*std.Io.Writer else void = if (builtin.is_test) null else {},
     resize_wake_pipe: [2]std.posix.fd_t = .{ -1, -1 },
 
     pub fn fileApprovalScreenActive(self: TerminalState) bool {
@@ -294,9 +297,19 @@ pub const TerminalState = struct {
         try stdout_file.writeStreamingAll(io_mod.getIo(), cursor_probe.queryBytes(protocol));
     }
 
-    pub fn enableBracketedPaste(_: TerminalState) !void {
+    pub fn enableBracketedPaste(self: TerminalState, paste_events_enabled: bool) !void {
+        const seq = ui_terminal.bracketedPasteRearmSequence(
+            io_mod.getenv("TMUX"),
+            paste_events_enabled,
+        );
+        if (comptime builtin.is_test) {
+            if (self.test_write_sink) |sink| {
+                try sink.writeAll(seq);
+                return;
+            }
+        }
         var stdout_file = std.Io.File.stdout();
-        try stdout_file.writeStreamingAll(io_mod.getIo(), ui_terminal.bracketed_paste_enable_sequence);
+        try stdout_file.writeStreamingAll(io_mod.getIo(), seq);
     }
 
     pub fn enableThemeNotifications(_: TerminalState) !void {
@@ -317,6 +330,42 @@ pub const TerminalState = struct {
     pub fn requestThemeBackground(_: TerminalState) !void {
         var stdout_file = std.Io.File.stdout();
         try stdout_file.writeStreamingAll(io_mod.getIo(), ui_terminal.theme_background_query_with_fence);
+    }
+
+    /// Asks the terminal for the clipboard image (`clipboard_protocol`).
+    pub fn requestClipboardImage(self: TerminalState) !void {
+        if (comptime builtin.is_test) {
+            if (self.test_write_sink) |sink| {
+                try sink.writeAll(clipboard_protocol.image_read_request);
+                return;
+            }
+        }
+        var stdout_file = std.Io.File.stdout();
+        try stdout_file.writeStreamingAll(io_mod.getIo(), clipboard_protocol.image_read_request);
+    }
+
+    /// Writes an encoded OSC 5522 paste-event follow-up read request.
+    pub fn requestClipboardPasteRead(self: TerminalState, request_bytes: []const u8) !void {
+        if (comptime builtin.is_test) {
+            if (self.test_write_sink) |sink| {
+                try sink.writeAll(request_bytes);
+                return;
+            }
+        }
+        var stdout_file = std.Io.File.stdout();
+        try stdout_file.writeStreamingAll(io_mod.getIo(), request_bytes);
+    }
+
+    /// Turns off kitty paste events (DEC mode 5522) for the rest of the session.
+    pub fn disablePasteEvents(self: TerminalState) !void {
+        if (comptime builtin.is_test) {
+            if (self.test_write_sink) |sink| {
+                try sink.writeAll(ui_terminal.paste_events_disable_sequence);
+                return;
+            }
+        }
+        var stdout_file = std.Io.File.stdout();
+        try stdout_file.writeStreamingAll(io_mod.getIo(), ui_terminal.paste_events_disable_sequence);
     }
 
     pub fn read(self: TerminalState, out: []u8) !usize {
@@ -1026,8 +1075,7 @@ test "TerminalState.read returns 0 when the terminal hangs up" {
         _ = std.c.close(orphan_pipe[0]);
         _ = std.c.close(orphan_pipe[1]);
         _ = std.c.close(res_pipe[1]);
-        var st: c_int = 0;
-        _ = std.c.waitpid(p2, &st, 0);
+        child_wait.reapBlocking(p2);
         var wait_done: [1]u8 = undefined;
         while (true) {
             const r = std.c.read(done_pipe[0], &wait_done, 1);
@@ -1055,8 +1103,7 @@ test "TerminalState.read returns 0 when the terminal hangs up" {
     }
     _ = std.c.close(res_pipe[0]);
     _ = std.c.close(done_pipe[1]);
-    var st: c_int = 0;
-    _ = std.c.waitpid(p1, &st, 0);
+    child_wait.reapBlocking(p1);
 
     try std.testing.expectEqualStrings("OK", msg_buf[0..msg_len]);
 }

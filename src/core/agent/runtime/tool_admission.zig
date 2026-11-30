@@ -1097,24 +1097,12 @@ pub fn applyInitialSessionGrants(
     target_path: []const u8,
     shell_epoch: u64,
 ) !void {
-    const command_call = try tooling_tool_admission.callUsesCommandAuthority(
+    const grants = try tooling_tool_admission.suggestedSessionGrantsForCall(
+        workspace_root,
         hooks.tool_registry,
         arena,
         call,
-    );
-    const permission_name = if (command_call) "run_command" else call.name;
-    const target_kind = if (command_call)
-        tool_dispatch.PermissionTargetKind.command_cwd
-    else if (hooks.tool_registry.lookup(call.name)) |tool|
-        tool.permission_target_kind
-    else
-        .none;
-    const grants = try permissions.suggestedSessionGrants(
-        arena,
-        workspace_root,
-        permission_name,
         target_path,
-        target_kind,
         shell_epoch,
     );
     for (grants) |grant| {
@@ -1143,7 +1131,7 @@ pub fn applyFrozenFileMutationSessionGrants(
     }
 }
 
-pub fn appendFrozenFileMutationGrants(
+fn appendFrozenFileMutationGrants(
     arena: Allocator,
     grants: *std.ArrayList(PermissionGrant),
     frozen_grants: []const PermissionGrant,
@@ -1151,6 +1139,28 @@ pub fn appendFrozenFileMutationGrants(
     for (frozen_grants) |grant| {
         try appendLocalGrant(arena, grants, grant);
     }
+}
+
+pub fn appendOnceFileMutationExecutionGrants(
+    arena: Allocator,
+    grants: *std.ArrayList(PermissionGrant),
+    file_auth: file_mutation_contract.FileExecutionAuthorization,
+    shell_epoch: u64,
+) !void {
+    const once_grants: []const PermissionGrant = if (file_auth.read_disclosure_required and
+        file_auth.approval_intent == .equality_disclosure)
+    blk: {
+        if (file_auth.approved_once_grants.len > 0) break :blk file_auth.approved_once_grants;
+        break :blk try tooling_tool_admission.exactTargetReadGrants(
+            arena,
+            file_auth.policy_targets,
+            shell_epoch,
+        );
+    } else if (file_auth.grant_offer) |offer|
+        offer.grants
+    else
+        return;
+    try appendFrozenFileMutationGrants(arena, grants, once_grants);
 }
 
 fn propagateGrant(hooks: *const AgentRuntimeDeps, grant: PermissionGrant) !void {

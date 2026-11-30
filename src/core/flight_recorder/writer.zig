@@ -203,7 +203,7 @@ pub const Writer = struct {
         const min_session = std.math.mul(u64, min_session_segments, options.segment_bytes) catch return error.CapacityTooLarge;
         if (options.max_session_bytes < min_session) return error.SessionCapTooSmall;
         // A summary from a newer format is refused before anything changes on disk. An unreadable one is replaced
-        // later, by the first eviction pass that needs to count.
+        // by the first tick's eviction pass, even when the folder is under the cap.
         if (gaps.Summary.load(gpa, options.folder, options.io)) |loaded| {
             var found = loaded;
             found.deinit(gpa);
@@ -364,6 +364,8 @@ pub const Writer = struct {
     /// Reserves `needed` bytes in `seg`, and returns the cursor from before the reservation, or null when the frame
     /// does not fit. A full segment is not touched: once its offset passed capacity, a producer loads it and stops,
     /// so drops add neither offset nor count. An overflow that did reserve is counted in `overflowed`.
+    /// The 24-bit count wraps only if more than `max_racing_reservations` (65,536) producers reserve in one window at
+    /// once. `segment.max_file_bytes` leaves that headroom below the limit, and fx runs a few threads.
     fn reserve(seg: *segment.Segment, needed: usize) ?format.Cursor {
         if (format.unpackCursor(seg.cursorPtr().load(.acquire)).offset >= seg.capacity) return null;
         const prev = format.unpackCursor(seg.cursorPtr().fetchAdd(@as(u64, needed) + format.cursor_count_one, .acq_rel));
@@ -658,9 +660,14 @@ pub const Writer = struct {
                 idx += 1;
                 continue;
             }
-            self.sealOne(seg) catch {
+            self.sealOne(seg) catch |err| {
                 _ = self.seal_failures.fetchAdd(1, .monotonic);
-                idx += 1;
+                // A seal that failed after its rename has freed the segment, so it leaves the list and is not retried.
+                if (err == error.SealFolderSyncFailed) {
+                    _ = self.open_segments.orderedRemove(idx);
+                } else {
+                    idx += 1;
+                }
                 continue;
             };
             _ = self.open_segments.orderedRemove(idx);
@@ -690,9 +697,10 @@ pub const Writer = struct {
                 continue;
             }
             // A failed seal keeps the .open file, which readers treat as unfinished, and its frames stay readable.
-            self.sealOne(seg) catch {
+            self.sealOne(seg) catch |err| {
                 _ = self.seal_failures.fetchAdd(1, .monotonic);
-                seg.closeAndUnmap(self.gpa);
+                // A seal that failed after its rename has already freed the segment.
+                if (err != error.SealFolderSyncFailed) seg.closeAndUnmap(self.gpa);
             };
         }
         self.open_segments.deinit(self.gpa);
@@ -750,7 +758,7 @@ pub const Writer = struct {
             const counts = gaps.countSegment(self.gpa, self.folder, self.io, entry.name, segment.max_file_bytes, !entry.sealed);
             try summary.addEvicted(self.gpa, entry.instance, entry.index, counts);
             try pass.planned.append(self.gpa, i);
-            pass.planned_bytes += entry.bytes;
+            pass.planned_bytes +|= entry.bytes;
         }
         try pass.flush();
         over_cap = pass.total > self.max_session_bytes;
@@ -780,9 +788,10 @@ pub const Writer = struct {
         defer iter_dir.close(self.io);
         var it = iter_dir.iterate();
         while (try it.next(self.io)) |entry| {
-            if (!segment.mayBeRegularFile(entry.kind)) continue;
             const parsed = segment.parseSegmentName(entry.name) orelse continue;
             if (!summary.skips(parsed.instance, parsed.index)) continue;
+            // A directory or a link with a watermarked name is never removed: its kind is checked, not trusted.
+            if (segment.regularFileStat(self.folder, self.io, entry.name, entry.kind) == null) continue;
             const name = try self.gpa.dupe(u8, entry.name);
             errdefer self.gpa.free(name);
             try names.append(self.gpa, name);
@@ -813,14 +822,11 @@ pub const Writer = struct {
         defer iter_dir.close(self.io);
         var it = iter_dir.iterate();
         while (try it.next(self.io)) |entry| {
-            if (!segment.mayBeRegularFile(entry.kind)) continue;
             const is_summary = std.mem.eql(u8, entry.name, gaps.file_name);
             const parsed = segment.parseSegmentName(entry.name);
             if (!is_summary and parsed == null) continue;
-            // The kind reported by the directory may be unknown, so the file is checked here.
-            const stat = self.folder.statFile(self.io, entry.name, .{}) catch continue;
-            if (stat.kind != .file) continue;
-            listing.total_bytes += stat.size;
+            const stat = segment.regularFileStat(self.folder, self.io, entry.name, entry.kind) orelse continue;
+            listing.total_bytes +|= stat.size;
             if (is_summary) {
                 listing.summary_bytes = stat.size;
                 continue;
@@ -925,6 +931,23 @@ test "a switched-away segment stays unsealed while in_flight is nonzero" {
     _ = seg0.in_flight.fetchSub(1, .release);
     w.stop();
     _ = try tmp.dir.statFile(testing.io, "0000000000002222-00000000.seg", .{});
+}
+
+test "the reservation that takes the last count a segment can hold leaves its offset exact" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const seg = try segment.Segment.create(testing.allocator, tmp.dir, testing.io, 0x7001, 0, 4096, 0, false);
+    defer seg.discardUnsealed(testing.allocator);
+
+    // The count is hooked to one below its limit. A reservation takes the last count and moves the offset by its own
+    // bytes only, since the count sits in the high bits of the same word.
+    seg.cursorPtr().store(format.packCursor(.{ .offset = format.segment_header_bytes, .count = format.max_cursor_count - 1 }), .release);
+    const prev = Writer.reserve(seg, format.frameBytes(0)) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(format.max_cursor_count - 1, prev.count);
+    try testing.expectEqual(@as(u64, format.segment_header_bytes), prev.offset);
+    const after = format.unpackCursor(seg.cursorPtr().load(.acquire));
+    try testing.expectEqual(format.max_cursor_count, after.count);
+    try testing.expectEqual(@as(u64, format.segment_header_bytes + format.frameBytes(0)), after.offset);
 }
 
 test "eviction order is the same for every input order: instances by oldest segment, then index" {

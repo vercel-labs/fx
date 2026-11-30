@@ -266,3 +266,24 @@ test "a list an owner without the judge sent holds the refused tool: the reading
     try std.testing.expectEqual(@as(u32, 0), got.kept);
     try std.testing.expectEqual(@as(u32, 1), got.dropped.counts[@backingInt(tools.Drop.unusable)]);
 }
+
+test "a tool with an escaped name is counted by the engine under its own reason, and the host's reading of the list it kept finds nothing more" {
+    const gpa = std.testing.allocator;
+    const raws = [_][]const u8{
+        "{\"name\":\"ec\\u0068o\",\"inputSchema\":{\"type\":\"object\"}}",
+        "{\"name\":\"echo\",\"description\":\"the good one\",\"inputSchema\":{\"type\":\"object\"}}",
+        "{\"name\":\"\\u00e9\",\"inputSchema\":{\"type\":\"object\"}}",
+    };
+    var store: tools.Store = .{ .judge = judge(&gpa) };
+    defer store.deinit(gpa);
+    const added = try gather(gpa, &store, &raws);
+    store.publish();
+    const left = added.dropped();
+    try std.testing.expectEqual(@as(u32, 2), left.counts[@backingInt(tools.Drop.escaped_name)]);
+    try std.testing.expectEqual(@as(u32, 2), left.total());
+    try std.testing.expectEqual(@as(?tools.Drop, .escaped_name), left.single());
+    try std.testing.expectEqual(@as(usize, 1), store.current.len());
+    const got = try reading(gpa, &store.current);
+    try std.testing.expectEqual(@as(u32, 1), got.kept);
+    try std.testing.expectEqual(@as(u32, 0), got.dropped.total());
+}

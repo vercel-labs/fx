@@ -200,7 +200,7 @@ pub fn Runtime(comptime App: type) type {
                         .codex => credentials.missing_chatgpt_interactive_credential_message,
                         .grok => credentials.missing_grok_interactive_credential_message,
                         .google => "Google authentication is unavailable.",
-                        .configured => "Configured provider authentication is unavailable. Check settings.json and its environment variable.",
+                        .configured => "Configured provider authentication is unavailable. Check the connection's auth in ~/.fx/settings.json.",
                     },
                 }, true),
                 .failed => |failure| {
@@ -230,7 +230,7 @@ pub fn Runtime(comptime App: type) type {
                     .topic = "auth",
                     .tone = .warning,
                     .body = if (provider == .configured)
-                        "Configured provider authentication is unavailable. Check settings.json and its environment variable."
+                        "Configured provider authentication is unavailable. Check the connection's auth in ~/.fx/settings.json."
                     else if (provider == .google)
                         "Google authentication is unavailable."
                     else if (provider == .grok)
@@ -943,7 +943,9 @@ pub fn Runtime(comptime App: type) type {
                 } else if (app.auth.signInCodeEntryActive()) {
                     switch (byte) {
                         3, 4 => cancelAndPopPickerStage(app, agent),
-                        '\r', '\n' => {
+                        // Only Enter (0x0d) submits; Ctrl+J (0x0a) is
+                        // a control byte the entry drops.
+                        '\r' => {
                             _ = app.auth.submitSignInCode(app.alloc) catch |err| switch (err) {
                                 error.OutOfMemory => return error.OutOfMemory,
                                 error.InvalidGoogleCallbackUrl => {
@@ -981,7 +983,7 @@ pub fn Runtime(comptime App: type) type {
                 } else {
                     switch (byte) {
                         3, 4 => cancelAndPopPickerStage(app, agent),
-                        '\r', '\n' => try openSignInBrowser(app),
+                        '\r' => try openSignInBrowser(app),
                         else => {},
                     }
                 }
@@ -1001,7 +1003,7 @@ pub fn Runtime(comptime App: type) type {
             if (!app.auth.apiKeyEntryActive()) return false;
             switch (byte) {
                 3, 4 => cancelAndPopPickerStage(app, agent),
-                '\r', '\n' => try submitApiKeyEntry(app),
+                '\r' => try submitApiKeyEntry(app),
                 8, 127 => _ = app.auth.deleteApiKeyByte(),
                 else => _ = try app.auth.appendApiKeyByte(app.alloc, byte),
             }
@@ -1786,6 +1788,7 @@ pub fn Runtime(comptime App: type) type {
                     pending.phase = .awaiting_auth;
                     agent.submission.retry_after_auth = app.auth.signInEntryActive();
                     debug_trace.logf("provider", "pending prompt retained after preparation failure", .{});
+                    sign_in_trace.recordPromptWaitsForSignIn(agent, pending.draft.turn_id);
                 }
             }
         }
@@ -2882,6 +2885,7 @@ pub fn Runtime(comptime App: type) type {
             else switch (err) {
                 error.ClientIdMissing => .{ .topic = "auth", .tone = .@"error", .body = "fx login is not configured yet. The current credential is unchanged." },
                 error.AccessDenied => .{ .topic = "auth", .tone = .@"error", .body = "Vercel sign-in was denied. The current credential is unchanged." },
+                error.TeamRequestFailed => .{ .topic = "auth", .tone = .@"error", .body = "Your Vercel teams could not be loaded. The current credential is unchanged." },
                 error.ExpiredToken, error.LoginTimedOut => .{ .topic = "auth", .tone = .warning, .body = "The Vercel sign-in code expired. The current credential is unchanged; run /login to try again." },
                 else => .{ .topic = "auth", .tone = .@"error", .body = "Vercel sign-in failed. The current credential is unchanged." },
             };
@@ -2927,6 +2931,30 @@ test "provider preparation waits for prompt adoption and protects admitted promp
     app.agent().submission.pending.?.phase = .awaiting_auth;
     try std.testing.expect(!Runtime(FakeApp).pendingPromptBlocksPreparation(&app, (&app).agent()));
     try std.testing.expect(!Runtime(FakeApp).pendingPromptNeedsAdoption(&app, (&app).agent()));
+}
+
+test "a prompt held after a failed preparation says in /trace that it waits for a sign-in" {
+    var app: TestApp = .{};
+    defer app.deinit();
+    sign_in_trace.reset();
+    defer sign_in_trace.reset();
+    app.agent().submission.pending = .{ .draft = .{ .turn_id = 7, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} } };
+    app.agent().submission.pending.?.phase = .adopted;
+
+    Runtime(TestApp).holdPromptAfterPreparationFailure(&app, (&app).agent());
+
+    try std.testing.expectEqual(.awaiting_auth, app.agent().submission.pending.?.phase);
+    var events: [1]sign_in_trace.Event = undefined;
+    try std.testing.expectEqual(@as(usize, 1), sign_in_trace.snapshot(&events));
+    try std.testing.expectEqualStrings("prompt", events[0].name());
+    try std.testing.expect(events[0].failed);
+    try std.testing.expectEqualStrings("outcome=waits_for_sign_in screen=main turn_id=7", events[0].detail());
+
+    // A prompt that is not held, such as one already queued, records nothing.
+    sign_in_trace.reset();
+    app.agent().submission.pending.?.phase = .queued;
+    Runtime(TestApp).holdPromptAfterPreparationFailure(&app, (&app).agent());
+    try std.testing.expectEqual(@as(usize, 0), sign_in_trace.snapshot(&events));
 }
 
 test "provider switch state machine no-ops rejects busy work and prepares only idle changes" {
@@ -3254,6 +3282,8 @@ const TestAuth = struct {
     sign_in_code_submit_count: usize = 0,
     sign_in_code_submit_succeeds: bool = true,
     sign_in_code_submit_error: ?anyerror = null,
+    api_key_entry_active: bool = false,
+    api_key_save_count: usize = 0,
     google_logout_reconcile_count: usize = 0,
     remote_revocation_count: usize = 0,
     inventory_refresh_action: ?auth_runtime.InventoryRefreshAction = null,
@@ -3382,8 +3412,8 @@ const TestAuth = struct {
         return false;
     }
 
-    fn apiKeyEntryActive(_: *const TestAuth) bool {
-        return false;
+    fn apiKeyEntryActive(self: *const TestAuth) bool {
+        return self.api_key_entry_active;
     }
 
     fn deleteApiKeyByte(_: *TestAuth) bool {
@@ -3394,17 +3424,19 @@ const TestAuth = struct {
         return false;
     }
 
-    pub fn pickerView(_: *const TestAuth) auth_runtime.PickerView {
+    pub fn pickerView(self: *const TestAuth) auth_runtime.PickerView {
         return .{
             .active = false,
             .available_sources = .empty,
             .selected_choice = null,
             .active_source = null,
             .include_skip = false,
+            .api_key_mask_count = if (self.api_key_entry_active) 1 else 0,
         };
     }
 
-    fn beginApiKeySave(_: *TestAuth, _: std.mem.Allocator) auth_runtime.ApiKeySaveStart {
+    fn beginApiKeySave(self: *TestAuth, _: std.mem.Allocator) auth_runtime.ApiKeySaveStart {
+        self.api_key_save_count += 1;
         return .empty;
     }
 
@@ -3997,6 +4029,39 @@ test "interactive manual code entry never reopens the browser on empty submit" {
 
     try std.testing.expectEqual(@as(usize, 1), app.auth.sign_in_code_submit_count);
     try std.testing.expectEqual(@as(usize, 0), app.test_url_opener.calls);
+}
+
+test "sign-in and API key entries submit on Enter only, not on Ctrl+J" {
+    const route = Runtime(TestApp).routeAuthPickerByte;
+
+    // The browser prompt opens the browser on Enter.
+    var browser: TestApp = .{};
+    defer browser.deinit();
+    browser.auth.sign_in_entry_active = true;
+    browser.auth.sign_in_url = "https://issuer.test/authorize";
+    try std.testing.expect(try route(&browser, (&browser).agent(), '\n'));
+    try std.testing.expectEqual(@as(usize, 0), browser.test_url_opener.calls);
+    try std.testing.expect(try route(&browser, (&browser).agent(), '\r'));
+    try std.testing.expectEqual(@as(usize, 1), browser.test_url_opener.calls);
+
+    // The sign-in code entry submits its code on Enter.
+    var code: TestApp = .{};
+    defer code.deinit();
+    code.auth.sign_in_entry_active = true;
+    code.auth.sign_in_code_entry_active = true;
+    try std.testing.expect(try route(&code, (&code).agent(), '\n'));
+    try std.testing.expectEqual(@as(usize, 0), code.auth.sign_in_code_submit_count);
+    try std.testing.expect(try route(&code, (&code).agent(), '\r'));
+    try std.testing.expectEqual(@as(usize, 1), code.auth.sign_in_code_submit_count);
+
+    // The API key entry saves its key on Enter.
+    var key: TestApp = .{};
+    defer key.deinit();
+    key.auth.api_key_entry_active = true;
+    try std.testing.expect(try route(&key, (&key).agent(), '\n'));
+    try std.testing.expectEqual(@as(usize, 0), key.auth.api_key_save_count);
+    try std.testing.expect(try route(&key, (&key).agent(), '\r'));
+    try std.testing.expectEqual(@as(usize, 1), key.auth.api_key_save_count);
 }
 
 test "interactive sign-in preserves manual fallback when the host launcher fails" {

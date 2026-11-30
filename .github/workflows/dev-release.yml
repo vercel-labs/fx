@@ -175,7 +175,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # The dev channel step compares this commit with the one in dev.json.
+          # The forward-only rule compares this commit with the one the
+          # channel names, so it needs main's history.
           fetch-depth: 0
 
       # The gate's CI jobs upload artifacts to this run too, such as a
@@ -269,7 +270,10 @@ jobs:
             if [ -z "$id" ]; then
               continue
             fi
-            pointed_at=$(timeout 60 gh api --paginate "repos/${REPO}/actions/runs/${id}/jobs?filter=all&per_page=100" --jq '.jobs[] | select(.name == "publish") | .steps[] | select(.name == "Point dev channel at this commit" and .conclusion == "success") | .completed_at' | sort | tail -n 1) ||
+            # gh reads nothing from the loop's input, and a job that has not
+            # started has no steps; a missing time would print "null", which
+            # sorts after every timestamp.
+            pointed_at=$(timeout 60 gh api --paginate "repos/${REPO}/actions/runs/${id}/jobs?filter=all&per_page=100" --jq '.jobs[] | select(.name == "publish") | .steps[]? | select(.name == "Point dev channel at this commit" and .conclusion == "success" and .completed_at != null) | .completed_at' < /dev/null | sort | tail -n 1) ||
               unknown "could not read the jobs of run ${id}"
             if [ -n "$pointed_at" ] && [[ "$pointed_at" > "$latest" ]]; then
               latest=$pointed_at
@@ -305,7 +309,7 @@ jobs:
           # fx installs a dev build only when this number is higher.
           BUILD=$(git rev-list --count --first-parent "$RELEASE_SHA")
           jq -n --arg version "$VERSION" --arg commit "$RELEASE_SHA" --argjson build "$BUILD" \
-            '{version: $version, commit: $commit, build: $build}' > /tmp/dev.json
+            '{version: $version, commit: $commit, build: $build}' > "$RUNNER_TEMP/dev.json"
 
           HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
             -X PUT "https://blob.vercel-storage.com/cli/dev.json" \
@@ -314,7 +318,7 @@ jobs:
             -H "x-content-type: application/json" \
             -H "x-add-random-suffix: 0" \
             -H "x-cache-control-max-age: 60" \
-            --data-binary "@/tmp/dev.json")
+            --data-binary "@$RUNNER_TEMP/dev.json")
           echo "Updated dev.json to ${RELEASE_SHA} ($HTTP_CODE)"
           if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
             echo "::error::Failed to update dev.json ($HTTP_CODE)"

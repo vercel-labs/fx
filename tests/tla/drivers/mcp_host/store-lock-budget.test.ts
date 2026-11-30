@@ -120,7 +120,7 @@ function slowReads(s: Scene, pauseFor: (n: number) => number, only?: "load" | "s
           if (only) {
             // Stopped before it reads its stdin, then told apart by its argv.
             try { process.kill(pid, "SIGSTOP"); } catch { continue; }
-            const argv = spawnSync("ps", ["-o", "args=", "-p", String(pid)], { encoding: "utf8" }).stdout;
+            const argv = spawnSync("ps", ["-ww", "-o", "args=", "-p", String(pid)], { encoding: "utf8" }).stdout;
             if (!argv.includes(` ${only} `)) {
               try { process.kill(pid, "SIGCONT"); } catch {}
               continue;
@@ -274,7 +274,10 @@ function keychainItem(s: Scene, op: "store" | "delete" | "load", text = ""): str
   const r = spawnSync("/usr/bin/osascript", ["-l", "JavaScript", "-e", KEYCHAIN_SCRIPT, op, s.account, SERVICE], {
     input: text, encoding: "utf8", env: { ...process.env, HOME: s.f.home, USER: s.account },
   });
-  if (r.status !== 0) throw new Error(`keychain ${op} failed: ${r.stderr}`);
+  if (r.status !== 0) {
+    const cause = r.stderr?.trim() || r.error?.message || (r.signal ? `killed by ${r.signal}` : `exit status ${r.status}`);
+    throw new Error(`keychain ${op} failed: ${cause}`);
+  }
   return r.stdout.trim();
 }
 
