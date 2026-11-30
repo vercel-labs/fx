@@ -663,6 +663,82 @@ test "parseMessage extracts params as raw json" {
     try std.testing.expect(std.mem.find(u8, msg.params_raw.?, "version") != null);
 }
 
+fn nestedArraysText(alloc: Allocator, levels: usize) ![]u8 {
+    const text = try alloc.alloc(u8, 2 * levels);
+    @memset(text[0..levels], '[');
+    @memset(text[levels..], ']');
+    return text;
+}
+
+fn nestedObjectsText(alloc: Allocator, levels: usize) ![]u8 {
+    var text: std.ArrayList(u8) = .empty;
+    errdefer text.deinit(alloc);
+    for (0..levels) |_| try text.appendSlice(alloc, "{\"a\":");
+    try text.append(alloc, '1');
+    for (0..levels) |_| try text.append(alloc, '}');
+    return text.toOwnedSlice(alloc);
+}
+
+test "parseMessage keeps params nested 256 levels deep, as arrays and as objects" {
+    const alloc = std.testing.allocator;
+    const arrays = try nestedArraysText(alloc, 256);
+    defer alloc.free(arrays);
+    const frame = try std.fmt.allocPrint(alloc, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{s}}}", .{arrays});
+    defer alloc.free(frame);
+    var msg = try parseMessage(alloc, frame);
+    defer freeMessage(alloc, &msg);
+    try std.testing.expectEqualStrings(arrays, msg.params_raw.?);
+
+    const objects = try nestedObjectsText(alloc, 256);
+    defer alloc.free(objects);
+    const object_frame = try std.fmt.allocPrint(alloc, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{s}}}", .{objects});
+    defer alloc.free(object_frame);
+    var object_msg = try parseMessage(alloc, object_frame);
+    defer freeMessage(alloc, &object_msg);
+    try std.testing.expectEqualStrings(objects, object_msg.params_raw.?);
+}
+
+test "parseMessage refuses params nested 257 levels deep, as arrays and as objects" {
+    const alloc = std.testing.allocator;
+    const arrays = try nestedArraysText(alloc, 257);
+    defer alloc.free(arrays);
+    const frame = try std.fmt.allocPrint(alloc, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{s}}}", .{arrays});
+    defer alloc.free(frame);
+    try std.testing.expectError(error.NestingTooDeep, parseMessage(alloc, frame));
+
+    const objects = try nestedObjectsText(alloc, 257);
+    defer alloc.free(objects);
+    const object_frame = try std.fmt.allocPrint(alloc, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{s}}}", .{objects});
+    defer alloc.free(object_frame);
+    try std.testing.expectError(error.NestingTooDeep, parseMessage(alloc, object_frame));
+}
+
+test "parseMessage refuses a result nested 257 levels deep" {
+    const alloc = std.testing.allocator;
+    const arrays = try nestedArraysText(alloc, 257);
+    defer alloc.free(arrays);
+    const frame = try std.fmt.allocPrint(alloc, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{s}}}", .{arrays});
+    defer alloc.free(frame);
+    try std.testing.expectError(error.NestingTooDeep, parseMessage(alloc, frame));
+}
+
+test "parseMessage counts an error object as one level, so its data nests 255 levels deep at most" {
+    const alloc = std.testing.allocator;
+    const at_limit = try nestedArraysText(alloc, 255);
+    defer alloc.free(at_limit);
+    const kept = try std.fmt.allocPrint(alloc, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{{\"code\":-1,\"message\":\"x\",\"data\":{s}}}}}", .{at_limit});
+    defer alloc.free(kept);
+    var msg = try parseMessage(alloc, kept);
+    defer freeMessage(alloc, &msg);
+    try std.testing.expect(msg.error_raw != null);
+
+    const above = try nestedArraysText(alloc, 256);
+    defer alloc.free(above);
+    const refused = try std.fmt.allocPrint(alloc, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{{\"code\":-1,\"message\":\"x\",\"data\":{s}}}}}", .{above});
+    defer alloc.free(refused);
+    try std.testing.expectError(error.NestingTooDeep, parseMessage(alloc, refused));
+}
+
 test "parseMessage handles null id" {
     const alloc = std.testing.allocator;
     var msg = try parseMessage(alloc, "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"test\"}");

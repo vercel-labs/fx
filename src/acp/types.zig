@@ -421,6 +421,23 @@ test "writeAgentMessageChunk produces valid json" {
     try std.testing.expectEqualStrings(expected, out.writer.buffered());
 }
 
+test "writeToolCall leaves out a rawInput nested 257 levels deep" {
+    const alloc = std.testing.allocator;
+    const text = try alloc.alloc(u8, 2 * 257);
+    defer alloc.free(text);
+    @memset(text[0..257], '[');
+    @memset(text[257..], ']');
+    var raw_input = try std.json.parseFromSlice(std.json.Value, alloc, text, .{});
+    defer raw_input.deinit();
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try writeToolCall(&out.writer, "call_001", "read_file", "Reading file", .read, .pending, raw_input.value, .{});
+    try std.testing.expect(std.mem.indexOf(u8, out.writer.buffered(), "rawInput") == null);
+    const frame = try std.json.parseFromSlice(std.json.Value, alloc, out.writer.buffered(), .{});
+    defer frame.deinit();
+}
+
 test "writeToolCall produces valid json" {
     const alloc = std.testing.allocator;
     var out: std.Io.Writer.Allocating = .init(alloc);

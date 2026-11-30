@@ -11858,6 +11858,41 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "a frame whose params nest 600 levels deep gets an invalid request answer, and the next request still gets one",
+    async () => {
+      client = await AcpClient.create({
+        env: { AI_GATEWAY_API_KEY: "", VERCEL_OIDC_TOKEN: "" },
+      });
+      const deep = `${"[".repeat(600)}${"]".repeat(600)}`;
+      (client as any).proc.stdin!.write(`{"jsonrpc":"2.0","id":101,"method":"initialize","params":${deep}}\n`);
+      const refused = await readResponse(client, 101) as any;
+      expect(refused.error.code).toBe(-32600);
+      const next = await client.request("initialize", { protocolVersion: 1 }, 9999) as any;
+      expect(next.result).toBeDefined();
+      expect(client.closed).toBe(false);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a frame whose params nest 256 levels deep is answered, and the next request still gets one",
+    async () => {
+      client = await AcpClient.create({
+        env: { AI_GATEWAY_API_KEY: "", VERCEL_OIDC_TOKEN: "" },
+      });
+      const deep = `${"[".repeat(256)}${"]".repeat(256)}`;
+      (client as any).proc.stdin!.write(`{"jsonrpc":"2.0","id":101,"method":"initialize","params":${deep}}\n`);
+      const answered = await readResponse(client, 101) as any;
+      expect(answered.id).toBe(101);
+      // This frame is itself an initialize, so the next one answers that the connection already started.
+      const next = await client.request("initialize", { protocolVersion: 1 }, 9999) as any;
+      expect(next.id).toBe(9999);
+      expect(client.closed).toBe(false);
+    },
+    TIMEOUT,
+  );
+
+  test(
     "invalid JSON returns parse error without stderr",
     async () => {
       client = await AcpClient.create({
