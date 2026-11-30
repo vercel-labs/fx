@@ -6796,6 +6796,22 @@ const trace_sentinel = "do-not-trace";
 
 /// Ends the trace at `path`, then checks that it has each of `lines` and no
 /// payload text.
+/// How many times `line` appears in the trace at `path`. Call it after
+/// expectTraceLines, which ends the trace, so every line is in the file.
+fn countTraceLines(alloc: Allocator, path: []const u8, line: []const u8) !usize {
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{});
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
+    defer alloc.free(trace);
+    var count: usize = 0;
+    var rest = trace;
+    while (std.mem.find(u8, rest, line)) |at| {
+        count += 1;
+        rest = rest[at + line.len ..];
+    }
+    return count;
+}
+
 fn expectTraceLines(alloc: Allocator, path: []const u8, lines: []const []const u8) !void {
     debug_trace.shutdown();
     var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{});
@@ -7039,4 +7055,6 @@ test "an elicitation/complete that runs out of memory is traced without its id" 
     // Only the last run, which ran out of memory in no allocation, wrote the notification.
     try std.testing.expectEqual(@as(usize, 1), probe.frames);
     try expectTraceLines(alloc, trace_path, &.{"event=elicitation_complete_dropped err=OutOfMemory"});
+    // Every other run dropped its notification, at whichever step ran out of memory, so each wrote its own line.
+    try std.testing.expectEqual(index, try countTraceLines(alloc, trace_path, "event=elicitation_complete_dropped err=OutOfMemory"));
 }
