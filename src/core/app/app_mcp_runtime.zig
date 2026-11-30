@@ -643,7 +643,7 @@ pub const State = struct {
             const description = try mcp_verbs.runStatusText(a, status);
             const applies = [_]struct { verb: []const u8, ok: bool }{
                 .{ .verb = "show", .ok = true },
-                .{ .verb = "remove", .ok = true },
+                .{ .verb = "remove", .ok = status.source != .mod },
                 .{ .verb = "login", .ok = status.transport != .stdio },
                 .{ .verb = "logout", .ok = status.transport != .stdio },
                 .{ .verb = "approve", .ok = status.source == .workspace },
@@ -1728,6 +1728,28 @@ test "the /mcp completions describe an idle server with a saved login as the men
     }
     try std.testing.expectEqual(@as(usize, 4), saved_verbs);
     try std.testing.expect(!proj_login);
+}
+
+test "the /mcp completions omit remove for mod servers" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const statuses = [_]mcp_host.Status{
+        .{ .name = "modsrv", .source = .mod, .mod_name = "alpha", .transport = .stdio, .state = .idle },
+        .{ .name = "profsrv", .source = .profile, .transport = .stdio, .state = .idle },
+    };
+    const entries = try State.completionsFor(a, &statuses);
+    var saw_mod_show = false;
+    var saw_mod_remove = false;
+    var saw_prof_remove = false;
+    for (entries) |e| {
+        if (std.mem.eql(u8, e.full, "/mcp show modsrv")) saw_mod_show = true;
+        if (std.mem.eql(u8, e.full, "/mcp remove modsrv")) saw_mod_remove = true;
+        if (std.mem.eql(u8, e.full, "/mcp remove profsrv")) saw_prof_remove = true;
+    }
+    try std.testing.expect(saw_mod_show);
+    try std.testing.expect(!saw_mod_remove);
+    try std.testing.expect(saw_prof_remove);
 }
 
 test "a typed /mcp login names its server wherever --no-browser goes" {
