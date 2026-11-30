@@ -2344,7 +2344,10 @@ pub fn Runtime(comptime App: type) type {
                 .raw => true,
                 .action => |decoded| switch (decoded.action) {
                     .ignore => named_key,
-                    .mouse_wheel, .mouse_pointer => false,
+                    // A paste marker is not a key either, as for the armed
+                    // presses outside the list: a paste's start closes the
+                    // list, and a stray end keeps what is armed.
+                    .mouse_wheel, .mouse_pointer, .paste_start, .paste_end => false,
                     else => true,
                 },
             };

@@ -9019,9 +9019,8 @@ test "a run of Backspace presses that edited the agent list's search never arms 
     try expectArmedFor(&app, second, "the byte 8 after the run ended with a key");
 }
 
-test "a mouse report or a Kitty key release in the agent list keeps the close that the first Delete armed" {
+test "a mouse report, a Kitty key release, or a stray paste end in the agent list keeps the close that the first Delete or Backspace armed" {
     const alloc = std.testing.allocator;
-    const delete = "\x1b[3~";
     const Case = struct { name: []const u8, bytes: []const u8 };
     const cases = [_]Case{
         .{ .name = "an SGR wheel report", .bytes = "\x1b[<64;10;5M" },
@@ -9029,11 +9028,13 @@ test "a mouse report or a Kitty key release in the agent list keeps the close th
         .{ .name = "an SGR pointer drag", .bytes = "\x1b[<32;11;5M" },
         .{ .name = "an SGR pointer release", .bytes = "\x1b[<0;11;5m" },
         .{ .name = "a legacy X10 wheel report", .bytes = "\x1b[M`!!" },
-        .{ .name = "the Kitty release of that Delete", .bytes = "\x1b[3;1:3~" },
+        .{ .name = "the Kitty release of Delete", .bytes = "\x1b[3;1:3~" },
+        .{ .name = "the Kitty release of Backspace", .bytes = "\x1b[127;1:3u" },
         .{ .name = "a Kitty release of a letter", .bytes = "\x1b[97;1:3u" },
         .{ .name = "the Kitty release of an unbound Alt+J", .bytes = "\x1b[106;3:3u" },
+        .{ .name = "a bracketed paste end with no paste", .bytes = "\x1b[201~" },
     };
-    for (cases) |case| {
+    for ([_][]const u8{ "\x1b[3~", "\x7f" }) |delete| for (cases) |case| {
         var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
         defer sink.close(std.testing.io);
         var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
@@ -9050,13 +9051,54 @@ test "a mouse report or a Kitty key release in the agent list keeps the close th
         _ = try runtime.moveMenu(&app, 1, 10);
         try std.testing.expect(app.instances.agents_menu.highlight.agent == first);
         try sendTerminalKey(&app, delete, 1);
-        try expectArmedFor(&app, first, "the first Delete");
+        try expectArmedFor(&app, first, "the first close key");
         try sendTerminalBytes(&app, case.bytes);
         try expectArmedFor(&app, first, case.name);
-        // It is not a key, so the next Delete is still the second.
+        // It is not a key, so the next press is still the second.
         try sendTerminalKey(&app, delete, 1);
-        try expectArmedFor(&app, null, "the second Delete, which closes");
+        try expectArmedFor(&app, null, "the second close key, which closes");
         try std.testing.expect(runtime.menuActive(&app));
+    };
+}
+
+test "a run of Backspace presses that emptied the agent list's search goes on through a mouse report, a key release, or a stray paste end, and a named key that fx ignores ends it" {
+    const alloc = std.testing.allocator;
+    const backspace = "\x7f";
+    const Case = struct { name: []const u8, bytes: []const u8, ends_run: bool };
+    const cases = [_]Case{
+        .{ .name = "an SGR wheel report", .bytes = "\x1b[<64;10;5M", .ends_run = false },
+        .{ .name = "the Kitty release of Backspace", .bytes = "\x1b[127;1:3u", .ends_run = false },
+        .{ .name = "a bracketed paste end with no paste", .bytes = "\x1b[201~", .ends_run = false },
+        .{ .name = "an unbound Kitty Alt+J", .bytes = "\x1b[106;3u", .ends_run = true },
+        .{ .name = "F12", .bytes = "\x1b[24~", .ends_run = true },
+    };
+    for (cases) |case| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(std.testing.io);
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        defer app.instances.agents_menu.deinit(alloc);
+        const runtime = App.AgentsAppRuntime;
+        const first = try addTestChildAgent(&app, "first");
+        _ = try addTestChildAgent(&app, "second");
+        first.name = try alloc.dupe(u8, "reviewer");
+
+        try runtime.openMenu(&app);
+        _ = try runtime.moveMenu(&app, 1, 10);
+        try sendTerminalBytes(&app, "rev");
+        try sendTerminalKey(&app, backspace, 3);
+        try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+        try sendTerminalKey(&app, backspace, 1);
+        try expectArmedFor(&app, null, "a Backspace past the emptied search");
+
+        try sendTerminalBytes(&app, case.bytes);
+        try sendTerminalKey(&app, backspace, 1);
+        // A key between ends the run, so this Backspace arms; anything else
+        // leaves the run going, so it still arms nothing.
+        try expectArmedFor(&app, if (case.ends_run) first else null, case.name);
     }
 }
 
