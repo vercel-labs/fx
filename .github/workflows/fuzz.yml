@@ -34,6 +34,7 @@ jobs:
   targets:
     name: List fuzz targets
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       targets: ${{ steps.list.outputs.targets }}
     steps:
@@ -66,7 +67,9 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          cache-key: ci-unit-ReleaseSafe
+          # Main saves the unit test cache per shard; the shard with index 0
+          # runs zig build test, the widest build.
+          cache-key: ci-unit-ReleaseSafe-0
 
       # shell_parity compares fx's parse with sh, dash, bash, and zsh.
       - name: Install zsh

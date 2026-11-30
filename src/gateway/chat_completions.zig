@@ -43,7 +43,7 @@ pub fn bundle(definition: *const definitions.Definition) provider_set.Bundle {
 /// The models the definition declares, and the server's own when its
 /// settings turn `fetch_models` on. Borrows the definition, which must
 /// outlive the provider.
-pub fn model_catalog_provider(definition: *const definitions.Definition) catalog.Provider {
+fn model_catalog_provider(definition: *const definitions.Definition) catalog.Provider {
     const context: *anyopaque = @ptrCast(@constCast(definition));
     return .{
         .context = context,

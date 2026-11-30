@@ -193,6 +193,10 @@ pub fn targetResolutionCheckCountForTest() usize {
     return if (builtin.is_test) target_resolution_check_count else 0;
 }
 
+const AfterTargetStatHook = *const fn (dir: std.Io.Dir, name: []const u8) void;
+var after_target_stat_hook_for_test: if (builtin.is_test) ?AfterTargetStatHook else void =
+    if (builtin.is_test) null else {};
+
 pub fn prepare(
     call_alloc: std.mem.Allocator,
     call: types.ToolCall,
@@ -416,11 +420,9 @@ const ApplyResources = struct {
 };
 
 pub fn verifyFreshness(
-    call_alloc: std.mem.Allocator,
     call: types.ToolCall,
     authorization: file_mutation_contract.FileExecutionAuthorization,
-) FileMutationApplyError!?ApplyRejection {
-    _ = call_alloc;
+) ?ApplyRejection {
     const prepared = authorization.prepared orelse {
         return .{ .reason = .binding_mismatch, .created_parent_residue = &.{} };
     };
@@ -1499,6 +1501,9 @@ fn verifyAndReadPreimage(
             return .{ .semantic_failure = identity_changed_message };
         },
     };
+    if (builtin.is_test) {
+        if (after_target_stat_hook_for_test) |hook| hook(current_dir, target_name);
+    }
     const expected_identity = expected_target_identity orelse {
         return .{ .semantic_failure = identity_changed_message };
     };
@@ -1506,10 +1511,14 @@ fn verifyAndReadPreimage(
         return .{ .semantic_failure = "file mutation preparation failed: target is not a regular file" };
     }
 
-    var file = current_dir.openFile(zio, target_name, .{
-        .allow_directory = false,
-        .follow_symlinks = false,
-    }) catch |err| {
+    var file = io_mod.openExistingReadOnlyRegularFile(
+        current_dir,
+        target_name,
+        .no_follow,
+    ) catch |err| {
+        if (err == error.DurablePathUnsafe) {
+            return .{ .semantic_failure = identity_changed_message };
+        }
         if (operationalError(err)) |operational| return operational;
         return .{ .semantic_failure = identity_changed_message };
     };
@@ -2861,6 +2870,89 @@ test "prepare rejects an intermediate-directory retarget" {
     );
 }
 
+test "FXC-2288_U1: preimage read of a target swapped for a FIFO after the stat fails as changed without hanging" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const fifo_c = struct {
+        extern "c" fn mkfifoat(dirfd: c_int, path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    const SwapForFifo = struct {
+        fn run(dir: std.Io.Dir, name: []const u8) void {
+            dir.deleteFile(std.testing.io, name) catch @panic("FXC-2288_U1: deleting the target failed");
+            var name_z: [256:0]u8 = undefined;
+            @memcpy(name_z[0..name.len], name);
+            name_z[name.len] = 0;
+            if (fifo_c.mkfifoat(dir.handle, &name_z, 0o600) != 0) {
+                @panic("FXC-2288_U1: creating the FIFO failed");
+            }
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "target.txt",
+        .data = "same\n",
+    });
+    const root = try workspaceRoot(alloc, tmp);
+    defer alloc.free(root);
+    const target_path = try std.Io.Dir.path.join(alloc, &.{ root, "target.txt" });
+    defer alloc.free(target_path);
+    const target_z = try alloc.allocSentinel(u8, target_path.len, 0);
+    defer alloc.free(target_z);
+    @memcpy(target_z, target_path);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const call: types.ToolCall = .{
+        .id = "fxc2288-u1",
+        .name = "write_file",
+        .arguments_json = try writeArgumentsJson(arena, "target.txt", "same\n"),
+    };
+    const policy = try evaluatePolicy(arena, root, call);
+
+    var done_event: std.Io.Event = .unset;
+    var released_by_helper = std.atomic.Value(bool).init(false);
+    const Helper = struct {
+        const release_deadline_ms = 250;
+
+        fn releaseAfterDeadline(
+            event: *std.Io.Event,
+            released: *std.atomic.Value(bool),
+            fifo: [*:0]const u8,
+        ) void {
+            event.waitTimeout(io_mod.getIo(), .{ .duration = .{
+                .clock = .awake,
+                .raw = .fromMilliseconds(release_deadline_ms),
+            } }) catch |err| switch (err) {
+                error.Timeout => {
+                    released.store(true, .seq_cst);
+                    const fd = std.c.open(fifo, .{ .ACCMODE = .WRONLY }, @as(c_uint, 0));
+                    if (fd >= 0) _ = std.c.close(fd);
+                },
+                else => {},
+            };
+        }
+    };
+    const helper = try std.Thread.spawn(.{}, Helper.releaseAfterDeadline, .{
+        &done_event,
+        &released_by_helper,
+        target_z.ptr,
+    });
+    defer helper.join();
+    defer done_event.set(io_mod.getIo());
+
+    after_target_stat_hook_for_test = &SwapForFifo.run;
+    defer after_target_stat_hook_for_test = null;
+
+    try std.testing.expectEqualStrings(
+        identity_changed_message,
+        try expectSemanticFailure(arena, call, policy),
+    );
+    try std.testing.expect(!released_by_helper.load(.seq_cst));
+}
+
 test "prepare rejects a corrupted permission target proof" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4067,8 +4159,7 @@ test "2090_U4: verifyFreshness on absent target creates no parent directories an
     const prepared = try prepareForApply(arena, root, call);
     try std.testing.expect(std.meta.activeTag(prepared.prepared.preimage) == .absent);
 
-    // Must use std.testing.allocator directly so any residue_storage leak fails immediately.
-    const rejection = try verifyFreshness(alloc, call, executionAuthorization(prepared));
+    const rejection = verifyFreshness(call, executionAuthorization(prepared));
     try std.testing.expect(rejection != null);
     try std.testing.expectEqual(ApplyRejectionReason.traversal_changed, rejection.?.reason);
     try std.testing.expectError(error.FileNotFound, tmp.dir.openDir(std.testing.io, "missing", .{}));

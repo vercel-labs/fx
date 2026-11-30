@@ -289,11 +289,8 @@ test "the usage label names a login's team only by a valid team name" {
 }
 
 test "a clock file given as a relative path is not read" {
-    var map = std.process.Environ.Map.init(std.testing.allocator);
-    defer map.deinit();
-    try map.put(clock_file_env, "relative-clock");
-    io_mod.setEnvironMap(&map);
-    defer io_mod.resetEnvironForTest();
+    const env = try raw_answer_testing.Env.install(std.testing.allocator, &.{.{ clock_file_env, "relative-clock" }});
+    defer env.deinit();
     const before = io_mod.milliTimestamp();
     try std.testing.expect(now(null) >= before);
 }

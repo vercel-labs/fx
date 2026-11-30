@@ -155,8 +155,22 @@ def poll_process_gone(pid: int, deadline_s: float = CHILD_DEATH_DEADLINE_S) -> b
         time.sleep(CHILD_DEATH_POLL_INTERVAL_S)
 
 
-def write_fake_fx_script(path: pathlib.Path, *, zero_timestamps: bool = False) -> None:
+def write_fake_fx_script(
+    path: pathlib.Path,
+    *,
+    zero_timestamps: bool = False,
+    foreign_record: pathlib.Path | None = None,
+) -> None:
     ts = "0" if zero_timestamps else "10"
+    # With foreign_record, the fake fx makes a foreign /tmp folder while run_one runs
+    # and writes its path there, so the test can check and remove it.
+    foreign = ""
+    if foreign_record is not None:
+        foreign = (
+            "import tempfile\n"
+            f"pathlib.Path({str(foreign_record)!r}).write_text("
+            "tempfile.mkdtemp(prefix='fx-mcp-ready-foreign-', dir='/tmp'))\n"
+        )
     script = f"""#!{sys.executable}
 import json, os, pathlib, sys, urllib.request
 
@@ -169,6 +183,7 @@ mcp_cfg = json.loads((pathlib.Path(os.environ["HOME"]) / ".fx" / "mcp.json").rea
 urllib.request.urlopen(models).read()
 req1 = urllib.request.Request(chat, data=b'{{"step":1}}', method="POST")
 urllib.request.urlopen(req1).read()
+{foreign}
 
 for srv in mcp_cfg.get("mcp", {{}}).values():
     wire = pathlib.Path(srv["environment"]["FX_MCP_WIRE_LOG"])
@@ -594,19 +609,53 @@ class McpToolsReadyTests(unittest.TestCase):
             run_base = root / "runs"
             run_base.mkdir()
             fake_fx = root / "fake_fx.py"
-            write_fake_fx_script(fake_fx, zero_timestamps=False)
+            foreign_record = root / "foreign-path"
+            write_fake_fx_script(fake_fx, zero_timestamps=False, foreign_record=foreign_record)
             fixture = root / "noop.mjs"
             fixture.write_text("")
 
-            foreign_dir = pathlib.Path(tempfile.mkdtemp(prefix="fx-mcp-ready-foreign-", dir="/tmp"))
             try:
                 mcp_tools_ready.run_one(
                     str(fake_fx), 1, fixture, sys.executable, base_dir=run_base
                 )
+                foreign_dir = pathlib.Path(foreign_record.read_text())
                 self.assertTrue(foreign_dir.is_dir())
                 self.assertEqual(list(run_base.glob("fx-mcp-ready-*")), [])
             finally:
-                shutil.rmtree(foreign_dir, ignore_errors=True)
+                if foreign_record.exists():
+                    shutil.rmtree(foreign_record.read_text(), ignore_errors=True)
+
+    def test_owner_pids_for_finds_an_owner_whose_fx_home_has_a_space(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            fx_home = root / "run with space" / "home" / ".fx"
+            other_home = root / "run with space" / "home" / ".fx2"
+            fx_home.mkdir(parents=True)
+            other_home.mkdir(parents=True)
+
+            proc, _ = spawn_fake_owner(fx_home)[:2]
+            other, _ = spawn_fake_owner(other_home)[:2]
+            try:
+                pids = mcp_tools_ready.owner_pids_for(fx_home)
+                self.assertIn(proc.pid, pids)
+                self.assertNotIn(other.pid, pids)
+            finally:
+                for owner in (proc, other):
+                    if owner.poll() is None:
+                        owner.kill()
+                        owner.wait()
+
+    def test_run_one_rejects_a_missing_base_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            prev_cwd = os.getcwd()
+            os.chdir(root)
+            try:
+                with self.assertRaises(TypeError):
+                    mcp_tools_ready.run_one("fx", 1, root / "noop.mjs", sys.executable, base_dir=None)
+                self.assertFalse((root / "None").exists())
+            finally:
+                os.chdir(prev_cwd)
 
 
 if __name__ == "__main__":

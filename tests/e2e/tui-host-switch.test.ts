@@ -5939,6 +5939,56 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   );
 
   test(
+    "a /fork subagent question ignores Ctrl+D, Tab, Ctrl+K, Ctrl+J, Shift+Enter, Alt+Enter, and typed text while Esc still forks",
+    async () => {
+      await withEndedSubagents(async (session) => {
+        const toHex = (seq: string) => Array.from(Buffer.from(seq), (b) => b.toString(16).padStart(2, "0"));
+        await stopCut(session);
+        await showAgent(session, "main");
+        await session.waitForComposer(15_000);
+        await session.sendText("SWITCH_USER fork before this");
+        await session.waitForPane((pane) => pane.includes("ENDED_MAIN_FORK_POINT") && turnSettled(pane), 30_000);
+        await session.waitForComposer(15_000);
+        await session.sendText("/fork");
+        await session.waitForPane((pane) => pane.includes("enter fork"), 15_000);
+        await session.sendKeys("Enter");
+        await session.waitForPane((pane) => pane.includes("Bring 3 subagents into the fork?"), 15_000);
+
+        const mark = traceText().length;
+        await session.sendKeys("C-d");
+        await session.sendKeys("Tab");
+        await session.sendKeys("C-k");
+        await session.sendKeys("C-j");
+        await session.sendHexBytes(toHex("\x1b[13;2u"));
+        await session.sendHexBytes(toHex("\x1b\r"));
+        await session.sendLiteralText("z");
+        await until(
+          "fork question ignore traces",
+          () => {
+            const seen = traceText().slice(mark);
+            return (
+              seen.includes("fork question ignored byte=0x4 reason=not_an_answer") &&
+              seen.includes("fork question ignored byte=0x9 reason=not_an_answer") &&
+              seen.includes("fork question ignored byte=0xb reason=not_an_answer") &&
+              seen.includes("fork question ignored byte=0xa reason=not_an_answer") &&
+              seen.includes("fork question ignored byte=0x7a reason=not_an_answer") &&
+              seen.includes("fork question ignored shortcut reason=not_an_answer")
+            );
+          },
+          10_000,
+        );
+        expect(session.isAlive()).toBe(true);
+        await session.waitForPane((pane) => pane.includes("Bring 3 subagents into the fork?"), 5_000);
+
+        await session.sendKeys("Escape");
+        await session.waitForPane((pane) => pane.includes("session forked"), 30_000);
+        await session.waitForPane((pane) => /^┃ SWITCH_USER fork before this\s*$/m.test(pane), 30_000);
+      });
+    },
+    TIMEOUT,
+  );
+
+  test(
     "main can still steer a working subagent after it has read 64 earlier messages",
     async () => {
       const env: Record<string, string> = { FX_PERMISSION_MODE: "full-access" };
@@ -7880,6 +7930,150 @@ describe("a subagent's wait shows in the view the person is on", () => {
         { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] },
       );
       expect(childCalls).toBe(1);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S5f: Shift+Tab and Right while a subagent's card holds the keys leave hidden /settings category and setting unchanged",
+    async () => {
+      const childWaits = held();
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            await childWaits.promise;
+            return refused();
+          }
+          if (!body.includes('"main_s5f"')) {
+            return toolCall("main_s5f", "subagent", { request: { action: "message", agent: "settingskeeper", message: "WAIT_S5F_CHILD" } });
+          }
+          return text("main_s5f_done", "WAIT_S5F_MAIN_DONE");
+        },
+        async (session, context) => {
+          await session.sendText("SWITCH_USER WAIT_S5F_TASK");
+          await session.waitForText("WAIT_S5F_MAIN_DONE", 30_000);
+          await session.sendText("/settings");
+          const before = await session.waitForPane(
+            (pane) =>
+              pane.includes("[All]") &&
+              pane.includes("Status line context") &&
+              pane.includes("←→ change"),
+            15_000,
+          );
+          expect(before).toMatch(/Status line context\s+off/);
+
+          childWaits.release();
+          const card = await session.waitForPane(
+            (pane) =>
+              pane.includes("settingskeeper: The provider rejected this request") &&
+              pane.includes("Stop settingskeeper"),
+            30_000,
+          );
+
+          const mark = traceText().length;
+          await session.sendKeys("BTab");
+          await session.sendKeys("Right");
+          await until(
+            "ignored Shift+Tab and Right traces",
+            () => {
+              const seen = traceText().slice(mark);
+              return (
+                seen.includes("shift+tab ignored reason=wait_card_holds_keys") &&
+                seen.includes("wait card dropped key action=cursor_right reason=card_holds_keys")
+              );
+            },
+            10_000,
+          );
+          await session.sendKeys(cardDigit(card, "Stop settingskeeper"));
+
+          const after = await session.waitForPane(
+            (pane) =>
+              !pane.includes("Stop settingskeeper") &&
+              pane.includes("←→ change"),
+            20_000,
+          );
+          expect(after).toContain("[All]");
+          expect(after).not.toContain("[Advanced]");
+          expect(after).toMatch(/Status line context\s+off/);
+          const settingsPath = join(context.home, ".fx", "settings.json");
+          if (existsSync(settingsPath)) {
+            const parsed = JSON.parse(readFileSync(settingsPath, "utf8")) as { status_line?: { context?: boolean } };
+            expect(parsed.status_line?.context).not.toBe(true);
+          }
+        },
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S5g: Left and Right while a subagent's card holds the keys leave hidden /statusline setting unchanged",
+    async () => {
+      const childWaits = held();
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            await childWaits.promise;
+            return refused();
+          }
+          if (!body.includes('"main_s5g"')) {
+            return toolCall("main_s5g", "subagent", { request: { action: "message", agent: "statuskeeper", message: "WAIT_S5G_CHILD" } });
+          }
+          return text("main_s5g_done", "WAIT_S5G_MAIN_DONE");
+        },
+        async (session, context) => {
+          await session.sendText("SWITCH_USER WAIT_S5G_TASK");
+          await session.waitForText("WAIT_S5G_MAIN_DONE", 30_000);
+          await session.sendText("/statusline");
+          const before = await session.waitForPane(
+            (pane) =>
+              pane.includes("Context") &&
+              pane.includes("Workspace") &&
+              pane.includes("off  on") &&
+              pane.includes("←→ change"),
+            15_000,
+          );
+          expect(before).toMatch(/Context\s+off/);
+
+          childWaits.release();
+          const card = await session.waitForPane(
+            (pane) =>
+              pane.includes("statuskeeper: The provider rejected this request") &&
+              pane.includes("Stop statuskeeper"),
+            30_000,
+          );
+
+          const mark = traceText().length;
+          await session.sendKeys("Right");
+          await session.sendKeys("Left");
+          await until(
+            "ignored Right and Left traces over /statusline",
+            () => {
+              const seen = traceText().slice(mark);
+              return (
+                seen.includes("wait card dropped key action=cursor_right reason=card_holds_keys") &&
+                seen.includes("wait card dropped key action=cursor_left reason=card_holds_keys")
+              );
+            },
+            10_000,
+          );
+          await session.sendKeys(cardDigit(card, "Stop statuskeeper"));
+
+          const after = await session.waitForPane(
+            (pane) =>
+              !pane.includes("Stop statuskeeper") &&
+              pane.includes("Context") &&
+              pane.includes("←→ change"),
+            20_000,
+          );
+          expect(after).toMatch(/Context\s+off/);
+          const settingsPath = join(context.home, ".fx", "settings.json");
+          if (existsSync(settingsPath)) {
+            const parsed = JSON.parse(readFileSync(settingsPath, "utf8")) as { status_line?: { context?: boolean } };
+            expect(parsed.status_line?.context).not.toBe(true);
+          }
+        },
+      );
     },
     TIMEOUT,
   );

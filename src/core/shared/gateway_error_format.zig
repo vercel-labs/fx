@@ -224,6 +224,41 @@ test "refusesEffortUpdates reads only the fallback's refusal of effort updates" 
     try std.testing.expect(!refusesEffortUpdates(alloc, ""));
 }
 
+fn fuzzRefusesEffortUpdates(_: void, smith: *std.testing.Smith) anyerror!void {
+    const alloc = std.testing.allocator;
+    var buffer: [4096]u8 = undefined;
+    const detail = buffer[0..@intCast(smith.slice(buffer[0 .. buffer.len - 1]))];
+    if (!refusesEffortUpdates(alloc, detail)) return;
+    // Only a whole JSON body is a refusal: the same body with bytes after
+    // it, or without its last one, is none.
+    try std.testing.expect(std.json.validate(alloc, detail) catch false);
+    buffer[detail.len] = 'x';
+    try std.testing.expect(!refusesEffortUpdates(alloc, buffer[0 .. detail.len + 1]));
+    const body = std.mem.trimEnd(u8, detail, " \t\r\n");
+    try std.testing.expect(!refusesEffortUpdates(alloc, body[0 .. body.len - 1]));
+}
+
+test "an effort update refusal is read or refused on fuzzed Gateway error bodies" {
+    try std.testing.fuzz({}, fuzzRefusesEffortUpdates, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            \\{"error":{"message":"Configuration updates are only supported by GPT-6 and later models","type":"AI_UnsupportedFunctionalityError","param":{"functionality":"Message-level reasoningEffortUpdate"}}}
+            ,
+            \\{"error":{"message":"Updates are not supported here.","type":"AI_UnsupportedFunctionalityError","param":{"functionality":"Message-level reasoningEffortUpdate"}}}
+            ,
+            \\{"error":{"message":"Image input is not supported","type":"AI_UnsupportedFunctionalityError","param":{"functionality":"image input"}}}
+            ,
+            \\{"error":{"type":"AI_UnsupportedFunctionalityError","param":"Message-level reasoningEffortUpdate"}}
+            ,
+            \\{"error":"AI_UnsupportedFunctionalityError"}
+            ,
+            \\[{"error":{"type":"AI_UnsupportedFunctionalityError"}}]
+            ,
+            "",
+            "\xff\x00{",
+        }) ++ @import("fuzz_corpus").effort_update_refusal.*),
+    });
+}
+
 fn formatHttpDiagnostic(
     alloc: Allocator,
     status: std.http.Status,

@@ -5,6 +5,7 @@ const command_contract = @import("command_contract.zig");
 const command_environment = @import("command_environment.zig");
 const process_tree = @import("process_tree.zig");
 const io_mod = @import("../shared/io.zig");
+const poll_once = @import("../shared/poll_once.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 const self_exe = @import("../shared/self_exe.zig");
 const config_runtime = @import("../config/config_runtime.zig");
@@ -1963,7 +1964,7 @@ fn waitForForegroundSessionReady(
             .events = std.posix.POLL.IN,
             .revents = 0,
         }};
-        if (try std.posix.poll(&poll_fds, poll_timeout_ms) == 0) continue;
+        if (try poll_once.pollOnce(&poll_fds, poll_timeout_ms) != .ready) continue;
 
         const revents = poll_fds[0].revents;
         if ((revents & std.posix.POLL.IN) != 0) {
@@ -7624,27 +7625,13 @@ test "processGroupAliveFromProbe settles PermissionDenied only when zero live gr
     try std.testing.expectEqual(true, processGroupAliveFromProbe(.other_error, 0));
 }
 
-test "ProcessObserver.abort terminates remaining process group even when waiter is already ready" {
-    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
-
-    const alloc = std.testing.allocator;
+fn runReadyWaiterAbortCase(alloc: Allocator, pgid: std.posix.pid_t, child: *std.process.Child, fail_early: bool) !void {
     const io = io_mod.getIo();
-    // Keep stderr inherited by the background child so its EOF signals exit.
-    var child = try std.process.spawn(io, .{
-        .argv = &.{ "/bin/sh", "-c", "sleep 30 >/dev/null & echo $!; exit 0" },
-        .stdin = .ignore,
-        .stdout = .pipe,
-        .stderr = .pipe,
-        .pgid = 0,
-    });
-    const pgid = child.id.?;
-    defer cleanupChild(&child);
-    // Best-effort test cleanup: the process group may already be gone.
-    errdefer _ = std.posix.kill(-pgid, std.posix.SIG.KILL) catch {};
-
-    var observer = try ProcessObserver.init(&child);
+    var observer = try ProcessObserver.init(child);
     defer observer.deinit();
     try observer.start();
+    var aborted = false;
+    defer if (!aborted) observer.abort(pgid);
 
     const raw_pid = try io_mod.readFileToEnd(alloc, &observer.stdout, 64);
     defer alloc.free(raw_pid);
@@ -7652,6 +7639,8 @@ test "ProcessObserver.abort terminates remaining process group even when waiter 
     const bg_pid = try std.fmt.parseInt(std.posix.pid_t, trimmed_pid, 10);
     // Best-effort test cleanup: the background child may already have exited.
     defer _ = std.posix.kill(bg_pid, std.posix.SIG.KILL) catch {};
+
+    if (fail_early) return error.TestInjectedFailure;
 
     try observer.waiter.done.waitTimeout(io, .{ .duration = .{
         .raw = .fromNanoseconds(5 * std.time.ns_per_s),
@@ -7666,6 +7655,7 @@ test "ProcessObserver.abort terminates remaining process group even when waiter 
     }};
     try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&pre_fds, 0));
 
+    aborted = true;
     observer.abort(pgid);
 
     const bg_exit_eof_timeout_ms: i64 = 2_000;
@@ -7695,6 +7685,58 @@ test "ProcessObserver.abort terminates remaining process group even when waiter 
         }
     }
     try std.testing.expectEqual(true, eof_reached);
+}
+
+test "ProcessObserver.abort terminates remaining process group even when waiter is already ready" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    // Keep stderr inherited by the background child so its EOF signals exit.
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "sleep 30 >/dev/null & echo $!; exit 0" },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .pgid = 0,
+    });
+    const pgid = child.id.?;
+    defer cleanupChild(&child);
+    // Best-effort test cleanup: the process group may already be gone.
+    errdefer _ = std.posix.kill(-pgid, std.posix.SIG.KILL) catch {};
+
+    try runReadyWaiterAbortCase(alloc, pgid, &child, false);
+}
+
+test "FXC-2260: ProcessObserver.abort test cleans up started observer on early error" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "sleep 30 >/dev/null & echo $!; exit 0" },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .pgid = 0,
+    });
+    const pgid = child.id.?;
+    defer cleanupChild(&child);
+    errdefer _ = std.posix.kill(-pgid, std.posix.SIG.KILL) catch {};
+
+    try std.testing.expectError(
+        error.TestInjectedFailure,
+        runReadyWaiterAbortCase(alloc, pgid, &child, true),
+    );
+    var group_alive = true;
+    for (0..100) |_| {
+        if (!remainingProcessGroupAlive(pgid)) {
+            group_alive = false;
+            break;
+        }
+        io_mod.sleep(5 * std.time.ns_per_ms);
+    }
+    try std.testing.expectEqual(false, group_alive);
 }
 
 test "refreshForegroundTargetTree prunes exited short-lived children while keeping root" {
