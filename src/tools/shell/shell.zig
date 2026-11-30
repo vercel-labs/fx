@@ -5290,8 +5290,22 @@ test "shell validate checks a run in the scratch allocator and leaves the turn u
     try std.testing.expect(scratch.requested_bytes > 0);
 }
 
+/// The text of `result`, which must be a success. Any other result fails the
+/// test and shows what came back, instead of a union access that aborts the
+/// whole test binary.
+fn expectSuccessText(result: tool_dispatch.ToolResult) ![]const u8 {
+    switch (result) {
+        .success => |text| return text,
+        .failure => |text| std.debug.print("expected a success, got the failure: {s}\n", .{text}),
+        .rich => |rich| std.debug.print("expected a success, got a rich result: {s}\n", .{rich.text}),
+    }
+    return error.TestExpectedSuccess;
+}
+
 test "a shell run that goes on in the background keeps only its result in the turn" {
     if (comptime builtin.target.os.tag == .wasi) return;
+    // The command runs through the installed fx binary (`self_exe.pathForReexec`).
+    try self_exe.requireInstalledForTest();
     const alloc = std.testing.allocator;
     var runtime = managed_execution.Runtime.init(alloc);
     defer runtime.deinit();
@@ -5324,7 +5338,7 @@ test "a shell run that goes on in the background keeps only its result in the tu
         .execution_authority = .{ .run_command = authority },
         .max_command_output_bytes = 4096,
     }, input);
-    const body = started.success;
+    const body = try expectSuccessText(started);
     try std.testing.expect(std.mem.find(u8, body, "\"state\":\"running\"") != null);
     // The working folder, environment, and placement are built in the
     // scratch; the turn keeps the result, well under 1 KiB.
@@ -5348,8 +5362,9 @@ test "a shell run that goes on in the background keeps only its result in the tu
         .max_command_output_bytes = 4096,
     }, interact);
     defer waited.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, waited.success, "\"state\":\"completed\"") != null);
-    try std.testing.expect(std.mem.find(u8, waited.success, "done") != null);
+    const waited_body = try expectSuccessText(waited);
+    try std.testing.expect(std.mem.find(u8, waited_body, "\"state\":\"completed\"") != null);
+    try std.testing.expect(std.mem.find(u8, waited_body, "done") != null);
 }
 
 /// The setup the steering cancel tests share: the managed runtime, the
