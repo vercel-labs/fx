@@ -4,12 +4,15 @@ const testing_listener = @import("../core/shared/testing_listener.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const secret = @import("../core/auth/secret.zig");
+const oauth_transport = @import("../core/auth/oauth_transport.zig");
 const agent_stream_provider = @import("../core/agent/stream_provider.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const local_address = @import("../core/shared/local_address.zig");
 const http_pool = @import("../core/shared/http_pool.zig");
+const tls_roots = @import("../core/shared/tls_roots.zig");
 const input_loop_guard = @import("../core/shared/input_loop_guard.zig");
 const io_mod = @import("../core/shared/io.zig");
+const ipv6_loopback = @import("../core/shared/ipv6_loopback.zig");
 const select_watch = @import("../core/shared/select_watch.zig");
 const mem_utils = @import("../core/shared/mem_utils.zig");
 const types = @import("../core/shared/types.zig");
@@ -714,7 +717,7 @@ const max_gateway_json_bytes: usize = 16 * 1024 * 1024;
 /// std's zstd decoder asserts that its buffer holds a window and one block.
 const zstd_decompress_buffer_bytes: usize = std.compress.zstd.default_window_len + std.compress.zstd.block_size_max;
 
-/// The zstd decoder peeks up to 2048 bytes of FSE tables from its input, so 64 bytes fails with InputBufferUndersize. Matches decodeGatewayJsonBody.
+/// The zstd decoder peeks up to 2048 bytes of FSE tables from its input, so 64 bytes fails with InputBufferUndersize. Matches the transfer buffer in fetchGatewayJsonAtUrlCore.
 const zstd_transfer_buffer_bytes: usize = 64 * 1024;
 
 fn decodeGatewayJsonBody(
@@ -1454,7 +1457,8 @@ const RequestOpenOperation = struct {
             self.reused = opened.reused;
             return opened.request;
         }
-        return self.client.request(self.method, self.uri, self.options);
+        try tls_roots.prepareClient(self.client, self.uri);
+        return ipv6_loopback.request(self.client, self.method, self.uri, self.options);
     }
 };
 
@@ -2704,8 +2708,52 @@ pub fn runBoundedHttpOperation(
     deadline: std.Io.Clock.Timestamp,
     operation: anytype,
 ) !Result {
+    return runBoundedCancelable(Result, alloc, .{ .flag = cancel_flag }, deadline, operation);
+}
+
+/// `runBoundedHttpOperation` for a refresh: a cancel ends the operation only
+/// until it starts to send. The operation claims the send with `beginSend`
+/// before its first byte is written.
+pub fn runBoundedSendGatedOperation(
+    comptime Result: type,
+    alloc: std.mem.Allocator,
+    gate: *oauth_transport.SendGate,
+    deadline: std.Io.Clock.Timestamp,
+    operation: anytype,
+) !Result {
+    return runBoundedCancelable(Result, alloc, .{ .gate = gate }, deadline, operation);
+}
+
+const BoundedCancel = union(enum) {
+    flag: *std.atomic.Value(bool),
+    gate: *oauth_transport.SendGate,
+
+    /// Whether a cancel ends the operation now, claiming the gate when it does.
+    fn ends(self: BoundedCancel) bool {
+        return switch (self) {
+            .flag => |flag| flag.load(.seq_cst),
+            .gate => |gate| gate.cancelBeforeSend(),
+        };
+    }
+
+    /// Whether a cancel has ended the operation, checked once it has returned.
+    fn ended(self: BoundedCancel) bool {
+        return switch (self) {
+            .flag => |flag| flag.load(.seq_cst),
+            .gate => |gate| gate.cancelled(),
+        };
+    }
+};
+
+fn runBoundedCancelable(
+    comptime Result: type,
+    alloc: std.mem.Allocator,
+    cancel: BoundedCancel,
+    deadline: std.Io.Clock.Timestamp,
+    operation: anytype,
+) !Result {
     input_loop_guard.noteNetworkRequest("bounded_http");
-    if (cancel_flag.load(.seq_cst)) {
+    if (cancel.ends()) {
         debug_trace.logf("stream", "bounded termination cause=cancellation phase=admission", .{});
         return error.Cancelled;
     }
@@ -2744,7 +2792,7 @@ pub fn runBoundedHttpOperation(
     var watch: BoundedRequestWatch = .{};
     var select_buffer: [2]Event = undefined;
     var select: std.Io.Select(Event) = .init(zio, &select_buffer);
-    select.concurrent(.watch, BoundedRequestWatch.run, .{ &watch, select.io, RequestCondition{ .cancel_flag = cancel_flag, .deadline = deadline } }) catch |err| {
+    select.concurrent(.watch, BoundedRequestWatch.run, .{ &watch, select.io, RequestCondition{ .cancel = cancel, .deadline = deadline } }) catch |err| {
         return err;
     };
     select.concurrent(.request, Runner.run, .{operation}) catch |err| {
@@ -2759,7 +2807,7 @@ pub fn runBoundedHttpOperation(
     switch (event) {
         .request => |request_result| {
             watch.finish(&select);
-            if (cancel_flag.load(.seq_cst)) {
+            if (cancel.ended()) {
                 debug_trace.logf("stream", "bounded termination cause=cancellation phase=request_result", .{});
                 var owned_result = request_result catch return error.Cancelled;
                 owned_result.deinit(alloc);
@@ -2774,7 +2822,7 @@ pub fn runBoundedHttpOperation(
                 debug_trace.logf("stream", "bounded termination cause=cancellation phase=control", .{});
                 return error.Cancelled;
             }
-            if (cancel_flag.load(.seq_cst)) {
+            if (cancel.ended()) {
                 debug_trace.logf("stream", "bounded termination cause=cancellation phase=deadline_cleanup", .{});
                 return error.Cancelled;
             }
@@ -2788,11 +2836,11 @@ pub fn runBoundedHttpOperation(
 /// passes. The request owner stops the watch with `finish` when the request
 /// wins, as `select_watch` explains.
 const RequestCondition = struct {
-    cancel_flag: *std.atomic.Value(bool),
+    cancel: BoundedCancel,
     deadline: std.Io.Clock.Timestamp,
 
     pub fn cancelled(condition: RequestCondition) bool {
-        return condition.cancel_flag.load(.seq_cst);
+        return condition.cancel.ends();
     }
 
     pub fn expired(condition: RequestCondition, io: std.Io) bool {
@@ -3005,15 +3053,7 @@ pub const OAuthFetchResult = struct {
 /// `std.http.Client.fetch` with the connection opened by `openRequestOnJob`,
 /// for an operation that `runBoundedHttpOperation` runs. Redirects are not
 /// followed: `options.redirect_behavior` must be `.unhandled`, and the
-/// caller gets the 3xx status.
-pub fn fetchOnOpenJob(options: std.http.Client.FetchOptions) !std.http.Client.FetchResult {
-    std.debug.assert(options.redirect_behavior == .unhandled);
-    var opened = try openRequestOnJob(fetchMethod(options), try fetchUri(options), fetchRequestOptions(options));
-    defer opened.deinit();
-    return fetchOnRequest(&opened.request, options, false);
-}
-
-/// Like `fetchOnOpenJob`, but a plain body shorter than its Content-Length is `error.HttpBodyCutOff`.
+/// caller gets the 3xx status. A plain body shorter than its Content-Length is `error.HttpBodyCutOff`.
 pub fn fetchWholeBodyOnOpenJob(options: std.http.Client.FetchOptions) !std.http.Client.FetchResult {
     std.debug.assert(options.redirect_behavior == .unhandled);
     var opened = try openRequestOnJob(fetchMethod(options), try fetchUri(options), fetchRequestOptions(options));
@@ -3021,11 +3061,15 @@ pub fn fetchWholeBodyOnOpenJob(options: std.http.Client.FetchOptions) !std.http.
     return fetchOnRequest(&opened.request, options, true);
 }
 
-/// Focused variant of `fetchOnOpenJob` for OAuth requests that also copies
-/// `DPoP-Nonce` and `Date` response headers when present. Caller owns the
-/// returned slices and releases them with `OAuthFetchResult.deinit`.
+/// Open-job fetch for OAuth requests that also copies `DPoP-Nonce` and `Date`
+/// response headers when present. It does not check the body against
+/// Content-Length. Caller owns the returned slices and releases them with
+/// `OAuthFetchResult.deinit`.
+/// `send_gate`, when given, is claimed before the first byte is written: a
+/// cancel that won the gate first ends the call with `error.Cancelled`.
 pub fn fetchOnOpenJobWithResponseHeaders(
     alloc: std.mem.Allocator,
+    send_gate: ?*oauth_transport.SendGate,
     options: std.http.Client.FetchOptions,
 ) !OAuthFetchResult {
     std.debug.assert(options.redirect_behavior == .unhandled);
@@ -3033,6 +3077,7 @@ pub fn fetchOnOpenJobWithResponseHeaders(
     defer opened.deinit();
 
     const req = &opened.request;
+    if (send_gate) |gate| try gate.beginSend();
     try sendFetchRequest(req, options);
     var response = try req.receiveHead(&.{});
 
@@ -3064,10 +3109,12 @@ pub fn fetchOnOpenJobWithResponseHeaders(
 }
 
 /// `std.http.Client.fetch` on a client the caller owns, without its panic on
-/// a body read that fails. Redirects are not followed, as in `fetchOnOpenJob`.
+/// a body read that fails. Redirects are not followed, as in `fetchWholeBodyOnOpenJob`.
 pub fn fetchWithClient(client: *std.http.Client, options: std.http.Client.FetchOptions) !std.http.Client.FetchResult {
     std.debug.assert(options.redirect_behavior == .unhandled);
-    var req = try client.request(fetchMethod(options), try fetchUri(options), fetchRequestOptions(options));
+    const uri = try fetchUri(options);
+    try tls_roots.prepareClient(client, uri);
+    var req = try ipv6_loopback.request(client, fetchMethod(options), uri, fetchRequestOptions(options));
     defer req.deinit();
     return fetchOnRequest(&req, options, false);
 }
@@ -11347,31 +11394,6 @@ test "direct gateway cancellation before admission opens no connection" {
     if (fixture.failure) |err| return err;
 }
 
-const ModelsUrlTestEnv = struct {
-    alloc: std.mem.Allocator,
-    map: std.process.Environ.Map,
-
-    fn install(alloc: std.mem.Allocator, models_url: []const u8) !*ModelsUrlTestEnv {
-        const self = try alloc.create(ModelsUrlTestEnv);
-        errdefer alloc.destroy(self);
-        self.* = .{
-            .alloc = alloc,
-            .map = std.process.Environ.Map.init(alloc),
-        };
-        errdefer self.map.deinit();
-        try self.map.put(e2e_gateway_models_url_env, models_url);
-        io_mod.setEnvironMap(&self.map);
-        return self;
-    }
-
-    fn deinit(self: *ModelsUrlTestEnv) void {
-        io_mod.resetEnvironForTest();
-        self.map.deinit();
-        const alloc = self.alloc;
-        alloc.destroy(self);
-    }
-};
-
 fn expectCancellableGatewayJsonCancellation(
     mode: LoopbackGatewayMode,
     api_key: []const u8,
@@ -11391,7 +11413,7 @@ fn expectCancellableGatewayJsonCancellation(
         .{ if (use_tls) "https" else "http", fixture.port() },
     );
     defer std.testing.allocator.free(models_url);
-    const env = if (use_tls) null else try ModelsUrlTestEnv.install(std.testing.allocator, models_url);
+    const env = if (use_tls) null else try raw_answer_testing.Env.install(std.testing.allocator, &.{.{ e2e_gateway_models_url_env, models_url }});
     defer if (env) |value| value.deinit();
 
     var cancel_flag = std.atomic.Value(bool).init(false);
@@ -11621,7 +11643,7 @@ test "gateway JSON fetch requests compression and decodes gzip responses" {
     try std.testing.expect(state.accept_encoding_ok);
 }
 
-test "fetchOnOpenJob returns the gzip decoder's error for a body it cannot decode" {
+test "fetchWholeBodyOnOpenJob returns the gzip decoder's error for a body it cannot decode" {
     const zio = io_mod.getIo();
     const alloc = std.testing.allocator;
     const address: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
@@ -11676,7 +11698,7 @@ test "fetchOnOpenJob returns the gzip decoder's error for a body it cannot decod
     defer alloc.free(url);
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    const result = fetchOnOpenJob(.{
+    const result = fetchWholeBodyOnOpenJob(.{
         .location = .{ .url = url },
         .method = .GET,
         .headers = .{ .accept_encoding = .omit },
@@ -11690,9 +11712,8 @@ test "fetchOnOpenJob returns the gzip decoder's error for a body it cannot decod
 
 const short_plain_answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n{\"data\":[]}";
 
-/// Serves one loopback answer, then fetches it with `fetchWholeBodyOnOpenJob`
-/// when `whole_body` is set, and with `fetchOnOpenJob` otherwise.
-fn fetchOneLoopbackAnswer(answer: []const u8, whole_body: bool) !std.http.Client.FetchResult {
+/// Serves one loopback answer, then fetches it with `fetchWholeBodyOnOpenJob`.
+fn fetchOneLoopbackAnswer(answer: []const u8) !std.http.Client.FetchResult {
     const zio = io_mod.getIo();
     const alloc = std.testing.allocator;
     const address: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
@@ -11753,46 +11774,69 @@ fn fetchOneLoopbackAnswer(answer: []const u8, whole_body: bool) !std.http.Client
         .redirect_behavior = .unhandled,
         .response_writer = &out.writer,
     };
-    const result = if (whole_body) fetchWholeBodyOnOpenJob(options) else fetchOnOpenJob(options);
+    const result = fetchWholeBodyOnOpenJob(options);
     thread.join();
     if (serve.failure) |err| return err;
     return result;
 }
 
 test "fetchWholeBodyOnOpenJob reports a plain body shorter than its Content-Length as cut off" {
-    try std.testing.expectError(error.HttpBodyCutOff, fetchOneLoopbackAnswer(short_plain_answer, true));
-}
-
-test "fetchOnOpenJob still returns a plain body shorter than its Content-Length" {
-    const result = try fetchOneLoopbackAnswer(short_plain_answer, false);
-    try std.testing.expectEqual(std.http.Status.ok, result.status);
+    try std.testing.expectError(error.HttpBodyCutOff, fetchOneLoopbackAnswer(short_plain_answer));
 }
 
 test "fetchWholeBodyOnOpenJob returns a plain body that matches its Content-Length" {
-    const result = try fetchOneLoopbackAnswer("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":[]}", true);
+    const result = try fetchOneLoopbackAnswer("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":[]}");
     try std.testing.expectEqual(std.http.Status.ok, result.status);
 }
 
 test "fetchWholeBodyOnOpenJob keeps the status of an error answer whose body is short" {
-    const result = try fetchOneLoopbackAnswer("HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n{\"error\":", true);
+    const result = try fetchOneLoopbackAnswer("HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n{\"error\":");
     try std.testing.expectEqual(std.http.Status.service_unavailable, result.status);
 }
 
 test "fetchWholeBodyOnOpenJob accepts a complete chunked answer whose Content-Length is wrong" {
-    const result = try fetchOneLoopbackAnswer("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nContent-Length: 4096\r\nConnection: close\r\n\r\nb\r\n{\"data\":[]}\r\n0\r\n\r\n", true);
+    const result = try fetchOneLoopbackAnswer("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nContent-Length: 4096\r\nConnection: close\r\n\r\nb\r\n{\"data\":[]}\r\n0\r\n\r\n");
     try std.testing.expectEqual(std.http.Status.ok, result.status);
 }
 
-test "fetchOnRequest decodes a zstd answer into the caller's writer" {
+test "a fetch on an open job and one on the caller's own client reach a server on [::1]" {
     const alloc = std.testing.allocator;
-    // A raw-block zstd frame for {"data":[]}: magic, a single-segment header, then one last raw block.
-    const answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: zstd\r\nContent-Length: 20\r\nConnection: close\r\n\r\n" ++
-        "\x28\xb5\x2f\xfd\x20\x0b\x59\x00\x00{\"data\":[]}";
+    const answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":[]}";
+    for ([_]bool{ true, false }) |on_open_job| {
+        var server = try raw_answer_testing.AnswerServer.startIpv6Loopback(alloc, answer);
+        const url = server.url(alloc, "/v1/models") catch |err| {
+            server.abandon();
+            return err;
+        };
+        defer alloc.free(url);
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        const options: std.http.Client.FetchOptions = .{
+            .location = .{ .url = url },
+            .method = .GET,
+            .headers = .{ .accept_encoding = .omit },
+            .redirect_behavior = .unhandled,
+            .response_writer = &out.writer,
+        };
+        var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
+        defer client.deinit();
+        const result = (if (on_open_job) fetchWholeBodyOnOpenJob(options) else fetchWithClient(&client, options)) catch |err| {
+            server.abandon();
+            return err;
+        };
+        try server.finish();
+        try std.testing.expect(std.mem.startsWith(u8, url, "http://[::1]:"));
+        try std.testing.expectEqual(std.http.Status.ok, result.status);
+        try std.testing.expectEqualStrings("{\"data\":[]}", out.written());
+    }
+}
+
+fn fetchZstdLoopbackAnswer(alloc: std.mem.Allocator, answer: []const u8, out: *std.Io.Writer.Allocating) !std.http.Client.FetchResult {
     var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+    var finished = false;
+    errdefer if (!finished) server.abandon();
     const url = try server.url(alloc, "/v1/models");
     defer alloc.free(url);
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
     const options: std.http.Client.FetchOptions = .{
         .location = .{ .url = url },
         .method = .GET,
@@ -11805,8 +11849,19 @@ test "fetchOnRequest decodes a zstd answer into the caller's writer" {
     // std refuses a zstd answer unless the request itself accepts zstd; the Accept-Encoding header alone does not.
     opened.request.accept_encoding[@backingInt(std.http.ContentEncoding.zstd)] = true;
     const result = fetchOnRequest(&opened.request, options, false);
+    finished = true;
     try server.finish();
-    const fetched = try result;
+    return result;
+}
+
+test "fetchOnRequest decodes a zstd answer into the caller's writer" {
+    const alloc = std.testing.allocator;
+    // A raw-block zstd frame for {"data":[]}: magic, a single-segment header, then one last raw block.
+    const answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: zstd\r\nContent-Length: 20\r\nConnection: close\r\n\r\n" ++
+        "\x28\xb5\x2f\xfd\x20\x0b\x59\x00\x00{\"data\":[]}";
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    const fetched = try fetchZstdLoopbackAnswer(alloc, answer, &out);
     try std.testing.expectEqual(std.http.Status.ok, fetched.status);
     try std.testing.expectEqualStrings("{\"data\":[]}", out.written());
 }
@@ -11836,24 +11891,9 @@ test "fetchOnRequest decodes a multi-block zstd answer with FSE tables" {
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: zstd\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
         .{zstd_models_multiblock.len},
     ) ++ zstd_models_multiblock;
-    var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
-    const url = try server.url(alloc, "/v1/models");
-    defer alloc.free(url);
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    const options: std.http.Client.FetchOptions = .{
-        .location = .{ .url = url },
-        .method = .GET,
-        .headers = .{ .accept_encoding = .omit },
-        .redirect_behavior = .unhandled,
-        .response_writer = &out.writer,
-    };
-    var opened = try openRequestOnJob(fetchMethod(options), try fetchUri(options), fetchRequestOptions(options));
-    defer opened.deinit();
-    opened.request.accept_encoding[@backingInt(std.http.ContentEncoding.zstd)] = true;
-    const result = fetchOnRequest(&opened.request, options, false);
-    try server.finish();
-    const fetched = try result;
+    const fetched = try fetchZstdLoopbackAnswer(alloc, answer, &out);
     try std.testing.expectEqual(std.http.Status.ok, fetched.status);
 
     var expected: std.Io.Writer.Allocating = .init(alloc);
@@ -13834,14 +13874,95 @@ test "two hundred Esc presses during stuck unpooled lookups leave no job, client
     }
 }
 
+const GatedAnswer = struct {
+    value: u8,
+
+    fn deinit(_: *GatedAnswer, _: std.mem.Allocator) void {}
+};
+
+fn gatedTestDeadline() std.Io.Clock.Timestamp {
+    return std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
+        .clock = .awake,
+        .raw = .fromMilliseconds(gateway_json_fetch_timeout_ms),
+    });
+}
+
+test "a gated operation stops at once when cancelled before its send" {
+    const Blocked = struct {
+        cancel: *std.atomic.Value(bool),
+        never_set: std.Io.Event = .unset,
+
+        fn run(self: *@This()) !GatedAnswer {
+            self.cancel.store(true, .seq_cst);
+            try self.never_set.wait(io_mod.getIo());
+            return .{ .value = 0 };
+        }
+    };
+    var cancel = std.atomic.Value(bool).init(false);
+    var gate: oauth_transport.SendGate = .{ .cancel_flag = &cancel };
+    var blocked: Blocked = .{ .cancel = &cancel };
+    const started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+    try std.testing.expectError(error.Cancelled, runBoundedSendGatedOperation(GatedAnswer, std.testing.allocator, &gate, gatedTestDeadline(), &blocked));
+    try std.testing.expect(elapsedMsSince(started) < 1_000);
+    try std.testing.expect(gate.cancelled());
+}
+
+test "a gated operation that has started to send returns its answer when cancelled" {
+    const Sent = struct {
+        cancel: *std.atomic.Value(bool),
+        gate: *oauth_transport.SendGate,
+
+        fn run(self: *@This()) !GatedAnswer {
+            try self.gate.beginSend();
+            self.cancel.store(true, .seq_cst);
+            return .{ .value = 7 };
+        }
+    };
+    var cancel = std.atomic.Value(bool).init(false);
+    var gate: oauth_transport.SendGate = .{ .cancel_flag = &cancel };
+    var sent: Sent = .{ .cancel = &cancel, .gate = &gate };
+    const answer = try runBoundedSendGatedOperation(GatedAnswer, std.testing.allocator, &gate, gatedTestDeadline(), &sent);
+    try std.testing.expectEqual(@as(u8, 7), answer.value);
+    try std.testing.expect(!gate.cancelled());
+}
+
+const GatedRefresh = struct {
+    gate: *oauth_transport.SendGate,
+
+    fn run(self: *@This()) !OAuthFetchResult {
+        return fetchOnOpenJobWithResponseHeaders(std.testing.allocator, self.gate, .{
+            .location = .{ .url = "https://refresh.stuck-lookup.test/oauth/token" },
+            .method = .POST,
+            .payload = "grant_type=refresh_token",
+            .redirect_behavior = .unhandled,
+        });
+    }
+};
+
+test "a refresh cancelled during a lookup that hangs before its send stops at once" {
+    const Fetch = struct {
+        fn run(_: @This(), cancel: *std.atomic.Value(bool)) !OAuthFetchResult {
+            var gate: oauth_transport.SendGate = .{ .cancel_flag = cancel };
+            var refresh: GatedRefresh = .{ .gate = &gate };
+            return runBoundedSendGatedOperation(OAuthFetchResult, std.testing.allocator, &gate, gatedTestDeadline(), &refresh);
+        }
+    };
+    const elapsed_ms = try cancelDuringStuckLookup(error.Cancelled, Fetch{});
+    try std.testing.expect(elapsed_ms < 1_000);
+}
+
 const stuck_lookup_testing = @import("stuck_lookup_testing.zig");
 
 /// Runs `fetch` while every lookup hangs, cancelling it once one does, and
 /// returns how long it took to give up.
 fn cancelDuringStuckLookup(comptime expected: anyerror, fetch: anytype) !i64 {
     var stuck = stuck_lookup_testing.StuckLookups.install();
-    defer waitForOwnClientOpenJobs() catch {};
-    defer stuck.deinit();
+    defer {
+        stuck.release();
+        // A job that is still open fails the test's leak check.
+        waitForOwnClientOpenJobs() catch {};
+        stuck.deinit();
+    }
     var cancel = std.atomic.Value(bool).init(false);
     const canceller = try stuck.cancelOnceStuck(&cancel);
     defer canceller.join();
@@ -13886,8 +14007,12 @@ test "a model catalog fetch stops at once when cancelled during a lookup that ha
 
 test "a model catalog fetch ends at its deadline during a lookup that hangs" {
     var stuck = stuck_lookup_testing.StuckLookups.install();
-    defer waitForOwnClientOpenJobs() catch {};
-    defer stuck.deinit();
+    defer {
+        stuck.release();
+        // A job that is still open fails the test's leak check.
+        waitForOwnClientOpenJobs() catch {};
+        stuck.deinit();
+    }
     var never_cancelled = std.atomic.Value(bool).init(false);
     const started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
     try std.testing.expectError(error.Timeout, fetchGatewayJsonAtUrlCancellable(

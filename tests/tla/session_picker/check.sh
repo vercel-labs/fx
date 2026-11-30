@@ -25,6 +25,12 @@
 #                           worker ends                            ShellOutlivesWorker
 #   failure-on-selection    a failed open marks whatever row is
 #                           selected                               FailureOnItsRow
+#   hold-until-polled       an abandoned open holds the theme until
+#                           a poll frees it, which never comes on a
+#                           hidden instance                        ThemeNotWedged (temporal)
+#   switch-keeps-picker     Ctrl+X shows another instance and
+#                           leaves the picker's open running, so
+#                           the hidden instance holds the theme    ThemeNotWedged (temporal)
 #
 # current.cfg, design-a.cfg, and each mutant check only TypeOK and the rule
 # they must break, so the verdict does not depend on which TLC worker finds a
@@ -54,6 +60,8 @@ SessionOpen mutant-notice-to-shell OldKeptUntilInstall
 SessionOpen mutant-theme-during-finalize NoWorkerReadsAppState
 SessionOpen mutant-shell-freed-before-join ShellOutlivesWorker
 SessionOpen mutant-failure-on-selection FailureOnItsRow
+SessionOpen mutant-hold-until-polled temporal
+SessionOpen mutant-switch-keeps-picker temporal
 SessionOpen simulate-ideal simulate $sim
 SessionOpen simulate-nonideal simulate $sim
 EOF2

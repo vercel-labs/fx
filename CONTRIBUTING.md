@@ -248,6 +248,7 @@ The `TLA+ MCP engine models and driver`, `TLA+ MCP host SignIn model`, `TLA+ MCP
 - The models in `tests/tla/mcp/` or `tests/tla/mcp_host/`, or their drivers in `tests/tla/drivers/mcp/`, `tests/tla/drivers/mcp_host/`, or `tests/tla/drivers/lib/`
 - The shared TLC code in `tests/tla/lib/`, which the MCP driver's bridge runs
 - The `tests/e2e/fixtures/mcp-*` servers, or the helpers those drivers load: `tests/e2e/tmux-helpers.ts`, `tests/evals/eval-helpers.ts`, and `tests/e2e/render-lab/tape.ts`
+- `src/core/app/app_mcp_runtime.zig` or `src/builtins/mcp.zig`, which the host models check
 
 The `TLA+ transcript window model` job takes about 4 minutes and runs its checks when the change touches:
 
@@ -277,7 +278,7 @@ All six run when the change touches `build.zig`, `build.zig.zon`, or `.github/wo
 
 Other workflows and benchmark jobs also report on pull requests, such as the `Examples` workflow when `examples/` changes and the `Shell command overhead` benchmark when the shell tool or the command runner changes. Only the five checks above are required to merge, but look into any check that fails. Two of the others need more explanation:
 
-- The binary size workflow builds each release target for the pull request and its base commit on native runners, reports the size change, and smoke-tests every target's binary. Growth of 52,429 bytes (0.05 MiB) or more on a platform adds a warning. Investigate growth you can't explain.
+- The binary size workflow builds the Linux release targets for the pull request and its base commit on native runners, reports the size change, and smoke-tests each binary. The macOS targets are measured after the merge, on each push to `main`. Growth of 52,429 bytes (0.05 MiB) or more on a platform adds a warning. Investigate growth you can't explain.
 - The macOS arm64 PGSO workflow does not run on pull requests. It runs every night on `main`, and stable releases always run it. A change to the PGSO pipeline runs it with the command in the table below. [scripts/pgso/README.md](scripts/pgso/README.md) explains the pipeline and its acceptance gates.
 - The Linux arm64 PGSO workflow, `.github/workflows/pgso-linux-arm64.yml`, runs on the same schedule. It qualifies a Linux candidate with the same sharded jobs as the macOS workflow. The stable release always runs it and ships its candidate as the Linux arm64 binary. `.github/workflows/pgso-linux-x86_64.yml` qualifies a Linux x86_64 candidate the same way, and the stable release ships it as the Linux x86_64 binary.
 

@@ -143,6 +143,16 @@ fn acceptWaiting(server: *std.Io.net.Server, io: std.Io) AcceptError!Waiting {
     return .{ .stream = stream };
 }
 
+/// A test server on the IPv6 loopback address, `[::1]` in a URL, at a free
+/// port, or `error.SkipZigTest` on a host without IPv6.
+pub fn listenIpv6Loopback(io: std.Io) !std.Io.net.Server {
+    var address: std.Io.net.IpAddress = .{ .ip6 = .loopback(0) };
+    return address.listen(io, .{ .reuse_address = true }) catch |err| switch (err) {
+        error.AddressFamilyUnsupported, error.AddressUnavailable => error.SkipZigTest,
+        else => err,
+    };
+}
+
 /// Waits up to `limit_ms` for `flag` to be set and returns whether it was.
 pub fn waitFor(flag: *const std.atomic.Value(bool), limit_ms: u32) bool {
     const io = io_mod.getIo();

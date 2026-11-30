@@ -160,6 +160,10 @@ pub fn tokenOf(definition: *const definitions.Definition, request: streams.Model
     return token;
 }
 
+fn firstResponseMs(definition: *const definitions.Definition) u32 {
+    return definition.timeouts.first_response_ms orelse default_first_response_ms;
+}
+
 /// Sends `payload` to the connection's request URL and reads the reply with
 /// `consume`. A wait that runs out ends this attempt
 /// (`tests/tla/configured_provider/ConfiguredDeadlines.tla`); request recovery
@@ -211,6 +215,9 @@ fn postAndClassify(
         if (err == error.Timeout or err == error.StreamStalled) {
             debug_trace.logf("gateway", "event=configured_wait_ran_out connection={s} setting={s} err={s}", .{ definition.id, wait.setting(), @errorName(err) });
         }
+        if (err == error.Timeout and wait == .awaiting_head) {
+            request.attempt_evidence.expired_wait = .{ .wait = wait, .connection = definition.id, .bound_ms = firstResponseMs(definition) };
+        }
         return err;
     };
 }
@@ -244,7 +251,7 @@ fn post(
     wait.* = .awaiting_head;
     const http = &opened.request;
     var watch: client_mod.ConnectionWatch = .init(.{
-        .timeout_ms = timeouts.first_response_ms orelse default_first_response_ms,
+        .timeout_ms = firstResponseMs(definition),
         // The connection's own bound holds for every request on it. Without
         // one, a request with a deadline of its own needs no stall window.
         .stall_timeout_ms = if (timeouts.stall_ms) |stall_ms| stall_ms else client_mod.ConnectionWatch.bodyStallTimeoutMs(request.deadline),

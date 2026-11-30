@@ -53,7 +53,7 @@ pub fn describeToolTitle(registry: tool_dispatch.Registry, arena: Allocator, cal
             .call = call,
         });
     }
-    if (tool_dispatch.toolCallPresentation(arena, registry, call)) |presentation| {
+    if (tool_dispatch.toolCallPresentation(registry, call)) |presentation| {
         return arena.print("{s}", .{presentation.action_label});
     }
     return arena.print("{s}", .{call.name});

@@ -4,7 +4,9 @@ const build_options = @import("build_options");
 const app_lifecycle = @import("app_lifecycle.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const app_input_runtime = @import("app_input_runtime.zig");
+const app_instances_runtime = @import("app_instances_runtime.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
+const token_pass_check = @import("token_pass_check.zig");
 const app_render_runtime = @import("app_render_runtime.zig");
 const app_runtime_setup = @import("app_runtime_setup.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
@@ -561,6 +563,9 @@ pub fn Runtime(comptime App: type) type {
                 launch_overrides.fast,
                 launch_overrides.provider,
             );
+            if (comptime @hasField(App, "token_pass_check")) {
+                app.token_pass_check.start_model_source = startup.model_source;
+            }
             // Every later instance starts from what the first did.
             if (comptime @hasField(App, "instances")) {
                 try app.instances.seed.capturePreferences(
@@ -620,6 +625,7 @@ pub fn Runtime(comptime App: type) type {
                 if (launch_overrides.effort_from_profile) app.instances.seed.agent_effort = persisted_effort;
             }
             if (comptime @hasField(App, "review_model")) app.review_model = startup.takeReviewModel();
+            if (comptime @hasField(App, "theme_source")) app.theme_source = startup.takeThemeSource();
             app.shell.setCommandOutputRenderPolicy(
                 app_render_runtime.Runtime(App).shellStyles(),
             );
@@ -669,7 +675,7 @@ pub fn Runtime(comptime App: type) type {
                 );
                 errdefer loaded.deinit(std.heap.c_allocator);
                 skill_runtime.traceDiagnostics("interactive_startup", loaded.diagnostics);
-                try app.skills.replaceLoaded(std.heap.c_allocator, loaded.dir, loaded.skills, loaded.diagnostics);
+                try app.skills.replaceLoadedWithMods(std.heap.c_allocator, loaded.dir, loaded.skills, loaded.diagnostics, loaded.mod_pins);
                 loaded = .{};
             }
 
@@ -822,6 +828,7 @@ const TestCapture = struct {
     emit_skill_diagnostic: bool = false,
     emit_config_diagnostics: bool = false,
     startup_with_credential: bool = true,
+    initial_model_source: config_runtime.ModelSource = .process_override,
     onboarding_skipped: bool = true,
     early_notice_palette_initialized: bool = false,
     events: [16][]const u8 = undefined,
@@ -882,10 +889,11 @@ const TestApp = struct {
     auto_upgrade_enabled: bool = true,
     rex_resume_rule_enabled: bool = true,
     upgrader: auto_upgrade.AutoUpgrade = .{},
-    main_agent: struct {
-        effort: types.ReasoningEffort = .auto,
-        worker: worker_runtime.WorkerRuntime = .{},
+    main_agent: agents.Agent = .{},
+    instances: struct {
+        seed: app_instances_runtime.Seed = .{},
     } = .{},
+    token_pass_check: token_pass_check.State = .{},
     permission_state: app_permission_runtime.State = .{},
     statusline_context: bool = false,
     statusline_session: bool = false,
@@ -908,9 +916,13 @@ const TestApp = struct {
             self.workspace_root = &.{};
         }
         self.auth.deinit(self.alloc);
+        self.token_pass_check.deinit();
+        self.instances.seed.deinit(self.alloc);
         self.workspace_identity.deinit(self.alloc);
         self.selected_model.deinit(self.alloc);
         self.permission_engine.deinit(self.alloc);
+        self.agent().session.deinit(self.alloc);
+        self.agent().session_persistence.deinit(self.alloc);
         self.agent().worker.deinit(std.heap.c_allocator);
         self.skills.deinit(std.heap.c_allocator);
         self.input_runtime.deinit(self.alloc);
@@ -1031,7 +1043,7 @@ fn makeStartupState(alloc: Allocator) !app_lifecycle.StartupState {
     errdefer alloc.free(state.selected_model);
     state.configured_model = try alloc.dupe(u8, "configured-model");
     errdefer alloc.free(state.configured_model);
-    state.model_source = .process_override;
+    state.model_source = active_capture.?.initial_model_source;
     state.permission_mode = .auto;
     state.context_enabled = false;
     state.fast_mode = true;
@@ -1577,4 +1589,23 @@ test "app_bootstrap_runtime reserves welcome rows only for fresh launches" {
         try runBootstrapForTest(&app, &capture);
         try std.testing.expectEqual(@as(u16, 0), capture.startup_min_body_rows);
     }
+}
+
+test "app_bootstrap_runtime keeps launch profile model for main agent while keeping instance seed compiled_default" {
+    const alloc = std.testing.allocator;
+    var capture = TestCapture.init(alloc);
+    capture.initial_model_source = .compiled_default;
+    var app = TestApp.init(alloc);
+    defer app.deinit();
+
+    try runBootstrapWithOverridesForTest(&app, &capture, .{
+        .model = "profile-model",
+        .model_from_profile = true,
+    });
+
+    try std.testing.expectEqual(config_runtime.ModelSource.process_override, app.token_pass_check.start_model_source);
+    try std.testing.expectEqualStrings("profile-model", app.selected_model.items);
+    try std.testing.expectEqual(config_runtime.ModelSource.compiled_default, app.instances.seed.model_source);
+    try std.testing.expectEqualStrings("model-x", app.instances.seed.selected_model);
+    try std.testing.expectEqual(@as(?[]const u8, null), app.instances.seed.launchDefaults().model_override);
 }

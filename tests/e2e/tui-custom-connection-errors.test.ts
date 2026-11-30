@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createConfiguredProviderFixture as fixture } from "./fixtures/chat-completions";
+import { completion, createConfiguredProviderFixture as fixture, neverAnswers } from "./fixtures/chat-completions";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { TmuxSession, tmuxAvailable } from "./tmux-helpers";
 
@@ -106,6 +106,29 @@ describe("TUI custom connection errors", () => {
     }
   }, 50000);
 
+  // The TUI keeps retrying a connection that stays silent, so its retry
+  // status, not a final failure, says which setting to raise.
+  test.skipIf(!tmuxAvailable())("a first response that never comes names the connection and its setting in the retry status", async () => {
+    const f = fixture(() => neverAnswers());
+    let tui: TmuxSession | null = null;
+    try {
+      f.settings.providers.local.timeouts = { first_response_ms: 500 };
+      f.save();
+      tui = await TmuxSession.create({ cwd: f.workspace, env: f.env, width: 200, height: 30 });
+      await tui.waitForComposer(15000);
+      await tui.sendText("hello");
+      await tui.sendKeys("Enter");
+      await tui.waitForText(/⚠ local did not send a first response within 500 ms; raise timeouts\.first_response_ms · next try in \d+s · attempt \d+/, 20000);
+      // A narrow row wraps the status and keeps all of it.
+      await tui.resizeWindow(60, 30);
+      await tui.waitForText(/⚠ local did not send a first response within 500 ms; raise\s*\n\s*timeouts\.first_response_ms · next try in \d+s · attempt \d+/, 20000);
+      expect(f.requests.length).toBeGreaterThan(0);
+    } finally {
+      await tui?.kill();
+      f.close();
+    }
+  }, 60000);
+
   test.skipIf(!tmuxAvailable())("a connection changed during a session says so on the next turn, without offering a retry", async () => {
     const f = fixture();
     let tui: TmuxSession | null = null;
@@ -127,4 +150,37 @@ describe("TUI custom connection errors", () => {
       f.close();
     }
   }, 50000);
+});
+
+// A custom connection's reply can name another model. The TUI shows the
+// notice once per session, under its own topic. The notice is a reply's
+// finding, not a settings error, so it is covered here with the other
+// custom-connection TUI checks.
+describe("TUI custom connection served model", () => {
+  const notice = `requested model "local-model", but the server answered with "served-model-AAA"`;
+
+  test.skipIf(!tmuxAvailable())("a reply naming another model shows the notice once, under the served model topic", async () => {
+    let calls = 0;
+    const f = fixture(() => completion("served-model-AAA", `reply ${++calls}`));
+    let tui: TmuxSession | null = null;
+    try {
+      tui = await TmuxSession.create({ cwd: f.workspace, env: f.env, width: 200, height: 40 });
+      await tui.waitForComposer(15000);
+      await tui.sendText("hello");
+      await tui.sendKeys("Enter");
+      await tui.waitForReplyAndTurnEnd("reply 1", 20000);
+      const first = await tui.captureFullScrollback();
+      expect(first.split("\n").find(line => line.includes(notice))).toContain("served model");
+
+      await tui.sendText("again");
+      await tui.sendKeys("Enter");
+      await tui.waitForReplyAndTurnEnd("reply 2", 20000);
+      const second = await tui.captureFullScrollback();
+      expect(second.split(notice).length - 1).toBe(1);
+      expect(f.requests).toHaveLength(2);
+    } finally {
+      await tui?.kill();
+      f.close();
+    }
+  }, 60000);
 });

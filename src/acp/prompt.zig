@@ -236,6 +236,12 @@ const ToolCallCard = enum {
     finished,
 };
 
+const PublishedToolCall = struct {
+    card: ToolCallCard,
+    state: enum { announcing, published, failed } = .announcing,
+    err: anyerror = error.Unexpected,
+};
+
 /// Pure final admission for every ACP model request. A persisted or
 /// reconfigured session cannot issue an ultrafast request unless the current
 /// Gateway catalog still verifies the selected model capability.
@@ -270,6 +276,68 @@ test "ultrafastPromptAllowed requires a verified Gateway capability" {
     try std.testing.expect(!ultrafastCapabilityAllowed(.codex, true, true));
     try std.testing.expect(!ultrafastCapabilityAllowed(.gateway, false, true));
     try std.testing.expect(!ultrafastCapabilityAllowed(.gateway, true, false));
+}
+
+const NoticeSeverity = enum { info, warning };
+
+const notice_space = " \t\r\n";
+
+/// The title of the notice for `plain`, or null when it holds only
+/// whitespace, such as the line break the runtime sends after a line. A
+/// title stands alone, so the `[context]` tag, which is for the model, and
+/// the whitespace around the text are left out (`tests/tla/acp/AcpNotices.tla`
+/// OneNoticePerMessage).
+fn noticeTitle(plain: []const u8) ?[]const u8 {
+    const untagged = std.mem.cutPrefix(u8, plain, "[context]") orelse plain;
+    const title = std.mem.trim(u8, untagged, notice_space);
+    if (title.len > 0) return title;
+    const whole = std.mem.trim(u8, plain, notice_space);
+    return if (whole.len > 0) whole else null;
+}
+
+test "noticeTitle trims a notice and drops whitespace alone" {
+    try std.testing.expectEqualStrings("MCP description for x", noticeTitle("[context] MCP description for x\n").?);
+    try std.testing.expectEqualStrings("↻ Restarted the answer", noticeTitle("\n\n↻ Restarted the answer\n\n").?);
+    try std.testing.expectEqualStrings("[context]", noticeTitle("[context]").?);
+    try std.testing.expect(noticeTitle("\n") == null);
+    try std.testing.expect(noticeTitle(" \t\r\n") == null);
+    try std.testing.expect(noticeTitle("") == null);
+}
+
+fn fuzzNoticeTitle(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [1024]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    const text = buffer[0..len];
+    const title = noticeTitle(text) orelse {
+        try std.testing.expectEqual(@as(usize, 0), std.mem.trim(u8, text, notice_space).len);
+        return;
+    };
+    try std.testing.expect(title.len > 0);
+    try std.testing.expectEqual(title.len, std.mem.trim(u8, title, notice_space).len);
+    const start = @intFromPtr(title.ptr) - @intFromPtr(text.ptr);
+    try std.testing.expect(start + title.len <= text.len);
+    if (!std.unicode.utf8ValidateSlice(title)) return;
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try acp_types.writeNotice(&out.writer, "info", title);
+    // One frame line, and a client reads back the same title.
+    try std.testing.expect(std.mem.findScalar(u8, out.written(), '\n') == null);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out.written(), .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings(title, parsed.value.object.get("title").?.string);
+}
+
+test "a notice title is trimmed text or none on fuzzed text" {
+    try std.testing.fuzz({}, fuzzNoticeTitle, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\n",
+            "\n\n↻ Restarted the answer\n\n",
+            "[context]",
+            "[context] \t\r\n",
+            "The model stopped without a reply (provider reason: \"\\\x01\x7f). Asking it to continue.",
+        }) ++ @import("fuzz_corpus").acp_notice_title.*),
+    });
 }
 
 const AgentMessageKind = enum {
@@ -372,9 +440,13 @@ const AcpContext = struct {
     user_turn_id: u64 = 0,
     /// Tool-call IDs already announced with a pending update, and where each
     /// card stands. Keys are owned copies of provider call ids so the ID
-    /// stays stable from permission review through execution.
-    published_tool_calls: std.StringHashMapUnmanaged(ToolCallCard) = .empty,
+    /// stays stable from permission review through execution, and are freed
+    /// only in `deinitPublishedToolCalls` at turn end (`RULES.md` R3.9).
+    published_tool_calls: std.StringHashMapUnmanaged(PublishedToolCall) = .empty,
     published_tool_calls_mutex: std.Io.Mutex = .init,
+    published_tool_calls_cond: std.Io.Condition = .init,
+    on_pending_wait: if (std_builtin.is_test) ?*const fn (?*anyopaque) void else void = if (std_builtin.is_test) null else {},
+    on_pending_wait_ctx: if (std_builtin.is_test) ?*anyopaque else void = if (std_builtin.is_test) null else {},
     message_id: acp_types.MessageIdBuffer = undefined,
     message_kind: ?AgentMessageKind = null,
     stop_reason: acp_types.StopReason = .end_turn,
@@ -449,7 +521,24 @@ const AcpContext = struct {
     fn hasPublishedToolCall(self: *AcpContext, tool_call_id: []const u8) bool {
         self.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
         defer self.published_tool_calls_mutex.unlock(io_mod.getIo());
-        return self.published_tool_calls.getKey(tool_call_id) != null;
+        const entry = self.published_tool_calls.get(tool_call_id) orelse return false;
+        return entry.state == .published;
+    }
+
+    fn awaitPublishedToolCallLocked(self: *AcpContext, call_id: []const u8) !?[]const u8 {
+        while (self.published_tool_calls.getEntry(call_id)) |entry| {
+            switch (entry.value_ptr.state) {
+                .announcing => {
+                    if (comptime std_builtin.is_test) {
+                        if (self.on_pending_wait) |hook| hook(self.on_pending_wait_ctx);
+                    }
+                    self.published_tool_calls_cond.waitUncancelable(io_mod.getIo(), &self.published_tool_calls_mutex);
+                },
+                .published => return entry.key_ptr.*,
+                .failed => return entry.value_ptr.err,
+            }
+        }
+        return null;
     }
 
     fn sendUpdate(self: *AcpContext, update_json: []const u8) !void {
@@ -494,15 +583,15 @@ const AcpContext = struct {
         try self.sendUpdate(out.writer.buffered());
     }
 
-    /// A notice the client shows outside the conversation (ACP v1).
-    fn sendNotice(self: *AcpContext, text: []const u8) !void {
+    /// A notice the client shows outside the conversation (ACP v1). Text
+    /// that is only whitespace sends nothing.
+    fn sendNotice(self: *AcpContext, severity: NoticeSeverity, text: []const u8) !void {
         const plain = try stripAnsiAlloc(self.alloc, text);
         defer if (plain.ptr != text.ptr) self.alloc.free(plain);
-        // The tag is for the model; a notice's title stands alone.
-        const title = std.mem.trimStart(u8, std.mem.cutPrefix(u8, plain, "[context]") orelse plain, " ");
+        const title = noticeTitle(plain) orelse return;
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
-        try acp_types.writeNotice(&out.writer, "info", if (title.len > 0) title else plain);
+        try acp_types.writeNotice(&out.writer, @tagName(severity), title);
         try self.sendUpdate(out.writer.buffered());
     }
 
@@ -555,7 +644,7 @@ const AcpContext = struct {
         {
             self.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
             defer self.published_tool_calls_mutex.unlock(io_mod.getIo());
-            if (self.published_tool_calls.getKey(call.id)) |published| return published;
+            if (try self.awaitPublishedToolCallLocked(call.id)) |published| return published;
         }
         const registry = self.toolRegistry();
         // A toolbox run shows as the tool it runs.
@@ -592,6 +681,13 @@ const AcpContext = struct {
             break :blk titled.writer.buffered();
         } else presentation.title;
 
+        var tool_update_out: std.Io.Writer.Allocating = .init(arena);
+        defer tool_update_out.deinit();
+        try acp_types.writeToolCall(&tool_update_out.writer, call.id, name, title, kind, .pending, raw_input, presentation.meta);
+        var session_update_out: std.Io.Writer.Allocating = .init(arena);
+        defer session_update_out.deinit();
+        try acp_types.writeSessionUpdate(&session_update_out.writer, self.session_id, tool_update_out.writer.buffered());
+
         const card_state: ToolCallCard = if (tool_presentation.isProviderSearchAlias(call.name))
             .awaiting_provider_terminal
         else
@@ -599,24 +695,29 @@ const AcpContext = struct {
         const owned_id = blk: {
             self.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
             defer self.published_tool_calls_mutex.unlock(io_mod.getIo());
-            if (self.published_tool_calls.getKey(call.id)) |published| return published;
+            if (try self.awaitPublishedToolCallLocked(call.id)) |published| return published;
             try self.published_tool_calls.ensureUnusedCapacity(self.alloc, 1);
             const id_copy = try self.alloc.dupe(u8, call.id);
-            self.published_tool_calls.putAssumeCapacity(id_copy, card_state);
+            self.published_tool_calls.putAssumeCapacity(id_copy, .{ .card = card_state, .state = .announcing });
             break :blk id_copy;
         };
-        errdefer {
+
+        if (self.state.writer.writeNotification(self.alloc, "session/update", session_update_out.writer.buffered())) |_| {
             self.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
-            if (self.published_tool_calls.fetchRemove(owned_id)) |removed| {
-                self.alloc.free(removed.key);
-            }
+            if (self.published_tool_calls.getPtr(owned_id)) |entry| entry.state = .published;
+            self.published_tool_calls_cond.broadcast(io_mod.getIo());
             self.published_tool_calls_mutex.unlock(io_mod.getIo());
+            return owned_id;
+        } else |err| {
+            self.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
+            if (self.published_tool_calls.getPtr(owned_id)) |entry| {
+                entry.state = .failed;
+                entry.err = err;
+            }
+            self.published_tool_calls_cond.broadcast(io_mod.getIo());
+            self.published_tool_calls_mutex.unlock(io_mod.getIo());
+            return err;
         }
-        var out: std.Io.Writer.Allocating = .init(self.alloc);
-        defer out.deinit();
-        try acp_types.writeToolCall(&out.writer, owned_id, name, title, kind, .pending, raw_input, presentation.meta);
-        try self.sendUpdate(out.writer.buffered());
-        return owned_id;
     }
 
     fn sendProviderTerminal(
@@ -628,7 +729,9 @@ const AcpContext = struct {
         const card = blk: {
             self.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
             defer self.published_tool_calls_mutex.unlock(io_mod.getIo());
-            break :blk self.published_tool_calls.get(tool_call_id) orelse return;
+            const entry = self.published_tool_calls.get(tool_call_id) orelse return;
+            if (entry.state != .published) return;
+            break :blk entry.card;
         };
         if (card != .awaiting_provider_terminal) return;
         const status = providerTerminalStatus(outcome.kind) orelse return;
@@ -644,14 +747,16 @@ const AcpContext = struct {
     fn finalUpdateSent(self: *AcpContext, tool_call_id: []const u8) bool {
         self.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
         defer self.published_tool_calls_mutex.unlock(io_mod.getIo());
-        const card = self.published_tool_calls.get(tool_call_id) orelse return false;
-        return card == .finished;
+        const entry = self.published_tool_calls.get(tool_call_id) orelse return false;
+        return entry.state == .published and entry.card == .finished;
     }
 
     fn markCardFinished(self: *AcpContext, tool_call_id: []const u8) void {
         self.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
         defer self.published_tool_calls_mutex.unlock(io_mod.getIo());
-        if (self.published_tool_calls.getPtr(tool_call_id)) |card| card.* = .finished;
+        if (self.published_tool_calls.getPtr(tool_call_id)) |entry| {
+            if (entry.state == .published) entry.card = .finished;
+        }
     }
 
     /// Sends a final failed update for every announced card that never got
@@ -666,7 +771,7 @@ const AcpContext = struct {
             defer self.published_tool_calls_mutex.unlock(io_mod.getIo());
             var cards = self.published_tool_calls.iterator();
             while (cards.next()) |entry| {
-                if (entry.value_ptr.* == .finished) continue;
+                if (entry.value_ptr.state != .published or entry.value_ptr.card == .finished) continue;
                 open_ids.append(self.alloc, entry.key_ptr.*) catch |err| {
                     debug_trace.logf("acp", "tool call card finish list truncated call_id={s} err={s}", .{ entry.key_ptr.*, @errorName(err) });
                     break;
@@ -2725,10 +2830,11 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .push_tool_lifecycle = pushToolLifecycle,
         .push_diff_block = pushDiffBlock,
         .push_system_notice = pushSystemNotice,
+        .push_turn_failure_notice = pushTurnFailureNotice,
         .push_hook_notice = pushHookNotice,
         .push_context_notice = pushContextNotice,
         // The same path: once per session, as a notice where the client shows them.
-        .push_session_notice = pushContextNotice,
+        .push_session_notice = pushSessionNotice,
         .push_command_output_complete = pushCommandOutputComplete,
         .push_http_error = pushHttpError,
         .refresh_gateway_credential = refreshGatewayCredential,
@@ -3120,14 +3226,23 @@ fn checkToolAvailability(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) 
     return tool_runtime.checkToolAvailability(try ctx.toolContext(arena), arena, call);
 }
 
+fn grantsForAdmission(
+    arena: Allocator,
+    local_grants: []const PermissionGrant,
+    session_grants: []const PermissionGrant,
+    live_authority: ?agent_runtime.LiveToolAuthority,
+) ![]const PermissionGrant {
+    return if (live_authority == null)
+        try tool_admission.appendGrants(arena, local_grants, session_grants)
+    else
+        local_grants;
+}
+
 fn requestPreparedFileMutationPermissionOutcomeForRuntime(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, prepared: *tool_admission.PreparedFileMutationCall, review_turn: permission_auto_classifier.ReviewTurnContext, permission_mode: PermissionMode, local_grants: []const PermissionGrant, live_authority: ?agent_runtime.LiveToolAuthority, advertised_dynamic_tool_names: []const []const u8) !command_admission.PermissionOutcome {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     var tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(try ctx.toolContext(arena), advertised_dynamic_tool_names);
     tool_ctx.permission_review_turn = review_turn;
-    const merged_grants = if (live_authority == null)
-        try tool_admission.appendGrants(arena, local_grants, tool_ctx.permission_grants)
-    else
-        local_grants;
+    const merged_grants = try grantsForAdmission(arena, local_grants, tool_ctx.permission_grants, live_authority);
     const admission = tool_ctx.admissionInputWithLiveAuthority(live_authority);
     return tool_admission.requestPreparedFileMutationPermissionOutcome(
         admission,
@@ -3157,10 +3272,7 @@ fn requestToolPermissionOutcomeWithRequest(raw_ctx: *anyopaque, arena: Allocator
     var tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(try ctx.toolContext(arena), advertised_dynamic_tool_names);
     tool_ctx.permission_review_turn = review_turn;
     tool_ctx.mcp_review_schema_json = mcp_review_schema_json;
-    const merged_grants = if (live_authority == null)
-        try tool_admission.appendGrants(arena, local_grants, tool_ctx.permission_grants)
-    else
-        local_grants;
+    const merged_grants = try grantsForAdmission(arena, local_grants, tool_ctx.permission_grants, live_authority);
     const admission = tool_ctx.admissionInputWithLiveAuthority(live_authority);
     return if (revalidation) |request| switch (request) {
         .action => |action| tool_admission.revalidateLiveActionPermissionOutcome(
@@ -4294,10 +4406,21 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
         },
         .assistant_source => |text| .{ text, ctx.assistantMessageId() },
         .assistant_rendered => return,
-        .assistant_restarted => |text| .{ text, ctx.operationalMessageId() },
-        .operational => |text| .{ text, ctx.operationalMessageId() },
+        // A notice still takes the operational message, so the reply after
+        // it starts a new one (`tests/tla/acp/AcpNotices.tla` AssistantSplit).
+        .assistant_restarted, .operational, .turn_failure, .saved_reply => |text| .{ text, ctx.operationalMessageId() },
     };
     if (text.len == 0) return;
+    // fx's own text about the turn is a notice for a client that shows them.
+    // Why a turn failed and the reply fx saves stay in the conversation: ACP
+    // v1 says an agent must not rely on a notice to report a fatal error,
+    // and session/load replays what fx saved (`tests/tla/acp/AcpNotices.tla`
+    // OperationalAsNotice, FailureReportIsMessage, ConversationStaysMessages).
+    switch (emission) {
+        // Display only: a failed send (a closed client or no memory) drops this text, but must not end the turn, which still answers session/prompt with its stop reason.
+        .assistant_restarted, .operational => if (ctx.state.client_notices) return ctx.sendNotice(.info, text) catch {},
+        else => {},
+    }
     ctx.sendAgentText(message_id, text) catch {};
 }
 
@@ -4347,8 +4470,32 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
 
 fn pushSystemNotice(raw_ctx: *anyopaque, text: []const u8) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    ctx.sendAgentText(ctx.operationalMessageId(), text) catch |err| {
+    const message_id = ctx.operationalMessageId();
+    // No system notice says why a turn ended. The text of a turn that ends on
+    // an error goes through pushTurnFailureNotice, and the one system notice
+    // that comes with a turn's end, the provider length limit warning, sits
+    // beside the reply and the max_output_tokens stop reason, so a client
+    // that ignores it loses nothing (`tests/tla/acp/AcpNotices.tla`
+    // NoTurnEndingNotice).
+    // Display only: a failed send (a closed client or no memory) drops this text, but must not end the turn, which still answers session/prompt with its stop reason.
+    if (ctx.state.client_notices) return ctx.sendNotice(.warning, text) catch |err| {
         debug_trace.logf("hooks", "dropped system notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
+    };
+    ctx.sendAgentText(message_id, text) catch |err| {
+        debug_trace.logf("hooks", "dropped system notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
+    };
+}
+
+/// The text that ends a turn on an error, such as a provider's error event or
+/// a reply in the wrong language. The prompt then answers with a JSON-RPC
+/// error, so this text is the only reason the turn ended, and ACP v1 says an
+/// agent must not rely on a notice for that. It stays an agent message for
+/// every client (`tests/tla/acp/AcpNotices.tla` NoTurnEndingNotice).
+fn pushTurnFailureNotice(raw_ctx: *anyopaque, text: []const u8) !void {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    // A failed send (a closed client or no memory) must not end the turn early: the prompt still answers with its error.
+    ctx.sendAgentText(ctx.operationalMessageId(), text) catch |err| {
+        debug_trace.logf("acp", "dropped turn failure text for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
     };
 }
 
@@ -4396,13 +4543,18 @@ pub fn sendSettingsHookNotices(
     }
 }
 
+/// ACP sends a notice as plain text, so the topic is not shown.
+fn pushSessionNotice(raw_ctx: *anyopaque, _: []const u8, text: []const u8) !void {
+    return pushContextNotice(raw_ctx, text);
+}
+
 fn pushContextNotice(raw_ctx: *anyopaque, text: []const u8) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     const session = if (ctx.state.active_session) |*active| active else return;
     if (!try session.session_rt.claimContextNotice(ctx.alloc, text)) return;
     // ACP v1 Session Notices where the client shows them;
     // otherwise a message, as ACP allows.
-    if (ctx.state.client_notices) return ctx.sendNotice(text) catch |err| {
+    if (ctx.state.client_notices) return ctx.sendNotice(.info, text) catch |err| {
         debug_trace.logf("hooks", "dropped context notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
     };
     try pushSystemNotice(raw_ctx, text);
@@ -4410,7 +4562,12 @@ fn pushContextNotice(raw_ctx: *anyopaque, text: []const u8) !void {
 
 fn pushDiffBlock(raw_ctx: *anyopaque, payload: agent_runtime.DiffEntryPayload) !void {
     defer diff_mod.freeDiffEntryPayload(std.heap.c_allocator, payload);
-    try pushText(raw_ctx, .{ .operational = payload.preview });
+    // A diff is conversation content for every client, never a notice.
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    const message_id = ctx.operationalMessageId();
+    if (payload.preview.len == 0) return;
+    // Display only: a failed send (a closed client or no memory) drops this text, but must not end the turn, which still answers session/prompt with its stop reason.
+    ctx.sendAgentText(message_id, payload.preview) catch {};
 }
 
 fn pushCommandOutputComplete(_: *anyopaque, _: ?types.ToolLifecycleId) !void {}
@@ -4428,6 +4585,10 @@ fn pushHttpError(raw_ctx: *anyopaque, status: std.http.Status, detail: []const u
         std.mem.print(&buf, "HTTP {d}: {s}", .{ @backingInt(status), detail }) catch "HTTP error"
     else
         std.mem.print(&buf, "HTTP {d}", .{@backingInt(status)}) catch "HTTP error";
+    // The failure that ends the turn stays an agent message even for a
+    // client that shows notices: a failed turn returns only its stop reason,
+    // and ACP v1 says an agent must not rely on a notice to report a fatal
+    // error (`tests/tla/acp/AcpNotices.tla` FailureReportIsMessage).
     ctx.sendAgentText(ctx.operationalMessageId(), msg) catch {};
 }
 
@@ -4464,7 +4625,7 @@ const AcpInputResponse = struct {
 fn tellAcpMcpDeclined(raw_ctx: *anyopaque, text: []const u8) void {
     const responder: *AcpElicitationResponderContext = @ptrCast(@alignCast(raw_ctx));
     const ctx = responder.acp;
-    if (ctx.state.client_notices) return ctx.sendNotice(text) catch |err| debug_trace.logf("mcp", "MCP declined-question notice not sent err={s}", .{@errorName(err)});
+    if (ctx.state.client_notices) return ctx.sendNotice(.info, text) catch |err| debug_trace.logf("mcp", "MCP declined-question notice not sent err={s}", .{@errorName(err)});
     pushSystemNotice(@ptrCast(ctx), text) catch |err| debug_trace.logf("mcp", "MCP declined-question notice not sent err={s}", .{@errorName(err)});
 }
 
@@ -7924,4 +8085,496 @@ test "2019_T1: toolContext copies session grants without aliasing and published_
         defer t3.join();
     }
     try std.testing.expectEqual(@as(usize, 0), failures.load(.monotonic));
+}
+
+test "B2118 T1: concurrent sendToolCallPending with same call.id and failing writer must not free id while sibling holds it" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+
+    const Shared = struct {
+        mutex: std.Io.Mutex = .init,
+        cond: std.Io.Condition = .init,
+        entered_write: bool = false,
+        release_write: bool = false,
+        t2_ready: bool = false,
+        t1_done: bool = false,
+
+        fn onWait(raw: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const io = io_mod.getIo();
+            // `published_tool_calls_mutex` is held here; mark `t2_ready` with
+            // a separate atomic or after unlocking? No, `shared.mutex` is never
+            // taken inside `published_tool_calls_mutex` except by this hook, and
+            // `shared.mutex` never takes `published_tool_calls_mutex`.
+            self.mutex.lockUncancelable(io);
+            self.t2_ready = true;
+            self.cond.broadcast(io);
+            self.mutex.unlock(io);
+        }
+
+        fn onWrite(raw: ?*anyopaque, _: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const io = io_mod.getIo();
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            self.entered_write = true;
+            self.cond.broadcast(io);
+            while (!self.release_write) {
+                self.cond.waitUncancelable(io, &self.mutex);
+            }
+            return error.BrokenPipe;
+        }
+    };
+
+    var shared = Shared{};
+    state.writer = jsonrpc.Writer.initCallback(&shared, Shared.onWrite);
+    var ctx = AcpContext{
+        .alloc = alloc,
+        .state = &state,
+        .session_id = "session_1",
+        .on_pending_wait = Shared.onWait,
+        .on_pending_wait_ctx = &shared,
+    };
+    defer ctx.deinitPublishedToolCalls();
+
+    const call: ToolCall = .{
+        .id = "call_uaf_dup_1",
+        .name = "read_file",
+        .arguments_json = "{\"path\":\"README.md\"}",
+    };
+
+    var t1_err: ?anyerror = null;
+    var t2_err: ?anyerror = null;
+    var t2_ok = false;
+
+    const Thread1 = struct {
+        fn run(c: *AcpContext, a: Allocator, s: *Shared, tc: ToolCall, out_err: *?anyerror) void {
+            var arena_state = std.heap.ArenaAllocator.init(a);
+            defer arena_state.deinit();
+            _ = c.sendToolCallPending(arena_state.allocator(), tc) catch |err| {
+                out_err.* = err;
+            };
+            const io = io_mod.getIo();
+            s.mutex.lockUncancelable(io);
+            s.t1_done = true;
+            s.cond.broadcast(io);
+            s.mutex.unlock(io);
+        }
+    };
+    const Thread2 = struct {
+        fn run(c: *AcpContext, a: Allocator, s: *Shared, tc: ToolCall, out_err: *?anyerror, out_ok: *bool) void {
+            const io = io_mod.getIo();
+            s.mutex.lockUncancelable(io);
+            while (!s.entered_write) s.cond.waitUncancelable(io, &s.mutex);
+            s.mutex.unlock(io);
+
+            var arena_state = std.heap.ArenaAllocator.init(a);
+            defer arena_state.deinit();
+            const id2 = c.sendToolCallPending(arena_state.allocator(), tc) catch |err| {
+                out_err.* = err;
+                return;
+            };
+
+            s.mutex.lockUncancelable(io);
+            s.t2_ready = true;
+            s.cond.broadcast(io);
+            while (!s.t1_done) s.cond.waitUncancelable(io, &s.mutex);
+            s.mutex.unlock(io);
+
+            out_ok.* = std.mem.eql(u8, id2, tc.id);
+        }
+    };
+
+    const t1 = try std.Thread.spawn(.{}, Thread1.run, .{ &ctx, alloc, &shared, call, &t1_err });
+    const t2 = try std.Thread.spawn(.{}, Thread2.run, .{ &ctx, alloc, &shared, call, &t2_err, &t2_ok });
+    {
+        const io = io_mod.getIo();
+        shared.mutex.lockUncancelable(io);
+        while (!shared.t2_ready) shared.cond.waitUncancelable(io, &shared.mutex);
+        shared.release_write = true;
+        shared.cond.broadcast(io);
+        shared.mutex.unlock(io);
+    }
+    t1.join();
+    t2.join();
+
+    if (t2_err == null) {
+        try std.testing.expect(t2_ok);
+    }
+    try std.testing.expectEqual(@as(?anyerror, error.BrokenPipe), t1_err);
+    try std.testing.expectEqual(@as(?anyerror, error.BrokenPipe), t2_err);
+}
+
+test "B2118 T2: concurrent sendToolCallPending with same call.id sends pending tool_call before sibling tool_call_update" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+
+    const FrameLog = struct {
+        mutex: std.Io.Mutex = .init,
+        updates: std.ArrayList([]u8) = .empty,
+        alloc: Allocator,
+
+        fn deinit(self: *@This()) void {
+            for (self.updates.items) |u| self.alloc.free(u);
+            self.updates.deinit(self.alloc);
+        }
+
+        fn write(raw: ?*anyopaque, bytes: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            var parsed = try std.json.parseFromSlice(std.json.Value, self.alloc, bytes, .{});
+            defer parsed.deinit();
+            const update = parsed.value.object.get("params").?.object.get("update").?.object;
+            const kind = update.get("sessionUpdate").?.string;
+            const owned = try self.alloc.dupe(u8, kind);
+            errdefer self.alloc.free(owned);
+            const io = io_mod.getIo();
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            try self.updates.append(self.alloc, owned);
+        }
+    };
+
+    const call: ToolCall = .{
+        .id = "call_order_dup_0001",
+        .name = "read_file",
+        .arguments_json = "{\"path\":\"README.md\"}",
+    };
+
+    const HookAllocator = struct {
+        backing: Allocator,
+        mutex: std.Io.Mutex = .init,
+        cond: std.Io.Condition = .init,
+        t1_tid: ?std.Thread.Id = null,
+        saw_id_dupe: bool = false,
+        t1_paused: bool = false,
+        release_t1: bool = false,
+        t2_ready: bool = false,
+        target_len: usize,
+
+        fn allocator(self: *@This()) Allocator {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+
+        const vtable: Allocator.VTable = .{
+            .alloc = hookAlloc,
+            .resize = hookResize,
+            .remap = hookRemap,
+            .free = hookFree,
+        };
+
+        fn onWait(raw: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const io = io_mod.getIo();
+            self.mutex.lockUncancelable(io);
+            self.t2_ready = true;
+            self.cond.broadcast(io);
+            self.mutex.unlock(io);
+        }
+
+        fn hookAlloc(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const io = io_mod.getIo();
+            self.mutex.lockUncancelable(io);
+            const tid = self.t1_tid;
+            const should_pause = tid != null and std.Thread.getCurrentId() == tid.? and self.saw_id_dupe and !self.t1_paused;
+            if (should_pause) {
+                self.t1_paused = true;
+                self.cond.broadcast(io);
+                while (!self.release_t1) {
+                    self.cond.waitUncancelable(io, &self.mutex);
+                }
+            } else if (tid != null and std.Thread.getCurrentId() == tid.? and len == self.target_len) {
+                self.saw_id_dupe = true;
+            }
+            self.mutex.unlock(io);
+            return self.backing.rawAlloc(len, alignment, ret_addr);
+        }
+
+        fn hookResize(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+        }
+
+        fn hookRemap(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.backing.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+
+        fn hookFree(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.backing.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    var frame_log = FrameLog{ .alloc = alloc };
+    defer frame_log.deinit();
+    state.writer = jsonrpc.Writer.initCallback(&frame_log, FrameLog.write);
+
+    var hook = HookAllocator{ .backing = alloc, .target_len = call.id.len };
+    var ctx = AcpContext{
+        .alloc = hook.allocator(),
+        .state = &state,
+        .session_id = "session_1",
+        .on_pending_wait = HookAllocator.onWait,
+        .on_pending_wait_ctx = &hook,
+    };
+    defer ctx.deinitPublishedToolCalls();
+
+    var t1_err: ?anyerror = null;
+    var t2_err: ?anyerror = null;
+
+    const Thread1 = struct {
+        fn run(c: *AcpContext, h: *HookAllocator, tc: ToolCall, out_err: *?anyerror) void {
+            {
+                const io = io_mod.getIo();
+                h.mutex.lockUncancelable(io);
+                h.t1_tid = std.Thread.getCurrentId();
+                h.cond.broadcast(io);
+                h.mutex.unlock(io);
+            }
+            var arena_state = std.heap.ArenaAllocator.init(h.backing);
+            defer arena_state.deinit();
+            _ = c.sendToolCallPending(arena_state.allocator(), tc) catch |err| {
+                out_err.* = err;
+            };
+        }
+    };
+    const Thread2 = struct {
+        fn run(c: *AcpContext, h: *HookAllocator, tc: ToolCall, out_err: *?anyerror) void {
+            const io = io_mod.getIo();
+            h.mutex.lockUncancelable(io);
+            while (!h.t1_paused) h.cond.waitUncancelable(io, &h.mutex);
+            h.mutex.unlock(io);
+
+            var arena_state = std.heap.ArenaAllocator.init(h.backing);
+            defer arena_state.deinit();
+            const id2 = c.sendToolCallPending(arena_state.allocator(), tc) catch |err| {
+                out_err.* = err;
+                return;
+            };
+            c.sendToolCallProgressText(id2, "running") catch |err| {
+                out_err.* = err;
+                return;
+            };
+
+            h.mutex.lockUncancelable(io);
+            h.t2_ready = true;
+            h.cond.broadcast(io);
+            h.mutex.unlock(io);
+        }
+    };
+
+    const t1 = try std.Thread.spawn(.{}, Thread1.run, .{ &ctx, &hook, call, &t1_err });
+    const t2 = try std.Thread.spawn(.{}, Thread2.run, .{ &ctx, &hook, call, &t2_err });
+    {
+        const io = io_mod.getIo();
+        hook.mutex.lockUncancelable(io);
+        while (!hook.t2_ready) hook.cond.waitUncancelable(io, &hook.mutex);
+        hook.release_t1 = true;
+        hook.cond.broadcast(io);
+        hook.mutex.unlock(io);
+    }
+    t1.join();
+    t2.join();
+
+    try std.testing.expectEqual(@as(?anyerror, null), t1_err);
+    try std.testing.expectEqual(@as(?anyerror, null), t2_err);
+    try std.testing.expectEqual(@as(usize, 2), frame_log.updates.items.len);
+    try std.testing.expectEqualStrings("tool_call", frame_log.updates.items[0]);
+    try std.testing.expectEqualStrings("tool_call_update", frame_log.updates.items[1]);
+}
+
+test "B2118 T3: live_authority != null never merges main session.session_grants" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "note.txt", .data = "ok\n" });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    const note_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "note.txt" });
+    defer alloc.free(note_path);
+
+    const RejectResponder = struct {
+        state: *server.ServerState,
+        prompts_seen: usize = 0,
+
+        fn write(raw: ?*anyopaque, frame: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            var msg = try jsonrpc.parseMessage(self.state.alloc, frame);
+            defer jsonrpc.freeMessage(self.state.alloc, &msg);
+            if (!std.mem.eql(u8, msg.method, "session/request_permission")) return;
+            self.prompts_seen += 1;
+            const id = msg.id orelse return error.MissingRequestId;
+            server.handleClientResponse(self.state, self.state.alloc, &.{
+                .id = id,
+                .result_raw = "{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"reject_once\"}}",
+            });
+        }
+    };
+
+    var state = try initTestAcpState(alloc, workspace, .ask);
+    defer state.deinit();
+    state.initialized = true;
+    var responder = RejectResponder{ .state = &state };
+    state.writer = jsonrpc.Writer.initCallback(&responder, RejectResponder.write);
+
+    const ask_rules = try testPermissionRuleSet(alloc, "web_fetch", "domain:example.com", .ask);
+    state.active_session.?.permission_rules = ask_rules;
+    defer {
+        state.active_session.?.permission_rules.deinit(alloc);
+        state.active_session.?.permission_rules = .{};
+    }
+
+    var ctx = AcpContext{
+        .alloc = alloc,
+        .state = &state,
+        .session_id = "session_1",
+    };
+    defer ctx.deinitPublishedToolCalls();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "sub");
+    const write_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "sub", "note.txt" });
+    defer alloc.free(write_path);
+    const workspace_glob = try std.Io.Dir.path.join(alloc, &.{ workspace, "**" });
+    defer alloc.free(workspace_glob);
+    try retainAcpGrant(&ctx, "write_file", workspace_glob, 0);
+    try retainAcpGrant(&ctx, "web_fetch", "domain:example.com", 0);
+
+    var write_args_buf: std.Io.Writer.Allocating = .init(alloc);
+    defer write_args_buf.deinit();
+    try write_args_buf.writer.writeAll("{\"path\":");
+    try jsonrpc.writeJsonStr(write_path, &write_args_buf.writer);
+    try write_args_buf.writer.writeAll(",\"content\":\"x\\n\"}");
+    const write_call: ToolCall = .{
+        .id = "c_write_live",
+        .name = "write_file",
+        .arguments_json = write_args_buf.written(),
+    };
+    const fetch_call: ToolCall = .{
+        .id = "c_fetch_live",
+        .name = "web_fetch",
+        .arguments_json = "{\"url\":\"https://example.com/docs\"}",
+    };
+    const read_args = try alloc.print("{{\"path\":\"{s}\"}}", .{note_path});
+    defer alloc.free(read_args);
+    const read_call: ToolCall = .{
+        .id = "c_read_live",
+        .name = "read_file",
+        .arguments_json = read_args,
+    };
+
+    const allowed_tools = [_][]const u8{ "write_file", "web_fetch", "read_file" };
+    const live_auth: agent_runtime.LiveToolAuthority = .{
+        .generation = 1,
+        .root_id = "root_1",
+        .tools = &allowed_tools,
+        .integrations = &.{},
+        .rules = ask_rules,
+        .grants = &.{},
+        .permission_mode = .ask,
+    };
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. requestPreparedFileMutationPermissionOutcomeForRuntime:
+    //    live_authority != null ignores main's grant and prompts; == null uses it.
+    const write_review = TestReviewTurn.init("run", write_call);
+    var prepared = (try tool_admission.prepareFileMutationCall(arena, write_call, .{
+        .tool_registry = ctx.toolRegistry(),
+        .workspace_root = workspace,
+    })).prepared;
+    const fm_isolated = try requestPreparedFileMutationPermissionOutcomeForRuntime(
+        &ctx,
+        arena,
+        write_call,
+        &prepared,
+        write_review.context(),
+        .ask,
+        &.{},
+        live_auth,
+        &.{},
+    );
+    try std.testing.expect(fm_isolated.decision.isDenied());
+    try std.testing.expectEqual(@as(usize, 1), responder.prompts_seen);
+
+    var prepared2 = (try tool_admission.prepareFileMutationCall(arena, write_call, .{
+        .tool_registry = ctx.toolRegistry(),
+        .workspace_root = workspace,
+    })).prepared;
+    const fm_main = try requestPreparedFileMutationPermissionOutcomeForRuntime(
+        &ctx,
+        arena,
+        write_call,
+        &prepared2,
+        write_review.context(),
+        .ask,
+        &.{},
+        null,
+        &.{},
+    );
+    try std.testing.expectEqual(@as(@TypeOf(fm_main.decision), .once), fm_main.decision);
+    try std.testing.expectEqual(@as(usize, 1), responder.prompts_seen);
+
+    // 2. requestToolPermissionOutcomeWithRequest:
+    //    live_authority != null ignores main's grant and prompts; == null uses it.
+    const fetch_review = TestReviewTurn.init("run", fetch_call);
+    const fetch_isolated = try requestToolPermissionOutcomeWithRequest(
+        &ctx,
+        arena,
+        fetch_call,
+        fetch_review.context(),
+        .ask,
+        &.{},
+        live_auth,
+        null,
+        &.{},
+        null,
+    );
+    try std.testing.expect(fetch_isolated.decision.isDenied());
+    try std.testing.expectEqual(@as(usize, 2), responder.prompts_seen);
+
+    const fetch_main = try requestToolPermissionOutcomeWithRequest(
+        &ctx,
+        arena,
+        fetch_call,
+        fetch_review.context(),
+        .ask,
+        &.{},
+        null,
+        null,
+        &.{},
+        null,
+    );
+    try std.testing.expectEqual(@as(@TypeOf(fetch_main.decision), .once), fetch_main.decision);
+    try std.testing.expectEqual(@as(usize, 2), responder.prompts_seen);
+
+    // 3. executeToolCall with live_authority != null runs allowed tools and blocks tools outside live_authority.
+    const read_res = try executeToolCall(&ctx, .{
+        .call = read_call,
+        .call_allocator = arena,
+        .result_allocator = arena,
+        .authority = .ordinary,
+        .permission_mode = .ask,
+        .session_grants = &.{},
+        .live_authority = live_auth,
+        .advertised_dynamic_tool_names = &.{},
+        .max_tool_result_bytes = 64 * 1024,
+    });
+    try std.testing.expectEqual(@as(@TypeOf(read_res.status), .success), read_res.status);
+    try std.testing.expectError(error.LiveToolAuthorityUnavailable, executeToolCall(&ctx, .{
+        .call = .{ .id = "c_blocked_live", .name = "glob_files", .arguments_json = "{\"pattern\":\"*\"}" },
+        .call_allocator = arena,
+        .result_allocator = arena,
+        .authority = .ordinary,
+        .permission_mode = .ask,
+        .session_grants = &.{},
+        .live_authority = live_auth,
+        .advertised_dynamic_tool_names = &.{},
+        .max_tool_result_bytes = 64 * 1024,
+    }));
+    try std.testing.expectEqual(@as(usize, 2), responder.prompts_seen);
 }

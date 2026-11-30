@@ -51,6 +51,7 @@ import {
   turnSettled,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
+import { ipv6LoopbackAvailable } from "./fixtures/shared-helpers";
 
 const MODEL = "openai/gpt-5.5";
 /** The frame every subagent report arrives in (`src/core/subagent/reports.zig`). */
@@ -1576,6 +1577,37 @@ describe("gateway stream lifecycle", () => {
       rmSync(root.root, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test.skipIf(!ipv6LoopbackAvailable())("FX_GATEWAY_BASE_URL at http://[::1]:<port> lists models and answers fx ask over the IPv6 loopback address", async () => {
+    const root = createFixtureRoot("ipv6-loopback-gateway");
+    const tracePath = join(root.root, "trace.log");
+    // The fake gateway listens on every local address, the IPv6 loopback one too.
+    const gateway = startGateway(() => fakeGatewayFinalText("IPV6_LOOPBACK_GATEWAY_REPLY"));
+    const port = new URL(gateway.baseUrl).port;
+    const onIpv6 = (url: string) => url.replace(`http://127.0.0.1:${port}`, `http://[::1]:${port}`);
+    const env = {
+      ...fixtureEnv(root, gateway, tracePath),
+      FX_GATEWAY_BASE_URL: onIpv6(gateway.baseUrl),
+      FX_GATEWAY_CHAT_URL: onIpv6(gateway.chatUrl),
+      FX_TEST_GATEWAY_CHAT_URL: onIpv6(gateway.chatUrl),
+    };
+    try {
+      const models = await runFx(["models", "--json"], { cwd: root.workspace, env, timeoutMs: 30_000 });
+      expect(models.stderr).toBe("");
+      expect(models.code).toBe(0);
+      expect(JSON.parse(models.stdout).ids).toContain(MODEL);
+      expect(gateway.modelRequests.map((request) => request.headers.get("host"))).toEqual([`[::1]:${port}`]);
+
+      const result = await runFx(["ask", "--json", "--no-save", "hello over the IPv6 loopback address"], { cwd: root.workspace, env, timeoutMs: 30_000 });
+      expect(result.stderr).toBe("");
+      expect(result.code).toBe(0);
+      expect(parseAskJson(result.stdout).output).toContain("IPV6_LOOPBACK_GATEWAY_REPLY");
+      expect(gateway.requests.map((request) => request.headers.get("host"))).toEqual([`[::1]:${port}`]);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
 
   test("leading bang input reaches the gateway as an ordinary prompt", async () => {
     const root = createFixtureRoot("bang-prompt-routing");
@@ -5507,6 +5539,52 @@ describe("gateway stream lifecycle", () => {
     }
   });
 
+  test("ask accepts the requested script when a non-English request quotes English", async () => {
+    const translated = "잠금 파일이 다시 손상되었습니다. 즉시 확인하겠습니다.";
+    for (const [label, prompt] of [
+      ["vietnamese", "Dịch nội dung sau sang tiếng Hàn. The lockfile is broken again."],
+      ["indonesian", "Terjemahkan ke bahasa Korea. The lockfile is broken again."],
+      // Each accent is a base letter and a combining mark.
+      ["vietnamese-decomposed", "Di\u0323ch giu\u0301p. The lockfile is broken again."],
+      // "we" is a Dutch word, and the English list leaves it out.
+      ["dutch", "Kunnen we dit vandaag nog oplossen? The lockfile is broken again."],
+      // "can" is English only in "can't": a name with a Turkish ending is not.
+      ["turkish-name", "Bunu Can'a Korece yaz. The lockfile is broken again."],
+      // A no-break space between words, written as an escape.
+      ["indonesian-no-break-spaces", "Terjemahkan\u00a0ke\u00a0bahasa\u00a0Korea. The lockfile is broken again."],
+      // A line break other than LF ends the request's own clause.
+      ["indonesian-carriage-return", "Terjemahkan ke bahasa Korea\rThe lockfile is broken again."],
+      ["indonesian-line-separator", "Terjemahkan ke bahasa Korea\u2028Why is the lockfile broken again?"],
+      // A closing quote mark after the full stop ends the quoted English sentence.
+      ["indonesian-after-quoted-english", "'The lockfile is broken again.' Terjemahkan ke bahasa Korea."],
+      // A request in another script that quotes far more English than it holds.
+      [
+        "chinese-quoting-long-english",
+        "请把下面的内容翻译成韩语。The lockfile is broken again and the build fails when you run it, so please check what changed in the last commit and tell me why it broke.",
+      ],
+    ] as const) {
+      const root = createFixtureRoot(`response-language-${label}`);
+      const gateway = startGateway(() => fakeGatewayFinalText(translated));
+      try {
+        const result = await runFx(["ask", "--json", "--auto", "--no-save", prompt], {
+          cwd: root.workspace,
+          env: fixtureEnv(root, gateway, join(root.root, "trace.log")),
+          timeoutMs: 15_000,
+        });
+
+        expect({ label, code: result.code, stderr: result.stderr }).toEqual({ label, code: 0, stderr: "" });
+        expect(parseAskJson(result.stdout).output).toBe(translated);
+        expect(gateway.requestCount()).toBe(1);
+        expect(gateway.requests[0]!.body).not.toContain(
+          "The previous candidate used a different language",
+        );
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+  });
+
   test("legacy tool projection preserves surviving calls and replay through saved resume", async () => {
     for (const { tool, input } of [
       { tool: "terminal", input: { action: "read", session_id: "missing" } },
@@ -8779,7 +8857,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     const pidPath = join(root.workspace, "active-command.pid");
     const command = [
       'trap "" TERM',
-      `printf "%s %s" "$$" "$PPID" > ${JSON.stringify(pidPath)}`,
+      // Written whole, so the poll below never reads an empty file.
+      `printf "%s %s" "$$" "$PPID" > ${JSON.stringify(`${pidPath}.tmp`)} && mv ${JSON.stringify(`${pidPath}.tmp`)} ${JSON.stringify(pidPath)}`,
       "while :; do sleep 1; done",
     ].join("; ");
     const gateway = startGateway(() =>

@@ -810,12 +810,48 @@ pub fn Commands(comptime App: type) type {
             }, true);
         }
 
+        const ultrafast_unavailable_notice = "This model does not come with an Ultrafast mode.";
+
+        /// What fx knows about the agent's model's Ultrafast mode. An app with no catalog to ask counts the model's
+        /// capabilities as loaded.
+        fn ultrafastAvailabilityOf(app: *App, agent: *AppAgent) model_capabilities.UltrafastAvailability {
+            const model = provider_runtime.modelOf(app, agent);
+            const entry_loaded = if (comptime @hasDecl(App, "modelCatalogEntryLoaded")) app.modelCatalogEntryLoaded(model) else true;
+            return model_capabilities.ultrafastAvailability(
+                model_capabilities.resolveForApp(App, app, model),
+                provider_runtime.providerOf(app, agent),
+                model,
+                entry_loaded,
+            );
+        }
+
+        /// Reports the request, except that a model fx knows has no Ultrafast says so while nothing is requested.
+        /// An active request always shows, because the footer and every prompt still use it.
         fn writeUltrafastStatus(app: *App, agent: *AppAgent) !void {
+            if (!agent.worker.agent_turn_settings.ultrafast_mode and ultrafastAvailabilityOf(app, agent) == .missing) {
+                try app.writeDomainNotice(.{ .topic = "ultrafast", .tone = .neutral, .body = ultrafast_unavailable_notice }, true);
+                app.shell.render_requests.request(.footer);
+                return;
+            }
             try app.writeDomainNotice(.{
                 .topic = "ultrafast",
                 .tone = .neutral,
                 .body = if (agent.worker.agent_turn_settings.ultrafast_mode) "requested: on" else "requested: off",
             }, true);
+        }
+
+        /// Says why `/ultrafast on` left Ultrafast off on a model without verified support. Only a model fx knows has
+        /// none gets the "does not come with" line; before its catalog entry loads, fx says it cannot tell yet.
+        fn writeUltrafastOnRefused(app: *App, agent: *AppAgent) !void {
+            const loading = if (comptime @hasDecl(App, "isModelCacheLoading")) app.isModelCacheLoading() else false;
+            const body = switch (ultrafastAvailabilityOf(app, agent)) {
+                .unknown => if (loading)
+                    "Ultrafast availability for this model is still loading; try /ultrafast on again in a moment."
+                else
+                    "fx cannot confirm that this model has an Ultrafast mode, so Ultrafast stays off.",
+                .missing, .available => ultrafast_unavailable_notice,
+            };
+            try app.writeDomainNotice(.{ .topic = "ultrafast", .tone = .neutral, .body = body }, true);
         }
 
         /// Sets fast mode as `/fast` does. A change asks ConfigChange first (R2.1), and turning fast mode on needs a model
@@ -938,12 +974,13 @@ pub fn Commands(comptime App: type) type {
         fn applyUltrafastMode(app: *App, agent: *AppAgent, enabled: bool, announce: bool, persist: bool) !void {
             const capabilities = model_capabilities.resolveForApp(App, app, provider_runtime.modelOf(app, agent));
             if (enabled and !capabilities.supports_ultrafast_mode) {
+                // A request that is already on stays on, so it is reported as `/ultrafast status` reports it.
                 if (announce) {
-                    try app.writeDomainNotice(.{
-                        .topic = "ultrafast",
-                        .tone = .warning,
-                        .body = "Ultrafast mode is unavailable for this model and may increase cost.",
-                    }, true);
+                    if (agent.worker.agent_turn_settings.ultrafast_mode) {
+                        try app.writeDomainNotice(.{ .topic = "ultrafast", .tone = .neutral, .body = "requested on" }, true);
+                    } else {
+                        try writeUltrafastOnRefused(app, agent);
+                    }
                 }
                 app.shell.render_requests.request(.footer);
                 return;
@@ -2441,6 +2478,11 @@ const FakeApp = struct {
         return self.model_cache_loading;
     }
 
+    pub fn modelCatalogEntryLoaded(self: *const FakeApp, model: []const u8) bool {
+        const loaded = self.gateway_metadata_model orelse return false;
+        return std.mem.eql(u8, loaded, model);
+    }
+
     fn setGatewayControls(
         self: *FakeApp,
         model: []const u8,
@@ -3292,6 +3334,127 @@ test "session_commands rejects invalid ultrafast payloads without changing the r
 
     try std.testing.expect(!app.agent().worker.agent_turn_settings.ultrafast_mode);
     try expectTranscriptContains(&app, "usage: /ultrafast [on|off|status]");
+}
+
+test "session_commands /ultrafast on a model without Ultrafast says so once instead of a request state" {
+    const alloc = std.testing.allocator;
+    const unavailable = "* ultrafast: This model does not come with an Ultrafast mode.";
+    for ([_][]const u8{ "", "status", "on" }) |payload| {
+        var app = try FakeApp.init(alloc, "/tmp/workspace", "google/gemini-4-neon");
+        defer app.deinit();
+
+        try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), payload);
+
+        try std.testing.expect(!app.agent().worker.agent_turn_settings.ultrafast_mode);
+        try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.text(), unavailable));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.text(), "ultrafast:"));
+        try std.testing.expect(std.mem.find(u8, app.text(), "requested") == null);
+    }
+}
+
+test "session_commands /ultrafast status on a model with Ultrafast keeps the request state" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
+    defer app.deinit();
+    const efforts = [_]types.ReasoningEffort{types.ReasoningEffort.literal("xhigh")};
+    app.setGatewayControls("openai/gpt-6-astra", &efforts, true);
+    app.gateway_metadata.supports_ultrafast_mode = true;
+
+    try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), "status");
+
+    try expectTranscriptContains(&app, "* ultrafast: requested: off");
+    try std.testing.expect(std.mem.find(u8, app.text(), "does not come with") == null);
+}
+
+test "session_commands /ultrafast status never hides an active request" {
+    const alloc = std.testing.allocator;
+    // A model fx knows has no Ultrafast, and an OpenAI model whose catalog entry has not loaded.
+    for ([_][]const u8{ "google/gemini-4-neon", "openai/gpt-6-astra" }) |model| {
+        for ([_][]const u8{ "", "status" }) |payload| {
+            var app = try FakeApp.init(alloc, "/tmp/workspace", model);
+            defer app.deinit();
+            app.agent().worker.agent_turn_settings.ultrafast_mode = true;
+
+            try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), payload);
+
+            try std.testing.expect(app.agent().worker.agent_turn_settings.ultrafast_mode);
+            try expectTranscriptContains(&app, "* ultrafast: requested: on");
+            try std.testing.expect(std.mem.find(u8, app.text(), "does not come with") == null);
+        }
+    }
+}
+
+test "session_commands /ultrafast on with a request already on reports it instead of refusing" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "google/gemini-4-neon", "openai/gpt-6-astra" }) |model| {
+        var app = try FakeApp.init(alloc, "/tmp/workspace", model);
+        defer app.deinit();
+        app.agent().worker.agent_turn_settings.ultrafast_mode = true;
+
+        try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), "on");
+
+        try std.testing.expect(app.agent().worker.agent_turn_settings.ultrafast_mode);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.text(), "* ultrafast: requested on"));
+        try std.testing.expect(std.mem.find(u8, app.text(), "does not come with") == null);
+        try std.testing.expect(std.mem.find(u8, app.text(), "cannot confirm") == null);
+        try std.testing.expect(std.mem.find(u8, app.text(), "still loading") == null);
+        try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
+    }
+}
+
+test "session_commands /ultrafast does not say an OpenAI model lacks Ultrafast before its catalog entry loads" {
+    const alloc = std.testing.allocator;
+    var status_app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
+    defer status_app.deinit();
+    try Commands(FakeApp).handleUltrafast(&status_app, (&status_app).agent(), "status");
+    try expectTranscriptContains(&status_app, "* ultrafast: requested: off");
+    try std.testing.expect(std.mem.find(u8, status_app.text(), "does not come with") == null);
+
+    const cases = [_]struct { loading: bool, notice: []const u8 }{
+        .{ .loading = true, .notice = "* ultrafast: Ultrafast availability for this model is still loading; try /ultrafast on again in a moment." },
+        .{ .loading = false, .notice = "* ultrafast: fx cannot confirm that this model has an Ultrafast mode, so Ultrafast stays off." },
+    };
+    for (cases) |case| {
+        var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
+        defer app.deinit();
+        app.model_cache_loading = case.loading;
+
+        try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), "on");
+
+        try std.testing.expect(!app.agent().worker.agent_turn_settings.ultrafast_mode);
+        try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.text(), case.notice));
+        try std.testing.expect(std.mem.find(u8, app.text(), "does not come with") == null);
+        try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
+    }
+}
+
+test "session_commands /ultrafast on an OpenAI model whose loaded catalog entry has no Ultrafast says it has none" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "status", "on" }) |payload| {
+        var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-5.6-sol");
+        defer app.deinit();
+        app.setGatewayControls("openai/gpt-5.6-sol", &.{}, true);
+
+        try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), payload);
+
+        try std.testing.expect(!app.agent().worker.agent_turn_settings.ultrafast_mode);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.text(), "* ultrafast: This model does not come with an Ultrafast mode."));
+    }
+}
+
+test "session_commands /ultrafast off on a model without Ultrafast still turns an active request off" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "google/gemini-4-neon");
+    defer app.deinit();
+    app.agent().worker.agent_turn_settings.ultrafast_mode = true;
+
+    try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), "off");
+
+    try std.testing.expect(!app.agent().worker.agent_turn_settings.ultrafast_mode);
+    try expectTranscriptContains(&app, "* ultrafast: requested off");
+    try std.testing.expect(std.mem.find(u8, app.text(), "does not come with") == null);
 }
 
 test "session_commands toggleFast reports unsupported model and redraws footer" {
