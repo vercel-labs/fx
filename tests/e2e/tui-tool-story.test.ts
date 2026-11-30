@@ -443,10 +443,10 @@ async function resumeStory(
   gateway: { baseUrl: string; chatUrl: string },
   finalText: string,
   tape?: string,
-  options: { ready?: RegExp; cwd?: string; target?: string } = {},
+  options: { ready?: RegExp; cwd?: string; target?: string; width?: number } = {},
 ) {
   const env = tape ? { ...storyEnv(root, gateway), FX_RECORD: tape } : storyEnv(root, gateway);
-  const resumed = await TmuxSession.create({ cmd: `${FX_BIN} --resume ${options.target ?? "last"}`, cwd: options.cwd ?? root.workspace, env, width: 110, height: 60 });
+  const resumed = await TmuxSession.create({ cmd: `${FX_BIN} --resume ${options.target ?? "last"}`, cwd: options.cwd ?? root.workspace, env, width: options.width ?? 110, height: 60 });
   sessions.push(resumed);
   await resumed.waitForText(finalText, TIMEOUT);
   await resumed.waitForComposer(TIMEOUT);
@@ -612,6 +612,51 @@ test.skipIf(!tmuxAvailable())(
     expect(linksTo(resumedTape, "real.md")).toBe(false);
   },
   TIMEOUT * 3,
+);
+
+// A provider's search whose query holds the C1 control U+009B, which a
+// terminal can read as the start of a control sequence, as a model can send
+// it. Core's status keeps it, so the row must show it as text (RULES.md R4.6).
+const CONTROL_QUERY = "a\u009b31mred";
+const CONTROL_QUERY_SHOWN = "a\\u{009b}31mred";
+
+/// Whether fx wrote the raw bytes of U+009B, which a tape holds as latin1.
+function writesRawC1(tape: string): boolean {
+  return readFileSync(tape).toString("latin1").includes("\u00c2\u009b");
+}
+
+test.skipIf(!tmuxAvailable())(
+  "a search row shows a control byte in its query as text, live, in Ctrl+O and after resume, at 120 and 40 columns",
+  async () => {
+    const row = `● Searched ${CONTROL_QUERY_SHOWN}`;
+    for (const width of [120, 40]) {
+      const steps: StoryStep[] = [{
+        at: 0,
+        response: () => fakeGatewaySse([
+          { type: "tool-call", toolCallId: `search_c1_${width}`, toolName: "exa_search", input: { query: CONTROL_QUERY }, providerExecuted: true },
+          { type: "tool-result", toolCallId: `search_c1_${width}`, toolName: "exa_search", result: { results: [{ title: "Zig", url: "https://ziglang.org/" }] }, providerExecuted: true },
+          { type: "text-delta", id: "search_text", delta: "Searched the web." },
+          { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+        ]),
+      }];
+      const { root, gateway, session, pane, tape } = await runStory(steps, { prompt: "search the web", finalText: "Searched the web.", width, record: true });
+      expect(paneLines(pane)).toContain(row);
+      await session.sendKeys("C-o");
+      const full = await session.waitForText("esc close", TIMEOUT);
+      expect(full).toContain(`Searched ${CONTROL_QUERY_SHOWN}`);
+      await session.sendKeys("C-o");
+      await session.waitForComposer(TIMEOUT);
+      expect(writesRawC1(tape!)).toBe(false);
+      await session.kill();
+      sessions.splice(sessions.indexOf(session), 1);
+
+      const resumedTape = join(root.root, "resumed.fxtape");
+      const { lines: resumedLines } = await resumeStory(root, gateway, "Searched the web.", resumedTape, { ready: /^● Searched /m, width });
+      expect(resumedLines).toContain(row);
+      expect(writesRawC1(resumedTape)).toBe(false);
+    }
+  },
+  TIMEOUT * 4,
 );
 
 test.skipIf(!tmuxAvailable())(

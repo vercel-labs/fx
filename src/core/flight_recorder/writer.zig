@@ -768,9 +768,6 @@ pub const Writer = struct {
     fn loadSummary(self: *Writer) !gaps.Summary {
         return gaps.Summary.load(self.gpa, self.folder, self.io) catch |err| {
             if (err != error.UnreadableSummary) return err;
-            // A rename cannot replace a directory, so an empty one named like the summary is removed first. rmdir
-            // removes only an empty directory: a file, a link, or a FIFO is refused, and so is a directory with files.
-            self.folder.deleteDir(self.io, gaps.file_name) catch {};
             const fresh: gaps.Summary = .{ .unreadable_summaries = 1 };
             try fresh.write(self.gpa, self.folder, self.io);
             return fresh;

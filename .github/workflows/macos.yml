@@ -176,9 +176,12 @@ jobs:
           HOMEBREW_NO_AUTO_UPDATE: "1"
         run: brew install --quiet bash coreutils findutils
 
+      # A failing session fault grid row writes what it saw here (tests/e2e/sessions.test.ts, keepGridEvidence).
       - name: Run this shard of the macOS platform E2E files
         working-directory: tests/e2e
         shell: bash
+        env:
+          FX_E2E_ARTIFACT_DIR: ${{ runner.temp }}/fx-e2e-evidence
         run: |
           bun ci-shards.ts --shard-count 2 --shard-index "$SHARD_INDEX" \
             --only macos-platform-tests.json --weights macos-shard-weights.json > "$RUNNER_TEMP/fx-macos-shard.txt"
@@ -190,6 +193,18 @@ jobs:
           printf 'Running %s macOS platform E2E files:\n' "${#files[@]}"
           printf '  %s\n' "${files[@]}"
           ./ci-run-files.sh "${files[@]}"
+
+      # A file that fails and then passes on its retry leaves the job green, so this runs whatever the job's result.
+      # The folder holds files only when a row failed, and nothing is uploaded when it is empty. The name carries the
+      # attempt, because a rerun of the job cannot upload under a name the run already has.
+      - name: Keep what a failing E2E row saw
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fx-e2e-evidence-shard-${{ matrix.shard.index }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fx-e2e-evidence
+          retention-days: 7
+          if-no-files-found: ignore
 
       - name: Setup Node
         if: needs.detect.outputs.sdk_native == 'true' && matrix.shard.index == 0

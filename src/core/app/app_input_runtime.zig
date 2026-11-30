@@ -609,7 +609,10 @@ pub fn Runtime(comptime App: type) type {
                     }
                 },
                 .insert_newline => {
-                    if (commandSkillsMenuActive(app) or modelMenuActive(app) or sessionMenuActive(agent) or usageMenuActive(app) or app.input_runtime.effort_menu.active or mcpHostMenuActive(app)) return;
+                    if (activeNewlineGuardMenuName(app, agent)) |menu| {
+                        debug_trace.logf("input", "insert_newline ignored reason={s}_menu_active", .{menu});
+                        return;
+                    }
                     dismissActiveMenusThenRedraw(app, agent);
                     switch (try insertComposerSliceBounded(app, agent, "\n", max_input_len, false)) {
                         .inserted => app.shell.render_requests.request(.footer),
@@ -699,6 +702,14 @@ pub fn Runtime(comptime App: type) type {
             return terminalDecodeContext(app, agent, paste_active);
         }
 
+        fn ingressIgnored(ingress: input_action.TerminalInputIngress) bool {
+            const event = ingress.event orelse return false;
+            return switch (event) {
+                .action => |decoded| decoded.action == .ignore,
+                else => false,
+            };
+        }
+
         fn ingressCancelPending(ingress: input_action.TerminalInputIngress) bool {
             const event = ingress.event orelse return false;
             return switch (event) {
@@ -762,6 +773,10 @@ pub fn Runtime(comptime App: type) type {
             // a chord, so a byte such as 6 never reads as Ctrl+F here.
             if (ingress.chord) |chord| {
                 if (!ingressCancelPending(ingress) and try routeBoundChord(app, agents.screenAgentOf(app), chord)) return null;
+                // A named key that fx ignores, such as an unbound Alt chord or
+                // a bound one that does not run while a turn runs, is still a
+                // key the person pressed, so it ends every armed double press.
+                if (ingressIgnored(ingress)) endArmedPresses(app, "ignored_key");
             }
 
             var replay_byte = ingress.replay_byte_after_routing;
@@ -1030,9 +1045,13 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
             if (try routeUpgradeShortcut(app, agent, byte)) return;
-            if (try routePickerControlByte(app, agent, byte)) return;
+            // A byte the wait card lets through moves no picker and closes no
+            // menu behind it; `routeComposerShortcutAction` drops the edit.
+            const card_holds_keys = waitCardHoldsKeys(app, agent);
+            if (!card_holds_keys and try routePickerControlByte(app, agent, byte)) return;
 
-            if (isComposerEditingByte(byte, raw.composer_shortcut) and
+            if (!card_holds_keys and
+                isComposerEditingByte(byte, raw.composer_shortcut) and
                 !activeCatalogMenuOwnsByte(app, agent, byte) and
                 dismissActiveMenusForComposerEdit(app, agent))
             {
@@ -1083,7 +1102,15 @@ pub fn Runtime(comptime App: type) type {
                 return .done;
             }
 
-            if (try full_transcript_rt.routeAction(app, agents.screenAgentOf(app), resolved)) return .done;
+            if (try full_transcript_rt.routeAction(app, agents.screenAgentOf(app), resolved)) {
+                // A Kitty Ctrl+C arrives as its byte, which the transcript
+                // takes as its own key.
+                switch (resolved) {
+                    .remapped_byte => |byte| endArmedExitOnCtrlC(app, byte),
+                    else => {},
+                }
+                return .done;
+            }
 
             // Ctrl+X opens the agent list whatever the composer holds. It
             // works while a prompt is open: the prompt belongs to the agent
@@ -1291,7 +1318,24 @@ pub fn Runtime(comptime App: type) type {
                         runtime_profile.allows(App, .durable_sessions))
                     {
                         const screen_agent = agents.screenAgentOf(app);
-                        if (settingsMenuActive(app) or helpMenuActive(app) or skillsMenuActive(app) or modelMenuActive(app) or usageMenuActive(app) or mcpHostMenuActive(app)) return .done;
+                        const blocked_menu: ?[]const u8 = if (settingsMenuActive(app))
+                            "settings"
+                        else if (helpMenuActive(app))
+                            "help"
+                        else if (skillsMenuActive(app))
+                            "skills"
+                        else if (modelMenuActive(app))
+                            "model"
+                        else if (usageMenuActive(app))
+                            "usage"
+                        else if (mcpHostMenuActive(app))
+                            "mcp"
+                        else
+                            null;
+                        if (blocked_menu) |menu| {
+                            debug_trace.logf("input", "open_all_sessions ignored reason={s}_menu_active", .{menu});
+                            return .done;
+                        }
                         if (forkMenuActive(screen_agent)) {
                             debug_trace.logf("input", "open_all_sessions ignored reason=fork_menu_active", .{});
                             return .done;
@@ -1607,10 +1651,13 @@ pub fn Runtime(comptime App: type) type {
                         app.shell.render_requests.request(.footer);
                     } else if (try cycleUsageMenuPeriod(app, 1)) {
                         app.shell.render_requests.request(.footer);
-                    } else if (app.input_runtime.effort_menu.active or mcpHostMenuActive(app)) {
+                    } else if (app.input_runtime.effort_menu.active) {
                         // The open `/effort` and `/mcp` menus own Tab, as the
                         // `/model` menu does. They have no tabs, and their
                         // queries are never commands to complete.
+                        debug_trace.logf("input", "tab ignored reason=effort_menu_active", .{});
+                    } else if (mcpHostMenuActive(app)) {
+                        debug_trace.logf("input", "tab ignored reason=mcp_menu_active", .{});
                     } else if (picker_state.isBareModelCommandAtCursor(&app.input_runtime.edit_state)) {
                         try completion_rt.openCurrentModelPicker(app);
                     } else if (picker_state.isBareEffortCommandAtCursor(&app.input_runtime.edit_state)) {
@@ -1834,7 +1881,7 @@ pub fn Runtime(comptime App: type) type {
         /// screen instead of arming or starting the exit; its filter lives in
         /// the composer, so that goes too, as when Esc closes the list.
         fn exitMcpHostMenuIfActive(app: *App) bool {
-            if (comptime !@hasDecl(App, "mcpHostMenuKey")) return false;
+            if (comptime !@hasField(App, "mcp") or !@hasDecl(@TypeOf(app.mcp), "closeHostMenu")) return false;
             if (!mcpHostMenuActive(app)) return false;
             app.mcp.closeHostMenu();
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
@@ -2200,7 +2247,11 @@ pub fn Runtime(comptime App: type) type {
                     } else {
                         _ = try pressAgentsMenuClose(app, .backspace);
                     },
-                    3, 24 => _ = try backAgentsMenu(app),
+                    3 => {
+                        endArmedExitOnCtrlC(app, raw.byte);
+                        _ = try backAgentsMenu(app);
+                    },
+                    24 => _ = try backAgentsMenu(app),
                     ' '...'~' => return false,
                     10 => _ = try completion_rt.routeAgentsMenuMove(app, agent, 1),
                     11 => _ = try completion_rt.routeAgentsMenuMove(app, agent, -1),
@@ -2392,6 +2443,18 @@ pub fn Runtime(comptime App: type) type {
         fn mcpHostMenuActive(app: *App) bool {
             if (comptime !@hasField(App, "mcp") or !@hasDecl(@TypeOf(app.mcp), "hostMenuActive")) return false;
             return app.mcp.hostMenuActive();
+        }
+
+        fn activeNewlineGuardMenuName(app: *App, agent: *AppAgent) ?[]const u8 {
+            if (commandSkillsMenuActive(app)) return "skills";
+            if (modelMenuActive(app)) return "model";
+            if (sessionMenuActive(agent)) return "session";
+            if (usageMenuActive(app)) return "usage";
+            if (app.input_runtime.effort_menu.active) return "effort";
+            if (mcpHostMenuActive(app)) return "mcp";
+            if (helpMenuActive(app)) return "help";
+            if (settingsMenuActive(app)) return "settings";
+            return null;
         }
 
         fn cancelMcpHostMenu(app: *App) !bool {
@@ -2593,9 +2656,7 @@ pub fn Runtime(comptime App: type) type {
             // double press: the Ctrl+C exit, or the next Ctrl+C after the
             // menu it opens would quit fx, and both double-Esc gestures, or
             // the next Esc would clear the draft or stop the turn.
-            disarmCtrlCExit(app, "bound_chord");
-            _ = disarmEscapeClear(app);
-            _ = disarmEscapeInterrupt(app, "bound_chord");
+            endArmedPresses(app, "bound_chord");
             switch (entry.action) {
                 .select_model => |*preset| try personal_shortcut_rt.applyPreset(app, agent, preset),
                 .command => |*command| try runBoundCommand(app, agent, command.text()),
@@ -3280,7 +3341,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn syncMcpHostMenu(app: *App) void {
-            if (comptime !@hasDecl(App, "mcpHostMenuKey")) return;
+            if (comptime !@hasField(App, "mcp") or !@hasDecl(@TypeOf(app.mcp), "hostMenuFilterChanged")) return;
             app.mcp.hostMenuFilterChanged(app.input_runtime.edit_state.input.items);
         }
 
@@ -3462,6 +3523,14 @@ pub fn Runtime(comptime App: type) type {
         /// again instead of quitting fx.
         fn endArmedExitOnCtrlC(app: *App, byte: u8) void {
             if (byte == 3) disarmCtrlCExit(app, "modal_ctrl_c");
+        }
+
+        /// Ends the armed Ctrl+C exit and both double-Esc gestures, as a key
+        /// the person pressed does.
+        fn endArmedPresses(app: *App, reason: []const u8) void {
+            disarmCtrlCExit(app, reason);
+            if (disarmEscapeClear(app)) app.shell.render_requests.request(.footer);
+            _ = disarmEscapeInterrupt(app, reason);
         }
 
         fn disarmEscapeClear(app: *App) bool {
@@ -3818,6 +3887,10 @@ const FakeApprovalPacer = struct {
     pub fn clear(self: *FakeApprovalPacer, alloc: std.mem.Allocator) void {
         _ = alloc;
         self.cleared = true;
+    }
+
+    pub fn takeDeferredSaveFailure(_: *FakeApprovalPacer) ?anyerror {
+        return null;
     }
 };
 
@@ -4229,6 +4302,10 @@ const RoutingWorker = struct {
 
 const RoutingPacer = struct {
     pub fn clear(_: *RoutingPacer, _: std.mem.Allocator) void {}
+
+    pub fn takeDeferredSaveFailure(_: *RoutingPacer) ?anyerror {
+        return null;
+    }
 };
 
 fn routingFullTranscriptStyles() transcript_runtime.Styles {
@@ -4286,6 +4363,7 @@ const RoutingFakeApp = struct {
         total_input_tokens: u64 = 0,
         approval_prompt: approval_prompt.ApprovalPrompt = .{},
         question_prompt: question_prompt.QuestionPrompt = .{},
+        wait_card_prompt: wait_card.WaitCardPrompt = .{},
         session_persistence: app_session_runtime.Persistence = .{},
         worker: RoutingWorker = .{},
         stream: types.StreamState = .{},
@@ -9310,6 +9388,30 @@ test "FXC-2079 T2: insert_newline under /mcp menu stays a no-op like other catal
     try std.testing.expect(app.mcp.hostMenuActive());
 }
 
+test "FXC-2121: insert_newline under /help and /settings menus leaves filter text unchanged" {
+    const alloc = std.testing.allocator;
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.input_runtime.help_menu.active = true;
+
+        try feedRoutingBytes(&app, "abc");
+        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .insert_newline, .insert_newline, null, null, false, 4096);
+        try std.testing.expectEqualStrings("abc", app.input_runtime.edit_state.input.items);
+        try std.testing.expect(app.input_runtime.help_menu.active);
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.input_runtime.settings_menu.active = true;
+
+        try feedRoutingBytes(&app, "abc");
+        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .insert_newline, .insert_newline, null, null, false, 4096);
+        try std.testing.expectEqualStrings("abc", app.input_runtime.edit_state.input.items);
+        try std.testing.expect(app.input_runtime.settings_menu.active);
+    }
+}
+
 test "FXC-2079 T3: open_all_sessions under /mcp menu stays a no-op like other catalog menus" {
     const alloc = std.testing.allocator;
     {
@@ -9485,6 +9587,84 @@ test "Ctrl+C that a question or approval prompt takes ends an exit armed before 
 
         try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 200);
         try std.testing.expect(!app.should_exit);
+    }
+}
+
+const ArmedExitSurface = enum { sign_in_code, transcript_raw, transcript_kitty };
+
+/// Opens `surface`, arms the Ctrl+C exit as if the hint showed when the surface
+/// opened, and sends Ctrl+C. The surface takes the key, so the exit must end.
+fn expectSurfaceCtrlCEndsArmedExit(surface: ArmedExitSurface) !void {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var sink = try tmp.dir.createFile(std.testing.io, "armed-exit-surface.out", .{ .read = true });
+    defer sink.close(io_mod.getIo());
+
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.shell.stdout_file = sink;
+
+    switch (surface) {
+        .sign_in_code => {
+            try enterPendingDecodedTestSignIn(&app, alloc);
+            try std.testing.expect(app.auth.toggleSignInCodeEntry());
+        },
+        .transcript_raw, .transcript_kitty => activateFullTranscriptForRoutingTest(&app),
+    }
+    armCtrlCExitForTest(&app.input_runtime, io_mod.milliTimestamp());
+
+    switch (surface) {
+        .transcript_kitty => try feedRoutingBytes(&app, "\x1b[99;5u"),
+        else => try feedRoutingBytes(&app, "\x03"),
+    }
+    try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
+    try std.testing.expect(!app.should_exit);
+}
+
+test "Ctrl+C that cancels sign-in code entry ends an armed exit" {
+    try expectSurfaceCtrlCEndsArmedExit(.sign_in_code);
+}
+
+test "Ctrl+C that the full transcript takes ends an armed exit" {
+    try expectSurfaceCtrlCEndsArmedExit(.transcript_raw);
+}
+
+test "a Kitty Ctrl+C that the full transcript takes ends an armed exit" {
+    try expectSurfaceCtrlCEndsArmedExit(.transcript_kitty);
+}
+
+test "an Alt chord that fx ignores ends an armed double-Esc clear or interrupt" {
+    const alloc = std.testing.allocator;
+    // Alt+J names a key but has no meaning in the composer.
+    const alt_j = "\x1b[106;3u";
+    const esc = "\x1b[27u";
+
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try app.input_runtime.edit_state.input.appendSlice(alloc, "draft");
+
+        try feedRoutingBytes(&app, esc);
+        try std.testing.expect(app.input_runtime.gestures.escapeClearArmed());
+        try feedRoutingBytes(&app, alt_j);
+        try std.testing.expect(!app.input_runtime.gestures.escapeClearArmed());
+        try feedRoutingBytes(&app, esc);
+        try std.testing.expectEqualStrings("draft", app.input_runtime.edit_state.input.items);
+    }
+
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.agent().stream.active = true;
+
+        try feedRoutingBytes(&app, esc);
+        try std.testing.expect(app.input_runtime.gestures.escapeInterruptArmed());
+        try feedRoutingBytes(&app, alt_j);
+        try std.testing.expect(!app.input_runtime.gestures.escapeInterruptArmed());
+        try feedRoutingBytes(&app, esc);
+        try std.testing.expect(!app.agent().worker.cancel_requested);
+        try std.testing.expect(app.agent().stream.active);
     }
 }
 
@@ -11407,6 +11587,46 @@ test "app_input_runtime modal-only controls do not reach the composer" {
             try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
         }
     }
+}
+
+test "app_input_runtime keys behind a wait card move no hidden picker, close no menu, and edit no draft" {
+    const alloc = std.testing.allocator;
+    // Ctrl+K and Ctrl+J, raw and in the Kitty protocol, then Ctrl+U and Ctrl+W.
+    const cases = [_][]const u8{ "\x0b", "\x0a", "\x1b[107;5u", "\x1b[106;5u", "\x15", "\x17" };
+    for (cases) |bytes| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try openRoutingAuthPicker(&app);
+        try app.input_runtime.textReplacementState().replace(alloc, "ab");
+        app.input_runtime.edit_state.cursor = 1;
+        app.agent().wait_card_prompt.active = true;
+
+        try feedRoutingBytes(&app, bytes);
+
+        try std.testing.expectEqualStrings("ab", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 1), app.auth.pickerView().selectedIndex());
+        try std.testing.expect(app.auth.pickerView().active);
+        try std.testing.expect(app.agent().wait_card_prompt.isActive());
+    }
+}
+
+test "app_input_runtime a paste behind a wait card is dropped, and a sign-in code still pastes" {
+    const alloc = std.testing.allocator;
+    const paste_rt = input_paste_runtime.PasteEditRuntime(RoutingFakeApp);
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.agent().wait_card_prompt.active = true;
+    try std.testing.expectEqual(paste_framing.Owner.decision_prompt, paste_rt.pasteCaptureTarget(&app, (&app).agent(), RoutingFakeApp.input_byte_limit).owner);
+
+    // A subagent's card can be lent while the sign-in code entry is open: the
+    // code entry keeps the paste.
+    try enterPendingDecodedTestSignIn(&app, alloc);
+    try std.testing.expect(app.auth.toggleSignInCodeEntry());
+    try std.testing.expect(app.auth.signInCodeEntryActive());
+    const target = paste_rt.pasteCaptureTarget(&app, (&app).agent(), RoutingFakeApp.input_byte_limit);
+    try std.testing.expectEqual(paste_framing.Owner.auth_code, target.owner);
+    try paste_rt.pasteDecodedText(&app, (&app).agent(), target, "secret-auth-code", RoutingFakeApp.input_byte_limit);
+    try std.testing.expectEqualStrings("secret-auth-code", app.auth.sign_in_code_input.items);
 }
 
 const RoutingDraftKind = enum {
@@ -15513,38 +15733,52 @@ test "app_input_runtime submit resolves slash completion through core command sp
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
 }
 
-test "app_input_runtime submit holds a prompt while the upgrade restart waits, and names Ctrl+G only while it cancels" {
+test "app_input_runtime submit sends a prompt at once while the upgrade restart waits, and puts the restart off until idle" {
+    const alloc = std.testing.allocator;
+    var app = FakeSubmitApp{ .alloc = alloc };
+    defer app.deinit();
+    try app.input_runtime.edit_state.input.appendSlice(alloc, "send me now");
+    app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
+
+    app.upgrader.restart = .waiting;
+    try Runtime(FakeSubmitApp).submit(&app, 100);
+    const sent = app.last_prompt orelse app.agent().submission.pending.?.draft.prompt;
+    try std.testing.expectEqualStrings("send me now", sent);
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.input.items.len);
+    try std.testing.expectEqual(auto_upgrade.RestartWait.when_idle, app.upgrader.restart);
+    try std.testing.expectEqual(@as(usize, 0), app.notice_count);
+}
+
+test "app_input_runtime submit leaves a waiting upgrade restart alone when Enter sends nothing" {
+    const alloc = std.testing.allocator;
+    var app = FakeSubmitApp{ .alloc = alloc };
+    defer app.deinit();
+    try app.input_runtime.edit_state.input.appendSlice(alloc, "  ");
+    app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
+
+    app.upgrader.restart = .waiting;
+    try Runtime(FakeSubmitApp).submit(&app, 100);
+    try std.testing.expectEqual(auto_upgrade.RestartWait.waiting, app.upgrader.restart);
+    try std.testing.expect(app.last_prompt == null);
+    try std.testing.expect(app.agent().submission.pending == null);
+}
+
+test "app_input_runtime submit keeps a prompt in the composer only once the held turns were let go for the restart" {
     const alloc = std.testing.allocator;
     var app = FakeSubmitApp{ .alloc = alloc };
     defer app.deinit();
     try app.input_runtime.edit_state.input.appendSlice(alloc, "after the restart");
     app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
 
-    app.upgrader.restart = .waiting;
-    try Runtime(FakeSubmitApp).submit(&app, 100);
-    try std.testing.expect(app.last_prompt == null);
-    try std.testing.expect(app.agent().submission.pending == null);
-    try std.testing.expectEqualStrings("after the restart", app.input_runtime.edit_state.input.items);
-    try std.testing.expectEqualStrings("update", app.notice_topic.items);
-    try std.testing.expectEqual(types.NoticeTone.neutral, app.notice_tone);
-    try std.testing.expectEqualStrings(
-        "fx restarts for the update once the running turns stop and the prompt is empty; send this after the restart, or press Ctrl+G to cancel it",
-        app.notice_body.items,
-    );
-
-    // Once the held turns are let go, Ctrl+G no longer cancels the restart.
     app.upgrader.restart = .releasing;
     try Runtime(FakeSubmitApp).submit(&app, 100);
     try std.testing.expect(app.last_prompt == null);
     try std.testing.expect(app.agent().submission.pending == null);
     try std.testing.expectEqualStrings("after the restart", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("fx restarts for the update once the prompt is empty; clear it, or send it after the restart", app.notice_body.items);
+    try std.testing.expectEqual(auto_upgrade.RestartWait.releasing, app.upgrader.restart);
     try std.testing.expectEqualStrings("update", app.notice_topic.items);
     try std.testing.expectEqual(types.NoticeTone.neutral, app.notice_tone);
-    try std.testing.expectEqualStrings(
-        "fx restarts for the update once the running turns stop and the prompt is empty; send this after the restart",
-        app.notice_body.items,
-    );
-    try std.testing.expectEqual(@as(usize, 2), app.notice_count);
 }
 
 test "app_input_runtime idle submit commits its frame before credential preflight" {

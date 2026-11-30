@@ -11,10 +11,20 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
 pub const manifest = @import("manifest.zig");
+pub const mcp_config = @import("mcp_config.zig");
+pub const mod_pins = @import("mod_pins.zig");
+pub const pins = @import("pins.zig");
 pub const source = @import("source.zig");
 pub const store = @import("store.zig");
 
 pub const Manifest = manifest.Manifest;
+pub const ModPins = mod_pins.ModPins;
+pub const ModRoot = mod_pins.ModRoot;
+pub const ModRoots = mod_pins.ModRoots;
+pub const RootKind = mod_pins.RootKind;
+pub const Pin = pins.Pin;
+pub const PinResult = pins.PinResult;
+pub const PinOps = pins.Ops;
 pub const Step = store.Step;
 pub const Outcome = store.Outcome;
 pub const Invalid = store.Invalid;
@@ -35,6 +45,47 @@ pub fn realOps() Ops {
         .lock_deadline_ms = default_lock_deadline_ms,
         .acquire_lock = acquireRealModLock,
     };
+}
+
+pub fn realPinOps() PinOps {
+    return .{
+        .io = io_mod.getIo(),
+        .lock_deadline_ms = default_lock_deadline_ms,
+        .prepare_pins_dir = prepareRealPinsDir,
+    };
+}
+
+pub fn realModPinsOps() ModPins.Ops {
+    return .{
+        .store_ops = realOps(),
+        .pin_ops = realPinOps(),
+    };
+}
+
+pub fn loadModPins(alloc: std.mem.Allocator, root_path: []const u8) !ModPins {
+    return ModPins.load(alloc, root_path, realModPinsOps());
+}
+
+pub fn withPinnedMods(
+    alloc: std.mem.Allocator,
+    root_path: []const u8,
+    ctx: anytype,
+    comptime R: type,
+    comptime body: fn (@TypeOf(ctx), *const ModPins) anyerror!R,
+) !R {
+    return mod_pins.withPinnedMods(alloc, root_path, realModPinsOps(), ctx, R, body);
+}
+
+pub fn pin(alloc: std.mem.Allocator, root_path: []const u8, name: []const u8) !PinResult {
+    return pins.pin(alloc, root_path, name, realPinOps());
+}
+
+pub fn reloadPin(alloc: std.mem.Allocator, root_path: []const u8, name: []const u8, old_pin: *?Pin) !PinResult {
+    return pins.reload(alloc, root_path, name, old_pin, realPinOps());
+}
+
+pub fn collect(root_path: []const u8, name: []const u8) !Outcome {
+    return store.collect(realStore(root_path), name);
 }
 
 pub fn realStore(root_path: []const u8) Store {
@@ -112,6 +163,52 @@ pub const RefreshResult = union(enum) {
     refused: store.Outcome,
 };
 
+pub const PreparedUpdate = struct {
+    name: []const u8,
+    is_git: bool,
+    old_commit: ?[]const u8 = null,
+    new_commit: ?[]const u8 = null,
+    files_changed: bool = true,
+    old_providers: ?configured_provider.Registry = null,
+    /// The servers of the installed version and of the new one, parsed under the
+    /// folders they run from, so an update can tell what it adds or changes.
+    old_mcp: std.ArrayList(mcp_config.McpServerConfig) = .empty,
+    new_mcp: std.ArrayList(mcp_config.McpServerConfig) = .empty,
+    install: PreparedInstall,
+
+    pub fn discard(self: *PreparedUpdate, alloc: std.mem.Allocator) void {
+        if (self.old_providers) |*reg| reg.deinit(alloc);
+        mcp_config.deinitConfigs(alloc, &self.old_mcp);
+        mcp_config.deinitConfigs(alloc, &self.new_mcp);
+        self.install.discard(alloc);
+        self.* = undefined;
+    }
+};
+
+pub const PrepareUpdateResult = union(enum) {
+    prepared: PreparedUpdate,
+    not_installed,
+    bad_mod,
+    no_record,
+    bad_record,
+    pinned: []const u8,
+    up_to_date: []const u8,
+    source_missing: []const u8,
+    fetch_failed: source.Failed,
+    no_manifest,
+    not_regular_manifest,
+    bad_manifest: manifest.DecodeError,
+    bad_providers: struct {
+        path: []const u8,
+        err: anyerror,
+    },
+    bad_mcp: struct {
+        server: []const u8,
+        reason: []const u8,
+    },
+    refused: store.Outcome,
+};
+
 pub const PreparedInstall = struct {
     manifest: manifest.Manifest,
     providers: ?configured_provider.Registry = null,
@@ -142,6 +239,10 @@ pub const PrepareResult = union(enum) {
     bad_providers: struct {
         path: []const u8,
         err: anyerror,
+    },
+    bad_mcp: struct {
+        server: []const u8,
+        reason: []const u8,
     },
 };
 
@@ -209,6 +310,198 @@ pub fn install(
         .bad_providers => |bad| .{ .refused = .{ .invalid = switch (bad.err) {
             else => .bad_manifest,
         } } },
+        .bad_mcp => .{ .refused = .{ .invalid = .bad_manifest } },
+    };
+}
+
+/// Prepares an update for installed mod `name` without modifying the store:
+/// reads the currently installed providers (under a short pin when enabled),
+/// fetches the new version, decodes `mod.json`, and parses any new providers.
+/// On `.prepared`, caller must call `prepared.discard(alloc)` afterward.
+pub fn prepareUpdate(
+    alloc: std.mem.Allocator,
+    root_path: []const u8,
+    name: []const u8,
+    cancel: ?*const std.atomic.Value(bool),
+) !PrepareUpdateResult {
+    var loaded = try store.load(alloc, realStore(root_path), name);
+    defer loaded.deinit(alloc);
+    const old_mod = switch (loaded) {
+        .none => return .not_installed,
+        .bad => return .bad_mod,
+        .mod => |m| m,
+    };
+    const old_on = old_mod.on;
+    const old_path_copy = try alloc.dupe(u8, old_mod.path);
+    defer alloc.free(old_path_copy);
+
+    const maybe_bytes = store.readRecord(alloc, realStore(root_path), name) catch |err| switch (err) {
+        error.RecordTooLarge => return .bad_record,
+        else => return err,
+    };
+    const bytes = maybe_bytes orelse return .no_record;
+    const record = source.decodeRecord(alloc, bytes) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.BadRecord => return .bad_record,
+    };
+    if (record.pinned) return .{ .pinned = record.ref orelse "" };
+
+    var is_git = false;
+    var prep_res: PrepareResult = undefined;
+    switch (source.parse(record.source)) {
+        .git => |git| {
+            is_git = true;
+            const scratch = try std.Io.Dir.path.join(alloc, &.{ root_path, scratch_dir_name });
+            defer alloc.free(scratch);
+            const fetched = switch (try source.fetch(alloc, gitOps(), git, scratch, cancel)) {
+                .ok => |ok| ok,
+                .failed => |failed| return .{ .fetch_failed = failed },
+            };
+            if (record.commit) |old_commit| {
+                if (std.mem.eql(u8, old_commit, fetched.commit)) {
+                    source.discard(io_mod.getIo(), fetched.temp);
+                    return .{ .up_to_date = fetched.commit };
+                }
+            }
+            prep_res = try prepareFrom(alloc, root_path, fetched.dir, git.url, fetched.commit, fetched.record, fetched.temp);
+        },
+        .local => |path| {
+            const folder = (try resolveFolder(alloc, io_mod.getIo(), path)) orelse return .{ .source_missing = path };
+            defer alloc.free(folder);
+            const new_record = try source.folderRecord(alloc, folder);
+            defer alloc.free(new_record);
+            prep_res = try prepareFrom(alloc, root_path, folder, folder, null, new_record, null);
+        },
+        .invalid => return .bad_record,
+    }
+
+    switch (prep_res) {
+        .prepared => |p| {
+            var p_mut = p;
+            if (!std.mem.eql(u8, p.manifest.name, name)) {
+                p_mut.discard(alloc);
+                return .{ .refused = .{ .invalid = .name_mismatch } };
+            }
+            const owned = p.arena.allocator();
+            const old_commit_copy = if (record.commit) |c| try owned.dupe(u8, c) else null;
+            const old_state = readInstalledState(alloc, root_path, name, old_on, old_path_copy);
+            var old_mcp = old_state.mcp;
+            errdefer mcp_config.deinitConfigs(alloc, &old_mcp);
+            var new_mcp = (try parseServers(alloc, p.manifest.mcp, name, p.dir)) orelse {
+                mcp_config.deinitConfigs(alloc, &old_mcp);
+                p_mut.discard(alloc);
+                return .{ .refused = .{ .invalid = .bad_manifest } };
+            };
+            errdefer mcp_config.deinitConfigs(alloc, &new_mcp);
+            const new_digest = store.treeDigest(alloc, io_mod.getIo(), p.dir);
+            const files_changed = if (old_state.digest != null and new_digest != null)
+                !std.mem.eql(u8, &old_state.digest.?, &new_digest.?)
+            else
+                true;
+            return .{ .prepared = .{
+                .name = try owned.dupe(u8, name),
+                .is_git = is_git,
+                .old_commit = old_commit_copy,
+                .new_commit = p.commit,
+                .files_changed = files_changed,
+                .old_providers = old_state.providers,
+                .old_mcp = old_mcp,
+                .new_mcp = new_mcp,
+                .install = p,
+            } };
+        },
+        .not_a_folder => |path| return .{ .source_missing = path },
+        .source_invalid => return .bad_record,
+        .fetch_failed => |failed| return .{ .fetch_failed = failed },
+        .no_manifest => return .no_manifest,
+        .not_regular_manifest => return .not_regular_manifest,
+        .bad_manifest => |err| return .{ .bad_manifest = err },
+        .bad_providers => |bad| return .{ .bad_providers = .{ .path = bad.path, .err = bad.err } },
+        .bad_mcp => |bad| return .{ .bad_mcp = .{ .server = bad.server, .reason = bad.reason } },
+    }
+}
+
+const InstalledState = struct {
+    providers: ?configured_provider.Registry = null,
+    digest: ?[std.crypto.hash.sha2.Sha256.digest_length]u8 = null,
+    mcp: std.ArrayList(mcp_config.McpServerConfig) = .empty,
+};
+
+const ServerList = std.ArrayList(mcp_config.McpServerConfig);
+
+/// The servers of a mod's `mcp` map under `dir`. Null when the map is invalid,
+/// which `prepareFrom` already refuses for the same folder.
+fn parseServers(alloc: std.mem.Allocator, raw: ?std.json.Value, name: []const u8, dir: []const u8) !?ServerList {
+    const value = raw orelse return ServerList.empty;
+    return switch (try mcp_config.parse(alloc, value, .{ .name = name, .dir = dir })) {
+        .ok => |configs| configs,
+        .invalid => |bad| {
+            var failure = bad;
+            failure.deinit(alloc);
+            return null;
+        },
+    };
+}
+
+fn readInstalledState(
+    alloc: std.mem.Allocator,
+    root_path: []const u8,
+    name: []const u8,
+    old_on: bool,
+    old_link_path: []const u8,
+) InstalledState {
+    var scratch_state = std.heap.ArenaAllocator.init(alloc);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+
+    var pinned_opt: ?Pin = null;
+    defer if (pinned_opt) |*p| p.release(alloc, io_mod.getIo());
+
+    const read_dir: []const u8 = if (old_on) blk: {
+        switch (pin(alloc, root_path, name) catch return .{}) {
+            .pinned => |p| {
+                pinned_opt = p;
+                break :blk p.path;
+            },
+            .not_installed, .bad_link, .busy => return .{},
+        }
+    } else old_link_path;
+
+    const digest = store.treeDigest(alloc, io_mod.getIo(), read_dir);
+    const decoded = switch (readManifest(scratch, io_mod.getIo(), read_dir) catch return .{ .digest = digest }) {
+        .ok => |m| m,
+        .missing, .not_regular_file, .bad => return .{ .digest = digest },
+    };
+    // A server map that cannot be read leaves no old servers, so every new server asks again.
+    var state: InstalledState = .{
+        .digest = digest,
+        .mcp = (parseServers(alloc, decoded.mcp, name, read_dir) catch null) orelse ServerList.empty,
+    };
+    const providers_val = decoded.providers orelse return state;
+    const canonical_link = std.Io.Dir.path.join(scratch, &.{ root_path, name }) catch return state;
+    var at: configured_provider.FailurePath = .{};
+    state.providers = configured_provider.Registry.parse_located_for_mod(
+        alloc,
+        providers_val,
+        &at,
+        .{ .name = name, .dir = canonical_link },
+    ) catch null;
+    return state;
+}
+
+/// Commits a prepared update into the store under its lock.
+pub fn commitUpdate(
+    alloc: std.mem.Allocator,
+    root_path: []const u8,
+    prepared: *const PreparedUpdate,
+) !RefreshResult {
+    const outcome = try store.update(alloc, realStore(root_path), prepared.name, prepared.install.dir, prepared.install.record);
+    return switch (outcome) {
+        .ok => if (prepared.is_git)
+            .{ .updated = .{ .old_commit = prepared.old_commit, .new_commit = prepared.new_commit orelse "" } }
+        else
+            .folder_copied,
+        else => .{ .refused = outcome },
     };
 }
 
@@ -221,28 +514,26 @@ pub fn refresh(
     name: []const u8,
     cancel: ?*const std.atomic.Value(bool),
 ) !RefreshResult {
-    var loaded = try store.load(alloc, realStore(root_path), name);
-    defer loaded.deinit(alloc);
-    switch (loaded) {
-        .none => return .not_installed,
-        .bad => return .bad_mod,
-        .mod => {},
-    }
-
-    const maybe_bytes = store.readRecord(alloc, realStore(root_path), name) catch |err| switch (err) {
-        error.RecordTooLarge => return .bad_record,
-        else => return err,
-    };
-    const bytes = maybe_bytes orelse return .no_record;
-    const record = source.decodeRecord(alloc, bytes) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.BadRecord => return .bad_record,
-    };
-    if (record.pinned) return .{ .pinned = record.ref orelse "" };
-    return switch (source.parse(record.source)) {
-        .git => |git| refreshGit(alloc, root_path, name, record, git, cancel),
-        .local => |path| refreshFolder(alloc, root_path, name, path),
-        .invalid => .bad_record,
+    return switch (try prepareUpdate(alloc, root_path, name, cancel)) {
+        .prepared => |prep_const| blk: {
+            var prep = prep_const;
+            defer prep.discard(alloc);
+            break :blk commitUpdate(alloc, root_path, &prep);
+        },
+        .not_installed => .not_installed,
+        .bad_mod => .bad_mod,
+        .no_record => .no_record,
+        .bad_record => .bad_record,
+        .pinned => |ref| .{ .pinned = ref },
+        .up_to_date => |commit| .{ .up_to_date = commit },
+        .source_missing => |path| .{ .source_missing = path },
+        .fetch_failed => |failed| .{ .fetch_failed = failed },
+        .no_manifest => .{ .refused = .{ .invalid = .no_manifest } },
+        .not_regular_manifest => .{ .refused = .{ .invalid = .special_file } },
+        .bad_manifest => .{ .refused = .{ .invalid = .bad_manifest } },
+        .bad_providers => .{ .refused = .{ .invalid = .bad_manifest } },
+        .bad_mcp => .{ .refused = .{ .invalid = .bad_manifest } },
+        .refused => |outcome| .{ .refused = outcome },
     };
 }
 
@@ -338,8 +629,8 @@ fn prepareFrom(
 
     var providers_reg: ?configured_provider.Registry = null;
     errdefer if (providers_reg) |*reg| reg.deinit(alloc);
+    const link_path = try std.Io.Dir.path.join(owned, &.{ root_path, decoded.name });
     if (decoded.providers) |providers_val| {
-        const link_path = try std.Io.Dir.path.join(owned, &.{ root_path, decoded.name });
         var at: configured_provider.FailurePath = .{};
         providers_reg = configured_provider.Registry.parse_located_for_mod(
             alloc,
@@ -358,6 +649,25 @@ fn prepareFrom(
         };
     }
 
+    if (decoded.mcp) |mcp_val| {
+        switch (try mcp_config.parse(alloc, mcp_val, .{ .name = decoded.name, .dir = link_path })) {
+            .ok => |configs| {
+                var mut = configs;
+                mcp_config.deinitConfigs(alloc, &mut);
+            },
+            .invalid => |bad| {
+                if (temp_to_discard) |temp| source.discard(io_mod.getIo(), temp);
+                if (providers_reg) |*reg| {
+                    reg.deinit(alloc);
+                    providers_reg = null;
+                }
+                arena.deinit();
+                alloc.destroy(arena);
+                return .{ .bad_mcp = .{ .server = bad.server, .reason = bad.reason } };
+            },
+        }
+    }
+
     return .{ .prepared = .{
         .manifest = decoded,
         .providers = providers_reg,
@@ -368,39 +678,6 @@ fn prepareFrom(
         .temp_to_discard = if (temp_to_discard) |t| try owned.dupe(u8, t) else null,
         .arena = arena,
     } };
-}
-
-fn refreshGit(
-    alloc: std.mem.Allocator,
-    root_path: []const u8,
-    name: []const u8,
-    old: source.Record,
-    git: source.Git,
-    cancel: ?*const std.atomic.Value(bool),
-) !RefreshResult {
-    const scratch = try std.Io.Dir.path.join(alloc, &.{ root_path, scratch_dir_name });
-    const fetched = switch (try source.fetch(alloc, gitOps(), git, scratch, cancel)) {
-        .ok => |ok| ok,
-        .failed => |failed| return .{ .fetch_failed = failed },
-    };
-    defer source.discard(io_mod.getIo(), fetched.temp);
-    if (old.commit) |old_commit| {
-        if (std.mem.eql(u8, old_commit, fetched.commit)) return .{ .up_to_date = fetched.commit };
-    }
-    const outcome = try store.update(alloc, realStore(root_path), name, fetched.dir, fetched.record);
-    return switch (outcome) {
-        .ok => .{ .updated = .{ .old_commit = old.commit, .new_commit = fetched.commit } },
-        else => .{ .refused = outcome },
-    };
-}
-
-fn refreshFolder(alloc: std.mem.Allocator, root_path: []const u8, name: []const u8, path: []const u8) !RefreshResult {
-    const folder = (try resolveFolder(alloc, io_mod.getIo(), path)) orelse return .{ .source_missing = path };
-    const record = try source.folderRecord(alloc, folder);
-    return switch (try store.update(alloc, realStore(root_path), name, folder, record)) {
-        .ok => .folder_copied,
-        else => |outcome| .{ .refused = outcome },
-    };
 }
 
 /// The real path of `path` when it is a folder, null when it is not one.
@@ -442,6 +719,41 @@ fn gitOps() source.Ops {
         .run = runGit,
         .fill_token = store.defaultFillToken,
     };
+}
+
+pub const ModMcpClash = mcp_config.ModMcpClash;
+pub const LoadedModServers = mcp_config.LoadedModServers;
+
+pub fn loadModMcpServersFromPins(
+    alloc: std.mem.Allocator,
+    pinned: *const ModPins,
+    profile_configs: []const mcp_config.McpServerConfig,
+) !LoadedModServers {
+    return mcp_config.loadFromPinned(alloc, io_mod.getIo(), pinned, profile_configs);
+}
+
+pub fn findModMcpClashes(
+    alloc: std.mem.Allocator,
+    mods_dir: []const u8,
+    profile_configs: []const mcp_config.McpServerConfig,
+) ![]ModMcpClash {
+    const Ctx = struct {
+        alloc: std.mem.Allocator,
+        profile_configs: []const mcp_config.McpServerConfig,
+    };
+    const Body = struct {
+        fn run(ctx: Ctx, pinned: *const ModPins) anyerror![]ModMcpClash {
+            var loaded = try mcp_config.loadFromPinned(ctx.alloc, io_mod.getIo(), pinned, ctx.profile_configs);
+            const clashes = loaded.clashes;
+            loaded.clashes = &.{};
+            loaded.deinit(ctx.alloc);
+            return clashes;
+        }
+    };
+    return withPinnedMods(alloc, mods_dir, Ctx{
+        .alloc = alloc,
+        .profile_configs = profile_configs,
+    }, []ModMcpClash, Body.run);
 }
 
 pub const ModProviderEntry = struct {
@@ -688,6 +1000,13 @@ fn acquireRealModLock(
 fn releaseRealModLock(self: *store.Lock, _: std.Io) void {
     var lock: io_mod.TimedAdvisoryLock = .{ .file = self.file };
     lock.release();
+}
+
+fn prepareRealPinsDir(_: ?*anyopaque, _: std.Io, root_dir: std.Io.Dir) anyerror!std.Io.Dir {
+    var lock_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(root_dir, locks_dir_name);
+    defer lock_dir.close();
+    const pins_dir = try io_mod.openOrCreateVerifiedPrivateDir(&lock_dir, pins.pins_dir_name);
+    return pins_dir.dir;
 }
 
 fn gitRun(alloc: std.mem.Allocator, argv: []const []const u8) ![]u8 {
@@ -1012,14 +1331,47 @@ test "mods front door runs real store lifecycle and enforces verified private lo
     try std.testing.expectEqual(@as(u32, 0o700), locks_stat.permissions.toMode() & 0o777);
 
     // Contention while lock file is held returns `.busy` at deadline.
-    var lock_file = try locks_dir.openFile(io_mod.getIo(), "glm", .{ .mode = .read_write });
-    defer lock_file.close(io_mod.getIo());
-    try std.testing.expect(try lock_file.tryLock(io_mod.getIo(), .exclusive));
-    defer lock_file.unlock(io_mod.getIo());
+    {
+        var lock_file = try locks_dir.openFile(io_mod.getIo(), "glm", .{ .mode = .read_write });
+        defer lock_file.close(io_mod.getIo());
+        try std.testing.expect(try lock_file.tryLock(io_mod.getIo(), .exclusive));
+        defer lock_file.unlock(io_mod.getIo());
 
-    var short_ops = realOps();
-    short_ops.lock_deadline_ms = 10;
-    try std.testing.expectEqual(Outcome.busy, try store.setOn(alloc, .{ .root_path = root, .ops = short_ops }, "glm", false));
+        var short_ops = realOps();
+        short_ops.lock_deadline_ms = 10;
+        try std.testing.expectEqual(Outcome.busy, try store.setOn(alloc, .{ .root_path = root, .ops = short_ops }, "glm", false));
+    }
+
+    // Real pin, reloadPin, and collect wrappers through the mods front door.
+    var pinned: ?Pin = switch (try pin(alloc, root, "glm")) {
+        .pinned => |p| p,
+        else => return error.TestUnexpectedResult,
+    };
+    defer if (pinned) |*p| p.release(alloc, io_mod.getIo());
+    try std.testing.expectEqual(Outcome.ok, try update(alloc, root, "glm", src));
+    const reloaded = try reloadPin(alloc, root, "glm", &pinned);
+    try std.testing.expect(reloaded == .pinned);
+    pinned = reloaded.pinned;
+    try std.testing.expectEqual(Outcome.ok, try collect(root, "glm"));
+    if (pinned) |*p| {
+        p.release(alloc, io_mod.getIo());
+        pinned = null;
+    }
+
+    // Real ModPins verifies `.locks` with io.zig's private-dir check.
+    var set = try loadModPins(alloc, root);
+    defer set.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), set.pins.len);
+    set.deinit(alloc);
+
+    var mods_dir = try tmp.dir.openDir(io_mod.getIo(), "mods", .{});
+    defer mods_dir.close(io_mod.getIo());
+    try mods_dir.deleteTree(io_mod.getIo(), ".locks");
+    try tmp.dir.createDirPath(io_mod.getIo(), "fake_locks");
+    const fake_locks = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "fake_locks");
+    defer alloc.free(fake_locks);
+    try mods_dir.symLink(io_mod.getIo(), fake_locks, ".locks", .{ .is_directory = true });
+    try std.testing.expectError(error.DurablePathUnsafe, pin(alloc, root, "glm"));
 }
 
 test "loadModProviders returns sorted enabled providers, ignores disabled mods, and reports broken mods" {
@@ -1158,6 +1510,43 @@ test "prepareInstall parses providers before prompt and cleans up on discard" {
     try std.testing.expect(after_load == .mod);
 }
 
+test "prepareUpdate refuses a mod.json that became a link" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "mods");
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "mods");
+    defer alloc.free(root);
+    try tmp.dir.createDirPath(io, "src");
+    const src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src");
+    defer alloc.free(src);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/mod.json", .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\"}" });
+    const first = try prepareInstall(arena, root, src, null);
+    try std.testing.expect(first == .prepared);
+    var prep = first.prepared;
+    defer prep.discard(arena);
+    try std.testing.expect((try commitInstall(arena, root, &prep)) == .installed);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside.json", .data = "{\"name\":\"alpha\",\"version\":\"2.0.0\"}" });
+    const outside_path = try tmp.dir.realPathFileAlloc(io, "outside.json", alloc);
+    defer alloc.free(outside_path);
+    try tmp.dir.deleteFile(io, "src/mod.json");
+    try tmp.dir.symLink(io, outside_path, "src/mod.json", .{ .is_directory = false });
+
+    try std.testing.expect((try prepareUpdate(arena, root, "alpha", null)) == .not_regular_manifest);
+    var loaded = try load(alloc, root, "alpha");
+    defer loaded.deinit(alloc);
+    try std.testing.expect(loaded == .mod);
+    try std.testing.expectEqualStrings("1.0.0", loaded.mod.version);
+}
+
 test "install and prepareInstall refuse a mod.json link or named pipe without hanging" {
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
@@ -1226,4 +1615,114 @@ test "install and prepareInstall refuse a mod.json link or named pipe without ha
     var loaded = try load(alloc, root, "glm");
     defer loaded.deinit(alloc);
     try std.testing.expect(loaded == .none);
+}
+
+test "prepareInstall and prepareUpdate strictly refuse invalid mod mcp servers" {
+    _ = mcp_config;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "mods");
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "mods");
+    defer alloc.free(root);
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "src");
+    const src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src");
+    defer alloc.free(src);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Authorization header is refused on add.
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "src/mod.json",
+        .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"mcp\":{\"web\":{\"type\":\"http\",\"url\":\"https://example.com/mcp\",\"headers\":{\"Authorization\":\"Bearer x\"}}}}",
+    });
+    const bad_add = try prepareInstall(arena, root, src, null);
+    try std.testing.expect(bad_add == .bad_mcp);
+    try std.testing.expectEqualStrings("web", bad_add.bad_mcp.server);
+    try std.testing.expect(std.mem.find(u8, bad_add.bad_mcp.reason, "Authorization header") != null);
+
+    // Valid mod installs, then an update with `..` in stdio command is refused.
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "src/mod.json",
+        .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"mcp\":{\"fs\":{\"command\":\"bin/fs\"}}}",
+    });
+    const good_add = try prepareInstall(arena, root, src, null);
+    try std.testing.expect(good_add == .prepared);
+    var prep = good_add.prepared;
+    defer prep.discard(arena);
+    try std.testing.expect((try commitInstall(arena, root, &prep)) == .installed);
+
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "src/mod.json",
+        .data = "{\"name\":\"alpha\",\"version\":\"2.0.0\",\"mcp\":{\"fs\":{\"command\":\"../outside\"}}}",
+    });
+    const bad_upd = try prepareUpdate(arena, root, "alpha", null);
+    try std.testing.expect(bad_upd == .bad_mcp);
+    try std.testing.expectEqualStrings("fs", bad_upd.bad_mcp.server);
+    try std.testing.expect(std.mem.find(u8, bad_upd.bad_mcp.reason, "must stay inside the mod") != null);
+}
+
+test "loadModMcpServersFromPins resolves against pinned version path, enforces clashes, and shadows profile" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "mods");
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "mods");
+    defer alloc.free(root);
+
+    try tmp.dir.createDirPath(io, "alpha");
+    try tmp.dir.createDirPath(io, "beta");
+    const alpha_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "alpha");
+    defer alloc.free(alpha_src);
+    const beta_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "beta");
+    defer alloc.free(beta_src);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "alpha/mod.json",
+        .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"mcp\":{\"a\":{\"command\":\"bin/a\"},\"shared\":{\"command\":\"bin/sa\"},\"prof\":{\"command\":\"bin/pa\"}}}",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "beta/mod.json",
+        .data = "{\"name\":\"beta\",\"version\":\"1.0.0\",\"mcp\":{\"b\":{\"type\":\"http\",\"url\":\"https://b.example/mcp\"},\"shared\":{\"command\":\"bin/sb\"},\"prof\":{\"command\":\"bin/pb\"}}}",
+    });
+
+    try std.testing.expectEqual(Outcome.ok, try add(alloc, root, "alpha", alpha_src));
+    try std.testing.expectEqual(Outcome.ok, try add(alloc, root, "beta", beta_src));
+
+    var pinned = try loadModPins(alloc, root);
+    defer pinned.deinit(alloc);
+
+    const profile = [_]mcp_config.McpServerConfig{.{ .name = "prof", .command = "profile-prof" }};
+    var loaded = try loadModMcpServersFromPins(alloc, &pinned, &profile);
+    defer loaded.deinit(alloc);
+
+    // `a` and `b` load in mod name order; `prof` is shadowed by profile (no clash); `shared` clashes and loads from neither.
+    try std.testing.expectEqual(@as(usize, 2), loaded.configs.items.len);
+    try std.testing.expectEqualStrings("a", loaded.configs.items[0].name);
+    try std.testing.expectEqualStrings("alpha", loaded.configs.items[0].mod_name.?);
+    try std.testing.expect(std.mem.find(u8, loaded.configs.items[0].command.?, "/.store/alpha-") != null);
+    try std.testing.expect(std.mem.endsWith(u8, loaded.configs.items[0].command.?, "/bin/a"));
+    try std.testing.expect(std.mem.find(u8, loaded.configs.items[0].cwd.?, "/.store/alpha-") != null);
+    try std.testing.expectEqualStrings("b", loaded.configs.items[1].name);
+    try std.testing.expectEqualStrings("beta", loaded.configs.items[1].mod_name.?);
+
+    try std.testing.expectEqual(@as(usize, 1), loaded.clashes.len);
+    try std.testing.expectEqualStrings("shared", loaded.clashes[0].server);
+    try std.testing.expectEqual(@as(usize, 2), loaded.clashes[0].mods.len);
+    try std.testing.expectEqualStrings("alpha", loaded.clashes[0].mods[0]);
+    try std.testing.expectEqualStrings("beta", loaded.clashes[0].mods[1]);
+
+    const clashes = try findModMcpClashes(alloc, root, &profile);
+    defer {
+        for (clashes) |*c| c.deinit(alloc);
+        alloc.free(clashes);
+    }
+    try std.testing.expectEqual(@as(usize, 1), clashes.len);
+    try std.testing.expectEqualStrings("shared", clashes[0].server);
 }

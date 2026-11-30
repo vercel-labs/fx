@@ -15,8 +15,11 @@
 \*
 \* HostLifecycle.tla has one host, because a reload keeps its host. A new host comes
 \* only when there was none or the last server went (src/builtins/mcp.zig loadHost:
-\* no config and no note gives null, a failed reload in place starts a new host), and
-\* then the shell swaps hosts. That question is about leases, so it has its own model.
+\* no config and no note returns null without reloading or closing the reused host, a
+\* failed reload in place starts a new host), and then the shell swaps hosts. That
+\* question is about leases, so it has its own model. Once a retired host's leases
+\* finish, Destroyed(h) (`Runtime.shutdown`) stops its servers and releases its mod
+\* pins with collection (`tests/tla/mods/ModServe.tla` RemovedVersionsGo).
 \*
 \* Two hosts and no host (`None`): `cur` is the host the shell uses. A host is
 \* created by the swap that publishes it, and each host is created once.

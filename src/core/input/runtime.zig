@@ -170,9 +170,7 @@ pub const Runtime = struct {
 
     pub fn stashUsageDraft(self: *Runtime) void {
         if (self.usage_draft != null) return;
-        if (self.edit_state.input.items.len == 0 and
-            self.entities.pasted_blocks.items.len == 0 and
-            self.entities.image_tokens.items.len == 0) return;
+        if (!self.composerHoldsInput()) return;
         self.usage_draft = composer_stash.State.capture(self.composerStashView());
     }
 
@@ -230,8 +228,8 @@ pub const Runtime = struct {
 
     /// True when the composer holds something the person typed or attached,
     /// including a draft that history browsing set aside behind it.
-    pub fn composerHoldsInput(self: *Runtime) bool {
-        return composer_stash.State.composerHoldsInput(self.composerStashView());
+    pub fn composerHoldsInput(self: *const Runtime) bool {
+        return composer_stash.State.composerHoldsInput(&self.edit_state, &self.entities, &self.composer_history);
     }
 
     pub fn composerStashView(self: *Runtime) composer_stash.State.ComposerView {
@@ -369,6 +367,27 @@ test "runtime owns product input state without terminal mechanics" {
     try std.testing.expectEqualStrings("draft", runtime.edit_state.input.items);
     try std.testing.expect(!@hasField(Runtime, "terminal_action_decoder"));
     try std.testing.expect(!@hasField(Runtime, "terminal_cursor_probe"));
+}
+
+test "closing /usage gives back a draft that history browsing set aside behind the empty composer" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    // Up recalled an entry over a typed draft, and the entry was cleared.
+    try runtime.composer_history.installTextEntries(alloc, &.{"history entry"});
+    runtime.composer_history.index = 0;
+    runtime.composer_history.draft = .{};
+    try runtime.composer_history.draft.?.text.appendSlice(alloc, "kept draft");
+
+    runtime.stashUsageDraft();
+    runtime.usage_menu.active = true;
+    try std.testing.expect(runtime.closeUsageMenuClearingQuery(alloc, "escape"));
+
+    try std.testing.expectEqualStrings("", runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(?usize, 0), runtime.composer_history.index);
+    const browsed = runtime.composer_history.draftView();
+    try std.testing.expect(browsed != null);
+    try std.testing.expectEqualStrings("kept draft", browsed.?.text);
 }
 
 test "runtime initInto preserves defaults without copying file picker scratch buffers" {

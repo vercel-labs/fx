@@ -70,7 +70,7 @@ pub fn resolveThinkingLevel(
 }
 
 /// Caller owns the returned slice.
-pub fn unsupportedThinkingLevelMessage(
+fn unsupportedThinkingLevelMessage(
     alloc: Allocator,
     model_id: []const u8,
     effort: types.ReasoningEffort,
@@ -155,7 +155,7 @@ fn selectBaseUrl(override_url: ?[]const u8) ![]const u8 {
 }
 
 /// Caller owns the returned endpoint URL.
-pub fn selectEndpointForRoute(alloc: Allocator, route: Route, override_url: ?[]const u8) ![]u8 {
+fn selectEndpointForRoute(alloc: Allocator, route: Route, override_url: ?[]const u8) ![]u8 {
     const path = switch (route) {
         .api_key => api_key_path,
         .plan => plan_path,
@@ -189,7 +189,7 @@ pub fn modelsUrl(alloc: Allocator, page_token: ?[]const u8) ![]u8 {
 }
 
 /// Caller owns the returned endpoint URL.
-pub fn selectInteractionsEndpoint(alloc: Allocator, override_url: ?[]const u8) ![]u8 {
+fn selectInteractionsEndpoint(alloc: Allocator, override_url: ?[]const u8) ![]u8 {
     return selectEndpointForRoute(alloc, .api_key, override_url);
 }
 
@@ -1080,6 +1080,59 @@ test "a model only the live list names sends no thinking level on auto and refus
     const msg = try unsupportedThinkingLevelMessage(alloc, "gemini-3.8-flash", types.ReasoningEffort.literal("high"));
     defer alloc.free(msg);
     try std.testing.expectEqualStrings("gemini-3.8-flash does not support reasoning effort \"high\"; model has no known thinking levels", msg);
+}
+
+test "each Google model sends the exact thinking level for every fx effort or refuses it" {
+    const alloc = std.testing.allocator;
+    const literal = types.ReasoningEffort.literal;
+    const efforts = [_]types.ReasoningEffort{
+        .auto,             literal("none"), literal("minimal"), literal("low"),
+        literal("medium"), literal("high"), literal("xhigh"),   literal("max"),
+    };
+    // One expected level for each effort above; null means fx refuses the
+    // effort before it builds a body.
+    const Row = struct { model: []const u8, levels: []const ?[]const u8 };
+    const rows = [_]Row{
+        .{ .model = "gemini-4-hydrogen", .levels = &.{ "high", null, null, "low", "medium", "high", "xhigh", null } },
+        .{ .model = "gemini-4-neon", .levels = &.{ "high", null, null, "low", "medium", "high", "xhigh", null } },
+        .{ .model = "gemini-4-carbon", .levels = &.{ "medium", null, null, "low", "medium", "high", null, null } },
+        .{ .model = "gemini-3.5-flash-lite", .levels = &.{ "low", null, "minimal", "low", "medium", "high", null, null } },
+        .{ .model = "gemini-flash-lite-latest", .levels = &.{ "low", null, "minimal", "low", "medium", "high", null, null } },
+    };
+    const messages = [_]types.ChatMessage{.{ .role = .user, .content = "Hi." }};
+    for (rows) |row| {
+        for (efforts, row.levels) |effort, level| {
+            errdefer std.debug.print("model={s} effort={s}\n", .{ row.model, effort.label() });
+            const request: stream_provider.RequestData = .{
+                .model = row.model,
+                .messages = &messages,
+                .tool_choice = .none,
+                .provider_options = .{ .reasoning = effort },
+            };
+            const expected = level orelse {
+                if (buildRequest(alloc, request)) |body| {
+                    alloc.free(body);
+                    return error.TestExpectedUnsupportedGoogleThinkingLevel;
+                } else |err| try std.testing.expectEqual(error.UnsupportedGoogleThinkingLevel, err);
+                continue;
+            };
+            const body = try buildRequest(alloc, request);
+            defer alloc.free(body);
+            const field = try alloc.print("\"thinking_level\":\"{s}\"", .{expected});
+            defer alloc.free(field);
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "\"thinking_level\""));
+            try std.testing.expect(std.mem.find(u8, body, field) != null);
+        }
+    }
+
+    const live_only = try buildRequest(alloc, .{
+        .model = "gemini-3.8-flash",
+        .messages = &messages,
+        .tool_choice = .none,
+        .provider_options = .{ .reasoning = .auto },
+    });
+    defer alloc.free(live_only);
+    try std.testing.expect(std.mem.find(u8, live_only, "thinking_level") == null);
 }
 
 test "the model list URL asks for one full page and percent-encodes the page token" {
