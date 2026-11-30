@@ -533,6 +533,20 @@ pub fn Runtime(comptime App: type) type {
         /// resume handoff, and that agent may no longer be on screen, so every
         /// agent drops the handoff the restart asked for. A subagent's left in
         /// place would move to its instance at a later exit (`liftResumeIntent`).
+        /// The relaunch the exit runs, or null. An exit while the restart
+        /// still waits, such as `/quit` to skip it, drops the relaunch
+        /// (`AutoUpgrade.takeRelaunchRequest`), so it drops the handoffs
+        /// Ctrl+G asked for too: one left on an instance that saved nothing
+        /// would name that instance's unsaved session in the exit's resume
+        /// command, in place of the one `/quit` asked for.
+        pub fn takeRelaunchForExit(app: *App) ?auto_upgrade.RelaunchRequest {
+            if (app.upgrader.restart != .none) {
+                debug_trace.logf("upgrade", "event=upgrade_handoffs_dropped reason=exit_while_restart_waits", .{});
+                cancelUpgradeHandoffs(app);
+            }
+            return app.upgrader.takeRelaunchRequest();
+        }
+
         fn cancelUpgradeHandoffs(app: *App) void {
             app.cancelResumeHandoffForUpgrade(&app.main_agent);
             if (comptime @hasField(App, "child_agents")) {
@@ -1491,6 +1505,42 @@ test "app_upgrade_runtime says again that a prompt waits once a later restart le
     try std.testing.expect(!Runtime(TestApp).restartWhenIdleForPrompt(&app));
     try std.testing.expect(Runtime(TestApp).noteHeldPrompt(&app));
     try std.testing.expect(!Runtime(TestApp).noteHeldPrompt(&app));
+}
+
+test "app_upgrade_runtime drops the handoffs Ctrl+G asked for when fx exits while the restart waits" {
+    const alloc = std.testing.allocator;
+    var app = TestApp{ .alloc = alloc };
+    defer app.deinit();
+    app.upgrader.state = .ready;
+    app.turn_running = true;
+    var child = TestChild{};
+    try app.child_agents.append(alloc, &child);
+    var deps_state = TestDepsState{};
+    // Ctrl+G on the child's screen asks it for the handoff and waits.
+    const outcome = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, &child.agent, deps_state.deps());
+    try std.testing.expectEqual(ApplyOutcome.waiting, outcome);
+    try std.testing.expect(child.agent.upgrade_handoff);
+
+    // `/quit` while it waits: no relaunch, and no handoff left behind for
+    // the exit's resume command.
+    try std.testing.expect(Runtime(TestApp).takeRelaunchForExit(&app) == null);
+    try std.testing.expect(!child.agent.upgrade_handoff);
+    try std.testing.expect(!app.main_agent.upgrade_handoff);
+}
+
+test "app_upgrade_runtime keeps the handoff when fx exits for the relaunch" {
+    const alloc = std.testing.allocator;
+    var app = TestApp{ .alloc = alloc };
+    defer app.deinit();
+    app.upgrader.state = .ready;
+    var deps_state = TestDepsState{};
+    const outcome = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, (&app).agent(), deps_state.deps());
+    try std.testing.expectEqual(ApplyOutcome.relaunch_requested, outcome);
+    try std.testing.expect(app.main_agent.upgrade_handoff);
+
+    _ = Runtime(TestApp).takeRelaunchForExit(&app);
+    try std.testing.expect(app.main_agent.upgrade_handoff);
+    try std.testing.expectEqual(@as(usize, 0), app.cancel_handoff_count);
 }
 
 test "app_upgrade_runtime reads keys typed before it lets the held turns go" {
