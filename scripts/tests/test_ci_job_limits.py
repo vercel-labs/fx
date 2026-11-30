@@ -1,0 +1,72 @@
+"""Checks two rules for every job in .github/workflows/ci.yml.
+
+Each job sets `timeout-minutes`, so a hung step stops long before GitHub's
+6-hour default. Each job that downloads the `fx-linux-x86_64` build runs on
+the same runner image as the `build` job that makes it, because that fx links
+the image's glibc.
+"""
+
+from __future__ import annotations
+
+import pathlib
+import re
+import unittest
+
+CI = pathlib.Path(__file__).resolve().parents[2] / ".github" / "workflows" / "ci.yml"
+
+
+def jobs(workflow: str) -> dict[str, str]:
+    """Maps each job id to the text of its body."""
+    body = workflow.split("\njobs:\n", 1)[1]
+    parts = re.split(r"(?m)^  ([A-Za-z0-9_-]+):[ \t]*(?:#.*)?\n", body)
+    return dict(zip(parts[1::2], parts[2::2]))
+
+
+def job_key(job: str, key: str) -> str | None:
+    found = re.search(rf"(?m)^    {re.escape(key)}:[ \t]+(.+?)[ \t]*(?:#.*)?$", job)
+    return None if found is None else found.group(1)
+
+
+def problems(workflow: str) -> list[str]:
+    found = []
+    all_jobs = jobs(workflow)
+    build_image = job_key(all_jobs["build"], "runs-on")
+    for name, job in all_jobs.items():
+        limit = job_key(job, "timeout-minutes")
+        if limit is None or not limit.isdigit() or int(limit) < 1:
+            found.append(f"{name} has no timeout-minutes")
+        if name != "build" and re.search(r"(?m)^\s+name: fx-linux-x86_64[ \t]*$", job):
+            image = job_key(job, "runs-on")
+            if image != build_image:
+                found.append(f"{name} downloads fx-linux-x86_64 on {image}, not on build's {build_image}")
+    return found
+
+
+class CiJobLimitTests(unittest.TestCase):
+    def test_every_job_has_a_time_limit_and_the_fx_build_its_image(self) -> None:
+        self.assertEqual([], problems(CI.read_text(encoding="utf-8")))
+
+    def test_a_job_without_a_time_limit_is_found(self) -> None:
+        workflow = CI.read_text(encoding="utf-8")
+        start = workflow.index("\n  drivers:\n")
+        limit = re.compile(r"(?m)^    timeout-minutes: \d+\n")
+        found = limit.search(workflow, start)
+        self.assertIsNotNone(found)
+        broken = workflow[: found.start()] + workflow[found.end() :]
+        self.assertIn("drivers has no timeout-minutes", problems(broken))
+
+    def test_an_fx_download_on_another_image_is_found(self) -> None:
+        workflow = CI.read_text(encoding="utf-8")
+        start = workflow.index("\n  drivers:\n")
+        end = workflow.index("runs-on: ubuntu-24.04", start)
+        broken = workflow[:end] + "runs-on: ubuntu-latest" + workflow[end + len("runs-on: ubuntu-24.04") :]
+        self.assertIn("drivers downloads fx-linux-x86_64 on ubuntu-latest, not on build's ubuntu-24.04", problems(broken))
+
+    def test_the_build_job_still_makes_the_fx_build(self) -> None:
+        build = jobs(CI.read_text(encoding="utf-8"))["build"]
+        self.assertRegex(build, r"(?m)^\s+name: fx-linux-x86_64[ \t]*$")
+        self.assertEqual("ubuntu-24.04", job_key(build, "runs-on"))
+
+
+if __name__ == "__main__":
+    unittest.main()

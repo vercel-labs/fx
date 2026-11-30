@@ -49,6 +49,7 @@ jobs:
   zig_mode:
     name: Build & Test (ReleaseSafe, unit ${{ matrix.label }})
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -217,7 +218,7 @@ jobs:
         run: python3 -m unittest scripts.tests.test_merge_group
 
       - name: Test CI and release scripts
-        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_workflow_temp_paths scripts.tests.test_dev_release scripts.tests.test_pgso_concurrency scripts.tests.test_cdn_backfill scripts.tests.test_unit_test_shards
+        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_workflow_temp_paths scripts.tests.test_dev_release scripts.tests.test_pgso_concurrency scripts.tests.test_cdn_backfill scripts.tests.test_unit_test_shards scripts.tests.test_ci_job_limits
 
       - name: Test benchmark scripts
         run: python3 -m unittest benchmarks.shell_command_overhead_test benchmarks.mcp_tools_ready_test benchmarks.first_frame_test
@@ -308,6 +309,7 @@ jobs:
     if: ${{ always() && !inputs.dev_gate }}
     needs: [zig_mode, checks, drivers, sdk-node-wasm, sdk-node-napi, sdk-bun, sdk-package-guards, sdk-browser-wasm, tla-mcp, tla-mcp-host, tla-transcript-window, tla-subagent, tla-managed-execution, tla-acp]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Require unit tests and every SDK job
         env:
@@ -517,6 +519,7 @@ jobs:
     name: SDK (Node + WASM)
     needs: sdk-wasm
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -564,6 +567,7 @@ jobs:
     name: SDK (Node + N-API)
     needs: sdk-napi
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -618,6 +622,7 @@ jobs:
     if: ${{ !inputs.dev_gate }}
     needs: [ci-need, sdk-wasm, sdk-napi]
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
@@ -797,6 +802,7 @@ jobs:
     if: ${{ !inputs.dev_gate }}
     needs: [sdk-wasm, sdk-napi]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -872,6 +878,7 @@ jobs:
     name: SDK (Browser + WASM)
     needs: sdk-wasm
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -1432,6 +1439,7 @@ jobs:
     if: ${{ always() }}
     needs: [e2e_mode, e2e_conformance]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Require every shard and the conformance baseline
         env:
@@ -1445,6 +1453,7 @@ jobs:
     name: Shellcheck
     if: ${{ !inputs.dev_gate }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -1476,6 +1485,7 @@ jobs:
     name: E2E ACP (live models)
     if: ${{ !inputs.dev_gate && github.event_name == 'workflow_dispatch' && inputs.acp_live }}
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
