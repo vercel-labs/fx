@@ -1319,6 +1319,71 @@ test.skipIf(!tmuxAvailable())(
   60_000,
 );
 
+test("FXC-2279: turnSettled stays true when a finished reply quotes live waiting or retrying suffix text", () => {
+  const c2Pane200 = [
+    "𝒇x v0.0.18 · Run /help for commands",
+    "",
+    "┃ explain the status line",
+    "",
+    "  The status line said: local did not send a first response within 500 ms; raise timeouts.first_response_ms · retrying · attempt 2.",
+    "",
+    "  • local did not send a first response within 500 ms; raise timeouts.first_response_ms",
+    "  • ollama did not send a first response within 120 s; raise timeouts.first_response_ms for this connection in settings",
+    "",
+    "  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+    "  local did not send a first response within 500 ms; raise timeouts.first_response_ms · next try in 1s · attempt 1",
+    "",
+    "  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+    "",
+    "  QUOTE_DONE",
+    "",
+    "  0s (↑6 ↓3)",
+    "",
+    "┃",
+    "",
+    "ask · local-model",
+    "",
+  ].join("\n");
+
+  const c2Pane32 = [
+    "  retrying · attempt 2.",
+    "",
+    "  • local did not send a first",
+    "    response within 500 ms; raise",
+    "    timeouts.first_response_ms",
+    "  • ollama did not send a first",
+    "    response within 120 s; raise",
+    "    timeouts.first_response_ms",
+    "    for this connection",
+    "    in settings",
+    "",
+    "  ──────────────────────────────",
+    "  local did not send a first res",
+    "  ponse within 500 ms; raise tim",
+    "  eouts.first_response_ms · next",
+    "   try in 1s · attempt 1",
+    "",
+    "  ──────────────────────────────",
+    "",
+    "  QUOTE_DONE",
+    "",
+    "  0s (↑6 ↓3)",
+    "",
+    "┃",
+    "",
+    "ask · local-model",
+    "",
+  ].join("\n");
+
+  expect({
+    wide: turnSettled(c2Pane200),
+    narrow: turnSettled(c2Pane32),
+  }).toEqual({
+    wide: true,
+    narrow: true,
+  });
+});
+
 test("lastComposerLine returns the final unindented composer line or undefined", () => {
   expect(lastComposerLine("")).toBeUndefined();
   expect(lastComposerLine("• Ready\n  status\n❯ prompt\n")).toBeUndefined();
