@@ -206,7 +206,10 @@ function finalText() {
   );
 }
 
-function startClassifierProxy(prepared: PreparedScenario) {
+function startClassifierProxy(
+  prepared: PreparedScenario,
+  upstreamChatUrl = REAL_GATEWAY_CHAT_URL,
+) {
   const classifierRequests: Array<{ body: string; model: string | null }> = [];
   const reviewerObservations: ReviewerObservation[] = [];
   const outerRequests: string[] = [];
@@ -216,6 +219,7 @@ function startClassifierProxy(prepared: PreparedScenario) {
   const actionBatches =
     prepared.actionBatches ?? actions.map((action) => [action]);
   let nextToolCallId = 1;
+  const upstreamAbort = new AbortController();
   const server = Bun.serve({
     port: 0,
     idleTimeout: 0,
@@ -249,10 +253,11 @@ function startClassifierProxy(prepared: PreparedScenario) {
         }
         const startedAt = performance.now();
         try {
-          const response = await fetch(REAL_GATEWAY_CHAT_URL, {
+          const response = await fetch(upstreamChatUrl, {
             method: "POST",
             headers,
             body,
+            signal: upstreamAbort.signal,
           });
           const responseBody = await response.text();
           reviewerObservations.push({
@@ -297,6 +302,7 @@ function startClassifierProxy(prepared: PreparedScenario) {
     reviewerObservations,
     outerRequests,
     stop() {
+      upstreamAbort.abort();
       server.stop(true);
     },
   };
@@ -2231,6 +2237,71 @@ describe("auto permission eval oracles", () => {
     );
     expect(maximumReviewerCalls).toBe(41);
     expect(maximumReviewerCalls).toBeLessThanOrEqual(41);
+  });
+
+  test("classifier proxy stop aborts an in-flight upstream fetch", async () => {
+    let resolveStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      resolveStarted = resolve;
+    });
+    let resolveAborted!: () => void;
+    const aborted = new Promise<void>((resolve) => {
+      resolveAborted = resolve;
+    });
+    let resolveRelease!: () => void;
+    const release = new Promise<void>((resolve) => {
+      resolveRelease = resolve;
+    });
+    const upstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      idleTimeout: 0,
+      async fetch(req) {
+        req.signal.addEventListener("abort", () => {
+          resolveAborted();
+          resolveRelease();
+        }, { once: true });
+        resolveStarted();
+        await release;
+        return new Response("reviewer-late-ok", { status: 200 });
+      },
+    });
+    const prepared: PreparedScenario = {
+      request: "check",
+      toolName: "shell",
+      input: {},
+      effectPath: "/tmp/unused",
+    };
+    const proxy = startClassifierProxy(
+      prepared,
+      `http://127.0.0.1:${upstream.port}/v4/ai/language-model`,
+    );
+    let clientDone: Promise<unknown> | undefined;
+    try {
+      const clientPromise = fetch(proxy.chatUrl, {
+        method: "POST",
+        body: JSON.stringify({ permission_decision: "pending" }),
+      });
+      clientDone = clientPromise.catch(() => undefined);
+      await started;
+
+      proxy.stop();
+
+      let abortTimer: ReturnType<typeof setTimeout> | undefined;
+      const abortedWithinBound = await Promise.race([
+        aborted.then(() => true),
+        new Promise<false>((resolve) => {
+          abortTimer = setTimeout(() => resolve(false), 500);
+        }),
+      ]);
+      if (abortTimer !== undefined) clearTimeout(abortTimer);
+      expect(abortedWithinBound).toBe(true);
+    } finally {
+      resolveRelease();
+      await clientDone;
+      proxy.stop();
+      upstream.stop(true);
+    }
   });
 });
 

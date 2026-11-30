@@ -5349,7 +5349,7 @@ fn publishHeldModelCall(deps: *const AgentRuntimeDeps, owned: types.ModelCallRec
 
 /// The record of a turn request that returned a result, cancelled when a
 /// stop was asked for while it streamed. It keeps the estimate of the request
-/// it measured, which a resumed process calibrates from.
+/// it measured, made on `history`, which a resumed process calibrates from.
 fn settledCallRecord(
     provider: *const model_provider.ProviderId,
     model: []const u8,
@@ -5357,10 +5357,15 @@ fn settledCallRecord(
     result: *const runtime_gateway_step.StreamResult,
     cancel_flag: *const std.atomic.Value(bool),
     request_cost: ?runtime_prompt_context.RequestCost,
+    history: []const HistoryTurn,
 ) types.ModelCallRecord {
     var record = model_call_record.ofResult(provider.label(), model, .turn, started_ms, io_mod.milliTimestamp(), result, cancel_flag.load(.seq_cst));
     model_call_record.gateServedModel(&record, std.meta.activeTag(provider.*) == .configured);
-    if (request_cost) |cost| record.request_estimate = runtime_prompt_context.estimateOf(cost);
+    if (request_cost) |cost| {
+        var estimate = runtime_prompt_context.estimateOf(cost);
+        estimate.compaction_count = runtime_agent.compactionCount(history);
+        record.request_estimate = estimate;
+    }
     return record;
 }
 
@@ -10376,7 +10381,7 @@ fn processQueuedPromptLoop(
                 return err;
             };
             stream_result_set = true;
-            noteSettledCall(deps, finalization, &held_live_call, stream_ctx.raw_text.items.len > 0, settledCallRecord(&job.provider, gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt));
+            noteSettledCall(deps, finalization, &held_live_call, stream_ctx.raw_text.items.len > 0, settledCallRecord(&job.provider, gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history));
             const first_failure = streamFailure(stream_result);
             const renews_on_replay = first_failure != null and first_failure.?.renews_credential_on_replay;
             const auth_replay = auth_transition.decideAuthReplay(.{
@@ -10410,7 +10415,7 @@ fn processQueuedPromptLoop(
                     request_started_ms = replay_wait_started_ms;
                     var replay_hooks = modelRequestHooks(&user_hooks, job.permission_mode, deps);
                     stream_result = try streamMainCompletion(deps, arena, model_request, if (replay_hooks) |*turn_hooks| turn_hooks else null);
-                    noteSettledCall(deps, finalization, &held_live_call, stream_ctx.raw_text.items.len > 0, settledCallRecord(&job.provider, gateway_model, replay_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt));
+                    noteSettledCall(deps, finalization, &held_live_call, stream_ctx.raw_text.items.len > 0, settledCallRecord(&job.provider, gateway_model, replay_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history));
                     debug_trace.eventf(
                         "auth",
                         "authenticated_request_replayed",

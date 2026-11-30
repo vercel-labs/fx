@@ -44,6 +44,7 @@ import {
   heldFakeGatewayFinalText,
   isEmptyComposerLine,
   isComposerLine,
+  lastComposerLine,
   startDynamicFakeGateway,
   startFakeGateway,
   TmuxSession,
@@ -4552,10 +4553,11 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(scrollback).toContain("unreadable reply");
       expect(scrollback).not.toContain("InvalidGatewaySseEvent");
       expect(queuedGateway.requests).toHaveLength(2);
-      await session!.waitForPane(
-        (pane) => composerContains(pane, prompt),
+      const restored = await session!.waitForPane(
+        (pane) => lastComposerLine(pane) === `┃ ${prompt}`,
         TIMEOUT,
       );
+      expect(lastComposerLine(restored)).toBe(`┃ ${prompt}`);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TIMEOUT * 2,
@@ -4589,8 +4591,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       // The transcript echo also starts with the composer glyph, so only the
       // LAST composer line is the live input buffer.
       const pane = await session!.capturePane();
-      const composerLines = pane.split("\n").filter((line) => isComposerLine(line));
-      const liveComposer = composerLines[composerLines.length - 1] ?? "";
+      const liveComposer = lastComposerLine(pane) ?? "";
       expect(liveComposer.includes(draft)).toBe(true);
       expect(liveComposer.includes(prompt)).toBe(false);
       expect(readFileSync(stderrPath, "utf8")).toBe("");

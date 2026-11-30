@@ -299,13 +299,31 @@ fn signalProcess(
         return error.InvalidPid;
     var tracker = try process_tree.Tracker.init(alloc);
     defer tracker.deinit();
+    return terminateTracked(&tracker, pid);
+}
+
+/// Ends the tree under `pid`: SIGTERM, then SIGKILL for what outlives a short
+/// wait. A tree that no signal reached is gone only when the scan and the
+/// delivery were complete. A process that cannot be read, or whose signal is
+/// refused, as a root-owned one is for a user without the capability, still
+/// lives: the caller must not finish a close because of it. The tracker never
+/// tracks a process the scan could not read, so the SIGKILL never reaches one.
+/// `tracker` is a `process_tree.Tracker`, or a scripted one in tests.
+fn terminateTracked(
+    tracker: anytype,
+    pid: std.posix.pid_t,
+) process_provider.ProviderError!void {
     tracker.refresh(pid) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ProcessNotFound => return error.ProcessNotFound,
         else => return error.ProcessIdentityUnavailable,
     };
-    if (tracker.signalAll(std.posix.SIG.TERM) == 0) {
-        return error.ProcessNotFound;
+    const delivery = tracker.signalAllChecked(std.posix.SIG.TERM);
+    if (delivery.delivered == 0) {
+        return if (tracker.scan_incomplete or delivery.incomplete)
+            error.ProcessIdentityIndeterminate
+        else
+            error.ProcessNotFound;
     }
     const started_ms = io_mod.milliTimestamp();
     while (tracker.anyAlive() and io_mod.milliTimestamp() - started_ms < 250) {
@@ -459,6 +477,126 @@ test "macOS reports pid 1 as unreadable to a normal user, never as gone" {
         return;
     };
     return error.SkipZigTest;
+}
+
+/// A tracker that answers as the test scripted it, so `terminateTracked` runs
+/// without a process that fx may not read or signal.
+const ScriptedTracker = struct {
+    scan_incomplete: bool = false,
+    refresh_error: ?anyerror = null,
+    delivered: usize = 0,
+    delivery_incomplete: bool = false,
+    alive: bool = false,
+    term_signals: usize = 0,
+    kill_signals: usize = 0,
+
+    fn refresh(self: *ScriptedTracker, _: std.posix.pid_t) !void {
+        if (self.refresh_error) |err| return err;
+    }
+
+    fn signalAllChecked(
+        self: *ScriptedTracker,
+        signal: std.posix.SIG,
+    ) process_tree.DeliverySummary {
+        if (signal == std.posix.SIG.KILL) {
+            self.kill_signals += 1;
+        } else {
+            self.term_signals += 1;
+        }
+        return .{ .delivered = self.delivered, .incomplete = self.delivery_incomplete };
+    }
+
+    fn signalAll(self: *ScriptedTracker, signal: std.posix.SIG) usize {
+        return self.signalAllChecked(signal).delivered;
+    }
+
+    fn anyAlive(self: *ScriptedTracker) bool {
+        return self.alive;
+    }
+};
+
+test "a signal that reaches no process and met a scan that skipped one is indeterminate, not gone" {
+    var tracker: ScriptedTracker = .{ .scan_incomplete = true };
+    try std.testing.expectError(
+        error.ProcessIdentityIndeterminate,
+        terminateTracked(&tracker, 7),
+    );
+    try std.testing.expectEqual(@as(usize, 1), tracker.term_signals);
+    try std.testing.expectEqual(@as(usize, 0), tracker.kill_signals);
+}
+
+test "a signal that reaches no process because the delivery was refused is indeterminate, not gone" {
+    // EPERM on the capture or on the kill, as for a root-owned process.
+    var tracker: ScriptedTracker = .{ .delivery_incomplete = true };
+    try std.testing.expectError(
+        error.ProcessIdentityIndeterminate,
+        terminateTracked(&tracker, 7),
+    );
+    try std.testing.expectEqual(@as(usize, 1), tracker.term_signals);
+    try std.testing.expectEqual(@as(usize, 0), tracker.kill_signals);
+
+    var both: ScriptedTracker = .{ .scan_incomplete = true, .delivery_incomplete = true };
+    try std.testing.expectError(
+        error.ProcessIdentityIndeterminate,
+        terminateTracked(&both, 7),
+    );
+    try std.testing.expectEqual(@as(usize, 0), both.kill_signals);
+}
+
+test "a signal that reaches no process, with nothing unreadable or refused, says it is gone" {
+    var tracker: ScriptedTracker = .{};
+    try std.testing.expectError(
+        error.ProcessNotFound,
+        terminateTracked(&tracker, 7),
+    );
+    try std.testing.expectEqual(@as(usize, 1), tracker.term_signals);
+    try std.testing.expectEqual(@as(usize, 0), tracker.kill_signals);
+}
+
+test "a signal that reaches the process returns, and sends no kill once it has ended" {
+    var tracker: ScriptedTracker = .{ .delivered = 1 };
+    try terminateTracked(&tracker, 7);
+    try std.testing.expectEqual(@as(usize, 1), tracker.term_signals);
+    try std.testing.expectEqual(@as(usize, 0), tracker.kill_signals);
+}
+
+test "a tracker that cannot refresh says gone for a missing process and unavailable for the rest" {
+    const cases = [_]struct {
+        refresh_error: anyerror,
+        expected: process_provider.ProviderError,
+    }{
+        .{ .refresh_error = error.ProcessNotFound, .expected = error.ProcessNotFound },
+        .{ .refresh_error = error.OutOfMemory, .expected = error.OutOfMemory },
+        .{ .refresh_error = error.PermissionDenied, .expected = error.ProcessIdentityUnavailable },
+        .{ .refresh_error = error.ProcessIdentityUnavailable, .expected = error.ProcessIdentityUnavailable },
+    };
+    for (cases) |case| {
+        var tracker: ScriptedTracker = .{ .refresh_error = case.refresh_error };
+        try std.testing.expectError(case.expected, terminateTracked(&tracker, 7));
+        try std.testing.expectEqual(@as(usize, 0), tracker.term_signals);
+        try std.testing.expectEqual(@as(usize, 0), tracker.kill_signals);
+    }
+}
+
+test "signalling a process this user owns ends it" {
+    if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) {
+        return error.SkipZigTest;
+    }
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sleep", "30" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer if (child.id != null) child.kill(io);
+    var pid_buffer: [24]u8 = undefined;
+    const pid_text = try std.mem.print(&pid_buffer, "{d}", .{child.id.?});
+    const token = try captureToken(null, alloc, pid_text);
+    try signalProcess(null, alloc, pid_text, token);
+    const term = try child.wait(io);
+    try std.testing.expect(term == .signal);
 }
 
 test "FXC-2261: bsdInfoWith clears stale errno before proc_pidinfo and handles out-of-range errno" {
