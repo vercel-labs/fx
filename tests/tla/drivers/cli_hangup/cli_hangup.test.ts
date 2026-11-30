@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { parseValue } from "../graph.mjs";
 import { binary, targetHelpers, testEnvironment } from "../lib/context";
 import { TLA_ROOT, outDir, runTlc } from "../lib/tlc";
+import { Utf8Stream } from "../../../e2e/utf8-stream";
 
 const { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, fakeGatewaySse, startDynamicFakeGateway } = await targetHelpers();
 const PYTHON = Bun.which("python3");
@@ -206,13 +207,13 @@ async function runPty(opts: {
   );
   const lines: string[] = [];
   const reader = proc.stdout.getReader();
-  const decoder = new TextDecoder();
+  const utf8 = new Utf8Stream();
   let buf = "";
   try {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-      buf += decoder.decode(value, { stream: true });
+      buf += utf8.push(value);
       let nl: number;
       while ((nl = buf.indexOf("\n")) >= 0) {
         const line = buf.slice(0, nl).trim();
@@ -221,6 +222,7 @@ async function runPty(opts: {
         else if (line) lines.push(line);
       }
     }
+    buf += utf8.end();
     if (buf.trim()) lines.push(buf.trim());
     const exitCode = await proc.exited;
     const helperErr = await new Response(proc.stderr).text();
