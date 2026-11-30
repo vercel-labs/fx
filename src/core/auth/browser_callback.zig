@@ -686,7 +686,8 @@ test "browser callback cancels while an idle preconnect is open" {
 
 test "browser callback survives unrelated requests before the redirect" {
     var listener = try bindTestListener();
-    defer listener.deinit(io_mod.getIo());
+    var listener_open = true;
+    defer if (listener_open) listener.deinit(io_mod.getIo());
     const port = listener.socket.address.getPort();
 
     const requests = [_][]const u8{
@@ -697,7 +698,14 @@ test "browser callback survives unrelated requests before the redirect" {
     };
     const probe = CallbackProbe{ .port = port, .requests = &requests };
     const thread = try std.Thread.spawn(.{}, CallbackProbe.run, .{probe});
-    defer thread.join();
+    // A probe that connects after `await` gave up waits for an answer
+    // forever. Closing the listener first refuses or resets that connection,
+    // so the join ends.
+    defer {
+        listener.deinit(io_mod.getIo());
+        listener_open = false;
+        thread.join();
+    }
 
     var cancel_flag = std.atomic.Value(bool).init(false);
     var accepted = (try await(
@@ -802,28 +810,37 @@ const CorsCallbackProbe = struct {
 
 test "browser callback permits the xAI CORS private-network preflight" {
     var listener = try bindTestListener();
-    defer listener.deinit(io_mod.getIo());
+    var listener_open = true;
+    defer if (listener_open) listener.deinit(io_mod.getIo());
 
     var probe = CorsCallbackProbe{ .port = listener.socket.address.getPort() };
-    const thread = try std.Thread.spawn(.{}, CorsCallbackProbe.run, .{&probe});
+    // The probe's thread ends with this block, so the checks below read
+    // what it wrote only after it is gone, and an early return never leaves
+    // it running with a pointer to `probe`.
+    {
+        const thread = try std.Thread.spawn(.{}, CorsCallbackProbe.run, .{&probe});
+        // A probe that connects after `await` gave up waits for an answer
+        // forever. Closing the listener first refuses or resets that
+        // connection, so the join ends.
+        defer {
+            listener.deinit(io_mod.getIo());
+            listener_open = false;
+            thread.join();
+        }
 
-    var cancel_flag = std.atomic.Value(bool).init(false);
-    var accepted = (try await(
-        TestCallback,
-        parseTestCallback,
-        std.testing.allocator,
-        &listener,
-        null,
-        &cancel_flag,
-        "https://accounts.x.ai",
-    )) orelse return error.CallbackNeverArrived;
-    accepted.respond(.ok) catch |err| {
-        accepted.deinit();
-        thread.join();
-        return err;
-    };
-    accepted.deinit();
-    thread.join();
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var accepted = (try await(
+            TestCallback,
+            parseTestCallback,
+            std.testing.allocator,
+            &listener,
+            null,
+            &cancel_flag,
+            "https://accounts.x.ai",
+        )) orelse return error.CallbackNeverArrived;
+        defer accepted.deinit();
+        try accepted.respond(.ok);
+    }
 
     try std.testing.expect(!probe.failed);
     const preflight = probe.preflight_response[0..probe.preflight_len];

@@ -2192,6 +2192,12 @@ fn carryApprovedAuthority(
             new_auth.grant_offer = authority.file_mutation.grant_offer;
             if (human_approval.kind == .once) {
                 new_auth.approved_once_grants = authority.file_mutation.approved_once_grants;
+                if (authority.file_mutation.read_disclosure_required and
+                    authority.file_mutation.approval_intent == .equality_disclosure)
+                {
+                    new_auth.read_disclosure_required = true;
+                    new_auth.approval_intent = .equality_disclosure;
+                }
             } else {
                 new_auth.approved_always_read_grants = authority.file_mutation.approved_always_read_grants;
             }
@@ -10940,4 +10946,130 @@ test "2090_U5: read_file deny rule is not bypassed on always no-op recheck" {
         initial.human_approval,
     );
     try std.testing.expect(recheck.decision.isDenied());
+}
+
+test "FXC-2158_U1: second non-reprompting reveal-once recheck after disk change keeps disclosure guard and fails closed" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    {
+        var f = try tmp.dir.createFile(std.testing.io, "workspace/secret.txt", .{});
+        defer f.close(std.testing.io);
+        try f.writeStreamingAll(std.testing.io, "same\n");
+    }
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake_classifier = FakeAutoClassifier{
+        .decision = .caution,
+        .risk = .high,
+        .rationale = "Workspace read-protected overwrite requires review.",
+    };
+    var seq = SequencePrompter{ .decisions = &.{ .once, .deny } };
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(
+            @ptrCast(&fake_classifier),
+            FakeAutoClassifier.classify,
+        ),
+    );
+    input.workspace_root = workspace;
+    input.permission_prompter = seq.prompter();
+    var rules = [_]types.PermissionRule{.{
+        .permission = @constCast("read_file"),
+        .pattern = @constCast("*"),
+        .action = .ask,
+    }};
+    input.permission_rules = .{ .rules = &rules };
+    const call: ToolCall = .{
+        .id = "fxc2158-u1",
+        .name = "write_file",
+        .arguments_json = "{\"path\":\"secret.txt\",\"content\":\"same\\n\"}",
+    };
+
+    const initial = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    try std.testing.expectEqual(@as(usize, 1), seq.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.once, initial.decision);
+
+    // First recheck while disk is unchanged: keeps .once AND keeps disclosure flags.
+    const first_recheck = try revalidateLiveActionPermissionOutcome(
+        input,
+        arena,
+        call,
+        .auto,
+        &.{},
+        initial.execution_authority.?,
+        initial.human_approval,
+    );
+    try std.testing.expectEqual(ToolPermissionDecision.once, first_recheck.decision);
+    try std.testing.expectEqual(@as(usize, 0), fake_classifier.calls);
+    try std.testing.expect(first_recheck.execution_authority.?.file_mutation.read_disclosure_required);
+    try std.testing.expectEqual(
+        @as(?file_mutation_contract.FileApprovalIntent, .equality_disclosure),
+        first_recheck.execution_authority.?.file_mutation.approval_intent,
+    );
+
+    // Disk changes before second recheck: must reach auto-review (or prompt) and never run silently.
+    {
+        var f = try tmp.dir.createFile(std.testing.io, "workspace/secret.txt", .{ .truncate = true });
+        defer f.close(std.testing.io);
+        try f.writeStreamingAll(std.testing.io, "different\n");
+    }
+    const second_recheck = try revalidateLiveActionPermissionOutcome(
+        input,
+        arena,
+        call,
+        .auto,
+        &.{},
+        first_recheck.execution_authority.?,
+        first_recheck.human_approval,
+    );
+    try std.testing.expect(fake_classifier.calls >= 1 or seq.calls >= 2);
+    try std.testing.expect(second_recheck.decision != .once);
+
+    // Also verify .ask mode: a second recheck after disk change reprompts instead of reusing once.
+    {
+        var f = try tmp.dir.createFile(std.testing.io, "workspace/secret.txt", .{ .truncate = true });
+        defer f.close(std.testing.io);
+        try f.writeStreamingAll(std.testing.io, "same\n");
+    }
+    var ask_seq = SequencePrompter{ .decisions = &.{ .once, .deny } };
+    var ask_input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    ask_input.workspace_root = workspace;
+    ask_input.permission_prompter = ask_seq.prompter();
+    ask_input.permission_rules = .{ .rules = &rules };
+    const ask_initial = try requestPermissionOutcome(ask_input, arena, call, .ask, &.{});
+    const ask_first = try revalidateLiveActionPermissionOutcome(
+        ask_input,
+        arena,
+        call,
+        .ask,
+        &.{},
+        ask_initial.execution_authority.?,
+        ask_initial.human_approval,
+    );
+    try std.testing.expectEqual(ToolPermissionDecision.once, ask_first.decision);
+    try std.testing.expect(ask_first.execution_authority.?.file_mutation.read_disclosure_required);
+    {
+        var f = try tmp.dir.createFile(std.testing.io, "workspace/secret.txt", .{ .truncate = true });
+        defer f.close(std.testing.io);
+        try f.writeStreamingAll(std.testing.io, "different\n");
+    }
+    const ask_second = try revalidateLiveActionPermissionOutcome(
+        ask_input,
+        arena,
+        call,
+        .ask,
+        &.{},
+        ask_first.execution_authority.?,
+        ask_first.human_approval,
+    );
+    try std.testing.expectEqual(@as(usize, 2), ask_seq.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.deny, ask_second.decision);
 }

@@ -111,9 +111,9 @@ def kill_process_group(proc):
             pass
 
 
-def run_one(binary, server_count, fixture_path, runtime_bin, keep_trace=False, timeout_s=PROC_TIMEOUT_S):
-    # Use a short path under /tmp because Unix domain socket paths are limited to 103 bytes on macOS.
-    root = Path(tempfile.mkdtemp(prefix="fx-mcp-ready-", dir="/tmp"))
+def run_one(binary, server_count, fixture_path, runtime_bin, keep_trace=False, timeout_s=PROC_TIMEOUT_S, base_dir="/tmp"):
+    # Use a short path under /tmp by default because Unix domain socket paths are limited to 103 bytes on macOS.
+    root = Path(tempfile.mkdtemp(prefix="fx-mcp-ready-", dir=str(base_dir)))
     fx_home = root / "home" / ".fx"
     server = None
     proc = None
