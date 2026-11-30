@@ -10074,3 +10074,67 @@ describe.skipIf(process.platform !== "linux")("fx ask on a revoked terminal, Lin
     }
   }, 60_000);
 });
+
+describe.skipIf(process.platform !== "linux")("fx ask prompt on a revoked terminal, Linux", () => {
+  test("fx ask --no-save with stdin revoked ends quietly with 129 and writes nothing to stderr", async () => {
+    const home = realpathSync(createIsolatedTestHome());
+    const dir = join(home, "pty");
+    mkdirSync(dir);
+    const library = join(dir, "stdin-eio-linux.so");
+    const built = Bun.spawnSync(["cc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", join(import.meta.dirname, "fixtures", "stdin-eio-linux.c"), "-o", library, "-ldl"]);
+    expect(built.stderr.toString()).toBe("");
+    expect(built.exitCode).toBe(0);
+    const arm = join(dir, "stdin-eio.arm");
+    const record = join(dir, "stdin-eio.record");
+    const errPath = join(dir, "fx.stderr");
+    // The terminal is revoked from the start, so fx's stdin reads fail with EIO.
+    writeFileSync(arm, "");
+    const gateway = startFakeGateway([fakeGatewayFinalText("answer one\n")]);
+    mkdirSync(join(dir, "holder"));
+    const holder = await PtySession.launch({ bin: "/bin/sleep", args: ["600"], env: {}, cwd: home, dir: join(dir, "holder") });
+    try {
+      const ttyPath = readFileSync(join(dir, "holder", "tty"), "utf8").trim();
+      const fx = Bun.spawn(["/bin/sh", "-c", 'exec "$1" ask --no-save 0<"$2" 2>"$3"', "sh", FX_BIN, ttyPath, errPath], {
+        cwd: home,
+        env: fxChildEnv({
+          HOME: home,
+          FX_HOME: join(home, ".fx"),
+          AI_GATEWAY_API_KEY: "stdin-eio-key",
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_NO_OPEN_BROWSER: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          LD_PRELOAD: library,
+          FX_STDIN_EIO_ARM: arm,
+          FX_STDIN_EIO_RECORD: record,
+        }),
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "ignore",
+      });
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        fx.kill("SIGKILL");
+      }, 45_000);
+      try {
+        const exitCode = await fx.exited;
+        expect(timedOut).toBe(false);
+        expect(exitCode).toBe(129);
+        expect(readFileSync(errPath, "utf8")).toBe("");
+        expect(readFileSync(record, "utf8")).toContain("readv-eio");
+        expect(gateway.requests.length).toBe(0);
+      } finally {
+        clearTimeout(timer);
+      }
+    } finally {
+      await holder.dispose();
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }, 60_000);
+});
