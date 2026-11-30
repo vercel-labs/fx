@@ -15183,7 +15183,7 @@ test "FXC-2139 T4: Store.load OOM callers keep safe fallbacks and emit trace dia
         defer children2.deinit();
         var fixture2 = MailboxFixture{ .hold = true };
         defer fixture2.deinit();
-        const runtime2 = try Runtime.create(shot.allocator(), &children2, .{ .resolve_fn = MailboxFixture.resolve }, .{ .context = &fixture2, .run_fn = MailboxFixture.run, .restarting_fn = MailboxFixture.restarting });
+        const runtime2 = try Runtime.create(shot.allocator(), &children2, .{ .resolve_fn = MailboxFixture.resolve }, .{ .context = &fixture2, .run_fn = MailboxFixture.run, .restart_waits_fn = MailboxFixture.restartWaits });
         defer runtime2.deinit();
 
         // Fail initial load (:1964).

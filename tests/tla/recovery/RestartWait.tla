@@ -361,10 +361,11 @@ Next ==
     \/ CtrlG \/ AutoRestart \/ Release \/ Exit \/ Cancel \/ Done
     \/ Submit \/ IdleExit \/ CancelWhenIdle \/ CtrlGBusy
 
-\* fx's own steps happen; the person's (Start, Esc, CtrlG, Cancel) and a
-\* turn's own end may not.
+\* fx's own steps happen, a waiting message's start among them; the
+\* person's (Start, Esc, CtrlG, Cancel) and a turn's own end may not.
 Fairness ==
     /\ \A a \in Agents : WF_vars(Boundary(a)) /\ SF_vars(Hold(a)) /\ WF_vars(Return(a))
+    /\ \A s \in Subagents : WF_vars(Deliver(s))
     /\ WF_vars(Release) /\ WF_vars(Exit) /\ WF_vars(IdleExit)
 
 Spec == Init /\ [][Next]_vars /\ Fairness
