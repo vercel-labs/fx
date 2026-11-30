@@ -180,17 +180,14 @@ pub fn prepare(
         break :blk null;
     };
     defer if (fx_home) |path| alloc.free(path);
-    var cloned_pins: if (build_options.libfx) struct {} else ?mods_mod.ModPins = if (build_options.libfx) .{} else null;
+    var cloned_pins = cloneModPins(alloc, configs) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            debug_trace.logf("mcp", "ACP mod MCP pins not cloned err={s}", .{@errorName(err)});
+            return .{ .failed = try alloc.print("MCP servers from mods could not be pinned: {s}", .{@errorName(err)}) };
+        },
+    };
     defer if (comptime !build_options.libfx) if (cloned_pins) |*p| p.deinit(alloc);
-    if (comptime !build_options.libfx) {
-        if (configs.mod_pins) |*p| cloned_pins = p.clone(alloc, mods_mod.realModPinsOps()) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => blk: {
-                debug_trace.logf("mcp", "mod MCP pins not cloned err={s}", .{@errorName(err)});
-                break :blk null;
-            },
-        };
-    }
     const h = mcp_host.Host.create(alloc, io_mod.getIo(), configs.items.items, &inherited, .{
         .client_version = build_options.app_version,
         .credentials = .{ .detect = home },
@@ -213,6 +210,15 @@ pub fn prepare(
     return .{ .host = h };
 }
 
+fn cloneModPins(
+    alloc: Allocator,
+    configs: *const OwnedServerConfigs,
+) !if (build_options.libfx) struct {} else ?mods_mod.ModPins {
+    if (comptime build_options.libfx) return .{};
+    if (configs.mod_pins) |*p| return try p.clone(alloc, mods_mod.realModPinsOps());
+    return null;
+}
+
 /// Applies `configs` to a running host where it stands, as the terminal app's
 /// reload does (`Host.reload`). A server whose config is the same keeps
 /// running with its connection and calls. A removed or changed one stops, and
@@ -222,17 +228,11 @@ pub fn reloadHost(alloc: Allocator, host: *mcp_host.Host, configs: *const OwnedS
     // Read only while the host reloads.
     var inherited = try io_mod.cloneEnvironMap(alloc);
     defer inherited.deinit();
-    var cloned_pins: if (build_options.libfx) struct {} else ?mods_mod.ModPins = if (build_options.libfx) .{} else null;
+    var cloned_pins = cloneModPins(host.gpa, configs) catch |err| {
+        debug_trace.logf("mcp", "ACP mod MCP pins not cloned for reload err={s}", .{@errorName(err)});
+        return err;
+    };
     defer if (comptime !build_options.libfx) if (cloned_pins) |*p| p.deinit(host.gpa);
-    if (comptime !build_options.libfx) {
-        if (configs.mod_pins) |*p| cloned_pins = p.clone(host.gpa, mods_mod.realModPinsOps()) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => blk: {
-                debug_trace.logf("mcp", "mod MCP pins not cloned err={s}", .{@errorName(err)});
-                break :blk null;
-            },
-        };
-    }
     // The host owns these from here, also when the reload fails.
     try host.reloadWithPins(
         configs.items.items,
@@ -791,6 +791,77 @@ test "a session with no servers and no notes has no host" {
     var preparation = try prepare(alloc, &configs, "/tmp", .{}, null);
     defer preparation.deinit(alloc);
     try std.testing.expect(preparation == .none);
+}
+
+test "prepare fails and reloadHost returns error when ModPins.clone fails instead of passing null pins" {
+    if (comptime build_options.libfx) return;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "home/.fx/mods");
+    try tmp.dir.createDirPath(io, "workspace");
+    try tmp.dir.createDirPath(io, "src-alpha");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const mods_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/mods");
+    defer alloc.free(mods_dir);
+    const alpha_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src-alpha");
+    defer alloc.free(alpha_src);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src-alpha/mod.json",
+        .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"mcp\":{\"modsrv\":{\"command\":\"bin/srv\"}}}",
+    });
+    try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "alpha", alpha_src));
+
+    var env_map = std.process.Environ.Map.init(alloc);
+    defer env_map.deinit();
+    try env_map.put("HOME", home);
+    io_mod.setEnvironMap(&env_map);
+    defer io_mod.resetEnvironForTest();
+
+    var pinned = try mods_mod.loadModPins(alloc, mods_dir);
+    var loaded_mods = try mods_mod.loadModMcpServersFromPins(alloc, &pinned, &.{});
+    errdefer loaded_mods.deinit(alloc);
+
+    var configs: OwnedServerConfigs = .{
+        .items = loaded_mods.configs,
+        .mod_pins = pinned,
+        .mods_root = try alloc.dupe(u8, mods_dir),
+    };
+    loaded_mods.configs = .empty;
+    loaded_mods.deinit(alloc);
+    defer configs.deinit(alloc);
+
+    // Simulate the pinned version becoming unavailable before `prepare`/`reloadHost` clones pins.
+    var store_dir = try tmp.dir.openDir(io, "home/.fx/mods/.store", .{ .iterate = true });
+    defer store_dir.close(io);
+    var it = store_dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (std.mem.startsWith(u8, entry.name, "alpha-")) {
+            try store_dir.deleteTree(io, entry.name);
+            break;
+        }
+    }
+
+    var prep = try prepare(alloc, &configs, workspace, .{}, null);
+    defer prep.deinit(alloc);
+    try std.testing.expect(prep == .failed);
+
+    var inherited = try io_mod.cloneEnvironMap(alloc);
+    defer inherited.deinit();
+    const host = try mcp_host.Host.create(alloc, io, &.{}, &inherited, .{
+        .client_version = build_options.app_version,
+        .credentials = .{ .detect = home },
+        .workspace_root = workspace,
+    }, builtin_tools.registry);
+    defer host.destroy();
+
+    try std.testing.expectError(error.PinUnavailable, reloadHost(alloc, host, &configs));
 }
 
 test "ACP MCP parser handles fuzzed request bytes" {

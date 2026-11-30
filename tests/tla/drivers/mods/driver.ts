@@ -196,6 +196,14 @@ const SERVE_MUTANTS: Mutant[] = [
       planted: "        r.pin_tracker.releaseAll(r.gpa, false);",
     }],
   },
+  {
+    name: "allows mod servers to run without pins",
+    patches: [{
+      file: "runtime",
+      target: "            if (next_pins_opt) |np| {\n                try pt.held_versions.ensureUnusedCapacity(gpa, np.pins.len);",
+      planted: "            _ = next_pins_opt;\n            const unpinned_np: ?*mods.ModPins = null;\n            if (unpinned_np) |np| {\n                try pt.held_versions.ensureUnusedCapacity(gpa, np.pins.len);",
+    }],
+  },
 ];
 
 function generator(seed: number) {

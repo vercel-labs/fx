@@ -187,9 +187,13 @@ pub const ModPins = struct {
         }
         try cloned.ensureTotalCapacity(alloc, self.pins.len);
         for (self.pins) |p| {
-            switch (try pins.pinVersion(alloc, root_copy, p.name, p.token, ops.pin_ops)) {
+            const pin_res = try pins.pinVersion(alloc, root_copy, p.name, p.token, ops.pin_ops);
+            switch (pin_res) {
                 .pinned => |np| cloned.appendAssumeCapacity(np),
-                .not_installed, .bad_link, .busy => {},
+                .not_installed, .bad_link, .busy => {
+                    debug_trace.logf("mods", "mod pin clone failed mod={s} status={s}", .{ p.name, @tagName(pin_res) });
+                    return error.PinUnavailable;
+                },
             }
         }
         return .{
@@ -1046,4 +1050,46 @@ test "ModPins roots returns only real subfolders and withPinnedMods releases on 
     };
     ex.unlock(std.testing.io);
     ex.close(std.testing.io);
+}
+
+test "ModPins.clone returns error.PinUnavailable when a pinned mod version is no longer available" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(std.testing.io, "mods");
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, "mods", alloc);
+    defer alloc.free(root);
+    const src = try writeTestMod(alloc, &tmp, "src_alpha", "alpha", "1.0.0", &.{"skills"});
+    defer alloc.free(src);
+
+    var lock_state: TestLockState = .{};
+    const ops: ModPins.Ops = .{
+        .store_ops = testStore(root, &lock_state).ops,
+        .pin_ops = .{ .io = std.testing.io, .lock_deadline_ms = 20 },
+    };
+    try std.testing.expectEqual(store.Outcome.ok, try store.add(alloc, testStore(root, &lock_state), "alpha", src, null));
+
+    var set = try ModPins.load(alloc, root, ops);
+    defer set.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), set.pins.len);
+
+    // Delete the version folder in `.store` while the link remains; `clone` must fail
+    // rather than silently returning an empty pin list.
+    const store_rel = try std.Io.Dir.path.join(alloc, &.{ "mods", ".store" });
+    defer alloc.free(store_rel);
+    var store_dir = try tmp.dir.openDir(std.testing.io, store_rel, .{ .iterate = true });
+    defer store_dir.close(std.testing.io);
+    var folder_name: ?[]u8 = null;
+    defer if (folder_name) |f| alloc.free(f);
+    var it = store_dir.iterate();
+    while (try it.next(std.testing.io)) |entry| {
+        if (std.mem.startsWith(u8, entry.name, "alpha-")) {
+            folder_name = try alloc.dupe(u8, entry.name);
+            break;
+        }
+    }
+    try store_dir.deleteTree(std.testing.io, folder_name.?);
+
+    try std.testing.expectError(error.PinUnavailable, set.clone(alloc, ops));
 }

@@ -34,7 +34,7 @@ CONSTANTS NR, MaxVersion, MaxRetire, Bug
 
 ASSUME NR \in Nat /\ NR >= 1 /\ MaxVersion \in Nat /\ MaxVersion >= 1
 ASSUME MaxRetire \in Nat /\ MaxRetire >= 1
-ASSUME Bug \in {"none", "today", "no_collect_on_remove", "no_orphan_sweep", "release_on_reload", "release_on_first_exit", "outlives_reader", "no_restart"}
+ASSUME Bug \in {"none", "today", "no_collect_on_remove", "no_orphan_sweep", "release_on_reload", "release_on_first_exit", "outlives_reader", "no_restart", "unpinned_fallback"}
 
 Readers == 1..NR
 Versions == 1..MaxVersion
@@ -157,7 +157,7 @@ Reload(r) ==
     /\ ~(Bug = "no_restart" /\ loaded[r] # None)
     /\ serving[r] # None => retiring[r][serving[r]] < MaxRetire
     /\ LET old == loaded[r]
-           p1 == IF link = None THEN pins ELSE [pins EXCEPT ![link] = @ \cup {r}]
+           p1 == IF link = None \/ Bug = "unpinned_fallback" THEN pins ELSE [pins EXCEPT ![link] = @ \cup {r}]
            ret == IF serving[r] = None THEN retiring[r]
                   ELSE [retiring[r] EXCEPT ![serving[r]] = @ + 1]
            still_used == old # None /\ ret[old] > 0

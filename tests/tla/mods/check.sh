@@ -65,6 +65,7 @@ ModServe mods-serve-mutant-release-on-reload ServersFindFiles
 ModServe mods-serve-mutant-release-on-first-exit ServersFindFiles
 ModServe mods-serve-mutant-outlives-reader ServersFindFiles
 ModServe mods-serve-mutant-no-restart temporal
+ModServe mods-serve-mutant-unpinned-fallback ServersPinned
 ModCleanup mods-cleanup-group -
 ModCleanup mods-cleanup-today NoUseAfterFree
 ModCleanup mods-cleanup-mutant-no-await NoUseAfterFree
