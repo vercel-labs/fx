@@ -10820,6 +10820,52 @@ test "a turn that supersedes a failed kept turn with a reply is its copy only wi
     }
 }
 
+test "a fresh copy counts as kept when the reply it kept from before the summary was still pending" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model = "m".*;
+    var summary = "summary".*;
+    const language = types.ConversationLanguage.default();
+    const user: types.UserTurn = .{ .text = @constCast("work") };
+    const reply = (try signedReply(a, "done", "SIG_pending")).provider_replay.?;
+    const Next = struct { reply: types.ProviderReplay, kept: usize };
+    for ([_]Next{
+        // The fresh copy: the same prompt and the same signed reply.
+        .{ .reply = reply, .kept = 1 },
+        // The same prompt run again, which writes a new reply with the same
+        // text: only its signature differs.
+        .{ .reply = (try signedReply(a, "done", "SIG_retried")).provider_replay.?, .kept = 0 },
+    }) |next| {
+        // Turn 2 saves its last reply, which is not a step of its own: only
+        // the turn's end takes it, so the reader still holds it pending when
+        // the cut keeps it and when the next turn supersedes the failed turn.
+        // No call follows it, so only the reply can make that turn its copy.
+        const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+        try commitPlainTurn(s, "first");
+        const failed = s.beginCaptureTurn();
+        try s.appendProgress(user, .{}, .{});
+        const pending = try encodePiece(a, .{ .assistant = .{ .text = "done", .provider_replay = reply } });
+        _ = try s.write(&.{.{ .item = try s.item(a, .assistant, pending) }});
+        try testing.expect(try s.saveWorkspaceCapture(failed, capture_start_a, .start));
+        try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1 });
+        const later = s.beginCaptureTurnKeeping(null);
+        try s.appendProgress(user, .{}, .{});
+        _ = try s.saveWorkspaceCapture(later, capture_end_b, .end);
+        try s.commitTurnWithCaptures(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{}, .provider_replay = next.reply } }, language, later);
+        const id = try testing.allocator.dupe(u8, s.id());
+        defer testing.allocator.free(id);
+        s.close();
+        try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, superseded_type));
+        const counted = try restoredKeptTurns(&t, id);
+        try testing.expectEqual(@as(usize, 1), counted.after);
+        try testing.expectEqual(next.kept, counted.kept);
+    }
+}
+
 fn expectLines(expected: []const []const u8, actual: []const []const u8) !void {
     const same = expected.len == actual.len and for (expected, actual) |want, got| {
         if (!std.mem.eql(u8, want, got)) break false;
