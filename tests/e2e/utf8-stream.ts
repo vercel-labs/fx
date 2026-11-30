@@ -15,3 +15,16 @@ export class Utf8Stream {
     return this.decoder.decode();
   }
 }
+
+/** Reads a child's stdout and stderr to their ends, handing each piece of text to its callback as it arrives. */
+export async function readChildText(
+  child: { stdout: ReadableStream<Uint8Array>; stderr: ReadableStream<Uint8Array> },
+  onStdout: (text: string) => void,
+  onStderr: (text: string) => void,
+): Promise<void> {
+  const decoder = new TextDecoder();
+  const pump = async (stream: ReadableStream<Uint8Array>, add: (text: string) => void) => {
+    for await (const chunk of stream) add(decoder.decode(chunk, { stream: true }));
+  };
+  await Promise.all([pump(child.stdout, onStdout), pump(child.stderr, onStderr)]);
+}

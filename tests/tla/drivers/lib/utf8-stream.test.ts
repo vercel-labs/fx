@@ -8,7 +8,7 @@
 import { expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
-import { Utf8Stream } from "../../../e2e/utf8-stream";
+import { Utf8Stream, readChildText } from "../../../e2e/utf8-stream";
 
 const encoder = new TextEncoder();
 
@@ -17,6 +17,15 @@ function decodeChunks(chunks: Uint8Array[]): string {
   let text = "";
   for (const chunk of chunks) text += utf8.push(chunk);
   return text + utf8.end();
+}
+
+function streamOf(chunks: Uint8Array[]): ReadableStream<Uint8Array> {
+  return new ReadableStream({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(chunk);
+      controller.close();
+    },
+  });
 }
 
 test("a character split across two chunks comes out whole", () => {
@@ -31,6 +40,20 @@ test("a character split across three chunks comes out whole", () => {
 
 test("a stream that ends inside a character ends with U+FFFD", () => {
   expect(decodeChunks([encoder.encode("ok"), new Uint8Array([0xc3])])).toBe("ok\uFFFD");
+});
+
+test("a child's stdout and stderr keep their characters when their chunks alternate", async () => {
+  const eAcute = encoder.encode("é");
+  const euro = encoder.encode("€");
+  let stdout = "";
+  let stderr = "";
+  await readChildText(
+    { stdout: streamOf([eAcute.slice(0, 1), eAcute.slice(1)]), stderr: streamOf([euro.slice(0, 1), euro.slice(1)]) },
+    (text) => { stdout += text; },
+    (text) => { stderr += text; },
+  );
+  expect(stdout).toBe("é");
+  expect(stderr).toBe("€");
 });
 
 const REPO = join(import.meta.dir, "../../../..");
