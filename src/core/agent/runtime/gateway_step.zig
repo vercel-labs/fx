@@ -240,10 +240,42 @@ test "the first output time keeps the first output and passes every event on" {
     ObservedEvents.emit(&events, .{ .tool_input_delta = "{" });
     try std.testing.expectEqual(@as(?i64, null), events.first_output_at_ms);
     ObservedEvents.emit(&events, .{ .reasoning_delta = "think" });
-    const first = events.first_output_at_ms orelse return error.TestUnexpectedResult;
+    try std.testing.expect(events.first_output_at_ms != null);
+    // A known value shows whether a later output writes the time again; the
+    // clock alone can read the same millisecond twice.
+    events.first_output_at_ms = 1;
     ObservedEvents.emit(&events, .{ .content_delta = "text" });
-    try std.testing.expectEqual(@as(?i64, first), events.first_output_at_ms);
-    try std.testing.expectEqual(@as(usize, 4), upstream.count);
+    ObservedEvents.emit(&events, .{ .tool_started = .{ .id = "call_1", .name = "read" } });
+    try std.testing.expectEqual(@as(?i64, 1), events.first_output_at_ms);
+    try std.testing.expectEqual(@as(usize, 5), upstream.count);
+}
+
+test "a model call's output starts at its first output, once" {
+    const Capture = struct {
+        output_starts: usize = 0,
+        fn emit(raw: *anyopaque, _: usize, event: observation.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (event == .model_output_start) self.output_starts += 1;
+        }
+    };
+    const Upstream = struct {
+        fn emit(_: *anyopaque, _: agent_stream_provider.Event) void {}
+    };
+    var capture: Capture = .{};
+    var observer: observation.Observer = .{ .sink = .{ .context = &capture, .emit_fn = Capture.emit } };
+    const data: agent_stream_provider.RequestData = .{ .model = "fixture", .messages = &.{}, .tool_choice = .none, .provider_options = .{} };
+    var call = observer.beginModel(data, .agent);
+    var upstream: u8 = 0;
+    var events: ObservedEvents = .{ .upstream = .{ .context = &upstream, .emit_fn = Upstream.emit }, .observed = &call };
+    ObservedEvents.emit(&events, .{ .content_delta = "" });
+    ObservedEvents.emit(&events, .{ .reasoning_delta = "" });
+    ObservedEvents.emit(&events, .{ .tool_input_delta = "{" });
+    ObservedEvents.emit(&events, .{ .tool_input_progress = .{ .id = "call_1", .arguments = "{" } });
+    try std.testing.expectEqual(@as(usize, 0), capture.output_starts);
+    ObservedEvents.emit(&events, .{ .content_delta = "text" });
+    try std.testing.expectEqual(@as(usize, 1), capture.output_starts);
+    ObservedEvents.emit(&events, .{ .content_delta = "more" });
+    try std.testing.expectEqual(@as(usize, 1), capture.output_starts);
 }
 
 test "the time to first output is clamped to the trace's range" {
