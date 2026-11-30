@@ -5866,7 +5866,7 @@ pub fn Runtime(comptime App: type) type {
                     action_arena.allocator(),
                     call,
                     action_target,
-                    try tooling_presentation.subagentFailureLabel(action_arena.allocator(), call, result.output),
+                    try tooling_presentation.subagentFailureLabel(call, result.output),
                     &.{},
                 );
             // A failed MCP call's line says why, as it did live
