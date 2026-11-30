@@ -126,6 +126,8 @@ zig build
 
 Test your changes with the freshly built `./zig-out/bin/fx`, because a bare `fx` may be an older copy on your `PATH`.
 
+Google AI Ultra plan sign-in uses fx's own Google OAuth client. Forks and redistributions of fx must register their own Google OAuth client and must not reuse fx's. Google gives a new client plan sign-in only after it approves that client. A Gemini API key works with any build. [CONTRIBUTING.md](CONTRIBUTING.md#set-up-a-checkout) shows where the client goes.
+
 `zig build test` runs the unit tests, which sit next to the code they cover. The end-to-end tests in [`tests/e2e/`](tests/e2e) drive the built binary through tmux and need [Bun](https://bun.sh).
 
 The source is laid out like this:
