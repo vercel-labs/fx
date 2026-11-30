@@ -133,7 +133,7 @@ const result = await runTlc(dir, "TraceAgentsMenu", "TraceAgentsMenu.cfg", ["Age
 const recorded = traces.reduce((sum, trace) => sum + Math.max(0, trace.length - 1), 0);
 if (result.exitCode !== 0) {
   console.error(`FAIL TLC rejected a run of the binary: ${result.violated ?? `exit ${result.exitCode}`}`);
-  const trace = /Error: .*\n[\s\S]*?(?=\n\n\d+ states generated|$)/.exec(result.output)?.[0] ?? result.output.slice(-3000);
+  const trace = /Error: .*\n[\s\S]*?(?=\n\n\d+(?:,\d+)* states generated|$)/.exec(result.output)?.[0] ?? result.output.slice(-3000);
   console.error(trace.split("\n").slice(0, 60).join("\n"));
   console.error(`TLC log: ${join(dir, "tlc.log")}`);
   process.exitCode = 1;

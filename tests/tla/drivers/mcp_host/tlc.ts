@@ -4,7 +4,7 @@
 import { closeSync, cpSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
-import { TLA_ROOT, tlcToolchain } from "../lib/tlc";
+import { TLA_ROOT, summaryCountsOf, tlcToolchain } from "../lib/tlc";
 
 export const here = import.meta.dirname;
 export const tlaDir = join(TLA_ROOT, "mcp_host");
@@ -63,11 +63,10 @@ export async function runTlc(opts: {
     clearTimeout(timer);
   } finally { closeSync(fd); }
   const output = readFileSync(log, "utf8");
-  const stats = /([\d,]+) states generated, ([\d,]+) distinct states found, ([\d,]+) states left on queue/.exec(output);
-  const num = (s?: string) => (s === undefined ? undefined : Number(s.replaceAll(",", "")));
+  const counts = summaryCountsOf(output);
   return {
     label: opts.label, module: opts.module, config: cfgName, command, exit, seconds: (Date.now() - started) / 1000, log, output,
-    generated: num(stats?.[1]), distinct: num(stats?.[2]), queued: num(stats?.[3]),
+    generated: counts?.generated, distinct: counts?.distinct, queued: counts?.left,
     violated: /Invariant (\w+) is violated/.exec(output)?.[1],
     action: /Action property (\w+) is violated/.exec(output)?.[1],
     temporal: output.includes("Temporal properties were violated"),

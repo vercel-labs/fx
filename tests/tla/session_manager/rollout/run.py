@@ -47,10 +47,10 @@ def classify(returncode, output, mode, expected=None):
 
 
 def statistics(output):
-    match = re.search(r'([\d,]+) states generated, ([\d,]+) distinct states found, ([\d,]+) states left on queue', output)
+    summaries = re.findall(r'(\d+(?:,\d+)*) states generated, (\d+(?:,\d+)*) distinct states found, (\d+(?:,\d+)*) states left on queue', output)
     result = {}
-    if match:
-        result.update(zip(('generated', 'distinct', 'queued'), (int(x.replace(',', '')) for x in match.groups())))
+    if summaries:
+        result.update(zip(('generated', 'distinct', 'queued'), (int(x.replace(',', '')) for x in summaries[-1])))
     depth = re.search(r'depth of the complete state graph search is (\d+)', output)
     if depth:
         result['depth'] = int(depth.group(1))
