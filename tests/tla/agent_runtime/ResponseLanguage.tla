@@ -40,10 +40,14 @@
 (*           clause or from lacking a trusted word: English in quotation   *)
 (*           marks, brackets, or a code span, a closing quote mark or      *)
 (*           bracket after the punctuation that ends the sentence before a *)
-(*           bare clause, as in `again."` or `again.)`, or a lone backtick *)
-(*           inside a fenced block before one                              *)
-(*   suffix  a bare clause has an English function word before an ending  *)
-(*           that English does not use, such as Turkish "And'a"            *)
+(*           bare clause, as in `again."`, `again.)`, or `again.」`, or a  *)
+(*           lone backtick inside a fenced block, a quotation, or brackets *)
+(*           before one                                                    *)
+(*   suffix  an English function word of a bare clause, or its only       *)
+(*           trusted English word, has something English does not put     *)
+(*           after an apostrophe: another ending, as in Turkish "And'a" or *)
+(*           "What'a", or more after the apostrophe or ending, as in       *)
+(*           "And'-a", "And''a", or "And's1"                               *)
 (*   long    a request in another script has fewer than eight letters of   *)
 (*           its own, or quotes English with more than four times as many  *)
 (*                                                                         *)
@@ -96,7 +100,7 @@ Prompts == {p \in AllPrompts :
               /\ p.space => (p.lang = "other" /\ p.bare)
               /\ p.eol => (p.lang = "other" /\ p.bare)
               /\ p.quoted => (p.lang = "other" /\ (p.bare \/ ~p.word))
-              /\ p.suffix => (p.lang = "other" /\ p.bare)
+              /\ p.suffix => (p.lang = "other" /\ (p.bare \/ ~p.word))
               /\ p.long => (p.lang = "other" /\ p.script = "nonlatin")
               /\ (p.lang = "other" /\ p.script = "latin" /\ ~p.switch /\ p.word)
                      => (p.accent \/ p.mark \/ p.bare \/ AllowUnmarked)}
@@ -146,8 +150,8 @@ BreakHides == Bug = "break_hides"
 \* clause open after a closing quote mark or bracket, and ended a code span at
 \* any run of backticks.
 QuoteHides == Bug \in {"quote_hides", "fourth_cut"}
-\* suffix_hides: an English function word counted before any ending after an
-\* apostrophe.
+\* suffix_hides: an English function word or trusted word counted before any
+\* ending after an apostrophe, or with more after it.
 SuffixHides == Bug \in {"suffix_hides", "fourth_cut"}
 \* long_hides: a request in another script read as Latin when it had fewer than
 \* eight letters of its own or the English it quoted had more than four times
@@ -170,7 +174,7 @@ BareSeen(p) ==
     /\ ~(SuffixHides /\ p.suffix)
 
 \* has_english_authority_signal: the scan finds a word the guard trusts.
-WordSeen(p) == p.word \/ (QuoteHides /\ p.quoted)
+WordSeen(p) == p.word \/ (QuoteHides /\ p.quoted) \/ (SuffixHides /\ p.suffix)
 
 \* The script that evidence and the letter count in infer_expectation see.
 ScriptSeen(p) == IF LongHides /\ p.long THEN "latin" ELSE p.script
