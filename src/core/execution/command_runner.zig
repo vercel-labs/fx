@@ -698,7 +698,7 @@ fn waitForForegroundTarget(
         }
         const wait_ns = pace.next(
             io_mod.milliTimestamp(),
-            descendants.processes.items.len,
+            descendants.activeProcessCount(),
             request != .none or termination_started_ms != null,
             deadline_ms,
         );
@@ -7486,6 +7486,10 @@ test "refreshForegroundTargetTree prunes exited short-lived children while keepi
         try parent.stdin.?.writeStreamingAll(io, "\n");
         try std.testing.expectEqual(@as(usize, 1), try parent.stdout.?.readStreaming(io, &.{&byte}));
         try std.testing.expectEqual(@as(u8, 'D'), byte[0]);
+    }
+    if (comptime builtin.target.os.tag == .macos) {
+        // Advance past the macOS lineage cooldown so the final check prunes immediately without sleeping.
+        descendants.last_macos_lineage_scan_ms = null;
     }
     try refreshForegroundTargetTreeWithAdditionalRoot(&descendants, parent.id.?, own_root.id.?);
     try std.testing.expect(descendants.root != null);

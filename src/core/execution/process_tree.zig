@@ -85,6 +85,9 @@ const TrackedProcess = struct {
     /// A stop pass stopped this process, and this tracker has not killed or
     /// resumed it since.
     stopped: bool = false,
+    /// Already confirmed `.gone`; kept on macOS until the next lineage scan
+    /// so its `macos_unique_id` can adopt grandchildren without re-scanning it.
+    exited: bool = false,
 };
 
 const ProcessSnapshot = struct {
@@ -204,6 +207,7 @@ pub const Tracker = struct {
     darwin_process_witness: ?DarwinPipeIdentity = null,
     darwin_process_witness_fd: ?std.posix.fd_t = null,
     macos_root_started_at_us: ?u64 = null,
+    last_macos_lineage_scan_ms: ?i64 = null,
     /// A scan skipped a process it could not read. The tracker never tracks
     /// it, so no signal reaches it. The mark is for the trace: it does not
     /// change what a signal pass returns.
@@ -287,6 +291,7 @@ pub const Tracker = struct {
         var parent_index: usize = 0;
         while (parent_index < self.processes.items.len) : (parent_index += 1) {
             const parent = self.processes.items[parent_index];
+            if (parent.exited) continue;
             const actual = (self.scanSnapshotWith(parent.pid, Effects) catch continue) orelse continue;
             if (!shouldTraverseParent(parent.identity, actual.identity)) continue;
             try self.appendDirectChildren(parent);
@@ -335,6 +340,7 @@ pub const Tracker = struct {
                 if (try self.trackLineageProcess(pid)) changed = true;
             }
         }
+        self.last_macos_lineage_scan_ms = io_mod.milliTimestamp();
     }
 
     pub fn signalAll(self: *Tracker, signal: std.posix.SIG) usize {
@@ -508,6 +514,7 @@ pub const Tracker = struct {
             }
         }
         for (self.processes.items) |process| {
+            if (process.exited) continue;
             const actual = captureSnapshot(self.alloc, process.pid) catch continue;
             if (process.identity.eql(actual.identity) and snapshotIsAlive(actual)) return true;
         }
@@ -628,6 +635,7 @@ pub const Tracker = struct {
         command_session: std.posix.pid_t,
         comptime Effects: type,
     ) CompletionStanding {
+        if (process.exited) return .gone;
         const actual = Effects.capture(self.alloc, process.pid) catch |err| switch (err) {
             error.ProcessNotFound => return .gone,
             // An unreadable process stays attached, so cleanup still tries
@@ -792,6 +800,7 @@ pub const Tracker = struct {
         for (self.processes.items) |*process| {
             if (process.pid != pid) continue;
             process.identity = snapshot.identity;
+            process.exited = false;
             return;
         }
         try self.processes.append(self.alloc, .{
@@ -844,52 +853,105 @@ pub const Tracker = struct {
     }
 
     fn trackLineageProcess(self: *Tracker, pid: std.posix.pid_t) !bool {
-        const snapshot = captureSnapshot(self.alloc, pid) catch return false;
-        if (!couldBelongByStart(
-            self.macos_root_started_at_us,
-            snapshot.started_at_us,
-        )) return false;
-        const parent_unique_id = snapshot.parent_unique_id orelse return false;
+        if (comptime builtin.target.os.tag != .macos) return false;
+        // Check start time first (one syscall) so processes older than the root skip further probes.
+        var info: Darwin.ProcBsdInfo = undefined;
+        readPidInfo(SystemLibproc, pid, Darwin.proc_pid_bsd_info, std.mem.asBytes(&info)) catch return false;
+        const started_at_us = darwinStartTimeUs(info.pbi_start_tvsec, info.pbi_start_tvusec);
+        if (!couldBelongByStart(self.macos_root_started_at_us, started_at_us)) return false;
+
+        var unique: Darwin.ProcUniqueIdentifierInfo = undefined;
+        readPidInfo(SystemLibproc, pid, Darwin.proc_pid_unique_identifier_info, std.mem.asBytes(&unique)) catch return false;
+        const identity: Identity = .{ .macos_unique_id = unique.p_uniqueid };
+        const parent_unique_id = unique.p_puniqueid;
         if (!self.containsMacOSUniqueId(parent_unique_id) and
             !try self.processHasBoundWitness(pid))
         {
             return false;
         }
         if (self.root) |root| {
-            if (root.pid == pid and root.identity.eql(snapshot.identity)) return false;
+            if (root.pid == pid and root.identity.eql(identity)) return false;
         }
         for (self.processes.items) |*process| {
             if (process.pid != pid) continue;
-            if (process.identity.eql(snapshot.identity)) return false;
-            process.identity = snapshot.identity;
+            if (process.identity.eql(identity)) return false;
+            process.identity = identity;
+            process.exited = false;
             return true;
         }
         try self.processes.append(self.alloc, .{
             .pid = pid,
-            .identity = snapshot.identity,
+            .identity = identity,
         });
         return true;
     }
 
+    pub fn activeProcessCount(self: *const Tracker) usize {
+        var count: usize = 0;
+        for (self.processes.items) |process| {
+            if (!process.exited) count += 1;
+        }
+        return count;
+    }
+
+    const macos_lineage_prune_interval_ms: i64 = 250;
+
     /// Drops tracked descendants that have exited or whose PID was reused.
     /// Keeps entries that temporarily cannot be read so cleanup still tries to
-    /// signal them. On macOS, scans process lineage first when at least one
-    /// entry would be dropped so a live grandchild is adopted before its exited
-    /// parent's `macos_unique_id` leaves the list. If the lineage scan fails,
-    /// keeps all entries this round.
+    /// signal them. On macOS, marks `.gone` entries as exited in one pass and
+    /// scans process lineage at most once per `macos_lineage_prune_interval_ms`
+    /// before compacting them out so a live grandchild is adopted while its
+    /// exited parent's `macos_unique_id` is still in the list. During cooldown
+    /// or if the lineage scan fails, keeps all entries this round.
     pub fn pruneExited(self: *Tracker) void {
         if (comptime builtin.target.os.tag == .macos) {
-            if (!self.anyTrackedProcessGone()) return;
-            self.refreshLineageProcesses() catch return;
+            self.pruneMacOSExitedAt(io_mod.milliTimestamp(), SystemLineageScan);
+            return;
         }
         _ = self.compactTrackedProcesses(false);
     }
 
-    fn anyTrackedProcessGone(self: *const Tracker) bool {
-        for (self.processes.items) |process| {
-            if (checkTrackedProcessAlive(self.alloc, process) == .gone) return true;
+    const SystemLineageScan = struct {
+        fn run(tracker: *Tracker) !void {
+            return tracker.refreshLineageProcesses();
         }
-        return false;
+    };
+
+    fn macosLineageScanDue(self: *const Tracker, now_ms: i64) bool {
+        const last_ms = self.last_macos_lineage_scan_ms orelse return true;
+        return now_ms -% last_ms >= macos_lineage_prune_interval_ms;
+    }
+
+    fn pruneMacOSExitedAt(self: *Tracker, now_ms: i64, comptime LineageScan: type) void {
+        var any_exited = false;
+        for (self.processes.items) |*process| {
+            if (process.exited) {
+                any_exited = true;
+                continue;
+            }
+            if (checkTrackedProcessAlive(self.alloc, process.*) == .gone) {
+                process.exited = true;
+                any_exited = true;
+            }
+        }
+        if (!any_exited or !self.macosLineageScanDue(now_ms)) return;
+
+        const old_len = self.processes.items.len;
+        LineageScan.run(self) catch return;
+        self.last_macos_lineage_scan_ms = now_ms;
+
+        var write_index: usize = 0;
+        for (self.processes.items[0..old_len]) |process| {
+            if (!process.exited) {
+                self.processes.items[write_index] = process;
+                write_index += 1;
+            }
+        }
+        for (self.processes.items[old_len..]) |process| {
+            self.processes.items[write_index] = process;
+            write_index += 1;
+        }
+        self.processes.items.len = write_index;
     }
 
     fn compactTrackedProcesses(
@@ -2843,6 +2905,68 @@ test "pruneExited keeps entries on macOS when refreshLineageProcesses fails" {
     });
     tracker.pruneExited();
     try std.testing.expectEqual(@as(usize, 1), tracker.processes.items.len);
+}
+
+test "pruneMacOSExitedAt bounds lineage scans to macos_lineage_prune_interval_ms and keeps exited entries until scanned" {
+    if (builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var exited = try std.process.spawn(io, .{
+        .argv = &.{"/usr/bin/true"},
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    const dead_pid = exited.id.?;
+    _ = try exited.wait(io);
+
+    var live = try std.process.spawn(io, .{
+        .argv = &.{ "sleep", "30" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer _ = live.kill(io);
+    const live_snap = try captureMacOSSnapshot(live.id.?);
+
+    const ScanState = struct {
+        var calls: usize = 0;
+        var adopted_pid: std.posix.pid_t = 0;
+        var adopted_identity: Identity = undefined;
+    };
+    ScanState.calls = 0;
+    ScanState.adopted_pid = live.id.?;
+    ScanState.adopted_identity = live_snap.identity;
+
+    const FakeScan = struct {
+        fn run(tracker: *Tracker) !void {
+            ScanState.calls += 1;
+            try tracker.processes.append(tracker.alloc, .{
+                .pid = ScanState.adopted_pid,
+                .identity = ScanState.adopted_identity,
+            });
+        }
+    };
+
+    var tracker = try Tracker.init(alloc);
+    defer tracker.deinit();
+
+    // Seed an exited entry while inside the 250 ms cooldown: no lineage scan runs and the entry stays.
+    tracker.last_macos_lineage_scan_ms = 1_000;
+    try tracker.processes.append(alloc, .{
+        .pid = dead_pid,
+        .identity = .{ .macos_unique_id = 42 },
+    });
+    tracker.pruneMacOSExitedAt(1_000 + Tracker.macos_lineage_prune_interval_ms - 1, FakeScan);
+    try std.testing.expectEqual(@as(usize, 0), ScanState.calls);
+    try std.testing.expectEqual(@as(usize, 1), tracker.processes.items.len);
+
+    // At the cooldown boundary, one lineage scan runs before pruning and adopted grandchildren stay.
+    tracker.pruneMacOSExitedAt(1_000 + Tracker.macos_lineage_prune_interval_ms, FakeScan);
+    try std.testing.expectEqual(@as(usize, 1), ScanState.calls);
+    try std.testing.expectEqual(@as(usize, 1), tracker.processes.items.len);
+    try std.testing.expectEqual(live.id.?, tracker.processes.items[0].pid);
 }
 
 fn sampleTrackedProcessActivity(
