@@ -5883,8 +5883,8 @@ describe("acp: model-independent", () => {
   test(
     "an editor that shows notices gets the third output limit cut in a row as a warning notice and the saved reply as an agent message",
     async () => {
-      // The third cut ends the turn. The warning sits beside the
-      // max_output_tokens stop reason, and the reply fx saves stays in the
+      // The third cut ends the turn. The warning sits beside the ACP v1
+      // max_tokens stop reason, and the reply fx saves stays in the
       // conversation (`tests/tla/acp/AcpNotices.tla` ConversationStaysMessages).
       const root = createIsolatedRoot("fx-acp-length-three-notices-");
       const gateway = startFakeGateway([1, 2, 3].map((n) => fakeGatewaySse([
@@ -5896,7 +5896,7 @@ describe("acp: model-independent", () => {
         await startNoticeSession(client, root.workspace, { session: { notices: {} } });
 
         const cut = await noticeTurn(client, "Answer past the output limit three times.");
-        expect(cut.stopReason).toBe("max_output_tokens");
+        expect(cut.stopReason).toBe("max_tokens");
         // Two notes that fx goes on, then the warning.
         expect(cut.notices.map((notice) => notice.severity)).toEqual(["info", "info", "warning"]);
         expect(cut.notices[0]!.title).toStartWith("The reply reached its output limit before its tool call was complete.");
