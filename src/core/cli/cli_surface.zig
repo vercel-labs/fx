@@ -549,7 +549,7 @@ const LoadCatalogStartupStateWithAuthModeFn = *const fn (Allocator, host.SecretS
 const LoadStartupStatusWithAuthModeFn = *const fn (Allocator, host.SecretStore, []const u8, usize, credentials.AuthMode) anyerror!app_lifecycle.StartupStatus;
 const EnvironMapFn = *const fn (?*anyopaque) ?*const std.process.Environ.Map;
 const ReadMaskedKeyFn = *const fn (?*anyopaque, Allocator, WriteFn, ?*anyopaque) anyerror![]u8;
-const SetupTerminalAvailableFn = *const fn (?*anyopaque) bool;
+const SetupTerminalAvailableFn = *const fn (?*anyopaque) error{TerminalHungUp}!bool;
 const LoginProviderChoice = union(enum) {
     no_terminal,
     cancelled,
@@ -2869,7 +2869,7 @@ fn runPasteSetup(
         try writePasteFailure(alloc, deps, command, "stored API keys are disabled by FX_DISABLE_KEYCHAIN");
         return false;
     }
-    if (!deps.setup_terminal_available(deps.setup_ctx)) {
+    if (!try deps.setup_terminal_available(deps.setup_ctx)) {
         try writePasteFailure(alloc, deps, command, "an interactive terminal is required to paste an API key");
         return false;
     }
@@ -2922,8 +2922,9 @@ fn runGooglePlanLogin(alloc: Allocator, cfg: Config, deps: RunDeps) !RunResult {
     const email = runGoogleLoginAttempt(alloc, cfg, deps, false) catch |err| switch (err) {
         error.GoogleScopeMissing => blk: {
             try writeStderr(deps, "Google did not grant permission to run Gemini models on your Google AI Pro or Ultra plan.\n");
-            if (!deps.setup_terminal_available(deps.setup_ctx) or !promptYesNoConsentRetry(deps)) {
-                if (!deps.setup_terminal_available(deps.setup_ctx)) {
+            const can_ask = try deps.setup_terminal_available(deps.setup_ctx);
+            if (!can_ask or !promptYesNoConsentRetry(deps)) {
+                if (!can_ask) {
                     try writeStderr(deps, "Run fx login google to try again.\n");
                 }
                 return .handled_failure;
@@ -3026,7 +3027,7 @@ fn storeGeminiInteractiveDefault(_: ?*anyopaque) host.SecretStoreWriteError!bool
 /// Reads a Gemini API key with the same choice as the AI Gateway paste: the
 /// Keychain prompt when it stores the key, otherwise the hidden input here.
 fn runGeminiPasteSetup(alloc: Allocator, deps: RunDeps, command: []const u8) !bool {
-    if (!deps.setup_terminal_available(deps.setup_ctx)) {
+    if (!try deps.setup_terminal_available(deps.setup_ctx)) {
         try writePasteFailure(alloc, deps, command, "an interactive terminal is required to paste an API key");
         return false;
     }
@@ -3110,9 +3111,15 @@ fn runGoogleLogout(alloc: Allocator, cfg: Config, deps: RunDeps, disconnect: boo
     return .handled_success;
 }
 
-fn setupTerminalAvailableDefault(_: ?*anyopaque) bool {
-    return std.c.isatty(std.posix.STDIN_FILENO) != 0 and
-        std.c.isatty(std.posix.STDERR_FILENO) != 0;
+/// Whether stdin and stderr are terminals a key can be pasted into. A
+/// terminal that hung up is an error, so the command ends quietly instead of
+/// saying it needs a terminal.
+fn setupTerminalAvailableDefault(_: ?*anyopaque) error{TerminalHungUp}!bool {
+    ui_terminal.requireTerminals(std.posix.STDIN_FILENO, std.posix.STDERR_FILENO) catch |err| switch (err) {
+        error.NotATerminal => return false,
+        error.TerminalHungUp => return error.TerminalHungUp,
+    };
+    return true;
 }
 
 fn readMaskedKeyDefault(
@@ -3175,12 +3182,7 @@ const MaskedKeyRawMode = struct {
     }
 
     fn enableFds(stdin_fd: std.posix.fd_t, stderr_fd: std.posix.fd_t) !MaskedKeyRawMode {
-        if (std.c.isatty(stdin_fd) == 0 or
-            std.c.isatty(stderr_fd) == 0)
-        {
-            if (ui_terminal.terminalInputGone(stdin_fd)) return error.TerminalHungUp;
-            return error.NotATerminal;
-        }
+        try ui_terminal.requireTerminals(stdin_fd, stderr_fd);
 
         var self: MaskedKeyRawMode = .{ .stdin_fd = stdin_fd };
         self.original = io_mod.tcgetattr(stdin_fd) catch |err| {
@@ -3211,10 +3213,7 @@ const MaskedKeyRawMode = struct {
             raw.cc[vmin_idx] = 1;
             raw.cc[vtime_idx] = 0;
         }
-        io_mod.tcsetattr(stdin_fd, .FLUSH, raw) catch |err| {
-            if (ui_terminal.terminalInputGone(stdin_fd)) return error.TerminalHungUp;
-            return err;
-        };
+        try ui_terminal.tcsetattrOrHangUp(stdin_fd, .FLUSH, raw);
         self.active = true;
         return self;
     }
@@ -7619,6 +7618,37 @@ test "login google --api-key refuses without a terminal and saves nothing" {
     try std.testing.expect((try gemini_api_key.load(alloc)) == null);
 }
 
+test "login --api-key on a terminal that hung up ends quietly and saves nothing" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var environ = std.process.Environ.Map.init(alloc);
+    defer environ.deinit();
+    try putGeminiTestHome(&environ, home);
+    defer io_mod.resetEnvironForTest();
+
+    for ([_][]const [:0]const u8{
+        &.{ "login", "--api-key" },
+        &.{ "login", "google", "--api-key" },
+    }) |args| {
+        var capture = CaptureOutput.init(alloc);
+        defer capture.deinit();
+        capture.setup_terminal_hung_up = true;
+        var cfg = testConfig();
+        cfg.secret_store = capture.secretStore();
+
+        try std.testing.expectError(error.TerminalHungUp, runIfRequestedWithDeps(alloc, args, cfg, capture.deps()));
+        try std.testing.expectEqualStrings("", capture.stderr.written());
+        try std.testing.expectEqualStrings("", capture.stdout.written());
+        try std.testing.expectEqual(@as(usize, 0), capture.setup_store_calls);
+        try std.testing.expectEqual(@as(usize, 0), capture.gemini_interactive_calls);
+        try std.testing.expectEqual(@as(usize, 0), capture.setup_read_calls);
+    }
+    try std.testing.expect((try gemini_api_key.load(alloc)) == null);
+}
+
 test "login google without --api-key exits 1 when the build has no Google client secret" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -8675,6 +8705,7 @@ const CaptureOutput = struct {
     setup_interactive_store: bool = false,
     setup_store_disabled: bool = false,
     setup_terminal: bool = true,
+    setup_terminal_hung_up: bool = false,
     gemini_interactive: bool = false,
     gemini_interactive_calls: usize = 0,
     login_choice: LoginProviderChoice = .no_terminal,
@@ -8730,8 +8761,9 @@ fn captureStderr(ctx: ?*anyopaque, text: []const u8) !void {
     try capture.stderr.writer.writeAll(text);
 }
 
-fn captureSetupTerminalAvailable(ctx: ?*anyopaque) bool {
+fn captureSetupTerminalAvailable(ctx: ?*anyopaque) error{TerminalHungUp}!bool {
     const capture: *CaptureOutput = @ptrCast(@alignCast(ctx.?));
+    if (capture.setup_terminal_hung_up) return error.TerminalHungUp;
     return capture.setup_terminal;
 }
 
