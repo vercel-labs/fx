@@ -24,7 +24,6 @@ import {
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
-  turnSettled,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
 import { copyV1Fixture, savedSession, savedSessionIds, savedText, savedToolResults, sessionDir, storeRoot, withoutConversionNotice } from "./saved-sessions";
@@ -1015,7 +1014,7 @@ describe("session recovery", () => {
       await tui.waitForComposer(TIMEOUT);
       await tui.waitForText("CONV_FIRST_ANSWER", TIMEOUT);
       await tui.sendText("Continue the same conversation.");
-      await tui.waitForPane((pane) => pane.includes("CONTINUE_DISCOVERY_OK") && turnSettled(pane), TIMEOUT);
+      await tui.waitForReplyAndTurnEnd("CONTINUE_DISCOVERY_OK", TIMEOUT);
       await tui.waitForComposer(TIMEOUT);
       await tui.sendText("/quit");
       expect(await tui.waitForSessionEnd(TIMEOUT)).toBe(true);
@@ -1042,8 +1041,8 @@ describe("session recovery", () => {
       const fixture = createFixture("fx-legacy-resume-flow-");
       const legacy = createLegacySession(fixture, version);
       const gateway = startFakeGateway([
-        fakeGatewayFinalText("LEGACY_CONTINUE_SAVED"),
         fakeGatewayFinalText("LEGACY_EXACT_REOPEN_SAVED"),
+        fakeGatewayFinalText("LEGACY_CONTINUE_SAVED"),
       ], LEGACY_GATEWAY_OPTIONS);
       let tui: TmuxSession | null = null;
       try {
@@ -1063,7 +1062,9 @@ describe("session recovery", () => {
         // only it, as no blank session is ever kept.
         const savedSessions = () => existsSync(storeRoot(fixture.home)) ? savedSessionIds(fixture.home) : [];
         const initialArgs = entry === "/resume" ? [] : entry === "-r" ? ["-r"] : ["--resume", legacy.id];
-        for (const [index, args] of [initialArgs, ["-c"], ["--resume", legacy.id]].entries()) {
+        // `-c` opens the session the app last worked in, so it comes after the
+        // exact reopen's turn: the first open, with no turn, is not work (D104).
+        for (const [index, args] of [initialArgs, ["--resume", legacy.id], ["-c"]].entries()) {
           const stderrPath = join(fixture.root, `legacy-${index}.stderr`);
           tui = await TmuxSession.create({
             cmd: [FX_BIN, ...args].map((arg) => JSON.stringify(arg)).join(" "),
@@ -1095,7 +1096,7 @@ describe("session recovery", () => {
 
           // First close without a prompt; reopening must not resurrect recovery work.
           if (index > 0) {
-            const reply = index === 1 ? "LEGACY_CONTINUE_SAVED" : "LEGACY_EXACT_REOPEN_SAVED";
+            const reply = index === 1 ? "LEGACY_EXACT_REOPEN_SAVED" : "LEGACY_CONTINUE_SAVED";
             await tui.sendText(`Continue the migrated conversation after reopen ${index}.`);
             await tui.waitForText(reply, TIMEOUT);
             await tui.waitForComposer(TIMEOUT);

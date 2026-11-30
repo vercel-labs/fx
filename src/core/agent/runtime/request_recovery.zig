@@ -27,9 +27,12 @@
 //! from the main thread. One fx process runs main, its subagents and other
 //! instances, and each can have a request in flight.
 //!
-//! The module retries every transient failure for as long as it lasts, and fx
-//! adds no limit of its own: only Esc ends a request whose failures keep
-//! coming.
+//! Without a retry budget (`retry_budget_ms == null`), the module retries every
+//! transient failure for as long as it lasts, except for unreadable replies and
+//! OS errors that Zig has no name for: only Esc ends a request whose other
+//! failures keep coming. `fx ask` sets `retry_budget_ms` (5 minutes from the
+//! request's first failure), after which transient failures end the request on
+//! its error.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -42,6 +45,8 @@ const runtime_deps = @import("deps.zig");
 
 pub const Failure = recovery.Failure;
 pub const Send = recovery.Send;
+/// The longest `Failure.cause_text` the status line shows.
+pub const max_cause_text_bytes = recovery.max_cause_text_bytes;
 
 /// The module expects `tick` at least once a second from `start` until
 /// `finish`; a send on the wire ticks this often.
@@ -78,6 +83,12 @@ pub fn failureKind(cause: types.ModelRecoveryCause) ?Failure.Kind {
 /// that sends one every time is broken, not having a bad moment.
 const max_unreadable_replies = 3;
 
+/// The OS errors that Zig has no name for one request takes before its turn
+/// ends. Their cause is not known, so one that comes back every time is taken
+/// as a defect, not a bad moment on the network. Other network failures in
+/// between do not count.
+const max_unnamed_os_errors = 3;
+
 /// Whether the store now holds a login the waiting request can send, other
 /// than the one the provider refused, as another fx process that signs in
 /// saves.
@@ -94,6 +105,9 @@ pub const RequestRecovery = struct {
     /// for example with Enter. Null on hosts that cannot ask the user, which
     /// end the turn instead (`canAskUser`).
     continue_flag: ?*std.atomic.Value(bool) = null,
+    /// Optional retry budget in milliseconds from a request's first failure.
+    /// Only `fx ask` sets this; null keeps retrying without a time cap.
+    retry_budget_ms: ?u64 = null,
     /// Set by the same host when the sign-in it opened for this request
     /// closes without a new login (`recovery.Event.sign_in_closed`).
     sign_in_closed_flag: ?*std.atomic.Value(bool) = null,
@@ -105,6 +119,9 @@ pub const RequestRecovery = struct {
     /// Replies this request could not read. Touched only by the request's
     /// own thread.
     unreadable_replies: u8 = 0,
+    /// Sends that failed with an OS error Zig has no name for. Touched only
+    /// by the request's own thread.
+    unnamed_os_errors: u8 = 0,
     /// Links the request into `registry` while it is registered. Guarded by
     /// `registry_mutex`, not `mutex`.
     registry_node: std.DoublyLinkedList.Node = .{},
@@ -147,6 +164,8 @@ pub const RequestRecovery = struct {
     /// What `closeForYield` replaced, so a cancelled restart can put the
     /// request back (`reopenAfterYield`).
     before_yield: ?BeforeYield = null,
+    /// The module ended this request because its `retry_budget_ms` passed.
+    budget_exhausted: bool = false,
     next_beat_ms: u64 = 0,
     /// Tests run on this virtual boot clock, so a 30-second wait takes no
     /// real time.
@@ -193,7 +212,13 @@ pub const RequestRecovery = struct {
             debug_trace.eventf("recovery", "answer_dropped", self.trace_ctx, "event=sign_in_closed origin=start reason=nothing_waits_for_it", .{});
         };
         const from = resumed orelse Resume{};
-        return self.event(.{ .start = .{ .fast = fast, .resume_from = from.record, .crashes = from.crashes, .continues = from.continues } });
+        return self.event(.{ .start = .{
+            .fast = fast,
+            .resume_from = from.record,
+            .crashes = from.crashes,
+            .continues = from.continues,
+            .retry_budget_ms = self.retry_budget_ms,
+        } });
     }
 
     /// Whether `start` ended the request at the crash-loop guard. Only `start`
@@ -360,8 +385,8 @@ pub const RequestRecovery = struct {
     }
 
     /// Reports a failed send. Returns the send the module asks for at once,
-    /// which only compaction and a sign-in failure the user already answered
-    /// do. Any other kind makes the module wait or ask the user; the caller
+    /// which only compaction, a sign-in failure the user already answered, a
+    /// blocked reply, and a refusal of the send's effort updates do. Any other kind makes the module wait or ask the user; the caller
     /// then calls `waitForSend`.
     pub fn failed(self: *RequestRecovery, failure: Failure) !?Send {
         // An answer given before this failure answers nothing, except a
@@ -392,16 +417,26 @@ pub const RequestRecovery = struct {
         return self.deliverAnswer(.user_continue, "host");
     }
 
+    /// Whether the request ended because its `retry_budget_ms` passed.
+    pub fn budgetExhausted(self: *RequestRecovery) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.budget_exhausted;
+    }
+
     /// Waits for the module's next send, delivering `tick` every
     /// `wait_tick_ms`, `user_continue` when the continue flag is set or
     /// `sign_in_renewed` finds a new login, and `sign_in_closed` when the
-    /// sign-in closed flag is set. Returns null when the cancel flag is set;
-    /// the caller then runs its cancel path, which calls `cancel`.
+    /// sign-in closed flag is set. Returns null when the cancel flag is set
+    /// or the retry budget already ended the request; the caller checks
+    /// `budgetExhausted` before running its cancel path.
     pub fn waitForSend(self: *RequestRecovery) !?Send {
         var next_tick_ms = self.nowMs() +| wait_tick_ms;
         var next_sign_in_check_ms = self.nowMs() +| sign_in_check_ms;
         while (true) {
             if (self.cancel_flag.load(.seq_cst)) return null;
+            if (self.budgetExhausted()) return null;
             if (self.continue_flag) |flag| if (flag.swap(false, .seq_cst)) {
                 if (try self.deliverAnswer(.user_continue, "wait")) |send| return send;
             };
@@ -534,6 +569,14 @@ pub const RequestRecovery = struct {
         return self.unreadable_replies >= max_unreadable_replies;
     }
 
+    /// Counts a send that failed with an OS error Zig has no name for, and
+    /// says whether it is the last one: at `max_unnamed_os_errors` the turn
+    /// ends with the error instead of another resend.
+    pub fn unnamedOsErrorEndsRequest(self: *RequestRecovery) bool {
+        self.unnamed_os_errors +|= 1;
+        return self.unnamed_os_errors >= max_unnamed_os_errors;
+    }
+
     pub fn attempt(self: *RequestRecovery) u16 {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -664,6 +707,7 @@ pub const RequestRecovery = struct {
     /// the plan's send, which the caller carries out.
     fn stepLocked(self: *RequestRecovery, value: recovery.Event) !?Send {
         switch (value) {
+            .start => self.budget_exhausted = false,
             .failed => |failure| self.last_failure = failure.kind,
             else => {},
         }
@@ -677,12 +721,13 @@ pub const RequestRecovery = struct {
             self.responded = false;
         }
         if (plan.send != null or plan.status != null or plan.finish != null) {
-            debug_trace.eventf("recovery", "step", self.trace_ctx, "event={s} now_ms={d} attempt={d} send={s} no_fast={} status={s} finish={s}", .{
+            debug_trace.eventf("recovery", "step", self.trace_ctx, "event={s} now_ms={d} attempt={d} send={s} no_fast={} no_effort_updates={} status={s} finish={s}", .{
                 @tagName(value),
                 now_ms,
                 self.attempts,
                 if (plan.send != null) "true" else "false",
                 self.send.no_fast,
+                self.send.no_effort_updates,
                 if (plan.status) |status| @tagName(status.kind) else "none",
                 if (plan.finish) |finish| @tagName(finish) else "none",
             });
@@ -704,6 +749,25 @@ pub const RequestRecovery = struct {
             .crash_loop => {
                 self.recovery_shown = false;
                 self.stopped_by_crash_loop = true;
+            },
+            // The retry budget passed (`fx ask`): drop any saved record and
+            // keep `recovery_shown` set so `endWithError` emits `failed` even
+            // when the first failure exceeded the budget.
+            .failed => {
+                if (self.record_live) {
+                    debug_trace.eventf("recovery", "record_dropped", self.trace_ctx, "reason=retry_budget_exhausted cause={s} attempt={d}", .{
+                        if (self.last_failure) |cause| @tagName(cause) else "none",
+                        self.attempts,
+                    });
+                    _ = self.saveLocked(.clear);
+                }
+                self.recovery_shown = true;
+                self.budget_exhausted = true;
+                debug_trace.eventf("recovery", "retry_budget_exhausted", self.trace_ctx, "cause={s} attempt={d} budget_ms={d}", .{
+                    if (self.last_failure) |cause| @tagName(cause) else "none",
+                    self.attempts,
+                    self.retry_budget_ms orelse 0,
+                });
             },
         };
         return plan.send;
@@ -840,6 +904,19 @@ test "a transient failure waits with the module's status, then resends" {
     const retrying = fake.route_recovery_statuses.items[fake.route_recovery_statuses.items.len - 1];
     try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.retrying, retrying.kind);
     try std.testing.expect(std.mem.startsWith(u8, retrying.text.slice(), "Connection lost · retrying · attempt 2"));
+}
+
+test "a custom connection's longest words for a first response that ran out fit the status line" {
+    const configured_provider = @import("../../config/configured_provider.zig");
+    const text_utils = @import("../../shared/text_utils.zig");
+    var buf: [max_cause_text_bytes]u8 = undefined;
+    const longest = agent_stream_provider.expiredWaitCause(&buf, .{
+        .wait = .awaiting_head,
+        .connection = text_utils.repeat("a", configured_provider.max_id_bytes),
+        // The longest bound that is not whole seconds.
+        .bound_ms = configured_provider.max_timeout_ms - 1,
+    }) orelse return error.TestExpectedNamedWait;
+    try std.testing.expectEqual(@as(usize, 147), longest.len);
 }
 
 test "the first output clears the status and success reports the recovery" {
@@ -1748,4 +1825,39 @@ test "ten thousand failures in a row keep every wait within its cap and never st
     }
     try std.testing.expect(longest >= 24_000);
     _ = try request.cancel();
+}
+
+test "a retry budget ends transient retries and emits failed status even on the first failure" {
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    request.retry_budget_ms = 1_500;
+    defer request.deinit();
+
+    _ = try request.start(false, null);
+    _ = try request.failed(.{ .kind = .server });
+    try std.testing.expect(!request.budgetExhausted());
+    _ = (try request.waitForSend()) orelse return error.TestExpectedSend;
+    _ = try request.failed(.{ .kind = .server });
+    try std.testing.expect(request.budgetExhausted());
+    try std.testing.expectEqual(@as(?Send, null), try request.waitForSend());
+    request.endWithError();
+    const last = fake.route_recovery_statuses.items[fake.route_recovery_statuses.items.len - 1];
+    try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.failed, last.kind);
+    try std.testing.expectEqual(@as(?Failure.Kind, .server), last.failure);
+
+    // An oversized Retry-After on attempt 1 ends at once with cause rate_limited.
+    var immediate = RequestRecovery.init(&deps, &cancel_flag, .{});
+    immediate.retry_budget_ms = 300_000;
+    defer immediate.deinit();
+    _ = try immediate.start(false, null);
+    _ = try immediate.failed(.{ .kind = .rate_limited, .retry_after_ms = 300_001 });
+    try std.testing.expect(immediate.budgetExhausted());
+    immediate.endWithError();
+    const ended = fake.route_recovery_statuses.items[fake.route_recovery_statuses.items.len - 1];
+    try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.failed, ended.kind);
+    try std.testing.expectEqual(@as(?Failure.Kind, .rate_limited), ended.failure);
+    try std.testing.expectEqual(@as(usize, 1), ended.attempt);
 }

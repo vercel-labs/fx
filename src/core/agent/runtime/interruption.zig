@@ -281,8 +281,10 @@ pub fn persistFailedPartialTurnOnce(
 }
 
 /// Saves the turn as interrupted with a failed terminal reason, with or
-/// without partial text. The crash-loop guard saves with none, as the cancel
-/// path does for a resumed request that sends nothing.
+/// without partial text, and with the user's message and the turn's steps so
+/// far, so no launch finds it open. A turn that failed before the model wrote
+/// anything and the crash-loop guard save with none, as the cancel path does
+/// for a resumed request that sends nothing.
 pub fn persistFailedTurnOnce(
     hooks: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,

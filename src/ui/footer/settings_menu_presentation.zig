@@ -349,7 +349,6 @@ const test_snapshot: settings_catalog.Snapshot = .{
     .statusline_context = true,
     .statusline_session = false,
     .statusline_workspace = false,
-    .startup_scrollback = true,
     .prompt_history = true,
     .sound_level = "on",
 };
@@ -495,6 +494,9 @@ test "settings menu renders category tabs and a flat full list through the VT" {
     try std.testing.expect(std.mem.find(u8, text.items, "Status line context") != null);
     try std.testing.expect(std.mem.find(u8, text.items, "Interface") == null);
     text.clearRetainingCapacity();
-    try grid.rowTextTrimmed(16, &text);
+    try grid.rowTextTrimmed(15, &text);
     try std.testing.expect(std.mem.find(u8, text.items, "Prompt history") != null);
+    text.clearRetainingCapacity();
+    try grid.rowTextTrimmed(16, &text);
+    try std.testing.expect(std.mem.find(u8, text.items, "Rex session names") != null);
 }

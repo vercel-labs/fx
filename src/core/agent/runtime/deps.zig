@@ -8,6 +8,7 @@ const session_codec = @import("../../session/session_codec.zig");
 const command_admission = @import("../../permissions/command_admission.zig");
 const permission_auto_classifier = @import("../../permissions/auto_classifier.zig");
 const model_capabilities = @import("../../config/model_capabilities.zig");
+const model_provider = @import("../../config/model_provider.zig");
 const model_catalog = @import("../../gateway/model_catalog.zig");
 const types = @import("../../shared/types.zig");
 const worker_runtime = @import("../worker_runtime.zig");
@@ -170,6 +171,18 @@ pub const OutOfCreditsChoice = enum {
     cancel,
 };
 
+/// The user's answer when a provider's daily limit is reached.
+pub const DailyLimitChoice = enum {
+    /// "Switch to another model": end the turn with the prompt back in the
+    /// composer and the model picker open.
+    switch_model,
+    /// "Use a Gemini API key": end the turn with the prompt back in the
+    /// composer and `/provider google api-key` open.
+    use_api_key,
+    /// "Cancel this turn", or Esc.
+    cancel,
+};
+
 pub const CredentialRefreshMode = auth_runtime.CredentialRefreshMode;
 
 /// Ordered text emitted by the agent runtime. Payloads are borrowed for the
@@ -179,7 +192,18 @@ pub const TextEmission = union(enum) {
     assistant_source: []const u8,
     assistant_rendered: []const u8,
     assistant_restarted: []const u8,
+    /// fx's own text about the turn, such as a notice that it resends.
     operational: []const u8,
+    /// Operational text that says why the turn failed, sent as the turn
+    /// ends. A host shows it as `operational` text; ACP keeps it an agent
+    /// message even for a client that shows notices, since a client may
+    /// ignore notices (`tests/tla/acp/AcpNotices.tla` FailureReportIsMessage).
+    turn_failure: []const u8,
+    /// Operational text fx saves as the assistant's reply, such as "Done."
+    /// for a reply with no text. A host shows it as `operational` text; ACP
+    /// keeps it an agent message so the turn matches what session/load
+    /// replays (`tests/tla/acp/AcpNotices.tla` ConversationStaysMessages).
+    saved_reply: []const u8,
 };
 
 /// Accent colors for diff add/remove markers. Named fields so the two styles
@@ -200,6 +224,22 @@ pub const RefreshedGatewayCredential = struct {
     gateway_team: ?[]u8 = null,
     /// That team's slug, which fx shows the user.
     gateway_team_label: ?[]u8 = null,
+};
+
+/// The tone a hook's notice shows with. A failure or a dropped answer is a warning; the rest are neutral.
+pub const HookNoticeTone = enum { neutral, warning };
+
+/// One hook notice with the tone it shows with.
+pub const HookNotice = struct {
+    tone: HookNoticeTone,
+    text: []const u8,
+};
+
+/// The provider and model a waiting request continues with, as the worker
+/// holds them: its own copy, set under that worker's lock.
+pub const CurrentSelection = struct {
+    provider: model_provider.ProviderId,
+    model: []u8,
 };
 
 pub const AgentRuntimeDeps = struct {
@@ -276,7 +316,7 @@ pub const AgentRuntimeDeps = struct {
     /// seconds to stop holds neither the turn's end nor the next prompt.
     /// Hosts without steering leave it unset.
     stop_steering_detached_commands: ?*const fn (ctx: *anyopaque, turn_id: u64) anyerror!void = null,
-    append_runtime_context: *const fn (ctx: *anyopaque, arena: Allocator, messages: *std.ArrayList(ChatMessage)) anyerror!void,
+    append_runtime_context: *const fn (ctx: *anyopaque, arena: Allocator, model: []const u8, messages: *std.ArrayList(ChatMessage)) anyerror!void,
     append_static_context: ?*const fn (ctx: *anyopaque, arena: Allocator, messages: *std.ArrayList(ChatMessage)) anyerror!void = null,
     validate_tool_call: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall) anyerror!ToolCallValidationResult = null,
     snapshot_mcp_definition: ?*const fn (*anyopaque, Allocator, []const u8, types.McpToolBinding) anyerror!@import("../../tooling/tool_mcp_runtime.zig").DefinitionSnapshot = null,
@@ -289,6 +329,7 @@ pub const AgentRuntimeDeps = struct {
     /// Admission consumes `prepared`; callers must not retry the same value through the raw callback.
     request_prepared_file_mutation_permission: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, prepared: *tool_admission.PreparedFileMutationCall, review_turn: permission_auto_classifier.ReviewTurnContext, permission_mode: PermissionMode, local_grants: []const PermissionGrant, live_authority: ?LiveToolAuthority, advertised_dynamic_tool_names: []const []const u8) anyerror!command_admission.PermissionOutcome = null,
     resolve_tool_action_display_target: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall) anyerror!?[]const u8 = null,
+    resolve_command_placement: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall) anyerror!?types.CommandPlacement = null,
     describe_tool_action: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) anyerror![]const u8,
     describe_tool_action_completed: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) anyerror![]const u8,
     describe_tool_action_denied: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, advertised_dynamic_tool_names: []const []const u8) anyerror![]const u8,
@@ -358,22 +399,31 @@ pub const AgentRuntimeDeps = struct {
     /// session after a main-model completion and before its tool calls run.
     /// Another process may have taken the session over.
     confirm_session_writer: ?*const fn (ctx: *anyopaque) anyerror!void = null,
-    propagate_grant: *const fn (ctx: *anyopaque, tool_name: []const u8, target_path: []const u8) anyerror!void,
+    propagate_grant: *const fn (ctx: *anyopaque, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) anyerror!void,
     push_event: *const fn (ctx: *anyopaque, event: WorkerEvent) anyerror!void,
     push_text: *const fn (ctx: *anyopaque, emission: TextEmission) anyerror!void,
     push_reasoning_delta: ?*const fn (ctx: *anyopaque, delta: []const u8) anyerror!void = null,
     push_tool_lifecycle: *const fn (ctx: *anyopaque, event: types.ToolLifecycleEvent) anyerror!void = discardToolLifecycle,
     push_diff_block: *const fn (ctx: *anyopaque, payload: DiffEntryPayload) anyerror!void,
     push_system_notice: *const fn (ctx: *anyopaque, text: []const u8) anyerror!void,
+    /// The text that ends a turn on an error, such as a provider's error
+    /// event. A host that sets no hook shows it as a system notice. ACP sets
+    /// one to keep it an agent message, since a client may ignore a notice
+    /// and this text is then the only reason the turn ended
+    /// (`tests/tla/acp/AcpNotices.tla` NoTurnEndingNotice).
+    push_turn_failure_notice: ?*const fn (ctx: *anyopaque, text: []const u8) anyerror!void = null,
     push_interactive_notice: ?*const fn (ctx: *anyopaque, notice: types.SemanticNotice) anyerror!void = null,
     /// Source-limit notices use a session-scoped deduplicating path when the
     /// host provides one; ordinary system notices remain unaffected.
     push_context_notice: ?*const fn (ctx: *anyopaque, text: []const u8) anyerror!void = null,
+    /// Shows a hook's notice with its tone, under topic `hooks`. Null: the notice goes to `push_system_notice`.
+    push_hook_notice: ?*const fn (ctx: *anyopaque, tone: HookNoticeTone, text: []const u8) anyerror!void = null,
     /// A notice the person should see once in a live session, however many
     /// turns repeat its cause. The host shows it where they read the
     /// transcript and drops a text it has already shown. Null: the host has
-    /// no session to remember it in, and the notice is not shown.
-    push_session_notice: ?*const fn (ctx: *anyopaque, text: []const u8) anyerror!void = null,
+    /// no session to remember it in, and the notice is not shown. The topic
+    /// labels the notice where the host shows it, such as `effort`.
+    push_session_notice: ?*const fn (ctx: *anyopaque, topic: []const u8, text: []const u8) anyerror!void = null,
     push_route_recovery_status: *const fn (ctx: *anyopaque, status: types.RouteRecoveryStatus) anyerror!void = discardRouteRecoveryStatus,
     /// Saves a recovery status in the session log's open turn, as a
     /// `model_recovery` item. `RequestRecovery` calls it when the status's
@@ -398,6 +448,13 @@ pub const AgentRuntimeDeps = struct {
     /// Asks the user what to do when the account is out of credits, and
     /// blocks until they answer. Only the TUI sets it.
     ask_out_of_credits: ?*const fn (ctx: *anyopaque) anyerror!OutOfCreditsChoice = null,
+    /// Asks the user what to do when a provider's daily limit is reached, and
+    /// blocks until they answer. Only the TUI sets it.
+    ask_daily_limit: ?*const fn (ctx: *anyopaque, model: []const u8, offer_api_key: bool) anyerror!DailyLimitChoice = null,
+    /// The provider and model a waiting request continues with, taken once
+    /// from the worker's own copy so the worker thread never touches the
+    /// view's strings. Null: the request keeps the job's model.
+    continue_selection: ?*const fn (ctx: *anyopaque, alloc: Allocator) anyerror!?CurrentSelection = null,
     /// A request that waited for a sign-in found the login another fx
     /// process stored, and sends again with no answer from the host. The TUI
     /// marks the turn as working for Herdr. Null: nothing marks it.
@@ -424,9 +481,32 @@ pub const AgentRuntimeDeps = struct {
     // colors never change after startup (they are theme-independent).
     diff_marker_styles: DiffMarkerStyles = .{},
 
+    /// Shows a hook's notice with its tone. Without `push_hook_notice`, the text goes out as a system notice.
+    pub fn pushHookNotice(self: *const AgentRuntimeDeps, tone: HookNoticeTone, text: []const u8) !void {
+        if (self.push_hook_notice) |push| return push(self.ctx, tone, text);
+        return self.push_system_notice(self.ctx, text);
+    }
+
     pub fn pushContextNotice(self: *const AgentRuntimeDeps, text: []const u8) !void {
         if (self.push_context_notice) |push| return push(self.ctx, text);
         return self.push_system_notice(self.ctx, text);
+    }
+
+    /// A warning in the transcript where the host shows one, else the plain system notice.
+    pub fn pushWarningNotice(self: *const AgentRuntimeDeps, text: []const u8) !void {
+        if (self.push_interactive_notice) |push| return push(self.ctx, .{ .topic = "", .tone = .warning, .body = text });
+        return self.push_system_notice(self.ctx, text);
+    }
+
+    pub fn pushTurnFailureNotice(self: *const AgentRuntimeDeps, text: []const u8) !void {
+        if (self.push_turn_failure_notice) |push| return push(self.ctx, text);
+        return self.push_system_notice(self.ctx, text);
+    }
+
+    /// A turn failure that a host without a turn-failure hook shows as a warning.
+    pub fn pushTurnFailureWarning(self: *const AgentRuntimeDeps, text: []const u8) !void {
+        if (self.push_turn_failure_notice) |push| return push(self.ctx, text);
+        return self.pushWarningNotice(text);
     }
 
     pub fn executeToolCall(self: *const AgentRuntimeDeps, request: ToolExecutionRequest) !ToolExecutionResult {

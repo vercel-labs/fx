@@ -8,6 +8,7 @@ const io_mod = @import("../shared/io.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 const self_exe = @import("../shared/self_exe.zig");
 const config_runtime = @import("../config/config_runtime.zig");
+const env_settings = @import("../config/env_settings.zig");
 const session_child_store = @import("../session/session_child_store.zig");
 const artifact_digest = @import("../session/artifact_digest.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -40,9 +41,22 @@ pub const Config = struct {
     /// Shell snapshot epoch of the remembered grant that admitted a `user`
     /// profile command, or null when it was not admitted by a grant.
     shell_grant_epoch: ?u64 = null,
+    /// How long a stop waits after SIGTERM before SIGKILL, in milliseconds and
+    /// positive. Null keeps the built-in grace, 700 ms. The parent's own
+    /// escalation waits 100 ms longer.
+    termination_grace_ms: ?i64 = null,
+    /// What a timeout does. A local command is killed at once (`force`). A runner
+    /// launch gets the stop a `stop` gets (`graceful`): SIGTERM, then SIGKILL
+    /// after the grace, so the runner can clean up its remote command (spec L3, R2.3).
+    timeout_stop: TimeoutStop = .force,
     /// Variables added to the command's environment after `AI_AGENT`,
     /// such as the `fx mcp call` bridge's address. Borrowed for the run.
     extra_environment: []const EnvironmentVariable = &.{},
+    /// Optional lifecycle hooks for the spawned command process (`pid` is valid
+    /// between `on_process_started` and `on_process_exited`).
+    process_observer_ctx: ?*anyopaque = null,
+    on_process_started: ?*const fn (ctx: ?*anyopaque, pid: std.posix.pid_t, include_root: bool) void = null,
+    on_process_exited: ?*const fn (ctx: ?*anyopaque) void = null,
 };
 
 pub const EnvironmentVariable = struct {
@@ -102,8 +116,12 @@ const foreground_session_token = "__fx_foreground_session__";
 const foreground_session_ready_byte: u8 = 0x1e;
 const foreground_session_release_byte: u8 = 0x06;
 const foreground_session_setup_timeout_ms: i64 = 5000;
+pub const TimeoutStop = enum { force, graceful };
 const foreground_target_termination_grace_ms: i64 = 700;
 const foreground_target_cleanup_wait_ms: i64 = 250;
+/// The parent waits this much longer than the supervisor's grace before it
+/// sends SIGKILL itself, so the supervisor's own SIGKILL comes first.
+const parent_termination_escalation_margin_ms: i64 = 100;
 /// How long `finishDetachedSession` waits after closing the lifeline. The
 /// supervisor's own cleanup ends within its termination grace and cleanup
 /// wait; the rest is margin.
@@ -163,6 +181,84 @@ fn readForegroundSessionInputExact(buffer: []u8) !void {
     }
 }
 
+/// What the foreground supervisor's control argument carries: the deadline
+/// (null for none) and the stop grace after SIGTERM.
+const ForegroundSessionControl = struct {
+    deadline_ms: ?i64,
+    termination_grace_ms: i64,
+    /// The request the deadline makes: a graceful stop or a force kill.
+    at_deadline: ForegroundSessionTerminationRequest,
+};
+
+/// Parses `<deadline|none>` or `<deadline|none>:<grace_ms>`. Without a grace the
+/// supervisor uses `foreground_target_termination_grace_ms`.
+fn parseForegroundSessionControl(text: []const u8) !ForegroundSessionControl {
+    var fields = std.mem.splitScalar(u8, text, ':');
+    const deadline_text = fields.next() orelse return error.InvalidForegroundSessionInvocation;
+    const deadline_ms: ?i64 = if (std.mem.eql(u8, deadline_text, "none"))
+        null
+    else
+        std.fmt.parseInt(i64, deadline_text, 10) catch
+            return error.InvalidForegroundSessionInvocation;
+    const termination_grace_ms: i64 = if (fields.next()) |grace_text| blk: {
+        const grace = std.fmt.parseInt(i64, grace_text, 10) catch
+            return error.InvalidForegroundSessionInvocation;
+        if (grace <= 0) return error.InvalidForegroundSessionInvocation;
+        break :blk grace;
+    } else foreground_target_termination_grace_ms;
+    const at_deadline: ForegroundSessionTerminationRequest = if (fields.next()) |mode| blk: {
+        if (std.mem.eql(u8, mode, "force")) break :blk .force;
+        if (std.mem.eql(u8, mode, "graceful")) break :blk .graceful;
+        return error.InvalidForegroundSessionInvocation;
+    } else .force;
+    if (fields.next() != null) return error.InvalidForegroundSessionInvocation;
+    return .{
+        .deadline_ms = deadline_ms,
+        .termination_grace_ms = termination_grace_ms,
+        .at_deadline = at_deadline,
+    };
+}
+
+/// Writes the control argument that `parseForegroundSessionControl` reads. A
+/// null grace writes the deadline alone, so the supervisor keeps its built-in
+/// grace.
+fn formatForegroundSessionControl(
+    scratch: Allocator,
+    deadline_ms: ?i64,
+    termination_grace_ms: ?i64,
+    at_deadline: ForegroundSessionTerminationRequest,
+) ![]const u8 {
+    const deadline_text = if (deadline_ms) |value|
+        try scratch.print("{d}", .{value})
+    else
+        "none";
+    if (at_deadline == .graceful) {
+        const grace = termination_grace_ms orelse foreground_target_termination_grace_ms;
+        if (grace <= 0) return error.InvalidTerminationGrace;
+        return scratch.print("{s}:{d}:graceful", .{ deadline_text, grace });
+    }
+    const grace = termination_grace_ms orelse return deadline_text;
+    if (grace <= 0) return error.InvalidTerminationGrace;
+    return scratch.print("{s}:{d}", .{ deadline_text, grace });
+}
+
+/// The request a deadline makes: a graceful stop for a runner launch (spec L3),
+/// a force kill for a local command, as `main` has always done.
+fn deadlineRequest(stop: TimeoutStop) ForegroundSessionTerminationRequest {
+    return switch (stop) {
+        .force => .force,
+        .graceful => .graceful,
+    };
+}
+
+/// The signal a timed-out run sends its process group or supervisor first.
+fn timeoutIntent(stop: TimeoutStop) TerminationIntent {
+    return switch (stop) {
+        .force => .force,
+        .graceful => .cooperative,
+    };
+}
+
 pub fn runForegroundSessionBootstrap(args: []const [:0]const u8) !void {
     if (comptime !supports_foreground_session) {
         return error.OperationUnsupported;
@@ -170,11 +266,8 @@ pub fn runForegroundSessionBootstrap(args: []const [:0]const u8) !void {
     if (!isForegroundSessionInvocation(args) or args.len < 3) {
         return error.InvalidForegroundSessionInvocation;
     }
-    const deadline_ms = if (std.mem.eql(u8, args[1], "none"))
-        null
-    else
-        std.fmt.parseInt(i64, args[1], 10) catch
-            return error.InvalidForegroundSessionInvocation;
+    const supervisor_control = try parseForegroundSessionControl(args[1]);
+    const deadline_ms = supervisor_control.deadline_ms;
     const command_session = std.c.setsid();
     if (command_session == -1) return error.ForegroundSessionSetupFailed;
 
@@ -294,6 +387,8 @@ pub fn runForegroundSessionBootstrap(args: []const [:0]const u8) !void {
         if (process_witness) |*witness| witness else null,
         deadline_ms,
         command_session,
+        supervisor_control.termination_grace_ms,
+        supervisor_control.at_deadline,
     ) catch |err| {
         target.kill(zio);
         writeForegroundSessionReplaceFailure(failure_nonce, err);
@@ -357,12 +452,13 @@ fn decideForegroundTerminationAction(
     termination_started_ms: ?i64,
     forced: bool,
     now_ms: i64,
+    termination_grace_ms: i64,
 ) ForegroundTerminationAction {
     if (forced or request == .none) return .none;
     if (request == .force) return .force;
     const started_ms = termination_started_ms orelse return .begin_graceful;
     if (now_ms >= started_ms and
-        now_ms - started_ms >= foreground_target_termination_grace_ms)
+        now_ms - started_ms >= termination_grace_ms)
     {
         return .force;
     }
@@ -374,11 +470,12 @@ fn foregroundRequestAtDeadline(
     owner_alive: bool,
     deadline_ms: ?i64,
     now_ms: i64,
+    at_deadline: ForegroundSessionTerminationRequest,
 ) ForegroundSessionTerminationRequest {
     if (!owner_alive) return .force;
     if (observed != .none) return observed;
     const deadline = deadline_ms orelse return .none;
-    return if (now_ms >= deadline) .force else .none;
+    return if (now_ms >= deadline) at_deadline else .none;
 }
 
 fn foregroundSessionOwnerAlive() bool {
@@ -506,6 +603,8 @@ fn waitForForegroundTarget(
     process_witness: ?*const process_tree.DarwinProcessWitness,
     deadline_ms: ?i64,
     command_session: std.posix.pid_t,
+    termination_grace_ms: i64,
+    at_deadline: ForegroundSessionTerminationRequest,
 ) !std.process.Child.Term {
     const target_pid = target.id orelse return error.ForegroundTargetMissing;
     var descendants = try process_tree.Tracker.init(std.heap.page_allocator);
@@ -541,6 +640,7 @@ fn waitForForegroundTarget(
             owner_alive,
             deadline_ms,
             now_ms,
+            at_deadline,
         );
         if (request == .force) {
             @as(*volatile std.c.sig_atomic_t, &foreground_session_termination_request).* =
@@ -553,6 +653,7 @@ fn waitForForegroundTarget(
             now_ms,
             &termination_started_ms,
             &forced,
+            termination_grace_ms,
         );
 
         if (waiter.isReady()) {
@@ -565,6 +666,7 @@ fn waitForForegroundTarget(
                 io_mod.milliTimestamp(),
                 &termination_started_ms,
                 &forced,
+                termination_grace_ms,
             );
             if (termination_started_ms) |started_ms| {
                 try waitForForegroundTargetDescendants(
@@ -572,6 +674,7 @@ fn waitForForegroundTarget(
                     target_pid,
                     started_ms,
                     &forced,
+                    termination_grace_ms,
                 );
                 return term;
             }
@@ -595,7 +698,7 @@ fn waitForForegroundTarget(
         }
         const wait_ns = pace.next(
             io_mod.milliTimestamp(),
-            descendants.processes.items.len,
+            descendants.activeProcessCount(),
             request != .none or termination_started_ms != null,
             deadline_ms,
         );
@@ -653,15 +756,24 @@ fn refreshForegroundTargetTree(
     descendants: *process_tree.Tracker,
     target_pid: std.posix.pid_t,
 ) !void {
+    return refreshForegroundTargetTreeWithAdditionalRoot(descendants, target_pid, std.c.getpid());
+}
+
+fn refreshForegroundTargetTreeWithAdditionalRoot(
+    descendants: *process_tree.Tracker,
+    target_pid: std.posix.pid_t,
+    additional_root_pid: std.posix.pid_t,
+) !void {
     try descendants.refresh(target_pid);
     if (comptime builtin.target.os.tag == .linux) {
-        try descendants.refreshAdditionalRoot(std.c.getpid());
+        try descendants.refreshAdditionalRoot(additional_root_pid);
     }
     if (comptime builtin.target.os.tag == .macos) {
         if (foregroundSessionTerminationRequest() != .none) {
             try descendants.refreshLineageProcesses();
         }
     }
+    descendants.pruneExited();
 }
 
 fn advanceForegroundTargetTermination(
@@ -670,12 +782,14 @@ fn advanceForegroundTargetTermination(
     now_ms: i64,
     termination_started_ms: *?i64,
     forced: *bool,
+    termination_grace_ms: i64,
 ) void {
     switch (decideForegroundTerminationAction(
         request,
         termination_started_ms.*,
         forced.*,
         now_ms,
+        termination_grace_ms,
     )) {
         .none => {},
         .begin_graceful => {
@@ -703,13 +817,14 @@ fn waitForForegroundTargetDescendants(
     target_pid: std.posix.pid_t,
     termination_started_ms: i64,
     forced: *bool,
+    termination_grace_ms: i64,
 ) !void {
     var empty_scans: u8 = 0;
     while (true) {
         try refreshForegroundTargetTree(descendants, target_pid);
         const now_ms = io_mod.milliTimestamp();
         if (!forced.* and
-            now_ms - termination_started_ms >= foreground_target_termination_grace_ms)
+            now_ms - termination_started_ms >= termination_grace_ms)
         {
             forced.* = true;
             forceKillForegroundTargetDescendants(descendants);
@@ -725,7 +840,7 @@ fn waitForForegroundTargetDescendants(
         }
         if (forced.* and
             now_ms - termination_started_ms >=
-                foreground_target_termination_grace_ms + foreground_target_cleanup_wait_ms)
+                termination_grace_ms + foreground_target_cleanup_wait_ms)
         {
             return;
         }
@@ -838,6 +953,27 @@ pub fn executeCommandInEnvironment(
         cwd,
         &invocation,
     );
+}
+
+/// Runs a placed command's launch text (spec L3) as `/bin/sh -c` without `-l`. The
+/// runner keeps fx's own environment: no clean start, no zsh prelude and no snapshot
+/// replay, so no startup file can change it.
+pub fn executeRunnerLaunch(
+    cfg: Config,
+    arena: Allocator,
+    launch_text: []const u8,
+    cwd: []const u8,
+) !command_contract.RunCommandResult {
+    var scratch_state = std.heap.ArenaAllocator.init(arena);
+    defer mem_utils.deinit_arena(scratch_state);
+    const scratch = scratch_state.allocator();
+
+    var effective_cfg = cfg;
+    effective_cfg.timeout_stop = .graceful;
+    if (effective_cfg.timeout_started_ms == null) effective_cfg.timeout_started_ms = io_mod.milliTimestamp();
+    try ExecutionControl.init(effective_cfg).check();
+    const invocation = shell_resolver.runnerLaunch(launch_text);
+    return executeRawInvocation(arena, scratch, effective_cfg, launch_text, cwd, &invocation);
 }
 
 fn snapshotEligible(shell_path: []const u8, command: []const u8) bool {
@@ -1614,11 +1750,13 @@ fn executeProcessWithDetachedSession(
     try helper_argv.append(scratch, foreground_session_token);
     const deadline_ms = ExecutionControl.init(cfg).deadlineMs();
     const supervisor_deadline_ms = foreground_supervisor_fallback_deadline_ms(deadline_ms);
-    const deadline_text = if (supervisor_deadline_ms) |value|
-        try scratch.print("{d}", .{value})
-    else
-        "none";
-    try helper_argv.append(scratch, deadline_text);
+    const control_text = try formatForegroundSessionControl(
+        scratch,
+        supervisor_deadline_ms,
+        cfg.termination_grace_ms,
+        deadlineRequest(cfg.timeout_stop),
+    );
+    try helper_argv.append(scratch, control_text);
     try helper_argv.appendSlice(scratch, argv);
 
     const started_ms = io_mod.milliTimestamp();
@@ -3408,7 +3546,7 @@ const ProcessObserver = struct {
     fn statusFromTerm(
         term: std.process.Child.Term,
     ) command_contract.CommandStatus {
-        if (io_mod.getenv("FX_TEST_COMMAND_INDETERMINATE_AFTER_EXIT") != null) {
+        if (indeterminateAfterExitForced(io_mod.getenv("FX_TEST_COMMAND_INDETERMINATE_AFTER_EXIT"))) {
             debug_trace.logf(
                 "core",
                 "command termination became indeterminate reason=injected_after_exit",
@@ -3463,6 +3601,9 @@ const ProcessObserver = struct {
             return;
         }
         if (self.waiter.isReady()) {
+            if (process_group_id) |pid| {
+                terminateRemainingProcessGroup(pid);
+            }
             self.waiter.awaitDiscard();
             return;
         }
@@ -3877,8 +4018,18 @@ fn collectSpawnedProcess(
         };
     };
 
+    var process_notified = false;
+    defer if (process_notified) if (cfg.on_process_exited) |cb| cb(cfg.process_observer_ctx);
+
     var wait_pending = true;
     defer if (wait_pending) observer.abort(process_group_id);
+
+    if (comptime builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi) {
+        if (cfg.on_process_started) |cb| {
+            cb(cfg.process_observer_ctx, observer.process_id, termination_protocol != .foreground_supervisor);
+            process_notified = true;
+        }
+    }
 
     var leader_status: ?command_contract.CommandStatus = null;
     const collected_output = try collectOutputForProcess(
@@ -3897,8 +4048,14 @@ fn collectSpawnedProcess(
             "command output drain failed before process status; aborting command",
             .{},
         );
-        observer.abort(process_group_id);
-        wait_pending = false;
+        if (wait_pending) {
+            observer.abort(process_group_id);
+            wait_pending = false;
+        }
+        if (process_notified) {
+            if (cfg.on_process_exited) |cb| cb(cfg.process_observer_ctx);
+            process_notified = false;
+        }
         return .{
             .source = collected_output.source,
             .status = .indeterminate,
@@ -3912,8 +4069,12 @@ fn collectSpawnedProcess(
         leader_status,
     );
     wait_pending = false;
+    if (process_notified) {
+        if (cfg.on_process_exited) |cb| cb(cfg.process_observer_ctx);
+        process_notified = false;
+    }
     var output_incomplete = collected_output.output_incomplete;
-    if (io_mod.getenv("FX_TEST_COMMAND_OUTPUT_INCOMPLETE_AFTER_EXIT") != null) {
+    if (outputIncompleteAfterExitForced(io_mod.getenv("FX_TEST_COMMAND_OUTPUT_INCOMPLETE_AFTER_EXIT"))) {
         recordOutputDrainFailure(
             &output_incomplete,
             "injected_after_exit",
@@ -3926,6 +4087,20 @@ fn collectSpawnedProcess(
         .output_incomplete = output_incomplete,
         .natural_completion_ms = collected_output.natural_completion_ms,
     };
+}
+
+/// Whether `raw`, the value of `FX_TEST_COMMAND_INDETERMINATE_AFTER_EXIT`,
+/// makes a finished command's status indeterminate. Only an on value such as
+/// `1` turns it on.
+fn indeterminateAfterExitForced(raw: ?[]const u8) bool {
+    return env_settings.testSwitchOn(raw);
+}
+
+/// Whether `raw`, the value of `FX_TEST_COMMAND_OUTPUT_INCOMPLETE_AFTER_EXIT`,
+/// makes a finished command's output incomplete. Only an on value such as `1`
+/// turns it on.
+fn outputIncompleteAfterExitForced(raw: ?[]const u8) bool {
+    return env_settings.testSwitchOn(raw);
 }
 
 fn mapTerminationError(
@@ -3949,6 +4124,14 @@ fn mapTerminationError(
             break :blk error.TimeoutExpired;
         },
     };
+}
+
+/// How long the parent waits after SIGTERM before it sends SIGKILL itself. It
+/// is the supervisor's grace plus a margin, so the supervisor's SIGKILL comes
+/// first. Null keeps the built-in grace, which gives 800 ms.
+fn parentTerminationEscalationMs(cfg: Config) i64 {
+    return (cfg.termination_grace_ms orelse foreground_target_termination_grace_ms) +
+        parent_termination_escalation_margin_ms;
 }
 
 fn updateTerminationSignal(
@@ -3992,9 +4175,10 @@ fn updateTerminationSignal(
                 signal_started_ms.* = now_ms;
             },
             .timed_out => {
-                try observer.signal(process_group_id, termination_protocol, .force);
-                force_kill_sent.* = true;
-                debug_trace.logf("core", "command termination requested source=timeout", .{});
+                const intent = timeoutIntent(cfg.timeout_stop);
+                try observer.signal(process_group_id, termination_protocol, intent);
+                force_kill_sent.* = intent == .force;
+                debug_trace.logf("core", "command termination requested source=timeout stop={s}", .{@tagName(cfg.timeout_stop)});
                 signal_started_ms.* = now_ms;
             },
         }
@@ -4004,7 +4188,7 @@ fn updateTerminationSignal(
         if (!force_kill_sent.*) {
             // A force request (process exit) escalates a cooperative stop
             // that is still inside its grace window.
-            const grace_expired = now_ms - sent_ms >= 800;
+            const grace_expired = now_ms - sent_ms >= parentTerminationEscalationMs(cfg);
             if (grace_expired or cancelRequested(cfg.force_cancel_flag)) {
                 try observer.signal(process_group_id, termination_protocol, .force);
                 debug_trace.logf(
@@ -4052,14 +4236,40 @@ fn terminateRemainingProcessGroup(pid: std.posix.pid_t) void {
     };
 }
 
+const GroupProbeResult = enum {
+    alive,
+    not_found,
+    permission_denied,
+    other_error,
+};
+
+fn processGroupAliveFromProbe(probe: GroupProbeResult, live_members: ?usize) bool {
+    return switch (probe) {
+        .alive => true,
+        .not_found => false,
+        .permission_denied => if (live_members) |count| count > 0 else true,
+        .other_error => true,
+    };
+}
+
 fn remainingProcessGroupAlive(process_group_id: ?std.posix.pid_t) bool {
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return false;
     const pid = process_group_id orelse return false;
-    std.posix.kill(-pid, @fromBackingInt(@intCast(0))) catch |err| return switch (err) {
-        error.ProcessNotFound => false,
-        else => true,
+    const probe: GroupProbeResult = blk: {
+        std.posix.kill(-pid, @fromBackingInt(@intCast(0))) catch |err| break :blk switch (err) {
+            error.ProcessNotFound => .not_found,
+            error.PermissionDenied => .permission_denied,
+            else => .other_error,
+        };
+        break :blk .alive;
     };
-    return true;
+    // On macOS, kill(-pgid, 0) briefly returns EPERM right after wait4 reaps
+    // the group leader; settle it by counting live members in the group.
+    const live_members: ?usize = if (comptime builtin.target.os.tag == .macos)
+        if (probe == .permission_denied) process_tree.darwinProcessGroupLiveMemberCount(pid) else null
+    else
+        null;
+    return processGroupAliveFromProbe(probe, live_members);
 }
 
 fn cleanupChild(child: *std.process.Child) void {
@@ -4309,6 +4519,61 @@ fn spawnUnreadyForegroundSessionChildForTest(argv: []const []const u8) !std.proc
 fn expectReapedChildForTest(child: *std.process.Child, pid: std.posix.pid_t) !void {
     try std.testing.expect(child.id == null);
     try std.testing.expectError(error.ProcessNotFound, std.posix.kill(pid, @fromBackingInt(@intCast(0))));
+}
+
+test "a timeout gives a runner launch a graceful stop, and kills a local command at once" {
+    try self_exe.requireInstalledForTest();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+
+    // The trap writes its marker only when SIGTERM arrives before the kill.
+    const runner_script = "trap 'echo stopped > runner.txt' TERM; sleep 5 & wait";
+    // The launch is stopped by its timeout, so this test reads only the marker that the trap leaves.
+    _ = executeRunnerLaunch(.{ .max_command_output_bytes = 1024, .timeout_ms = 300 }, arena, runner_script, dir) catch {};
+    const runner_marker = try readAbsoluteFile(arena, try std.Io.Dir.path.join(arena, &.{ dir, "runner.txt" }), 64);
+    try std.testing.expectEqualStrings("stopped\n", runner_marker);
+
+    const local_script = "trap 'echo stopped > local.txt' TERM; sleep 5 & wait";
+    // Same as above: the timeout stops the command, and the test reads only the marker it leaves.
+    _ = executeCommand(.{ .max_command_output_bytes = 1024, .timeout_ms = 300 }, arena, local_script, dir) catch {};
+    try std.testing.expectError(
+        error.FileNotFound,
+        readAbsoluteFile(arena, try std.Io.Dir.path.join(arena, &.{ dir, "local.txt" }), 64),
+    );
+}
+
+test "the timeout decision asks a runner launch for a graceful stop, and a local command for a force kill" {
+    try std.testing.expectEqual(ForegroundSessionTerminationRequest.graceful, deadlineRequest(.graceful));
+    try std.testing.expectEqual(ForegroundSessionTerminationRequest.force, deadlineRequest(.force));
+    try std.testing.expectEqual(TerminationIntent.cooperative, timeoutIntent(.graceful));
+    try std.testing.expectEqual(TerminationIntent.force, timeoutIntent(.force));
+    try std.testing.expectEqual(
+        ForegroundSessionTerminationRequest.graceful,
+        foregroundRequestAtDeadline(.none, true, 1700, 1700, deadlineRequest(.graceful)),
+    );
+    try std.testing.expectEqual(
+        ForegroundSessionTerminationRequest.force,
+        foregroundRequestAtDeadline(.none, true, 1700, 1700, deadlineRequest(.force)),
+    );
+}
+
+test "a graceful deadline control round-trips, and a control with no mode keeps the force kill" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text = try formatForegroundSessionControl(arena, 1500, 2500, .graceful);
+    try std.testing.expectEqualStrings("1500:2500:graceful", text);
+    const parsed = try parseForegroundSessionControl(text);
+    try std.testing.expectEqual(ForegroundSessionTerminationRequest.graceful, parsed.at_deadline);
+    try std.testing.expectEqual(@as(?i64, 1500), parsed.deadline_ms);
+    try std.testing.expectEqual(@as(i64, 2500), parsed.termination_grace_ms);
+    const old = try parseForegroundSessionControl("1500:2500");
+    try std.testing.expectEqual(ForegroundSessionTerminationRequest.force, old.at_deadline);
+    try std.testing.expectError(error.InvalidForegroundSessionInvocation, parseForegroundSessionControl("1500:2500:sideways"));
 }
 
 fn expectProcessGoneWithinForTest(pid: std.posix.pid_t, timeout_ms: i64) !void {
@@ -5663,48 +5928,48 @@ test "foreground force cleanup preserves the supervisor" {
 test "foreground force request dominates graceful termination" {
     try std.testing.expectEqual(
         ForegroundTerminationAction.none,
-        decideForegroundTerminationAction(.none, null, false, 1000),
+        decideForegroundTerminationAction(.none, null, false, 1000, foreground_target_termination_grace_ms),
     );
     try std.testing.expectEqual(
         ForegroundTerminationAction.begin_graceful,
-        decideForegroundTerminationAction(.graceful, null, false, 1000),
+        decideForegroundTerminationAction(.graceful, null, false, 1000, foreground_target_termination_grace_ms),
     );
     try std.testing.expectEqual(
         ForegroundTerminationAction.none,
-        decideForegroundTerminationAction(.graceful, 1000, false, 1699),
+        decideForegroundTerminationAction(.graceful, 1000, false, 1699, foreground_target_termination_grace_ms),
     );
     try std.testing.expectEqual(
         ForegroundTerminationAction.force,
-        decideForegroundTerminationAction(.graceful, 1000, false, 1700),
+        decideForegroundTerminationAction(.graceful, 1000, false, 1700, foreground_target_termination_grace_ms),
     );
     try std.testing.expectEqual(
         ForegroundTerminationAction.force,
-        decideForegroundTerminationAction(.force, 1000, false, 1001),
+        decideForegroundTerminationAction(.force, 1000, false, 1001, foreground_target_termination_grace_ms),
     );
     try std.testing.expectEqual(
         ForegroundTerminationAction.none,
-        decideForegroundTerminationAction(.force, 1000, true, 2000),
+        decideForegroundTerminationAction(.force, 1000, true, 2000, foreground_target_termination_grace_ms),
     );
 
     try std.testing.expectEqual(
         ForegroundSessionTerminationRequest.none,
-        foregroundRequestAtDeadline(.none, true, 1700, 1699),
+        foregroundRequestAtDeadline(.none, true, 1700, 1699, .force),
     );
     try std.testing.expectEqual(
         ForegroundSessionTerminationRequest.force,
-        foregroundRequestAtDeadline(.none, true, 1700, 1700),
+        foregroundRequestAtDeadline(.none, true, 1700, 1700, .force),
     );
     try std.testing.expectEqual(
         ForegroundSessionTerminationRequest.graceful,
-        foregroundRequestAtDeadline(.graceful, true, 1700, 2000),
+        foregroundRequestAtDeadline(.graceful, true, 1700, 2000, .force),
     );
     try std.testing.expectEqual(
         ForegroundSessionTerminationRequest.force,
-        foregroundRequestAtDeadline(.none, false, null, 1000),
+        foregroundRequestAtDeadline(.none, false, null, 1000, .force),
     );
     try std.testing.expectEqual(
         ForegroundSessionTerminationRequest.force,
-        foregroundRequestAtDeadline(.graceful, false, 1700, 1000),
+        foregroundRequestAtDeadline(.graceful, false, 1700, 1000, .force),
     );
 }
 
@@ -5721,6 +5986,80 @@ test "termination result follows the delivered signal source" {
         TerminationSource.cancelled,
         reconcileForegroundTerminationSource(.cancelled, 1700, 2000),
     );
+}
+
+test "foreground session control carries an optional termination grace" {
+    const plain = try parseForegroundSessionControl("1000");
+    try std.testing.expectEqual(@as(?i64, 1000), plain.deadline_ms);
+    try std.testing.expectEqual(foreground_target_termination_grace_ms, plain.termination_grace_ms);
+
+    const none = try parseForegroundSessionControl("none");
+    try std.testing.expectEqual(@as(?i64, null), none.deadline_ms);
+    try std.testing.expectEqual(foreground_target_termination_grace_ms, none.termination_grace_ms);
+
+    const graced = try parseForegroundSessionControl("1000:2500");
+    try std.testing.expectEqual(@as(?i64, 1000), graced.deadline_ms);
+    try std.testing.expectEqual(@as(i64, 2500), graced.termination_grace_ms);
+
+    const none_graced = try parseForegroundSessionControl("none:1500");
+    try std.testing.expectEqual(@as(?i64, null), none_graced.deadline_ms);
+    try std.testing.expectEqual(@as(i64, 1500), none_graced.termination_grace_ms);
+
+    for ([_][]const u8{ "", "x", "none:", "1000:", "none:abc", "1000:0", "1000:-5" }) |bad| {
+        try std.testing.expectError(
+            error.InvalidForegroundSessionInvocation,
+            parseForegroundSessionControl(bad),
+        );
+    }
+}
+
+test "foreground session control writes the form the supervisor reads" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings("none", try formatForegroundSessionControl(arena, null, null, .force));
+    try std.testing.expectEqualStrings("1000", try formatForegroundSessionControl(arena, 1000, null, .force));
+    try std.testing.expectEqualStrings("1000:2500", try formatForegroundSessionControl(arena, 1000, 2500, .force));
+    try std.testing.expectEqualStrings("none:1500", try formatForegroundSessionControl(arena, null, 1500, .force));
+    try std.testing.expectError(
+        error.InvalidTerminationGrace,
+        formatForegroundSessionControl(arena, 1000, 0, .force),
+    );
+}
+
+test "foreground termination honors a custom stop grace" {
+    // With a 1500 ms grace, SIGKILL moves from 1700 ms to 2500 ms after SIGTERM.
+    try std.testing.expectEqual(
+        ForegroundTerminationAction.none,
+        decideForegroundTerminationAction(.graceful, 1000, false, 2499, 1500),
+    );
+    try std.testing.expectEqual(
+        ForegroundTerminationAction.force,
+        decideForegroundTerminationAction(.graceful, 1000, false, 2500, 1500),
+    );
+    try std.testing.expectEqual(
+        ForegroundTerminationAction.begin_graceful,
+        decideForegroundTerminationAction(.graceful, null, false, 1000, 1500),
+    );
+}
+
+test "a null termination grace keeps the 700 ms supervisor and 800 ms parent graces" {
+    const default_config: Config = .{ .max_command_output_bytes = 1 };
+    try std.testing.expectEqual(@as(i64, 800), parentTerminationEscalationMs(default_config));
+
+    const plain = try parseForegroundSessionControl("1000");
+    try std.testing.expectEqual(@as(i64, 700), plain.termination_grace_ms);
+    try std.testing.expectEqual(
+        ForegroundTerminationAction.none,
+        decideForegroundTerminationAction(.graceful, 1000, false, 1699, plain.termination_grace_ms),
+    );
+    try std.testing.expectEqual(
+        ForegroundTerminationAction.force,
+        decideForegroundTerminationAction(.graceful, 1000, false, 1700, plain.termination_grace_ms),
+    );
+
+    const custom: Config = .{ .max_command_output_bytes = 1, .termination_grace_ms = 1500 };
+    try std.testing.expectEqual(@as(i64, 1600), parentTerminationEscalationMs(custom));
 }
 
 test "forced termination settlement expires only after its deadline" {
@@ -7118,4 +7457,445 @@ test "supervisor fallback force remains timeout dominant" {
     try std.testing.expect(returned_result == null);
     try std.testing.expect(delay.seen);
     try std.testing.expect(!absoluteFileExists(term_path));
+}
+
+test "only an on value makes a finished command's status indeterminate" {
+    try std.testing.expect(!indeterminateAfterExitForced(null));
+    try std.testing.expect(!indeterminateAfterExitForced("0"));
+    try std.testing.expect(!indeterminateAfterExitForced(""));
+    try std.testing.expect(!indeterminateAfterExitForced("false"));
+    try std.testing.expect(indeterminateAfterExitForced("1"));
+}
+
+test "only an on value makes a finished command's output incomplete" {
+    try std.testing.expect(!outputIncompleteAfterExitForced(null));
+    try std.testing.expect(!outputIncompleteAfterExitForced("0"));
+    try std.testing.expect(!outputIncompleteAfterExitForced(""));
+    try std.testing.expect(!outputIncompleteAfterExitForced("false"));
+    try std.testing.expect(outputIncompleteAfterExitForced("1"));
+}
+
+test "collectSpawnedProcess aborts process group before reporting exit on drain failure" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    const Recorder = struct {
+        started_count: usize = 0,
+        exited_count: usize = 0,
+        pgid: ?std.posix.pid_t = null,
+        exited_while_alive: bool = false,
+        started_before_exit: bool = false,
+
+        fn onStarted(raw: ?*anyopaque, pid: std.posix.pid_t, _: bool) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.started_count += 1;
+            self.pgid = pid;
+        }
+
+        fn onExited(raw: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.started_count > 0) self.started_before_exit = true;
+            self.exited_count += 1;
+            if (remainingProcessGroupAlive(self.pgid)) {
+                self.exited_while_alive = true;
+            }
+        }
+    };
+
+    var recorder: Recorder = .{};
+    const cfg = Config{
+        .max_command_output_bytes = 1024,
+        .process_observer_ctx = @ptrCast(&recorder),
+        .on_process_started = Recorder.onStarted,
+        .on_process_exited = Recorder.onExited,
+    };
+
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "exec sleep 30" },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .pgid = 0,
+    });
+    const pgid = child.id;
+    defer cleanupChild(&child);
+    if (child.stdout) |out| {
+        out.close(io);
+        child.stdout = null;
+    }
+    child.stdout = try std.Io.Dir.openFileAbsolute(io, "/dev/null", .{ .mode = .write_only });
+
+    var output = OutputCollector.init(alloc, cfg);
+    defer output.deinit();
+    const collected = try collectSpawnedProcess(
+        alloc,
+        &child,
+        &output,
+        cfg,
+        null,
+        pgid,
+        .process_group,
+    );
+
+    try std.testing.expectEqual(command_contract.CommandStatus.indeterminate, collected.status);
+    try std.testing.expect(collected.output_incomplete);
+    try std.testing.expectEqual(@as(usize, 1), recorder.started_count);
+    try std.testing.expectEqual(@as(usize, 1), recorder.exited_count);
+    try std.testing.expect(recorder.started_before_exit);
+    try std.testing.expect(!recorder.exited_while_alive);
+
+    // Normal completion keeps the same 1:1 callback order and post-wait guarantee.
+    var normal: Recorder = .{};
+    const normal_result = try executeCommand(.{
+        .max_command_output_bytes = 1024,
+        .process_observer_ctx = @ptrCast(&normal),
+        .on_process_started = Recorder.onStarted,
+        .on_process_exited = Recorder.onExited,
+    }, alloc, "printf ok", "/tmp");
+    defer alloc.free(normal_result.output);
+    try std.testing.expectEqual(@as(usize, 1), normal.started_count);
+    try std.testing.expectEqual(@as(usize, 1), normal.exited_count);
+    try std.testing.expect(normal.started_before_exit);
+    try std.testing.expect(!normal.exited_while_alive);
+
+    // Error unwind from on_accepted_output_chunk still aborts the group before
+    // reporting process exit.
+    const FailingAcceptedChunk = struct {
+        fn onChunk(_: *anyopaque, _: ?types.ToolLifecycleId, _: CommandOutputStream, _: []const u8) !void {
+            return error.TestInjectedFailure;
+        }
+    };
+    var unwind: Recorder = .{};
+    const unwind_cfg = Config{
+        .max_command_output_bytes = 1024,
+        .accepted_output_chunk_ctx = @ptrCast(&unwind),
+        .on_accepted_output_chunk = FailingAcceptedChunk.onChunk,
+        .process_observer_ctx = @ptrCast(&unwind),
+        .on_process_started = Recorder.onStarted,
+        .on_process_exited = Recorder.onExited,
+    };
+    var unwind_child = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "printf hello; exec sleep 30" },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .pgid = 0,
+    });
+    const unwind_pgid = unwind_child.id;
+    defer cleanupChild(&unwind_child);
+
+    var unwind_output = OutputCollector.init(alloc, unwind_cfg);
+    defer unwind_output.deinit();
+    try std.testing.expectError(
+        error.TestInjectedFailure,
+        collectSpawnedProcess(
+            alloc,
+            &unwind_child,
+            &unwind_output,
+            unwind_cfg,
+            null,
+            unwind_pgid,
+            .process_group,
+        ),
+    );
+    try std.testing.expectEqual(@as(usize, 1), unwind.started_count);
+    try std.testing.expectEqual(@as(usize, 1), unwind.exited_count);
+    try std.testing.expectEqual(true, unwind.started_before_exit);
+    try std.testing.expectEqual(false, unwind.exited_while_alive);
+}
+
+test "processGroupAliveFromProbe settles PermissionDenied only when zero live group members remain" {
+    try std.testing.expectEqual(false, processGroupAliveFromProbe(.not_found, null));
+    try std.testing.expectEqual(false, processGroupAliveFromProbe(.not_found, 1));
+    try std.testing.expectEqual(false, processGroupAliveFromProbe(.permission_denied, 0));
+    try std.testing.expectEqual(true, processGroupAliveFromProbe(.permission_denied, 1));
+    try std.testing.expectEqual(true, processGroupAliveFromProbe(.permission_denied, null));
+    try std.testing.expectEqual(true, processGroupAliveFromProbe(.alive, null));
+    try std.testing.expectEqual(true, processGroupAliveFromProbe(.alive, 0));
+    try std.testing.expectEqual(true, processGroupAliveFromProbe(.other_error, 0));
+}
+
+test "ProcessObserver.abort terminates remaining process group even when waiter is already ready" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    // Keep stderr inherited by the background child so its EOF signals exit.
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "sleep 30 >/dev/null & echo $!; exit 0" },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .pgid = 0,
+    });
+    const pgid = child.id.?;
+    defer cleanupChild(&child);
+    // Best-effort test cleanup: the process group may already be gone.
+    errdefer _ = std.posix.kill(-pgid, std.posix.SIG.KILL) catch {};
+
+    var observer = try ProcessObserver.init(&child);
+    defer observer.deinit();
+    try observer.start();
+
+    const raw_pid = try io_mod.readFileToEnd(alloc, &observer.stdout, 64);
+    defer alloc.free(raw_pid);
+    const trimmed_pid = std.mem.trim(u8, raw_pid, " \t\r\n");
+    const bg_pid = try std.fmt.parseInt(std.posix.pid_t, trimmed_pid, 10);
+    // Best-effort test cleanup: the background child may already have exited.
+    defer _ = std.posix.kill(bg_pid, std.posix.SIG.KILL) catch {};
+
+    try observer.waiter.done.waitTimeout(io, .{ .duration = .{
+        .raw = .fromNanoseconds(5 * std.time.ns_per_s),
+        .clock = .awake,
+    } });
+    try std.testing.expectEqual(true, observer.waiter.isReady());
+    try std.testing.expectEqual(true, remainingProcessGroupAlive(pgid));
+    var pre_fds = [_]std.posix.pollfd{.{
+        .fd = observer.stderr.handle,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
+    try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&pre_fds, 0));
+
+    observer.abort(pgid);
+
+    const bg_exit_eof_timeout_ms: i64 = 2_000;
+    const eof_deadline_ms = io_mod.milliTimestamp() + bg_exit_eof_timeout_ms;
+    var eof_reached = false;
+    while (true) {
+        const remaining_ms = eof_deadline_ms - io_mod.milliTimestamp();
+        if (remaining_ms <= 0) break;
+        var poll_fds = [_]std.posix.pollfd{.{
+            .fd = observer.stderr.handle,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+        if (try std.posix.poll(&poll_fds, @intCast(remaining_ms)) == 0) break;
+        const revents = poll_fds[0].revents;
+        if ((revents & std.posix.POLL.IN) != 0) {
+            var buf: [64]u8 = undefined;
+            if (try std.posix.read(observer.stderr.handle, &buf) == 0) {
+                eof_reached = true;
+                break;
+            }
+            continue;
+        }
+        if ((revents & (std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
+            eof_reached = true;
+            break;
+        }
+    }
+    try std.testing.expectEqual(true, eof_reached);
+}
+
+test "refreshForegroundTargetTree prunes exited short-lived children while keeping root" {
+    if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const io = std.testing.io;
+    var parent = try std.process.spawn(io, .{
+        .argv = &.{
+            "sh",
+            "-c",
+            "i=0; while [ \"$i\" -lt 30 ]; do sh -c 'printf C; exec sleep 30' </dev/null & cpid=$!; read ack; kill \"$cpid\" 2>/dev/null || true; wait \"$cpid\" 2>/dev/null || true; printf D; i=$((i+1)); done",
+        },
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    defer {
+        if (parent.stdin) |in_pipe| {
+            in_pipe.close(io);
+            parent.stdin = null;
+        }
+        _ = parent.kill(io);
+    }
+
+    var own_root = try std.process.spawn(io, .{
+        .argv = &.{ "sh", "-c", "exec sleep 30" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer _ = own_root.kill(io);
+
+    var descendants = try process_tree.Tracker.init(std.testing.allocator);
+    defer descendants.deinit();
+
+    var byte: [1]u8 = undefined;
+    for (0..30) |_| {
+        try std.testing.expectEqual(@as(usize, 1), try parent.stdout.?.readStreaming(io, &.{&byte}));
+        try std.testing.expectEqual(@as(u8, 'C'), byte[0]);
+        // Pass a dedicated idle root instead of the test runner PID, which holds
+        // process-wide test helper children (e.g. mcp/io/process.zig's reaper).
+        try refreshForegroundTargetTreeWithAdditionalRoot(&descendants, parent.id.?, own_root.id.?);
+        try std.testing.expect(descendants.processes.items.len >= 1);
+        try parent.stdin.?.writeStreamingAll(io, "\n");
+        try std.testing.expectEqual(@as(usize, 1), try parent.stdout.?.readStreaming(io, &.{&byte}));
+        try std.testing.expectEqual(@as(u8, 'D'), byte[0]);
+    }
+    if (comptime builtin.target.os.tag == .macos) {
+        // Advance past the macOS lineage cooldown so the final check prunes immediately without sleeping.
+        descendants.last_macos_lineage_scan_ms = null;
+    }
+    try refreshForegroundTargetTreeWithAdditionalRoot(&descendants, parent.id.?, own_root.id.?);
+    if (comptime builtin.target.os.tag == .macos) {
+        // The root may exit before refresh(), which scans first and starts the cooldown.
+        const due_ms = if (descendants.last_macos_lineage_scan_ms) |last_ms|
+            last_ms +% process_tree.Tracker.macos_lineage_prune_interval_ms
+        else
+            0;
+        descendants.pruneMacOSExitedAt(due_ms, process_tree.Tracker.SystemLineageScan);
+    }
+    try std.testing.expect(descendants.root != null);
+    try std.testing.expectEqual(parent.id.?, descendants.root.?.pid);
+    try std.testing.expectEqual(@as(usize, 0), descendants.processes.items.len);
+}
+
+test "refreshForegroundTargetTree adopts macOS grandchild without witness fd when middle parent exits" {
+    if (builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var witness = try process_tree.DarwinProcessWitness.init();
+    defer witness.deinit();
+
+    const py_script =
+        \\import os, subprocess, sys
+        \\sys.stdout.write(f"M {os.getpid()}\n")
+        \\sys.stdout.flush()
+        \\sys.stdin.readline()
+        \\gc = subprocess.Popen(
+        \\    ["/bin/sleep", "45"],
+        \\    stdin=subprocess.DEVNULL,
+        \\    stdout=subprocess.DEVNULL,
+        \\    stderr=subprocess.DEVNULL,
+        \\    close_fds=True,
+        \\    start_new_session=True,
+        \\)
+        \\sys.stdout.write(f"G {gc.pid}\n")
+        \\sys.stdout.flush()
+        \\os._exit(0)
+    ;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(tmp_path);
+    const py_path = try std.Io.Dir.path.join(alloc, &.{ tmp_path, "mid.py" });
+    defer alloc.free(py_path);
+    {
+        var f = try tmp.dir.createFile(io, "mid.py", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, py_script);
+    }
+
+    var sh_buf: [std.Io.Dir.max_path_bytes + 256]u8 = undefined;
+    const sh_script = try std.mem.print(
+        &sh_buf,
+        "exec 3<&0\n" ++
+            "python3 \"{s}\" <&3 &\n" ++
+            "mpid=$!\n" ++
+            "wait \"$mpid\" 2>/dev/null || true\n" ++
+            "printf \"D\\n\"\n" ++
+            "exec sleep 30\n",
+        .{py_path},
+    );
+
+    var target = try darwin_process_spawn.spawn_inheriting_fd(io, .{
+        .argv = &.{ "/bin/sh", "-c", sh_script },
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    }, witness.childFd());
+    witness.closeChildCopy();
+
+    var grandchild_pid: ?std.posix.pid_t = null;
+    defer {
+        if (target.stdin) |in_pipe| {
+            in_pipe.close(io);
+            target.stdin = null;
+        }
+        _ = target.kill(io);
+        if (grandchild_pid) |pid| {
+            // Best-effort cleanup when the test fails before stopAll terminates the grandchild.
+            _ = std.posix.kill(pid, std.posix.SIG.KILL) catch {};
+        }
+    }
+
+    var descendants = try process_tree.Tracker.init(alloc);
+    defer descendants.deinit();
+    descendants.bindProcessWitness(&witness);
+
+    const out_fd = target.stdout.?.handle;
+    var line_buf: [128]u8 = undefined;
+    var line_len: usize = 0;
+    while (line_len < line_buf.len) {
+        var pfd = [_]std.posix.pollfd{.{ .fd = out_fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        if ((try std.posix.poll(&pfd, 10_000)) == 0) return error.TestTimedOut;
+        const got = try std.posix.read(out_fd, line_buf[line_len .. line_len + 1]);
+        if (got == 0) return error.TestUnexpectedResult;
+        if (line_buf[line_len] == '\n') break;
+        line_len += 1;
+    }
+    const m_line = line_buf[0..line_len];
+    try std.testing.expect(std.mem.startsWith(u8, m_line, "M "));
+    const middle_pid = try std.fmt.parseInt(std.posix.pid_t, m_line[2..], 10);
+
+    try refreshForegroundTargetTree(&descendants, target.id.?);
+    var saw_middle = false;
+    for (descendants.processes.items) |proc| {
+        if (proc.pid == middle_pid) saw_middle = true;
+    }
+    try std.testing.expect(saw_middle);
+
+    // Let middle spawn a close_fds grandchild and exit; sh reaps middle and emits D.
+    try target.stdin.?.writeStreamingAll(io, "\n");
+    line_len = 0;
+    while (line_len < line_buf.len) {
+        var pfd = [_]std.posix.pollfd{.{ .fd = out_fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        if ((try std.posix.poll(&pfd, 10_000)) == 0) return error.TestTimedOut;
+        const got = try std.posix.read(out_fd, line_buf[line_len .. line_len + 1]);
+        if (got == 0) return error.TestUnexpectedResult;
+        if (line_buf[line_len] == '\n') break;
+        line_len += 1;
+    }
+    const g_line = line_buf[0..line_len];
+    try std.testing.expect(std.mem.startsWith(u8, g_line, "G "));
+    const g_pid = try std.fmt.parseInt(std.posix.pid_t, g_line[2..], 10);
+    grandchild_pid = g_pid;
+    line_len = 0;
+    while (line_len < line_buf.len) {
+        var pfd = [_]std.posix.pollfd{.{ .fd = out_fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        if ((try std.posix.poll(&pfd, 10_000)) == 0) return error.TestTimedOut;
+        const got = try std.posix.read(out_fd, line_buf[line_len .. line_len + 1]);
+        if (got == 0) return error.TestUnexpectedResult;
+        if (line_buf[line_len] == '\n') break;
+        line_len += 1;
+    }
+    const d_line = line_buf[0..line_len];
+    try std.testing.expectEqualStrings("D", d_line);
+
+    // Refresh + pruneExited must adopt the grandchild before dropping the exited middle parent.
+    try refreshForegroundTargetTree(&descendants, target.id.?);
+    var saw_grandchild = false;
+    var middle_still_present = false;
+    for (descendants.processes.items) |proc| {
+        if (proc.pid == g_pid) saw_grandchild = true;
+        if (proc.pid == middle_pid) middle_still_present = true;
+    }
+    try std.testing.expect(!middle_still_present);
+    try std.testing.expect(saw_grandchild);
+
+    // Forced stop must terminate the adopted grandchild.
+    forceKillForegroundTargetDescendants(&descendants);
+    var killed = false;
+    for (0..100) |_| {
+        if (!try process_tree.processIsAlive(alloc, g_pid)) {
+            killed = true;
+            break;
+        }
+        // Polling interval until the kernel reaps or removes the SIGKILLed grandchild.
+        io.sleep(.{ .nanoseconds = 10 * std.time.ns_per_ms }, .awake) catch {};
+    }
+    try std.testing.expect(killed);
+    grandchild_pid = null;
 }

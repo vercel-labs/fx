@@ -10,6 +10,7 @@ const bp = @import("presentation/block_parse.zig");
 const payload = @import("presentation/payload.zig");
 const inline_render = @import("presentation/inline_render.zig");
 pub const builds_previews = inline_render.builds_previews;
+pub const bareUrlEnd = inline_render.bareUrlEnd;
 const block_render = @import("presentation/block_render.zig");
 
 /// Prevents OSC 8 hyperlinks from coalescing across wrapped terminal rows.
@@ -226,6 +227,15 @@ pub const MarkdownProcessor = struct {
     previous_line_was_blank: bool = true,
     /// Innermost last; each entry's shift already includes its parents'.
     open_ordered_items: std.ArrayList(OpenOrderedItem) = .empty,
+
+    pub fn openTailByteCount(self: *const MarkdownProcessor) usize {
+        var total = self.line_buf.items.len +
+            self.pending_top_level_line.items.len +
+            self.pipe_buf.items.len +
+            self.code_buf.items.len;
+        for (self.footnotes.items) |note| total += note.body.items.len;
+        return total;
+    }
 
     pub fn deinit(self: *MarkdownProcessor, alloc: Allocator) void {
         self.line_buf.deinit(alloc);

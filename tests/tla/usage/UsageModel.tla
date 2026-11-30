@@ -270,7 +270,7 @@ ClockBack ==
 \* A new sign-in: installCredentialLocked reads the new identity's file,
 \* clears the floor (it is per sign-in), and owes the first fetch.
 Switch(p, j) ==
-    LET m == IF corrupt[j] THEN EmptyRec ELSE cache[j] IN
+    LET m == Reload(EmptyRec, j) IN
     /\ j # ident[p]
     /\ ident' = [ident EXCEPT ![p] = j]
     /\ mem' = [mem EXCEPT ![p] = m]
