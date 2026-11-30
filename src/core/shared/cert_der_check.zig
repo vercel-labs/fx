@@ -238,7 +238,7 @@ fn expectParsesWhenFits(bytes: []const u8) !void {
     const parsed = Certificate.parse(.{ .buffer = exact, .index = 0 }) catch return;
     _ = parsed.pubKey();
     if (parsed.pub_key_algo == .rsaEncryption) {
-        _ = Certificate.rsa.PublicKey.parseDer(parsed.pubKey()) catch {};
+        _ = Certificate.rsa.PublicKey.parseDer(parsed.pubKey()) catch {}; // An error is a correct outcome here; only a panic fails the test.
     }
 }
 
@@ -302,7 +302,7 @@ test "certificateFits refuses the RSA test CA when its modulus passes the end of
     // The modulus INTEGER has a two-byte length, 0x0101 (257 bytes: a zero
     // byte, then 2048 bits). Here the length becomes 0x0200, the same size.
     const modulus_header = "\x02\x82\x01\x01\x00";
-    const at = std.mem.indexOf(u8, der, modulus_header) orelse return error.TestUnexpectedResult;
+    const at = std.mem.find(u8, der, modulus_header) orelse return error.TestUnexpectedResult;
     der[at + 2] = 0x02;
     der[at + 3] = 0x00;
     try std.testing.expect(!certificateFits(der));
@@ -314,7 +314,7 @@ test "certificateFits refuses a certificate whose public key bit string is empty
     // The public key BIT STRING has a two-byte length, 0x010f (271 bytes: an
     // unused-bits byte, then the key). Here the length becomes 0, the same size.
     const bit_string_header = "\x03\x82\x01\x0f\x00";
-    const at = std.mem.indexOf(u8, der, bit_string_header) orelse return error.TestUnexpectedResult;
+    const at = std.mem.find(u8, der, bit_string_header) orelse return error.TestUnexpectedResult;
     der[at + 2] = 0x00;
     der[at + 3] = 0x00;
     try std.testing.expect(!certificateFits(der));
