@@ -783,7 +783,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn syncAcceptedInputHooks(agent: *AppAgent) void {
-            if (comptime !@hasField(AppAgent, "worker") or
+            if (comptime !agents.hasAgentField(App, "worker") or
                 !@hasField(@FieldType(AppAgent, "worker"), "accepted_input_hooks") or
                 !@hasDecl(@FieldType(AppAgent, "worker"), "setAcceptedInputHooks"))
             {
@@ -806,7 +806,7 @@ pub fn Runtime(comptime App: type) type {
 
         fn clearAcceptedInputHooks(agent: *AppAgent) void {
             if (comptime !runtime_profile.allows(App, .durable_sessions)) return;
-            if (comptime !@hasField(AppAgent, "worker") or
+            if (comptime !agents.hasAgentField(App, "worker") or
                 !@hasField(@FieldType(AppAgent, "worker"), "accepted_input_hooks") or
                 !@hasDecl(@FieldType(AppAgent, "worker"), "setAcceptedInputHooks"))
             {
@@ -3164,7 +3164,7 @@ pub fn Runtime(comptime App: type) type {
             committed: ?types.HistoryTurn,
             ownership: ?types.SnapshotFileOwnership,
         ) void {
-            if (comptime @hasField(AppAgent, "worker") and
+            if (comptime agents.hasAgentField(App, "worker") and
                 @hasDecl(@TypeOf(agent.worker), "acknowledgeFinishCommitted"))
             {
                 if (comptime @hasDecl(@TypeOf(agent.worker), "acknowledgeFinishCommittedTurn")) {
@@ -3514,7 +3514,7 @@ pub fn Runtime(comptime App: type) type {
         /// cancel that stops its turn, never by a steer or a subagent's report
         /// that only interrupts the model (`WorkerRuntime.turn_cancel_requested`).
         fn captureCancelFlag(agent: *AppAgent) ?*const std.atomic.Value(bool) {
-            if (comptime !@hasField(AppAgent, "worker") or !@hasField(@FieldType(AppAgent, "worker"), "turn_cancel_requested")) return null;
+            if (comptime !agents.hasAgentField(App, "worker") or !@hasField(@FieldType(AppAgent, "worker"), "turn_cancel_requested")) return null;
             return &agent.worker.turn_cancel_requested;
         }
 

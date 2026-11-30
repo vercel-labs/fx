@@ -37,6 +37,7 @@
     {"name": "mcp_elicitation", "module": "fx", "test": "elicitation request and response parsers stay bounded under fuzzed bytes", "iterations": 1500000},
     {"name": "mcp_argument_repair", "module": "fx", "test": "MCP argument repair keeps its laws on fuzzed schemas and arguments", "iterations": 200000},
     {"name": "mcp_invalid_params_cause", "module": "fx", "test": "an invalid-params cause keeps its laws on fuzzed messages", "iterations": 20000},
+    {"name": "mcp_model_view", "module": "fx", "test": "the model's view of a tool result stays within its cap and drops only text copies, and equal values have equal structure marks, on fuzzed text", "iterations": 20000},
     {"name": "mcp_search_page", "module": "fx", "test": "MCP search pages agree with the schemas they load under fuzzed tools and limits", "iterations": 50000},
     {"name": "session_optional_fields", "module": "fx", "test": "durable session optional fields handle fuzzed ownership paths", "iterations": 3000000},
     {"name": "session_work_provenance", "module": "fx", "test": "per-turn work provenance parser handles fuzzed ownership paths", "iterations": 2100000},

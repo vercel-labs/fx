@@ -158,6 +158,9 @@ class UnitTestShardTests(unittest.TestCase):
                 'const inner = @import("core/two/inner.zig");\n',
                 'const inner = @import ("core/two/inner.zig");\n',
                 'const inner = @import\n    ("core/two/inner.zig");\n',
+                # zig fmt keeps a line comment between @import and its bracket.
+                'pub const inner = @import // comment\n    ("core/two/inner.zig");\n',
+                'pub fn helper() void {}\n',
             ):
                 with self.subTest(extra):
                     path.write_text(listed + extra, encoding="utf-8")
