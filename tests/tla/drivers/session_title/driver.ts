@@ -51,7 +51,8 @@ import { binary, targetHelpers, targetModule, testEnvironment } from "../lib/con
 import { TLA_ROOT, outDir, runTlc, tlcToolchain, writeJson } from "../lib/tlc";
 import { onlyValue } from "../lib/only-flag";
 
-type Surface = "ask" | "tui" | "catalog" | "acp";
+const SURFACES = ["ask", "tui", "catalog", "acp"] as const;
+type Surface = (typeof SURFACES)[number];
 type EnvEvent = "rotate_keep" | "rotate_revoke" | "revoke" | "team_switch";
 type Schedule = {
   id: string;
@@ -118,8 +119,6 @@ function onlyFlag(): string | null {
     process.exit(2);
   }
 }
-
-const SURFACES: readonly Surface[] = ["ask", "tui", "catalog", "acp"];
 
 function isSurface(name: string): name is Surface {
   return (SURFACES as readonly string[]).includes(name);
