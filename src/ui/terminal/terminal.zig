@@ -154,9 +154,11 @@ pub fn terminalInputGone(fd: std.posix.fd_t) bool {
 /// the caller can fall back, or with `TerminalHungUp` when either was one
 /// that hung up, so the run ends quietly (`tests/tla/cli_hangup/CliHangup.tla`
 /// `GoneIsQuiet`). A hang-up on either descriptor wins. Linux reports a pty
-/// whose other side closed as not a terminal; other systems still call it a
-/// terminal, and their poll reports devices such as `/dev/zero` gone, so only
-/// Linux probes. A live terminal is never probed, so it never waits.
+/// whose other side closed as not a terminal, so Linux probes the side that is
+/// not one. Other systems, such as macOS, still call that pty a terminal, and
+/// their poll reports devices such as `/dev/zero` gone, so they poll only the
+/// side that is still a terminal, once and without a wait. A live terminal
+/// answers that poll at once, and two live terminals are never probed.
 pub fn requireTerminals(in_fd: std.posix.fd_t, out_fd: std.posix.fd_t) error{ NotATerminal, TerminalHungUp }!void {
     const in_is_terminal = fdIsTerminal(in_fd);
     const out_is_terminal = fdIsTerminal(out_fd);
@@ -164,6 +166,9 @@ pub fn requireTerminals(in_fd: std.posix.fd_t, out_fd: std.posix.fd_t) error{ No
     if (comptime builtin.target.os.tag == .linux) {
         if (!in_is_terminal and terminalInputGone(in_fd)) return error.TerminalHungUp;
         if (!out_is_terminal and terminalInputGone(out_fd)) return error.TerminalHungUp;
+    } else if (comptime builtin.target.os.tag != .wasi) {
+        if (in_is_terminal and (pollGoneFlags(in_fd) catch false)) return error.TerminalHungUp;
+        if (out_is_terminal and (pollGoneFlags(out_fd) catch false)) return error.TerminalHungUp;
     }
     return error.NotATerminal;
 }
@@ -661,17 +666,18 @@ test "requireTerminals calls a hung-up pty on either side a hang-up, never not a
     try requireTerminals(pty.slave, pty.slave);
     _ = std.c.close(pty.master);
     // Linux no longer counts the slave as a terminal once the master closes;
-    // macOS still does. Either way it must not read as "not a terminal",
-    // which would let a command start work on a terminal that is gone, even
-    // when the other side is /dev/null.
-    inline for (.{ .{ pty.slave, pty.slave }, .{ null_file.handle, pty.slave }, .{ pty.slave, null_file.handle } }) |fds| {
-        requireTerminals(fds[0], fds[1]) catch |err| {
-            if (comptime builtin.target.os.tag == .linux) {
-                try std.testing.expectEqual(error.TerminalHungUp, err);
-            } else if (fds[0] == pty.slave and fds[1] == pty.slave) {
-                try std.testing.expectEqual(error.TerminalHungUp, err);
-            }
-        };
+    // macOS still does. Either way a pair with the hung-up slave on one side
+    // must read as a hang-up, not as "not a terminal", which would let a
+    // command start work on a terminal that is gone, even when the other side
+    // is /dev/null.
+    try std.testing.expectError(error.TerminalHungUp, requireTerminals(null_file.handle, pty.slave));
+    try std.testing.expectError(error.TerminalHungUp, requireTerminals(pty.slave, null_file.handle));
+    // Both sides hung up: Linux sees no terminal and probes; macOS still sees
+    // two terminals, and the caller's own read or write then finds the hang-up.
+    if (comptime builtin.target.os.tag == .linux) {
+        try std.testing.expectError(error.TerminalHungUp, requireTerminals(pty.slave, pty.slave));
+    } else {
+        requireTerminals(pty.slave, pty.slave) catch |err| try std.testing.expectEqual(error.TerminalHungUp, err);
     }
 }
 
