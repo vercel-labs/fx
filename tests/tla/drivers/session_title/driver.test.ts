@@ -43,7 +43,7 @@ for (const [name, args, message] of REFUSALS) {
       const out = join(root, "out");
       const run = await runRefusal(driver, args, { FX_BIN: bin, FX_TLA_OUT: out }, join(root, "driver.log"));
       expect(run.exit).not.toBeNull();
-      expect(run.exit).not.toBe(0);
+      expect(run.exit).toBe(2);
       expect(run.output).toContain(message);
       expect(reports(out)).toEqual([]);
       expect(existsSync(started)).toBe(false);
