@@ -18,6 +18,7 @@ const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const child_wait = @import("../shared/child_wait.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const tls_roots = @import("../shared/tls_roots.zig");
 const mcp = @import("../../mcp/mcp.zig");
 const core = @import("owner_core.zig");
 const owner_test_controls = @import("owner_test_controls.zig");
@@ -968,7 +969,7 @@ fn ownerLoop(owner: *Owner) void {
     const io = owner.io;
     const gpa = owner.gpa;
     var engine_value: engine.Engine = undefined;
-    engine_value.init(io, gpa, .{ .context = owner, .allow = allowAll, .log = logStderr }, .{
+    engine_value.init(io, gpa, .{ .context = owner, .prepare_tls = &tls_roots.prepareAnyClient, .allow = allowAll, .log = logStderr }, .{
         .client = .{ .info = .{ .name = "fx", .version = owner.client_version }, .capabilities = "{\"elicitation\":{\"form\":{},\"url\":{}}}" },
         .gate = mcp.core.engine.limitsFor(idle_control.idleMs()),
         .judge = dropped_tools.judge(&owner.gpa),
