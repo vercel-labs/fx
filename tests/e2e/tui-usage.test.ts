@@ -10,6 +10,7 @@ import {
   fakeGatewayFinalText,
   isComposerLine,
   isEmptyComposerLine,
+  lastComposerLine,
   startDynamicFakeGateway,
   startFakeGateway,
   TmuxSession,
@@ -623,7 +624,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
     async () => {
       const { env } = start("fx-tui-usage-agents-", { report: (from) => rows(from) });
       session = await TmuxSession.create({
-        cmd: `${FX_BIN} --instances 2`,
+        cmd: `"${FX_BIN}" --instances 2`,
         env: { ...env, AI_GATEWAY_API_KEY: "e2e-usage-key" },
       });
       await session.waitForComposer(TIMEOUT);
@@ -969,17 +970,10 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       releaseFail();
       const restored = await session.waitForPane((pane) => {
         if (pane.includes("tab period")) return false;
-        const barLines = pane
-          .split("\n")
-          .map((line) => line.trimEnd())
-          .filter((line) => line.startsWith("┃"));
-        return barLines.length >= 2 && barLines[barLines.length - 1] === "┃ restore my failed prompt";
+        const barCount = pane.split("\n").filter((line) => line.startsWith("┃")).length;
+        return barCount >= 2 && lastComposerLine(pane) === "┃ restore my failed prompt";
       }, 5_000);
-      const barLines = restored
-        .split("\n")
-        .map((line) => line.trimEnd())
-        .filter((line) => line.startsWith("┃"));
-      expect(barLines[barLines.length - 1]).toBe("┃ restore my failed prompt");
+      expect(lastComposerLine(restored)).toBe("┃ restore my failed prompt");
     },
     TIMEOUT,
   );
