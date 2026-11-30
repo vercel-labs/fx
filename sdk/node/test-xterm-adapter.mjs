@@ -154,4 +154,43 @@ const threeWayAdapter = xtermAdapter(threeWayTerm.term);
 for (const part of [[0xe2], [0x82], [0xac]]) threeWayAdapter.write(new Uint8Array(part));
 assert.equal(threeWayTerm.written.join(""), "\u20ac", "a three-byte character cut into three writes arrives whole");
 
-console.log("xterm adapter passed: browser shortcuts, captured cut and newline, terminal selection priority, and click forwarding");
+const grinning = new TextEncoder().encode("\u{1F600}");
+for (let cut = 1; cut < grinning.length; cut += 1) {
+  const pieces = recordingTerminal();
+  const adapter = xtermAdapter(pieces.term);
+  adapter.write(grinning.slice(0, cut));
+  adapter.write(grinning.slice(cut));
+  assert.equal(pieces.written.join(""), "\u{1F600}", `a four-byte character cut after byte ${cut} arrives whole`);
+}
+
+const bytewiseTerm = recordingTerminal();
+const bytewiseAdapter = xtermAdapter(bytewiseTerm.term);
+for (const byte of grinning) bytewiseAdapter.write(new Uint8Array([byte]));
+assert.equal(bytewiseTerm.written.join(""), "\u{1F600}", "a four-byte character written one byte at a time arrives whole");
+
+const emptyMiddleTerm = recordingTerminal();
+const emptyMiddleAdapter = xtermAdapter(emptyMiddleTerm.term);
+emptyMiddleAdapter.write(new Uint8Array([0xe2]));
+emptyMiddleAdapter.write(new Uint8Array(0));
+emptyMiddleAdapter.write(new Uint8Array([0x82, 0xac]));
+assert.equal(emptyMiddleTerm.written.join(""), "\u20ac", "an empty write in the middle of a character keeps the cut bytes");
+
+const invalidTerm = recordingTerminal();
+const invalidAdapter = xtermAdapter(invalidTerm.term);
+invalidAdapter.write(new Uint8Array([0xff, ...new TextEncoder().encode("h\u00e9llo")]));
+assert.equal(invalidTerm.written.join(""), "\ufffdh\u00e9llo", "invalid UTF-8 shows one replacement and the valid text after it is right");
+
+const cutInvalidTerm = recordingTerminal();
+const cutInvalidAdapter = xtermAdapter(cutInvalidTerm.term);
+cutInvalidAdapter.write(new Uint8Array([0xe2, 0x28]));
+cutInvalidAdapter.write(new TextEncoder().encode("ok"));
+assert.equal(cutInvalidTerm.written.join(""), "\ufffd(ok", "a cut character broken by a valid byte shows a replacement, and the valid text after it is right");
+
+const bomTerm = recordingTerminal();
+const bomAdapter = xtermAdapter(bomTerm.term);
+bomAdapter.write(new TextEncoder().encode("a"));
+bomAdapter.write(new Uint8Array([0xef, 0xbb, 0xbf]));
+bomAdapter.write(new TextEncoder().encode("b"));
+assert.equal(bomTerm.written.join(""), "a\ufeffb", "a byte order mark in the middle of the stream reaches the terminal as U+FEFF");
+
+console.log("xterm adapter passed: browser shortcuts, captured cut and newline, terminal selection priority, click forwarding, multi-byte and empty writes, invalid UTF-8 recovery, and a mid-stream BOM");

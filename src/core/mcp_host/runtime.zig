@@ -385,8 +385,9 @@ const Request = struct {
         logout: []const u8,
         /// Servers that need a login take one another fx saved since.
         pick_up,
-        /// What the user answered, posted by the caller that asked.
-        answer: struct { pending: Pending, json: ?[]u8 },
+        /// What the user answered, posted by the caller that asked. `hung_up`:
+        /// the terminal hung up at this question, so the answer is the null one.
+        answer: struct { pending: Pending, json: ?[]u8, hung_up: bool = false },
         /// The config changed: see `reload`.
         reload: struct {
             configs: []const mcp_contract.McpServerConfig,
@@ -1207,7 +1208,11 @@ pub const Runtime = struct {
 
     /// Queues `req` and waits for the owner to finish it. A cancel is sent
     /// once when `cancel` is set, and waited for too, so the owner never
-    /// holds a request that has gone.
+    /// holds a request that has gone. When the terminal hangs up at a
+    /// question, the question gets its null answer and the cancel goes out
+    /// once, in that order: the owner handles the answer before the cancel.
+    /// After a hang-up nothing asks the terminal again, so the call ends
+    /// without waiting on the server or on the dead terminal.
     fn submit(r: *Runtime, req: *Request, cancel: ?*const std.atomic.Value(bool)) Error!void {
         _ = r.active.fetchAdd(1, .acq_rel);
         defer _ = r.active.fetchSub(1, .acq_rel);
@@ -1220,16 +1225,17 @@ pub const Runtime = struct {
         while (!req.done.isSet()) {
             req.done.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch {};
             if (req.asker) |asker| {
-                r.askWaiting(req, asker) catch {
+                r.askWaiting(req, if (hung_up) null else asker) catch {
                     hung_up = true;
                 };
             }
             if (req.progress) |sink| r.reportProgress(req, sink);
-            if (!cancel_tried) if (cancel) |flag| if (flag.load(.acquire)) {
+            const cancelled = if (cancel) |flag| flag.load(.acquire) else false;
+            if (!cancel_tried and (hung_up or cancelled)) {
                 cancel_tried = true;
                 // When stopping, the owner ends the request itself.
                 cancel_sent = if (r.post(&cancel_req)) |_| true else |_| false;
-            };
+            }
         }
         if (cancel_sent) cancel_req.done.waitUncancelable(io);
         // A note that came with the end is shown too, and freed.
@@ -1254,9 +1260,12 @@ pub const Runtime = struct {
     /// On the caller's thread: asks the question the owner left, if any, and
     /// posts the answer back. The call may end meanwhile; the answer is then
     /// dropped.
-    /// A hang-up still gets the null answer the server expects, and then the
-    /// caller learns of it, so the question ends the call instead of declining it.
-    fn askWaiting(r: *Runtime, req: *Request, asker: Asker) error{TerminalHungUp}!void {
+    /// A null `asker` means the terminal already hung up: the question gets the
+    /// null answer at once, and nobody is asked. A hang-up still gets the null
+    /// answer the server expects, and then the caller learns of it, so the
+    /// question ends the call instead of declining it. The owner handles that
+    /// answer before the cancel that `submit` posts after it.
+    fn askWaiting(r: *Runtime, req: *Request, asker: ?Asker) error{TerminalHungUp}!void {
         r.mutex.lockUncancelable(r.io);
         var pending = req.question orelse {
             r.mutex.unlock(r.io);
@@ -1266,23 +1275,32 @@ pub const Runtime = struct {
         r.mutex.unlock(r.io);
         var scratch: std.heap.ArenaAllocator = .init(r.gpa);
         defer scratch.deinit();
-        var hung_up = false;
-        const answer = asker.ask(asker.context, scratch.allocator(), .{
-            .server = pending.name,
-            .input_requests_json = pending.json,
-            .requests = switch (pending.reply) {
-                .input => |input| input.requests,
-                else => &.{},
-            },
-            .version = pending.version,
-            .url_wait = if (pending.reply == .url_wait) &req.url_signal else null,
-        }) catch |err| answer: {
-            debug_trace.logf("mcp", "MCP question not answered server={s} err={s}", .{ pending.name, @errorName(err) });
-            if (err == error.TerminalHungUp) hung_up = true;
-            break :answer null;
+        var hung_up = asker == null;
+        var answer: ?[]u8 = null;
+        if (asker) |a| {
+            answer = a.ask(a.context, scratch.allocator(), .{
+                .server = pending.name,
+                .input_requests_json = pending.json,
+                .requests = switch (pending.reply) {
+                    .input => |input| input.requests,
+                    else => &.{},
+                },
+                .version = pending.version,
+                .url_wait = if (pending.reply == .url_wait) &req.url_signal else null,
+            }) catch |err| blk: {
+                debug_trace.logf("mcp", "MCP question not answered server={s} err={s}", .{ pending.name, @errorName(err) });
+                if (err == error.TerminalHungUp) hung_up = true;
+                break :blk null;
+            };
+        }
+        const reply = r.gpa.create(Request) catch {
+            // The server gets no answer. A hang-up still cancels the call, from `submit`.
+            debug_trace.logf("mcp", "MCP answer dropped server={s} reason=out of memory", .{pending.name});
+            pending.deinit(r.gpa);
+            if (hung_up) return error.TerminalHungUp;
+            return;
         };
-        const reply = r.gpa.create(Request) catch return pending.deinit(r.gpa);
-        reply.* = .{ .kind = .{ .answer = .{ .pending = pending, .json = null } }, .alloc = r.gpa, .owned = true };
+        reply.* = .{ .kind = .{ .answer = .{ .pending = pending, .json = null, .hung_up = hung_up } }, .alloc = r.gpa, .owned = true };
         if (answer) |text| reply.kind.answer.json = r.gpa.dupe(u8, text) catch null;
         r.post(reply) catch r.finish(reply, .ok);
         if (hung_up) return error.TerminalHungUp;
@@ -1556,6 +1574,8 @@ pub const Runtime = struct {
                     // Every completion came, or the user chose Retry. The
                     // signal wins over a choice made as it came, as on screen.
                     .url_wait => |held| if (r.isHeld(held) and held.url_phase == .waiting) {
+                        // The terminal hung up: the call ends even when its URLs completed.
+                        if (a.hung_up) return r.endHeld(held, null);
                         const completed = held.url_signal.status.load(.acquire) == .completed;
                         if (!completed and urlChoice(scratch.allocator(), a.json, held.urls.items.len) != .accepted) return r.endHeld(held, null);
                         r.callAgain(held);
@@ -4813,6 +4833,106 @@ test "a question no call can show is answered cancel, and the server goes on" {
     const result = try r.call(arena.allocator(), "fake", "echo", "{\"text\":\"confirm\"}", null, null);
     try testing.expect(result == .result);
     try testing.expectEqualStrings("[{\"type\":\"text\",\"text\":\"c1=cancel\"}]", result.result.content);
+}
+
+test "after a terminal hang-up, a question gets the null answer at once and the terminal is not asked again" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+
+    const Hangup = struct {
+        fn ask(context: *anyopaque, _: Allocator, _: Question) anyerror!?[]u8 {
+            const asks: *u8 = @ptrCast(@alignCast(context));
+            asks.* += 1;
+            return error.TerminalHungUp;
+        }
+    };
+    var asks: u8 = 0;
+    var req: Request = .{ .kind = .pick_up, .alloc = testing.allocator };
+    req.question = .{ .name = "fake", .server = 0, .json = try testing.allocator.dupe(u8, "{}"), .version = null, .reply = .{ .elicit = .{ .slot = 1, .n = 1 } } };
+    try testing.expectError(error.TerminalHungUp, r.askWaiting(&req, .{ .context = &asks, .ask = Hangup.ask }));
+    try testing.expectEqual(@as(u8, 1), asks);
+    try testing.expect(req.question == null);
+
+    // A second question after the hang-up is answered null, and nobody is asked.
+    req.question = .{ .name = "fake", .server = 0, .json = try testing.allocator.dupe(u8, "{}"), .version = null, .reply = .{ .elicit = .{ .slot = 1, .n = 2 } } };
+    try testing.expectError(error.TerminalHungUp, r.askWaiting(&req, null));
+    try testing.expectEqual(@as(u8, 1), asks);
+    try testing.expect(req.question == null);
+}
+
+test "a hang-up in a URL wait ends the call even when its URLs completed, and the tool is not called again" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var options = f.options();
+    options.questions = .{ .form = true, .url = true };
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, options);
+    var stopped = false;
+    defer if (!stopped) r.deinit();
+
+    // The user accepts the URL, the server completes it, and the terminal then hangs up.
+    const Hangup = struct {
+        fn ask(context: *anyopaque, alloc: Allocator, question: Question) anyerror!?[]u8 {
+            const asks: *u8 = @ptrCast(@alignCast(context));
+            asks.* += 1;
+            const signal = question.url_wait orelse return try alloc.dupe(u8, "{\"a0\":{\"action\":\"accept\"}}");
+            const completed: *tool_mcp_runtime.LegacyUrlCompletionSignal = @constCast(signal);
+            completed.status.store(.completed, .release);
+            completed.wake.store(true, .release);
+            return error.TerminalHungUp;
+        }
+    };
+    var asks: u8 = 0;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectError(error.TerminalHungUp, r.call(arena.allocator(), "fake", "echo", "{\"text\":\"urlwait\"}", null, .{ .context = &asks, .ask = Hangup.ask }));
+    r.deinit();
+    stopped = true;
+    try testing.expectEqual(@as(u8, 2), asks);
+    // The server reads its input until the runtime closes it, so every call it got is counted by now.
+    try testing.expectEqual(@as(usize, 1), f.urlCalls());
+}
+
+test "a hang-up whose answer cannot be queued for lack of memory still reports the hang-up, and the trace says the answer was dropped" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(testing.allocator, tmp.dir, ".");
+    defer testing.allocator.free(root);
+    const trace_path = try std.Io.Dir.path.join(testing.allocator, &.{ root, "trace.log" });
+    defer testing.allocator.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(testing.allocator, trace_path);
+
+    // No owner runs here: askWaiting uses only the mutex, the allocator, and, when it posts, the queue.
+    var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    var r: Runtime = undefined;
+    r.gpa = failing.allocator();
+    r.io = testing.io;
+    r.mutex = .init;
+    const Hangup = struct {
+        fn ask(_: *anyopaque, _: Allocator, _: Question) anyerror!?[]u8 {
+            return error.TerminalHungUp;
+        }
+    };
+    var user: u8 = 0;
+    var req: Request = .{ .kind = .pick_up, .alloc = testing.allocator };
+    req.question = .{ .name = "fake", .server = 0, .json = try testing.allocator.dupe(u8, "{}"), .version = null, .reply = .{ .elicit = .{ .slot = 1, .n = 1 } } };
+    try testing.expectError(error.TerminalHungUp, r.askWaiting(&req, .{ .context = &user, .ask = Hangup.ask }));
+    try testing.expect(req.question == null);
+
+    var file = try std.Io.Dir.openFileAbsolute(testing.io, trace_path, .{});
+    defer file.close(testing.io);
+    const trace = try io_mod.readFileToEnd(testing.allocator, &file, 8192);
+    defer testing.allocator.free(trace);
+    try testing.expect(std.mem.find(u8, trace, "MCP answer dropped server=fake reason=out of memory") != null);
 }
 
 test "saved credentials load on the owner thread, and statuses wait for them" {

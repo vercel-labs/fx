@@ -1461,7 +1461,15 @@ pub const WorkerRuntime = struct {
         return turn_id != 0 and self.handed_off_turn_id == turn_id;
     }
 
-    pub const PostWake = enum { posted, nudged, stopped };
+    pub const PostWake = enum {
+        posted,
+        nudged,
+        /// The nudge came from `requestYield`: an upgrade's restart ended the
+        /// wait. Read under `worker_mutex` with the nudge, since a prompt
+        /// or a second Ctrl+G can cancel the restart right after.
+        nudged_for_restart,
+        stopped,
+    };
 
     /// Takes the oldest queued prompt, for a host that runs turns itself
     /// rather than on a worker thread, as `fx ask` does. Null when none
@@ -1567,16 +1575,20 @@ pub const WorkerRuntime = struct {
         defer self.worker_mutex.unlock(io_mod.getIo());
         while (self.queued_prompts.items.len == 0) {
             if (self.worker_stop_requested or self.worker_cancel_requested.load(.seq_cst)) return .stopped;
-            if (self.mail_nudged) {
-                self.mail_nudged = false;
-                self.yield_nudged = false;
-                return .nudged;
-            }
+            if (self.mail_nudged) return self.takeNudgeLocked();
             self.worker_cond.wait(io_mod.getIo(), &self.worker_mutex) catch return .stopped;
         }
         self.mail_nudged = false;
         self.yield_nudged = false;
         return .posted;
+    }
+
+    /// Takes the nudge that ends a wait, and names where it came from.
+    fn takeNudgeLocked(self: *WorkerRuntime) PostWake {
+        const for_restart = self.yield_nudged;
+        self.mail_nudged = false;
+        self.yield_nudged = false;
+        return if (for_restart) .nudged_for_restart else .nudged;
     }
 
     /// As `waitForPostOrNudge`, but returns null once `timeout` passes with
@@ -1587,11 +1599,7 @@ pub const WorkerRuntime = struct {
         defer self.worker_mutex.unlock(io_mod.getIo());
         while (self.queued_prompts.items.len == 0) {
             if (self.worker_stop_requested or self.worker_cancel_requested.load(.seq_cst)) return .stopped;
-            if (self.mail_nudged) {
-                self.mail_nudged = false;
-                self.yield_nudged = false;
-                return .nudged;
-            }
+            if (self.mail_nudged) return self.takeNudgeLocked();
             self.worker_cond.waitTimeout(io_mod.getIo(), &self.worker_mutex, timeout) catch |err| return switch (err) {
                 error.Timeout => null,
                 else => .stopped,
@@ -10634,6 +10642,19 @@ test "a yield request ends a wait for subagent mail" {
     var runtime = WorkerRuntime{};
     defer runtime.deinit(std.testing.allocator);
     runtime.requestYield();
+    try std.testing.expectEqual(WorkerRuntime.PostWake.nudged_for_restart, runtime.waitForPostOrNudge());
+}
+
+test "a wait names the restart's nudge by what it took, not by the restart flag read later" {
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(std.testing.allocator);
+    runtime.requestYield();
+    try std.testing.expectEqual(@as(?WorkerRuntime.PostWake, .nudged_for_restart), runtime.waitForPostOrNudgeTimeout(joinedMailBound(1)));
+    // The restart is put off after the wait took its nudge.
+    runtime.cancelYield();
+    // A subagent's own nudge is a plain one, even while a restart waits.
+    runtime.requestYield();
+    runtime.nudgeWaiter();
     try std.testing.expectEqual(WorkerRuntime.PostWake.nudged, runtime.waitForPostOrNudge());
 }
 
