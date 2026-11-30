@@ -2768,6 +2768,11 @@ const App = struct {
         return self.model_cache.isFailed();
     }
 
+    /// Whether the loaded model catalog has an entry for `model`.
+    pub fn modelCatalogEntryLoaded(self: *App, model: []const u8) bool {
+        return self.model_cache.metadataForModel(model) != null;
+    }
+
     pub fn modelCacheFailure(self: *App) ?model_catalog.FailureCategory {
         return self.model_cache.downFailure();
     }
