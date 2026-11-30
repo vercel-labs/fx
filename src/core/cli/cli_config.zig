@@ -4,6 +4,7 @@
 const std = @import("std");
 const builtin_commands = @import("../../builtins/commands.zig");
 const cli_flags = @import("cli_flags.zig");
+const command_router = @import("../slash_commands/command_router.zig");
 const app_lifecycle = @import("../app/app_lifecycle.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const env_settings = @import("../config/env_settings.zig");
@@ -14,6 +15,7 @@ const settings_entries = @import("../config/settings_entries.zig");
 const settings_keys = @import("../config/settings_keys.zig");
 const settings_messages = @import("settings_messages.zig");
 const settings_store = @import("../config/settings_store.zig");
+const shortcut_rules = @import("../shortcuts/shortcuts.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const theme = @import("../shared/theme.zig");
 const types = @import("../shared/types.zig");
@@ -100,8 +102,7 @@ pub fn parseArgs(
         return options;
     }
 
-    // An older name, such as `statusLine.context`, means its current one.
-    const key = settings_keys.currentPath(words[1]);
+    const key = words[1];
     if (key.len == 0) return wordsProblem(problem, "the key is empty");
     if (settings_keys.unknownPart(key)) |part| {
         unknown_key.* = part;
@@ -129,17 +130,22 @@ const Writable = enum {
     collapse_tool_calls,
     context,
     effort,
+    @"experimental.hooks",
+    @"experimental.sandbox_execution",
     fast_mode,
     max_agent_steps,
     max_tool_result_bytes,
     @"prompt_history.enabled",
     provider_strict,
+    rex_resume_rule,
+    rex_session_rename,
+    sandbox_project,
+    sandbox_team,
     session_titles,
     slash_menu_categories,
     @"sound.attention_required",
     @"sound.max",
     @"sound.turn_end",
-    startup_scrollback,
     @"status_line.context",
     @"status_line.session",
     @"status_line.workspace",
@@ -161,12 +167,15 @@ pub const WriteProblem = union(enum) {
     refused: []const u8,
     /// The value doesn't fit the key; what the key takes.
     invalid_value: []const u8,
+    /// The chord is one fx keeps for itself; the chord module says why.
+    reserved: shortcut_rules.Reserved,
 };
 
 /// The profile change `set` or `unset` makes for `options`. Sets `problem` and
 /// fails for a key `fx config` doesn't change or a value the key can't take.
 pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSetting, InvalidConfigValue }!Change {
     const key = options.key.?;
+    if (shortcutKeyOf(key)) |chord_key| return shortcutChange(options, chord_key, problem);
     if (config_runtime.tool_placement.toolOfKey(key)) |tool| {
         if (options.action == .unset) return .{ .patch = .{ .remove = key }, .value = null };
         const placement = config_runtime.tool_placement.Placement.parse(options.value.?) orelse return invalid(problem, "toolbox or direct");
@@ -192,6 +201,16 @@ pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSett
         .update_channel => {
             patch.update_channel = update_target.Channel.parse(raw) orelse return invalid(problem, "stable or dev");
             return .{ .patch = patch, .value = .{ .string = patch.update_channel.?.label() } };
+        },
+        .sandbox_team => {
+            if (!settings_keys.fitsText(.resource_name, raw)) return invalid(problem, resource_name_values);
+            patch.sandbox_team = raw;
+            return .{ .patch = patch, .value = .{ .string = raw } };
+        },
+        .sandbox_project => {
+            if (!settings_keys.fitsText(.resource_name, raw)) return invalid(problem, resource_name_values);
+            patch.sandbox_project = raw;
+            return .{ .patch = patch, .value = .{ .string = raw } };
         },
         .theme => {
             const saved: []const u8 = switch (theme.classifyValue(raw) orelse return invalid(problem, profile_paths.displayText(theme_values))) {
@@ -231,25 +250,29 @@ pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSett
         .cache_warming => patch.cache_warming = enabled,
         .collapse_tool_calls => patch.collapse_tool_calls = enabled,
         .context => patch.context = enabled,
+        .@"experimental.hooks" => patch.experimental_hooks = enabled,
+        .@"experimental.sandbox_execution" => patch.experimental_sandbox_execution = enabled,
         .fast_mode => patch.fast_mode = enabled,
         .@"prompt_history.enabled" => patch.prompt_history_enabled = enabled,
         .provider_strict => patch.provider_strict = enabled,
+        .rex_resume_rule => patch.rex_resume_rule = enabled,
+        .rex_session_rename => patch.rex_session_rename = enabled,
         .session_titles => patch.session_titles = enabled,
         .slash_menu_categories => patch.slash_menu_categories = enabled,
         .@"sound.attention_required" => patch.notification_attention_required = enabled,
         .@"sound.max" => patch.notification_max = enabled,
         .@"sound.turn_end" => patch.notification_turn_end = enabled,
-        .startup_scrollback => patch.startup_scrollback = enabled,
         .@"status_line.context" => patch.statusline_item = .{ .item = .context, .enabled = enabled },
         .@"status_line.session" => patch.statusline_item = .{ .item = .session, .enabled = enabled },
         .@"status_line.workspace" => patch.statusline_item = .{ .item = .workspace, .enabled = enabled },
         .ultrafast_mode => patch.ultrafast_mode = enabled,
-        .effort, .update_channel, .theme, .max_agent_steps, .max_tool_result_bytes, .auto_compact_percent => unreachable,
+        .effort, .update_channel, .theme, .max_agent_steps, .max_tool_result_bytes, .auto_compact_percent, .sandbox_team, .sandbox_project => unreachable,
     }
     return .{ .patch = patch, .value = .{ .bool = enabled } };
 }
 
 const theme_values = "light, dark, or the name of a theme file in ~/.fx/themes";
+const resource_name_values = "1 to 100 letters, digits, -, _, or .";
 
 fn invalid(problem: *WriteProblem, expected: []const u8) error{InvalidConfigValue} {
     problem.* = .{ .invalid_value = expected };
@@ -269,11 +292,97 @@ fn wordsProblem(problem: *?[]const u8, text: []const u8) error{InvalidConfigArgs
 
 /// Whether `fx config set` and `unset` change `key`.
 pub fn settable(key: []const u8) bool {
-    return std.meta.stringToEnum(Writable, key) != null or config_runtime.tool_placement.toolOfKey(key) != null;
+    return std.meta.stringToEnum(Writable, key) != null or
+        config_runtime.tool_placement.toolOfKey(key) != null or
+        shortcutKeyOf(key) != null;
+}
+
+const shortcut_prefix = "shortcuts.";
+const shortcut_json_buffer_bytes = 16 * 1024;
+const shortcut_value_expected = "an fx command line such as \"/fast\", or a model preset {\"provider\",\"model\",\"effort\",\"fast_mode\"}";
+
+/// The entry key a `shortcuts.<key>` setting names, or null for any other key.
+/// `shortcuts` alone is not an entry, so the whole object can't be replaced.
+fn shortcutKeyOf(key: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, key, shortcut_prefix)) return null;
+    const rest = key[shortcut_prefix.len..];
+    return if (rest.len == 0) null else rest;
+}
+
+/// A chord travels in the patch as a value, and the store spells it when it
+/// writes, so no slice points at a buffer that this function is about to lose.
+/// A key that is no chord, such as a malformed entry, is removed as written.
+/// The value is either one command line, such as `/fast`, or a preset's JSON.
+fn shortcutChange(options: Options, entry: []const u8, problem: *WriteProblem) error{ RefusedConfigSetting, InvalidConfigValue }!Change {
+    if (options.action == .unset) {
+        const patch: settings_store.ShortcutPatch = if (unsetChord(entry)) |chord|
+            .{ .chord = chord, .action_json = null, .check = checkShortcutMap }
+        else
+            .{ .key = entry, .action_json = null, .check = checkShortcutMap };
+        return .{ .patch = .{ .shortcut = patch }, .value = null };
+    }
+    const chord = shortcut_rules.Chord.parseChecked(entry) catch |err| switch (err) {
+        error.Malformed => return invalid(problem, "a key chord such as ctrl+1 or alt+m"),
+        error.Reserved => return refuseReserved(problem, entry),
+    };
+    const raw = options.value.?;
+    if (startsPreset(raw)) {
+        try validatePresetText(raw, problem);
+        const patch: settings_store.ShortcutPatch = .{ .chord = chord, .action_json = raw, .check = checkShortcutMap };
+        return .{ .patch = .{ .shortcut = patch }, .value = .{ .string = raw } };
+    }
+    _ = shortcut_rules.parseAction(.{ .string = raw }) catch return invalid(problem, shortcut_value_expected);
+    const parsed = command_router.parse(builtin_commands.slash_registry, raw);
+    if (command_router.chordCommandRoute(parsed) == .refuse) {
+        problem.* = .{ .refused = "this command is not available from shortcuts; type it yourself if you intend to run it" };
+        return error.RefusedConfigSetting;
+    }
+    const patch: settings_store.ShortcutPatch = .{ .chord = chord, .action_json = null, .command = raw, .check = checkShortcutMap };
+    return .{ .patch = .{ .shortcut = patch }, .value = .{ .string = raw } };
+}
+
+/// The chord an unset removes by identity. A reserved chord is found in the
+/// table, so an entry spelled in another case is still removed; a key that is no
+/// chord at all is removed by its raw name.
+fn unsetChord(entry: []const u8) ?shortcut_rules.Chord {
+    return shortcut_rules.Chord.parseChecked(entry) catch |err| switch (err) {
+        error.Malformed => null,
+        error.Reserved => if (shortcut_rules.reservedEntry(entry)) |reserved| reserved.chord else null,
+    };
+}
+
+/// Refuses a chord fx keeps for itself, with the reason from the chord module.
+fn refuseReserved(problem: *WriteProblem, entry: []const u8) error{RefusedConfigSetting} {
+    problem.* = if (shortcut_rules.reservedEntry(entry)) |reserved|
+        WriteProblem{ .reserved = reserved }
+    else
+        WriteProblem{ .refused = "that key is reserved for fx" };
+    return error.RefusedConfigSetting;
+}
+
+/// Whether a set value is a preset object rather than a command line.
+fn startsPreset(raw: []const u8) bool {
+    return std.mem.startsWith(u8, std.mem.trim(u8, raw, " \t\r\n"), "{");
+}
+
+fn validatePresetText(raw: []const u8, problem: *WriteProblem) error{InvalidConfigValue}!void {
+    var buffer: [shortcut_json_buffer_bytes]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+    const value = std.json.parseFromSliceLeaky(std.json.Value, fixed.allocator(), raw, .{}) catch
+        return invalid(problem, shortcut_value_expected);
+    _ = shortcut_rules.parseAction(value) catch return invalid(problem, shortcut_value_expected);
+}
+
+/// The check the settings store runs on the whole `shortcuts` object after a
+/// write: the same grammar `parseJsonObject` applies at load time.
+fn checkShortcutMap(shortcuts: std.json.Value) bool {
+    _ = shortcut_rules.parseJsonObject(shortcuts) catch return false;
+    return true;
 }
 
 /// What to use instead of `fx config` for a setting it doesn't change.
 fn ownerHint(key: []const u8) []const u8 {
+    if (std.mem.eql(u8, key, "experimental")) return "set experimental.hooks or experimental.sandbox_execution";
     const head = key[0 .. std.mem.findScalar(u8, key, '.') orelse key.len];
     const hints = [_]struct { keys: []const []const u8, hint: []const u8 }{
         .{ .keys = &.{ "model", "models", "codex_model", "grok_model" }, .hint = "use /model in a session" },
@@ -283,7 +392,8 @@ fn ownerHint(key: []const u8) []const u8 {
         .{ .keys = &.{"credential_source"}, .hint = "use fx login" },
         .{ .keys = &.{"review_model"}, .hint = profile_paths.displayText("edit ~/.fx/settings.json, or set FX_REVIEW_MODEL for one run") },
         .{ .keys = &.{ "workspaces", "additional_directories" }, .hint = "use fx workspace" },
-        .{ .keys = &.{ "enabledMcpjsonServers", "disabledMcpjsonServers", "enableAllProjectMcpServers" }, .hint = "use fx mcp approve or reject" },
+        .{ .keys = &.{ "enabledMcpjsonServers", "disabledMcpjsonServers" }, .hint = "use fx mcp approve or reject" },
+        .{ .keys = &.{"enableAllProjectMcpServers"}, .hint = "use /trust in a session" },
         .{ .keys = &.{"context_limits"}, .hint = profile_paths.displayText("use --context-limit for one run, or edit ~/.fx/settings.json") },
         .{ .keys = &.{"provider_order"}, .hint = profile_paths.displayText("use --provider-order for one run, or edit ~/.fx/settings.json") },
         .{ .keys = &.{ "yolo_acknowledged", "fast_mode_model_bound", "skill_match_fuzzy" }, .hint = "fx manages it" },
@@ -291,6 +401,7 @@ fn ownerHint(key: []const u8) []const u8 {
         .{ .keys = &.{"sound"}, .hint = "set sound.turn_end, sound.attention_required, or sound.max" },
         .{ .keys = &.{"prompt_history"}, .hint = "set prompt_history.enabled" },
         .{ .keys = &.{"tool_placement"}, .hint = "set tool_placement.<tool> to toolbox or direct, for one of " ++ config_runtime.tool_placement.movable_list },
+        .{ .keys = &.{"shortcuts"}, .hint = "set shortcuts.<chord> to a command such as /fast or a model preset, or unset it" },
     };
     for (hints) |entry| {
         for (entry.keys) |name| {
@@ -308,7 +419,17 @@ pub fn formatWriteProblem(alloc: Allocator, key: []const u8, value: ?[]const u8,
         .none => alloc.dupe(u8, key),
         .refused => |hint| alloc.print("can't change {f} with {s}; {s}", .{ text_utils.terminalSafe(key), via, hint }),
         .invalid_value => |expected| alloc.print("invalid value for {f}: {f} (use {s})", .{ text_utils.terminalSafe(key), text_utils.terminalSafe(value orelse ""), expected }),
+        .reserved => |entry| formatReserved(alloc, key, via, entry),
     };
+}
+
+/// The longest reserved explanation: a chord name plus the chord module's reason.
+const max_reserved_message_bytes = 256;
+
+fn formatReserved(alloc: Allocator, key: []const u8, via: []const u8, entry: shortcut_rules.Reserved) ![]u8 {
+    var buffer: [max_reserved_message_bytes]u8 = undefined;
+    const why = entry.chord.reservedMessage(&buffer) orelse "that key is reserved for fx";
+    return alloc.print("can't change {f} with {s}; {s}", .{ text_utils.terminalSafe(key), via, why });
 }
 
 pub const OverrideProblem = union(enum) {
@@ -319,15 +440,36 @@ pub const OverrideProblem = union(enum) {
     write: struct { key: []const u8, value: []const u8, problem: WriteProblem },
 };
 
+const one_run_sandbox_keys = [_][]const u8{
+    settings_keys.sandbox_team_key,
+    settings_keys.sandbox_project_key,
+};
+const one_run_sandbox_reason = "the sandbox destination is saved with fx config set, never for one run";
+
+fn oneRunOverrideRefusal(key: []const u8) ?[]const u8 {
+    if (shortcutKeyOf(key) != null) return "shortcuts are saved with fx config set, never for one run";
+    for (one_run_sandbox_keys) |name| {
+        if (std.mem.eql(u8, key, name)) return one_run_sandbox_reason;
+    }
+    return null;
+}
+
 /// Parses one `--config key=value` for `fx ask`, with the keys, values, and
 /// checks of `fx config set`. On failure, `problem` says why. Slices borrow
 /// from `text`.
 pub fn parseOverride(text: []const u8, problem: *OverrideProblem) error{InvalidConfigOverride}!config_runtime.SettingOverride {
     const at = std.mem.findScalar(u8, text, '=') orelse return overrideProblem(problem, .malformed);
-    const key = settings_keys.currentPath(text[0..at]);
+    const key = text[0..at];
     const value = text[at + 1 ..];
     if (key.len == 0) return overrideProblem(problem, .malformed);
     if (settings_keys.unknownPart(key)) |part| return overrideProblem(problem, .{ .unknown = part });
+    if (oneRunOverrideRefusal(key)) |reason| {
+        return overrideProblem(problem, .{ .write = .{
+            .key = key,
+            .value = value,
+            .problem = .{ .refused = reason },
+        } });
+    }
     var write_problem: WriteProblem = .none;
     const planned = change(.{ .action = .set, .key = key, .value = value }, &write_problem) catch
         return overrideProblem(problem, .{ .write = .{ .key = key, .value = value, .problem = write_problem } });
@@ -449,16 +591,18 @@ pub const Effective = union(enum) {
 /// The keys `fx config` reads from the resolved state instead of the files.
 /// A test checks that each plain key is here or in `files_only_keys`.
 pub const resolved_keys = [_][]const u8{
-    "auto_compact_percent",           "auto_upgrade",             "cache_warming",
-    "collapse_tool_calls",            "context",                  "effort",
-    "experimental.workspace_capture", "fast_mode",                "first_call_tool_choice",
-    "max_agent_steps",                "max_tool_result_bytes",    "permission_mode",
-    "prompt_history.enabled",         "provider",                 "provider_order",
-    "provider_strict",                "review_model",             "session_titles",
-    "slash_menu_categories",          "sound.attention_required", "sound.max",
-    "sound.turn_end",                 "startup_scrollback",       "status_line.context",
-    "status_line.session",            "status_line.workspace",    "theme",
-    "ultrafast_mode",                 "update_channel",
+    "auto_compact_percent",  "auto_upgrade",                   "cache_warming",
+    "collapse_tool_calls",   "context",                        "effort",
+    "experimental.hooks",    "experimental.sandbox_execution", "experimental.workspace_capture",
+    "fast_mode",             "first_call_tool_choice",         "max_agent_steps",
+    "max_tool_result_bytes", "permission_mode",                "prompt_history.enabled",
+    "provider",              "provider_order",                 "provider_strict",
+    "review_model",          "rex_resume_rule",                "rex_session_rename",
+    "sandbox_project",       "sandbox_team",                   "session_titles",
+    "slash_menu_categories", "sound.attention_required",       "sound.max",
+    "sound.turn_end",        "status_line.context",            "status_line.session",
+    "status_line.workspace", "theme",                          "ultrafast_mode",
+    "update_channel",
 };
 
 /// Keys `fx config` shows as the files set them: objects fx checks with its
@@ -468,8 +612,9 @@ const files_only_keys = [_][]const u8{
     "context_limits",             "credential_source",      "disabledMcpjsonServers",
     "enableAllProjectMcpServers", "enabledMcpjsonServers",  "fast_mode_model_bound",
     "grok_model",                 "model",                  "models",
-    "permission",                 "providers",              "skill_symlink_authorities",
-    "tool_placement",             "workspaces",             "yolo_acknowledged",
+    "permission",                 "providers",              "shortcuts",
+    "skill_symlink_authorities",  "tool_placement",         "workspaces",
+    "yolo_acknowledged",
 };
 
 /// The value a run uses for `key`, read from a state that
@@ -487,12 +632,14 @@ pub fn effectiveValue(
     if (eql(u8, key, "collapse_tool_calls")) return boolean(state.collapse_tool_calls);
     if (eql(u8, key, "context")) return boolean(state.context_enabled);
     if (eql(u8, key, "effort")) return string(state.effort.label());
+    if (eql(u8, key, "experimental.sandbox_execution")) return boolean(state.sandbox_execution);
     if (eql(u8, key, "experimental.workspace_capture")) return boolean(state.workspace_capture);
     if (eql(u8, key, "fast_mode")) return boolean(state.fast_mode);
     if (eql(u8, key, "first_call_tool_choice")) return string(state.first_call_tool_choice.label());
     if (eql(u8, key, "max_agent_steps")) return integer(arena, state.agent_step_limit);
     if (eql(u8, key, "max_tool_result_bytes")) return integer(arena, state.max_tool_result_bytes);
     if (eql(u8, key, "permission_mode")) return string(state.permission_mode.label());
+    if (eql(u8, key, "experimental.hooks")) return boolean(state.experimental_hooks);
     if (eql(u8, key, "prompt_history.enabled")) return boolean(state.prompt_history_enabled);
     if (eql(u8, key, "provider")) return string(try arena.dupe(u8, provider.label()));
     if (eql(u8, key, "provider_order")) {
@@ -503,13 +650,16 @@ pub fn effectiveValue(
     }
     if (eql(u8, key, "provider_strict")) return boolean(state.provider_strict);
     if (eql(u8, key, "review_model")) return if (state.review_model.len == 0) .none else string(state.review_model);
+    if (eql(u8, key, "rex_resume_rule")) return boolean(state.rex_resume_rule);
+    if (eql(u8, key, settings_keys.sandbox_project_key)) return if (state.sandbox_project.len == 0) .none else string(state.sandbox_project);
+    if (eql(u8, key, settings_keys.sandbox_team_key)) return if (state.sandbox_team.len == 0) .none else string(state.sandbox_team);
     if (eql(u8, key, "session_titles")) return boolean(state.session_title_generation);
     if (eql(u8, key, "cache_warming")) return boolean(state.cache_warming);
+    if (eql(u8, key, "rex_session_rename")) return boolean(state.rex_session_rename);
     if (eql(u8, key, "slash_menu_categories")) return boolean(state.slash_menu_categories);
     if (eql(u8, key, "sound.attention_required")) return boolean(state.notification_attention_required);
     if (eql(u8, key, "sound.max")) return boolean(state.notification_max);
     if (eql(u8, key, "sound.turn_end")) return boolean(state.notification_turn_end);
-    if (eql(u8, key, "startup_scrollback")) return boolean(state.startup_scrollback);
     if (eql(u8, key, "status_line.context")) return boolean(state.statusline_context);
     if (eql(u8, key, "status_line.session")) return boolean(state.statusline_session);
     if (eql(u8, key, "status_line.workspace")) return boolean(state.statusline_workspace);
@@ -522,7 +672,74 @@ pub fn effectiveValue(
     if (config_runtime.tool_placement.toolOfKey(key)) |tool| {
         return string(@tagName(config_runtime.tool_placement.placementOf(state.tool_placement, tool)));
     }
+    if (shortcutKeyOf(key)) |entry| {
+        // The file's lines show only for a chord a run uses; an entry fx ignores
+        // shows nothing, and `fx doctor` names it.
+        const split = splitShortcutEntry(entry) orelse return .none;
+        return if (state.personal_shortcuts.find(split.chord) != null) .unresolved else .none;
+    }
     return .unresolved;
+}
+
+/// A `shortcuts.` entry split into its chord and the field after it. A chord
+/// may end in a dot, so the whole text is tried as a chord first; otherwise the
+/// field starts at the last dot, as in `ctrl+..action`. `suffix` is "" or
+/// ".field", borrowed from the text.
+const ShortcutEntry = struct {
+    chord: shortcut_rules.Chord,
+    suffix: []const u8,
+};
+
+fn splitShortcutEntry(entry: []const u8) ?ShortcutEntry {
+    if (shortcut_rules.Chord.parse(entry)) |chord| return .{ .chord = chord, .suffix = "" };
+    const dot = std.mem.findScalarLast(u8, entry, '.') orelse return null;
+    const chord = shortcut_rules.Chord.parse(entry[0..dot]) orelse return null;
+    return .{ .chord = chord, .suffix = entry[dot..] };
+}
+
+/// The text after `shortcuts.` in `key`, or null when `key` isn't under it.
+fn shortcutRest(key: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, key, shortcut_prefix)) return null;
+    return key[shortcut_prefix.len..];
+}
+
+pub fn sameEntryKey(entry_key: []const u8, requested_key: []const u8) bool {
+    if (std.mem.eql(u8, entry_key, requested_key)) return true;
+    const entry = splitShortcutEntry(shortcutRest(entry_key) orelse return false) orelse return false;
+    const query = splitShortcutEntry(shortcutRest(requested_key) orelse return false) orelse return false;
+    return entry.chord.eql(query.chord) and std.mem.eql(u8, entry.suffix, query.suffix);
+}
+
+/// The entries `fx config get <key>` shows. A shortcut key matches by its chord
+/// in any spelling, such as `ALT+ctrl+k`, and by its field; the file's own
+/// keys are shown as written. Any other key uses the plain dotted lookup.
+pub fn lookupEntries(alloc: Allocator, entries: []const settings_entries.Entry, key: []const u8) ![]settings_entries.Entry {
+    const rest = shortcutRest(key) orelse return settings_entries.lookup(alloc, entries, key);
+    const query = splitShortcutEntry(rest) orelse return settings_entries.lookup(alloc, entries, key);
+    var found: std.ArrayList(settings_entries.Entry) = .empty;
+    errdefer found.deinit(alloc);
+    for (entries, 0..) |entry, index| {
+        if (!shortcutEntryMatches(entry.key, query)) continue;
+        if (overriddenByLater(entries[index + 1 ..], entry.key)) continue;
+        try found.append(alloc, entry);
+    }
+    return found.toOwnedSlice(alloc);
+}
+
+fn shortcutEntryMatches(entry_key: []const u8, query: ShortcutEntry) bool {
+    const rest = shortcutRest(entry_key) orelse return false;
+    const split = splitShortcutEntry(rest) orelse return false;
+    if (!split.chord.eql(query.chord)) return false;
+    if (query.suffix.len == 0) return true;
+    if (!std.mem.startsWith(u8, split.suffix, query.suffix)) return false;
+    return split.suffix.len == query.suffix.len or split.suffix[query.suffix.len] == '.';
+}
+
+fn overriddenByLater(later: []const settings_entries.Entry, key: []const u8) bool {
+    for (later) |entry| {
+        if (sameEntryKey(entry.key, key)) return true;
+    }
+    return false;
 }
 
 fn boolean(value: bool) Effective {
@@ -535,7 +752,7 @@ fn string(value: []const u8) Effective {
 
 fn integer(arena: Allocator, value: usize) Allocator.Error!Effective {
     if (std.math.cast(i64, value)) |fits| return .{ .value = .{ .integer = fits } };
-    return .{ .value = .{ .number_string = try std.fmt.allocPrint(arena, "{d}", .{value}) } };
+    return .{ .value = .{ .number_string = try arena.print("{d}", .{value}) } };
 }
 
 /// The entries `fx config get` looks a key up in when no scope is chosen.
@@ -674,6 +891,9 @@ pub fn saveFailureReason(err: anyerror) []const u8 {
         error.NotDir => "a folder in its path is a file",
         error.PrivateStatePermissionsUnsupported => "the file system can't keep the file private",
         error.InvalidSettingsFormat => "it isn't valid JSON; fix it or move it aside",
+        error.ShortcutOccupied => "that key already has a shortcut; unset it first",
+        error.ShortcutsMalformed => "shortcuts isn't an object; edit ~/.fx/settings.json",
+        error.ShortcutInvalid => "the shortcuts would not load; fix or unset the invalid entry first",
         else => @errorName(err),
     };
 }
@@ -703,8 +923,8 @@ test "config args default to list and take scope, origin, and json flags" {
     try std.testing.expect(listed.show_origin);
     try std.testing.expectEqual(output_contracts.OutputFormat.json, listed.format);
 
-    // An older name means its current one.
-    const got = try parseForTest(&.{ "get", "statusLine.context", "--global" });
+    // Keys are the current names.
+    const got = try parseForTest(&.{ "get", "status_line.context", "--global" });
     try std.testing.expectEqualStrings("status_line.context", got.key.?);
     try std.testing.expectEqual(settings_entries.Scope.global, got.scope);
 }
@@ -727,7 +947,7 @@ test "config set and unset take a key, and set takes a value" {
     try std.testing.expectEqualStrings("fast_mode", set.key.?);
     try std.testing.expectEqualStrings("on", set.value.?);
 
-    const unset = try parseForTest(&.{ "unset", "statusLine.context", "--json" });
+    const unset = try parseForTest(&.{ "unset", "status_line.context", "--json" });
     try std.testing.expectEqual(Action.unset, unset.action);
     try std.testing.expect(unset.value == null);
 
@@ -748,7 +968,17 @@ test "config set turns each value into the patch the save path writes" {
     try std.testing.expectEqual(false, fast.patch.fast_mode.?);
     try std.testing.expect(!fast.value.?.bool);
 
-    const status = try changeForTest(&.{ "set", "statusLine.workspace", "true" }, &problem);
+    const hook = try changeForTest(&.{ "set", "experimental.hooks", "true" }, &problem);
+    try std.testing.expectEqual(true, hook.patch.experimental_hooks.?);
+    try std.testing.expect(hook.value.?.bool);
+
+    const sandbox_on = try changeForTest(&.{ "set", "experimental.sandbox_execution", "true" }, &problem);
+    try std.testing.expectEqual(true, sandbox_on.patch.experimental_sandbox_execution.?);
+    try std.testing.expect(sandbox_on.value.?.bool);
+    const sandbox_off = try changeForTest(&.{ "set", "experimental.sandbox_execution", "false" }, &problem);
+    try std.testing.expectEqual(false, sandbox_off.patch.experimental_sandbox_execution.?);
+
+    const status = try changeForTest(&.{ "set", "status_line.workspace", "true" }, &problem);
     try std.testing.expectEqual(settings_store.StatuslineItem.workspace, status.patch.statusline_item.?.item);
 
     const steps = try changeForTest(&.{ "set", "max_agent_steps", "0" }, &problem);
@@ -760,20 +990,75 @@ test "config set turns each value into the patch the save path writes" {
     const channel = try changeForTest(&.{ "set", "update_channel", "dev" }, &problem);
     try std.testing.expectEqualStrings("dev", channel.value.?.string);
 
-    const removed = try changeForTest(&.{ "unset", "notifications.max" }, &problem);
+    const removed = try changeForTest(&.{ "unset", "sound.max" }, &problem);
     try std.testing.expectEqualStrings("sound.max", removed.patch.remove.?);
     try std.testing.expect(removed.value == null);
+
+    const unset_hook = try changeForTest(&.{ "unset", "experimental.hooks" }, &problem);
+    try std.testing.expectEqualStrings("experimental.hooks", unset_hook.patch.remove.?);
+    try std.testing.expect(unset_hook.value == null);
+}
+
+test "rex_resume_rule set writes the profile and get reads the value in use" {
+    var problem: WriteProblem = .none;
+    const off = try changeForTest(&.{ "set", "rex_resume_rule", "false" }, &problem);
+    try std.testing.expectEqual(false, off.patch.rex_resume_rule.?);
+    try std.testing.expectEqual(false, off.value.?.bool);
+
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    var state = app_lifecycle.StartupState{ .agent_step_limit = 25 };
+    state.rex_resume_rule = false;
+    const effective = try effectiveValue(arena_state.allocator(), &state, .gateway, "rex_resume_rule");
+    switch (effective) {
+        .value => |value| try std.testing.expectEqual(false, value.bool),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "experimental.sandbox_execution resolves from settings.json as the boolean it holds" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cases = [_]struct { text: []const u8, expected: bool }{
+        .{ .text = "{\"experimental\":{\"sandbox_execution\":true}}", .expected = true },
+        .{ .text = "{\"experimental\":{\"sandbox_execution\":false}}", .expected = false },
+    };
+    for (cases) |case| {
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "settings.json", .data = case.text });
+        var paths: config_runtime.Paths = .{
+            .user_settings = try @import("../shared/io.zig").dirRealpathAlloc(alloc, tmp.dir, "settings.json"),
+            .workspace_settings = try alloc.dupe(u8, "/nonexistent/.fx.json"),
+            .workspace_root = try alloc.dupe(u8, "/w"),
+        };
+        defer paths.deinit(alloc);
+        var failed: ?[]const u8 = null;
+        var global = try load(alloc, paths, "/w", .global, &failed);
+        defer global.deinit(alloc);
+        var found = false;
+        for (global.entries.items) |entry| {
+            if (!std.mem.eql(u8, entry.key, "experimental.sandbox_execution")) continue;
+            try std.testing.expectEqual(case.expected, entry.value.bool);
+            found = true;
+        }
+        try std.testing.expect(found);
+    }
 }
 
 test "config set explains a bad value or a key it doesn't change" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { args: []const [:0]const u8, err: anyerror, message: []const u8 }{
         .{ .args = &.{ "set", "fast_mode", "maybe" }, .err = error.InvalidConfigValue, .message = "invalid value for fast_mode: maybe (use true or false)" },
+        .{ .args = &.{ "set", "experimental.sandbox_execution", "maybe" }, .err = error.InvalidConfigValue, .message = "invalid value for experimental.sandbox_execution: maybe (use true or false)" },
+        .{ .args = &.{ "set", "experimental.workspace_capture", "true" }, .err = error.RefusedConfigSetting, .message = "can't change experimental.workspace_capture with fx config; edit ~/.fx/settings.json" },
+        .{ .args = &.{ "set", "experimental", "true" }, .err = error.RefusedConfigSetting, .message = "can't change experimental with fx config; set experimental.hooks or experimental.sandbox_execution" },
         .{ .args = &.{ "set", "max_tool_result_bytes", "12" }, .err = error.InvalidConfigValue, .message = "invalid value for max_tool_result_bytes: 12 (use a whole number of bytes, at least 1024)" },
         .{ .args = &.{ "set", "permission_mode", "full-access" }, .err = error.RefusedConfigSetting, .message = "can't change permission_mode with fx config; use /permissions in a session, or --permission-mode for one run" },
         .{ .args = &.{ "unset", "review_model" }, .err = error.RefusedConfigSetting, .message = "can't change review_model with fx config; edit ~/.fx/settings.json, or set FX_REVIEW_MODEL for one run" },
         .{ .args = &.{ "set", "models.codex", "gpt" }, .err = error.RefusedConfigSetting, .message = "can't change models.codex with fx config; use /model in a session" },
         .{ .args = &.{ "set", "yolo_acknowledged", "true" }, .err = error.RefusedConfigSetting, .message = "can't change yolo_acknowledged with fx config; fx manages it" },
+        .{ .args = &.{ "set", "enableAllProjectMcpServers", "true" }, .err = error.RefusedConfigSetting, .message = "can't change enableAllProjectMcpServers with fx config; use /trust in a session" },
+        .{ .args = &.{ "unset", "disabledMcpjsonServers" }, .err = error.RefusedConfigSetting, .message = "can't change disabledMcpjsonServers with fx config; use fx mcp approve or reject" },
     };
     for (cases) |case| {
         const options = try parseForTest(case.args);
@@ -791,7 +1076,7 @@ test "--config takes key=value with the keys and checks of config set" {
     const fast = try parseOverride("fast_mode=on", &problem);
     try std.testing.expectEqualStrings("fast_mode", fast.key);
     try std.testing.expect(fast.value.bool);
-    const status = try parseOverride("statusLine.context=false", &problem);
+    const status = try parseOverride("status_line.context=false", &problem);
     try std.testing.expectEqualStrings("status_line.context", status.key);
 
     const cases = [_]struct { text: []const u8, message: []const u8 }{
@@ -815,14 +1100,14 @@ test "every key config set writes is a plain setting in the list" {
         try std.testing.expect(settings_keys.unknownPart(name) == null);
         const dot = comptime std.mem.findScalar(u8, name, '.');
         const key = settings_keys.find(name[0 .. dot orelse name.len]).?;
-        try std.testing.expect(!key.map and key.where != .retired and key.renamed_to == null);
+        try std.testing.expect(!key.map and key.where != .retired);
     }
 }
 
 test "config get names the part of a key that isn't a setting" {
     var unknown: ?settings_keys.UnknownPart = null;
     var problem: ?[]const u8 = null;
-    try std.testing.expectError(error.UnknownConfigSetting, parseArgs(&.{ "get", "statusLine.contxt" }, &unknown, &problem));
+    try std.testing.expectError(error.UnknownConfigSetting, parseArgs(&.{ "get", "status_line.contxt" }, &unknown, &problem));
     try std.testing.expectEqualStrings("contxt", unknown.?.name);
     try std.testing.expectEqualStrings("status_line", unknown.?.parent.?);
 }
@@ -952,6 +1237,78 @@ test "fx config set writes each key with the type the settings list gives it" {
     }
 }
 
+test "sandbox names set, unset, and read as plain strings" {
+    var problem: WriteProblem = .none;
+    const team = try changeForTest(&.{ "set", "sandbox_team", "acme" }, &problem);
+    try std.testing.expectEqualStrings("acme", team.patch.sandbox_team.?);
+    try std.testing.expectEqualStrings("acme", team.value.?.string);
+    const project = try changeForTest(&.{ "set", "sandbox_project", "fx.sandbox-2_b" }, &problem);
+    try std.testing.expectEqualStrings("fx.sandbox-2_b", project.patch.sandbox_project.?);
+    const removed = try changeForTest(&.{ "unset", "sandbox_team" }, &problem);
+    try std.testing.expectEqualStrings("sandbox_team", removed.patch.remove.?);
+    try std.testing.expect(removed.value == null);
+}
+
+test "a sandbox name that is not a Vercel name is refused with the rule" {
+    const alloc = std.testing.allocator;
+    const too_long = text_utils.repeat("a", 101);
+    for ([_][]const u8{ "", "acme corp", "acme/corp", "acme;rm", too_long }) |value| {
+        var problem: WriteProblem = .none;
+        try std.testing.expectError(error.InvalidConfigValue, change(.{ .action = .set, .key = "sandbox_project", .value = value }, &problem));
+    }
+    var problem: WriteProblem = .none;
+    try std.testing.expectError(error.InvalidConfigValue, change(.{ .action = .set, .key = "sandbox_team", .value = "acme corp" }, &problem));
+    const message = try formatWriteProblem(alloc, "sandbox_team", "acme corp", problem, "fx config");
+    defer alloc.free(message);
+    try std.testing.expectEqualStrings("invalid value for sandbox_team: acme corp (use 1 to 100 letters, digits, -, _, or .)", message);
+}
+
+fn saveForTest(alloc: Allocator, store: *settings_store.Store, planned: Change) !void {
+    var outcome = try store.applyUserPatch(alloc, planned.patch);
+    defer outcome.deinit(alloc);
+    try std.testing.expect(outcome == .committed);
+}
+
+fn loadGlobalForTest(alloc: Allocator, paths: config_runtime.Paths) !Loaded {
+    var failed: ?[]const u8 = null;
+    return load(alloc, paths, "/w", .global, &failed);
+}
+
+test "sandbox names round trip through settings.json: set, list, get, unset" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json", .data = "{}\n" });
+    const io_mod = @import("../shared/io.zig");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const settings_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/settings.json");
+    defer alloc.free(settings_path);
+    var paths: config_runtime.Paths = .{
+        .user_settings = try alloc.dupe(u8, settings_path),
+        .workspace_settings = try alloc.dupe(u8, "/nonexistent/.fx.json"),
+        .workspace_root = try alloc.dupe(u8, "/w"),
+    };
+    defer paths.deinit(alloc);
+    var store = try settings_store.Store.initFromHome(alloc, home, .writable);
+    defer store.deinit(alloc);
+    var problem: WriteProblem = .none;
+
+    try saveForTest(alloc, &store, try change(.{ .action = .set, .key = "sandbox_team", .value = "acme" }, &problem));
+    var saved = try loadGlobalForTest(alloc, paths);
+    defer saved.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), saved.entries.items.len);
+    try std.testing.expectEqualStrings("sandbox_team", saved.entries.items[0].key);
+    try std.testing.expectEqualStrings("acme", saved.entries.items[0].value.string);
+
+    try saveForTest(alloc, &store, try change(.{ .action = .unset, .key = "sandbox_team" }, &problem));
+    var removed = try loadGlobalForTest(alloc, paths);
+    defer removed.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), removed.entries.items.len);
+}
+
 test "fx config schema takes only --project" {
     var unknown: ?settings_keys.UnknownPart = null;
     var problem: ?[]const u8 = null;
@@ -993,11 +1350,11 @@ test "every plain setting is resolved or deliberately shown from the files" {
             .retired => continue,
             else => {},
         }
-        if (key.kind == .refused or key.renamed_to != null) continue;
+        if (key.kind == .refused) continue;
         if (key.kind == .switches) {
             for (key.children) |child| {
                 var buf: [96]u8 = undefined;
-                const path = try std.fmt.bufPrint(&buf, "{s}.{s}", .{ key.name, child });
+                const path = try std.mem.print(&buf, "{s}.{s}", .{ key.name, child });
                 try std.testing.expect(inList(&resolved_keys, path) or inList(&files_only_keys, key.name));
             }
             continue;
@@ -1045,9 +1402,194 @@ test "effective entries show the value in use and the layer that set it" {
     try std.testing.expectEqual(settings_entries.Origin.default, fast_mode.?.origin);
 }
 
+test "effectiveValue and effectiveEntries drop rejected sandbox_team and sandbox_project values" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const state = app_lifecycle.StartupState{ .agent_step_limit = 25 };
+    try std.testing.expect((try effectiveValue(arena, &state, .gateway, settings_keys.sandbox_team_key)) == .none);
+    try std.testing.expect((try effectiveValue(arena, &state, .gateway, settings_keys.sandbox_project_key)) == .none);
+
+    const rejected_set = [_]settings_entries.Entry{
+        .{ .key = settings_keys.sandbox_team_key, .value = .{ .string = "bad team" }, .origin = .global },
+        .{ .key = settings_keys.sandbox_project_key, .value = .{ .string = "bad/proj" }, .origin = .global },
+    };
+    const entries = try effectiveEntries(arena, &state, .gateway, &rejected_set);
+    for (entries) |entry| {
+        try std.testing.expect(!std.mem.eql(u8, entry.key, settings_keys.sandbox_team_key));
+        try std.testing.expect(!std.mem.eql(u8, entry.key, settings_keys.sandbox_project_key));
+    }
+
+    var resolved = app_lifecycle.StartupState{
+        .agent_step_limit = 25,
+        .sandbox_team = @constCast("acme"),
+        .sandbox_project = @constCast("fx-sandbox"),
+    };
+    const team_val = try effectiveValue(arena, &resolved, .gateway, settings_keys.sandbox_team_key);
+    try std.testing.expectEqualStrings("acme", team_val.value.string);
+    const proj_val = try effectiveValue(arena, &resolved, .gateway, settings_keys.sandbox_project_key);
+    try std.testing.expectEqualStrings("fx-sandbox", proj_val.value.string);
+
+    const valid_set = [_]settings_entries.Entry{
+        .{ .key = settings_keys.sandbox_team_key, .value = .{ .string = "acme" }, .origin = .global },
+        .{ .key = settings_keys.sandbox_project_key, .value = .{ .string = "fx-sandbox" }, .origin = .workspace },
+    };
+    const valid_entries = try effectiveEntries(arena, &resolved, .gateway, &valid_set);
+    try std.testing.expectEqualStrings(settings_keys.sandbox_team_key, valid_entries[0].key);
+    try std.testing.expectEqualStrings("acme", valid_entries[0].value.string);
+    try std.testing.expectEqual(settings_entries.Origin.global, valid_entries[0].origin);
+    try std.testing.expectEqualStrings(settings_keys.sandbox_project_key, valid_entries[1].key);
+    try std.testing.expectEqualStrings("fx-sandbox", valid_entries[1].value.string);
+    try std.testing.expectEqual(settings_entries.Origin.workspace, valid_entries[1].origin);
+}
+
 test "a step count past a JSON integer is shown, not cast" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const effective = try integer(arena_state.allocator(), std.math.maxInt(usize));
     try std.testing.expectEqualStrings("18446744073709551615", effective.value.number_string);
+}
+
+/// The entry name a shortcut patch writes, spelled canonically in `buffer`.
+fn keyTextOf(patch: settings_store.ShortcutPatch, buffer: *[shortcut_rules.max_key_bytes]u8) []const u8 {
+    if (patch.chord) |chord| return chord.format(buffer).?;
+    return patch.key;
+}
+
+test "a shortcut set or unset names one entry, with the chord spelled canonically" {
+    var problem: WriteProblem = .none;
+    var buffer: [shortcut_rules.max_key_bytes]u8 = undefined;
+    const set = try change(.{ .action = .set, .key = "shortcuts.CTRL+2", .value = "/model" }, &problem);
+    try std.testing.expectEqualStrings("ctrl+2", keyTextOf(set.patch.shortcut.?, &buffer));
+    try std.testing.expectEqualStrings("/model", set.patch.shortcut.?.command.?);
+    try std.testing.expect(set.patch.shortcut.?.action_json == null);
+    try std.testing.expectEqualStrings("/model", set.value.?.string);
+
+    const preset = try change(.{ .action = .set, .key = "shortcuts.ctrl+3", .value = "{\"provider\":\"gateway\",\"model\":\"openai/gpt-5\",\"effort\":\"high\",\"fast_mode\":true}" }, &problem);
+    try std.testing.expect(preset.patch.shortcut.?.command == null);
+    try std.testing.expect(preset.patch.shortcut.?.action_json != null);
+
+    const unset = try change(.{ .action = .unset, .key = "shortcuts.ctrl+2" }, &problem);
+    try std.testing.expectEqualStrings("ctrl+2", keyTextOf(unset.patch.shortcut.?, &buffer));
+    try std.testing.expect(unset.patch.shortcut.?.action_json == null);
+    try std.testing.expect(unset.patch.shortcut.?.command == null);
+    try std.testing.expect(unset.value == null);
+}
+
+test "an unset of a key that is no chord removes it as written" {
+    var problem: WriteProblem = .none;
+    var buffer: [shortcut_rules.max_key_bytes]u8 = undefined;
+    const unset = try change(.{ .action = .unset, .key = "shortcuts.ctrl+p+" }, &problem);
+    try std.testing.expectEqualStrings("ctrl+p+", keyTextOf(unset.patch.shortcut.?, &buffer));
+    try std.testing.expect(unset.patch.shortcut.?.chord == null);
+}
+
+test "a dotted chord and its command spell out the whole entry, not a field" {
+    var problem: WriteProblem = .none;
+    var buffer: [shortcut_rules.max_key_bytes]u8 = undefined;
+    const set = try change(.{ .action = .set, .key = "shortcuts.ctrl+.", .value = "/fast" }, &problem);
+    try std.testing.expectEqualStrings("ctrl+.", keyTextOf(set.patch.shortcut.?, &buffer));
+    try std.testing.expectEqualStrings("/fast", set.patch.shortcut.?.command.?);
+    const unset = try change(.{ .action = .unset, .key = "shortcuts.ctrl+alt+k" }, &problem);
+    try std.testing.expectEqualStrings("ctrl+alt+k", keyTextOf(unset.patch.shortcut.?, &buffer));
+}
+
+test "a shortcut set refuses plain typing as a chord, a bad value, and the whole object" {
+    var problem: WriteProblem = .none;
+    try std.testing.expectError(error.InvalidConfigValue, change(.{ .action = .set, .key = "shortcuts.1", .value = "/model" }, &problem));
+    try std.testing.expectError(error.InvalidConfigValue, change(.{ .action = .set, .key = "shortcuts.ctrl+", .value = "/model" }, &problem));
+    try std.testing.expectError(error.InvalidConfigValue, change(.{ .action = .set, .key = "shortcuts.alt+m", .value = "fast" }, &problem));
+    try std.testing.expectError(error.InvalidConfigValue, change(.{ .action = .set, .key = "shortcuts.alt+m", .value = "open_model_picker" }, &problem));
+    try std.testing.expectError(error.InvalidConfigValue, change(.{ .action = .set, .key = "shortcuts.alt+m", .value = "\"/model\"" }, &problem));
+    try std.testing.expectError(error.InvalidConfigValue, change(.{ .action = .set, .key = "shortcuts.alt+m", .value = "{\"action\":\"open_model_picker\"}" }, &problem));
+    try std.testing.expectError(error.InvalidConfigValue, change(.{ .action = .set, .key = "shortcuts.alt+m", .value = "{\"action\":\"run_shell\"}" }, &problem));
+    try std.testing.expectError(error.InvalidConfigValue, change(.{ .action = .set, .key = "shortcuts.alt+m", .value = "{\"provider\":" }, &problem));
+    try std.testing.expectError(error.InvalidConfigValue, change(.{ .action = .set, .key = "shortcuts.ctrl+1", .value = "{\"provider\":\"gateway\",\"model\":\"m\",\"effort\":\"high\",\"fast_mode\":true,\"ultrafast_mode\":true}" }, &problem));
+    try std.testing.expectError(error.RefusedConfigSetting, change(.{ .action = .set, .key = "shortcuts", .value = "{}" }, &problem));
+    try std.testing.expect(settable("shortcuts.ctrl+2"));
+    try std.testing.expect(!settable("shortcuts"));
+}
+
+test "a command the shortcuts refuse is refused at set, and nothing is patched" {
+    var problem: WriteProblem = .none;
+    try std.testing.expectError(error.RefusedConfigSetting, change(.{ .action = .set, .key = "shortcuts.ctrl+2", .value = "/permissions ask" }, &problem));
+    try std.testing.expect(problem == .refused);
+}
+
+test "a run's --config never saves a shortcut" {
+    var problem: OverrideProblem = .none;
+    try std.testing.expectError(error.InvalidConfigOverride, parseOverride("shortcuts.ctrl+2=/model", &problem));
+    try std.testing.expect(problem == .write);
+}
+
+test "a run's --config refuses sandbox_team and sandbox_project while keeping experimental.sandbox_execution" {
+    const alloc = std.testing.allocator;
+    var problem: OverrideProblem = .none;
+    const enabled = try parseOverride("experimental.sandbox_execution=true", &problem);
+    try std.testing.expectEqualStrings("experimental.sandbox_execution", enabled.key);
+    try std.testing.expect(enabled.value.bool);
+
+    for ([_][]const u8{
+        settings_keys.sandbox_team_key ++ "=acme",
+        settings_keys.sandbox_project_key ++ "=web",
+    }) |arg| {
+        problem = .none;
+        try std.testing.expectError(error.InvalidConfigOverride, parseOverride(arg, &problem));
+        const message = try formatOverrideProblem(alloc, problem);
+        defer alloc.free(message);
+        try std.testing.expect(std.mem.find(u8, message, "the sandbox destination is saved with fx config set, never for one run") != null);
+    }
+}
+
+test "the shortcuts check accepts an object fx loads and refuses one it would drop" {
+    const alloc = std.testing.allocator;
+    var good = try std.json.parseFromSlice(std.json.Value, alloc, "{\"ctrl+1\":\"/model\"}", .{});
+    defer good.deinit();
+    try std.testing.expect(checkShortcutMap(good.value));
+    var bad = try std.json.parseFromSlice(std.json.Value, alloc, "{\"ctrl+1\":\"/model\",\"ctrl+0\":{}}", .{});
+    defer bad.deinit();
+    try std.testing.expect(!checkShortcutMap(bad.value));
+}
+
+test "get matches a shortcut by its chord in any spelling and shows the file's spelling" {
+    const alloc = std.testing.allocator;
+    const entries = [_]settings_entries.Entry{
+        .{ .key = "shortcuts.Alt+Ctrl+K", .value = .{ .string = "/model" }, .origin = .global },
+        .{ .key = "shortcuts.F8.provider", .value = .{ .string = "gateway" }, .origin = .global },
+        .{ .key = "shortcuts.F8.model", .value = .{ .string = "openai/gpt-5" }, .origin = .global },
+    };
+    const alias = try lookupEntries(alloc, &entries, "shortcuts.ALT+ctrl+k");
+    defer alloc.free(alias);
+    try std.testing.expectEqual(@as(usize, 1), alias.len);
+    try std.testing.expectEqualStrings("shortcuts.Alt+Ctrl+K", alias[0].key);
+
+    const both = try lookupEntries(alloc, &entries, "shortcuts.F8");
+    defer alloc.free(both);
+    try std.testing.expectEqual(@as(usize, 2), both.len);
+
+    const field = try lookupEntries(alloc, &entries, "shortcuts.f8.provider");
+    defer alloc.free(field);
+    try std.testing.expectEqual(@as(usize, 1), field.len);
+
+    const absent_field = try lookupEntries(alloc, &entries, "shortcuts.F8.effort");
+    defer alloc.free(absent_field);
+    try std.testing.expectEqual(@as(usize, 0), absent_field.len);
+}
+
+test "a reserved chord is refused by set with its reason, and unset still clears its raw entry" {
+    const alloc = std.testing.allocator;
+    var problem: WriteProblem = .none;
+    try std.testing.expectError(error.RefusedConfigSetting, change(.{ .action = .set, .key = "shortcuts.ctrl+c", .value = "/fast" }, &problem));
+    const message = try formatWriteProblem(alloc, "shortcuts.ctrl+c", "/fast", problem, "fx config");
+    defer alloc.free(message);
+    try std.testing.expectEqualStrings(
+        "can't change shortcuts.ctrl+c with fx config; ctrl+c is reserved for fx: interrupts a running turn and exits",
+        message,
+    );
+    try std.testing.expectError(error.RefusedConfigSetting, change(.{ .action = .set, .key = "shortcuts.Ctrl+P", .value = "/model" }, &problem));
+    const unset = try change(.{ .action = .unset, .key = "shortcuts.ctrl+c" }, &problem);
+    var buffer: [shortcut_rules.max_key_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("ctrl+c", keyTextOf(unset.patch.shortcut.?, &buffer));
+    try std.testing.expect(unset.patch.shortcut.?.chord != null);
 }

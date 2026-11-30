@@ -5,6 +5,7 @@ import {
   buildEvalArgs,
   buildEvalProcessEnv,
   FX_BIN,
+  fxChildEnv,
   runEval,
   shouldLoadDotEnv,
 } from "./eval-helpers";
@@ -35,6 +36,47 @@ describe("eval helpers", () => {
     }
   });
 
+  test("strips inherited FX_TEST_* switches while keeping credentials and explicit overrides", () => {
+    const previous = {
+      FX_HOME: process.env.FX_HOME,
+      FX_TEST_RECOVERY_RETRY_BUDGET_MS: process.env.FX_TEST_RECOVERY_RETRY_BUDGET_MS,
+      FX_TEST_MCP_IDLE_MS: process.env.FX_TEST_MCP_IDLE_MS,
+      AI_GATEWAY_API_KEY: process.env.AI_GATEWAY_API_KEY,
+    };
+    process.env.FX_HOME = "/Users/example/profile";
+    process.env.FX_TEST_RECOVERY_RETRY_BUDGET_MS = "100";
+    process.env.FX_TEST_MCP_IDLE_MS = "50";
+    process.env.AI_GATEWAY_API_KEY = "eval-key-sentinel";
+
+    try {
+      const env = buildEvalProcessEnv("/tmp/fx-eval-home-test", "selected/model");
+      expect(env).not.toHaveProperty("FX_HOME");
+      expect(env).not.toHaveProperty("FX_TEST_RECOVERY_RETRY_BUDGET_MS");
+      expect(env).not.toHaveProperty("FX_TEST_MCP_IDLE_MS");
+      expect(env.AI_GATEWAY_API_KEY).toBe("eval-key-sentinel");
+
+      const explicit = buildEvalProcessEnv("/tmp/fx-eval-home-test", "selected/model", {
+        FX_TEST_RECOVERY_RETRY_BUDGET_MS: "1500",
+      });
+      expect(explicit.FX_TEST_RECOVERY_RETRY_BUDGET_MS).toBe("1500");
+    } finally {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+
+  test("fxChildEnv strips an inherited FX_DEBUG_REVIEW_RECORD and FX_DEBUG_RECORD", () => {
+    const env = fxChildEnv(
+      {},
+      { inherited: { FX_DEBUG_REVIEW_RECORD: "1", FX_DEBUG_RECORD: "1" } },
+    );
+
+    expect(env).not.toHaveProperty("FX_DEBUG_REVIEW_RECORD");
+    expect(env).not.toHaveProperty("FX_DEBUG_RECORD");
+  });
+
   test("passes the eval budget to fx --timeout in seconds", () => {
     const args = buildEvalArgs("hello", 150);
     const flag = args.indexOf("--timeout");
@@ -52,13 +94,20 @@ describe("eval helpers", () => {
         port: 0,
         idleTimeout: 0,
         fetch(req) {
-          if (new URL(req.url).pathname === "/coding-agent/v1/models") {
+          const { pathname } = new URL(req.url);
+          if (pathname === "/coding-agent/v1/models") {
             return Response.json({
               data: [{ id: "fake/model", type: "language", tags: ["tool-use"] }],
             });
           }
-          if (req.method === "POST") modelRequests += 1;
-          return new Promise<Response>(() => {});
+          if (pathname === "/coding-agent/v1/credits") {
+            return Response.json({ balance: "5.00", token_pass: null });
+          }
+          if (req.method === "POST") {
+            modelRequests += 1;
+            return new Promise<Response>(() => {});
+          }
+          return new Response("not found", { status: 404 });
         },
       });
       const overrides: Record<string, string> = {

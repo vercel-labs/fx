@@ -1,8 +1,8 @@
 name: macOS arm64 PGSO candidate
 
-# Pull requests run PGSO only when the PGSO pipeline itself changes. Dispatch
-# this workflow on any branch to qualify other changes; the stable release
-# always runs it.
+# This runs every night on main, and the stable release always runs it.
+# Pull requests do not run it: dispatch this workflow on a branch to qualify a
+# change.
 on:
   workflow_call:
     inputs:
@@ -10,20 +10,30 @@ on:
         description: Days to keep the qualified aggregate evidence
         type: number
         default: 14
+      embed-google-client-secret:
+        description: Build fx's Google OAuth client secret into the binaries (release runs only)
+        type: boolean
+        default: false
     outputs:
       artifact-id:
         description: Qualified PGSO evidence artifact ID
         value: ${{ jobs.aggregate.outputs.artifact-id }}
+    secrets:
+      FX_GOOGLE_OAUTH_CLIENT_SECRET:
+        description: fx's Google OAuth client secret, built into the binary for plan sign-in
+        required: false
   workflow_dispatch:
-  pull_request:
-    paths:
-      - scripts/pgso/**
-      - "!scripts/pgso/corpus.json"
-      - .github/actions/setup-pgso/**
-      - .github/workflows/pgso-macos-arm64.yml
+  # Pull requests do not run this qualification: it takes over an hour, and
+  # every stable release runs it. A pull request that changes the PGSO
+  # pipeline runs it with `gh workflow run pgso-macos-arm64.yml --ref <branch>`.
+  schedule:
+    - cron: "43 5 * * *"
 
+# A called workflow evaluates this group with its caller's github context, so
+# github.workflow keeps the Release workflow's call apart from a manual
+# dispatch on the same branch, which would otherwise cancel it.
 concurrency:
-  group: pgso-macos-arm64-${{ github.ref }}
+  group: pgso-macos-arm64-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -66,6 +76,9 @@ jobs:
         run: python3 -m unittest discover -s scripts/pgso/tests -v
 
       - name: Build immutable seed artifacts
+        env:
+          # Only release runs ask for it; nightly and dispatched runs build without it.
+          FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ inputs.embed-google-client-secret && secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET || '' }}
         run: |
           python3 -m scripts.pgso build \
             --llvm-bin "${{ steps.setup.outputs.llvm-bin }}" \
@@ -281,6 +294,14 @@ jobs:
       - name: Install E2E dependencies
         run: bun install --frozen-lockfile
         working-directory: tests/e2e
+
+      # The fake Vercel API runs the sandbox scripts with GNU find, GNU coreutils and bash 4.4, as the Linux sandbox has them.
+      # Only the jobs that run verify-runner or verify-sandbox-provider need them.
+      - name: Install the GNU tools the runner E2E files need
+        if: contains(matrix.scenarios, 'verify-runner') || contains(matrix.scenarios, 'verify-sandbox-provider')
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: brew install --quiet bash coreutils findutils
 
       - name: Download candidate
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4

@@ -35,19 +35,18 @@ const SAMPLES = 50;
 const LOCAL_BUDGETS_MS = { p50: 8, p90: 12, p95: 17 } as const;
 const BACKGROUND_WORK_BUDGETS_MS = { p50: 12, p90: 17, p95: 17 } as const;
 const EXTERNAL_REFRESH_BUDGETS_MS = { p50: 17, p90: 17, p95: 17 } as const;
-const APP_PANE_BUDGETS_MS = { p50: 12, p90: 17, p95: 17 } as const;
 const ACTIVE_TURN_DESCRIPTOR_BUDGET = 7;
 const TIMEOUT = 60_000;
 
 const LOCAL_MENU_ACTIONS = [
-  { name: "helpOpen", command: "/help", marker: "Commands " },
+  { name: "helpOpen", command: "/help", marker: "[All]  General" },
   { name: "settingsOpen", command: "/settings", marker: "Settings" },
   { name: "modelOpen", command: "/model", marker: "Models " },
   { name: "resumeOpen", command: "/resume", marker: "Sessions " },
-  { name: "mcpOpen", command: "/mcp", marker: "MCP servers" },
-  { name: "usageOpen", command: "/usage", marker: "usage: API key" },
+  { name: "mcpOpen", command: "/mcp", marker: "MCP servers  none yet" },
+  { name: "usageOpen", command: "/usage", marker: "Usage: API key" },
   { name: "statuslineOpen", command: "/statusline", marker: "Status line" },
-  { name: "workspaceOpen", command: "/workspace", marker: "enter use" },
+  { name: "workspaceOpen", command: "/workspace", marker: "Additional directories" },
 ] as const;
 
 const MEASURED_ACTION_NAMES = [
@@ -69,10 +68,6 @@ const MEASURED_ACTION_NAMES = [
 ] as const;
 
 const INFORMATIONAL_PANE_ACTION_NAMES = new Set<string>();
-
-const APP_PANE_ACTION_NAMES = new Set<string>([
-  ...LOCAL_MENU_ACTIONS.map((action) => action.name),
-]);
 
 type Samples = {
   firstPaint: number[];
@@ -138,6 +133,10 @@ function readCompleteTape(path: string): TapeFrame[] {
   throw lastError;
 }
 
+function stripTerminalEscapes(text: string): string {
+  return text.replace(/\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07/g, "");
+}
+
 function frameLatency(
   frames: readonly TapeFrame[],
   fromIndex: number,
@@ -160,7 +159,10 @@ function frameLatency(
     firstPaint ??= elapsed;
     lastPaint = elapsed;
     output += frame.payload.toString("utf8");
-    if (contentMarker !== undefined && output.includes(contentMarker)) {
+    if (
+      contentMarker !== undefined &&
+      (output.includes(contentMarker) || stripTerminalEscapes(output).includes(contentMarker))
+    ) {
       return { firstPaint, contentReady: elapsed };
     }
   }
@@ -181,31 +183,19 @@ async function measureAction(
   const fromIndex = readCompleteTape(tapePath).length;
   action();
   await waitReady();
-  return frameLatency(readCompleteTape(tapePath), fromIndex, contentMarker);
-}
-
-async function measurePaneAction(
-  action: () => void,
-  waitReady: () => Promise<unknown>,
-): Promise<{ firstPaint: number; contentReady: number }> {
-  const started = performance.now();
-  action();
-  await waitReady();
-  const elapsed = Math.ceil(performance.now() - started);
-  return { firstPaint: elapsed, contentReady: elapsed };
-}
-
-async function waitForPaneChange(
-  session: TmuxSession,
-  before: string,
-  timeoutMs = TIMEOUT,
-): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (await session.capturePane() !== before) return;
-    await Bun.sleep(1);
+  // fx writes each tape frame after handing the bytes to the terminal, and the
+  // default tape has no per-frame ready signal; bound the re-read to 100 ms.
+  const deadline = Date.now() + 100;
+  let lastError: unknown;
+  while (true) {
+    try {
+      return frameLatency(readCompleteTape(tapePath), fromIndex, contentMarker);
+    } catch (error) {
+      lastError = error;
+      if (Date.now() >= deadline) throw lastError;
+      await Bun.sleep(1);
+    }
   }
-  throw new Error("terminal pane did not change after input");
 }
 
 async function waitForPaneText(
@@ -914,9 +904,11 @@ test.skipIf(!ENABLED || !tmuxAvailable())(
         for (let cycle = 0; cycle < WARMUPS + SAMPLES; cycle += 1) {
           await session.sendLiteralText(action.command);
           const before = await session.capturePane();
-          const open = await measurePaneAction(
+          const open = await measureAction(
+            fixture.tapePath,
             () => session!.sendKeysImmediate(["Enter"]),
             () => waitForPaneText(session!, action.marker, before),
+            action.marker,
           );
           await closeSurface(session, action.marker);
           if (cycle >= WARMUPS) appendMeasured(samples[action.name], open);
@@ -936,7 +928,7 @@ test.skipIf(!ENABLED || !tmuxAvailable())(
         if (cycle >= WARMUPS) appendMeasured(samples.questionNavigate, navigation);
       }
       session.sendKeysImmediate(["2"]);
-      await session.waitForText("PERF_QUESTION_DONE", TIMEOUT);
+      await session.waitForReplyAndTurnEnd("PERF_QUESTION_DONE", TIMEOUT);
       await session.waitForComposer(TIMEOUT);
 
       await session.sendText("Open the performance approval.");
@@ -952,18 +944,18 @@ test.skipIf(!ENABLED || !tmuxAvailable())(
         if (cycle >= WARMUPS) appendMeasured(samples.approvalNavigate, navigation);
       }
       session.sendKeysImmediate(["3"]);
-      await session.waitForText("PERF_APPROVAL_DONE", TIMEOUT);
+      await session.waitForReplyAndTurnEnd("PERF_APPROVAL_DONE", TIMEOUT);
       await session.waitForComposer(TIMEOUT);
 
       await session.sendText("Start the performance terminal.");
       await session.waitForText("PERF_TERMINAL_READY", TIMEOUT);
       session.sendKeysImmediate(["1"]);
-      await session.waitForText("PERF_TERMINAL_AGENT_READY", TIMEOUT);
+      await session.waitForReplyAndTurnEnd("PERF_TERMINAL_AGENT_READY", TIMEOUT);
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Close the performance terminal.");
       await session.waitForText("shell stop", TIMEOUT);
       session.sendKeysImmediate(["1"]);
-      await session.waitForText("PERF_TERMINAL_CLOSED", TIMEOUT);
+      await session.waitForReplyAndTurnEnd("PERF_TERMINAL_CLOSED", TIMEOUT);
       await session.waitForComposer(TIMEOUT);
       const resourcesBefore = await waitForResourceStability(pid);
       expect(resourcesBefore.threads - preFeatureResources.threads).toBeLessThanOrEqual(2);
@@ -979,9 +971,6 @@ test.skipIf(!ENABLED || !tmuxAvailable())(
       const resourcesAfter = await waitForResourceQuiescence(pid, resourcesBefore);
       const report = {
         boundary: "recorded application stdin frame to recorded stdout frame",
-        boundaryExceptions: {
-          catalogMenus: "user input dispatch to changed exclusive catalog pane",
-        },
         buildMode: "ReleaseSafe",
         warmups: WARMUPS,
         measuredSamples: SAMPLES,
@@ -997,7 +986,6 @@ test.skipIf(!ENABLED || !tmuxAvailable())(
           local: LOCAL_BUDGETS_MS,
           backgroundWork: BACKGROUND_WORK_BUDGETS_MS,
           externalRefresh: EXTERNAL_REFRESH_BUDGETS_MS,
-          appPane: APP_PANE_BUDGETS_MS,
         },
         informationalActions: [...INFORMATIONAL_PANE_ACTION_NAMES],
         results: Object.fromEntries(
@@ -1017,9 +1005,7 @@ test.skipIf(!ENABLED || !tmuxAvailable())(
       if (reportPath) writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`);
 
       for (const [name, values] of Object.entries(samples)) {
-        const actionBudget = APP_PANE_ACTION_NAMES.has(name)
-          ? APP_PANE_BUDGETS_MS
-          : name === "skillsOpen" || name === "loginOpen"
+        const actionBudget = name === "skillsOpen" || name === "loginOpen"
           ? EXTERNAL_REFRESH_BUDGETS_MS
           : name === "fullScrollCacheMiss"
           ? BACKGROUND_WORK_BUDGETS_MS
@@ -1028,7 +1014,7 @@ test.skipIf(!ENABLED || !tmuxAvailable())(
           const measured = summary(distribution);
           expect(measured.count).toBe(SAMPLES);
           if (INFORMATIONAL_PANE_ACTION_NAMES.has(name)) continue;
-          const budget = APP_PANE_ACTION_NAMES.has(name) || name === "fullScrollCacheMiss"
+          const budget = name === "fullScrollCacheMiss"
             ? actionBudget
             : distribution === values.firstPaint
             ? LOCAL_BUDGETS_MS

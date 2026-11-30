@@ -24,6 +24,7 @@ const skill_invocation = @import("../../core/skills/skill_invocation.zig");
 const skill_search = @import("../skills/skill_search.zig");
 const toolbox_core = @import("../../core/tooling/toolbox.zig");
 const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -269,7 +270,7 @@ fn nothingNamed(ctx: tool_dispatch.DispatchContext, noun: []const u8, name: []co
 /// A built-in or MCP tool's definition, or null when no tool has `name`.
 fn openTool(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispatch.DispatchError!?tool_dispatch.ToolResult {
     const runner = ctx.toolbox_run orelse return null;
-    var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
+    var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer arena_state.deinit();
     const described = runner.describe(arena_state.allocator(), input.target) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -302,7 +303,7 @@ fn openServer(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_disp
             .{ input.target, page },
         ) };
     }
-    var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
+    var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var cancel = std.atomic.Value(bool).init(false);
@@ -345,7 +346,7 @@ fn smallServerTools(ctx: tool_dispatch.DispatchContext, server: []const u8) tool
         else => return null,
     };
     defer result.deinit(ctx.allocator);
-    var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
+    var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer arena_state.deinit();
     if (!try wholeWithArguments(arena_state.allocator(), result.model_output)) return null;
     if (result.notice) |notice| try tool_dispatch.reportContextNotice(ctx, notice);
@@ -386,7 +387,7 @@ fn openSkillOrNothing(ctx: tool_dispatch.DispatchContext, input: *const Input) t
 }
 
 fn openSkill(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
-    var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
+    var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer arena_state.deinit();
     const location = try skillLocation(ctx, arena_state.allocator(), input);
     var args: std.Io.Writer.Allocating = .init(ctx.allocator);
@@ -444,7 +445,7 @@ fn run(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispatch.Di
         "{f} can't run here: this host runs no tools through toolbox.",
         .{model_context_encoding.scalar(input.target)},
     ) };
-    var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
+    var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer arena_state.deinit();
     const why = runner.explain(arena_state.allocator(), input.target) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -483,7 +484,7 @@ fn search(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispatch
         .success => |body| body,
         .failure, .rich => return found,
     };
-    var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
+    var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const matches = runner.searchBuiltins(arena, &prepared) catch |err| switch (err) {
@@ -567,7 +568,10 @@ pub fn presentation(args: std.json.ObjectMap) ?tool_dispatch.CallPresentation {
         return skill_impl.presentation(args);
     }
     if (args.get("run")) |value| if (value == .string) {
-        // An MCP tool's row reads as a direct call of it does.
+        // An MCP tool's row reads as a direct call of it does. A built-in
+        // tool's rows show the call fx runs for it instead
+        // (`src/core/tooling/toolbox.zig` shownBuiltinRun), so "Running"
+        // names a tool fx doesn't hold.
         const mcp = core_types.isMcpToolName(value.string);
         return .{
             .activity_kind = if (mcp) .mcp else .write,
@@ -929,6 +933,107 @@ test "a skill's name the menu also lists as a server or tool opens nothing and n
             }
         }
     }
+}
+
+/// Callbacks that fill the call's scratch arena with `ballast_bytes` before
+/// they answer, as a large definition, listing, or search would.
+const BallastFixture = struct {
+    const ballast_bytes = 256 * 1024;
+    const glob_definition = "{\"type\":\"function\",\"name\":\"glob_files\",\"description\":\"Find files.\",\"inputSchema\":{\"type\":\"object\"}}";
+    var unused: u8 = 0;
+    const runner: tool_dispatch.ToolboxRun = .{ .context = &unused, .explain_fn = explain, .describe_fn = describe, .search_fn = searchBuiltins };
+    const mcp: mcp_call_capability.Capability = .{ .context = &unused, .authorize_fn = authorize, .call_fn = callTool, .lookup_fn = lookup };
+
+    fn fill(arena: Allocator) Allocator.Error!void {
+        @memset(try arena.alloc(u8, ballast_bytes), 'b');
+    }
+    fn explain(_: *anyopaque, arena: Allocator, tool: []const u8) anyerror![]const u8 {
+        try fill(arena);
+        return arena.print("{s} runs as its own call.", .{tool});
+    }
+    fn describe(_: *anyopaque, arena: Allocator, tool: []const u8) anyerror!?tool_dispatch.ToolboxDescription {
+        if (!std.mem.eql(u8, tool, "glob_files")) return null;
+        try fill(arena);
+        return .{ .definition = .{ .json = try arena.dupe(u8, glob_definition) } };
+    }
+    fn searchBuiltins(_: *anyopaque, arena: Allocator, _: *const lexical_relevance.PreparedQuery) anyerror![]const tool_dispatch.ToolboxMatch {
+        try fill(arena);
+        const matches = try arena.alloc(tool_dispatch.ToolboxMatch, 1);
+        matches[0] = .{ .name = try arena.dupe(u8, "glob_files"), .description = try arena.dupe(u8, "Find files.") };
+        return matches;
+    }
+    fn lookup(_: *anyopaque, arena: Allocator, _: mcp_call_capability.Lookup, _: *std.atomic.Value(bool)) anyerror!mcp_call_capability.CallOutcome {
+        try fill(arena);
+        return .{ .status = .ok, .bytes = try arena.dupe(u8, "list_issues: Lists issues.\n") };
+    }
+    fn authorize(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8, _: []const u8) anyerror!mcp_call_capability.Authorization {
+        return error.TestUnexpectedCall;
+    }
+    fn callTool(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8, _: []const u8, _: @FieldType(mcp_call_capability.Authorization, "allow"), _: *std.atomic.Value(bool)) anyerror!mcp_call_capability.CallOutcome {
+        return error.TestUnexpectedCall;
+    }
+    /// One server tool with its arguments, so the server opens whole.
+    fn searchServer(_: *anyopaque, alloc: Allocator, _: tool_mcp_runtime.SearchRequest, _: core_types.PermissionRuleSet, _: @import("../../core/config/context_limits.zig").Values, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) anyerror!tool_mcp_runtime.SearchResult {
+        return .{ .model_output = try alloc.dupe(u8, "{\"tools\":[{\"name\":\"mcp_linear_list_issues\",\"arguments\":{\"type\":\"object\"}}],\"count\":1,\"total_matches\":1}") };
+    }
+};
+
+/// Runs toolbox `args_json` with a turn arena as `ctx.allocator` and a
+/// counted `ctx.scratch_allocator`, and checks that the call used the scratch,
+/// gave it all back, and left in the turn only its result, which says `says`.
+fn expectScratchStaysOutOfTurn(base: tool_dispatch.DispatchContext, args_json: []const u8, says: []const u8) !void {
+    const input = (try decodeForTest(args_json)).input;
+    defer input.deinit(std.testing.allocator);
+    var scratch: testing_allocator.Counting = .{};
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    var ctx = base;
+    ctx.allocator = turn.allocator();
+    ctx.scratch_allocator = scratch.allocator();
+    const text = switch (try call(ctx, input)) {
+        .success, .failure => |value| value,
+        .rich => return error.TestUnexpectedResult,
+    };
+    if (std.mem.find(u8, text, says) == null) {
+        std.debug.print("missing \"{s}\" in: {s}\n", .{ says, text });
+        return error.TestExpectedEqual;
+    }
+    try std.testing.expect(scratch.requested_bytes > 0);
+    try std.testing.expect(turn.requested_bytes < BallastFixture.ballast_bytes / 2);
+}
+
+test "each toolbox action works in the scratch allocator and leaves only its result in the turn" {
+    const io = std.testing.io;
+    const io_mod = @import("../../core/shared/io.zig");
+    const skill_contract = @import("../../core/skills/skill_contract.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "skills/workflow");
+    try tmp.dir.writeFile(io, .{ .sub_path = "skills/workflow/SKILL.md", .data = "---\nname: workflow\ndescription: Run the workflow.\n---\nWORKFLOW_BODY\n" });
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const skills_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "skills");
+    defer alloc.free(skills_dir);
+    const skill_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "skills/workflow");
+    defer alloc.free(skill_path);
+    const skills = [_]skill_contract.Skill{.{ .name = "workflow", .description = "Run the workflow.", .path = skill_path, .source = .global_fx }};
+    const locations: skill_contract.Locations = .{ .namespace = 3, .roots = &.{skills_dir}, .skills = &skills };
+    var mcp_runtime: u8 = 0;
+
+    const with_runner: tool_dispatch.DispatchContext = .{ .allocator = alloc, .workspace_root = root, .skills_dir = skills_dir, .toolbox_run = BallastFixture.runner };
+    try expectScratchStaysOutOfTurn(with_runner, "{\"open\":\"glob_files\"}", "Run it with toolbox run: \"glob_files\"");
+    try expectScratchStaysOutOfTurn(with_runner, "{\"run\":\"glob_files\"}", "glob_files runs as its own call.");
+    try expectScratchStaysOutOfTurn(with_runner, "{\"search\":\"files\"}", "\"name\":\"glob_files\"");
+    try expectScratchStaysOutOfTurn(.{ .allocator = alloc, .mcp_call_capability = BallastFixture.mcp }, "{\"open\":\"linear\"}", "list_issues: Lists issues.");
+    try expectScratchStaysOutOfTurn(.{
+        .allocator = alloc,
+        .mcp_call_capability = BallastFixture.mcp,
+        .toolbox_mcp_servers = &.{"linear"},
+        .mcp_ctx = &mcp_runtime,
+        .mcp_search_tools = BallastFixture.searchServer,
+    }, "{\"open\":\"linear\"}", "each with its arguments:\n{\"tools\":[{\"name\":\"mcp_linear_list_issues\"");
+    try expectScratchStaysOutOfTurn(.{ .allocator = alloc, .workspace_root = root, .skills_dir = skills_dir, .skill_locations = &locations }, "{\"open\":\"workflow\"}", "WORKFLOW_BODY");
 }
 
 test "a server opens whole only when every tool it has came back with its arguments" {

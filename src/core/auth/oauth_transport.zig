@@ -19,6 +19,8 @@ pub const Request = struct {
     payload: ?[]const u8 = null,
     /// Optional preformatted Authorization value, borrowed for this request.
     authorization: ?[]const u8 = null,
+    /// Optional DPoP proof header value, borrowed for this request.
+    dpop: ?[]const u8 = null,
     cancel_flag: ?*std.atomic.Value(bool) = null,
     deadline: ?std.Io.Clock.Timestamp = null,
     /// Overrides the transport's response size limit for a request whose
@@ -30,6 +32,37 @@ pub const Request = struct {
     /// answers, so a dropped answer would sign out every fx process that
     /// shares the sign-in. Only the request's deadline ends it.
     outlives_cancel: bool = false,
+    /// Set by a `Cancellable` with `cancel_until_sent` on a request that
+    /// `outlives_cancel`. The transport ends the request at a cancel only
+    /// until it starts to send.
+    send_gate: ?*SendGate = null,
+};
+
+/// Decides, once, whether a cancel or the send of a refresh's request wins.
+/// A cancel claims the gate only while no send has started, and a send claims
+/// it only while no cancel has, so a request is never cut off after it starts
+/// to send, and never sent after its cancel won.
+pub const SendGate = struct {
+    cancel_flag: *std.atomic.Value(bool),
+    state: std.atomic.Value(State) = .init(.waiting),
+
+    const State = enum(u8) { waiting, sending, cancelled };
+
+    /// Returns true when a set cancel flag ends the request before its send.
+    pub fn cancelBeforeSend(self: *SendGate) bool {
+        if (!self.cancel_flag.load(.seq_cst)) return false;
+        return self.state.cmpxchgStrong(.waiting, .cancelled, .seq_cst, .seq_cst) == null;
+    }
+
+    /// Called before the first byte of the request is written.
+    pub fn beginSend(self: *SendGate) error{Cancelled}!void {
+        if (self.state.cmpxchgStrong(.waiting, .sending, .seq_cst, .seq_cst) != null) return error.Cancelled;
+    }
+
+    /// True once a cancel ended the request before its send.
+    pub fn cancelled(self: *const SendGate) bool {
+        return self.state.load(.seq_cst) == .cancelled;
+    }
 };
 
 pub const Disposition = enum {
@@ -45,9 +78,15 @@ pub const Response = struct {
     /// The HTTP status, or 0 when the transport doesn't say. A caller that
     /// takes any 2xx, as an RFC 7009 revocation does, reads it.
     status: u16 = 0,
+    /// Optional `DPoP-Nonce` response header, owned by `Response`.
+    dpop_nonce: ?[]u8 = null,
+    /// Optional `Date` response header, owned by `Response`.
+    date_header: ?[]u8 = null,
 
     pub fn deinit(self: *Response, alloc: Allocator) void {
         secret.zeroAndFree(alloc, self.body);
+        if (self.dpop_nonce) |nonce| secret.zeroAndFree(alloc, nonce);
+        if (self.date_header) |date| alloc.free(date);
         self.* = .{
             .disposition = .rejected,
             .body = &.{},
@@ -79,11 +118,13 @@ pub const Provider = struct {
 
 /// Sends every request through `inner` with `cancel_flag` set, so the owner
 /// of a background request can stop it. A request that `outlives_cancel` is
-/// not sent once cancelled, and runs to the end once sent. Must outlive the
-/// requests it sends.
+/// not sent once cancelled, and runs to the end once sent. With
+/// `cancel_until_sent`, the cancel also ends such a request while it has not
+/// started to send (`SendGate`). Must outlive the requests it sends.
 pub const Cancellable = struct {
     inner: Provider,
     cancel_flag: *std.atomic.Value(bool),
+    cancel_until_sent: bool = false,
 
     pub fn provider(self: *Cancellable) Provider {
         return .{ .context = self, .execute_fn = execute };
@@ -93,7 +134,11 @@ pub const Cancellable = struct {
         const self: *Cancellable = @ptrCast(@alignCast(raw.?));
         if (request.outlives_cancel) {
             if (self.cancel_flag.load(.seq_cst)) return error.Cancelled;
-            return self.inner.execute(alloc, request);
+            if (!self.cancel_until_sent) return self.inner.execute(alloc, request);
+            var gate: SendGate = .{ .cancel_flag = self.cancel_flag };
+            var gated = request;
+            gated.send_gate = &gate;
+            return self.inner.execute(alloc, gated);
         }
         var bounded = request;
         bounded.cancel_flag = self.cancel_flag;
@@ -141,6 +186,74 @@ test "cancellable transport adds its cancel flag to every request" {
     try std.testing.expectEqual(&cancel, recorder.seen.?);
 }
 
+test "a refresh stopped by a cancel before its send returns Cancelled" {
+    const Lookup = struct {
+        cancel: *std.atomic.Value(bool),
+        polls: usize = 0,
+
+        // Stands in for a lookup that hangs: it polls until a cancel arrives,
+        // and never sends.
+        fn execute(raw: ?*anyopaque, _: Allocator, request: Request) !Response {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const gate = request.send_gate orelse return error.TestUnexpectedResult;
+            while (self.polls < 1000) : (self.polls += 1) {
+                if (self.polls == 2) self.cancel.store(true, .seq_cst);
+                if (gate.cancelBeforeSend()) return error.Cancelled;
+            }
+            return error.TestUnexpectedResult;
+        }
+    };
+    var cancel = std.atomic.Value(bool).init(false);
+    var lookup: Lookup = .{ .cancel = &cancel };
+    var cancellable: Cancellable = .{
+        .inner = .{ .context = &lookup, .execute_fn = Lookup.execute },
+        .cancel_flag = &cancel,
+        .cancel_until_sent = true,
+    };
+    try std.testing.expectError(error.Cancelled, cancellable.provider().execute(std.testing.allocator, .{ .method = .post_form, .url = "https://issuer.test/token", .outlives_cancel = true }));
+    try std.testing.expectEqual(@as(usize, 2), lookup.polls);
+}
+
+test "a refresh that has started to send ignores a cancel" {
+    const Answer = struct {
+        cancel: *std.atomic.Value(bool),
+
+        fn execute(raw: ?*anyopaque, _: Allocator, request: Request) !Response {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const gate = request.send_gate orelse return error.TestUnexpectedResult;
+            try gate.beginSend();
+            self.cancel.store(true, .seq_cst);
+            if (gate.cancelBeforeSend()) return error.TestUnexpectedResult;
+            return .{ .disposition = .accepted, .body = try std.testing.allocator.dupe(u8, "tokens") };
+        }
+    };
+    var cancel = std.atomic.Value(bool).init(false);
+    var answer: Answer = .{ .cancel = &cancel };
+    var cancellable: Cancellable = .{
+        .inner = .{ .context = &answer, .execute_fn = Answer.execute },
+        .cancel_flag = &cancel,
+        .cancel_until_sent = true,
+    };
+    var response = try cancellable.provider().execute(std.testing.allocator, .{ .method = .post_form, .url = "https://issuer.test/token", .outlives_cancel = true });
+    defer response.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("tokens", response.body);
+}
+
+test "a send gate lets a cancel win only before the send starts" {
+    var cancel = std.atomic.Value(bool).init(true);
+    var cancelled_first: SendGate = .{ .cancel_flag = &cancel };
+    try std.testing.expect(cancelled_first.cancelBeforeSend());
+    try std.testing.expect(cancelled_first.cancelled());
+    try std.testing.expectError(error.Cancelled, cancelled_first.beginSend());
+
+    cancel.store(false, .seq_cst);
+    var sent_first: SendGate = .{ .cancel_flag = &cancel };
+    try sent_first.beginSend();
+    cancel.store(true, .seq_cst);
+    try std.testing.expect(!sent_first.cancelBeforeSend());
+    try std.testing.expect(!sent_first.cancelled());
+}
+
 pub const unavailable_provider = Provider{
     .execute_fn = unavailable,
 };
@@ -149,11 +262,15 @@ test "response transfers owned bytes exactly once" {
     var response = Response{
         .disposition = .accepted,
         .body = try std.testing.allocator.dupe(u8, "secret"),
+        .dpop_nonce = try std.testing.allocator.dupe(u8, "nonce-secret"),
+        .date_header = try std.testing.allocator.dupe(u8, "Thu, 01 Jan 1970 00:00:00 GMT"),
     };
     const body = response.takeBody();
     defer secret.zeroAndFree(std.testing.allocator, body);
 
     response.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 0), response.body.len);
+    try std.testing.expect(response.dpop_nonce == null);
+    try std.testing.expect(response.date_header == null);
     try std.testing.expectEqualStrings("secret", body);
 }
