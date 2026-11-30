@@ -42,7 +42,7 @@ def classify(returncode, output, mode, expected=None):
     if returncode != 0 or 'Error:' in output or 'Fatal errors' in output:
         return 'FAIL'
     if mode == 'simulate':
-        return 'SAMPLED' if 'Running Random Simulation with seed' in output and re.search(r'Progress: [\d,]+ states checked\.', output) and 'Finished in' in output else 'FAIL'
+        return 'SAMPLED' if 'Running Random Simulation with seed' in output and re.search(r'Progress: \d+(?:,\d+)* states checked\.', output) and 'Finished in' in output else 'FAIL'
     return 'PASS' if 'Model checking completed. No error has been found.' in output else 'FAIL'
 
 
