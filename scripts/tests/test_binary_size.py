@@ -343,10 +343,10 @@ def checkout_fetches_full_history(workflow: str) -> bool:
     return re.search(r"^          fetch-depth: 0(?:[ \t]+(?:#.*)?)?$", workflow, re.MULTILINE) is not None
 
 
-
-def reads_contents_only(workflow: str) -> bool:
+def reads_contents(workflow: str) -> bool:
     """The workflow token gets read access to the repository contents."""
     return re.search(r"^permissions:\n  contents: read(?:[ \t]+(?:#.*)?)?$", workflow, re.MULTILINE) is not None
+
 
 class BinarySizeWorkflowTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -421,14 +421,14 @@ class BinarySizeWorkflowTests(unittest.TestCase):
         self.assertFalse(checkout_fetches_full_history(self.workflow.replace("fetch-depth: 0", "# fetch-depth: 0")))
 
     def test_the_permissions_check_sees_a_commented_out_read_scope(self) -> None:
-        self.assertTrue(reads_contents_only(self.workflow))
-        self.assertFalse(reads_contents_only(self.workflow.replace("  contents: read", "  # contents: read")))
-        self.assertFalse(reads_contents_only(self.workflow.replace("  contents: read", "  contents: write")))
+        self.assertTrue(reads_contents(self.workflow))
+        self.assertFalse(reads_contents(self.workflow.replace("  contents: read", "  # contents: read")))
+        self.assertFalse(reads_contents(self.workflow.replace("  contents: read", "  contents: write")))
 
     def test_workflow_builds_measures_and_reports_both_commits(self) -> None:
         workflow = self.workflow
         self.assertNotIn("pull_request_target", workflow)
-        self.assertTrue(reads_contents_only(workflow))
+        self.assertTrue(reads_contents(workflow))
         self.assertTrue(checkout_fetches_full_history(workflow))
         self.assertIn('test "$(git rev-parse HEAD)" = "$HEAD_SHA"', workflow)
         self.assertIn(
