@@ -994,6 +994,51 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
+// How long fx may take to end the processes of a SessionEnd hook that was still running when fx quit.
+const SESSION_END_GONE_MS = 10_000;
+
+test.skipIf(!tmuxAvailable())(
+  "/quit ends a SessionEnd hook that is still running in the background: its processes are gone when fx exits",
+  async () => {
+    const fixture = makeFixture();
+    const pidFile = join(fixture.workspace, "session-end-exit.pid");
+    const fifo = join(fixture.workspace, "session-end-exit.fifo");
+    makeFifo(fifo);
+    writeProjectHooks(
+      fixture,
+      eventHooks("SessionEnd", "end-sleepy", `exec 3> '${fifo}'; echo $$ > '${pidFile}'; exec sleep 30`),
+    );
+    await trust(fixture, "end-sleepy");
+    const { session } = await launch(fixture, [fakeGatewayFinalText("first answer")]);
+    await session.waitForText("full access ·", TIMEOUT);
+    // SessionEnd covers a session that had a turn in this process, so the test sends one first.
+    await session.sendText("first turn");
+    await session.waitForText("first answer", TIMEOUT);
+
+    // The reader must be open before the hook opens the FIFO's write end.
+    const hookGone = untilWritersGone(fifo);
+    await session.sendText("/new");
+    await untilChange(fixture.workspace, () => pidWritten(pidFile));
+    const pid = Number(readFileSync(pidFile, "utf8").trim());
+    try {
+      expect(processGroupAlive(pid)).toBe(true);
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      // Each process the hook started holds the FIFO open, so end of file means all have exited.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const bounded = new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), SESSION_END_GONE_MS);
+      });
+      const gone = await Promise.race([hookGone, bounded]);
+      clearTimeout(timer);
+      expect(gone).toBe(true);
+    } finally {
+      if (processGroupAlive(pid)) process.kill(-pid, "SIGKILL");
+    }
+  },
+  TEST_TIMEOUT,
+);
+
 test.skipIf(!tmuxAvailable())(
   "/statusline waits for a ConfigChange hook: the working line shows, typing still works, and the item changes when the hook allows",
   async () => {

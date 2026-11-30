@@ -1211,6 +1211,12 @@ const App = struct {
         }
         shutdown_trace.mark("mcp_children_terminated");
         self.hook_gate.deinit();
+        if (comptime !host_target.is_wasm) {
+            // The check above holds the hook runtime, so the runtime ends after it. Its deinit stops the
+            // hook processes still running, such as a SessionEnd hook from /new (R3.9).
+            if (self.user_hooks) |*rt| rt.deinit();
+            self.user_hooks = null;
+        }
         self.hook_job.deinit();
         shutdown_trace.mark("hook_job_joined");
         if (comptime !build_options.libfx) command_auth.shutdown();

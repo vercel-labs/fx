@@ -131,6 +131,7 @@ pub const Runtime = struct {
             .home = home,
             .workspace_root = workspace_root,
             .builtins = options.builtins,
+            .native = .{ .owner = live_groups.newOwner() },
         };
     }
 
@@ -156,9 +157,9 @@ pub const Runtime = struct {
         self.waitDetached();
         self.endOpenSessions();
         freeIdentities(self.alloc, &self.process_agent_trust_told);
-        // Stops the hook groups still live (R3.9). The registry is process-wide, so this assumes one runtime
-        // at a time: ACP frees the old runtime before it creates the new one (server.zig:3170-3171).
-        live_groups.killAll();
+        // Stops the hook groups this runtime started and still has live (R3.9). Each runtime stops only its own
+        // groups, so a temporary runtime, such as the one `/hook test` makes, leaves the app's hooks running.
+        live_groups.killOwned(self.native.owner);
         self.freePendingNotes();
         self.freeInstructionDecisions();
         if (self.current) |shared| {
@@ -2166,6 +2167,49 @@ test "deinit stops a background run at once, and its group is gone" {
 
     try std.testing.expect(elapsed < exit_limit_ms);
     try std.testing.expect(test_signal.groupGone(pid));
+}
+
+fn spawnGroupSleeper(io: std.Io) !std.process.Child {
+    return std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "exec sleep 30" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .pgid = 0,
+    });
+}
+
+fn expectEndedBy(io: std.Io, child: *std.process.Child, expected: std.posix.SIG) !void {
+    switch (try child.wait(io)) {
+        .signal => |signal| try std.testing.expectEqual(expected, signal),
+        else => return error.ChildNotSignaled,
+    }
+}
+
+test "a second runtime's deinit leaves the first runtime's live hook running" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var first = try Runtime.init(alloc, .{ .enabled = false, .home = null, .workspace_root = "/tmp" });
+    var first_live = true;
+    defer if (first_live) first.deinit();
+
+    var kept = try spawnGroupSleeper(io);
+    const kept_slot = try live_groups.add(kept.id.?, first.native.owner);
+    var second = try Runtime.init(alloc, .{ .enabled = false, .home = null, .workspace_root = "/tmp" });
+    second.deinit();
+    // deinit sends its SIGKILL before it returns, so had it reached the first runtime's group, the group would
+    // end by SIGKILL, not by the SIGTERM sent now. The exit signal proves it without a wait on the clock.
+    _ = std.c.kill(-kept.id.?, std.c.SIG.TERM);
+    try expectEndedBy(io, &kept, .TERM);
+    live_groups.remove(kept_slot);
+
+    // The first runtime still stops its own group.
+    var owned = try spawnGroupSleeper(io);
+    const owned_slot = try live_groups.add(owned.id.?, first.native.owner);
+    defer live_groups.remove(owned_slot);
+    first.deinit();
+    first_live = false;
+    try expectEndedBy(io, &owned, .KILL);
 }
 
 test "a SessionEnd hook that outlives the exit budget is stopped at it, and its group is gone" {
