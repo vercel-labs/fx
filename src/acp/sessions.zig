@@ -606,7 +606,7 @@ fn writeNewSessionResponse(
 
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
 
-    try sendAvailableCommands(state, alloc, session_id, "[]");
+    try sendAvailableCommands(state, alloc, session_id, availableCommandsJson(state));
 }
 
 pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
@@ -980,6 +980,7 @@ fn handleRestoreSession(
     }
     try notifyPendingAcceptedInputs(state, alloc, session_id);
     try sendActiveSessionInfoUpdate(state, alloc);
+    try sendAvailableCommands(state, alloc, session_id, availableCommandsJson(state));
 
     setObserverHooks(state, observer_hooks);
     try writeLoadSessionResponse(
@@ -1213,6 +1214,7 @@ fn reloadActiveSession(
     }
     try notifyPendingAcceptedInputs(state, alloc, session_id);
     try sendActiveSessionInfoUpdate(state, alloc);
+    try sendAvailableCommands(state, alloc, session_id, availableCommandsJson(state));
     return writeLoadSessionResponse(state, alloc, msg, active.model, observer_hooks);
 }
 
@@ -2201,6 +2203,15 @@ fn notifyPendingAcceptedInputs(
             debug_trace.logf("session", "event=input_withdrawn_unreadable_failed surface=acp count={d} err={s}", .{ pending.unreadable_ids.len, @errorName(err) });
         };
     }
+}
+
+const native_available_commands_json =
+    "[{\"name\":\"compact\",\"description\":\"Summarize context into a fresh window\"}]";
+
+fn availableCommandsJson(state: *const server.ServerState) []const u8 {
+    if (comptime host_target.is_wasm) return "[]";
+    if (state.cfg.minimalKernel()) return "[]";
+    return native_available_commands_json;
 }
 
 fn sendAvailableCommands(state: *server.ServerState, alloc: Allocator, session_id: []const u8, commands_json: []const u8) !void {
@@ -4475,4 +4486,36 @@ test "ACP profileMcpServers loads mod MCP servers and clash notes through shared
     try std.testing.expect(configs.mod_pins != null);
     try std.testing.expectEqual(@as(usize, 1), configs.notes.len);
     try std.testing.expect(std.mem.find(u8, configs.notes[0], "alpha, beta") != null);
+}
+
+test "ACP availableCommandsJson advertises compact only outside minimal kernel" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    var state: server.ServerState = .{
+        .alloc = std.testing.allocator,
+        .cfg = .{
+            .default_model = "m",
+            .default_agent_step_limit = 1,
+            .gateway_retry_count = 0,
+            .gateway_chat_url = "",
+            .gateway_models_path = "",
+            .gateway_provider = test_builtin_gateway.provider,
+            .provider_set = provider_set.gateway_only(acp_session_test_bundle),
+            .secret_store = host.unavailable_secret_store,
+            .prompt_policy = .{ .system_prompt = "" },
+            .ignored_list_entries = &.{},
+            .max_list_entries = 0,
+            .max_read_file_bytes = 0,
+            .max_read_file_lines = 0,
+            .max_read_file_line_len = 0,
+            .max_command_output_bytes = 0,
+            .max_tool_result_bytes = 1024,
+            .max_history_turns = 10,
+            .context_registry = undefined,
+            .mode_registry = undefined,
+        },
+        .writer = undefined,
+    };
+    try std.testing.expectEqualStrings(native_available_commands_json, availableCommandsJson(&state));
+    state.cfg.minimal_kernel = true;
+    try std.testing.expectEqualStrings("[]", availableCommandsJson(&state));
 }

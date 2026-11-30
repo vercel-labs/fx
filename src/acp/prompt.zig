@@ -62,6 +62,7 @@ const libfx_journal = @import("libfx_journal.zig");
 const journal_events = @import("../core/agent/runtime/journal.zig");
 const libfx_steering = @import("libfx_steering.zig");
 const session_child_store = @import("../core/session/session_child_store.zig");
+const result_store = @import("../core/session/result_store.zig");
 const session_runtime = @import("../core/session/session.zig");
 const subagent_agent_adapter = @import("../core/subagent/agent_adapter.zig");
 const subagent_domain = @import("../core/subagent/domain.zig");
@@ -1579,6 +1580,163 @@ fn withdrawUnusedV2Input(session: *server.ActiveSessionState, maybe_id: ?u64) vo
     };
 }
 
+fn isManualCompactPrompt(
+    state: *const server.ServerState,
+    session: *const server.ActiveSessionState,
+    prompt_input: *const ParsedPromptInput,
+) bool {
+    if (comptime host_target.is_wasm) return false;
+    if (state.cfg.minimalKernel() or session.journal != null) return false;
+    if (prompt_input.continue_recovery) return false;
+    if (prompt_input.pending_images.len > 0 or prompt_input.images.len > 0) return false;
+    if (prompt_input.targets.len > 0 or prompt_input.omissions.len > 0) return false;
+    return std.mem.eql(u8, std.mem.trim(u8, prompt_input.text, " \t\r\n"), "/compact");
+}
+
+fn manualCompactFailureMessage(err: anyerror) []const u8 {
+    return switch (err) {
+        error.SessionPersistenceUncertain => "Compaction could not confirm saved context. Reopen the session before retrying.",
+        error.ContextCapacityExceeded => "Context is too large to compact. Choose a model with a larger context window.",
+        error.ContextCompactionUnavailable => "Compaction was not started. Check authentication.",
+        error.NothingToCompact => "No context to compact.",
+        else => "Compaction failed.",
+    };
+}
+
+fn handleManualCompact(
+    state: *server.ServerState,
+    alloc: Allocator,
+    msg: *jsonrpc.Message,
+    session: *server.ActiveSessionState,
+    captured_mode: []const u8,
+    captured_permission_mode: PermissionMode,
+) !TerminalOutcome {
+    if (session.session_rt.historyLen() == 0) {
+        if (session.session_rt.agent.compaction_requested) {
+            debug_trace.logf("agent", "dropping the requested compaction: /compact found nothing to compact", .{});
+            session.session_rt.agent.compaction_requested = false;
+        }
+        return .{ .rpc_error = .{
+            .code = ErrorCode.invalid_request,
+            .message = "No context to compact.",
+        } };
+    }
+
+    session.pending_prompt_id = msg.id;
+    defer session.pending_prompt_id = null;
+
+    var ctx = AcpContext{
+        .alloc = alloc,
+        .state = state,
+        .session_id = session.session_id,
+        .user_turn_id = nextPromptTurnId(),
+        .captured_mode = captured_mode,
+        .captured_permission_mode = captured_permission_mode,
+    };
+    defer ctx.deinitPublishedToolCalls();
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var sign_in = try TurnSignIn.capture(alloc, state, session);
+    defer sign_in.deinit(alloc);
+
+    const history = try session.session_rt.snapshotHistory(alloc);
+    defer types.freeHistoryTurnSlice(alloc, history);
+
+    const deps = agentRuntimeDeps(&ctx);
+    const provider_capabilities = state.cfg.provider_set.select(session.provider).capabilities;
+    const capabilities = deps.available_model_capabilities(deps.ctx, session.model);
+    var provider_options = model_capabilities.resolveProviderOptionsForCapabilities(capabilities, session.effort, session.fast_mode);
+    provider_options.prompt_caching = provider_capabilities.gateway_prompt_caching;
+
+    var summary_model: agent_runtime.CompactorCaller = .{
+        .stream_provider = deps.agent_stream_provider,
+        .provider = session.provider,
+        .model = session.model,
+        .api_key = sign_in.api_key,
+        .credential_source = sign_in.credential_source,
+        .account_id = sign_in.account_id,
+        .gateway_team = sign_in.gateway_team,
+        .session_id = session.session_id,
+        .retry_count = state.cfg.gateway_retry_count,
+        .provider_options = provider_options,
+        .max_output_tokens = model_capabilities.requestOutputTokens(capabilities),
+        .capabilities_context = deps.ctx,
+        .capabilities_fn = deps.available_model_capabilities,
+        .renewal_deps = &deps,
+    };
+    defer summary_model.deinit();
+
+    var user_hooks = runtime_user_hooks.TurnHooks.init(.{
+        .view = state.lifecycle_view,
+        .scope = .{
+            .kind = .acp,
+            .workspace_root = session.workspace_root,
+            .session_id = session.session_id,
+        },
+        .outcome_allocator = alloc,
+        .user_hooks = state.hooksRuntime(),
+        .trust_required = true,
+        .libfx = state.cfg.minimalKernel(),
+    }, &deps, ctx.user_turn_id, null);
+    user_hooks.mode = captured_permission_mode;
+    const pre_compact = user_hooks.preCompact(arena, "manual");
+    if (pre_compact.blocked_notice) |notice| {
+        deps.pushHookNotice(.warning, notice) catch |err| {
+            debug_trace.logf("hooks", "compaction block notice dropped: {s}", .{@errorName(err)});
+        };
+        return .{ .rpc_error = .{
+            .code = ErrorCode.invalid_request,
+            .message = "Compaction blocked by hook.",
+        } };
+    }
+
+    const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, history);
+    const toolbox_menu = try session.session_rt.agent.compactionToolboxMenu(arena, history);
+    // The summary works in `c_allocator` under the arena, which frees as the
+    // summary goes (`compactor.compact`).
+    var result = agent_runtime.compactContext(arena, std.heap.c_allocator, &deps, .{
+        .activity_origin = .manual,
+        .instructions = pre_compact.instructions,
+        .compactor = .{
+            .history = history,
+            .append_messages = session_runtime.appendHistoryChatMessages,
+            .size = agent_runtime.compactionSize(&session.session_rt.agent, capabilities, state.auto_compact_percent, session.model),
+            .caller = summary_model.caller(),
+            .records = if (sessionChildCapability(session)) |capability| result_store.compactorStore(capability) else null,
+            .cancel_flag = &session.cancel_flag,
+            .trace_ctx = .{ .turn_id = ctx.user_turn_id },
+            .toolbox_menu = toolbox_menu,
+            .fold_every_turn = refold != null,
+        },
+    }) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (err == error.Cancelled and session.cancel_flag.load(.seq_cst)) {
+            return .{ .stop_reason = .cancelled };
+        }
+        return .{ .rpc_error = .{
+            .code = if (err == error.NothingToCompact) ErrorCode.invalid_request else ErrorCode.internal_error,
+            .message = manualCompactFailureMessage(err),
+        } };
+    };
+    if (result) |*outcome| {
+        defer outcome.deinit();
+        user_hooks.postCompact(arena, "manual", outcome.cut.turns, outcome.model_text.len);
+        session.context_used.store(0, .release);
+        return .{ .stop_reason = .end_turn };
+    }
+    if (session.session_rt.agent.compaction_requested) {
+        debug_trace.logf("agent", "dropping the requested compaction: /compact found nothing to compact", .{});
+        session.session_rt.agent.compaction_requested = false;
+    }
+    return .{ .rpc_error = .{
+        .code = ErrorCode.invalid_request,
+        .message = "No context to compact.",
+    } };
+}
+
 pub fn handlePromptWithInputId(
     state: *server.ServerState,
     alloc: Allocator,
@@ -1718,6 +1876,12 @@ pub fn handlePromptWithInputId(
                 .message = "Empty prompt",
             },
         };
+    }
+
+    if (isManualCompactPrompt(state, session, &prompt_input)) {
+        withdrawUnusedV2Input(session, unused_v2_input_id);
+        unused_v2_input_id = null;
+        return handleManualCompact(state, alloc, msg, session, captured_mode, captured_permission_mode);
     }
 
     // The prompt's attached files stay out of the instructions: the runtime
@@ -8577,4 +8741,68 @@ test "B2118 T3: live_authority != null never merges main session.session_grants"
         .max_tool_result_bytes = 64 * 1024,
     }));
     try std.testing.expectEqual(@as(usize, 2), responder.prompts_seen);
+}
+
+test "ACP isManualCompactPrompt matches only bare /compact on native non-journaled sessions" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    var state: server.ServerState = .{
+        .alloc = std.testing.allocator,
+        .cfg = .{
+            .default_model = "m",
+            .default_agent_step_limit = 1,
+            .gateway_retry_count = 0,
+            .gateway_chat_url = "",
+            .gateway_models_path = "",
+            .gateway_provider = test_builtin_gateway.provider,
+            .provider_set = provider_set.gateway_only(test_builtin_gateway.provider_bundle),
+            .secret_store = host.unavailable_secret_store,
+            .prompt_policy = .{ .system_prompt = "" },
+            .ignored_list_entries = &.{},
+            .max_list_entries = 0,
+            .max_read_file_bytes = 0,
+            .max_read_file_lines = 0,
+            .max_read_file_line_len = 0,
+            .max_command_output_bytes = 0,
+            .max_tool_result_bytes = 1024,
+            .max_history_turns = 10,
+            .context_registry = undefined,
+            .mode_registry = undefined,
+        },
+        .writer = undefined,
+    };
+    var session: server.ActiveSessionState = .{
+        .session_id = @constCast("s1"),
+        .model = @constCast("test/model"),
+        .api_key = @constCast(""),
+        .mode = "ask",
+        .workspace_root = @constCast("/Users/example/work"),
+        .agent_step_limit = 1,
+        .max_tool_result_bytes = 1024,
+        .fast_mode = false,
+        .effort = .auto,
+        .first_call_tool_choice = .auto,
+        .permission_mode = .ask,
+        .permission_rules = .{},
+        .session_rt = session_runtime.SessionRuntime.init(10),
+        .cancel_flag = .init(false),
+        .pending_prompt_id = null,
+    };
+    const bare: ParsedPromptInput = .{ .text = @constCast("  /compact \n") };
+    try std.testing.expect(isManualCompactPrompt(&state, &session, &bare));
+
+    const with_args: ParsedPromptInput = .{ .text = @constCast("/compact keep plan") };
+    try std.testing.expect(!isManualCompactPrompt(&state, &session, &with_args));
+
+    const recovery: ParsedPromptInput = .{ .text = @constCast("/compact"), .continue_recovery = true };
+    try std.testing.expect(!isManualCompactPrompt(&state, &session, &recovery));
+
+    const with_target_items = [_]context_contract.ApplicableTarget{.{
+        .path = "/Users/example/work/a.txt",
+        .kind = .file,
+    }};
+    const with_target: ParsedPromptInput = .{ .text = @constCast("/compact"), .targets = @constCast(&with_target_items) };
+    try std.testing.expect(!isManualCompactPrompt(&state, &session, &with_target));
+
+    state.cfg.minimal_kernel = true;
+    try std.testing.expect(!isManualCompactPrompt(&state, &session, &bare));
 }

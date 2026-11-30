@@ -2146,6 +2146,12 @@ fn handleSteeringPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonr
         }),
     };
     defer alloc.free(text);
+    if (std.mem.eql(u8, std.mem.trim(u8, text, " \t\r\n"), "/compact")) {
+        return state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_request,
+            .message = "Compaction cannot steer a running turn",
+        });
+    }
     const session = if (state.active_session) |*active| active else unreachable;
     session.steering.validateEnqueue(text.len) catch |err| switch (err) {
         error.SteeringNotActive => {
