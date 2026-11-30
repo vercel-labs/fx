@@ -1748,8 +1748,8 @@ fn serverAwakeMillis() i64 {
 }
 
 /// Permission compatibility wrapper over the shared outbound registry.
-pub fn beginPermissionRequest(state: *ServerState) ?u64 {
-    return beginOutboundRequest(state, .permission) catch null;
+pub fn beginPermissionRequest(state: *ServerState) !?u64 {
+    return beginOutboundRequest(state, .permission);
 }
 
 pub fn awaitPermissionDecision(state: *ServerState, id: u64) types.ToolPermissionDecision {
@@ -5658,6 +5658,23 @@ test "an ACP steer that cuts the reply short is no turn cancel, and the client's
     try std.testing.expect(session.turn_cancel.load(.seq_cst));
 }
 
+test "beginPermissionRequest reports a slot that runs out of memory as error.OutOfMemory" {
+    const Sink = struct {
+        fn write(_: ?*anyopaque, _: []const u8) !void {}
+    };
+    var fail_once: testing_allocator.FailOnce = .{};
+    fail_once.failNext();
+    var state = ServerState{
+        .alloc = fail_once.allocator(),
+        .cfg = undefined,
+        .writer = jsonrpc.Writer.initCallback(null, Sink.write),
+    };
+    defer state.pending_outbound.deinit(state.alloc);
+
+    try std.testing.expectError(error.OutOfMemory, beginPermissionRequest(&state));
+    try std.testing.expectEqual(@as(usize, 0), state.pending_outbound.count());
+}
+
 test "ACP outbound waiters resolve to deny on cancellation" {
     const Capture = struct {
         saw_request_cancellation: bool = false,
@@ -5679,15 +5696,15 @@ test "ACP outbound waiters resolve to deny on cancellation" {
     };
     defer state.pending_outbound.deinit(state.alloc);
 
-    const id = beginPermissionRequest(&state) orelse return error.TestExpectedEqual;
-    const concurrent = beginPermissionRequest(&state) orelse return error.TestExpectedEqual;
+    const id = (try beginPermissionRequest(&state)) orelse return error.TestExpectedEqual;
+    const concurrent = (try beginPermissionRequest(&state)) orelse return error.TestExpectedEqual;
 
     cancelPendingOutbound(&state, false);
     try std.testing.expectEqual(types.ToolPermissionDecision.deny, awaitPermissionDecision(&state, id));
     try std.testing.expectEqual(types.ToolPermissionDecision.deny, awaitPermissionDecision(&state, concurrent));
     try std.testing.expectEqual(@as(usize, 0), state.pending_outbound.count());
 
-    const second = beginPermissionRequest(&state) orelse return error.TestExpectedEqual;
+    const second = (try beginPermissionRequest(&state)) orelse return error.TestExpectedEqual;
     try std.testing.expect(second != id);
     cancelPermissionRequest(&state, second);
     try std.testing.expectEqual(types.ToolPermissionDecision.deny, awaitPermissionDecision(&state, second));
@@ -6767,14 +6784,14 @@ test "ACP notifications and permission answers that run out of memory are traced
         .writer = jsonrpc.Writer.initCallback(&probe, OomProbe.write),
     };
     defer state.pending_outbound.deinit(state.alloc);
-    const id = beginPermissionRequest(&state) orelse return error.TestExpectedEqual;
+    const id = (try beginPermissionRequest(&state)) orelse return error.TestExpectedEqual;
     handleClientResponse(&state, alloc, &.{
         .id = .{ .integer = @intCast(id) },
         .result_raw = "{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"" ++ trace_sentinel ++ "\"}}",
     });
     probe.fail_once.failNext();
     try std.testing.expectEqual(types.ToolPermissionDecision.deny, awaitPermissionDecision(&state, id));
-    const malformed_id = beginPermissionRequest(&state) orelse return error.TestExpectedEqual;
+    const malformed_id = (try beginPermissionRequest(&state)) orelse return error.TestExpectedEqual;
     handleClientResponse(&state, alloc, &.{
         .id = .{ .integer = @intCast(malformed_id) },
         .result_raw = "{\"outcome\":\"" ++ trace_sentinel ++ "\"",
@@ -6794,11 +6811,9 @@ test "ACP notifications and permission answers that run out of memory are traced
 /// Text in each payload that a trace test drops; the trace must never hold it.
 const trace_sentinel = "do-not-trace";
 
-/// Ends the trace at `path`, then checks that it has each of `lines` and no
-/// payload text.
 /// How many times `line` appears in the trace at `path`. Call it after
 /// expectTraceLines, which ends the trace, so every line is in the file.
-fn countTraceLines(alloc: Allocator, path: []const u8, line: []const u8) !usize {
+pub fn countTraceLines(alloc: Allocator, path: []const u8, line: []const u8) !usize {
     var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{});
     defer trace_file.close(io_mod.getIo());
     const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
@@ -6812,6 +6827,8 @@ fn countTraceLines(alloc: Allocator, path: []const u8, line: []const u8) !usize 
     return count;
 }
 
+/// Ends the trace at `path`, then checks that it has each of `lines` and no
+/// payload text.
 fn expectTraceLines(alloc: Allocator, path: []const u8, lines: []const []const u8) !void {
     debug_trace.shutdown();
     var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{});
@@ -6853,7 +6870,7 @@ test "a client response that runs out of memory is traced as dropped, and its re
         .writer = jsonrpc.Writer.initCallback(&probe, OomProbe.write),
     };
     defer state.pending_outbound.deinit(state.alloc);
-    const id = beginPermissionRequest(&state) orelse return error.TestExpectedEqual;
+    const id = (try beginPermissionRequest(&state)) orelse return error.TestExpectedEqual;
     try std.testing.expectEqual(@as(u64, 1), id);
     probe.fail_once.failNext();
     handleClientResponse(&state, oom, &.{
