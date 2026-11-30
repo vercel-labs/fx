@@ -1423,7 +1423,14 @@ pub fn Runtime(comptime App: type) type {
                         app.shell.render_requests.request(.footer);
                     }
                 },
-                .open_model_catalog => try openModelCatalogKey(app, agents.screenAgentOf(app)),
+                .open_model_catalog => {
+                    const screen_agent = agents.screenAgentOf(app);
+                    if (waitCardHoldsKeys(app, screen_agent)) {
+                        debug_trace.logf("input", "open_model_catalog ignored reason=wait_card_holds_keys", .{});
+                        return .done;
+                    }
+                    try openModelCatalogKey(app, screen_agent);
+                },
                 .cycle_effort => {
                     // Ctrl+T sets the effort of the agent on screen, as
                     // `/effort` does.
@@ -2719,14 +2726,7 @@ pub fn Runtime(comptime App: type) type {
                 app.shell.render_requests.request(.footer);
                 return;
             }
-            if (modelPickerShortcutBlocked(app, agent)) {
-                const reason: []const u8 = if (waitCardHoldsKeys(app, agent))
-                    "wait_card_holds_keys"
-                else
-                    "surface_owns_input";
-                debug_trace.logf("input", "open_model_catalog ignored reason={s}", .{reason});
-                return;
-            }
+            if (modelPickerShortcutBlocked(app, agent)) return;
             // Before the draft is set aside: the query is the menu's, not a
             // draft to give back.
             _ = cancelEffortMenu(app, "model_menu_opened");
@@ -2868,7 +2868,6 @@ pub fn Runtime(comptime App: type) type {
         /// Surfaces that own the keyboard make Ctrl+P a no-op instead of
         /// borrowing a composer they are already using.
         fn modelPickerShortcutBlocked(app: *App, agent: *AppAgent) bool {
-            if (waitCardHoldsKeys(app, agent)) return true;
             if (settingsMenuActive(app) or helpMenuActive(app) or
                 skillsMenuActive(app) or sessionMenuActive(agent) or forkMenuActive(agent) or mcpHostMenuActive(app) or
                 agentsMenuActive(app) or usageMenuActive(app)) return true;
