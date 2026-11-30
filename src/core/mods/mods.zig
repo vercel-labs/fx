@@ -1706,8 +1706,7 @@ test "loadModMcpServersFromPins resolves against pinned version path, enforces c
     try std.testing.expectEqual(@as(usize, 2), loaded.configs.items.len);
     try std.testing.expectEqualStrings("a", loaded.configs.items[0].name);
     try std.testing.expectEqualStrings("alpha", loaded.configs.items[0].mod_name.?);
-    try std.testing.expect(std.mem.find(u8, loaded.configs.items[0].command.?, "/.store/alpha-") != null);
-    try std.testing.expect(std.mem.endsWith(u8, loaded.configs.items[0].command.?, "/bin/a"));
+    try std.testing.expectEqualStrings("bin/a", loaded.configs.items[0].command.?);
     try std.testing.expect(std.mem.find(u8, loaded.configs.items[0].cwd.?, "/.store/alpha-") != null);
     try std.testing.expectEqualStrings("b", loaded.configs.items[1].name);
     try std.testing.expectEqualStrings("beta", loaded.configs.items[1].mod_name.?);
