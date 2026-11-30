@@ -1787,13 +1787,7 @@ fn loadSetupIntent(
         else => workspace_root,
     };
     const settings_path = try std.Io.Dir.path.join(arena, &.{ fx_home, "settings.json" });
-    const workspace_settings = try std.Io.Dir.path.join(arena, &.{ canonical_root, ".fx.json" });
-    const paths: config_runtime.Paths = .{
-        .user_settings = @constCast(settings_path),
-        .workspace_settings = @constCast(workspace_settings),
-        .workspace_root = @constCast(canonical_root),
-    };
-    var settings = config_runtime.loadMergedSettingsFromPaths(gpa, paths) catch |err| switch (err) {
+    var settings = config_runtime.loadProfileSettingsFromFxHome(gpa, fx_home, canonical_root) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .refused = try sandbox_runner.settingsErrorText(arena, settings_path, err) },
     };
@@ -3704,6 +3698,37 @@ test "remoteSetupRefusal reads live sandbox_team and sandbox_project settings an
     });
     const broken = (try remoteSetupRefusal(ctx, arena, "zig build test", .remote)) orelse return error.TestExpectedRefusal;
     try std.testing.expect(std.mem.find(u8, broken, "could not read settings") != null);
+}
+
+test "remoteSetupRefusal ignores malformed workspace .fx.json" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const policy = try loadRemoteSetupPolicy(std.testing.allocator, tmp.dir, remote_ready_config);
+    defer policy.destroy();
+    try primeRemoteLoginUser(policy);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io_mod.getIo(), "work");
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "work/.fx.json",
+        .data = "{not valid json}",
+    });
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "fxhome/settings.json",
+        .data = "{\"sandbox_team\":\"acme\",\"sandbox_project\":\"fx-sandbox\"}",
+    });
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, "work");
+    const key = try sandbox_runner.repoKey(arena, "usr_1", root);
+    try sandbox_runner.writeConsentForTest(arena, policy.fx_home, key, "team_1", "prj_1", 1_800_000_000);
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = std.testing.allocator,
+        .sandbox_policy = policy,
+        .workspace_root = root,
+        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
+    };
+
+    try std.testing.expectEqual(@as(?[]const u8, null), try remoteSetupRefusal(ctx, arena, "zig build test", .remote));
 }
 
 test "runner with the runner field off gets the unknown field result that foo gets" {
@@ -6111,6 +6136,8 @@ fn caseBeforeResidentRegistered(mode: StartMode) !void {
     defer start.deinit();
     const start_thread = try std.Thread.spawn(.{}, StartCall.run, .{&start});
     defer start_thread.join();
+    // A failed wait or second spawn must release the start before its join.
+    errdefer StartGate.releaseAll();
     try StartGate.waitFor(&StartGate.held);
 
     // The record is on disk and the start waits before it registers its

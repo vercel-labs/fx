@@ -1388,6 +1388,22 @@ describe.each(OTHER_PROTOCOLS)("custom connection on $protocol", ({ protocol, fa
     } finally { f.close(); }
   }, 25000);
 
+  test("timeouts: a first response that never comes names the connection and its setting", async () => {
+    const f = protocolFixture(() => neverAnswers());
+    try {
+      connection(f).timeouts = { first_response_ms: 500 };
+      f.save();
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: { ...f.env, FX_TEST_RECOVERY_RETRY_BUDGET_MS: "3000" }, timeoutMs: 15000 });
+      expect(result.code).toBe(1);
+      const named = "local did not send a first response within 500 ms; raise timeouts.first_response_ms for this connection in settings";
+      // The retry wait is jittered, so the attempt count varies; the text is what is pinned.
+      const message: string = JSON.parse(result.stdout).recovery.message;
+      expect(message).toMatch(/^⚠ Network interrupted · .+ · stopped after \d+ attempts$/);
+      expect(message).toContain(` · ${named} · `);
+      expect(result.stderr).toContain(named);
+    } finally { f.close(); }
+  }, 25000);
+
   test("title and models: the title model names a saved session, and the server's model list joins the declared models", async () => {
     const f = protocolFixture(
       body => body.model === "title-model" ? fake.completion(body.model, "Renderer Loop Refactor") : fake.completion(body.model),
@@ -1411,6 +1427,64 @@ describe.each(OTHER_PROTOCOLS)("custom connection on $protocol", ({ protocol, fa
 
 // The bytes a real server sent, unedited (`fixtures/custom-endpoint-captures/`):
 // a tool call, then text, for each protocol.
+describe("fx's own summary on a connection whose model binds its reasoning", () => {
+  // Claude signs its thinking for the exact messages it was written after.
+  // The fake refuses a signed block sent after other messages, as Claude does,
+  // so no turn Claude signed may stay after fx's own summary unchanged.
+  test("an anthropic-messages connection keeps no turn whose thinking Claude signed after fx's summary", async () => {
+    const model = "claude-opus-4-6";
+    const signature = /signature-t\d+/g;
+    const firstPrefix = new Map<string, string>();
+    const refused: string[] = [];
+    let replies = 0;
+    const withoutCacheMarkers = (value: unknown): unknown => Array.isArray(value)
+      ? value.map(withoutCacheMarkers)
+      : value !== null && typeof value === "object"
+        ? Object.fromEntries(Object.entries(value).filter(([key]) => key !== "cache_control").map(([key, inner]) => [key, withoutCacheMarkers(inner)]))
+        : value;
+    const f = fixture(undefined, {
+      [messagesFake.path]: body => {
+        for (const [index, message] of body.messages.entries()) {
+          for (const name of JSON.stringify(message).match(signature) ?? []) {
+            const prefix = JSON.stringify(withoutCacheMarkers(body.messages.slice(0, index)));
+            if (!firstPrefix.has(name)) firstPrefix.set(name, prefix);
+            else if (firstPrefix.get(name) !== prefix) {
+              refused.push(`${name} at messages.${index}`);
+              return messagesFake.errorResponse(400, `messages.${index}: Invalid signature in thinking block`);
+            }
+          }
+        }
+        replies += 1;
+        const text = `Turn ${replies} done.\n` + "alpha beta gamma delta sample line\n".repeat(450);
+        return messagesFake.reasoningCompletion(body.model, `Thinking about turn ${replies}.`, text, `signature-t${replies}`, { input: Math.ceil(JSON.stringify(body).length / 4), output: 5 });
+      },
+    });
+    connection(f).protocol = "anthropic-messages";
+    connection(f).model_metadata = { [model]: { context_window: 200000, max_output_tokens: 8192, supports_tool_use: true } };
+    f.settings.models.local = model;
+    f.save();
+    const sent = () => f.requests.filter(request => request.path === messagesFake.path);
+    const summarized = () => sent().filter(request => JSON.stringify(request.body.messages).includes("<compacted_conversation>"));
+    let id: string | undefined;
+    try {
+      // Each turn fits the part fx's summary keeps raw, a few times over.
+      for (let turn = 1; turn <= 80 && summarized().length < 2; turn++) {
+        const result = await runFx(["ask", "--json", ...(id ? ["--resume", id] : []), `TURN ${turn} Continue.`], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+        if (result.code !== 0) throw new Error(`turn ${turn}: ${refused.join(", ")}\n${result.stdout}${result.stderr}`);
+        id = JSON.parse(result.stdout).session_id;
+      }
+      expect(summarized().length).toBeGreaterThanOrEqual(2);
+      // What Claude had signed when fx's summary was first sent.
+      const signedBefore = new Set(sent().slice(0, sent().indexOf(summarized()[0])).flatMap(request => JSON.stringify(request.body.messages).match(signature) ?? []));
+      for (const request of summarized()) {
+        const kept = request.body.messages.flatMap((message: unknown) => JSON.stringify(message).match(signature) ?? []);
+        expect(kept.filter((name: string) => signedBefore.has(name))).toEqual([]);
+      }
+      expect(refused).toEqual([]);
+    } finally { f.close(); }
+  }, 240000);
+});
+
 describe("replay: fx reads the replies a real local server sent", () => {
   const capture = (name: string) => new Response(readFileSync(join(REPO_ROOT, "tests/e2e/fixtures/custom-endpoint-captures", name)), { headers: { "content-type": "text/event-stream" } });
   test.each([
@@ -1970,13 +2044,9 @@ describe("custom connection command auth", () => {
       connection(f).auth = { type: "command", command: [helper] };
       f.save();
 
-      const cleanEnv: Record<string, string> = {};
-      for (const [key, value] of Object.entries({ ...process.env, ...f.env })) {
-        if (value !== undefined) cleanEnv[key] = value;
-      }
       const child = Bun.spawn([FX_BIN, "ask", "--no-save", "hello"], {
         cwd: f.workspace,
-        env: cleanEnv,
+        env: fxChildEnv(f.env),
         stdin: "ignore",
         stdout: "pipe",
         stderr: "pipe",
@@ -2077,6 +2147,55 @@ describe("custom connection command auth", () => {
       f.close();
     }
   }, 30000);
+
+  test("12b. SIGINT ends a helper that ignores TERM, HUP and INT, and leaves no helper running", async () => {
+    const f = fixture();
+    let helperPid: number | null = null;
+    try {
+      const pidFile = join(f.home, "helper.pid");
+      const helper = installCommandHelper(f.home, "ignores-signals.sh", [
+        "trap '' TERM HUP INT",
+        `echo $$ > "${pidFile}.part" && mv "${pidFile}.part" "${pidFile}"`,
+        "while true; do sleep 1; done",
+      ].join("\n"));
+      connection(f).auth = { type: "command", command: [helper] };
+      f.save();
+
+      const env = Object.fromEntries(Object.entries(fxChildEnv({ ...f.env, FX_SOUND: "0" })).filter((entry): entry is [string, string] => entry[1] !== undefined));
+      const child = Bun.spawn([FX_BIN, "ask", "--no-save", "hello"], {
+        cwd: f.workspace,
+        env,
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+
+      const started = await waitForCondition(() => {
+        if (!existsSync(pidFile)) return false;
+        helperPid = Number(readFileSync(pidFile, "utf8").trim());
+        return Number.isInteger(helperPid) && helperPid > 0;
+      }, 5000);
+      expect(started).toBe(true);
+
+      child.kill("SIGINT");
+      const exitedInTime = await Promise.race([
+        child.exited.then(() => true),
+        Bun.sleep(10000).then(() => false),
+      ]);
+      if (!exitedInTime) {
+        child.kill("SIGKILL");
+        throw new Error("SIGINT did not end fx ask while waiting for a helper that ignores signals");
+      }
+
+      const helperGone = await waitForCondition(() => !processRuns(helperPid!), 3000);
+      expect(helperGone).toBe(true);
+    } finally {
+      if (helperPid !== null) {
+        try { process.kill(helperPid, "SIGKILL"); } catch {}
+      }
+      f.close();
+    }
+  }, 25000);
 
   test("13. SIGINT while waiting for helper also ends what the helper started", async () => {
     const f = fixture();

@@ -61,6 +61,15 @@ pub const SnapshotToolFn = *const fn (*anyopaque, Allocator, []const u8, Binding
 
 pub const Binding = types.McpToolBinding;
 
+/// Who reads a call's result.
+pub const ResultView = enum {
+    /// A command, through `fx mcp call`: every content item the server sent.
+    as_sent,
+    /// The model: a text item that only repeats `structuredContent` goes when the
+    /// structured copy reaches the model whole (`src/core/mcp/tool_result.zig`).
+    model,
+};
+
 pub const CallOptions = struct {
     observer: ?*observation.Observer = null,
     call_id: ?[]const u8 = null,
@@ -72,6 +81,7 @@ pub const CallOptions = struct {
     input_responder: ?InputResponder = null,
     continuation: ?Continuation = null,
     access: Access = .unrestricted,
+    view: ResultView = .as_sent,
 };
 
 pub const InputRequired = struct {

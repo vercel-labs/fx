@@ -1,6 +1,5 @@
 const std = @import("std");
 const testing_allocator = @import("../shared/testing_allocator.zig");
-const mcp_contract = @import("mcp_contract.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -26,11 +25,6 @@ pub const ToolIdentity = struct {
 
 pub const ServerIdentity = struct {
     name: []u8,
-    source: mcp_contract.ConfigSource,
-    scope: mcp_contract.ConfigScope,
-    connection_generation: u64,
-    catalog_generation: u64,
-    auth_generation: u64,
 
     pub fn deinit(self: *ServerIdentity, alloc: Allocator) void {
         alloc.free(self.name);
@@ -40,11 +34,6 @@ pub const ServerIdentity = struct {
     fn clone(self: ServerIdentity, alloc: Allocator) !ServerIdentity {
         return .{
             .name = try alloc.dupe(u8, self.name),
-            .source = self.source,
-            .scope = self.scope,
-            .connection_generation = self.connection_generation,
-            .catalog_generation = self.catalog_generation,
-            .auth_generation = self.auth_generation,
         };
     }
 };
@@ -135,11 +124,6 @@ fn checkViewCloneAllocationFailures(alloc: Allocator) !void {
     };
     source.servers[0] = .{
         .name = try std.testing.allocator.dupe(u8, "server"),
-        .source = .profile,
-        .scope = .profile,
-        .connection_generation = 1,
-        .catalog_generation = 2,
-        .auth_generation = 3,
     };
     source.tools[0] = .{
         .name = try std.testing.allocator.dupe(u8, "mcp_server_tool"),

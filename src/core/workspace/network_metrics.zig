@@ -43,6 +43,13 @@ pub const NetworkCall = struct {
     response_bytes: u32 = 0,
     input_tokens: u32 = 0,
     output_tokens: u32 = 0,
+    /// Input tokens the provider read from its prompt cache and wrote to it;
+    /// null when the reply reported none.
+    cache_read_tokens: ?u32 = null,
+    cache_write_tokens: ?u32 = null,
+    /// Milliseconds from the call's start to its first streamed output; null
+    /// when none arrived.
+    first_output_ms: ?u32 = null,
     is_web_search: bool = false,
     web_search_requests: u32 = 0,
     turn_id: u64 = 0,
@@ -756,12 +763,23 @@ test "records from many threads keep both network rings bounded and in order" {
 
     var done = std.atomic.Value(bool).init(false);
     var errors = std.atomic.Value(u32).init(0);
-    const reader = try std.Thread.spawn(.{}, Reader.run, .{ &done, &errors });
     var threads: [thread_count]std.Thread = undefined;
-    for (&threads, 0..) |*thread, index| thread.* = try std.Thread.spawn(.{}, Worker.run, .{index});
-    for (threads) |thread| thread.join();
-    done.store(true, .release);
-    reader.join();
+    // Every thread joins once when this block ends, so a failing assertion
+    // below cannot join one twice. The reader's defer runs after the workers'
+    // because it is registered first, and it sets `done` before it joins.
+    {
+        const reader = try std.Thread.spawn(.{}, Reader.run, .{ &done, &errors });
+        defer {
+            done.store(true, .release);
+            reader.join();
+        }
+        var started: usize = 0;
+        defer for (threads[0..started]) |thread| thread.join();
+        for (&threads, 0..) |*thread, index| {
+            thread.* = try std.Thread.spawn(.{}, Worker.run, .{index});
+            started += 1;
+        }
+    }
 
     try std.testing.expectEqual(@as(u32, 0), errors.load(.monotonic));
     const stats = lifetimeStats();

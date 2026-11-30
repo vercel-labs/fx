@@ -36,8 +36,10 @@ pub fn classify(url: []const u8) Verdict {
 /// Whether the authority starts with `[` and is not an IPv6 literal that only a port follows: no `]`, an empty `[]`, or
 /// after the first `]` anything but a port, which is `:` and then a number that fits 16 bits (`discovery.parseUrl`'s rule). A
 /// no-break space, a second `]` and a `:` with no port are among them. `std.Uri.parse` accepts them; a browser and the
-/// old engine rule do not.
-fn bracketedAuthorityIsBad(url: []const u8) bool {
+/// old engine rule do not. The engine's HTTP client reads its URLs by it too (`io/http.zig` `parseUrl`). The engine
+/// imports only `std`, so core and the gateway have their own copy in `core/shared/url_authority.zig`;
+/// `core/mcp_host/wire_tests.zig` checks that the two agree.
+pub fn bracketedAuthorityIsBad(url: []const u8) bool {
     const separator = std.mem.find(u8, url, "://") orelse return false;
     const after = url[separator + 3 ..];
     const authority = after[0 .. std.mem.findAny(u8, after, "/?#") orelse after.len];
@@ -140,7 +142,7 @@ test "an authority that starts with [ is unreadable unless it is an IPv6 literal
         "https://[::1]:65536/x", "https://[::1]:99999999999/x", "https://[::1]:-1/x", "https://[::1]:0x50/x", "https://[::1]:\xd9\xa8/x",
         "https://[::1]]/x",      "https://[::1]]:80/x",         "https://[[::1]]/x",  "https://[",            "https://[/x",
         "https://[::1",          "https://[::1:80/x",           "https://[::1]x/x",   "https://[::1]:80x/x",  "https://[::1]:80:80/x",
-        "https://[]]/x",
+        "https://[::1]::1]",     "https://[]]/x",
     };
     for (unreadable) |url| {
         std.testing.expectEqual(Verdict.unreadable, classify(url)) catch |err| {

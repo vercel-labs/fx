@@ -29,6 +29,13 @@ const flash_lite_alias = "gemini-flash-lite-latest";
 pub const title_model = flash_lite_id;
 pub const default_model = hydrogen_id;
 
+/// The auto mode safety reviewer on each route. On the corpus in
+/// `tests/evals/auto-permission-reliability.test.ts`, gemini-3.5-flash-lite
+/// cleared 9 of 23 actions that must be held, and these two held all 23. The
+/// plan route serves no gemini-3.8-flash, so it reviews with hydrogen.
+pub const api_key_reviewer_model = "gemini-3.8-flash";
+pub const plan_reviewer_model = hydrogen_id;
+
 const language_model_type = "language";
 const context_window_tokens: u32 = 1_048_576;
 const max_output_tokens: u32 = 65_536;
@@ -626,6 +633,7 @@ test "model catalog fetch returns the fixed list without a transport" {
 }
 
 const testing_listener = @import("../core/shared/testing_listener.zig");
+const raw_answer_testing = @import("raw_answer_testing.zig");
 
 /// A trimmed copy of a real `GET /v1beta/models` answer: text chat models,
 /// one alias, a model retired for new projects, and models fx leaves out
@@ -739,6 +747,15 @@ test "a live list with no text chat model is refused" {
 fn fuzzLiveList(_: void, smith: *std.testing.Smith) !void {
     var body_buf: [4096]u8 = undefined;
     const body = body_buf[0..smith.slice(&body_buf)];
+    {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const status = refusalStatus(arena_state.allocator(), body);
+        try std.testing.expect(status.len > 0 and status.len <= max_refusal_status_bytes);
+        if (!std.mem.eql(u8, status, "unknown")) {
+            for (status) |byte| try std.testing.expect(std.ascii.isUpper(byte) or byte == '_');
+        }
+    }
     var catalog = catalogFromBody(std.testing.allocator, body) catch |err| switch (err) {
         error.GoogleModelListMalformed, error.GoogleModelListEmpty => return,
         else => return err,
@@ -768,6 +785,7 @@ const ListServer = struct {
     thread: ?std.Thread = null,
     stopping: std.atomic.Value(bool) = .init(false),
     failure: ?anyerror = null,
+    closed: bool = false,
 
     const max_answers = 4;
 
@@ -783,7 +801,10 @@ const ListServer = struct {
         self.thread = try std.Thread.spawn(.{}, run, .{self});
     }
 
+    /// Joins the server thread, so `served` is final; safe to call again.
     fn deinit(self: *ListServer) void {
+        if (self.closed) return;
+        self.closed = true;
         self.stopping.store(true, .seq_cst);
         if (self.thread) |thread| thread.join();
         self.thread = null;
@@ -836,26 +857,16 @@ fn okAnswer(comptime body: []const u8) []const u8 {
     );
 }
 
-const BaseUrlEnvironment = struct {
-    map: std.process.Environ.Map,
-    url: [64]u8 = undefined,
-
-    fn install(self: *BaseUrlEnvironment, port: u16) !void {
-        self.map = std.process.Environ.Map.init(std.testing.allocator);
-        errdefer self.map.deinit();
-        try self.map.put(google_gemini.base_url_env, try std.mem.print(&self.url, "http://127.0.0.1:{d}", .{port}));
-        io_mod.setEnvironMap(&self.map);
-    }
-
-    fn deinit(self: *BaseUrlEnvironment) void {
-        io_mod.resetEnvironForTest();
-        self.map.deinit();
-    }
-};
+/// Points `google_gemini.modelsUrl` at `server` until the returned
+/// environment's `deinit`.
+fn installBaseUrl(server: *ListServer) !*raw_answer_testing.Env {
+    var url: [64]u8 = undefined;
+    const base_url = try std.mem.print(&url, "http://127.0.0.1:{d}", .{server.server.socket.address.getPort()});
+    return raw_answer_testing.Env.install(std.testing.allocator, &.{.{ google_gemini.base_url_env, base_url }});
+}
 
 fn fetchFromServer(server: *ListServer, access: credentials.CatalogAccess) !model_catalog.ProviderResult {
-    var env: BaseUrlEnvironment = undefined;
-    try env.install(server.server.socket.address.getPort());
+    const env = try installBaseUrl(server);
     defer env.deinit();
     try server.start();
     return model_catalog_provider.fetch(std.testing.allocator, .{ .access = access, .endpoint = "" });
@@ -929,6 +940,140 @@ test "a refused or unreadable live list falls back to the fixed table" {
     }
 }
 
+/// A 200 answer with `body`. Caller owns it.
+fn okAnswerAlloc(alloc: Allocator, body: []const u8) ![]u8 {
+    return alloc.print(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+        .{ body.len, body },
+    );
+}
+
+fn expectFixedTableFrom(answers: []const []const u8, want_served: usize) !void {
+    var server = try ListServer.init(answers);
+    defer server.deinit();
+    var catalog = try expectCatalog(try fetchFromServer(&server, credentials.catalogAccessForCredential(.gemini_api_key, "test-gemini-key", null)));
+    defer model_catalog.freeModelCatalog(std.testing.allocator, &catalog);
+    try expectIds(catalog.items, &.{ hydrogen_id, neon_id, carbon_id, flash_lite_id });
+    server.deinit();
+    try std.testing.expectEqual(want_served, server.served);
+}
+
+test "a list that still has a next page after max_list_pages falls back to the fixed table" {
+    const page =
+        \\{"models":[{"name":"models/gemini-3.8-flash","supportedGenerationMethods":["generateContent"]}],"nextPageToken":"more"}
+    ;
+    const answers: [max_list_pages][]const u8 = @splat(okAnswer(page));
+    try expectFixedTableFrom(&answers, max_list_pages);
+}
+
+test "a list of max_list_pages pages is read whole" {
+    const more =
+        \\{"models":[{"name":"models/gemini-3.8-flash","supportedGenerationMethods":["generateContent"]}],"nextPageToken":"more"}
+    ;
+    const last =
+        \\{"models":[{"name":"models/gemini-4-hydrogen","supportedGenerationMethods":["generateContent"]}]}
+    ;
+    const answers = [_][]const u8{ okAnswer(more), okAnswer(more), okAnswer(more), okAnswer(last) };
+    comptime std.debug.assert(answers.len == max_list_pages);
+    var server = try ListServer.init(&answers);
+    defer server.deinit();
+    var catalog = try expectCatalog(try fetchFromServer(&server, credentials.catalogAccessForCredential(.gemini_api_key, "test-gemini-key", null)));
+    defer model_catalog.freeModelCatalog(std.testing.allocator, &catalog);
+    try expectIds(catalog.items, &.{ "gemini-3.8-flash", hydrogen_id });
+}
+
+/// A list of `count` text chat models, gemini-x-0 and up. Caller owns it.
+fn listOfModels(alloc: Allocator, count: usize) ![]u8 {
+    var body: std.Io.Writer.Allocating = .init(alloc);
+    errdefer body.deinit();
+    try body.writer.writeAll("{\"models\":[");
+    for (0..count) |index| {
+        if (index != 0) try body.writer.writeByte(',');
+        try body.writer.print("{{\"name\":\"models/gemini-x-{d}\",\"supportedGenerationMethods\":[\"generateContent\"]}}", .{index});
+    }
+    try body.writer.writeAll("]}");
+    return body.toOwnedSlice();
+}
+
+/// A list with gemini-3.8-flash, padded to exactly `size` bytes. Caller owns it.
+fn paddedList(alloc: Allocator, size: usize) ![]u8 {
+    const prefix = "{\"models\":[{\"name\":\"models/gemini-3.8-flash\",\"supportedGenerationMethods\":[\"generateContent\"]}],\"pad\":\"";
+    const suffix = "\"}";
+    const body = try alloc.alloc(u8, size);
+    @memset(body, 'a');
+    @memcpy(body[0..prefix.len], prefix);
+    @memcpy(body[body.len - suffix.len ..], suffix);
+    return body;
+}
+
+fn fetchApiKeyCatalogFrom(answer: []const u8) !std.ArrayList(model_catalog.ModelCatalogEntry) {
+    var server = try ListServer.init(&.{answer});
+    defer server.deinit();
+    return expectCatalog(try fetchFromServer(&server, credentials.catalogAccessForCredential(.gemini_api_key, "test-gemini-key", null)));
+}
+
+test "a list of 512 models is kept and a list of 513 falls back to the fixed table" {
+    const alloc = std.testing.allocator;
+    const at_limit = try listOfModels(alloc, 512);
+    defer alloc.free(at_limit);
+    const at_limit_answer = try okAnswerAlloc(alloc, at_limit);
+    defer alloc.free(at_limit_answer);
+    var kept = try fetchApiKeyCatalogFrom(at_limit_answer);
+    defer model_catalog.freeModelCatalog(alloc, &kept);
+    try std.testing.expectEqual(@as(usize, 512), kept.items.len);
+
+    const over = try listOfModels(alloc, 513);
+    defer alloc.free(over);
+    const over_answer = try okAnswerAlloc(alloc, over);
+    defer alloc.free(over_answer);
+    try expectFixedTableFrom(&.{over_answer}, 1);
+}
+
+test "a list body of exactly 1 MiB is kept and one byte more falls back to the fixed table" {
+    const alloc = std.testing.allocator;
+    const at_limit = try paddedList(alloc, 1024 * 1024);
+    defer alloc.free(at_limit);
+    const at_limit_answer = try okAnswerAlloc(alloc, at_limit);
+    defer alloc.free(at_limit_answer);
+    var kept = try fetchApiKeyCatalogFrom(at_limit_answer);
+    defer model_catalog.freeModelCatalog(alloc, &kept);
+    try expectIds(kept.items, &.{"gemini-3.8-flash"});
+
+    const over = try paddedList(alloc, 1024 * 1024 + 1);
+    defer alloc.free(over);
+    const over_answer = try okAnswerAlloc(alloc, over);
+    defer alloc.free(over_answer);
+    try expectFixedTableFrom(&.{over_answer}, 1);
+}
+
+test "a redirected list is not followed and falls back to the fixed table" {
+    const alloc = std.testing.allocator;
+    // The redirect points back at this server, which would answer a followed
+    // request with a live list, so following it changes the result.
+    var answers: [2][]const u8 = .{
+        "",
+        okAnswer(
+            \\{"models":[{"name":"models/gemini-3.8-flash","supportedGenerationMethods":["generateContent"]}]}
+        ),
+    };
+    var server = try ListServer.init(&answers);
+    defer server.deinit();
+    const redirect = try alloc.print(
+        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{d}/v1beta/models?pageSize=1000\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        .{server.server.socket.address.getPort()},
+    );
+    defer alloc.free(redirect);
+    // The server thread reads `redirect`, so join it before the free above
+    // runs on every exit path. `deinit` is safe to call again.
+    defer server.deinit();
+    answers[0] = redirect;
+    var catalog = try expectCatalog(try fetchFromServer(&server, credentials.catalogAccessForCredential(.gemini_api_key, "test-gemini-key", null)));
+    defer model_catalog.freeModelCatalog(alloc, &catalog);
+    try expectIds(catalog.items, &.{ hydrogen_id, neon_id, carbon_id, flash_lite_id });
+    server.deinit();
+    try std.testing.expectEqual(@as(usize, 1), server.served);
+}
+
 test "without a Google credential the list is the fixed table and fx sends nothing" {
     var server = try ListServer.init(&.{okAnswer(live_list_fixture)});
     defer server.deinit();
@@ -943,8 +1088,7 @@ test "without a Google credential the list is the fixed table and fx sends nothi
 test "a cancelled live list fetch reports a cancellation" {
     var server = try ListServer.init(&.{});
     defer server.deinit();
-    var env: BaseUrlEnvironment = undefined;
-    try env.install(server.server.socket.address.getPort());
+    const env = try installBaseUrl(&server);
     defer env.deinit();
     var cancel = std.atomic.Value(bool).init(true);
     const result = try model_catalog_provider.fetch(std.testing.allocator, .{
