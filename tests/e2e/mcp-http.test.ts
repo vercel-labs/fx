@@ -7,6 +7,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runFx } from "../evals/eval-helpers";
@@ -389,6 +390,40 @@ describe("modern MCP Streamable HTTP", () => {
       "server/discover",
       "initialize",
     ]);
+  }, 25_000);
+
+  test.each([
+    ["is missing", (dir: string) => join(dir, "missing.pem")],
+    ["holds no certificate", (dir: string) => { writeFileSync(join(dir, "notes.pem"), "not a certificate\n"); return join(dir, "notes.pem"); }],
+  ])("an SSL_CERT_FILE that %s is the reason an HTTPS server is down", async (_what, makeFile) => {
+    let connections = 0;
+    const listener = createServer((socket) => { connections += 1; socket.destroy(); });
+    await new Promise<void>((resolve) => listener.listen(0, "127.0.0.1", resolve));
+    const port = (listener.address() as AddressInfo).port;
+    const url = `https://127.0.0.1:${port}/mcp`;
+    const root = createRoot("bad-ssl-cert-file", { url });
+    // `fx mcp show` waits out the startup time of a server that is retrying.
+    writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify({
+      mcp: { fixture: { type: "http", url, startup_timeout_ms: 1_000 } },
+    }));
+    try {
+      const result = await runFx(["mcp", "show", "fixture"], {
+        cwd: root.workspace,
+        env: {
+          HOME: root.home,
+          AI_GATEWAY_API_KEY: undefined,
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_AUTO_UPGRADE: "0",
+          SSL_CERT_FILE: makeFile(root.root),
+        },
+        timeoutMs: 20_000,
+      });
+      expect(result.code).toBe(1);
+      expect(result.stdout).toContain("error      SSL_CERT_FILE is set but could not be read or has no certificate");
+      expect(connections).toBe(0);
+    } finally {
+      listener.close();
+    }
   }, 25_000);
 
   test("top-level mcp add persists HTTP and a later ask calls it", async () => {
