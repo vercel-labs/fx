@@ -176,7 +176,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&run_session_manager_tests.step);
     test_step.dependOn(&run_session_manager_hook_tests.step);
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = fuzz_seed })).step);
+    const fuzz_seed_tests = b.addTest(.{ .root_module = fuzz_seed });
+    test_step.dependOn(&b.addRunArtifact(fuzz_seed_tests).step);
 
     const fuzz_step = b.step(
         "fuzz",
@@ -248,6 +249,22 @@ pub fn build(b: *std.Build) void {
         "Build the flight recorder test lab executable",
     );
     flight_recorder_lab_step.dependOn(&install_flight_recorder_lab.step);
+    const flight_recorder_lab_tests = b.addTest(.{
+        .root_module = flight_recorder_lab.root_module,
+    });
+    const run_flight_recorder_lab_tests = b.addRunArtifact(flight_recorder_lab_tests);
+    test_step.dependOn(&run_flight_recorder_lab_tests.step);
+
+    const check_tests_reached = b.addSystemCommand(&.{ "python3", "-m", "scripts.check_reached_tests" });
+    check_tests_reached.addArg("--binary");
+    check_tests_reached.addArtifactArg2(exe_tests, .{ .prefix = "src=" });
+    check_tests_reached.addArg("--binary");
+    check_tests_reached.addArtifactArg2(session_manager_hook_tests, .{ .prefix = "src/core/session_manager=" });
+    check_tests_reached.addArg("--binary");
+    check_tests_reached.addArtifactArg2(fuzz_seed_tests, .{ .prefix = "src=" });
+    check_tests_reached.addArg("--binary");
+    check_tests_reached.addArtifactArg2(flight_recorder_lab_tests, .{ .prefix = "src/core/flight_recorder=" });
+    b.step("check-tests-reached", "Verify every Zig test under src/ is reached by a test binary").dependOn(&check_tests_reached.step);
 
     const run_bench = b.addRunArtifact(file_index_bench);
     run_bench.step.dependOn(&install_bench.step);
