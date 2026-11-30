@@ -3601,6 +3601,9 @@ const ProcessObserver = struct {
             return;
         }
         if (self.waiter.isReady()) {
+            if (process_group_id) |pid| {
+                terminateRemainingProcessGroup(pid);
+            }
             self.waiter.awaitDiscard();
             return;
         }
@@ -7529,6 +7532,105 @@ test "collectSpawnedProcess aborts process group before reporting exit on drain 
     try std.testing.expectEqual(@as(usize, 1), normal.exited_count);
     try std.testing.expect(normal.started_before_exit);
     try std.testing.expect(!normal.exited_while_alive);
+
+    // Error unwind from on_accepted_output_chunk still aborts the group before
+    // reporting process exit.
+    const FailingAcceptedChunk = struct {
+        fn onChunk(_: *anyopaque, _: ?types.ToolLifecycleId, _: CommandOutputStream, _: []const u8) !void {
+            return error.TestInjectedFailure;
+        }
+    };
+    var unwind: Recorder = .{};
+    const unwind_cfg = Config{
+        .max_command_output_bytes = 1024,
+        .accepted_output_chunk_ctx = @ptrCast(&unwind),
+        .on_accepted_output_chunk = FailingAcceptedChunk.onChunk,
+        .process_observer_ctx = @ptrCast(&unwind),
+        .on_process_started = Recorder.onStarted,
+        .on_process_exited = Recorder.onExited,
+    };
+    var unwind_child = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "printf hello; exec sleep 30" },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .pgid = 0,
+    });
+    const unwind_pgid = unwind_child.id;
+    defer cleanupChild(&unwind_child);
+
+    var unwind_output = OutputCollector.init(alloc, unwind_cfg);
+    defer unwind_output.deinit();
+    try std.testing.expectError(
+        error.TestInjectedFailure,
+        collectSpawnedProcess(
+            alloc,
+            &unwind_child,
+            &unwind_output,
+            unwind_cfg,
+            null,
+            unwind_pgid,
+            .process_group,
+        ),
+    );
+    try std.testing.expectEqual(@as(usize, 1), unwind.started_count);
+    try std.testing.expectEqual(@as(usize, 1), unwind.exited_count);
+    try std.testing.expectEqual(true, unwind.started_before_exit);
+    try std.testing.expectEqual(false, unwind.exited_while_alive);
+}
+
+test "ProcessObserver.abort terminates remaining process group even when waiter is already ready" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "sleep 30 >/dev/null 2>&1 & echo $!; exit 0" },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .pgid = 0,
+    });
+    const pgid = child.id.?;
+    defer cleanupChild(&child);
+    errdefer _ = std.posix.kill(-pgid, std.posix.SIG.KILL) catch {};
+
+    var observer = try ProcessObserver.init(&child);
+    defer observer.deinit();
+    try observer.start();
+
+    const raw_pid = try io_mod.readFileToEnd(alloc, &observer.stdout, 64);
+    defer alloc.free(raw_pid);
+    const trimmed_pid = std.mem.trim(u8, raw_pid, " \t\r\n");
+    const bg_pid = try std.fmt.parseInt(std.posix.pid_t, trimmed_pid, 10);
+    defer _ = std.posix.kill(bg_pid, std.posix.SIG.KILL) catch {};
+
+    try observer.waiter.done.waitTimeout(io, .{ .duration = .{
+        .raw = .fromNanoseconds(5 * std.time.ns_per_s),
+        .clock = .awake,
+    } });
+    try std.testing.expectEqual(true, observer.waiter.isReady());
+    try std.testing.expectEqual(true, remainingProcessGroupAlive(pgid));
+
+    observer.abort(pgid);
+
+    var gone = false;
+    var attempt: usize = 0;
+    while (attempt < 200) : (attempt += 1) {
+        const bg_alive = blk: {
+            std.posix.kill(bg_pid, @fromBackingInt(@intCast(0))) catch |err| switch (err) {
+                error.ProcessNotFound => break :blk false,
+                else => break :blk true,
+            };
+            break :blk true;
+        };
+        if (!bg_alive and !remainingProcessGroupAlive(pgid)) {
+            gone = true;
+            break;
+        }
+        io_mod.sleep(10 * std.time.ns_per_ms);
+    }
+    try std.testing.expectEqual(true, gone);
 }
 
 test "refreshForegroundTargetTree prunes exited short-lived children while keeping root" {
