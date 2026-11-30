@@ -183,12 +183,12 @@ fn dropped_items_bytes(arena: Allocator, without: WithoutCopies) !usize {
 
 /// Whether `item` is a plain text item whose text is the same JSON as
 /// `structured`, which has `structured_marks`. Its parse is freed before this returns.
-fn is_structured_text_copy(alloc: Allocator, item: std.json.Value, structured: std.json.Value, structured_marks: usize) !bool {
+fn is_structured_text_copy(alloc: Allocator, item: std.json.Value, structured: std.json.Value, structured_marks: StructureMarks) !bool {
     const text = plain_text(item) orelse return false;
     // A parse costs many times the text, so only a text that can be the copy is
     // parsed: one with the structure marks of `structured`, and no deeper than
     // the result `server_json_depth.require` let `structured` through in.
-    if (text_structure_marks(text) != structured_marks) return false;
+    if (!std.meta.eql(text_structure_marks(text), structured_marks)) return false;
     if (json_depth.exceedsDepth(text, server_json_depth.max_server_json_depth)) return false;
     var parse_arena = std.heap.ArenaAllocator.init(alloc);
     defer mem_utils.deinit_arena(parse_arena);
@@ -210,10 +210,20 @@ fn plain_text(item: std.json.Value) ?[]const u8 {
     return if (text == .string) text.string else null;
 }
 
-/// How many `{`, `[`, `,` and `:` `text` has outside its strings. Every text of
-/// one JSON value has the same count, whatever its spacing, key order, or escapes.
-fn text_structure_marks(text: []const u8) usize {
-    var marks: usize = 0;
+/// How many `{`, `[`, `,` and `:` a JSON text has outside its strings. Every
+/// text of one JSON value has the same counts, whatever its spacing, key order,
+/// or escapes. Each kind is counted apart because a parse costs more for some
+/// than for others: one sum lets a text trade the commas of a flat array for
+/// as many nested arrays, which cost several times as much.
+const StructureMarks = struct {
+    objects: usize = 0,
+    arrays: usize = 0,
+    commas: usize = 0,
+    colons: usize = 0,
+};
+
+fn text_structure_marks(text: []const u8) StructureMarks {
+    var marks: StructureMarks = .{};
     var quoted = false;
     var escaped = false;
     for (text) |byte| {
@@ -225,30 +235,41 @@ fn text_structure_marks(text: []const u8) usize {
             } else if (byte == '"') quoted = false;
         } else switch (byte) {
             '"' => quoted = true,
-            '{', '[', ',', ':' => marks += 1,
+            '{' => marks.objects += 1,
+            '[' => marks.arrays += 1,
+            ',' => marks.commas += 1,
+            ':' => marks.colons += 1,
             else => {},
         }
     }
     return marks;
 }
 
-/// `text_structure_marks` of any text of `value`: one for each array and object,
-/// a colon for each entry, and a comma between items and between entries.
-/// It recurses as deep as `value`, which `server_json_depth.require` bounds.
-fn value_structure_marks(value: std.json.Value) usize {
+/// `text_structure_marks` of any text of `value`.
+fn value_structure_marks(value: std.json.Value) StructureMarks {
+    var marks: StructureMarks = .{};
+    add_value_structure_marks(&marks, value);
+    return marks;
+}
+
+/// One mark for each array and object, a colon for each entry, and a comma
+/// between items and between entries. It recurses as deep as `value`, which
+/// `server_json_depth.require` bounds.
+fn add_value_structure_marks(marks: *StructureMarks, value: std.json.Value) void {
     switch (value) {
         .array => |array| {
-            var marks = 1 + (array.items.len -| 1);
-            for (array.items) |item| marks += value_structure_marks(item);
-            return marks;
+            marks.arrays += 1;
+            marks.commas += array.items.len -| 1;
+            for (array.items) |item| add_value_structure_marks(marks, item);
         },
         .object => |object| {
-            var marks = 1 + object.count() + (object.count() -| 1);
+            marks.objects += 1;
+            marks.colons += object.count();
+            marks.commas += object.count() -| 1;
             var it = object.iterator();
-            while (it.next()) |entry| marks += value_structure_marks(entry.value_ptr.*);
-            return marks;
+            while (it.next()) |entry| add_value_structure_marks(marks, entry.value_ptr.*);
         },
-        else => return 0,
+        else => {},
     }
 }
 
@@ -463,7 +484,10 @@ fn writeZodRejections(arena: Allocator, writer: *std.Io.Writer, message: []const
     const open = std.mem.findScalar(u8, message, '[') orelse return false;
     const close = std.mem.findScalarLast(u8, message, ']') orelse return false;
     if (close <= open) return false;
-    const issues = std.json.parseFromSliceLeaky(std.json.Value, arena, message[open .. close + 1], .{}) catch |err| switch (err) {
+    const issues_json = message[open .. close + 1];
+    // The list is text in the message, which `server_json_depth.require` never saw, and a deep parse costs many times its bytes.
+    if (json_depth.exceedsDepth(issues_json, server_json_depth.max_server_json_depth)) return false;
+    const issues = std.json.parseFromSliceLeaky(std.json.Value, arena, issues_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
     };
@@ -1169,6 +1193,100 @@ test "the model's view holds one parsed text item at a time" {
     try expect_peak_at_most("four items beyond a command's view", try model_view_extra_bytes(four), try model_view_extra_bytes(one) + kept_items_bytes);
 }
 
+/// A response with `text` as its one text item, beside `structured_json` as its structured content.
+fn text_beside_structured_response(alloc: Allocator, text: []const u8, structured_json: []const u8) ![]u8 {
+    return alloc.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":{f}}}],\"structuredContent\":{s}}}}}",
+        .{ std.json.fmt(text, .{}), structured_json },
+    );
+}
+
+/// An array of chains of single-item arrays, each at most `chain_levels` deep, with
+/// `marks` structure marks in all: its own `[`, a comma between chains, and a `[`
+/// for each level of a chain. A chain of no levels is `0`.
+fn nested_arrays_json(alloc: Allocator, marks: usize, chain_levels: usize) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    const writer = &out.writer;
+    try writer.writeByte('[');
+    var remaining = marks - 1;
+    var levels = @min(chain_levels, remaining);
+    while (true) {
+        try writer.splatByteAll('[', levels);
+        if (levels == 0) try writer.writeByte('0');
+        try writer.splatByteAll(']', levels);
+        remaining -= levels;
+        if (remaining == 0) break;
+        try writer.writeByte(',');
+        remaining -= 1;
+        levels = @min(chain_levels, remaining);
+    }
+    try writer.writeByte(']');
+    return out.toOwnedSlice();
+}
+
+/// An array of `items` zeros: as many structure marks as items.
+fn flat_array_json(alloc: Allocator, items: usize) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    const writer = &out.writer;
+    try writer.writeAll("[0");
+    for (1..items) |_| try writer.writeAll(",0");
+    try writer.writeByte(']');
+    return out.toOwnedSlice();
+}
+
+/// An array of `objects` objects `{"":0}`: three structure marks for each object.
+fn objects_array_json(alloc: Allocator, objects: usize) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    const writer = &out.writer;
+    try writer.writeAll("[{\"\":0}");
+    for (1..objects) |_| try writer.writeAll(",{\"\":0}");
+    try writer.writeByte(']');
+    return out.toOwnedSlice();
+}
+
+fn expect_text_kept_at_a_command_views_cost(text: []const u8, structured_json: []const u8) !void {
+    const alloc = std.testing.allocator;
+    const response = try text_beside_structured_response(alloc, text, structured_json);
+    defer alloc.free(response);
+    try expect_kept_at_a_command_views_cost(response);
+}
+
+/// About a million structure marks, as the shapes below trade them.
+const traded_marks = 1_000_000;
+
+test "a text of nested arrays with as many structure marks as a flat structured array costs the model's view no more memory than a command's" {
+    const alloc = std.testing.allocator;
+    // With the outer array, the text is as deep as a server may send.
+    const text = try nested_arrays_json(alloc, traded_marks, server_json_depth.max_server_json_depth - 1);
+    defer alloc.free(text);
+    const structured = try flat_array_json(alloc, traded_marks);
+    defer alloc.free(structured);
+    try expect_text_kept_at_a_command_views_cost(text, structured);
+}
+
+test "a flat text with as many structure marks as structured nested arrays costs the model's view no more memory than a command's" {
+    const alloc = std.testing.allocator;
+    const text = try flat_array_json(alloc, traded_marks);
+    defer alloc.free(text);
+    // `result` is one level, so the structured content may be one level less deep than the text.
+    const structured = try nested_arrays_json(alloc, traded_marks, server_json_depth.max_server_json_depth - 2);
+    defer alloc.free(structured);
+    try expect_text_kept_at_a_command_views_cost(text, structured);
+}
+
+test "a text of objects with as many structure marks as a flat structured array costs the model's view no more memory than a command's" {
+    const alloc = std.testing.allocator;
+    const objects = traded_marks / 3;
+    const text = try objects_array_json(alloc, objects);
+    defer alloc.free(text);
+    const structured = try flat_array_json(alloc, 3 * objects);
+    defer alloc.free(structured);
+    try expect_text_kept_at_a_command_views_cost(text, structured);
+}
+
 test "tool result retains protocol error diagnostics" {
     const alloc = std.testing.allocator;
     var result = try extract_legacy(alloc,
@@ -1348,6 +1466,59 @@ test "a -32602 fx can't read says the server refused the parameters" {
     try expectCause(protocol_error_words ++ "-32602: Invalid arguments: [{\"code\":\"custom\",\"path\":[\"x\"]}]", general);
     // The trace keeps the start of a long result, which can cut a line short.
     try expectCause(protocol_error_words ++ "-32602: validating /properties/limit: type: \"40\" has ty", general);
+}
+
+/// `levels` nested empty arrays.
+fn nested_brackets(arena: Allocator, levels: usize) ![]u8 {
+    const text = try arena.alloc(u8, 2 * levels);
+    @memset(text[0..levels], '[');
+    @memset(text[levels..], ']');
+    return text;
+}
+
+test "a zod list as deep as a server may send names its fields, and one level deeper is not read" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const named = "arguments rejected: limit is a string, the schema wants a number";
+    const general = "the server rejected the call's parameters (-32602)";
+    for ([_]struct { usize, []const u8 }{
+        .{ server_json_depth.max_server_json_depth, named },
+        .{ server_json_depth.max_server_json_depth + 1, general },
+    }) |case| {
+        const depth, const expected = case;
+        // The list and its issue are two of the levels.
+        const extra = try nested_brackets(arena, depth - 2);
+        const text = try arena.print(
+            invalid_params_prefix ++ "Invalid arguments: [{{\"expected\":\"number\",\"received\":\"string\",\"path\":[\"limit\"],\"extra\":{s}}}]",
+            .{extra},
+        );
+        try std.testing.expectEqualStrings(expected, (try invalidParamsCause(arena, text)).?);
+    }
+}
+
+/// The most bytes `invalidParamsCause` holds at once for `text`, whose cause must be `expected`.
+fn invalid_params_cause_peak_bytes(text: []const u8, expected: []const u8) !usize {
+    var live: testing_allocator.LiveBytes = .{ .child = testing_allocator.no_resize };
+    var arena_state: std.heap.ArenaAllocator = .init(live.allocator());
+    defer arena_state.deinit();
+    const cause = try invalidParamsCause(arena_state.allocator(), text) orelse return error.TestExpectedCause;
+    try std.testing.expectEqualStrings(expected, cause);
+    return live.peak;
+}
+
+test "a zod list nested past a server's depth limit costs the cause less memory than the list's own bytes" {
+    const alloc = std.testing.allocator;
+    // About as long as a tool's description may be; parsed, each level takes many times its two bytes.
+    const levels = 30_000;
+    const deep = try alloc.alloc(u8, invalid_params_prefix.len + 2 * levels);
+    defer alloc.free(deep);
+    @memcpy(deep[0..invalid_params_prefix.len], invalid_params_prefix);
+    @memset(deep[invalid_params_prefix.len..][0..levels], '[');
+    @memset(deep[invalid_params_prefix.len + levels ..], ']');
+
+    const general = "the server rejected the call's parameters (-32602)";
+    try expect_peak_at_most("the cause of a deep zod list", try invalid_params_cause_peak_bytes(deep, general), 2 * levels);
 }
 
 test "only a -32602 gets a cause, so other failures keep their text" {
@@ -1695,5 +1866,116 @@ test "an invalid-params cause keeps its laws on fuzzed messages" {
             "Invalid arguments: [{\"expected\":\"number\",\"received\":\"string\",\"path\":[\"limit\",0]}]",
             "Invalid arguments: [{\"expected\":\"\\u001b\",\"path\":[{\"x\":1}]}] ]",
         }) ++ @import("fuzz_corpus").mcp_invalid_params_cause.*),
+    });
+}
+
+/// The fuzz target's smallest cap: room for the envelope and marker of a cut result.
+const fuzz_min_cap_bytes = 1024;
+/// A cap no fuzzed response reaches, for the whole envelope of a result.
+const fuzz_whole_cap_bytes = 1024 * 1024;
+
+const FuzzWhitespace = @FieldType(std.json.Stringify.Options, "whitespace");
+const fuzz_whitespaces = [_]FuzzWhitespace{ .minified, .indent_1, .indent_2, .indent_tab };
+
+/// The first slice is a text. The second picks the cap, from its first two
+/// bytes, and from its third whether the text item carries annotations and how
+/// the value of the text is written out again.
+fn fuzzModelView(_: void, smith: *std.testing.Smith) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var raw: [2048]u8 = undefined;
+    const text = raw[0..smith.slice(&raw)];
+    var picks: [3]u8 = @splat(0);
+    _ = smith.slice(&picks);
+    const cap_bytes = fuzz_min_cap_bytes + @as(usize, std.mem.readInt(u16, picks[0..2], .little));
+    const annotated = picks[2] & 1 != 0;
+    const whitespace = fuzz_whitespaces[(picks[2] >> 1) % fuzz_whitespaces.len];
+
+    // The text as a whole response: the model's view returns, within its cap.
+    const whole = try fuzz_extract(arena, text, .model, cap_bytes);
+    try std.testing.expect(whole.len <= cap_bytes);
+
+    const value = try fuzz_structured_value(arena, text);
+    if (value) |structured| try expect_equal_values_have_equal_marks(arena, text, structured, whitespace);
+    try expect_model_view_drops_only_copies(arena, text, value, annotated, cap_bytes);
+}
+
+/// The value of `text` when it could be structured content: JSON, parsed as a
+/// text copy is, and shallow enough to fit in a result.
+fn fuzz_structured_value(arena: Allocator, text: []const u8) !?std.json.Value {
+    if (json_depth.exceedsDepth(text, server_json_depth.max_server_json_depth - 1)) return null;
+    return std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{ .parse_numbers = false }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
+}
+
+/// Every text of one value has its structure marks: `text`, and the value written out again.
+fn expect_equal_values_have_equal_marks(arena: Allocator, text: []const u8, value: std.json.Value, whitespace: FuzzWhitespace) !void {
+    const marks = value_structure_marks(value);
+    try std.testing.expectEqual(marks, text_structure_marks(text));
+    const written = try std.json.Stringify.valueAlloc(arena, value, .{ .whitespace = whitespace });
+    try std.testing.expectEqual(marks, text_structure_marks(written));
+}
+
+/// `text` as a text item beside structured content: its own value when it has
+/// one, so a plain item is a copy, and `{"a":1}` otherwise. A copy goes exactly
+/// when what is left fits the cap; any other item stays as a command's view has it.
+fn expect_model_view_drops_only_copies(arena: Allocator, text: []const u8, value: ?std.json.Value, annotated: bool, cap_bytes: usize) !void {
+    const structured_json = if (value) |structured| try std.json.Stringify.valueAlloc(arena, structured, .{}) else "{\"a\":1}";
+    const annotations = if (annotated) ",\"annotations\":{\"priority\":1}" else "";
+    const response = try arena.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":{f}{s}}}],\"structuredContent\":{s}}}}}",
+        .{ std.json.fmt(text, .{}), annotations, structured_json },
+    );
+    const model = try fuzz_extract(arena, response, .model, cap_bytes);
+    try std.testing.expect(model.len <= cap_bytes);
+    const as_sent = try fuzz_extract(arena, response, .as_sent, cap_bytes);
+    const is_copy = value != null and value.? != .null and !annotated;
+    if (!is_copy) return std.testing.expectEqualStrings(as_sent, model);
+
+    const without_text = try arena.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"content\":[],\"structuredContent\":{s}}}}}",
+        .{structured_json},
+    );
+    const whole_without_text = try fuzz_extract(arena, without_text, .as_sent, fuzz_whole_cap_bytes);
+    try std.testing.expectEqualStrings(if (whole_without_text.len <= cap_bytes) whole_without_text else as_sent, model);
+}
+
+/// `extract`'s envelope for `response`, copied into `arena`. The testing
+/// allocator checks that `extract` frees everything else it held.
+fn fuzz_extract(arena: Allocator, response: []const u8, view: tool_mcp_runtime.ResultView, cap_bytes: usize) ![]const u8 {
+    const alloc = std.testing.allocator;
+    var result = try extract(alloc, .{
+        .server_name = "server",
+        .tool_name = "mcp__server__tool",
+        .response = response,
+        .max_tool_result_bytes = cap_bytes,
+        .protocol = .legacy,
+        .view = view,
+    });
+    defer result.deinit(alloc);
+    return arena.dupe(u8, result.model_output);
+}
+
+test "the model's view of a tool result stays within its cap and drops only text copies, and equal values have equal structure marks, on fuzzed text" {
+    try std.testing.fuzz({}, fuzzModelView, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "{\"a\":1}",
+            "null",
+            "1.0",
+            "\" [{,:\\\" \"",
+            "{\"a\":1,\"a\":2}",
+            "[[0],[0],[0]]",
+            "[[],[],[]]",
+            "[{\"\":0},{\"\":0}]",
+            "{ \"b\" : [ 1 , { } ] ,\n \"a\" : \"say \\\"hi, [x]: {y} \\\\\" , \"\\u0063\": [] }",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"a\\\":1}\"}],\"structuredContent\":{\"a\":1}}}",
+            text_utils.repeat("[", 127) ++ text_utils.repeat("]", 127),
+            text_utils.repeat("[", 128) ++ text_utils.repeat("]", 128),
+            text_utils.repeat("{\"a\":", 126) ++ "{}" ++ text_utils.repeat("}", 126),
+        }) ++ @import("fuzz_corpus").mcp_model_view.*),
     });
 }
