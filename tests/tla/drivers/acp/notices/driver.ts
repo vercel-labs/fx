@@ -413,10 +413,15 @@ async function main() {
   const label = argValue("--label") ?? "run";
   const stress = Number(argValue("--stress") ?? "0");
   const only = argValue("--only");
+  const plans = [...PLANS, ...(stress > 0 ? [stressPlan(stress)] : [])].filter((plan) => !only || new RegExp(only).test(plan.name));
+  // With no plan, only the controls would run, and the run would pass.
+  if (plans.length === 0) {
+    console.error(`--only ${only} matches no plan. Plans: ${PLANS.map((plan) => plan.name).join(", ")}`);
+    process.exit(2);
+  }
   const report = outDir(`acp-notices-${label}`);
   writeJson(join(report, "manifest.json"), { binary, binary_sha256: sha256File(binary), toolchain: tlcToolchain(), bun: Bun.version, stress, argv: process.argv.slice(1) });
 
-  const plans = [...PLANS, ...(stress > 0 ? [stressPlan(stress)] : [])].filter((plan) => !only || new RegExp(only).test(plan.name));
   const results: object[] = [];
   let failed = false;
   for (const plan of plans) {

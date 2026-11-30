@@ -5854,6 +5854,7 @@ test "a failed ACP send of turn text, a diff, or a system notice is traced on th
     state.client_notices = true;
     try pushText(@ptrCast(&ctx), .{ .operational = "Asking it to continue." });
     try pushSystemNotice(@ptrCast(&ctx), "warning");
+    // pushDiffBlock owns the payload and frees it with c_allocator.
     try pushDiffBlock(@ptrCast(&ctx), .{ .preview = try std.heap.c_allocator.dupe(u8, "+ added line") });
     debug_trace.shutdown();
 
