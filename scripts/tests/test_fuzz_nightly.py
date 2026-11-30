@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import pathlib
 import tempfile
 import unittest
+from unittest import mock
 
 from scripts import fuzz_nightly
 from scripts.fuzz_nightly import (
+    DEFAULT_CHECK_ITERATIONS,
+    FuzzNightlyError,
     INPUT_HEADER,
     Outcome,
     Target,
@@ -14,8 +19,10 @@ from scripts.fuzz_nightly import (
     classify,
     confirm_reproducer,
     fuzz_target,
+    has_nonzero_coverage,
     issue_body,
     load_targets,
+    main,
     matrix_names,
     recover_inputs,
     report,
@@ -357,6 +364,81 @@ class DebugFuzzCheckTests(unittest.TestCase):
             )
 
             self.assertEqual("zero-coverage", status)
+
+    def test_rejects_non_positive_iterations(self) -> None:
+        for bad in (0, -1, -5):
+            with self.assertRaisesRegex(FuzzNightlyError, "iterations must be positive"):
+                check_debug_fuzz(TARGET, fuzz_nightly.REPO_ROOT, iterations=bad)
+
+    def test_has_nonzero_coverage_handles_single_zero_drop_and_suffixed_lines(self) -> None:
+        self.assertTrue(has_nonzero_coverage("Coverage: 904/25057 (3.61%)\n"))
+        self.assertFalse(has_nonzero_coverage("Coverage: 0/0 (0.00%)\n"))
+        self.assertFalse(has_nonzero_coverage("Coverage: 1/0 (0.00%)\n"))
+        self.assertFalse(has_nonzero_coverage("Coverage: 904/25057 -> 0/25057 (0.00%)\n"))
+        self.assertFalse(has_nonzero_coverage("Coverage: 944/25158foo\n"))
+
+    def test_main_check_returns_cli_exit_codes_and_forwards_output(self) -> None:
+        url_target = fuzz_nightly.find_target(load_targets(), "url_policy")
+        seen_commands: list[list[str]] = []
+
+        def ok_runner(command, cwd, timeout):
+            seen_commands.append(list(command))
+            return Outcome(
+                f'Fuzz test: "{url_target.test}"\nCoverage: 0/25158 -> 944/25158 (3.75%)',
+                0,
+            )
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(fuzz_nightly, "run_process", side_effect=ok_runner),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            rc_ok = main(["check", "--target", "url_policy"])
+
+        self.assertEqual(0, rc_ok)
+        self.assertEqual(
+            [[
+                "zig",
+                "build",
+                "fuzz",
+                "-Dfuzz-target=url_policy",
+                f"--fuzz={DEFAULT_CHECK_ITERATIONS}",
+            ]],
+            seen_commands,
+        )
+        self.assertTrue(stdout.getvalue().endswith("Coverage: 0/25158 -> 944/25158 (3.75%)\n"))
+        self.assertEqual("", stderr.getvalue())
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(
+                fuzz_nightly,
+                "run_process",
+                return_value=Outcome("Build Summary: 1/1\n", 0),
+            ),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            rc_fail = main(["check", "--target", "url_policy", "--iterations", "10"])
+
+        self.assertEqual(1, rc_fail)
+        self.assertEqual("Build Summary: 1/1\n", stdout.getvalue())
+        self.assertIn("error: Debug fuzz check failed (missing-test) for url_policy", stderr.getvalue())
+
+        for bad_argv in (
+            ["check", "--target", "url_policy", "--iterations", "0"],
+            ["check", "--target", "no_such_target"],
+        ):
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                rc_usage = main(bad_argv)
+            self.assertEqual(2, rc_usage)
+            self.assertEqual("", stdout.getvalue())
+            self.assertIn("error:", stderr.getvalue())
 
 
 if __name__ == "__main__":
