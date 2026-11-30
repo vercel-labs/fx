@@ -24,6 +24,19 @@ def fake_src(root: pathlib.Path, files: dict[str, int]) -> pathlib.Path:
     return src
 
 
+def unit_cache_keys(workflow: str) -> list[str]:
+    """Every literal ci-unit-* Zig cache key in `workflow`, quoted or not, with
+    or without a trailing comment; keys built from an expression are left out."""
+    keys = []
+    for value in re.findall(r"(?m)^\s+cache-key:[ \t]*(.+?)[ \t]*$", workflow):
+        value = re.sub(r"[ \t]+#.*$", "", value).strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        if value.startswith("ci-unit-") and "${{" not in value:
+            keys.append(value)
+    return keys
+
+
 def selecting_shards(filters_by_shard: list[list[str]], namespace: str) -> list[int]:
     name = shards.test_name_prefix(namespace) + "a description"
     return [i for i, filters in enumerate(filters_by_shard) if any(f in name for f in filters)]
@@ -158,6 +171,9 @@ class UnitTestShardTests(unittest.TestCase):
                 'const inner = @import("core/two/inner.zig");\n',
                 'const inner = @import ("core/two/inner.zig");\n',
                 'const inner = @import\n    ("core/two/inner.zig");\n',
+                # zig fmt keeps a line comment between @import and its bracket.
+                'pub const inner = @import // comment\n    ("core/two/inner.zig");\n',
+                'pub fn helper() void {}\n',
             ):
                 with self.subTest(extra):
                     path.write_text(listed + extra, encoding="utf-8")
@@ -206,6 +222,52 @@ class UnitTestShardTests(unittest.TestCase):
             text=True,
         )
         self.assertEqual(0, check.returncode, check.stderr)
+
+    def test_every_unit_cache_key_names_a_shard_main_saves(self) -> None:
+        # On main, setup-zig restores only its exact key, and main saves only
+        # the shard keys, so a bare ci-unit-ReleaseSafe key always misses there.
+        ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        count = int(re.search(r"UNIT_SHARD_COUNT: (\d+)", ci).group(1))
+        saved = {f"ci-unit-ReleaseSafe-{i}" for i in range(count)}
+        for workflow in sorted((REPO_ROOT / ".github" / "workflows").glob("*.yml")):
+            for key in unit_cache_keys(workflow.read_text(encoding="utf-8")):
+                with self.subTest(workflow=workflow.name, key=key):
+                    self.assertIn(key, saved)
+        # Quotes or a trailing comment must not hide a key.
+        for written in ('"ci-unit-ReleaseSafe"', "'ci-unit-ReleaseSafe'", "ci-unit-ReleaseSafe  # old"):
+            with self.subTest(written=written):
+                self.assertEqual(["ci-unit-ReleaseSafe"], unit_cache_keys(f"        with:\n          cache-key: {written}\n"))
+        self.assertEqual([], unit_cache_keys("          cache-key: ci-unit-ReleaseSafe-${{ matrix.shard }}\n"))
+        live = ci[ci.index("\n  e2e_acp_live:\n") :]
+        live = live[: live.index("zig build")]
+        self.assertIn("cache-key: ci-build-ReleaseSafe\n", live)
+
+    def test_bad_arguments_are_a_usage_error(self) -> None:
+        for args in (["filters", "0", "0"], ["filters", "abc", "3"], ["filters", "3", "3"], ["filters", "-1", "3"], ["check", "0"], ["check", "x"]):
+            with self.subTest(args):
+                result = subprocess.run(
+                    [sys.executable, "-m", "scripts.unit_test_shards", *args],
+                    cwd=REPO_ROOT,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(2, result.returncode, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertIn("error:", result.stderr)
+                self.assertEqual("", result.stdout)
+
+    def test_the_imports_file_may_not_import_a_file_built_elsewhere(self) -> None:
+        namespace = "core/session_manager/api"
+        self.assertIn(namespace, shards.OUTSIDE_FX_TESTS)
+        with tempfile.TemporaryDirectory() as tmp:
+            src = fake_src(pathlib.Path(tmp), {"core/one/file": 5, namespace: 3})
+            listed = shards.imports_text(shards.test_files(src))
+            self.assertNotIn(namespace, listed)
+            path = src / shards.IMPORTS_FILE
+            path.write_text(listed.replace("}\n", f'    _ = @import("{namespace}.zig");\n}}\n'), encoding="utf-8")
+            found = shards.imports_problems(src)
+            self.assertEqual(1, len(found), found)
+            self.assertIn(f"{namespace}.zig, which has no named tests", found[0])
 
     def test_ci_runs_each_shard_and_the_check(self) -> None:
         ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")

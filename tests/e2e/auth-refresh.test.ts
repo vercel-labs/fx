@@ -11,7 +11,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runFx } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   TITLE_GENERATION_MARKER,
@@ -260,6 +260,7 @@ function startFakeSubscription(
   tokenReply?: string,
 ) {
   const tokenRequests: string[] = [];
+  const userinfoRequests: string[] = [];
   /** Each model request's headers. */
   const modelRequests: string[] = [];
   const server = Bun.serve({
@@ -281,7 +282,10 @@ function startFakeSubscription(
         if (tokenReply) return new Response(tokenReply, { headers: { "content-type": "application/json" } });
         return Response.json({ access_token: refreshedAccessToken, refresh_token: `${provider}-refresh-next`, expires_in: 3600 });
       }
-      if (path === "/userinfo") return Response.json({ sub: SUBSCRIPTION_ACCOUNT });
+      if (path === "/userinfo") {
+        userinfoRequests.push(path);
+        return Response.json({ sub: SUBSCRIPTION_ACCOUNT });
+      }
       const body = await request.text();
       if (body.includes(TITLE_GENERATION_MARKER)) return fakeResponsesTitleDefault();
       modelRequests.push(JSON.stringify([...request.headers.entries()]));
@@ -311,7 +315,7 @@ function startFakeSubscription(
       FX_TEST_GROK_TOKEN_URL: `${base}/token`,
       FX_TEST_GROK_USERINFO_URL: `${base}/userinfo`,
     };
-  return { tokenRequests, modelRequests, env, stop() { server.stop(true); } };
+  return { tokenRequests, userinfoRequests, modelRequests, env, stop() { server.stop(true); } };
 }
 
 // The Codex and Grok subscriptions refresh under a lock of their own, and a
@@ -1640,6 +1644,266 @@ test(
       expect(savedGeneration(world.home, "codex")).toBe(1);
     }, "codex"),
   SHARED_TIMEOUT,
+);
+
+// A listener whose accept queue is full drops new SYNs, so a connect to it
+// stalls before anything is sent. The port is printed once the queue is full.
+async function startStalledListener(): Promise<{ url: string; port: number; stop: () => void }> {
+  const script = [
+    "import socket, sys",
+    "s = socket.socket()",
+    "s.bind(('127.0.0.1', 0))",
+    "s.listen(0)",
+    "filler = socket.create_connection(s.getsockname())",
+    "print(s.getsockname()[1], flush=True)",
+    "sys.stdin.read()",
+  ].join("\n");
+  const proc = Bun.spawn(["python3", "-c", script], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  const { value } = await proc.stdout.getReader().read();
+  const port = Number(new TextDecoder().decode(value).trim());
+  return {
+    url: `http://127.0.0.1:${port}`,
+    port,
+    stop: () => proc.kill("SIGKILL"),
+  };
+}
+
+// Resolves once fx has a connect to `port` in SYN_SENT, read from the kernel table.
+async function waitForSynSent(port: number, timeoutMs: number): Promise<void> {
+  const hexPort = port.toString(16).toUpperCase().padStart(4, "0");
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const rows = readFileSync("/proc/net/tcp", "utf8").split("\n").slice(1);
+    for (const row of rows) {
+      const columns = row.trim().split(/\s+/);
+      if (columns.length > 3 && columns[2].endsWith(`:${hexPort}`) && columns[3] === "02") return;
+    }
+    await Bun.sleep(10);
+  }
+  throw new Error(`fx never started a connect to port ${port}`);
+}
+
+test.skipIf(!existsSync("/proc/net/tcp"))(
+  "Ctrl-C ends an ask whose login refresh is stalled before its send, and leaves the login as it was",
+  async () => {
+    const home = mkdtempSync(join(tmpdir(), "fx-auth-refresh-stalled-connect-e2e-"));
+    const issuer = await startStalledListener();
+    try {
+      writeFxLogin(home, issuer.url);
+      const authFile = join(home, ".fx", "auth.json");
+      const before = readFileSync(authFile);
+      const proc = Bun.spawn([FX_BIN, "ask", "--json", "--no-save", "hello"], {
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+        env: fxChildEnv({
+          HOME: home,
+          FX_SOUND: "0",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_TEST_SKIP_ONBOARDING: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_TEST_OAUTH_ISSUER_URL: issuer.url,
+          NO_COLOR: "1",
+        }),
+      });
+      try {
+        await waitForSynSent(issuer.port, 10_000);
+        const interruptedAt = Date.now();
+        proc.kill("SIGINT");
+        const exitCode = await proc.exited;
+        const elapsedMs = Date.now() - interruptedAt;
+        expect(exitCode).toBe(130);
+        expect(elapsedMs).toBeLessThan(2_000);
+        expect(readFileSync(authFile).equals(before)).toBe(true);
+      } finally {
+        if (proc.exitCode === null) proc.kill("SIGKILL");
+      }
+    } finally {
+      issuer.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT,
+);
+
+/** `fx ask` with no terminal, ready for a Ctrl-C (SIGINT). */
+function spawnInterruptibleAsk(home: string, env: Record<string, string>) {
+  return Bun.spawn([FX_BIN, "ask", "--json", "--no-save", "hello"], {
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+    env: fxChildEnv({
+      HOME: home,
+      FX_SOUND: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TEST_SKIP_ONBOARDING: "1",
+      FX_AUTO_UPGRADE: "0",
+      NO_COLOR: "1",
+      ...env,
+    }),
+  });
+}
+
+/** Resolves `hold` once the test calls the returned `release`. */
+function heldUntil(): { hold: Promise<void>; release: () => void } {
+  let release = () => {};
+  const hold = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { hold, release };
+}
+
+// A warm-up connect to a stalled gateway holds fx's exit for 500 ms and then
+// leaves the connect behind (`pool_deinit result=abandoned_warm_flight`).
+const WARM_UP_EXIT_WAIT_MS = 500;
+
+test.skipIf(!existsSync("/proc/net/tcp"))(
+  "Ctrl-C during an fx login refresh whose token request is stalled before its send ends the ask before the gateway warm-up",
+  async () => {
+    const home = mkdtempSync(join(tmpdir(), "fx-auth-refresh-stalled-token-e2e-"));
+    const tokenEndpoint = await startStalledListener();
+    const gateway = await startStalledListener();
+    const issuer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        const issuerUrl = `http://127.0.0.1:${issuer.port}`;
+        if (new URL(request.url).pathname !== "/.well-known/openid-configuration") {
+          return new Response("not found", { status: 404 });
+        }
+        return Response.json({
+          issuer: issuerUrl,
+          device_authorization_endpoint: `${issuerUrl}/oauth/device`,
+          token_endpoint: `${tokenEndpoint.url}/oauth/token`,
+        });
+      },
+    });
+    const tracePath = join(home, "trace.log");
+    try {
+      const issuerUrl = `http://127.0.0.1:${issuer.port}`;
+      writeFxLogin(home, issuerUrl);
+      const authFile = join(home, ".fx", "auth.json");
+      const before = readFileSync(authFile);
+      const proc = spawnInterruptibleAsk(home, {
+        FX_TEST_OAUTH_ISSUER_URL: issuerUrl,
+        FX_TEST_GATEWAY_CHAT_URL: `${gateway.url}/v1/chat/completions`,
+        FX_TRACE_LOG: tracePath,
+      });
+      try {
+        await waitForSynSent(tokenEndpoint.port, 10_000);
+        const interruptedAt = Date.now();
+        proc.kill("SIGINT");
+        const exitCode = await proc.exited;
+        const elapsedMs = Date.now() - interruptedAt;
+        expect(exitCode).toBe(130);
+        const trace = readFileSync(tracePath, "utf8");
+        expect(trace).toContain("bounded termination cause=cancellation");
+        expect(trace).not.toContain("abandoned_warm_flight");
+        expect(elapsedMs).toBeLessThan(WARM_UP_EXIT_WAIT_MS);
+        expect(readFileSync(authFile).equals(before)).toBe(true);
+      } finally {
+        if (proc.exitCode === null) proc.kill("SIGKILL");
+      }
+    } finally {
+      issuer.stop(true);
+      tokenEndpoint.stop();
+      gateway.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT,
+);
+
+// xAI has retired the old refresh token by the time it answers, so the
+// refresh must still ask userinfo for the account and save the new login.
+test(
+  "Ctrl-C after a Grok refresh starts to send lets it save the rotated login, then ends the ask",
+  async () => {
+    const home = mkdtempSync(join(tmpdir(), "fx-auth-refresh-grok-sent-e2e-"));
+    const tokenSent = heldUntil();
+    const interrupted = heldUntil();
+    const fake = startFakeSubscription("grok", subscriptionAccessToken("grok", "fresh"), async () => {
+      tokenSent.release();
+      await interrupted.hold;
+    });
+    writeExpiredSubscriptionLogin(home, "grok", subscriptionAccessToken("grok", "stale"));
+    // Unused: keeps fx away from the real gateway.
+    const gateway = startFakeGateway([]);
+    try {
+      const proc = spawnInterruptibleAsk(home, {
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        ...fake.env,
+      });
+      try {
+        await tokenSent.hold;
+        proc.kill("SIGINT");
+        interrupted.release();
+        expect(await proc.exited).toBe(130);
+        expect(fake.tokenRequests).toHaveLength(1);
+        expect(fake.userinfoRequests).toHaveLength(1);
+        expect(fake.modelRequests).toEqual([]);
+        const saved = JSON.parse(readFileSync(subscriptionAuthPath(home, "grok"), "utf8"));
+        expect(saved.refresh_token).toBe("grok-refresh-next");
+      } finally {
+        if (proc.exitCode === null) proc.kill("SIGKILL");
+      }
+    } finally {
+      gateway.stop();
+      fake.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT,
+);
+
+test(
+  "Ctrl-C after an fx login refresh starts to send saves the rotated login and ends the ask before the gateway warm-up",
+  async () => {
+    const home = mkdtempSync(join(tmpdir(), "fx-auth-refresh-fx-login-sent-e2e-"));
+    const tokenSent = heldUntil();
+    const interrupted = heldUntil();
+    const oauth = startFakeOAuth([ISSUER_A_ACCESS_TOKEN], "", async () => {
+      tokenSent.release();
+      await interrupted.hold;
+    });
+    const gateway = await startStalledListener();
+    const tracePath = join(home, "trace.log");
+    try {
+      writeFxLogin(home, oauth.issuerUrl);
+      const proc = spawnInterruptibleAsk(home, {
+        FX_TEST_OAUTH_ISSUER_URL: oauth.issuerUrl,
+        FX_TEST_GATEWAY_CHAT_URL: `${gateway.url}/v1/chat/completions`,
+        FX_TRACE_LOG: tracePath,
+      });
+      try {
+        await tokenSent.hold;
+        const interruptedAt = Date.now();
+        proc.kill("SIGINT");
+        interrupted.release();
+        const exitCode = await proc.exited;
+        const elapsedMs = Date.now() - interruptedAt;
+        expect(exitCode).toBe(130);
+        const saved = JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8"));
+        expect(saved.refresh_token).toBe("rotated-refresh-token");
+        const trace = readFileSync(tracePath, "utf8");
+        expect(trace).not.toContain("abandoned_warm_flight");
+        expect(elapsedMs).toBeLessThan(WARM_UP_EXIT_WAIT_MS);
+        const stderr = await new Response(proc.stderr).text();
+        for (const token of ["rotated-refresh-token", ISSUER_A_ACCESS_TOKEN, "seeded-refresh-token"]) {
+          expect(trace).not.toContain(token);
+          expect(stderr).not.toContain(token);
+        }
+      } finally {
+        if (proc.exitCode === null) proc.kill("SIGKILL");
+      }
+    } finally {
+      gateway.stop();
+      oauth.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT,
 );
 
 // The saved expiry is any JSON integer. The smallest i64 used to overflow

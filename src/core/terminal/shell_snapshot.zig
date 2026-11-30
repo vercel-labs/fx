@@ -20,6 +20,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const poll_once = @import("../shared/poll_once.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const shell_resolver = @import("shell_resolver.zig");
 const command_runner = @import("../execution/command_runner.zig");
@@ -956,11 +957,11 @@ fn readPayload(
         const now = io_mod.milliTimestamp();
         if (now >= deadline) return .timed_out;
         const wait_ms: i32 = @intCast(@min(deadline - now, read_poll_ms));
-        const ready = std.posix.poll(&fds, wait_ms) catch |err| {
+        const outcome = poll_once.pollOnce(&fds, wait_ms) catch |err| {
             debug_trace.logf("core", "shell snapshot capture poll failed err={s}", .{@errorName(err)});
             return .incomplete;
         };
-        if (ready == 0) continue;
+        if (outcome != .ready) continue;
         if (fds[1].revents != 0) {
             const drained = std.posix.read(stderr_fd, &chunk) catch 0;
             if (stderr_bytes == 0 and drained > 0) {

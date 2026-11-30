@@ -1493,7 +1493,8 @@ const RecoveredClose = enum { finished, pending };
 /// Ends what a recovered terminal left running, and says whether its close can
 /// finish. A process that cannot be read, such as a root-owned one on macOS,
 /// is never signalled and never taken for gone, so the close stays pending and
-/// the next `list` tries again. It is no error: `list` goes on working.
+/// the next `list` tries again. The same holds when the signal finds the process
+/// unreadable, or reaches none of it. It is no error: `list` goes on working.
 fn finalizeRecoveredClose(
     alloc: Allocator,
     process_provider: process_provider_mod.Provider,
@@ -1510,6 +1511,7 @@ fn finalizeRecoveredClose(
     }
     process_provider.signalProcess(alloc, pid, token) catch |err| switch (err) {
         error.ProcessIdentityMismatch, error.ProcessNotFound => return .finished,
+        error.ProcessIdentityUnavailable => return keepRecoveredClosePending(record.session_id, "process_identity_unavailable"),
         error.ProcessIdentityIndeterminate => return keepRecoveredClosePending(record.session_id, "process_identity_indeterminate"),
         else => return err,
     };
@@ -5640,6 +5642,44 @@ test "a recovered close whose signal cannot confirm the process stays pending" {
     try std.testing.expectEqual(@as(usize, 1), lists[0].signals);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, lists[0].trace, kept_pending_indeterminate));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, lists[0].trace, "recovered close kept pending"));
+}
+
+test "a recovered close whose signal cannot read the process stays pending, and list keeps working" {
+    if (!isSupported()) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var lists: [2]RecoveredCloseList = .{ .{}, .{} };
+    defer for (lists) |list| alloc.free(list.trace);
+    try listRecoveredClose(alloc, &.{ .matched, .missing }, error.ProcessIdentityUnavailable, &lists);
+    for (lists) |list| try expectListed(list);
+
+    try std.testing.expect(lists[0].pending);
+    try std.testing.expectEqual(@as(usize, 1), lists[0].signals);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, lists[0].trace, kept_pending_unavailable));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, lists[0].trace, "recovered close kept pending"));
+
+    // Once the process is gone, the next list finishes the close, and says nothing.
+    try std.testing.expect(!lists[1].pending);
+    try std.testing.expectEqual(@as(usize, 0), lists[1].signals);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, lists[1].trace, "recovered close kept pending"));
+}
+
+test "a recovered close whose signal finds the process gone or another one finishes" {
+    if (!isSupported()) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var lists: [1]RecoveredCloseList = .{.{}};
+    defer for (lists) |list| alloc.free(list.trace);
+    for ([_]process_provider_mod.ProviderError{
+        error.ProcessNotFound,
+        error.ProcessIdentityMismatch,
+    }) |signal_error| {
+        alloc.free(lists[0].trace);
+        lists[0] = .{};
+        try listRecoveredClose(alloc, &.{.matched}, signal_error, &lists);
+        try expectListed(lists[0]);
+        try std.testing.expect(!lists[0].pending);
+        try std.testing.expectEqual(@as(usize, 1), lists[0].signals);
+        try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, lists[0].trace, "recovered close kept pending"));
+    }
 }
 
 test "durable release and exit wait survive resident session removal" {

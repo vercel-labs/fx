@@ -112,7 +112,9 @@
     "Why does it print \"The lockfile is broken again.\" on startup?",
     "Please check the lockfile (it broke again.) Why does it fail?",
     "Why does this fail?\n```\nSyntaxError: unexpected ` at line 1\n```\nPlease check the parser.",
-    "I'm sure the parser is fine. Why does `zig build test` fail at 300μs?"
+    "I'm sure the parser is fine. Why does `zig build test` fail at 300μs?",
+    "Why does it print \"unexpected ` at line 1.\" on startup?",
+    "What's the error in this log?"
   ],
   "other": [
     {
@@ -639,6 +641,60 @@
       "text": "ترجم إلى الكورية: The lockfile is broken again and the build fails when you run it, so please check what changed in the last commit and tell me why it broke.",
       "script": "nonlatin",
       "long": true
+    },
+    {
+      "lang": "id",
+      "text": "The error is \"SyntaxError: unexpected ` at line 1.\" Terjemahkan ke bahasa Korea.",
+      "quoted": true
+    },
+    {
+      "lang": "zh",
+      "text": "The error is \"SyntaxError: unexpected ` at line 1.\" 请把下面的内容翻译成韩语。",
+      "script": "nonlatin"
+    },
+    {
+      "lang": "ru",
+      "text": "The error is (SyntaxError: unexpected ` at line 1.) Переведи на корейский.",
+      "script": "nonlatin"
+    },
+    {
+      "lang": "tr",
+      "text": "The'nin bak. \"The lockfile is broken again.\"",
+      "suffix": "the",
+      "word": false,
+      "bare": false
+    },
+    {
+      "lang": "tr",
+      "text": "What'a yaz.",
+      "suffix": "what",
+      "word": false,
+      "bare": false
+    },
+    {
+      "lang": "id",
+      "text": "Terjemahkan ke bahasa 「Korea.」 The lockfile is broken again.",
+      "quoted": true
+    },
+    {
+      "lang": "id",
+      "text": "Terjemahkan ke bahasa （Korea.） The lockfile is broken again.",
+      "quoted": true
+    },
+    {
+      "lang": "tr",
+      "text": "Bunu And'-a Korece yaz. The lockfile is broken again.",
+      "suffix": "and"
+    },
+    {
+      "lang": "tr",
+      "text": "Bunu And''a Korece yaz. The lockfile is broken again.",
+      "suffix": "and"
+    },
+    {
+      "lang": "tr",
+      "text": "Bunu And's1 Korece yaz. The lockfile is broken again.",
+      "suffix": "and"
     }
   ]
 }

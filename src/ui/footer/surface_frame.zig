@@ -2071,6 +2071,128 @@ test "surface footer places the cursor after the Vercel team query" {
     try std.testing.expect(frame.composed.cursor_visible);
 }
 
+fn expectHiddenCursorOnLastFooterRow(
+    alloc: Allocator,
+    rows: u16,
+    cols: u16,
+    approval: ?ApprovalProjection,
+    ctx: RenderContext,
+) !void {
+    var shell = surfaceTestShell(rows, cols);
+    defer shell.deinit(alloc);
+    var metrics = Metrics{};
+    var force_redraw = false;
+    var frame = try prepareSurfaceFooterFrameWithReservation(
+        alloc,
+        &shell,
+        &metrics,
+        &force_redraw,
+        approval,
+        ctx,
+        .{},
+        FrameInvalidationSet.empty(),
+    );
+    defer frame.deinit(alloc);
+
+    // A short terminal can plan the hint row below the screen; the cursor
+    // waits on the footer's last row that is on screen.
+    const last_footer_row = @min(frame.paint.footer.hint, rows);
+    try std.testing.expect(!frame.composed.cursor_visible);
+    try std.testing.expectEqual(last_footer_row, frame.composed.cursor.row);
+    try std.testing.expectEqual(@as(u16, 1), frame.composed.cursor.col);
+    const target = frame.paint.cursor_target.?;
+    try std.testing.expectEqual(last_footer_row, target.row);
+    try std.testing.expect(!target.visible);
+
+    // The live frame checks a hidden cursor's bounds too, which
+    // `PaintPlan.validate` does not.
+    const vt_emulator = @import("../../core/terminal/engine.zig");
+    var shadow = try vt_emulator.Grid.init(alloc, cols, rows);
+    defer shadow.deinit();
+    var surface = try render_engine.frame_surface.FrameSurface.initFromShadow(alloc, frame.paint, shadow);
+    defer surface.deinit();
+    _ = try footer_viewport.paintFooterIntoSurface(&surface, &frame.composed);
+    try surface.validate();
+}
+
+test "surface footer parks the hidden cursor on the hint row under a prompt" {
+    // Phone terminal apps scroll the view only far enough to keep the cursor
+    // above the on-screen keyboard, so a cursor at a tall prompt's top row
+    // leaves its options under the keyboard.
+    const question_prompt = @import("../../core/agent/question_prompt.zig");
+    const alloc = std.testing.allocator;
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var no_approval = ApprovalPrompt{};
+    defer no_approval.deinit(alloc);
+
+    const description = "First line.\n\nSecond line.\n\nThird line.";
+    const short_options = [_]types.QuestionOption{ .{ .label = "Alpha" }, .{ .label = "Bravo" } };
+    const tall_options = [_]types.QuestionOption{
+        .{ .label = "Alpha", .description = description },
+        .{ .label = "Bravo", .description = description },
+        .{ .label = "Charlie", .description = description },
+        .{ .label = "Delta", .description = description },
+        .{ .label = "Echo", .description = description },
+        .{ .label = "Foxtrot", .description = description },
+    };
+    const tall_question =
+        \\Which way should we go?
+        \\
+        \\- line 01 of a long question
+        \\- line 02 of a long question
+        \\- line 03 of a long question
+        \\- line 04 of a long question
+        \\- line 05 of a long question
+        \\- line 06 of a long question
+        \\- line 07 of a long question
+        \\- line 08 of a long question
+        \\- line 09 of a long question
+        \\- line 10 of a long question
+        \\- line 11 of a long question
+        \\- line 12 of a long question
+        \\- line 13 of a long question
+        \\- line 14 of a long question
+        \\- line 15 of a long question
+        \\- line 16 of a long question
+        \\- line 17 of a long question
+        \\- line 18 of a long question
+        \\- line 19 of a long question
+        \\- line 20 of a long question
+    ;
+    const batches = [_][1]types.QuestionBatchEntry{
+        .{.{ .question = "Which way?", .options = &short_options, .markdown = true }},
+        .{.{ .question = tall_question, .options = &tall_options, .markdown = true }},
+    };
+    // fx refuses to start below 5 rows (`error.TerminalTooSmall`).
+    const sizes = [_][2]u16{ .{ 24, 80 }, .{ 12, 60 }, .{ 40, 120 }, .{ 7, 80 }, .{ 6, 60 }, .{ 5, 40 } };
+
+    for (&batches) |*batch| {
+        var prompt = question_prompt.QuestionPrompt{};
+        defer prompt.deinit(alloc);
+        try prompt.syncFrom(alloc, batch);
+        var ctx = surfaceTestContext(&input);
+        for (sizes) |size| {
+            ctx.question = prompt.projection();
+            try expectHiddenCursorOnLastFooterRow(alloc, size[0], size[1], no_approval.projection(), ctx);
+        }
+        // The type-your-own slot draws its own cursor cell.
+        prompt.moveChoice(-1);
+        ctx.question = prompt.projection();
+        try std.testing.expect(prompt.isFreeformSelected());
+        for (sizes) |size| {
+            try expectHiddenCursorOnLastFooterRow(alloc, size[0], size[1], no_approval.projection(), ctx);
+        }
+    }
+
+    var approval = ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    try std.testing.expect(try approval.syncRequest(alloc, .{ .label = "shell.run echo hidden cursor" }));
+    for (sizes) |size| {
+        try expectHiddenCursorOnLastFooterRow(alloc, size[0], size[1], approval.projection(), surfaceTestContext(&input));
+    }
+}
+
 test "surface footer keeps the Vercel team query and cursor visible at minimum height" {
     const auth_runtime = @import("../../core/auth/auth_runtime.zig");
     const alloc = std.testing.allocator;

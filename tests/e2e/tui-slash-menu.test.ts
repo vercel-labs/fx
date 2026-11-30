@@ -4108,6 +4108,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
             env,
             width: 160,
             height: 40,
+            startupWaitMs: 0,
           });
           await session.waitForComposer(10_000);
           await creditsSeen;

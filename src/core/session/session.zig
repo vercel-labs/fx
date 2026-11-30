@@ -17,6 +17,7 @@ const session_permission_state = @import("../permissions/session_permission_stat
 const image_attachments = @import("../images/image_attachments.zig");
 const compactor = @import("../compactor/compactor.zig");
 const model_provider = @import("../config/model_provider.zig");
+const served_model = @import("../config/served_model.zig");
 const web_fetch_artifacts = @import("web_fetch_artifacts.zig");
 const command_replay_store = @import("command_replay_store.zig");
 const session_child_store = @import("session_child_store.zig");
@@ -1614,6 +1615,30 @@ pub const SessionRuntime = struct {
             0
         else
             self.agent.history.items.len;
+        try self.claimSavedServedModelNotices(alloc, history);
+    }
+
+    /// Marks the served-model notices that the restored turns' model calls
+    /// already showed, so a resumed session does not show them again in any
+    /// host (`config/served_model.zig`).
+    fn claimSavedServedModelNotices(self: *SessionRuntime, alloc: Allocator, history: []const HistoryTurn) !void {
+        for (history) |turn| switch (turn) {
+            .assistant => |entry| try self.claimServedModelNotices(alloc, entry.execution, entry.saved_execution),
+            .interrupted => |entry| try self.claimServedModelNotices(alloc, entry.execution, entry.saved_execution),
+            .compacted_summary => {},
+        };
+    }
+
+    fn claimServedModelNotices(self: *SessionRuntime, alloc: Allocator, execution: core_types.ExecutionMemory, saved: ?core_types.ExecutionMemory) !void {
+        for (execution.model_calls) |call| try self.claimServedModelNotice(alloc, call);
+        if (saved) |whole| for (whole.model_calls) |call| try self.claimServedModelNotice(alloc, call);
+    }
+
+    fn claimServedModelNotice(self: *SessionRuntime, alloc: Allocator, call: core_types.ModelCallRecord) !void {
+        const served = call.served_model orelse return;
+        const text = try served_model.notice(alloc, call.model, served);
+        defer alloc.free(text);
+        _ = try self.claimContextNotice(alloc, text);
     }
 
     pub fn restoreWithPermissionState(
@@ -1853,6 +1878,9 @@ pub const SessionRuntime = struct {
         core_types.dropSavedExecution(alloc, &turn);
         if (isCurrentCompactionCheckpoint(turn)) {
             self.disarmCacheWarming("history_compacted");
+            // This compaction did what a pending `/compact` asked for, as in
+            // `commitCompactedHistory`, so the next turn does not compact again.
+            self.agent.compaction_requested = false;
             // The conversation goes on after compacting: it keeps its toolbox
             // menu (`tests/tla/toolbox/Toolbox.tla` MenuFixed).
             self.agent.dropHistory(alloc);
@@ -4221,6 +4249,38 @@ test "SessionRuntime deduplicates context notices until facts change or the sess
     try std.testing.expect(try runtime.claimContextNotice(alloc, "observed=20 effective=10"));
 }
 
+test "SessionRuntime.restore marks the served-model notices its saved model calls showed" {
+    const alloc = std.testing.allocator;
+    var runtime: SessionRuntime = .{ .max_history_turns = 8 };
+    defer runtime.deinit(alloc);
+
+    var answered = [_]core_types.ModelCallRecord{.{ .at_ms = 1, .elapsed_ms = 1, .provider = "local", .model = "gpt-4o", .served_model = "llama3" }};
+    var interrupted = [_]core_types.ModelCallRecord{.{ .at_ms = 2, .elapsed_ms = 1, .provider = "local", .model = "gpt-4o", .served_model = "qwen3" }};
+    var cut_out = [_]core_types.ModelCallRecord{.{ .at_ms = 3, .elapsed_ms = 1, .provider = "local", .model = "gpt-4o", .served_model = "mistral" }};
+    const history = [_]HistoryTurn{
+        .{ .assistant = .{
+            .user = .{ .text = @constCast("first") },
+            .assistant = @constCast("answer"),
+            .execution = .{ .model_calls = &answered },
+            .saved_execution = .{ .model_calls = &cut_out },
+        } },
+        .{ .interrupted = .{
+            .user = .{ .text = @constCast("second") },
+            .execution = .{ .model_calls = &interrupted },
+        } },
+    };
+    try runtime.restore(alloc, ConversationLanguage.default(), &history);
+
+    for ([_][]const u8{ "llama3", "qwen3", "mistral" }) |served| {
+        const shown = try served_model.notice(alloc, "gpt-4o", served);
+        defer alloc.free(shown);
+        try std.testing.expect(!try runtime.claimContextNotice(alloc, shown));
+    }
+    const other = try served_model.notice(alloc, "gpt-4o", "phi4");
+    defer alloc.free(other);
+    try std.testing.expect(try runtime.claimContextNotice(alloc, other));
+}
+
 test "SessionRuntime.clearHistory empties owned turns and keeps runtime reusable" {
     const alloc = std.testing.allocator;
     var runtime: SessionRuntime = .{ .max_history_turns = 8 };
@@ -4307,6 +4367,30 @@ test "SessionRuntime context snapshot preserves the active history exactly" {
     try std.testing.expectEqualStrings("one", context[0].assistant.user.text);
     try std.testing.expectEqualStrings("three", context[2].assistant.user.text);
     try std.testing.expectEqualStrings("five", context[4].assistant.user.text);
+}
+
+test "a committed compaction checkpoint finishes a pending /compact, and another entry leaves it pending" {
+    const alloc = std.testing.allocator;
+    var runtime: SessionRuntime = .{ .max_history_turns = 8 };
+    defer runtime.deinit(alloc);
+
+    try runtime.appendAssistantHistoryTurn(alloc, "first exact prompt", "first exact reply");
+    runtime.agent.compaction_requested = true;
+    try runtime.appendHistoryEntry(alloc, .{ .assistant = .{
+        .user = .{ .text = @constCast("second exact prompt") },
+        .assistant = @constCast("second exact reply"),
+    } });
+    try std.testing.expect(runtime.agent.compaction_requested);
+
+    // The checkpoint does what the pending `/compact` asked for, as
+    // `commitCompactedHistory` does, so the next turn does not compact again.
+    try runtime.appendHistoryEntry(alloc, .{ .compacted_summary = .{
+        .summary = @constCast("<context_handoff>\n# Objective\nContinue exact work.\n</context_handoff>"),
+        .removed_turn_count = 2,
+        .compaction_count = 1,
+    } });
+    try std.testing.expectEqual(@as(usize, 1), runtime.historyLen());
+    try std.testing.expect(!runtime.agent.compaction_requested);
 }
 
 test "accepted semantic checkpoint releases summarized model memory" {

@@ -2,6 +2,16 @@ import { expect } from "bun:test";
 import { chmodSync, mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
+/** Whether this host can listen on the IPv6 loopback address, `[::1]` in a URL. A test that needs it skips without it. */
+export function ipv6LoopbackAvailable(): boolean {
+  try {
+    Bun.serve({ hostname: "::1", port: 0, fetch: () => new Response("") }).stop(true);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Writes an executable `#!/bin/sh` script under `<home>/helpers` and returns its path. */
 export function installCommandHelper(home: string, name: string, scriptBody: string): string {
   const dir = join(home, "helpers");

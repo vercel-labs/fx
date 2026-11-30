@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const tls_roots = @import("../shared/tls_roots.zig");
+const net_proxy = @import("../shared/net_proxy.zig");
 const testing_listener = @import("../shared/testing_listener.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const update_target = @import("update_target.zig");
@@ -79,7 +80,7 @@ pub fn fetchTarget(alloc: Allocator, channel: Channel, base_url: []const u8, con
             break :blk Target.initStable(alloc, latest) catch return error.FetchFailed;
         },
         .dev => blk: {
-            var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
+            var client = net_proxy.newClient(alloc);
             defer client.deinit();
             const url = try alloc.print("{s}/dev.json", .{base_url});
             defer alloc.free(url);
@@ -97,7 +98,7 @@ pub fn fetchTarget(alloc: Allocator, channel: Channel, base_url: []const u8, con
 }
 
 fn fetchLatestVersion(alloc: Allocator, base_url: []const u8, control: TransferControl) ![]u8 {
-    var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
+    var client = net_proxy.newClient(alloc);
     defer client.deinit();
     const url = try alloc.print("{s}/latest.txt", .{base_url});
     defer alloc.free(url);
@@ -305,11 +306,12 @@ fn fetchTextBounded(
     if (controlCancelled(control)) return error.Cancelled;
     const uri = std.Uri.parse(url) catch return error.FetchFailed;
     tls_roots.prepareClient(client, uri) catch |err| return switch (err) {
+        error.Canceled => error.Cancelled,
         error.SslCertFileUnusable => err,
         else => error.FetchFailed,
     };
 
-    var req = client.request(.GET, uri, upgrade_request_options) catch return error.FetchFailed;
+    var req = net_proxy.open(client, .GET, uri, upgrade_request_options) catch return error.FetchFailed;
     defer req.deinit();
 
     if (req.connection) |conn| setRecvTimeout(conn);
@@ -371,10 +373,11 @@ pub fn downloadFileStreamingWithProgress(client: *std.http.Client, url: []const 
 
     const uri = std.Uri.parse(url) catch return error.DownloadFailed;
     tls_roots.prepareClient(client, uri) catch |err| return switch (err) {
+        error.Canceled => error.Cancelled,
         error.SslCertFileUnusable => err,
         else => error.DownloadFailed,
     };
-    var req = client.request(.GET, uri, upgrade_request_options) catch return error.DownloadFailed;
+    var req = net_proxy.open(client, .GET, uri, upgrade_request_options) catch return error.DownloadFailed;
     defer req.deinit();
 
     if (req.connection) |conn| setRecvTimeout(conn);
@@ -960,4 +963,32 @@ test "upgrade checksum fetch refuses a digest cut short inside its Content-Lengt
     defer client.deinit();
 
     try std.testing.expectError(error.ChecksumFetchFailed, verifyChecksum(&client, archive_path, url, .{}));
+}
+
+test "a cancel while an upgrade loads its trusted roots is an upgrade cancel" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const fifo_c = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    // No one writes to this FIFO, so reading SSL_CERT_FILE waits until the cancel ends it.
+    const cert_file = try std.Io.Dir.path.joinZ(alloc, &.{ root, "ca.pem" });
+    defer alloc.free(cert_file);
+    try std.testing.expectEqual(@as(c_int, 0), fifo_c.mkfifo(cert_file.ptr, 0o600));
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put(tls_roots.cert_file_env, cert_file);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    var client: std.http.Client = .{ .allocator = alloc, .io = io };
+    defer client.deinit();
+
+    // The roots load is the fetch's first wait, so the cancel always lands in it.
+    var fetching = try io.concurrent(fetchTextBounded, .{ &client, alloc, "https://127.0.0.1:1/latest.txt", 64, TransferControl{} });
+    try std.testing.expectError(error.Cancelled, fetching.cancel(io));
 }

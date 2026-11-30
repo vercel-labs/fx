@@ -16,6 +16,7 @@ const profile_paths = @import("../../shared/profile_paths.zig");
 const permission_auto_classifier = @import("../../permissions/auto_classifier.zig");
 const runtime_tool_batch = @import("tool_batch.zig");
 const tool_result_limits = @import("../../tooling/tool_result_limits.zig");
+const testing_allocator = @import("../../shared/testing_allocator.zig");
 const context_contract = @import("../../workspace/context_contract.zig");
 const hooks_host = @import("../../hooks_host/hooks_host.zig");
 
@@ -290,11 +291,15 @@ pub const TurnHooks = struct {
     ) ?hooks_engine.Outcome {
         const input_json = if (call.arguments_json.len > 0) call.arguments_json else "{}";
         if (succeeded) {
+            const response_value = toolResponseValue(arena, output) catch |err| {
+                debug_trace.logf("hooks", "dropped post-tool hooks for {s}: {s}; the tool's own output is kept", .{ call.name, @errorName(err) });
+                return null;
+            };
             const fields = [_]hooks_engine.Field{
                 .{ .key = "tool_name", .value = .{ .string = call.name } },
                 .{ .key = "tool_input", .value = .{ .json = input_json } },
                 .{ .key = "tool_use_id", .value = .{ .string = call.id } },
-                .{ .key = "tool_response", .value = toolResponseValue(arena, output) },
+                .{ .key = "tool_response", .value = response_value },
             };
             return self.dispatch(arena, .post_tool_use, call.name, &fields, self.mode) catch |err| {
                 debug_trace.logf("hooks", "dropped post-tool hooks for {s}: {s}; the tool's own output is kept", .{ call.name, @errorName(err) });
@@ -845,9 +850,20 @@ fn frameContext(arena: std.mem.Allocator, event: []const u8, tool: ?[]const u8, 
 }
 
 /// The step's calls as one JSON array, in order, for the PostToolBatch hook input.
-fn toolCallsJson(arena: std.mem.Allocator, calls: []const types.ToolCall) ![]u8 {
+fn toolCallsJson(arena: std.mem.Allocator, calls: []const types.ToolCall) std.mem.Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
-    const writer = &out.writer;
+    errdefer out.deinit();
+    writeToolCallsJson(&out.writer, arena, calls) catch |err| switch (err) {
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+    };
+    return out.toOwnedSlice();
+}
+
+fn writeToolCallsJson(
+    writer: *std.Io.Writer,
+    arena: std.mem.Allocator,
+    calls: []const types.ToolCall,
+) (std.mem.Allocator.Error || std.Io.Writer.Error)!void {
     try writer.writeAll("[");
     for (calls, 0..) |call, index| {
         if (index > 0) try writer.writeAll(",");
@@ -860,7 +876,6 @@ fn toolCallsJson(arena: std.mem.Allocator, calls: []const types.ToolCall) ![]u8 
         try writer.writeAll("}");
     }
     try writer.writeAll("]");
-    return out.toOwnedSlice();
 }
 
 /// A call's arguments when they are a JSON object, else `{}`, so the hook input stays valid JSON.
@@ -889,8 +904,11 @@ fn appendPostToolNote(
 }
 
 /// The tool's output as hook input: parsed JSON when it parses, else plain text.
-fn toolResponseValue(arena: std.mem.Allocator, output: []const u8) hooks_engine.Value {
-    _ = std.json.parseFromSliceLeaky(std.json.Value, arena, output, .{}) catch return .{ .string = output };
+fn toolResponseValue(arena: std.mem.Allocator, output: []const u8) std.mem.Allocator.Error!hooks_engine.Value {
+    _ = std.json.parseFromSliceLeaky(std.json.Value, arena, output, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .string = output },
+    };
     return .{ .json = output };
 }
 
@@ -937,10 +955,12 @@ pub const InstructionFilterState = struct {
 
     /// The filter to pass into a context input, or null when no user hooks can run here. With no
     /// InstructionsLoaded hook for either reason, there is no filter, so the gather does no stat or hook work.
+    /// The context gather runs before a turn's first refresh, so this refreshes the hook files first.
     pub fn filter(self: *InstructionFilterState) ?context_contract.InstructionFilter {
         if (comptime host_target.is_wasm) return null;
         const lifecycle = self.lifecycle orelse return null;
         const runtime = lifecycle.user_hooks orelse return null;
+        runtime.refresh();
         const trust = lifecycle.trust_required;
         if (!runtime.wants(.instructions_loaded, @tagName(context_contract.InstructionLoadReason.session_start), trust) and
             !runtime.wants(.instructions_loaded, @tagName(context_contract.InstructionLoadReason.nested_traversal), trust)) return null;
@@ -2699,6 +2719,32 @@ test "an InstructionsLoaded hook decides each instruction file once per session 
     try std.testing.expectEqualStrings("ran\nran\n", written);
 }
 
+test "the instruction filter reads the hook files on its own before the first turn" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    try writeHookFile(alloc, &fixture, "{\"hooks\":{\"InstructionsLoaded\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"exit 2\"}]}]}}");
+    // Built without startRuntime, so no refresh runs before the filter is asked.
+    var runtime = try runtime_lifecycle.UserHooksRuntime.init(alloc, .{
+        .enabled = true,
+        .home = fixture.home,
+        .workspace_root = fixture.workspace,
+    });
+    defer runtime.deinit();
+    runtime.native.base_env = &fixture.env;
+
+    const lifecycle: runtime_lifecycle.LifecycleContext = .{
+        .view = old_hooks.RuntimeView.empty(),
+        .scope = .{ .kind = .interactive, .workspace_root = fixture.workspace, .session_id = "session-1" },
+        .outcome_allocator = alloc,
+        .user_hooks = &runtime,
+        .trust_required = false,
+    };
+    var state: InstructionFilterState = .{ .lifecycle = lifecycle };
+    const filter = state.filter() orelse return error.MissingInstructionFilter;
+    try std.testing.expect(!filter.allow(filter.context, "/workspace/AGENTS.md", .session_start, 1));
+}
+
 test "hook text a person reads is escaped where it is built, and the model's copy keeps its bytes" {
     const alloc = std.testing.allocator;
     var fixture = try HookFixtures.init(alloc);
@@ -3125,4 +3171,45 @@ test "a PostModelSwitch hook's context is queued for the session's next turn onl
     try std.testing.expect(std.mem.startsWith(u8, notes, "<hook-context event=\"PostModelSwitch\">"));
     try std.testing.expect(std.mem.find(u8, notes, "the new model is faster") != null);
     try std.testing.expect(turn.takeSessionNotes(arena) == null);
+}
+
+test "FXC-2296: toolCallsJson allocation sweep returns OutOfMemory and never WriteFailed" {
+    const calls = [_]types.ToolCall{
+        .{ .id = "c1", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" },
+        .{ .id = "c2", .name = "edit_file", .arguments_json = "{not json" },
+    };
+    const Sweep = struct {
+        fn run(alloc: std.mem.Allocator, items: []const types.ToolCall) !void {
+            var arena_state = std.heap.ArenaAllocator.init(alloc);
+            defer arena_state.deinit();
+            const json_text = toolCallsJson(arena_state.allocator(), items) catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                return err;
+            };
+            try std.testing.expect(std.mem.find(u8, json_text, "\"tool_input\":{}") != null);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{&calls});
+}
+
+test "FXC-2296: toolResponseValue returns OutOfMemory on parse OOM and string fallback on invalid JSON" {
+    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
+    const result = toolResponseValue(failing.allocator(), "{\"ok\":true}");
+    const actual = if (@typeInfo(@TypeOf(result)) == .error_union)
+        result
+    else
+        @as(std.mem.Allocator.Error!hooks_engine.Value, result);
+    try std.testing.expectError(error.OutOfMemory, actual);
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const invalid_raw = toolResponseValue(arena_state.allocator(), "plain text");
+    const invalid = if (@typeInfo(@TypeOf(invalid_raw)) == .error_union)
+        try invalid_raw
+    else
+        invalid_raw;
+    switch (invalid) {
+        .string => |s| try std.testing.expectEqualStrings("plain text", s),
+        else => return error.TestUnexpectedResult,
+    }
 }

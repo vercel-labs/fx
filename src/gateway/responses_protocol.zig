@@ -874,6 +874,10 @@ pub const Reducer = struct {
     usage: types.Usage = .{},
     generation_id: ?[]u8 = null,
     response_model: ?[]u8 = null,
+    /// The model the request named, borrowed until deinit, which the reply's
+    /// model is compared with (`served_model.fromReply`). Empty when the
+    /// caller does not compare, so any model the reply names is kept.
+    requested_model: []const u8 = "",
     provider_failure_detail: ?[]u8 = null,
     provider_failure_cause: ?types.ProviderFailureCause = null,
     /// An error event or a failed response said why the request failed.
@@ -1391,7 +1395,7 @@ pub const Reducer = struct {
             tool.name = &.{};
             initialized += 1;
         }
-        const served = try served_model.fromReply(alloc, self.response_model);
+        const served = try served_model.fromReply(alloc, self.requested_model, self.response_model);
         errdefer if (served) |model| alloc.free(model);
         const generation_id = self.generation_id;
         self.generation_id = null;
@@ -1485,6 +1489,18 @@ test "Responses reply model reaches the completion as served_model" {
     const completion = try stream.finish();
     defer stream.freeCompletion(completion);
     try std.testing.expectEqualStrings("llama3", completion.served_model.?);
+}
+
+test "Responses keeps no served model when the reply echoes a requested model longer than the bound" {
+    const long_model = text_utils.repeat("m", 300);
+    var stream = ToolRecordTest.init(std.testing.allocator);
+    defer stream.deinit();
+    stream.reducer.requested_model = long_model;
+    try stream.apply("{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_echo\",\"model\":\"" ++ long_model ++ "\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"id\":\"msg_echo\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}");
+    const completion = try stream.finish();
+    defer stream.freeCompletion(completion);
+    try std.testing.expectEqualStrings("ok", completion.content.?);
+    try std.testing.expect(completion.served_model == null);
 }
 
 test "Responses output slot cannot change kind before completion" {

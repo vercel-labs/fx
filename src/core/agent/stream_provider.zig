@@ -830,6 +830,10 @@ pub const Provider = struct {
     /// When set, context must remain valid until every in-flight `stream` returns.
     context: ?*anyopaque = null,
     stream_fn: StreamFn,
+    /// The provider's name in `/trace`, such as `google` or a custom
+    /// connection's id. `provider_set.Set.select` sets it; empty for a
+    /// provider no set chose, such as a test fake.
+    trace_name: []const u8 = "",
     /// Optional exact provider serializer used for request-capacity decisions.
     build_request_fn: ?BuildRequestFn = null,
     /// Pure provider-owned slicing when one reply becomes separate history units.
@@ -862,9 +866,9 @@ pub const Provider = struct {
         return find(model);
     }
 
-    /// A reply `model` wrote through this provider keeps its reasoning only
-    /// after the exact messages it was written after, so fx's own summary
-    /// keeps no such reply.
+    /// A reply `model` wrote keeps its reasoning only after the exact
+    /// messages it was written after, for any model whose replies a session
+    /// on this provider may hold, so fx's own summary keeps no such reply.
     pub fn bindsReasoning(self: Provider, model: []const u8) bool {
         if (self.binds_reasoning_fn) |binds| return binds(model);
         return self.providerCompaction(model) != null;

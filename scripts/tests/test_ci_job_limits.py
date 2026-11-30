@@ -1,9 +1,9 @@
-"""Checks two rules for every job in .github/workflows/ci.yml.
+"""Checks the job rules of the workflows in .github/workflows.
 
-Each job sets `timeout-minutes`, so a hung step stops long before GitHub's
-6-hour default. Each job that downloads the `fx-linux-x86_64` build runs on
-the same runner image as the `build` job that makes it, because that fx links
-the image's glibc.
+Every job that runs steps, in every workflow, sets `timeout-minutes`, so a
+hung step stops long before GitHub's 6-hour default. In ci.yml, each job that
+downloads the `fx-linux-x86_64` build runs on the same runner image as the
+`build` job that makes it, because that fx links the image's glibc.
 """
 
 from __future__ import annotations
@@ -11,9 +11,11 @@ from __future__ import annotations
 import fnmatch
 import pathlib
 import re
+import tempfile
 import unittest
 
-CI = pathlib.Path(__file__).resolve().parents[2] / ".github" / "workflows" / "ci.yml"
+WORKFLOWS = pathlib.Path(__file__).resolve().parents[2] / ".github" / "workflows"
+CI = WORKFLOWS / "ci.yml"
 
 
 def jobs(workflow: str) -> dict[str, str]:
@@ -58,6 +60,25 @@ def problems(workflow: str) -> list[str]:
     return found
 
 
+def workflow_files(folder: pathlib.Path = WORKFLOWS) -> list[pathlib.Path]:
+    """Every workflow GitHub runs from `folder`: *.yml and *.yaml files."""
+    return sorted(path for pattern in ("*.yml", "*.yaml") for path in folder.glob(pattern))
+
+
+def unlimited_jobs(workflow: str) -> list[str]:
+    """Every job of `workflow` that runs steps and has no time limit. A job
+    that calls a reusable workflow takes no `timeout-minutes`; its own
+    workflow's jobs carry the limits."""
+    found = []
+    for name, job in jobs(workflow).items():
+        if job_key(job, "uses") is not None:
+            continue
+        limit = job_key(job, "timeout-minutes")
+        if limit is None or not limit.isdigit() or int(limit) < 1:
+            found.append(name)
+    return found
+
+
 class CiJobLimitTests(unittest.TestCase):
     def test_every_job_has_a_time_limit_and_the_fx_build_its_image(self) -> None:
         self.assertEqual([], problems(CI.read_text(encoding="utf-8")))
@@ -94,6 +115,24 @@ class CiJobLimitTests(unittest.TestCase):
             with self.subTest(written.strip()):
                 broken = moved[:name] + written + moved[name + len(line) :]
                 self.assertIn("drivers downloads fx-linux-x86_64 on ubuntu-latest, not on build's ubuntu-24.04", problems(broken))
+
+    def test_every_job_in_every_workflow_has_a_time_limit(self) -> None:
+        self.assertGreater(len(workflow_files()), 10)
+        for path in workflow_files():
+            with self.subTest(path.name):
+                self.assertEqual([], unlimited_jobs(path.read_text(encoding="utf-8")))
+
+    def test_a_yaml_workflow_counts_as_a_workflow(self) -> None:
+        # GitHub runs .github/workflows/*.yaml as well as *.yml.
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = pathlib.Path(tmp)
+            for name in ("a.yml", "b.yaml", "notes.md"):
+                (folder / name).write_text("", encoding="utf-8")
+            self.assertEqual(["a.yml", "b.yaml"], [path.name for path in workflow_files(folder)])
+
+    def test_a_reusable_workflow_call_needs_no_time_limit(self) -> None:
+        workflow = "on: push\njobs:\n  gate:\n    uses: ./.github/workflows/ci.yml\n  run:\n    runs-on: ubuntu-24.04\n    steps: []\n"
+        self.assertEqual(["run"], unlimited_jobs(workflow))
 
     def test_the_build_job_still_makes_the_fx_build(self) -> None:
         build = jobs(CI.read_text(encoding="utf-8"))["build"]
