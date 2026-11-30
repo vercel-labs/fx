@@ -128,27 +128,55 @@ test "session/list reports error.OutOfMemory from every allocation on its succes
     var state = try initAcpSessionTestState(arena, workspace_path, capture);
     defer state.deinit();
     state.sessions_v2 = try session_adapter.Store.open(arena, home_path);
-    const s = try state.sessions_v2.?.manager.openImport(.{ .id = "list-000", .workspace = workspace_path, .host = .ask, .created_ms = 1000 });
-    defer s.release();
-    _ = try s.appendAt(&.{ .turn_started, .turn_committed }, 5000);
-    try s.publishImport();
+    // 101 titled v2 sessions: one more than a page holds, so the first page
+    // has a titled session and a nextCursor, and its writes are on the path.
+    const v2_session_count: u64 = 101;
+    var id_buf: [32]u8 = undefined;
+    var i: u64 = 0;
+    while (i < v2_session_count) : (i += 1) {
+        const id = try std.mem.print(&id_buf, "list-{d:0>3}", .{i});
+        const s = try state.sessions_v2.?.manager.openImport(.{ .id = id, .workspace = workspace_path, .host = .ask, .created_ms = 1000 });
+        defer s.release();
+        _ = try s.appendAt(&.{ .{ .set = .{ .key = .title, .value = "\"Listed session\"" } }, .turn_started, .turn_committed }, 5000 + i);
+        try s.publishImport();
+    }
 
     // Every allocation of the success path fails in turn: the params, the v1
-    // and v2 reads (which allocate with state.alloc), and the page write. A
-    // failure must reach the client as error.OutOfMemory, never as an answer.
+    // and v2 reads (which allocate with state.alloc), the title and cursor
+    // writes, and the page write. Each failure must either reach the client
+    // as error.OutOfMemory with no answer, or answer exactly as the unfailed
+    // run does.
     const Probe = struct {
         frames: usize = 0,
-        fn write(raw: ?*anyopaque, _: []const u8) !void {
+        last: std.ArrayList(u8) = .empty,
+        fn write(raw: ?*anyopaque, frame: []const u8) !void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             self.frames += 1;
+            self.last.clearRetainingCapacity();
+            try self.last.appendSlice(std.testing.allocator, frame);
         }
     };
     var probe: Probe = .{};
+    defer probe.last.deinit(std.testing.allocator);
     state.writer = jsonrpc.Writer.initCallback(&probe, Probe.write);
     const state_alloc = state.alloc;
-    var fail_once: testing_allocator.FailOnce = .{};
     var msg: jsonrpc.Message = .{ .id = .{ .integer = 1 } };
+
+    // The unfailed run's answer. Every answered failure run must match it.
+    var unfailed: testing_allocator.FailOnce = .{};
+    state.alloc = unfailed.allocator();
+    try handleListSessions(&state, unfailed.allocator(), &msg);
+    state.alloc = state_alloc;
+    try std.testing.expectEqual(@as(usize, 1), probe.frames);
+    const expected = try std.testing.allocator.dupe(u8, probe.last.items);
+    defer std.testing.allocator.free(expected);
+    // The answer has a titled session and a nextCursor, so the sweep reaches both writes.
+    try std.testing.expect(std.mem.find(u8, expected, "\"title\":") != null);
+    try std.testing.expect(std.mem.find(u8, expected, "\"nextCursor\":") != null);
+
+    var fail_once: testing_allocator.FailOnce = .{};
     var wrong: usize = 0;
+    var answered: usize = 0;
     var index: usize = 0;
     while (true) : (index += 1) {
         fail_once = .{};
@@ -165,13 +193,28 @@ test "session/list reports error.OutOfMemory from every allocation on its succes
             }
             break;
         }
-        if (testing_allocator.notOutOfMemory("handleListSessions", result)) wrong += 1;
-        if (probe.frames != frames) {
-            std.debug.print("handleListSessions: wrote an answer while out of memory\n", .{});
-            wrong += 1;
+        if (result) |_| {
+            if (probe.frames == frames + 1 and std.mem.eql(u8, probe.last.items, expected)) {
+                answered += 1;
+            } else {
+                std.debug.print("handleListSessions: answer differs from the unfailed answer\n", .{});
+                wrong += 1;
+            }
+        } else |_| {
+            if (testing_allocator.notOutOfMemory("handleListSessions", result)) wrong += 1;
+            if (probe.frames != frames) {
+                std.debug.print("handleListSessions: wrote an answer while out of memory\n", .{});
+                wrong += 1;
+            }
         }
     }
     try std.testing.expect(index > 0);
+    // Zig's array hash map returns an existing entry when its growth fails, so a load can succeed under an injected failure.
+    try std.testing.expect(answered < index);
+    if (state.session_listing) |*listing| {
+        listing.deinit(std.testing.allocator);
+        state.session_listing = null;
+    }
     try std.testing.expectEqual(@as(usize, 0), wrong);
 }
 
