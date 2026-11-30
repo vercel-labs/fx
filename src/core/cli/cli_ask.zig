@@ -1859,7 +1859,8 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
 
     try checkHeadlessCancellation(options.deps);
     // A Ctrl-C ends a startup login refresh that has not sent yet. Once the
-    // refresh sends, it runs to its end, and the check below exits 130.
+    // refresh sends, it runs to its end and saves the new login, and the
+    // check after it exits 130 before the gateway warm-up starts.
     var never_interrupted = std.atomic.Value(bool).init(false);
     var startup_transport: oauth_transport.Cancellable = .{
         .inner = cfg.gateway_provider.oauth_transport,
@@ -1891,6 +1892,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         );
     defer startup.deinit(alloc);
     defer command_auth.shutdown();
+    try checkHeadlessCancellation(options.deps);
     applyAskThemeChoice(startup.theme);
     cfg.provider_set.definitions = startup.configured_providers.definitions;
     // Bind gateway chat traffic to a per-process connection pool and warm one
@@ -1911,7 +1913,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             pool.warmAsync(gateway_client.resolveChatUrlForWarmup(cfg.gateway_chat_url));
         } else |_| {}
     }
-    try checkHeadlessCancellation(options.deps);
 
     var permission_mode = toCorePermissionMode(startup.permission_mode);
     const mode_id: []const u8 = cfg.mode_registry.default_mode_id;
