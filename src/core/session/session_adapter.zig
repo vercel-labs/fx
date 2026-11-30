@@ -869,10 +869,10 @@ fn foldedChild(child: sm.Child) Child {
 
 /// The newest spawn in `children` that goes by `name`, closed for good or
 /// not, so a closed subagent's turns stay readable. Null when none does.
-fn newestNamed(scratch: Allocator, children: []const sm.Child, name: []const u8) ?sm.Child {
+fn newestNamed(scratch: Allocator, children: []const sm.Child, name: []const u8) Allocator.Error!?sm.Child {
     var best: ?sm.Child = null;
     for (children) |child| {
-        const own = child_state.foldedName(scratch, foldedChild(child)) orelse continue;
+        const own = (try child_state.foldedName(scratch, foldedChild(child))) orelse continue;
         if (!std.mem.eql(u8, own, name)) continue;
         if (best == null or child.seq > best.?.seq) best = child;
     }
@@ -881,12 +881,12 @@ fn newestNamed(scratch: Allocator, children: []const sm.Child, name: []const u8)
 
 /// Whether a spawn in `children` that goes by `name` and is not closed for
 /// good is newer than `seq`.
-fn newerOpenNamed(scratch: Allocator, children: []const sm.Child, name: []const u8, seq: u64) bool {
+fn newerOpenNamed(scratch: Allocator, children: []const sm.Child, name: []const u8, seq: u64) Allocator.Error!bool {
     for (children) |child| {
         if (child.seq <= seq) continue;
         const entry = foldedChild(child);
         if (child_state.foldedClosed(entry)) continue;
-        const own = child_state.foldedName(scratch, entry) orelse continue;
+        const own = (try child_state.foldedName(scratch, entry)) orelse continue;
         if (std.mem.eql(u8, own, name)) return true;
     }
     return false;
@@ -901,8 +901,8 @@ fn liveAgents(store: *Store, arena: Allocator, scratch: Allocator, parent: []con
     for (children) |child| {
         const entry = foldedChild(child);
         if (child_state.foldedClosed(entry)) continue;
-        const name = child_state.foldedName(scratch, entry) orelse continue;
-        if (newerOpenNamed(scratch, children, name, child.seq)) continue;
+        const name = (try child_state.foldedName(scratch, entry)) orelse continue;
+        if (try newerOpenNamed(scratch, children, name, child.seq)) continue;
         const address = try std.mem.concat(arena, u8, &.{ parent, "/", name });
         var nested: []const session_store.LiveAgent = &.{};
         if (depth < max_agent_depth) {
@@ -1010,7 +1010,7 @@ pub fn resolveAgent(store: *Store, arena: Allocator, address: AgentAddress) !Age
     var parent: []const u8 = address.root;
     for (address.names(), 0..) |name, index| {
         const children = peeked.state.children.items;
-        const child = newestNamed(arena, children, name) orelse
+        const child = (try newestNamed(arena, children, name)) orelse
             return .{ .missing = .{ .parent = parent, .name = name, .names = try agentNames(arena, children) } };
         if (index + 1 == address.depth) return .{ .found = child.id };
         parent = try std.mem.concat(arena, u8, &.{ parent, "/", name });
@@ -1029,7 +1029,7 @@ fn agentNames(arena: Allocator, children: []const sm.Child) ![]const []const u8 
     for (children) |child| {
         const entry = foldedChild(child);
         if (child_state.foldedClosed(entry)) continue;
-        const name = child_state.foldedName(arena, entry) orelse continue;
+        const name = (try child_state.foldedName(arena, entry)) orelse continue;
         for (out.items) |known| {
             if (std.mem.eql(u8, known, name)) break;
         } else try out.append(arena, name);
