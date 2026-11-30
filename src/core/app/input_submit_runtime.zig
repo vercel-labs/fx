@@ -674,11 +674,13 @@ pub fn SubmitRuntime(comptime App: type) type {
             if (comptime runtime_profile.allows(App, .auto_upgrade) and @hasField(App, "upgrader") and @hasField(@FieldType(App, "upgrader"), "restart")) {
                 if (!submitsQuit(app) and !submitsNothing(app) and !app_upgrade_runtime.Runtime(App).restartWhenIdleForPrompt(app)) {
                     debug_trace.logf("input", "submit held reason=upgrade_restart_releasing input_bytes={d}", .{app.input_runtime.edit_state.input.items.len});
-                    try app.writeDomainNotice(.{
-                        .topic = "update",
-                        .tone = .neutral,
-                        .body = restart_held_submit_notice,
-                    }, true);
+                    if (app_upgrade_runtime.Runtime(App).noteHeldPrompt(app)) {
+                        try app.writeDomainNotice(.{
+                            .topic = "update",
+                            .tone = .neutral,
+                            .body = restart_held_submit_notice,
+                        }, true);
+                    }
                     return;
                 }
             }

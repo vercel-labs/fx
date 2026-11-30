@@ -15949,7 +15949,7 @@ const FakeSubmitApp = struct {
     /// Works those submits opened.
     opened_turn_works: usize = 0,
     /// Whether fx waits to restart for an upgrade, which holds a submit.
-    upgrader: struct { restart: auto_upgrade.RestartWait = .none } = .{},
+    upgrader: struct { restart: auto_upgrade.RestartWait = .none, held_prompt_noted: bool = false } = .{},
 
     pub fn slashRegistry(_: *const FakeSubmitApp) command_specs.SlashRegistry {
         return routing_test_slash_registry;
@@ -16572,6 +16572,24 @@ test "app_input_runtime submit keeps a prompt in the composer only once the held
     try std.testing.expectEqual(auto_upgrade.RestartWait.releasing, app.upgrader.restart);
     try std.testing.expectEqualStrings("update", app.notice_topic.items);
     try std.testing.expectEqual(types.NoticeTone.neutral, app.notice_tone);
+}
+
+test "app_input_runtime submit says once that a prompt waits for the restart, however often Enter is pressed" {
+    const alloc = std.testing.allocator;
+    var app = FakeSubmitApp{ .alloc = alloc };
+    defer app.deinit();
+    try app.input_runtime.edit_state.input.appendSlice(alloc, "after the restart");
+    app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
+
+    app.upgrader.restart = .releasing;
+    try Runtime(FakeSubmitApp).submit(&app, 100);
+    try Runtime(FakeSubmitApp).submit(&app, 100);
+    try Runtime(FakeSubmitApp).submit(&app, 100);
+    try std.testing.expect(app.last_prompt == null);
+    try std.testing.expect(app.agent().submission.pending == null);
+    try std.testing.expectEqualStrings("after the restart", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 1), app.notice_count);
+    try std.testing.expectEqual(auto_upgrade.RestartWait.releasing, app.upgrader.restart);
 }
 
 test "app_input_runtime idle submit commits its frame before credential preflight" {

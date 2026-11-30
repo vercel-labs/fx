@@ -135,6 +135,7 @@ pub fn Runtime(comptime App: type) type {
                     }
                     app.releaseTurnYields();
                     app.upgrader.restart = .releasing;
+                    if (comptime @hasField(@FieldType(App, "upgrader"), "held_prompt_noted")) app.upgrader.held_prompt_noted = false;
                     debug_trace.logf("upgrade", "event=restart_releases_held_turns", .{});
                 },
                 .releasing => {},
@@ -171,6 +172,17 @@ pub fn Runtime(comptime App: type) type {
                     return true;
                 },
             }
+        }
+
+        /// Whether a prompt kept in the composer because the held turns were
+        /// let go (`restartWhenIdleForPrompt` false) should say so: only the
+        /// first one after the release does, so Enter pressed again does not
+        /// repeat the notice.
+        pub fn noteHeldPrompt(app: *App) bool {
+            if (comptime !@hasField(@FieldType(App, "upgrader"), "held_prompt_noted")) return true;
+            if (app.upgrader.held_prompt_noted) return false;
+            app.upgrader.held_prompt_noted = true;
+            return true;
         }
 
         /// Whether keys the person typed wait to be read, or the terminal
@@ -705,6 +717,7 @@ const TestUpgrader = struct {
     stop_count: usize = 0,
     render_dirty: bool = false,
     restart: auto_upgrade.RestartWait = .none,
+    held_prompt_noted: bool = false,
     cancel_count: usize = 0,
     last_user_input_ms: ?i64 = null,
     ready_since_ms: ?i64 = null,
@@ -1391,6 +1404,23 @@ test "app_upgrade_runtime asks running turns to yield and exits once they stop" 
     try std.testing.expect(app.should_exit);
     try std.testing.expectEqual(auto_upgrade.RestartWait.none, app.upgrader.restart);
     try std.testing.expectEqual(@as(usize, 1), app.held_work_logs);
+}
+
+test "app_upgrade_runtime says again that a prompt waits once a later restart lets its held turns go" {
+    var app = TestApp{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    // An earlier restart said it, and was then cancelled.
+    app.upgrader.held_prompt_noted = true;
+    app.upgrader.restart = .waiting;
+    app.turn_running = true;
+    app.turn_held = true;
+
+    Runtime(TestApp).collectUpgradeFacts(&app);
+    try std.testing.expectEqual(auto_upgrade.RestartWait.releasing, app.upgrader.restart);
+    try std.testing.expect(!app.upgrader.held_prompt_noted);
+    try std.testing.expect(!Runtime(TestApp).restartWhenIdleForPrompt(&app));
+    try std.testing.expect(Runtime(TestApp).noteHeldPrompt(&app));
+    try std.testing.expect(!Runtime(TestApp).noteHeldPrompt(&app));
 }
 
 test "app_upgrade_runtime reads keys typed before it lets the held turns go" {
