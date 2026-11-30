@@ -2977,17 +2977,11 @@ fn resolveLiveToolAuthority(
         debug_trace.logf("permission", "event=live_authority_target_failure call_id={s} tool_name={s} err={s}", .{ call.id, call.name, @errorName(err) });
         return .{ .tool_failure = failure };
     };
-    const command_call = try tooling_tool_admission.callUsesCommandAuthority(
+    const target_kind = try tooling_tool_admission.permissionTargetKindForCallWithRegistry(
         deps.tool_registry,
         arena,
         call,
     );
-    const target_kind = if (command_call)
-        tool_dispatch.PermissionTargetKind.command_cwd
-    else if (deps.tool_registry.lookup(call.name)) |tool|
-        tool.permission_target_kind
-    else
-        .none;
     return .{ .resolved = try provider.resolve(
         arena,
         call,
@@ -11374,6 +11368,23 @@ fn processQueuedPromptLoop(
                 &stop_state.terminal_materializing,
                 "http_error",
             )) return;
+            // No resend can fix a failure the account must fix, so its turn
+            // ends on disk as failed, with the user's message. Left open, a
+            // later launch would call it interrupted and send it again
+            // (`tests/tla/recovery/Resume.tla` EndFail).
+            if (failure.needs_account_change) {
+                try runtime_interruption.persistFailedTurnOnce(
+                    deps,
+                    finalization,
+                    job,
+                    &interrupted_persisted,
+                    step_ctx,
+                    within_turn_suffix.items,
+                    &stop_state.terminal_materializing,
+                );
+                finish_trace.finish("http_error");
+                return;
+            }
             try finalization.finish(.failed, null, null);
             finish_trace.finish("http_error");
             return;

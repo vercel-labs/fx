@@ -708,22 +708,29 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// The v2 store's notice that converting a v1 session is slow, as a
-        /// dim line (D61).
+        /// dim line (D61), or what it left out. It names files of the v1
+        /// folder, which is outside text (R4.6).
         fn conversionNotice(context: ?*anyopaque, text: []const u8) void {
             if (comptime !@hasDecl(App, "writeDomainNotice")) return;
             const app: *App = @ptrCast(@alignCast(context.?));
-            app.writeDomainNotice(.{ .topic = "session", .tone = .information, .body = text }, true) catch |err|
+            const safe = text_utils.dupeTerminalSafeText(app.alloc, text) catch |err| {
+                debug_trace.logf("convert", "action=NoticeDropped err={s}", .{@errorName(err)});
+                return;
+            };
+            defer app.alloc.free(safe);
+            app.writeDomainNotice(.{ .topic = "session", .tone = .information, .body = safe }, true) catch |err|
                 debug_trace.logf("convert", "action=NoticeDropped err={s}", .{@errorName(err)});
         }
 
         /// The reason a v1 session the startup resume refused with `err`
         /// can't be converted (D61), for the launch's exit message, or null.
+        /// It names a file of the v1 folder, so it is terminal-safe (R4.6).
         /// Caller owns it.
         pub fn conversionRefusal(agent: *AppAgent, alloc: Allocator, err: anyerror) ?[]u8 {
             if (err != error.InvalidSessionFormat) return null;
             const store = agent.session_persistence.v2_store orelse return null;
             const problem = store.conversionProblem() orelse return null;
-            return alloc.dupe(u8, problem) catch null;
+            return text_utils.dupeTerminalSafeText(alloc, problem) catch null;
         }
 
         /// Says in a notice why a session v1 holds can't be converted (D61),
@@ -733,7 +740,8 @@ pub fn Runtime(comptime App: type) type {
             if (err != error.InvalidSessionFormat) return;
             const problem = store.conversionProblem() orelse return;
             var buffer: [640]u8 = undefined;
-            const body = std.mem.print(&buffer, "This session can't be converted (InvalidSessionFormat): {s}", .{problem}) catch problem;
+            // It names a file of the v1 folder, which is outside text (R4.6).
+            const body = std.mem.print(&buffer, "This session can't be converted (InvalidSessionFormat): {f}", .{text_utils.terminalSafeText(problem)}) catch "This session can't be converted (InvalidSessionFormat).";
             app.writeDomainNotice(.{ .topic = "session", .tone = .@"error", .body = body }, true) catch |write_err|
                 debug_trace.logf("convert", "action=NoticeDropped err={s}", .{@errorName(write_err)});
         }
@@ -5263,15 +5271,17 @@ pub fn Runtime(comptime App: type) type {
             display: *const session_display_metadata.DisplayMetadata,
             notice: ResumeNotice,
         ) !void {
-            // A saved title is outside text (R4.6).
-            const title = try text_utils.dupeTerminalSafeText(app.alloc, display.title);
-            defer app.alloc.free(title);
             switch (notice) {
-                .session => try sink.appendNotice(.{
-                    .topic = "session resumed",
-                    .tone = .neutral,
-                    .body = title,
-                }),
+                .session => {
+                    // A saved title is outside text (R4.6).
+                    const title = try text_utils.dupeTerminalSafeText(app.alloc, display.title);
+                    defer app.alloc.free(title);
+                    try sink.appendNotice(.{
+                        .topic = "session resumed",
+                        .tone = .neutral,
+                        .body = title,
+                    });
+                },
                 .upgrade => |upgrade| {
                     var body: std.Io.Writer.Allocating = .init(app.alloc);
                     defer body.deinit();
@@ -5285,6 +5295,8 @@ pub fn Runtime(comptime App: type) type {
                     });
                 },
                 .fork => |source_id| {
+                    const title = try text_utils.dupeTerminalSafeText(app.alloc, display.title);
+                    defer app.alloc.free(title);
                     try sink.appendNotice(.{
                         .topic = "session forked",
                         .tone = .neutral,
@@ -11148,6 +11160,40 @@ test "a failure notice that names a moved-from session shows its saved title as 
     try std.testing.expect(std.mem.findScalar(u8, body, 0x07) == null);
     // A joined emoji keeps its joiner.
     try std.testing.expect(std.mem.find(u8, body, "InjectedTitle \u{1f469}\u{200d}\u{1f4bb}: This session is open in another fx") != null);
+}
+
+test "a conversion's notices, problem, and exit reason show v1 file names as terminal-safe text" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    const store = app.agent().session_persistence.v2_store.?;
+
+    const before = app.notices.items.len;
+    store.notice.?.emit(store.notice.?.context, "This session was converted without terminal/bad\x1b[31m\x1b]999;owned\x07link \u{1f469}\u{200d}\u{1f4bb} because it is not a file or folder.");
+    try std.testing.expectEqual(error.InvalidSessionFormat, store.problem.set("images/bad\x1b[31mimg.png can't be read (DurablePathUnsafe)", .{}));
+    Runtime(TestApp).noteConversionProblem(&app, store, error.InvalidSessionFormat);
+    try std.testing.expectEqual(before + 2, app.notices.items.len);
+    for (app.notices.items[before..]) |notice| {
+        try std.testing.expect(std.mem.findScalar(u8, notice, 0x1b) == null);
+        try std.testing.expect(std.mem.findScalar(u8, notice, 0x07) == null);
+    }
+    try std.testing.expect(std.mem.find(u8, app.notices.items[before], "terminal/bad\\x1b[31m\\x1b]999;owned\\x07link \u{1f469}\u{200d}\u{1f4bb}") != null);
+    try std.testing.expect(std.mem.find(u8, app.notices.items[before + 1], "images/bad\\x1b[31mimg.png can't be read") != null);
+
+    const refusal = Runtime(TestApp).conversionRefusal(app.agent(), alloc, error.InvalidSessionFormat).?;
+    defer alloc.free(refusal);
+    try std.testing.expectEqualStrings("images/bad\\x1b[31mimg.png can't be read (DurablePathUnsafe)", refusal);
 }
 
 test "the resume and fork lines show a saved title as terminal-safe text" {

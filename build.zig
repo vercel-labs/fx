@@ -117,8 +117,13 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run fx");
     run_step.dependOn(&run_cmd.step);
 
+    // CI splits fx's own unit tests into shards by name; scripts/unit_test_shards.py
+    // gives each shard its filters. Zig applies them at compile time, so a
+    // shard compiles only its own tests.
+    const test_filters = b.option([]const []const u8, "test-filter", "Only build and run unit tests whose names contain one of these") orelse &.{};
     const exe_tests = b.addTest(.{
         .root_module = exe.root_module,
+        .filters = test_filters,
     });
     const run_exe_tests = b.addRunArtifact(exe_tests);
     run_exe_tests.step.dependOn(b.getInstallStep());
@@ -171,6 +176,9 @@ pub fn build(b: *std.Build) void {
     const session_manager_test_step = b.step("test-session-manager", "Run the session manager's tests");
     session_manager_test_step.dependOn(&run_session_manager_tests.step);
     session_manager_test_step.dependOn(&run_session_manager_hook_tests.step);
+
+    const test_fx_step = b.step("test-fx", "Run fx's own unit tests, without the session manager and fuzz seed tests");
+    test_fx_step.dependOn(&run_exe_tests.step);
 
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_exe_tests.step);

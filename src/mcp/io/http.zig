@@ -32,7 +32,12 @@ pub const Options = struct {
     /// sat idle without either end hearing of it, and a request sent on it
     /// would wait out its timeout.
     max_idle_ms: u32 = 60_000,
+    /// Loads the client's trusted roots before a TLS request, supplied by
+    /// the host. Null uses std's system store alone.
+    prepare_tls: ?PrepareTls = null,
 };
+
+pub const PrepareTls = *const fn (*std.http.Client, std.Uri) anyerror!void;
 
 pub const Method = enum { post, get, delete };
 
@@ -154,6 +159,9 @@ pub const Client = struct {
     /// When a request last started or ended, in the awake clock's
     /// milliseconds; under `used_lock`.
     last_used_ms: i64 = 0,
+    /// Why the last request could not load its trusted roots
+    /// (`Options.prepare_tls`), or null when it loaded them; under `used_lock`.
+    roots_error: ?anyerror = null,
     used_lock: Io.Mutex = .init,
 
     /// `options.url` must outlive the client.
@@ -507,6 +515,15 @@ pub const Client = struct {
     /// connection it failed on is closed, where `std.http` would keep it for
     /// the next request to fail on too. Null when it couldn't go out.
     fn openSent(c: *Client, method: Method, uri: std.Uri, options: std.http.Client.RequestOptions, body: ?[]u8) Io.Cancelable!?std.http.Client.Request {
+        // Before any kept connection is taken, so a failure leaves none to release.
+        if (c.options.prepare_tls) |prepare| {
+            prepare(&c.http, uri) catch |err| {
+                if (err == error.Canceled) return error.Canceled;
+                c.setRootsError(err);
+                return null;
+            };
+            c.setRootsError(null);
+        }
         var fresh = false;
         while (true) {
             var with = options;
@@ -567,6 +584,20 @@ pub const Client = struct {
         var host: [Io.net.HostName.max_len]u8 = undefined;
         const to = criteriaOf(uri, &host) orelse return null;
         return try c.http.connectTcp(to.host, to.port, to.protocol);
+    }
+
+    /// Why the last request never went out because its trusted roots did not
+    /// load, or null when they loaded. The host shows it as the server's reason.
+    pub fn rootsError(c: *Client) ?anyerror {
+        c.used_lock.lockUncancelable(c.io);
+        defer c.used_lock.unlock(c.io);
+        return c.roots_error;
+    }
+
+    fn setRootsError(c: *Client, err: ?anyerror) void {
+        c.used_lock.lockUncancelable(c.io);
+        defer c.used_lock.unlock(c.io);
+        c.roots_error = err;
     }
 
     /// Notes that a request starts or ends now, and returns how long none
@@ -815,6 +846,27 @@ test "a header that can't go out as it is never does, and the request ends refus
     // A sign-in request is refused too: there, CR LF would abort in `std.http`.
     try c.fetch(4, .post, "http://127.0.0.1:1/token", "x", "text/plain", &.{.{ .name = "X-Team", .value = "a\r\nb" }});
     try testing.expectEqual(@as(u16, 0), (try c.next(10_000)).fetched.status);
+}
+
+test "a request whose trusted roots don't load never goes out, and the client says why until they load" {
+    const Roots = struct {
+        var fail = true;
+        fn prepare(_: *std.http.Client, _: std.Uri) anyerror!void {
+            if (fail) return error.SslCertFileUnusable;
+        }
+    };
+    // Nothing listens on port 1, so a request that does go out breaks.
+    var c: Client = undefined;
+    try c.init(testing.io, testing.allocator, .{ .url = "http://127.0.0.1:1/mcp", .prepare_tls = &Roots.prepare });
+    defer c.deinit();
+    try testing.expectEqual(@as(?anyerror, null), c.rootsError());
+    try c.send(1, .post, "{}", &.{});
+    try testing.expectEqual(Ending.broken, (try c.next(10_000)).ended.how);
+    try testing.expectEqual(@as(?anyerror, error.SslCertFileUnusable), c.rootsError());
+    Roots.fail = false;
+    try c.send(2, .post, "{}", &.{});
+    try testing.expectEqual(Ending.broken, (try c.next(10_000)).ended.how);
+    try testing.expectEqual(@as(?anyerror, null), c.rootsError());
 }
 
 test "a request past the slots waits for one, oldest first, and one cancelled while it waits never goes out" {

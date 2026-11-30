@@ -319,27 +319,37 @@ class McpToolsReadyTests(unittest.TestCase):
 
             orig_communicate = subprocess.Popen.communicate
             grandchild_conn: socket.socket | None = None
+            target_proc: subprocess.Popen | None = None
+            started: float | None = None
+            drain_finished: float | None = None
 
             def await_grandchild_then_communicate(proc_self, input=None, timeout=None):
-                nonlocal grandchild_conn
-                if timeout is not None:
-                    subprocess.Popen.communicate = orig_communicate
+                nonlocal grandchild_conn, target_proc, started, drain_finished
+                if target_proc is None and timeout is not None:
+                    target_proc = proc_self
                     conn, _ = ready_srv.accept()
                     grandchild_conn = conn
                     if not conn.recv(1):
                         raise AssertionError("grandchild closed signal socket without sending")
-                return orig_communicate(proc_self, input=input, timeout=timeout)
+                    started = time.monotonic()
+                try:
+                    return orig_communicate(proc_self, input=input, timeout=timeout)
+                finally:
+                    if proc_self is target_proc:
+                        drain_finished = time.monotonic()
 
             kwargs = {}
             if "timeout_s" in inspect.signature(mcp_tools_ready.run_one).parameters:
                 kwargs["timeout_s"] = 0.4
 
             subprocess.Popen.communicate = await_grandchild_then_communicate
-            started = time.monotonic()
             try:
                 with self.assertRaises(subprocess.TimeoutExpired):
                     mcp_tools_ready.run_one(str(fake_bin), 1, fixture, sys.executable, **kwargs)
-                elapsed = time.monotonic() - started
+                self.assertIsNotNone(started)
+                self.assertIsNotNone(drain_finished)
+                assert started is not None and drain_finished is not None
+                elapsed = drain_finished - started
                 self.assertLess(elapsed, TIGHT_TIMEOUT_CEILING_S)
                 self.assertTrue(grandchild_pid_file.exists(), "grandchild pid file was not written before timeout")
                 grandchild_pid = int(grandchild_pid_file.read_text().strip())
@@ -458,12 +468,14 @@ class McpToolsReadyTests(unittest.TestCase):
             ready_srv.settimeout(OWNER_READY_DEADLINE_S)
 
             orig_communicate = subprocess.Popen.communicate
+            target_proc: subprocess.Popen | None = None
             started: float | None = None
             drain_finished: float | None = None
 
             def await_setsid_then_communicate(proc_self, input=None, timeout=None):
-                nonlocal started, drain_finished
-                if started is None and timeout is not None:
+                nonlocal target_proc, started, drain_finished
+                if target_proc is None and timeout is not None:
+                    target_proc = proc_self
                     conn, _ = ready_srv.accept()
                     try:
                         if not conn.recv(1):
@@ -474,7 +486,8 @@ class McpToolsReadyTests(unittest.TestCase):
                 try:
                     return orig_communicate(proc_self, input=input, timeout=timeout)
                 finally:
-                    drain_finished = time.monotonic()
+                    if proc_self is target_proc:
+                        drain_finished = time.monotonic()
 
             timeout_s = 0.3
             subprocess.Popen.communicate = await_setsid_then_communicate

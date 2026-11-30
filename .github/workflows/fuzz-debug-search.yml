@@ -12,6 +12,7 @@ on:
       - build.zig
       - src/fuzz_targets.zig
       - tests/fuzz/targets.json
+      - scripts/fuzz_nightly.py
       - .github/workflows/fuzz-debug-search.yml
   workflow_dispatch:
 
@@ -39,4 +40,4 @@ jobs:
           cache-key: ci-unit-ReleaseSafe
 
       - name: Run Debug fuzz search
-        run: zig build fuzz -Dfuzz-target=url_policy --fuzz=1000
+        run: python3 -m scripts.fuzz_nightly check --target url_policy --iterations 1000

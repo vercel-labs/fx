@@ -3998,8 +3998,14 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
             });
         // Nothing in the reply needs the catalog, so its first load runs
         // while the client goes on (`awaitFirstCatalogLoad`).
-        var no_cancel = std.atomic.Value(bool).init(false);
-        state.capability_resolver.startLoad(state.alloc, startup_catalog, serverCatalogInput(state, &no_cancel));
+        state.capability_resolver.startLoad(state.alloc, startup_catalog, serverCatalogInput(state, null));
+        // The checks below read the start model, which the catalog's Token
+        // Pass marks can change, so a check that reads the catalog takes its
+        // first load and the answer first.
+        if (startupChecksReadCatalog(state)) {
+            _ = try resolveSelectedModelCapabilities(state, startup_catalog);
+            if (comptime !host_target.is_wasm) takeTokenPassAnswer(state);
+        }
     }
 
     if (state.cfg.effort_override) |raw| {
@@ -4069,8 +4075,17 @@ fn resolveSelectedModelCapabilities(
     );
 }
 
+/// Whether `initialize`'s `--effort`, `--fast` or `ultrafast_mode` check
+/// reads the catalog: each does only for a value other than its default.
+fn startupChecksReadCatalog(state: *const ServerState) bool {
+    if (state.ultrafast_mode or (state.cfg.fast_override orelse false)) return true;
+    const raw = state.cfg.effort_override orelse return false;
+    const effort = types.ReasoningEffort.parse(raw) orelse return false;
+    return !effort.isDefault();
+}
+
 /// The catalog request for the server's own credential.
-fn serverCatalogInput(state: *const ServerState, cancel_flag: *std.atomic.Value(bool)) model_catalog.FetchInput {
+fn serverCatalogInput(state: *const ServerState, cancel_flag: ?*std.atomic.Value(bool)) model_catalog.FetchInput {
     return .{
         .access = if (state.cfg.auth_mode == .host_managed)
             .host_managed
@@ -4094,9 +4109,12 @@ fn serverCatalogInput(state: *const ServerState, cancel_flag: *std.atomic.Value(
 /// no catalog at start.
 fn awaitFirstCatalogLoad(state: *ServerState) model_capabilities.ResolveError!void {
     if (!state.initialized or state.cfg.minimalKernel()) return;
-    if (state.capability_resolver.state != .idle) return;
     const provider = catalogProviderFor(state, state.provider) orelse return;
-    _ = try resolveSelectedModelCapabilities(state, provider);
+    const input = serverCatalogInput(state, null);
+    // A catalog loaded for another provider or access, such as a saved
+    // chat's, does not answer for the server's own.
+    if (state.capability_resolver.holdsCatalogFor(provider, input.access)) return;
+    try state.capability_resolver.refreshWithin(state.alloc, provider, input, gateway_provider.catalog_connect_wait_ms);
 }
 
 /// Applies a host-supplied reasoning effort override to sessions created after
