@@ -286,7 +286,7 @@ Other runs start only on request:
 
 | Run | Command |
 | --- | --- |
-| macOS checks | `gh workflow run macos.yml --ref your-branch`, or add the `ci:macos` label |
+| macOS checks (branches in `vercel-labs/fx`) | `gh workflow run macos.yml --ref your-branch`, or add the `ci:macos` label |
 | libfx durable-session and MCP model checks | `gh workflow run ci.yml --ref your-branch` |
 | PGSO qualification | `gh workflow run pgso-macos-arm64.yml --ref your-branch` |
 | Linux PGSO qualification | `gh workflow run pgso-linux-arm64.yml --ref your-branch` or `pgso-linux-x86_64.yml` |
@@ -296,7 +296,7 @@ Other runs start only on request:
 | Fuzzing of one target | `gh workflow run fuzz.yml --ref your-branch -f target=<target>` |
 | Unit tests with ThreadSanitizer | `gh workflow run tsan.yml --ref your-branch` |
 
-Only maintainers can start these runs or add the `ci:macos` label. If you're an outside contributor and your change needs one of them, ask in the pull request and a maintainer will start it. If CI doesn't start at all on your first pull request, a maintainer may need to approve the workflow run.
+Only maintainers can start these runs or add the `ci:macos` label, and `gh workflow run --ref` takes only branches in `vercel-labs/fx`. For a fork pull request, ask a maintainer to add `ci:macos`, and then a push or a close and reopen starts the macOS run. If CI doesn't start at all on your first pull request, a maintainer may need to approve the workflow run.
 
 ## Mark it ready for review
 
