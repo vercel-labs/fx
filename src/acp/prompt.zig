@@ -1710,12 +1710,7 @@ pub fn handlePromptWithInputId(
         unused_v2_input_id = null;
         return .{ .rpc_error = .{
             .code = ErrorCode.invalid_request,
-            .message = if (session.provider == .codex)
-                credentials.missing_chatgpt_credential_message
-            else if (session.provider == .grok)
-                credentials.missing_grok_credential_message
-            else
-                credentials.missing_credential_message,
+            .message = server.missingCredentialMessage(session.provider),
         } };
     }
     if (!ultrafastPromptAllowed(state, session)) {

@@ -13432,3 +13432,39 @@ test "google_subscription 401 refreshes once with account id and replays; a seco
         try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
     }
 }
+
+test "processQueuedPrompt clears google_sign_in_required across resend retry so subsequent HTTP error keeps its detail" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{ .status = .unauthorized, .err_body = "{\"error\":{\"message\":\"Invalid token\"}}" },
+        .{ .status = .internal_server_error, .retry_after_seconds = 1, .err_body = "{\"error\":{\"message\":\"Backend exploded\"}}" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.credential_refresh_error = error.GoogleSignInRequired;
+
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    hooks.continue_on_need_user = &continue_flag;
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    config.recovery_retry_budget_ms = 100;
+
+    var job = fixture.job();
+    job.provider = .google;
+    job.model = @constCast("gemini-4-hydrogen");
+    job.api_key = @constCast("ya29.initial");
+    job.credential_source = .google_subscription;
+    job.account_id = @constCast("sub-google-1");
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
+    try std.testing.expectEqual(std.http.Status.internal_server_error, hooks.http_status.?);
+    try std.testing.expect(hooks.http_detail != null);
+    try std.testing.expect(std.mem.find(u8, hooks.http_detail.?, "Backend exploded") != null);
+    try std.testing.expect(std.mem.find(u8, hooks.http_detail.?, "Sign in with Google again") == null);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+}

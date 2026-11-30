@@ -536,6 +536,16 @@ fn credentialMatchesProvider(
     return model_provider.authorizesCredential(provider, source);
 }
 
+pub fn missingCredentialMessage(provider: model_provider.ProviderId) []const u8 {
+    return switch (provider) {
+        .gateway => credentials.missing_credential_message,
+        .codex => credentials.missing_chatgpt_credential_message,
+        .grok => credentials.missing_grok_credential_message,
+        .google => credentials.missing_google_credential_message,
+        .configured => "Configured provider authentication is unavailable",
+    };
+}
+
 fn credentialReadyAt(
     source: ?types.CredentialSource,
     token: []const u8,
@@ -3960,12 +3970,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
             if (routed_credential == null) {
                 return state.writer.writeError(alloc, msg.id, .{
                     .code = ErrorCode.invalid_request,
-                    .message = if (state.provider == .codex)
-                        credentials.missing_chatgpt_credential_message
-                    else if (state.provider == .grok)
-                        credentials.missing_grok_credential_message
-                    else
-                        credentials.missing_credential_message,
+                    .message = missingCredentialMessage(state.provider),
                 });
             }
             break :routed &routed_credential.?;
@@ -3973,12 +3978,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         if (credential.token.len == 0 and credential.source != .configured) {
             return state.writer.writeError(alloc, msg.id, .{
                 .code = ErrorCode.invalid_request,
-                .message = if (state.provider == .codex)
-                    credentials.missing_chatgpt_credential_message
-                else if (state.provider == .grok)
-                    credentials.missing_grok_credential_message
-                else
-                    credentials.missing_credential_message,
+                .message = missingCredentialMessage(state.provider),
             });
         }
         adoptServerCredential(state, credential);
@@ -4661,12 +4661,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                 if (!selected) {
                     return state.writer.writeError(alloc, msg.id, .{
                         .code = ErrorCode.invalid_request,
-                        .message = if (session.provider == .codex)
-                            credentials.missing_chatgpt_credential_message
-                        else if (session.provider == .grok)
-                            credentials.missing_grok_credential_message
-                        else
-                            "Configured provider authentication is unavailable",
+                        .message = missingCredentialMessage(session.provider),
                     });
                 }
             }
@@ -4774,12 +4769,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                 break :credential prepared orelse
                     return state.writer.writeError(alloc, msg.id, .{
                         .code = ErrorCode.invalid_request,
-                        .message = if (target == .codex)
-                            credentials.missing_chatgpt_credential_message
-                        else if (target == .grok)
-                            credentials.missing_grok_credential_message
-                        else
-                            credentials.missing_credential_message,
+                        .message = missingCredentialMessage(target),
                     });
             };
             defer if (staged_credential) |*credential| credential.deinit(alloc);
@@ -6937,4 +6927,88 @@ test "eb03: $/cancel_request traces unqueued steering cancellation" {
     const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
     defer alloc.free(trace);
     try std.testing.expect(std.mem.find(u8, trace, "event=cancel_steering_not_queued") != null);
+}
+
+test "ACP setConfigOption provider=google reports Google guidance when no credential exists" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    var env_map = std.process.Environ.Map.init(alloc);
+    defer env_map.deinit();
+    try env_map.put("HOME", home);
+    try env_map.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&env_map);
+    defer io_mod.resetEnvironForTest();
+
+    const Capture = struct {
+        buf: std.ArrayList(u8) = .empty,
+        alloc: Allocator,
+
+        fn write(raw: ?*anyopaque, frame: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try self.buf.appendSlice(self.alloc, frame);
+        }
+    };
+    var capture = Capture{ .alloc = alloc };
+    defer capture.buf.deinit(alloc);
+
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = undefined,
+        .writer = jsonrpc.Writer.initCallback(&capture, Capture.write),
+    };
+    const StubChatUrl = struct {
+        fn resolve(_: ?*anyopaque, fallback: []const u8) []const u8 {
+            return fallback;
+        }
+    };
+    state.cfg.auth_mode = .local;
+    state.cfg.credential_override = null;
+    state.cfg.minimal_kernel = false;
+    state.cfg.gateway_provider = .{
+        .oauth_transport = @import("../core/auth/oauth_transport.zig").unavailable_provider,
+        .chat_url = .{ .resolve_fn = StubChatUrl.resolve },
+    };
+    state.cfg.secret_store = @import("../core/hosts/native_secret_store.zig").provider;
+    state.active_session = .{
+        .session_id = try alloc.dupe(u8, "s-google-missing"),
+        .model = try alloc.dupe(u8, "openai/gpt-5"),
+        .mode = "default",
+        .workspace_root = home,
+        .api_key = &.{},
+        .agent_step_limit = 1,
+        .max_tool_result_bytes = 1024,
+        .fast_mode = false,
+        .effort = .auto,
+        .first_call_tool_choice = .auto,
+        .permission_mode = .ask,
+        .permission_rules = .{},
+        .session_rt = session_runtime.SessionRuntime.init(10),
+        .cancel_flag = std.atomic.Value(bool).init(false),
+        .pending_prompt_id = null,
+    };
+    defer destroyActiveSession(&state);
+
+    var msg = jsonrpc.Message{
+        .id = .{ .integer = 7 },
+        .method = "session/set_config_option",
+        .params_raw = "{\"sessionId\":\"s-google-missing\",\"configId\":\"provider\",\"value\":\"google\"}",
+    };
+    try handleSetConfigOption(&state, alloc, &msg);
+
+    try std.testing.expect(std.mem.find(u8, capture.buf.items, "fx login google") != null);
+    try std.testing.expect(std.mem.find(u8, capture.buf.items, "fx login google --api-key") != null);
+    try std.testing.expect(std.mem.find(u8, capture.buf.items, "GEMINI_API_KEY") != null);
+    try std.testing.expect(std.mem.find(u8, capture.buf.items, "Vercel AI Gateway") == null);
+}
+
+test "ACP missingCredentialMessage returns provider-specific guidance for every provider" {
+    try std.testing.expectEqualStrings(credentials.missing_credential_message, missingCredentialMessage(.gateway));
+    try std.testing.expectEqualStrings(credentials.missing_chatgpt_credential_message, missingCredentialMessage(.codex));
+    try std.testing.expectEqualStrings(credentials.missing_grok_credential_message, missingCredentialMessage(.grok));
+    try std.testing.expectEqualStrings(credentials.missing_google_credential_message, missingCredentialMessage(.google));
+    try std.testing.expectEqualStrings("Configured provider authentication is unavailable", missingCredentialMessage(.{ .configured = .{ .len = 0 } }));
 }
