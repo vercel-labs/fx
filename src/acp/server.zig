@@ -1711,7 +1711,12 @@ pub fn awaitPermissionDecision(state: *ServerState, id: u64) types.ToolPermissio
     defer response.deinit(state.alloc);
     if (response.cancelled or response.error_json != null) return .deny;
     const raw = response.result_json orelse return .deny;
-    const parsed = std.json.parseFromSlice(std.json.Value, state.alloc, raw, .{}) catch return .deny;
+    // The tool's permission callback takes a decision, not an error, so an
+    // answer this cannot read is a deny (R4.2), and the trace says why.
+    const parsed = std.json.parseFromSlice(std.json.Value, state.alloc, raw, .{}) catch |err| {
+        debug_trace.logf("acp", "event=permission_answer_dropped bytes={d} err={s}", .{ raw.len, @errorName(err) });
+        return .deny;
+    };
     defer parsed.deinit();
     return parsePermissionDecision(parsed.value) orelse .deny;
 }
@@ -1869,7 +1874,11 @@ fn handleRequestCancellation(
     params: ?[]const u8,
 ) void {
     const raw = params orelse return;
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch return;
+    // A notification gets no answer, so a cancel this cannot read is traced.
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| {
+        debug_trace.logf("acp", "event=cancel_request_dropped bytes={d} err={s}", .{ raw.len, @errorName(err) });
+        return;
+    };
     defer parsed.deinit();
     if (parsed.value != .object) return;
     const value = parsed.value.object.get("requestId") orelse return;
@@ -2967,7 +2976,11 @@ fn notificationTargetsActiveSession(
     params: ?[]const u8,
 ) bool {
     const raw = params orelse return false;
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch return false;
+    // A notification gets no answer, so one this cannot read is traced.
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| {
+        debug_trace.logf("acp", "event=session_notification_dropped bytes={d} err={s}", .{ raw.len, @errorName(err) });
+        return false;
+    };
     defer parsed.deinit();
     const decision = parsedSessionTargetDecision(state, parsed.value);
     if (decision != .exact) {
