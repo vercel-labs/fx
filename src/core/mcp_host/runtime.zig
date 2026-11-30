@@ -83,7 +83,8 @@ fn retireStarted() void {
     _ = retiring.fetchAdd(1, .acq_rel);
 }
 
-fn retireEnded() void {
+/// A retired runtime's servers are gone and its memory is freed: the others may start theirs.
+pub fn retireEnded() void {
     _ = retiring.fetchSub(1, .acq_rel);
 }
 
@@ -963,8 +964,16 @@ pub const Runtime = struct {
         return !r.retired.load(.acquire) and retiring.load(.acquire) != 0;
     }
 
-    /// Ends every waiting request, stops the servers, and joins the owner.
+    /// `teardown`, then the end of the retired count, for a runtime that does not live inside something that is
+    /// freed after it.
     pub fn deinit(r: *Runtime) void {
+        if (r.teardown()) retireEnded();
+    }
+
+    /// Ends every waiting request, stops the servers, and joins the owner. Returns whether the runtime was retired:
+    /// then the caller frees the memory it lives in and calls `retireEnded`, so that nothing counts it as gone while
+    /// that memory is still allocated.
+    pub fn teardown(r: *Runtime) bool {
         r.mutex.lockUncancelable(r.io);
         r.stopping = true;
         r.mutex.unlock(r.io);
@@ -995,8 +1004,7 @@ pub const Runtime = struct {
         r.pin_tracker.deinit(r.gpa);
         const was_retired = r.retired.load(.acquire);
         r.* = undefined;
-        // Its servers are down: the others may start theirs.
-        if (was_retired) retireEnded();
+        return was_retired;
     }
 
     /// Every configured server's status, copied into `alloc`. Waits for the
