@@ -83,16 +83,17 @@ pub fn buildParts(gpa: Allocator, entry: ?cache.Entry, period: Period, now_ms: i
     const e = entry orelse cache.Entry{};
 
     const today: ?cache.Today = if (e.today) |t| (if (t.day == day) t else null) else null;
-    const finished_today = if (e.finished) |f| f.day == day else false;
+    const visible_finished = cache.finishedBy(e.finished, now_ms);
+    const finished_today = if (visible_finished) |f| f.day == day else false;
     const period_available = switch (period) {
         .today => true,
-        .days_7 => available.days_7 and e.finished != null,
-        .month => available.month and e.finished != null,
+        .days_7 => available.days_7 and visible_finished != null,
+        .month => available.month and visible_finished != null,
     };
     const finished: []const report.ModelRow = if (!period_available) &.{} else switch (period) {
         .today => &.{},
-        .days_7 => if (e.finished) |f| f.days_7 else &.{},
-        .month => if (e.finished) |f| f.month else &.{},
+        .days_7 => if (visible_finished) |f| f.days_7 else &.{},
+        .month => if (visible_finished) |f| f.month else &.{},
     };
     const show_today = period == .today or (period_available and finished_today);
     const today_rows: []const report.ModelRow = if (show_today and today != null) today.?.models else &.{};
