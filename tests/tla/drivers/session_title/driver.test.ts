@@ -1,7 +1,8 @@
 // Checks that session_title/driver.ts refuses a bare, empty, or flag-like --only,
-// the --only=<value> form, and a second --only, and writes no report when it
-// does. The stub binary only has to exist: the driver refuses the value while
-// it reads its options, before it creates its output folder.
+// the --only=<value> form, a second --only, and a value that names no surface,
+// and that it writes no report and starts no fx when it does. The stub binary
+// logs when it starts. The driver refuses the value while it reads its options,
+// before it creates its output folder.
 //
 //   bun test ./tests/tla/drivers/session_title/driver.test.ts
 
@@ -23,6 +24,9 @@ const REFUSALS: ReadonlyArray<readonly [string, string[], string]> = [
   ["--only with a value that is a regular expression", ["--only", "("], "names no surface"],
   ["--only with a value that starts with a dash", ["--only", "-x"], "names no surface"],
   ["--only with a name that is no surface, in a list", ["--only", "ask,nope"], "names no surface"],
+  ["--only with an empty name after a comma", ["--only", "ask,"], "has an empty name"],
+  ["--only with an empty name before a comma", ["--only", ",ask"], "has an empty name"],
+  ["--only with only a comma", ["--only", ","], "has an empty name"],
 ];
 
 /// The report folders the driver wrote under `out`. context.ts makes an
@@ -32,17 +36,19 @@ function reports(out: string): string[] {
 }
 
 for (const [name, args, message] of REFUSALS) {
-  test(`driver.ts refuses ${name} before it writes a report`, async () => {
+  test(`driver.ts refuses ${name} before it writes a report or starts fx`, async () => {
     const root = mkdtempSync(join(tmpdir(), "fx-session-title-driver-"));
     try {
+      const started = join(root, "started.log");
       const stub = join(root, "fx");
-      writeFileSync(stub, "stub\n");
+      writeFileSync(stub, `#!/bin/sh\necho started >> '${started}'\n`, { mode: 0o755 });
       const out = join(root, "out");
       const run = await runRefusal(driver, args, { FX_BIN: stub, FX_TLA_OUT: out }, join(root, "driver.log"));
       expect(run.exit).not.toBeNull();
       expect(run.exit).not.toBe(0);
       expect(run.output).toContain(message);
       expect(reports(out)).toEqual([]);
+      expect(existsSync(started)).toBe(false);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
