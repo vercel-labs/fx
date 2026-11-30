@@ -1408,3 +1408,41 @@ test "turn file mutation denial state is local and does not retain approvals" {
     try std.testing.expect(child_denials.preservedOutcome(action_a) == null);
     try std.testing.expect(child_denials.preservedOutcome(action_b) != null);
 }
+
+test "FXC-2336_U2: an equality-disclosure once with no recorded grants falls back to exact read grants" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const target_path = "/workspace/secret.txt";
+    const items = [_]file_mutation_contract.EvaluatedPermissionTarget{.{
+        .kind = .target,
+        .disposition = .target_entry,
+        .path_end = target_path.len,
+        .expected_identity = null,
+        .rule = .none,
+        .session_grant_allowed = false,
+    }};
+    // The fallback reads only the policy targets and the approval fields, never the input.
+    const file_auth: file_mutation_contract.FileExecutionAuthorization = .{
+        .input = undefined,
+        .policy_targets = .{
+            .canonical_target_path = target_path,
+            .anchor = .{
+                .scope = .workspace,
+                .path_end = "/workspace".len,
+                .identity = .{ .device = 0, .inode = 0, .kind = .directory },
+                .relative_components = &.{},
+            },
+            .traversal_directories = &.{},
+            .items = &items,
+            .prompt_required = true,
+        },
+        .read_disclosure_required = true,
+        .approval_intent = .equality_disclosure,
+    };
+    var grants: std.ArrayList(PermissionGrant) = .empty;
+    try appendOnceFileMutationExecutionGrants(arena_state.allocator(), &grants, file_auth, 7);
+    try std.testing.expectEqual(@as(usize, 1), grants.items.len);
+    try std.testing.expectEqualStrings("read", grants.items[0].tool_name);
+    try std.testing.expectEqualStrings(target_path, grants.items[0].target_path);
+    try std.testing.expectEqual(@as(u64, 7), grants.items[0].shell_epoch);
+}

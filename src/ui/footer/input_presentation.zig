@@ -594,8 +594,11 @@ pub fn composeHintRow(
             hint_is_model_line = false;
         }
     }
-    // The agent indicator, such as "fx 2/3 ↓", follows whatever status
-    // shows on the right, as in "fx 3 finished · fx 1/3 ↓".
+    // The right side reads status, then the hidden subagents' count, then the
+    // agent indicator, as in "update ready: ctrl+g to reload · 1 subagent
+    // working · fx 1/3 ↓". When the row is short the count gives way first:
+    // the status names a key to press, and the count also shows in the wait
+    // row and the agent list.
     const status_text = if (ctx.waiting_note.len > 0)
         ctx.waiting_note
     else if (ctx.upgrade_status.len > 0)
@@ -604,22 +607,20 @@ pub fn composeHintRow(
         ctx.gate_status
     else if (ctx.hook_status.len > 0)
         ctx.hook_status
-    else if (ctx.mcp_status.len > 0)
-        ctx.mcp_status
     else
-        ctx.working_note;
+        ctx.mcp_status;
     var indicated_buf: [max_status_line_len + 192]u8 = undefined;
-    const indicated_text = if (ctx.agent_label.len == 0)
-        status_text
-    else if (status_text.len == 0)
-        ctx.agent_label
+    const indicated_text = joinStatusParts(&indicated_buf, &.{ status_text, ctx.working_note, ctx.agent_label });
+    var without_count_buf: [max_status_line_len + 192]u8 = undefined;
+    const without_count: ?[]const u8 = if (status_text.len > 0 and ctx.working_note.len > 0)
+        joinStatusParts(&without_count_buf, &.{ status_text, ctx.agent_label })
     else
-        std.mem.print(&indicated_buf, "{s} · {s}", .{ status_text, ctx.agent_label }) catch ctx.agent_label;
+        null;
     // The armed clear indicator outranks the question suppression: a
     // freeform draft mid-question uses the same double-Esc contract as the
     // composer and needs the same cue. The armed interrupt indicator outranks
     // both: it guards an irreversible cancel of active work.
-    const right: HintRowRight = if (ctx.esc_interrupt_armed)
+    var right: HintRowRight = if (ctx.esc_interrupt_armed)
         .{ .text = esc_interrupt_hint, .kind = .cue }
     else if (ctx.esc_clear_armed)
         .{ .text = "esc again to clear", .kind = .cue }
@@ -630,7 +631,13 @@ pub fn composeHintRow(
     else
         .{ .text = indicated_text, .kind = .status };
     var beside_buf: [max_status_line_len]u8 = undefined;
-    const layout = layoutHintRow(approval_active, ctx, hint_line, hint_is_model_line, right, width, &beside_buf);
+    var layout = layoutHintRow(approval_active, ctx, hint_line, hint_is_model_line, right, width, &beside_buf);
+    if (right.kind == .status and (!layout.right_shown or layout.left_cut)) {
+        if (without_count) |text| {
+            right = .{ .text = text, .kind = .status };
+            layout = layoutHintRow(approval_active, ctx, hint_line, hint_is_model_line, right, width, &beside_buf);
+        }
+    }
 
     const left_style = if (question_hint != null) ui_render.dim_style else ui_render.statusline_style;
     var row: std.ArrayList(u8) = .empty;
@@ -655,7 +662,21 @@ const HintRowLayout = struct {
     left_text: []const u8,
     left_width: u16,
     right_shown: bool,
+    /// Whether the left hint is cut to fit beside the right text.
+    left_cut: bool = false,
 };
+
+/// Joins the non-empty `parts` with " · " in `buf`. A join that does not fit
+/// keeps the last part, the agent indicator, alone.
+fn joinStatusParts(buf: []u8, parts: []const []const u8) []const u8 {
+    var writer: std.Io.Writer = .fixed(buf);
+    for (parts) |part| {
+        if (part.len == 0) continue;
+        if (writer.end > 0) writer.writeAll(" · ") catch return parts[parts.len - 1];
+        writer.writeAll(part) catch return parts[parts.len - 1];
+    }
+    return writer.buffered();
+}
 
 /// Decides how `hint_line` and `right` share `width` columns. The right text
 /// keeps one blank column before it, and the left hint gets the rest. The model
@@ -689,7 +710,7 @@ fn layoutHintRow(
     const cut = display_width.visibleWidthIgnoringAnsi(beside_text) > beside_width;
     const cut_too_far = !hint_is_model_line or beside_width < min_hint_columns;
     if (right.kind == .status and cut and cut_too_far) return whole_row;
-    return .{ .left_text = beside_text, .left_width = beside_width, .right_shown = true };
+    return .{ .left_text = beside_text, .left_width = beside_width, .right_shown = true, .left_cut = cut };
 }
 
 /// A status on the right of the hint row gives way when it would cut the model
@@ -2112,6 +2133,92 @@ test "compose hint row never paints wider than its width" {
             defer row.deinit(std.testing.allocator);
             try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= width);
         }
+    }
+}
+
+/// Returns the text a hint row paints after it moves to its right-side
+/// column, without styles, written into `buf`; empty when it has none.
+fn hintRowRightText(row: []const u8, buf: []u8) []const u8 {
+    var len: usize = 0;
+    var i: usize = 0;
+    var right = false;
+    while (i < row.len) {
+        if (row[i] == 0x1b) {
+            const end = display_width.ansiSequenceEnd(row, i);
+            if (row[end - 1] == 'G') right = true;
+            i = end;
+            continue;
+        }
+        if (right) {
+            buf[len] = row[i];
+            len += 1;
+        }
+        i += 1;
+    }
+    return buf[0..len];
+}
+
+test "compose hint row keeps the subagent count beside the update notice when it fits" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var ctx = testRenderContext(&input);
+    ctx.agent_label = "main ↓";
+    ctx.working_note = "1 subagent working";
+    var left_buf: [256]u8 = undefined;
+    var right_buf: [256]u8 = undefined;
+
+    const both = "update ready: ctrl+g to reload · 1 subagent working · main ↓";
+    const notice_only = "update ready: ctrl+g to reload · main ↓";
+    const cases = [_]struct { width: u16, left: []const u8, right: []const u8 }{
+        .{ .width = 200, .left = "ask · gpt-5.1", .right = both },
+        .{ .width = 120, .left = "ask · gpt-5.1", .right = both },
+        // The permission label gives way first, as it does for any status.
+        .{ .width = 73, .left = "gpt-5.1", .right = both },
+        .{ .width = 68, .left = "gpt-5.1", .right = both },
+        // The count gives way before it would cut the model name, and the
+        // update notice, which names its key, stays.
+        .{ .width = 67, .left = "ask · gpt-5.1", .right = notice_only },
+        .{ .width = 48, .left = "gpt-5.1", .right = notice_only },
+        // Too short for the notice too: the model line has the row, as before.
+        .{ .width = 40, .left = "ask · gpt-5.1", .right = "" },
+    };
+    ctx.upgrade_status = "update ready: ctrl+g to reload";
+    for (cases) |case| {
+        var row = try composeHintRow(std.testing.allocator, false, ctx, case.width);
+        defer row.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings(case.left, hintRowLeftText(row.items, &left_buf));
+        try std.testing.expectEqualStrings(case.right, hintRowRightText(row.items, &right_buf));
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= case.width);
+    }
+
+    // Without the notice the count shows as it always has.
+    ctx.upgrade_status = "";
+    var count_only = try composeHintRow(std.testing.allocator, false, ctx, 200);
+    defer count_only.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("1 subagent working · main ↓", hintRowRightText(count_only.items, &right_buf));
+
+    // Without subagents the notice shows as it always has.
+    ctx.upgrade_status = "update ready: ctrl+g to reload";
+    ctx.working_note = "";
+    var no_count = try composeHintRow(std.testing.allocator, false, ctx, 200);
+    defer no_count.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings(notice_only, hintRowRightText(no_count.items, &right_buf));
+
+    // The count joins any other status the same way.
+    ctx.upgrade_status = "";
+    ctx.working_note = "2 subagents working";
+    ctx.mcp_status = "connecting to 1 MCP server…";
+    var mcp = try composeHintRow(std.testing.allocator, false, ctx, 200);
+    defer mcp.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("connecting to 1 MCP server… · 2 subagents working · main ↓", hintRowRightText(mcp.items, &right_buf));
+
+    // No width paints past the row.
+    ctx.mcp_status = "";
+    ctx.upgrade_status = "update ready · restarts when the turn stops · ctrl+g cancel · esc esc stop turn · /quit skip";
+    for (0..220) |width| {
+        var row = try composeHintRow(std.testing.allocator, false, ctx, @intCast(width));
+        defer row.deinit(std.testing.allocator);
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= width);
     }
 }
 

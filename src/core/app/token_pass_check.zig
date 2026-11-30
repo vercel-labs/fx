@@ -13,6 +13,7 @@ const builtin = @import("builtin");
 const agents = @import("../agents/agents.zig");
 const credentials = @import("../auth/credentials.zig");
 const jwt_claims = @import("../auth/jwt_claims.zig");
+const secret = @import("../auth/secret.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const gateway_provider = @import("../gateway/gateway_provider.zig");
@@ -82,7 +83,8 @@ const max_oidc_token_bytes: usize = 16 * 1024;
 /// Caller owns the result.
 fn oidcSubject(alloc: Allocator, token: []const u8) ?[]u8 {
     if (token.len > max_oidc_token_bytes) return null;
-    var parsed = jwt_claims.parse(alloc, token) catch return null;
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = jwt_claims.parse(&wiping, token) catch return null;
     defer parsed.deinit();
     const owner = claimString(parsed.value.object, "owner_id") orelse return null;
     const project = claimString(parsed.value.object, "project_id") orelse return null;
@@ -663,6 +665,24 @@ test "token pass check: an OIDC token is saved under the team and project it nam
     try std.testing.expect(!std.mem.eql(u8, &named.saved_as.?, &name(alloc, .vercel_oidc_token, other, null, null).?.saved_as.?));
     try std.testing.expect(name(alloc, .vercel_oidc_token, partial, null, null).?.saved_as == null);
     try std.testing.expect(name(alloc, .vercel_oidc_token, "header.%%%.sig", null, null).?.saved_as == null);
+}
+
+test "token pass check: naming an OIDC token gives back no block that still holds its claims" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    var named_buf: [512]u8 = undefined;
+    var partial_buf: [512]u8 = undefined;
+    const named = testOidcToken(&named_buf, "{\"sub\":\"SECRET_MARK\",\"owner_id\":\"team_example\",\"project_id\":\"prj_example\",\"exp\":1}");
+    const partial = testOidcToken(&partial_buf, "{\"sub\":\"SECRET_MARK\",\"owner_id\":\"team_example\",\"exp\":1}");
+    {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        try std.testing.expect(name(scan.allocator(), .vercel_oidc_token, named, null, null).?.saved_as != null);
+        try scan.expectWiped();
+    }
+    {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        try std.testing.expect(name(scan.allocator(), .vercel_oidc_token, partial, null, null).?.saved_as == null);
+        try scan.expectWiped();
+    }
 }
 
 test "token pass check: a credits reply answers only when it names Token Pass" {

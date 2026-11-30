@@ -32,6 +32,7 @@ import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   fakeGatewaySse,
+  fakeGatewayToolCall,
   startDynamicFakeGateway,
   startFakeGateway,
   tokenPassCatalog,
@@ -6254,27 +6255,29 @@ describe("cli: credits", () => {
     "fx ask --model does not wait for a slow credits check before sending the first model request",
     async () => {
       const home = createIsolatedTestHome();
-      const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
+      const tracePath = join(home, "trace.log");
       let creditsResponded = false;
       let creditsRespondedAtFirstRequest: boolean | null = null;
-      let startedAt = 0;
-      let firstRequestMs: number | null = null;
+      let resolveCreditsGate: (() => void) | null = null;
+      const creditsGate = new Promise<void>((resolve) => {
+        resolveCreditsGate = resolve;
+      });
+      const releaseCredits = () => {
+        resolveCreditsGate?.();
+        resolveCreditsGate = null;
+      };
       const gateway = startDynamicFakeGateway(() => {
-        if (firstRequestMs === null) {
-          firstRequestMs = performance.now() - startedAt;
+        if (creditsRespondedAtFirstRequest === null) {
           creditsRespondedAtFirstRequest = creditsResponded;
         }
+        releaseCredits();
         return fakeGatewayFinalText("FAST_CREDITS_ASK");
       }, {
         usage: (url) => {
           if (url.pathname !== "/coding-agent/v1/credits") return null;
-          return new Promise<Response>((resolve) => {
-            const timer = setTimeout(() => {
-              pendingTimers.delete(timer);
-              creditsResponded = true;
-              resolve(Response.json({ balance: "5.00", token_pass: { remaining: "79.92906" } }));
-            }, 1_500);
-            pendingTimers.add(timer);
+          return creditsGate.then(() => {
+            creditsResponded = true;
+            return Response.json({ balance: "5.00", token_pass: { remaining: "79.92906" } });
           });
         },
       });
@@ -6289,8 +6292,9 @@ describe("cli: credits", () => {
           FX_GATEWAY_CHAT_URL: gateway.chatUrl,
           FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
           FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "token_pass",
         };
-        startedAt = performance.now();
         const result = await runFx(
           ["ask", "--json", "--no-save", "--model", FAKE_GATEWAY_MODEL, "Fast start?"],
           { env, timeoutMs: TIMEOUT },
@@ -6298,15 +6302,18 @@ describe("cli: credits", () => {
         expect(result.code, result.stderr).toBe(0);
         expect(result.stdout).toContain("FAST_CREDITS_ASK");
         expect(creditsRespondedAtFirstRequest).toBe(false);
-        expect(firstRequestMs).not.toBeNull();
-        expect(firstRequestMs!).toBeLessThan(1_200);
+        const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+        expect(trace).not.toContain("check wait ended without an answer");
+        expect(trace).not.toContain("first prompt sent before the check answered");
       } finally {
-        for (const timer of pendingTimers) clearTimeout(timer);
+        releaseCredits();
         gateway.stop();
         cleanupIsolatedTestHome(home);
       }
     },
-    TIMEOUT,
+    // Longer than runFx's own TIMEOUT, so the finally block always releases
+    // the held credits answer, even when fx never sends a chat request.
+    2 * TIMEOUT,
   );
 
   test.skipIf(!HAS_API_KEY)(
@@ -10658,4 +10665,177 @@ describe("cli: ask stream events", () => {
     },
     TIMEOUT,
   );
+});
+
+describe.skipIf(process.platform !== "linux")("fx ask on a revoked terminal, Linux", () => {
+  const mcpTool = "mcp_fixture_echo";
+
+  test("a revoked terminal at an MCP question ends the ask quietly with 129 and answers nothing", async () => {
+    const home = realpathSync(createIsolatedTestHome());
+    const dir = join(home, "pty");
+    mkdirSync(dir);
+    const library = join(dir, "stdin-eio-linux.so");
+    const built = Bun.spawnSync(["cc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", join(import.meta.dirname, "fixtures", "stdin-eio-linux.c"), "-o", library, "-ldl"]);
+    expect(built.stderr.toString()).toBe("");
+    expect(built.exitCode).toBe(0);
+    const arm = join(dir, "stdin-eio.arm");
+    const record = join(dir, "stdin-eio.record");
+    const trace = join(home, "trace.log");
+    const wireLog = join(home, "mcp-wire.jsonl");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    writeFileSync(
+      join(home, ".fx", "mcp.json"),
+      JSON.stringify({
+        mcp: {
+          fixture: {
+            type: "local",
+            command: [process.execPath, join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs")],
+            enabled: true,
+            environment: {
+              FX_MCP_WIRE_LOG: wireLog,
+              FX_MCP_PID_PATH: join(home, "mcp.pid"),
+              FX_MCP_MODE: "mrtr_input_required",
+              FX_MCP_COMPACT_FIELD: JSON.stringify({
+                type: "string",
+                title: "Team",
+                oneOf: [
+                  { const: "design", title: "Design" },
+                  { const: "ops", title: "Operations" },
+                ],
+              }),
+              FX_STDIN_EIO_ARM: "/nonexistent-fx-mcp-eio",
+              LD_PRELOAD: "",
+            },
+          },
+        },
+      }),
+    );
+    const gateway = startFakeGateway([
+      fakeGatewayToolCall("select_mcp", "toolbox", { open: mcpTool }),
+      () => {
+        // The terminal fails from here on, when fx reads the question's answer.
+        writeFileSync(arm, "");
+        return fakeGatewayToolCall("call_mcp", "toolbox", { run: mcpTool, arguments: { text: "hello" } });
+      },
+      fakeGatewayFinalText("Team saved.\n"),
+    ]);
+    // The question needs a terminal on stdin, stdout and stderr, as fx ask asks for one only then.
+    mkdirSync(join(dir, "holder"));
+    mkdirSync(join(dir, "holder-err"));
+    const holder = await PtySession.launch({ bin: "/bin/sleep", args: ["600"], env: {}, cwd: home, dir: join(dir, "holder") });
+    const holderErr = await PtySession.launch({ bin: "/bin/sleep", args: ["600"], env: {}, cwd: home, dir: join(dir, "holder-err") });
+    try {
+      const ttyPath = readFileSync(join(dir, "holder", "tty"), "utf8").trim();
+      const errTtyPath = readFileSync(join(dir, "holder-err", "tty"), "utf8").trim();
+      const fx = Bun.spawn(["/bin/sh", "-c", 'exec "$1" ask --auto --no-save "Choose the team." 0<"$2" 1>"$3" 2>"$3"', "sh", FX_BIN, ttyPath, errTtyPath], {
+        cwd: home,
+        env: fxChildEnv({
+          HOME: home,
+          FX_HOME: join(home, ".fx"),
+          AI_GATEWAY_API_KEY: "mcp-eio-key",
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_PERMISSION_MODE: "auto",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_NO_OPEN_BROWSER: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          LD_PRELOAD: library,
+          FX_STDIN_EIO_ARM: arm,
+          FX_STDIN_EIO_RECORD: record,
+          FX_TRACE_LOG: trace,
+          FX_TRACE_SCOPES: "mcp",
+        }),
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        fx.kill("SIGKILL");
+      }, 45_000);
+      try {
+        const exitCode = await fx.exited;
+        expect(timedOut).toBe(false);
+        expect(exitCode).toBe(129);
+        expect(readFileSync(record, "utf8")).toContain("readv-eio");
+        expect(readFileSync(trace, "utf8")).toContain("MCP question not answered server=fixture err=TerminalHungUp");
+        expect(gateway.requests.length).toBe(2);
+      } finally {
+        clearTimeout(timer);
+      }
+    } finally {
+      await holder.dispose();
+      await holderErr.dispose();
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }, 60_000);
+});
+
+describe.skipIf(process.platform !== "linux")("fx ask prompt on a revoked terminal, Linux", () => {
+  test("fx ask --no-save with stdin revoked ends quietly with 129 and writes nothing to stderr", async () => {
+    const home = realpathSync(createIsolatedTestHome());
+    const dir = join(home, "pty");
+    mkdirSync(dir);
+    const library = join(dir, "stdin-eio-linux.so");
+    const built = Bun.spawnSync(["cc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", join(import.meta.dirname, "fixtures", "stdin-eio-linux.c"), "-o", library, "-ldl"]);
+    expect(built.stderr.toString()).toBe("");
+    expect(built.exitCode).toBe(0);
+    const arm = join(dir, "stdin-eio.arm");
+    const record = join(dir, "stdin-eio.record");
+    const errPath = join(dir, "fx.stderr");
+    // The terminal is revoked from the start, so fx's stdin reads fail with EIO.
+    writeFileSync(arm, "");
+    const gateway = startFakeGateway([fakeGatewayFinalText("answer one\n")]);
+    mkdirSync(join(dir, "holder"));
+    const holder = await PtySession.launch({ bin: "/bin/sleep", args: ["600"], env: {}, cwd: home, dir: join(dir, "holder") });
+    try {
+      const ttyPath = readFileSync(join(dir, "holder", "tty"), "utf8").trim();
+      const fx = Bun.spawn(["/bin/sh", "-c", 'exec "$1" ask --no-save 0<"$2" 2>"$3"', "sh", FX_BIN, ttyPath, errPath], {
+        cwd: home,
+        env: fxChildEnv({
+          HOME: home,
+          FX_HOME: join(home, ".fx"),
+          AI_GATEWAY_API_KEY: "stdin-eio-key",
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_NO_OPEN_BROWSER: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          LD_PRELOAD: library,
+          FX_STDIN_EIO_ARM: arm,
+          FX_STDIN_EIO_RECORD: record,
+        }),
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "ignore",
+      });
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        fx.kill("SIGKILL");
+      }, 45_000);
+      try {
+        const exitCode = await fx.exited;
+        expect(timedOut).toBe(false);
+        expect(exitCode).toBe(129);
+        expect(readFileSync(errPath, "utf8")).toBe("");
+        expect(readFileSync(record, "utf8")).toContain("readv-eio");
+        expect(gateway.requests.length).toBe(0);
+      } finally {
+        clearTimeout(timer);
+      }
+    } finally {
+      await holder.dispose();
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }, 60_000);
 });

@@ -29,6 +29,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import { nativeDirArgument, nativeTarballs } from "./native-package.mjs";
 
@@ -48,15 +49,24 @@ for (const { text, source } of fullKernelOnly) {
   assert.ok(code.includes(text), `${source} no longer contains "${text}"; use other text that only the full kernel uses`);
 }
 const withFullKernel = [];
-// A text with a source must still be in that file, as above. The TLS text is
-// the label of the TLS 1.3 key schedule in Zig's standard library.
+// `zig env` prints ZON, and its lib_dir holds Zig's standard library.
+function zigLibDirectory() {
+  const env = spawnSync("zig", ["env"], { encoding: "utf8" });
+  assert.ok(!env.error, `zig env could not run (${env.error?.message}); the TLS marker check reads Zig's standard library, so put zig on PATH`);
+  assert.equal(env.status, 0, `zig env failed: ${env.stderr}`);
+  const match = /\.lib_dir = "([^"]+)"/.exec(env.stdout);
+  assert.ok(match, `zig env printed no lib_dir: ${env.stdout}`);
+  return match[1];
+}
+// The TLS text is the label of the TLS 1.3 client key schedule, which the
+// addon's TLS client gets from Zig's standard library.
+const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
 const leftOutOfLibfx = [
-  { text: "Mcp-Session-Id", source: "src/mcp/protocol/http_headers.zig" },
-  { text: "c hs traffic", source: null },
+  { text: "Mcp-Session-Id", source: resolve(repoRoot, "src/mcp/protocol/http_headers.zig") },
+  { text: "c hs traffic", source: join(zigLibDirectory(), "std/crypto/tls/Client.zig") },
 ];
 for (const { text, source } of leftOutOfLibfx) {
-  if (!source) continue;
-  const code = await readFile(new URL(`../../${source}`, import.meta.url), "utf8");
+  const code = await readFile(source, "utf8");
   assert.ok(code.includes(text), `${source} no longer contains "${text}"; use other text from that area`);
 }
 const withLeftOut = [];
