@@ -1424,8 +1424,8 @@ pub fn joinLinesInsideSecrets(arena: std.mem.Allocator, text: []const u8) ![]con
         }
         const line = if (joined) out.items[line_start..] else text[line_start..line_end];
         const chain_bytes = if (first_join) |start| out.items.len - start else 0;
-        if (next < text.len and inSecretRun(text[next]) and !startsOwnSecret(text, next) and
-            chain_bytes <= max_cut_short_secret_len and secretEndsLine(line))
+        if (next < text.len and inSecretRun(text[next]) and chain_bytes <= max_cut_short_secret_len and
+            secretEndsLine(line) and !startsOwnSecret(text, next))
         {
             if (!joined) {
                 try out.appendSlice(arena, text[0..line_end]);
@@ -1576,7 +1576,12 @@ pub fn maskSecretTailsAfterBreaks(arena: std.mem.Allocator, text: []const u8) ![
             line_start = i;
             continue;
         }
-        if (findSecretSpan(text[next..], 0)) |span| {
+        // A secret that starts inside the next line's first run, after the
+        // `.` or `:` of a name, is lost only where that run reads as a tail;
+        // elsewhere `maskSecrets` finds it, so only the line's start is read.
+        const ends_secret = secretEndsLine(text[line_start..i]);
+        const own = if (ends_secret) ownSecretSpan(text, next) else lineStartSecretSpan(text, next);
+        if (own) |span| {
             const value_start = next + span.prefix_end;
             try out.appendSlice(arena, text[copied..value_start]);
             try out.appendSlice(arena, "[redacted]");
@@ -1586,7 +1591,7 @@ pub fn maskSecretTailsAfterBreaks(arena: std.mem.Allocator, text: []const u8) ![
             line_start = next;
             continue;
         }
-        if (!secretEndsLine(text[line_start..i])) {
+        if (!ends_secret) {
             i += break_len;
             line_start = i;
             continue;
@@ -1644,11 +1649,43 @@ fn indentEnd(text: []const u8, at: usize) usize {
     return end;
 }
 
-/// Whether a secret that masking finds starts at `at` in `text`, read as the
-/// start of a line, so a byte before it, such as the `n` of an escaped break,
-/// does not hide it.
+/// Whether the line that starts at `at` in `text` starts a secret of its own,
+/// as `ownSecretSpan` finds one.
 fn startsOwnSecret(text: []const u8, at: usize) bool {
-    return findSecretSpan(text[at..], 0) != null;
+    return ownSecretSpan(text, at) != null;
+}
+
+/// The secret that masking finds at the start of the line that starts at `at`
+/// in `text`, read as `ownSecretSpan` reads the line, with its offsets
+/// counted from `at`.
+fn lineStartSecretSpan(text: []const u8, at: usize) ?SecretSpan {
+    return findSecretSpan(text[at..lineEnd(text, at)], 0);
+}
+
+/// The first secret that masking finds in the line that starts at `at` in
+/// `text` and that starts in the line's first run of secret bytes, with its
+/// offsets counted from `at`. The line is read as text of its own, so a byte
+/// before it, such as the `n` of an escaped break, does not hide the secret,
+/// and an unquoted value stops at the line's end, not after the next line's
+/// `Bearer` or key. Inside the run a secret can start only after a byte that
+/// cannot be part of a key's name, such as the `.` of `CFG.API_KEY=` or the
+/// `:` of `Authorization:Bearer`.
+fn ownSecretSpan(text: []const u8, at: usize) ?SecretSpan {
+    const line = text[at..lineEnd(text, at)];
+    var start: usize = 0;
+    while (start < line.len and inSecretRun(line[start])) : (start += 1) {
+        if (start > 0 and isAssignmentKeyChar(line[start - 1])) continue;
+        if (findSecretSpan(line, start)) |span| return span;
+    }
+    return null;
+}
+
+/// Where the line that holds `at` in `text` ends: at the next line break, as
+/// `lineBreakLen` reads one, or at the end of `text`.
+fn lineEnd(text: []const u8, at: usize) usize {
+    var end = at;
+    while (end < text.len and lineBreakLen(text, end) == 0) end += 1;
+    return end;
 }
 
 test "maskSecretTailsAfterBreaks masks the part of a secret after a line break" {
@@ -1675,6 +1712,54 @@ test "maskSecretTailsAfterBreaks masks the part of a secret after a line break" 
     // A break after text that is not a secret, or an escaped backslash, stays.
     const kept = "one line\nnext line\\nmore\\\\nTAIL";
     try std.testing.expectEqual(kept.ptr, (try maskSecretTailsAfterBreaks(arena, kept)).ptr);
+}
+
+test "a secret whose key starts inside the first run of the next line stays masked" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const head = "sk-ant-api03-" ++ repeat("A", 40);
+    // Tool payloads, as `/trace` masks them: the key or `Bearer` starts after
+    // the `.` or `:` of a name, not at the line's start.
+    try std.testing.expectEqualStrings(
+        "{\"command\":\"echo ok # " ++ head ++ "\\nCFG.API_KEY='[redacted]'\"}",
+        try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok # " ++ head ++ "\\nCFG.API_KEY='LEAKB1CFGKEY11111'\"}"),
+    );
+    try std.testing.expectEqualStrings(
+        "{\"command\":\"echo ok # " ++ head ++ "\\nAuthorization:[redacted]\"}",
+        try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok # " ++ head ++ "\\nAuthorization:Bearer LEAKB2AUTHBEARER22222\"}"),
+    );
+    // The third line of a split secret's chain.
+    const chain = try maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, head ++ "\nTAIL1\nCFG.API_KEY='CHAIN3LEAK999'"));
+    try std.testing.expect(std.mem.find(u8, chain, "CHAIN3LEAK999") == null);
+    try std.testing.expect(std.mem.find(u8, chain, "TAIL1") == null);
+    // Transcript text: the break before such a line stays, so the second
+    // secret keeps its key and is found.
+    const cfg_line = head ++ "\nCFG.API_KEY='LEAKB3TCFGKEY33333'";
+    try std.testing.expectEqual(cfg_line.ptr, (try joinLinesInsideSecrets(arena, cfg_line)).ptr);
+    const bearer_line = "API_KEY=FIRSTSECRET12345\nAuthorization:Bearer LEAKB4TAUTHBEARER44444";
+    try std.testing.expectEqual(bearer_line.ptr, (try joinLinesInsideSecrets(arena, bearer_line)).ptr);
+}
+
+test "an unquoted value after an escaped break stops at the next escaped break" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings(
+        "{\"command\":\"echo ok\\nDATABASE_URL=[redacted]\\n[redacted]\"}",
+        try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok\\nDATABASE_URL=postgres://u:LEAKB5DBPASS555@h\\nBearer LEAKB5DBBEARER555555\"}"),
+    );
+    try std.testing.expectEqualStrings(
+        "{\"command\":\"echo ok\\nAPI_KEY=[redacted]\\nAPI_KEY='[redacted]'\"}",
+        try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok\\nAPI_KEY=FIRST1234\\nAPI_KEY='LEAKB6SECONDKEY66666'\"}"),
+    );
+    // The break before the next line stays. Its first run reads as the
+    // tail of a value that the break splits, as after any secret that ends
+    // its line.
+    try std.testing.expectEqualStrings(
+        "{\"command\":\"echo ok\\nAPI_KEY=[redacted]\\n  [redacted] done\"}",
+        try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok\\nAPI_KEY=SECRET123\\n  echo done\"}"),
+    );
 }
 
 test "split secret joins keep a secret that starts the next line and reach past a rule and a long token" {
