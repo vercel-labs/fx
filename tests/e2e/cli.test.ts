@@ -9293,6 +9293,42 @@ describe("fx login Token Pass status", () => {
     }
   }, TIMEOUT);
 
+  test("fx teams says when it switches new chats back to AI Gateway and stays quiet when it does not", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-teams-switch-")));
+    const issuer = startCliLoginIssuer({ id: "team_sw", slug: "sw-team", name: "Switch Team" });
+    const gateway = startFakeGateway([]);
+    const env = {
+      ...NO_GATEWAY_AUTH,
+      HOME: home,
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_NO_OPEN_BROWSER: "1",
+      FX_OAUTH_CLIENT_ID: "test-client",
+      FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+    };
+    try {
+      const login = await runFx(["login"], { env });
+      expect(login.code).toBe(0);
+      const settingsPath = join(home, ".fx", "settings.json");
+      const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
+      settings.provider = "google";
+      writeFileSync(settingsPath, JSON.stringify(settings) + "\n", { mode: 0o600 });
+
+      const switched = await runFx(["teams"], { env });
+      expect(switched.code).toBe(0);
+      expect(switched.stdout).toContain("New chats now use Vercel AI Gateway with ");
+      expect(switched.stdout).toContain("To go back, run fx provider google.\n");
+
+      const again = await runFx(["teams"], { env });
+      expect(again.code).toBe(0);
+      expect(again.stdout).not.toContain("New chats now use");
+    } finally {
+      gateway.stop();
+      issuer.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
   test(
     "fx ask --model names the requested model in turn context and keeps the stable prefix unchanged",
     async () => {

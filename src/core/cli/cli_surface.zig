@@ -2199,6 +2199,8 @@ fn runNonInteractiveWithDeps(
             };
             var token_pass_notice: TokenPassLoginNotice = .{};
             defer token_pass_notice.deinit(alloc);
+            var switch_notice: ProviderSwitchLoginNotice = .{};
+            defer switch_notice.deinit(alloc);
             if (!try activateProviderSelection(
                 alloc,
                 cfg,
@@ -2207,12 +2209,13 @@ fn runNonInteractiveWithDeps(
                 .provider_login,
                 .fx_login,
                 &token_pass_notice,
-                null,
+                &switch_notice,
             )) return .handled_failure;
             if (token_pass_notice.line) |line| {
                 try writeStdout(deps, line);
                 try writeStdout(deps, "\n");
             }
+            try switch_notice.write(deps);
             return .handled_success;
         },
         .provider => |rest| {
