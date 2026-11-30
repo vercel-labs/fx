@@ -1215,6 +1215,18 @@ pub fn Runtime(comptime App: type) type {
             try finishLiveSessionTransition(app);
             try noteStoppedSubagentTasks(app, agent);
             try noteKeptQueuedPrompts(app, agent);
+            noteSwitchSaveFailure(app, agent);
+        }
+
+        fn noteSwitchSaveFailure(app: *App, agent: *AppAgent) void {
+            if (comptime !agents.hasAgentField(App, "session_persistence") or
+                !@hasField(@TypeOf(agent.session_persistence), "switch_deferred_save_failure"))
+            {
+                return;
+            }
+            const failure = agent.session_persistence.switch_deferred_save_failure orelse return;
+            agent.session_persistence.switch_deferred_save_failure = null;
+            writeDroppedSaveFailureNotice(app, failure, "session_switch");
         }
 
         fn noteKeptQueuedPrompts(app: *App, agent: *AppAgent) !void {
@@ -1310,6 +1322,7 @@ pub fn Runtime(comptime App: type) type {
             } else {
                 beginLiveSessionCancellation(app, agent);
             }
+            errdefer noteSwitchSaveFailure(app, agent);
             agent.worker.waitUntilIdle();
             try applyIdleLiveSessionTransition(app, agent, background_policy, preserve_scrollback);
         }
@@ -1322,6 +1335,20 @@ pub fn Runtime(comptime App: type) type {
                 @hasDecl(@TypeOf(agent.worker), "countPendingAcceptedUserPrompts"))
             {
                 agent.session_persistence.switch_kept_queued_prompts = agent.worker.countPendingAcceptedUserPrompts();
+            }
+            if (comptime agents.hasAgentField(App, "session_persistence") and
+                @hasField(@TypeOf(agent.session_persistence), "switch_deferred_save_failure"))
+            {
+                if (app.pacer.takeDeferredSaveFailure()) |failure| {
+                    if (agent.session_persistence.switch_deferred_save_failure) |previous| {
+                        debug_trace.logf(
+                            "session",
+                            "save failure notice dropped kind=semantic_notice size=1 reason=superseded_switch save_err={s}",
+                            .{@errorName(previous)},
+                        );
+                    }
+                    agent.session_persistence.switch_deferred_save_failure = failure;
+                }
             }
             app_worker_runtime.Runtime(App).clearPacer(app, agent, "session_switch");
             if (comptime @hasDecl(App, "clearPendingSubmissionForSessionTransition")) {
@@ -1358,6 +1385,7 @@ pub fn Runtime(comptime App: type) type {
                 try app.shell.commitVisibleTranscriptBeforeFreshSession(app.alloc, &app.metrics);
                 beginLiveSessionCancellation(app, agent);
             }
+            errdefer noteSwitchSaveFailure(app, agent);
             retireLiveSessionCompaction(agent);
             clearCachedSessionTitle(app, agent);
             agent.worker.discardEvents(std.heap.c_allocator);
@@ -1954,6 +1982,7 @@ pub fn Runtime(comptime App: type) type {
             }
             const startup_pick = if (comptime @hasDecl(App, "takeStartupPickerGroupRestore")) app.takeStartupPickerGroupRestore(agent) else false;
             try app.prepareLiveSessionResume(agent);
+            errdefer noteSwitchSaveFailure(app, agent);
             var resumed = task.resumed.?;
             task.resumed = null;
             defer resumed.deinit(std.heap.c_allocator);
@@ -2004,6 +2033,7 @@ pub fn Runtime(comptime App: type) type {
             try app.finishLiveSessionResume();
             try noteStoppedSubagentTasks(app, agent);
             try noteKeptQueuedPrompts(app, agent);
+            noteSwitchSaveFailure(app, agent);
             // What the conversion said shows in the session it opened, never
             // the one open before (`SessionOpen.tla` OldKeptUntilInstall). A
             // replay into a detached transcript has written it already.
@@ -2101,6 +2131,7 @@ pub fn Runtime(comptime App: type) type {
             var fork_owned = true;
             errdefer if (fork_owned) fork.close();
             try app.prepareLiveSessionResume(agent);
+            errdefer noteSwitchSaveFailure(app, agent);
             fork_owned = false;
             // The fork is committed: it keeps the source's captures from
             // retention (D98), copied off the UI thread. `copies` and the fork
@@ -2113,6 +2144,7 @@ pub fn Runtime(comptime App: type) type {
             try app.finishLiveSessionResume();
             try noteStoppedSubagentTasks(app, agent);
             try noteKeptQueuedPrompts(app, agent);
+            noteSwitchSaveFailure(app, agent);
             return prompt;
         }
 
@@ -4244,12 +4276,28 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn deinitPersistence(app: *App, agent: *AppAgent) void {
+            if (agent.session_persistence.switch_deferred_save_failure) |failure| {
+                debug_trace.logf(
+                    "session",
+                    "save failure notice dropped kind=semantic_notice size=1 reason=persistence_deinit save_err={s}",
+                    .{@errorName(failure)},
+                );
+                agent.session_persistence.switch_deferred_save_failure = null;
+            }
             closeWritableSession(app, agent);
             agent.session_persistence.deinit(app.alloc);
             finishCaptureMaintenance(app, agent);
         }
 
         pub fn deinitPersistenceForProcessExit(app: *App, agent: *AppAgent) void {
+            if (agent.session_persistence.switch_deferred_save_failure) |failure| {
+                debug_trace.logf(
+                    "session",
+                    "save failure notice dropped kind=semantic_notice size=1 reason=process_exit save_err={s}",
+                    .{@errorName(failure)},
+                );
+                agent.session_persistence.switch_deferred_save_failure = null;
+            }
             closeWritableSession(app, agent);
             agent.session_persistence.deinitForProcessExit(app.alloc);
             finishCaptureMaintenance(app, agent);
@@ -15266,4 +15314,193 @@ test "eb03: failed restore notice still withdraws accepted inputs" {
     var remaining = try app.agent().session_persistence.v2.?.pendingAcceptedInputs(alloc);
     defer remaining.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), remaining.ids.len);
+}
+
+const SwitchSaveNoticeApp = struct {
+    alloc: Allocator,
+    workspace_root: []u8,
+    main_agent: agents.Agent = .{},
+    input_runtime: core_input_runtime.Runtime = .{},
+    terminal_input_runtime: ui_input.Runtime = .{},
+    shell: transcript_runtime.TranscriptRuntime = .{ .layout = .{
+        .rows = 24,
+        .cols = 80,
+        .content_bottom = 21,
+        .divider_top_row = 22,
+        .input_row = 23,
+        .divider_bottom_row = 24,
+        .hint_row = 22,
+    } },
+    metrics: types.Metrics = .{},
+    terminal: shell_runtime.TerminalState = .{},
+    pacer: @import("../../ui/assistant/pacer.zig").AssistantPacer = .{},
+    selected_model: std.ArrayList(u8) = .empty,
+    fast_mode: bool = false,
+    permission_engine: permissions.PermissionEngine = .{},
+    permission_state: struct {
+        authority_mutex: std.Io.Mutex = .init,
+    } = .{},
+
+    fn init(alloc: Allocator, workspace_root: []const u8) !SwitchSaveNoticeApp {
+        return .{
+            .alloc = alloc,
+            .workspace_root = try alloc.dupe(u8, workspace_root),
+        };
+    }
+
+    fn deinit(self: *SwitchSaveNoticeApp) void {
+        self.input_runtime.deinit(self.alloc);
+        self.terminal_input_runtime.deinit(self.alloc);
+        self.shell.deinit(self.alloc);
+        self.pacer.deinit(self.alloc);
+        self.selected_model.deinit(self.alloc);
+        self.permission_engine.deinit(self.alloc);
+        Runtime(SwitchSaveNoticeApp).deinitPersistence(self, self.agent());
+        self.agent().session.deinit(self.alloc);
+        self.agent().worker.deinit(std.heap.c_allocator);
+        self.agent().session_title.deinit(self.alloc);
+        for (self.agent().pending_images.items) |image| types.freeImageAttachment(self.alloc, image);
+        self.agent().pending_images.deinit(self.alloc);
+        self.agent().managed_executions.deinit();
+        self.agent().change_tracker.deinit(std.heap.c_allocator);
+        self.agent().context_snapshot.deinit(self.alloc);
+        self.agent().approval_prompt.deinit(self.alloc);
+        self.agent().question_prompt.deinit(self.alloc);
+        self.alloc.free(self.workspace_root);
+        self.* = undefined;
+    }
+
+    pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+        return &self.main_agent;
+    }
+
+    pub fn writeDomainNotice(self: *SwitchSaveNoticeApp, notice: types.SemanticNotice, record: bool) !void {
+        try self.shell.writeNotice(self.alloc, &self.metrics, notice, record);
+    }
+
+    fn writeTranscriptClassified(
+        self: *SwitchSaveNoticeApp,
+        text: []const u8,
+        record: bool,
+        class: transcript_runtime.RawEntryClass,
+    ) !void {
+        try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, text, record, class);
+    }
+
+    pub fn prepareLiveSessionResume(self: *SwitchSaveNoticeApp, target: *agents.Agent) !void {
+        try Runtime(SwitchSaveNoticeApp).prepareLiveSessionResume(self, target);
+    }
+
+    pub fn finishLiveSessionResume(self: *SwitchSaveNoticeApp) !void {
+        try Runtime(SwitchSaveNoticeApp).finishLiveSessionResume(self);
+    }
+
+    fn stopStream(_: *SwitchSaveNoticeApp, target: *agents.Agent) void {
+        target.stream.active = false;
+    }
+
+    pub fn clearPendingImages(self: *SwitchSaveNoticeApp, target: *agents.Agent) void {
+        self.input_runtime.entities.image_tokens.clearRetainingCapacity();
+        for (target.pending_images.items) |image| types.freeImageAttachment(self.alloc, image);
+        target.pending_images.clearRetainingCapacity();
+    }
+
+    fn toolAdvertisementSet(_: *const SwitchSaveNoticeApp, _: anytype) tool_set_contract.ToolSet {
+        return builtin_tools.advertisement_set;
+    }
+
+    pub fn nextImageId(_: *SwitchSaveNoticeApp, target: *agents.Agent) usize {
+        return image_attachments.allocateImageId(&target.next_image_id);
+    }
+
+    pub fn peekNextImageId(_: *const SwitchSaveNoticeApp, target: *const agents.Agent) usize {
+        return target.next_image_id;
+    }
+
+    fn writeUserPromptCardWithSpacing(_: *SwitchSaveNoticeApp, _: types.UserTurn, _: bool) !void {}
+    fn writeTranscript(self: *SwitchSaveNoticeApp, text: []const u8, record: bool) !void {
+        try self.shell.writeTranscript(self.alloc, &self.metrics, text, record);
+    }
+    fn writeCompletedToolStatus(_: *SwitchSaveNoticeApp, _: types.ToolOutcomeKind, _: []const u8, _: bool) !void {}
+    fn writeCommandOutputChunk(_: *SwitchSaveNoticeApp, _: command_output_content.Stream, _: []const u8, _: bool) !void {}
+    fn flushCommandOutputSummary(_: *SwitchSaveNoticeApp, _: bool) !void {}
+    fn pacerEmit(_: *anyopaque, _: []const u8) anyerror!void {}
+    fn appendAssistantTable(_: *SwitchSaveNoticeApp, _: assistant_presentation.TablePayload) !void {}
+    fn appendAssistantCodeBlock(_: *SwitchSaveNoticeApp, _: assistant_presentation.CodeBlockPayload) !void {}
+    fn appendAssistantThematicRule(_: *SwitchSaveNoticeApp) !void {}
+    fn describeToolActionCompletedWithAdvertised(_: *SwitchSaveNoticeApp, _: anytype, arena: Allocator, call: types.ToolCall, _: ?[]const u8, _: []const []const u8) ![]const u8 {
+        return arena.dupe(u8, call.name);
+    }
+    fn describeToolActionDeniedWithAdvertised(_: *SwitchSaveNoticeApp, _: anytype, arena: Allocator, call: types.ToolCall, _: ?[]const u8, _: []const u8, _: []const []const u8) ![]const u8 {
+        return arena.dupe(u8, call.name);
+    }
+    fn toolRegistry(_: *const SwitchSaveNoticeApp, _: anytype) tool_dispatch.Registry {
+        return builtin_tools.advertisement_set.registry;
+    }
+    fn historicalToolActivityKind(self: *SwitchSaveNoticeApp, _: anytype, call: types.ToolCall) types.ToolActivityKind {
+        return tool_dispatch.toolActivityKindForCall(self.alloc, builtin_tools.advertisement_set.registry, call);
+    }
+};
+
+fn countTranscriptSaveFailureNotices(shell: *const transcript_runtime.TranscriptRuntime) usize {
+    var count: usize = 0;
+    for (shell.notebook.entries.items) |entry| {
+        switch (entry) {
+            .semantic_notice => |notice| {
+                if (std.mem.find(u8, notice.body, "Couldn't save this turn") != null) count += 1;
+            },
+            else => {},
+        }
+    }
+    return count;
+}
+
+test "session switch keeps deferred save-failure notice on screen once after clear" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var app = try SwitchSaveNoticeApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(SwitchSaveNoticeApp).initializePersistence(&app, app.agent(), true);
+    try Runtime(SwitchSaveNoticeApp).beginFresh(&app, app.agent(), .later, null);
+    Runtime(SwitchSaveNoticeApp).enableSessionStores(&app, app.agent());
+
+    // 1. /new (preserve_scrollback = true) while pacer holds a deferred save failure.
+    const turn: types.HistoryTurn = .{ .assistant = .{
+        .user = .{ .text = @constCast("prompt one") },
+        .assistant = @constCast("answer one\n"),
+    } };
+    try app.agent().session_persistence.v2.?.commitTurn(turn, types.ConversationLanguage.default());
+    try app.pacer.enqueue(app.alloc, "answer one\n");
+    var deferred = @import("../../ui/assistant/pacer.zig").DeferredPresentation.fromFinishedPrompt(.{ .turn = turn });
+    deferred.save_failure = error.FileTooBig;
+    try std.testing.expect(app.pacer.deferFinish(deferred));
+
+    try Runtime(SwitchSaveNoticeApp).newSession(&app, app.agent());
+    try std.testing.expectEqual(@as(usize, 1), countTranscriptSaveFailureNotices(&app.shell));
+
+    // A subsequent /new when no deferred save failure remains must not duplicate the notice.
+    try Runtime(SwitchSaveNoticeApp).newSession(&app, app.agent());
+    try std.testing.expectEqual(@as(usize, 0), countTranscriptSaveFailureNotices(&app.shell));
+
+    // 2. /fork (preserve_scrollback = false) while pacer holds a deferred save failure.
+    try app.agent().session_persistence.v2.?.commitTurn(turn, types.ConversationLanguage.default());
+    try app.pacer.enqueue(app.alloc, "answer two\n");
+    var deferred_fork = @import("../../ui/assistant/pacer.zig").DeferredPresentation.fromFinishedPrompt(.{ .turn = turn });
+    deferred_fork.save_failure = error.FileTooBig;
+    try std.testing.expect(app.pacer.deferFinish(deferred_fork));
+
+    try Runtime(SwitchSaveNoticeApp).openForkMenu(&app, app.agent());
+    const chosen = try Runtime(SwitchSaveNoticeApp).submitForkMenu(&app, app.agent(), null);
+    if (chosen) |text| app.alloc.free(text);
+    try std.testing.expectEqual(@as(usize, 1), countTranscriptSaveFailureNotices(&app.shell));
 }
