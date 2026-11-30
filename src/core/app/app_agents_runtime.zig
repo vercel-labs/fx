@@ -1128,7 +1128,8 @@ pub fn Runtime(comptime App: type) type {
             }
             if (comptime !@hasField(App, "screen_owner")) return false;
             const Target = struct { agent: *agents.Agent, screen: *ScreenSlot };
-            const target: Target = if (agent == @as(*const anyopaque, &app.main_agent))
+            // A closed first instance keeps its address, so the address alone does not say it is open.
+            const target: Target = if (agent == @as(*const anyopaque, &app.main_agent) and firstOpen(app))
                 .{ .agent = &app.main_agent, .screen = &app.main_screen }
             else for (app.child_agents.items) |child| {
                 if (agent == @as(*const anyopaque, &child.agent)) break .{ .agent = &child.agent, .screen = &child.screen };
@@ -2273,12 +2274,18 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// How many of the agent on screen's own subagents have a turn going
-        /// while its own turn has ended; 0 while it has a turn of its own. A
-        /// subagent whose turn has ended but is not applied yet counts too,
-        /// as `stateOf` shows it working in the list.
+        /// while its own turn is not on screen; 0 once the loop shows a turn
+        /// of its own. A subagent whose turn has ended but is not applied
+        /// yet counts too, as `stateOf` shows it working in the list.
+        ///
+        /// It reads the loop's stream, not the worker: a subagent's message
+        /// starts main's worker before the loop applies the turn's start, and
+        /// the waiting row keeps its place until the turn's own row takes it
+        /// ("main's waiting row holds its place until the turn a subagent's
+        /// message starts shows" in `src/main.zig`).
         pub fn subagentWaitCount(app: *App) usize {
             const screen = agents.screenAgentOf(app);
-            if (turnInFlight(screen)) return 0;
+            if (screen.stream.active) return 0;
             var count: usize = 0;
             for (app.child_agents.items) |child| {
                 if (ownSubagentWorking(app, screen, child)) count += 1;
@@ -3978,6 +3985,7 @@ pub fn Runtime(comptime App: type) type {
         /// first, or the next instance when `child` is the first row. The
         /// rest of the host keeps running.
         pub fn closeInstance(app: *App, child: *ChildAgent) !void {
+            dropResumeHandoffOnClose(&child.agent, child.id);
             try closeTree(app, &child.agent, child, nextInstanceAfter(app, child), child.id);
             dropHosted(app, child);
         }
@@ -3990,6 +3998,7 @@ pub fn Runtime(comptime App: type) type {
         pub fn closeFirstInstance(app: *App) !void {
             const next = instanceAfterFirst(app) orelse return error.LastInstance;
             const first = &app.main_agent;
+            dropResumeHandoffOnClose(first, "first");
             try closeTree(app, first, null, next, "first");
             visitScreen(app, first, &app.main_screen, {}, shutdownInContext) catch |err| {
                 app_session_runtime.Runtime(App).recordShutdownFailure(&next.agent, err);
@@ -3999,6 +4008,20 @@ pub fn Runtime(comptime App: type) type {
             app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
             app.instances.first_open = false;
             app.permission_state.authority_mutex.unlock(io_mod.getIo());
+            // A clipboard read it started finishes without it, as `dropHosted` forgets a launched one.
+            if (comptime @hasField(App, "clipboard_read")) app.clipboard_read.forget(first);
+        }
+
+        /// An instance closed while fx keeps running is not the one to resume:
+        /// a handoff it held, such as the one Ctrl+G asked for, would make
+        /// the exit or the relaunch reopen the closed conversation and leave
+        /// out the instances still open. The restart then asks the agent on
+        /// screen instead (`app_upgrade_runtime` `handOffForIdleRestart`).
+        fn dropResumeHandoffOnClose(agent: *AppAgent, name: []const u8) void {
+            const intent = agent.session_persistence.resume_handoff_intent;
+            if (intent == .none) return;
+            debug_trace.logf("host", "resume_handoff_dropped reason=instance_closed instance={s} intent={s}", .{ name, @tagName(intent) });
+            agent.session_persistence.resume_handoff_intent = .none;
         }
 
         /// Moves a resume request made on a subagent's screen to the instance

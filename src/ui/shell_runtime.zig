@@ -4,6 +4,7 @@ const builtin = @import("builtin");
 const clipboard_protocol = @import("terminal/clipboard_protocol.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const io_mod = @import("../core/shared/io.zig");
+const child_wait = @import("../core/shared/child_wait.zig");
 const terminal_env = @import("../core/shared/terminal_env.zig");
 const types = @import("../core/shared/types.zig");
 const transcript_runtime = @import("transcript/runtime.zig");
@@ -1074,8 +1075,7 @@ test "TerminalState.read returns 0 when the terminal hangs up" {
         _ = std.c.close(orphan_pipe[0]);
         _ = std.c.close(orphan_pipe[1]);
         _ = std.c.close(res_pipe[1]);
-        var st: c_int = 0;
-        _ = std.c.waitpid(p2, &st, 0);
+        child_wait.reapBlocking(p2);
         var wait_done: [1]u8 = undefined;
         while (true) {
             const r = std.c.read(done_pipe[0], &wait_done, 1);
@@ -1103,8 +1103,7 @@ test "TerminalState.read returns 0 when the terminal hangs up" {
     }
     _ = std.c.close(res_pipe[0]);
     _ = std.c.close(done_pipe[1]);
-    var st: c_int = 0;
-    _ = std.c.waitpid(p1, &st, 0);
+    child_wait.reapBlocking(p1);
 
     try std.testing.expectEqualStrings("OK", msg_buf[0..msg_len]);
 }

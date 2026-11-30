@@ -41,6 +41,7 @@ import {
   isComposerLine,
   isEmptyComposerLine,
   isVolatileTokenStatusRow,
+  lastComposerLine,
   paneExitMatches,
   startDynamicFakeGateway,
   startFakeGateway,
@@ -6678,6 +6679,131 @@ for (const sent of ["prompt", "/new", "/launch"] as const) {
   );
 }
 
+// Ctrl+G on the first instance asks it for the resume handoff while fx 2
+// works. Closing the first instance then, with `/close` (which also lets the
+// restart wait for idle) or with Delete twice in the agent list (which leaves
+// it waiting for fx 2's turn), must not leave its handoff behind: fx restarts
+// into fx 2, the instance still open, whether the closed one saved a turn or
+// not.
+for (const closed of ["saved /close", "pristine /close", "saved delete"] as const) {
+  test.skipIf(!tmuxAvailable())(
+    `upgrade ctrl-g after closing the instance that asked for it (${closed}) restarts into the instance still open`,
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-upgrade-ctrl-g-close-holder-")));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const installDir = join(root, "install");
+      const stderrPath = join(root, "stderr.log");
+      const argvLogPath = join(root, "upgrade-argv.log");
+      mkdirSync(home);
+      mkdirSync(workspace);
+      mkdirSync(installDir);
+      const installedFx = join(installDir, "fx");
+      copyFileSync(FX_BIN, installedFx);
+      chmodSync(installedFx, 0o755);
+
+      let active: TmuxSession | null = null;
+      let secondAsked = () => {};
+      const secondAskedModel = new Promise<void>((resolve) => { secondAsked = resolve; });
+      let releaseSecond = () => {};
+      const secondReleased = new Promise<void>((resolve) => { releaseSecond = resolve; });
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes("AFTER_CLOSE_RELAUNCH")) return fakeGatewayFinalText("ANSWER_AFTER_CLOSE");
+        if (body.includes("SECOND_INSTANCE_WORK")) {
+          secondAsked();
+          await secondReleased;
+          return fakeGatewayFinalText("SECOND_INSTANCE_DONE");
+        }
+        if (body.includes("FIRST_INSTANCE_TURN")) return fakeGatewayFinalText("FIRST_INSTANCE_REPLY");
+        return fakeGatewayFinalText("UNEXPECTED_REQUEST");
+      });
+      const release = startUpgradeServer(root, argvLogPath);
+
+      try {
+        writeFileSync(stderrPath, "");
+        active = await TmuxSession.create({
+          cmd: shellQuote(installedFx),
+          cwd: realpathSync(workspace),
+          env: { ...manualUpgradeEnv(home, gateway, release), FX_PERMISSION_MODE: "full-access" },
+          stderrPath,
+          width: 110,
+          height: 32,
+        });
+        await active.waitForComposer(TIMEOUT);
+        await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+        const version = (await runFx(["--version"])).stdout.trim();
+
+        if (closed !== "pristine /close") {
+          await active.sendText("FIRST_INSTANCE_TURN");
+          await active.waitForReplyAndTurnEnd("FIRST_INSTANCE_REPLY", TIMEOUT);
+        }
+
+        // fx 2 starts a turn that keeps working.
+        await active.sendText("/launch");
+        await active.waitForPane((pane) => pane.includes("fx 2"), TIMEOUT);
+        await active.sendText("SECOND_INSTANCE_WORK");
+        await secondAskedModel;
+
+        // Back on the first instance, Ctrl+G asks it for the handoff and
+        // waits for fx 2's turn.
+        await active.sendKeys("C-x");
+        await active.waitForText("enter switch", TIMEOUT);
+        await active.sendKeys("Up");
+        await active.sendKeys("Enter");
+        await active.waitForPane((pane) => !pane.includes("enter switch") && !pane.includes("SECOND_INSTANCE_WORK"), TIMEOUT);
+        await active.sendHexBytes(["07"]);
+        await active.waitForText("restart pending · ctrl+g cancel", TIMEOUT);
+
+        if (closed === "saved delete") {
+          await active.sendKeys("C-x");
+          await active.waitForText("delete close", TIMEOUT);
+          await active.sendKeys("BSpace");
+          await active.waitForText("press delete again to close this instance", TIMEOUT);
+          await active.sendKeys("BSpace");
+          await active.waitForPane((pane) => pane.includes("esc back") && !pane.includes("delete close"), TIMEOUT);
+          await active.sendKeys("Escape");
+          await active.waitForPane((pane) => !pane.includes("esc back"), TIMEOUT);
+          await active.waitForText("restart pending · ctrl+g cancel", TIMEOUT);
+        } else {
+          await active.sendText("/close");
+          await active.waitForText("restarts when idle", TIMEOUT);
+        }
+        expect(existsSync(argvLogPath)).toBe(false);
+
+        // fx 2's turn ends, and fx restarts into fx 2's conversation.
+        releaseSecond();
+        await active.waitForText(`✓ fx has been updated to v${version} (notes)`, UPGRADE_TIMEOUT);
+        expect(readFileSync(argvLogPath, "utf8")).toContain("\t--upgrade-relaunch");
+        await active.waitForComposer(TIMEOUT);
+        await active.sendText("AFTER_CLOSE_RELAUNCH");
+        await active.waitForText("ANSWER_AFTER_CLOSE", TIMEOUT);
+        const after = gateway.requests.find((request) => request.body.includes("AFTER_CLOSE_RELAUNCH"));
+        expect(after?.body).toContain("SECOND_INSTANCE_WORK");
+        const stderr = readFileSync(stderrPath, "utf8");
+        expect(stderr).not.toContain("relaunch failed");
+        expect(stderr).not.toContain("SessionNotFound");
+
+        await active.sendText("/quit");
+        expect(await active.waitForSessionEnd()).toBe(true);
+        await active.kill();
+        active = null;
+      } finally {
+        releaseSecond();
+        if (active) {
+          try {
+            await active.sendText("/quit");
+          } catch {}
+          await active.kill();
+        }
+        release.stop();
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    UPGRADE_TIMEOUT * 2,
+  );
+}
+
 test("manual upgrade keeps the running build and names it when the stable release is older", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-upgrade-older-")));
   const installedFx = join(root, "fx");
@@ -10324,8 +10450,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 function liveComposerLine(pane: string): string {
-  const lines = pane.split("\n").filter(isComposerLine);
-  return lines[lines.length - 1] ?? "";
+  return lastComposerLine(pane) ?? "";
 }
 
 test.skipIf(!tmuxAvailable())(
