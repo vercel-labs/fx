@@ -14,6 +14,7 @@ const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const ui_terminal = @import("../../ui/terminal/terminal.zig");
 const shared_theme = @import("../shared/theme.zig");
 const mods = @import("mods.zig");
 const mcp_config = mods.mcp_config;
@@ -99,11 +100,51 @@ fn defaultConfirm(_: ?*anyopaque, err_writer: *Writer, verb: PromptVerb, mod_nam
     try err_writer.print("\n{s}{f}? [y/N] ", .{ label, text_utils.terminalSafe(mod_name) });
     try err_writer.flush();
 
+    return readConfirmAnswer(std.Io.File.stdin());
+}
+
+fn readConfirmAnswer(file: std.Io.File) anyerror!bool {
     var read_buf: [256]u8 = undefined;
-    var reader = std.Io.File.stdin().reader(io_mod.getIo(), &read_buf);
-    const line = reader.interface.takeDelimiter('\n') catch return false;
+    var reader = file.reader(io_mod.getIo(), &read_buf);
+    const line = reader.interface.takeDelimiter('\n') catch |err| {
+        if (ui_terminal.lineReadGone(file.handle, err, reader.err)) return error.TerminalHungUp;
+        return false;
+    };
+    if (line == null and ui_terminal.terminalInputGone(file.handle)) return error.TerminalHungUp;
     const answer = std.mem.trim(u8, line orelse "", " \t\r\n");
     return answer.len == 1 and (answer[0] == 'y' or answer[0] == 'Y');
+}
+
+fn confirmFromPipeText(text: []const u8) anyerror!bool {
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    const reader_end: std.Io.File = .{ .handle = pipe[0], .flags = .{ .nonblocking = false } };
+    defer reader_end.close(io_mod.getIo());
+    const writer_end: std.Io.File = .{ .handle = pipe[1], .flags = .{ .nonblocking = false } };
+    try writer_end.writeStreamingAll(io_mod.getIo(), text);
+    writer_end.close(io_mod.getIo());
+    return readConfirmAnswer(reader_end);
+}
+
+test "a [y/N] answer from a pipe: y confirms, any other line declines, and end of input declines" {
+    try std.testing.expect(try confirmFromPipeText("y\n"));
+    try std.testing.expect(try confirmFromPipeText("Y\r\n"));
+    try std.testing.expect(!try confirmFromPipeText("no\n"));
+    try std.testing.expect(!try confirmFromPipeText(""));
+}
+
+test "a [y/N] read from a revoked terminal is a hang-up, not a decline" {
+    const shell_runtime = @import("../../ui/shell_runtime.zig");
+    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
+
+    const pty = try shell_runtime.TestPty.open();
+    var master: ?std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
+    defer if (master) |file| file.close(io_mod.getIo());
+    const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
+    defer slave.close(io_mod.getIo());
+    master.?.close(io_mod.getIo());
+    master = null;
+
+    try std.testing.expectError(error.TerminalHungUp, readConfirmAnswer(slave));
 }
 
 fn parseVerbToken(token: []const u8) ?Verb {
@@ -268,6 +309,8 @@ pub fn run(c: Context, args: []const []const u8) u8 {
     const arena = arena_state.allocator();
     const code = runParsed(c, arena, args) catch |err| code: {
         debug_trace.logf("mods", "mod verb failed err={s}", .{@errorName(err)});
+        // A revoked terminal ends the verb quietly, as the other CLI commands do.
+        if (err == error.TerminalHungUp) break :code output_contracts.terminal_hung_up_exit_code;
         // With stderr closed there is nowhere left to say it; the exit code still does.
         c.err.print("{s}: {s}\n", .{ c.surface.prog(), describeError(err) }) catch {};
         break :code 1;

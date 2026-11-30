@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { completion, createConfiguredProviderFixture as fixture, toolCompletion } from "./fixtures/chat-completions";
 import { collectFiles, runGit, waitForCondition } from "./fixtures/shared-helpers";
+import { PtySession } from "./pty-session";
 import { TmuxSession, tmuxAvailable } from "./tmux-helpers";
 
 const TIMEOUT_MS = 30_000;
@@ -118,6 +119,59 @@ function terminalCommand(args: string[]): string {
   const script = `${fx}; code=$?; printf '\\n__FX_EXIT_%s__\\n' "$code"; exit "$code"`;
   return `/bin/sh -c ${shellQuote(script)}`;
 }
+
+describe.skipIf(process.platform !== "linux")("fx mod add on a revoked terminal, Linux", () => {
+  test.each([
+    ["a read error", { FX_STDIN_KEEP_ISATTY: "1" }, "readv-eio"],
+    ["end of input", { FX_STDIN_KEEP_ISATTY: "1", FX_STDIN_HANGUP_EOF: "1" }, "readv-eof"],
+  ])("a revoked terminal as %s at the install question ends quietly with 129 and installs nothing", async (_how, mode, recorded) => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    const dir = join(f.home, "pty");
+    mkdirSync(dir);
+    const library = join(dir, "stdin-eio-linux.so");
+    const built = Bun.spawnSync(["cc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", join(import.meta.dirname, "fixtures", "stdin-eio-linux.c"), "-o", library, "-ldl"]);
+    expect(built.stderr.toString()).toBe("");
+    expect(built.exitCode).toBe(0);
+    const arm = join(dir, "stdin-eio.arm");
+    const record = join(dir, "stdin-eio.record");
+    const errPath = join(dir, "fx.stderr");
+    // The terminal is revoked from the start, so fx's stdin reads fail with EIO.
+    writeFileSync(arm, "");
+    const folder = makeModFolder(f, "glm", glmManifest("http://127.0.0.1:1/v1", null));
+    mkdirSync(join(dir, "holder"));
+    const holder = await PtySession.launch({ bin: "/bin/sleep", args: ["600"], env: {}, cwd: f.home, dir: join(dir, "holder") });
+    try {
+      const ttyPath = readFileSync(join(dir, "holder", "tty"), "utf8").trim();
+      const fx = Bun.spawn(["/bin/sh", "-c", 'exec "$1" mod add "$2" 0<"$3" 2>"$4"', "sh", FX_BIN, folder, ttyPath, errPath], {
+        cwd: f.workspace,
+        env: { ...f.env, ...mode, LD_PRELOAD: library, FX_STDIN_EIO_ARM: arm, FX_STDIN_EIO_RECORD: record },
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        fx.kill("SIGKILL");
+      }, 45_000);
+      try {
+        const exitCode = await fx.exited;
+        expect(timedOut).toBe(false);
+        const stderr = readFileSync(errPath, "utf8");
+        expect(stderr).toContain("Install glm? [y/N]");
+        expect(stderr).not.toMatch(/Cancelled|ReadFailed|TerminalHungUp|InputOutput|error/);
+        expect(exitCode).toBe(129);
+        expect(readFileSync(record, "utf8")).toContain(recorded);
+        expect(isModLink(f, "glm")).toBe(false);
+      } finally {
+        clearTimeout(timer);
+      }
+    } finally {
+      await holder.dispose();
+      f.close();
+    }
+  }, 60000);
+});
 
 describe("fx mod add", () => {
   test("a folder installs as an enabled mod and records the folder as its source", async () => {
