@@ -1898,7 +1898,9 @@ fn runNonInteractiveWithDeps(
                 },
             };
             defer acp_opts.deinit(alloc);
-            configureCommandTrace(alloc);
+            // `--log-file` wins over FX_TRACE, FX_TRACE_LOG and FX_TRACE_STDERR:
+            // the server opens it, and the trace can be set up only once.
+            if (acp_opts.log_file == null) configureCommandTrace(alloc);
             try cfg.acp_runner.run(alloc, .{
                 .auth_mode = cfg.auth_mode,
                 .default_model = cfg.default_model,
