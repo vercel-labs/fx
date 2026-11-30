@@ -1184,18 +1184,20 @@ pub fn Runtime(comptime App: type) type {
             max_input_len: usize,
         ) !ResolvedEscapeRoute {
             const resolved = decoded;
+            // Mouse reports are not keys, so they leave every armed double
+            // press as it is.
             switch (resolved) {
-                .remapped_byte, .paste_start, .paste_end, .ignore => {},
+                .remapped_byte, .paste_start, .paste_end, .ignore, .mouse_wheel, .mouse_pointer => {},
                 else => disarmCtrlCExit(app, "semantic_action"),
             }
             // Any other semantic key stands down an armed interrupt.
             switch (resolved) {
-                .remapped_byte, .paste_start, .paste_end, .ignore, .escape => {},
+                .remapped_byte, .paste_start, .paste_end, .ignore, .escape, .mouse_wheel, .mouse_pointer => {},
                 else => _ = disarmEscapeInterrupt(app, "semantic_action"),
             }
             // A key such as an arrow, Home, or Ctrl+T ends an armed double-Esc
             // clear too, as a typed key does, so Esc, Left, Esc keeps the
-            // draft. Mouse reports are not keys.
+            // draft.
             switch (resolved) {
                 .remapped_byte, .paste_start, .paste_end, .ignore, .escape, .mouse_wheel, .mouse_pointer => {},
                 else => if (disarmEscapeClear(app)) app.shell.render_requests.request(.footer),
@@ -1218,10 +1220,14 @@ pub fn Runtime(comptime App: type) type {
 
             if (try full_transcript_rt.routeAction(app, agents.screenAgentOf(app), resolved)) {
                 // A Kitty Ctrl+C or Ctrl+L arrives as its byte, which the
-                // transcript takes as its own key. Either ends an armed exit,
-                // as the raw byte does.
+                // transcript takes as its own key. Either ends every armed
+                // double press, as the raw byte does.
                 switch (resolved) {
-                    .remapped_byte => |byte| if (byte == 3) endArmedExitOnCtrlC(app, byte) else disarmCtrlCExit(app, "raw_input"),
+                    .remapped_byte => |byte| {
+                        if (byte == 3) endArmedExitOnCtrlC(app, byte) else disarmCtrlCExit(app, "raw_input");
+                        if (disarmEscapeClear(app)) app.shell.render_requests.request(.footer);
+                        _ = disarmEscapeInterrupt(app, "raw_input");
+                    },
                     else => {},
                 }
                 return .done;
@@ -9805,6 +9811,7 @@ fn expectSurfaceCtrlCEndsArmedExit(surface: ArmedExitSurface) !void {
         .transcript_raw, .transcript_kitty, .transcript_kitty_redraw => activateFullTranscriptForRoutingTest(&app),
     }
     armCtrlCExitForTest(&app.input_runtime, io_mod.milliTimestamp());
+    armEscapeClearForTest(&app.input_runtime, io_mod.milliTimestamp());
 
     switch (surface) {
         .transcript_kitty => try feedRoutingBytes(&app, "\x1b[99;5u"),
@@ -9813,6 +9820,7 @@ fn expectSurfaceCtrlCEndsArmedExit(surface: ArmedExitSurface) !void {
         else => try feedRoutingBytes(&app, "\x03"),
     }
     try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
+    try std.testing.expect(!app.input_runtime.gestures.escapeClearArmed());
     try std.testing.expect(!app.should_exit);
 }
 
@@ -9892,6 +9900,42 @@ test "an Alt chord that fx ignores ends an armed double-Esc clear or interrupt" 
         try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
         try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 150);
         try std.testing.expect(!app.should_exit);
+    }
+}
+
+test "a mouse wheel or pointer report keeps every armed double press" {
+    const alloc = std.testing.allocator;
+    const esc = "\x1b[27u";
+    const reports = [_][]const u8{ "\x1b[<64;10;10M", "\x1b[<0;5;2M" };
+
+    for (reports) |report| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try app.input_runtime.edit_state.input.appendSlice(alloc, "draft");
+        try feedRoutingBytes(&app, esc);
+        try feedRoutingBytes(&app, report);
+        try std.testing.expect(app.input_runtime.gestures.escapeClearArmed());
+        try feedRoutingBytes(&app, esc);
+        try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    }
+
+    for (reports) |report| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+        try feedRoutingBytes(&app, report);
+        try std.testing.expect(app.input_runtime.gestures.ctrlCExitArmed());
+    }
+
+    for (reports) |report| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.agent().stream.active = true;
+        try feedRoutingBytes(&app, esc);
+        try feedRoutingBytes(&app, report);
+        try std.testing.expect(app.input_runtime.gestures.escapeInterruptArmed());
+        try feedRoutingBytes(&app, esc);
+        try std.testing.expect(app.agent().worker.cancel_requested);
     }
 }
 
