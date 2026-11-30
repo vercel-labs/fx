@@ -9,14 +9,19 @@
 \*   - src/core/mcp_host/host.zig: Host.retire, Host.stop (retire, then destroy on a
 \*     thread of its own) and Host.destroy.
 \*   - src/core/mcp_host/runtime.zig: Runtime.retire counts the host in the program's
-\*     retired runtimes, Runtime.deinit ends the count once the servers are gone, and
-\*     a request that could start a server on a runtime that is not retired waits
-\*     while any retired runtime is counted (Runtime.waitsForRetired).
+\*     retired runtimes, Host.destroy ends the count (retireEnded) once the servers are
+\*     gone and the host is freed, and a request that could start a server on a runtime
+\*     that is not retired waits while any retired runtime is counted
+\*     (Runtime.waitsForRetired). Destroyed(h) is that end of the count; the model has no
+\*     memory, so the free before it is not a step.
 \*
 \* HostLifecycle.tla has one host, because a reload keeps its host. A new host comes
 \* only when there was none or the last server went (src/builtins/mcp.zig loadHost:
-\* no config and no note gives null, a failed reload in place starts a new host), and
-\* then the shell swaps hosts. That question is about leases, so it has its own model.
+\* no config and no note returns null without reloading or closing the reused host, a
+\* failed reload in place starts a new host), and then the shell swaps hosts. That
+\* question is about leases, so it has its own model. Once a retired host's leases
+\* finish, Destroyed(h) (`Runtime.shutdown`) stops its servers and releases its mod
+\* pins with collection (`tests/tla/mods/ModServe.tla` RemovedVersionsGo).
 \*
 \* Two hosts and no host (`None`): `cur` is the host the shell uses. A host is
 \* created by the swap that publishes it, and each host is created once.

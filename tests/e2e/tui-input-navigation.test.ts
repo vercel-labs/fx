@@ -899,6 +899,37 @@ tmuxTest(
 );
 
 tmuxTest(
+  "double Esc clears a draft history browsing set aside behind the empty composer",
+  async () => {
+    const active = await startFx(80, 24, true);
+    await setupPromptHistory(active);
+    await typeLiteral(active, "browsed-draft");
+    await waitForActiveFooter(active, (footer) => footer === "┃ browsed-draft");
+
+    // Up recalls the last prompt over the draft, and Ctrl+U clears it, so
+    // history browsing holds the draft behind an empty composer.
+    await active.sendKeys("C-a");
+    await active.sendKeys("Up");
+    await waitForActiveFooter(active, (footer) => footer === "┃ zz-history");
+    await active.sendKeys("C-u");
+    await waitForActiveFooter(active, (footer) => footer.trim() === "┃");
+
+    await active.sendHexBytes(["1b"]);
+    await active.waitForText("esc again to clear", READY_TIMEOUT);
+    await active.sendHexBytes(["1b"]);
+    await active.waitForPane((pane) => !pane.includes("esc again to clear"), READY_TIMEOUT);
+
+    // Down has no draft left to bring back, so only the typed Z shows.
+    await active.sendKeys("Down");
+    await typeLiteral(active, "Z");
+    await waitForActiveFooter(active, (footer) => footer === "┃ Z");
+    expect(active.isAlive()).toBe(true);
+    expectCleanStderr();
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
   "Ctrl+L redraws without clearing the draft or session",
   async () => {
     const active = await startFx(80, 24, true, true, 2);

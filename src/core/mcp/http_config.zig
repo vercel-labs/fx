@@ -15,6 +15,8 @@ pub const EndpointError = error{
     /// A user name or password in the URL.
     EndpointHasCredentials,
     EndpointHasFragment,
+    /// A space or an ASCII control character, a byte up to 0x20 or 0x7f.
+    EndpointHasSpaceOrControl,
     EndpointNoHost,
     /// Neither https nor http.
     EndpointScheme,
@@ -36,6 +38,12 @@ pub fn validateEndpoint(url: []const u8) EndpointError!void {
 
 fn validateEndpointParts(url: []const u8) EndpointError!void {
     const uri = std.Uri.parse(url) catch return error.InvalidEndpoint;
+    // `std.Uri.parse` keeps these bytes, and `std.http` writes the path into the request line as it is, so a CR or LF
+    // would add a header there. They come before the other reasons: a URL with one may read as a host or a path it does
+    // not name.
+    for (url) |byte| {
+        if (byte <= 0x20 or byte == 0x7f) return error.EndpointHasSpaceOrControl;
+    }
     if (uri.user != null or uri.password != null) return error.EndpointHasCredentials;
     if (uri.fragment != null) return error.EndpointHasFragment;
     const host_component = uri.host orelse return error.EndpointNoHost;
@@ -170,10 +178,38 @@ test "MCP endpoint policy names why it refuses a URL, and accepts what it did" {
         .{ .url = "ftp://x.example/mcp", .why = error.EndpointScheme },
         .{ .url = "https://", .why = error.InvalidEndpoint },
         .{ .url = "https://x.example:99999/mcp", .why = error.InvalidEndpoint },
+        .{ .url = "https://x y/mcp", .why = error.EndpointHasSpaceOrControl },
     };
     for (refused) |c| try std.testing.expectError(c.why, validateEndpoint(c.url));
     // The scheme is not case-sensitive here (add's own prefix check is).
-    for ([_][]const u8{ "HTTPS://x.example/mcp", "HTTP://LOCALHOST:8080/mcp", "http://127.0.0.1:80/", "https://x y/mcp" }) |url| try validateEndpoint(url);
+    for ([_][]const u8{ "HTTPS://x.example/mcp", "HTTP://LOCALHOST:8080/mcp", "http://127.0.0.1:80/" }) |url| try validateEndpoint(url);
+}
+
+test "an endpoint with a space or control character is refused for that, before the other reasons a URL can have, so no request line holds it" {
+    var bytes: [0x22]u8 = undefined;
+    for (bytes[0..0x21], 0..) |*byte, b| byte.* = @intCast(b);
+    bytes[0x21] = 0x7f;
+    for (bytes) |byte| {
+        // In the path, in the host, at the end, and in a URL with another fault.
+        const forms = [_][2][]const u8{
+            .{ "http://[::1]:4321/mcp", "X-Injected:1" },
+            .{ "https://x", "y.example/mcp" },
+            .{ "https://x.example/mcp", "" },
+            .{ "http://example.com/mcp", "#part" },
+        };
+        for (forms) |form| {
+            var buffer: [64]u8 = undefined;
+            const url = try std.mem.print(&buffer, "{s}{c}{s}", .{ form[0], byte, form[1] });
+            try std.testing.expectError(error.EndpointHasSpaceOrControl, validateEndpoint(url));
+            try std.testing.expectError(error.InvalidOAuthResource, validateOAuthResource(url));
+        }
+    }
+    try std.testing.expectError(error.EndpointHasSpaceOrControl, validateEndpoint("http://[::1]:4321/mcp\r\nX-Injected:1"));
+    // A string that is no URL at all keeps the words for that.
+    try std.testing.expectError(error.InvalidEndpoint, validateEndpoint("not a url"));
+    // Every other byte is left to the other rules.
+    try validateEndpoint("https://x.example/mcp~!$&'()*+,;=:@");
+    try validateEndpoint("https://x.example/\xc3\xa9");
 }
 
 test "an OAuth resource and client metadata URL follow fx's URL rules" {
@@ -191,7 +227,8 @@ test "an OAuth resource and client metadata URL follow fx's URL rules" {
 }
 
 test "an endpoint, an OAuth resource and a client metadata URL refuse a bracketed host that is no IPv6 literal and a port" {
-    // `std.Uri.parse` takes each of these: it finds the last `]` and the last `:`, and reads the last as host `[::1]` and port 8080.
+    // `std.Uri.parse` takes each of these but the last two: it finds the last `]` and the last `:`, and reads `http://[::1]evil.test:8080/mcp`
+    // as host `[::1]` and port 8080. It refuses the last two itself, an empty port and one past 65535.
     const refused = [_][]const u8{
         "https://[]/mcp",                 "https://[]:443/mcp", "https://[::1]:foo]/mcp",
         "https://[::1]::1]/mcp",          "https://[::1]]/mcp", "https://[::1]:80]/mcp",

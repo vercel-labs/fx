@@ -12,6 +12,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
+import { stdoutFrames } from "./render-lab/tape";
 import { copyV1Fixture, rootSessionIds } from "./saved-sessions";
 import { FAKE_GATEWAY_MODEL, hasEmptyComposer, startFakeGateway, TmuxSession, tmuxAvailable, tmuxRawPasteFlags } from "./tmux-helpers";
 
@@ -329,6 +330,178 @@ test.skipIf(!tmuxAvailable())(
       const settled = await waitForTrace(fixture.tracePath, "theme_update_settled light=true");
       expect(settled.indexOf("event=picker_open_installed")).toBeGreaterThanOrEqual(0);
       expect(settled.indexOf("event=picker_open_installed")).toBeLessThan(settled.indexOf("theme_update_settled"));
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-open artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "an open abandoned on a hidden instance lets a theme change on the shown one apply once its finalize ends",
+  async () => {
+    const fixture = setup();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      writeFileSync(fixture.release, "");
+      const finalizeHeld = join(fixture.root, "finalize-held");
+      const finalizeRelease = join(fixture.root, "finalize-release");
+      Object.assign(fixture.env, {
+        FX_TEST_SESSION_FINALIZE_HELD: finalizeHeld,
+        FX_TEST_SESSION_FINALIZE_RELEASE: finalizeRelease,
+        FX_TRACE_SCOPES: "frame_commit,session,theme",
+      });
+      active = await TmuxSession.create({
+        cmd: `"${FX_BIN}" --instances 2`,
+        cwd: fixture.workspace,
+        env: fixture.env,
+        stderrPath: fixture.stderrPath,
+        width: 100,
+        height: 30,
+      });
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText("/resume");
+      await active.waitForPane((pane) => pane.includes(NEWER) && pane.includes(OLDER), TIMEOUT);
+      await active.sendKeys("Enter");
+      await waitForFile(`${finalizeHeld}.1`);
+      // Esc gives the open up while its worker finalizes; a finalize does
+      // not stop midway, so the worker runs on.
+      await active.sendKeys("Escape");
+      await waitForTrace(fixture.tracePath, "event=picker_open_cancelled reason=escape stage=finalize");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("enter resume") && !stripAnsi(pane).includes(OPENING), TIMEOUT);
+      await active.sendKeys("Escape");
+      await active.waitForPane((pane) => !stripAnsi(pane).includes("enter resume"), TIMEOUT);
+
+      // Instance 2 shows; the first one, never polled while hidden, keeps
+      // the abandoned open.
+      await active.sendHexBytes(["18"]);
+      await active.waitForPane((pane) => pane.includes("Agents 2"), TIMEOUT);
+      await active.sendKeys("Down");
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
+
+      writeFileSync(finalizeRelease, "");
+      turnTerminalLight(active);
+      const settled = await waitForTrace(fixture.tracePath, "theme_update_settled light=true");
+      // No poll of the hidden instance freed the open first.
+      expect(settled).not.toContain("event=picker_open_dropped");
+      // The redraw in the new theme still shows instance 2.
+      await active.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-open artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "Ctrl+X while a row opens closes the picker, so a theme change on the instance it shows applies",
+  async () => {
+    const fixture = setup();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      writeFileSync(fixture.release, "");
+      const finalizeHeld = join(fixture.root, "finalize-held");
+      const finalizeRelease = join(fixture.root, "finalize-release");
+      Object.assign(fixture.env, {
+        FX_TEST_SESSION_FINALIZE_HELD: finalizeHeld,
+        FX_TEST_SESSION_FINALIZE_RELEASE: finalizeRelease,
+        FX_TRACE_SCOPES: "frame_commit,session,theme",
+      });
+      active = await TmuxSession.create({
+        cmd: `${FX_BIN} --instances 2`,
+        cwd: fixture.workspace,
+        env: fixture.env,
+        stderrPath: fixture.stderrPath,
+        width: 100,
+        height: 30,
+      });
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText("/resume");
+      await active.waitForPane((pane) => pane.includes(NEWER) && pane.includes(OLDER), TIMEOUT);
+      await active.sendKeys("Enter");
+      await waitForFile(`${finalizeHeld}.1`);
+      await active.waitForPane((pane) => rowOf(pane, NEWER).includes(OPENING), TIMEOUT);
+
+      // No Esc: the agents list opens over the picker, which closes and
+      // drops the open, as two Esc presses do.
+      await active.sendHexBytes(["18"]);
+      await active.waitForPane((pane) => pane.includes("Agents 2") && !stripAnsi(pane).includes("enter resume"), TIMEOUT);
+      await waitForTrace(fixture.tracePath, "event=picker_open_cancelled reason=picker_closed stage=finalize");
+      await active.sendKeys("Down");
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
+
+      writeFileSync(finalizeRelease, "");
+      turnTerminalLight(active);
+      const settled = await waitForTrace(fixture.tracePath, "theme_update_settled light=true");
+      // No poll of the hidden instance freed the open first.
+      expect(settled).not.toContain("event=picker_open_dropped");
+      await active.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-open artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "fx --resume of a v1 session shows a left-out file name's escape bytes as text",
+  async () => {
+    const fixture = setup();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      const name = "bad\x1b[31m\x1b]999;owned\x07link";
+      const terminal = join(fixture.home, ".fx", "sessions", fixture.v1Ids[1]!, "terminal");
+      mkdirSync(terminal, { recursive: true });
+      symlinkSync("/etc/hosts", join(terminal, name));
+      const tapePath = join(fixture.root, "resume.fxtape");
+      active = await TmuxSession.create({
+        cmd: `${FX_BIN} --resume ${fixture.v1Ids[1]}`,
+        cwd: fixture.workspace,
+        env: { ...fixture.env, FX_TEST_SESSION_OPEN_HELD: undefined, FX_TEST_SESSION_OPEN_RELEASE: undefined, FX_RECORD: tapePath },
+        stderrPath: fixture.stderrPath,
+        width: 100,
+        height: 30,
+      });
+      await active.waitForPane((pane) => stripAnsi(pane).includes("converted without terminal/bad\\x1b[31m\\x1b]999;owned\\x07link"), TIMEOUT);
+      const wire = Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)).toString();
+      expect(wire).toContain("converted without terminal/bad\\x1b[31m");
+      expect(wire).not.toContain("bad\x1b[31m");
+      expect(wire).not.toContain("\x1b]999;owned");
 
       await active.sendText("/quit");
       expect(await active.waitForSessionEnd()).toBe(true);

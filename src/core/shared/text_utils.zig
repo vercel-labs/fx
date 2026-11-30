@@ -544,22 +544,73 @@ pub fn appendTerminalSafeText(
     out: *std.ArrayList(u8),
     raw: []const u8,
 ) error{OutOfMemory}!void {
-    var index: usize = 0;
-    while (index < raw.len) {
-        const byte = raw[index];
-        if (byte == '\n' or byte == '\t') {
-            try out.append(alloc, byte);
-            index += 1;
-            continue;
+    out.print(alloc, "{f}", .{terminalSafeText(raw)}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+}
+
+/// `appendTerminalSafeText` as an owned copy, for outside text that goes
+/// into a notice, such as a saved session's title. Caller owns it.
+pub fn dupeTerminalSafeText(alloc: std.mem.Allocator, raw: []const u8) error{OutOfMemory}![]u8 {
+    return alloc.print("{f}", .{terminalSafeText(raw)});
+}
+
+/// `raw` as a `{f}` format argument, written as `appendTerminalSafeText`
+/// appends it.
+pub fn terminalSafeText(raw: []const u8) TerminalSafeText {
+    return .{ .raw = raw, .one_line = false };
+}
+
+/// As `terminalSafeText`, for a field of one line, such as a file name in a
+/// report: a line break or tab shows as its escape too, so it cannot start a
+/// line that looks like the report's own.
+pub fn terminalSafeTextLine(raw: []const u8) TerminalSafeText {
+    return .{ .raw = raw, .one_line = true };
+}
+
+const TerminalSafeText = struct {
+    raw: []const u8,
+    one_line: bool,
+
+    pub fn format(self: TerminalSafeText, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        const raw = self.raw;
+        var index: usize = 0;
+        while (index < raw.len) {
+            const byte = raw[index];
+            if (!self.one_line and (byte == '\n' or byte == '\t')) {
+                try writer.writeByte(byte);
+                index += 1;
+                continue;
+            }
+            if (!self.one_line and byte == '\r' and index + 1 < raw.len and raw[index + 1] == '\n') {
+                index += 1;
+                continue;
+            }
+            var token_buf: [12]u8 = undefined;
+            const token = escapedToken(raw, index, &token_buf, .controls);
+            try writer.writeAll(token.bytes);
+            index += token.source_len;
         }
-        if (byte == '\r' and index + 1 < raw.len and raw[index + 1] == '\n') {
-            index += 1;
-            continue;
-        }
-        var token_buf: [12]u8 = undefined;
-        const token = escapedToken(raw, index, &token_buf, .controls);
-        try out.appendSlice(alloc, token.bytes);
-        index += token.source_len;
+    }
+};
+
+test "a terminal-safe copy shows controls as escapes and keeps emoji joiners" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { raw: []const u8, text: []const u8, line: []const u8 }{
+        .{ .raw = "", .text = "", .line = "" },
+        .{ .raw = "a\x1b[31mb\x07", .text = "a\\x1b[31mb\\x07", .line = "a\\x1b[31mb\\x07" },
+        .{ .raw = "c1 \xc2\x9b2J", .text = "c1 \\u{009b}2J", .line = "c1 \\u{009b}2J" },
+        .{ .raw = "one\r\ntwo\tthree", .text = "one\ntwo\tthree", .line = "one\\x0d\\x0atwo\\x09three" },
+        .{ .raw = "bad \xff end", .text = "bad \\xff end", .line = "bad \\xff end" },
+        .{ .raw = "team \u{1f469}\u{200d}\u{1f4bb}", .text = "team \u{1f469}\u{200d}\u{1f4bb}", .line = "team \u{1f469}\u{200d}\u{1f4bb}" },
+    };
+    for (cases) |case| {
+        const text = try dupeTerminalSafeText(alloc, case.raw);
+        defer alloc.free(text);
+        try std.testing.expectEqualStrings(case.text, text);
+        const line = try alloc.print("{f}", .{terminalSafeTextLine(case.raw)});
+        defer alloc.free(line);
+        try std.testing.expectEqualStrings(case.line, line);
     }
 }
 

@@ -4041,6 +4041,113 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
+    "with a model chosen by flag, env, settings, or launch profile, the first TUI prompt does not wait for a slow credits check",
+    async () => {
+      for (const mode of ["cli_flag", "env", "settings", "profile", "default"] as const) {
+        const fixture = createModelsMenuFixture();
+        const apiKey = `fake-chosen-model-${mode}-key`;
+        const tracePath = join(fixture.home, "trace.log");
+        let creditsResponded = false;
+        let creditsRespondedAtFirstRequest: boolean | null = null;
+        let resolveCreditsGate: (() => void) | null = null;
+        const creditsGate = new Promise<void>((resolve) => {
+          resolveCreditsGate = resolve;
+        });
+        let resolveCreditsSeen: (() => void) | null = null;
+        const creditsSeen = new Promise<void>((resolve) => {
+          resolveCreditsSeen = resolve;
+        });
+        const releaseCredits = () => {
+          resolveCreditsGate?.();
+          resolveCreditsGate = null;
+        };
+        if (mode === "settings") {
+          writeFileSync(fixture.settingsPath, JSON.stringify({ model: "provider/fast-model" }));
+        } else if (mode === "profile") {
+          const profileDir = join(fixture.home, ".fx", "agents", "custom");
+          mkdirSync(profileDir, { recursive: true });
+          writeFileSync(
+            join(profileDir, "profile.json"),
+            JSON.stringify({ description: "Uses the plain model", model: "provider/plain-model" }),
+          );
+        }
+        gateway = startFakeGateway([
+          () => {
+            if (creditsRespondedAtFirstRequest === null) creditsRespondedAtFirstRequest = creditsResponded;
+            releaseCredits();
+            return fakeGatewayFinalText(`CHOICE_${mode.toUpperCase()}`);
+          },
+        ], {
+          models: tokenPassPickerModels,
+          usage: (url) => {
+            if (url.pathname !== "/coding-agent/v1/credits") return null;
+            resolveCreditsSeen?.();
+            resolveCreditsSeen = null;
+            return creditsGate.then(() => {
+              creditsResponded = true;
+              return Response.json({
+                balance: "12.50",
+                total_used: "1.25",
+                token_pass: { remaining: "79.92906", resets_at: "2026-12-05T08:00:00.000Z" },
+              });
+            });
+          },
+        });
+        try {
+          const env = tokenPassEnv(fixture, gateway, apiKey, tracePath);
+          if (mode === "env") (env as Record<string, string | undefined>).FX_MODEL = "provider/plain-model";
+          const cmd = mode === "cli_flag"
+            ? `${FX_BIN} --model provider/plain-model`
+            : mode === "profile"
+              ? `${FX_BIN} --profile custom`
+              : FX_BIN;
+          session = await TmuxSession.create({
+            cmd,
+            cwd: fixture.workspace,
+            stderrPath: fixture.stderrPath,
+            env,
+            width: 160,
+            height: 40,
+          });
+          await session.waitForComposer(10_000);
+          await creditsSeen;
+          await session.sendText("Go now.");
+          if (mode === "default") {
+            // Release `/credits` once the prompt is submitted so the default path
+            // receives the Token Pass decision within its 2 s wait budget.
+            releaseCredits();
+          }
+          await session.waitForReplyAndTurnEnd(`CHOICE_${mode.toUpperCase()}`, 10_000);
+
+          if (mode === "default") {
+            expect(creditsRespondedAtFirstRequest).toBe(true);
+            expect(gateway.requests.map(chatModelOf)).toEqual(["deepseek/deepseek-v4.1-flash"]);
+          } else {
+            expect(creditsRespondedAtFirstRequest, `mode=${mode}`).toBe(false);
+            expect(readFileSync(tracePath, "utf8"), `mode=${mode}`).not.toContain(
+              "first prompt sent before the check answered",
+            );
+            expect(gateway.requests.map(chatModelOf)).toEqual([
+              mode === "settings" ? "provider/fast-model" : "provider/plain-model",
+            ]);
+          }
+          expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+          await session.sendText("/quit");
+          expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+          session = null;
+        } finally {
+          releaseCredits();
+          await session?.kill();
+          session = null;
+          gateway?.stop();
+          gateway = undefined;
+        }
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
     "a model picked while the Token Pass check runs keeps its place when the check answers",
     async () => {
       const fixture = createModelsMenuFixture();
@@ -5468,6 +5575,107 @@ describe.skipIf(SKIP)("tui: custom shortcuts", () => {
       expect(composerContains(pane, "keep-me")).toBe(true);
       expect(fake.requests).toHaveLength(0);
       expect(session.isAlive()).toBe(true);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test.each([
+    { name: "Alt+J, which fx ignores", keys: ["1b", "6a"] },
+    { name: "Left", keys: ["1b", "5b", "44"] },
+  ])(
+    "$name between two Esc presses ends the double-Esc clear, so the draft stays",
+    async ({ keys }) => {
+      const fixture = createModelsMenuFixture();
+      writeProfile(fixture.settingsPath, { effort: "high", fast_mode: false });
+      const fake = startFakeGateway([fakeGatewayFinalText("ANSWER_KEPT")], { models: CURRENT_CATALOG });
+      session = await openShell(fixture, fake, CURRENT_FAST);
+
+      await session.sendLiteralText("keep-me");
+      await session.waitForPane((pane) => composerContains(pane, "keep-me"), 5_000);
+
+      // Esc arms the clear for 500 ms.
+      await session.sendHexBytes(["1b"]);
+      await session.waitForText("esc again to clear", 2_000);
+      // The key ends the armed clear at once. Left armed, the hint would stay
+      // until its window runs out, after this wait gives up.
+      await session.sendHexBytes(keys);
+      await session.waitForPane((pane) => !pane.includes("esc again to clear"), 300);
+      // So the next Esc arms the clear again and the draft stays.
+      await session.sendHexBytes(["1b"]);
+      const pane = await session.waitForText("esc again to clear", 2_000);
+      expect(composerContains(pane, "keep-me")).toBe(true);
+      expect(fake.requests).toHaveLength(0);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "custom shortcut to a preview command refuses while history browsing holds a draft behind the empty composer",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      writeProfile(fixture.settingsPath, { shortcuts: { "ctrl+f": "/credits" } });
+      const fake = startFakeGateway([fakeGatewayFinalText("PRIOR_REPLY_DONE")], { models: CURRENT_CATALOG });
+      session = await openShell(fixture, fake, CURRENT_FAST);
+      const liveComposer = (pane: string) => {
+        const grid = pane.split("\n");
+        return grid[composerRow(grid) - 1] ?? "";
+      };
+      await session.sendText("prior prompt");
+      await session.waitForPane(replySettled("PRIOR_REPLY_DONE"), TIMEOUT);
+
+      // Up recalls the last prompt over a typed draft, and Ctrl+U clears it,
+      // so history browsing holds the draft behind an empty composer.
+      await session.sendLiteralText("keep my browsed draft");
+      await session.waitForPane((pane) => liveComposer(pane).includes("keep my browsed draft"), TIMEOUT);
+      await session.sendKeys("C-a");
+      await session.sendKeys("Up");
+      await session.waitForPane((pane) => liveComposer(pane).includes("prior prompt"), TIMEOUT);
+      await session.sendKeys("C-u");
+      await session.waitForPane((pane) => liveComposer(pane).trim().length === 1, TIMEOUT);
+
+      await session.sendHexBytes(["06"]);
+      const refused = await session.waitForText("clear the draft to use this shortcut's command", TIMEOUT);
+      expect(liveComposer(refused)).not.toContain("/credits");
+
+      // Down brings the draft back.
+      await session.sendKeys("Down");
+      await session.waitForPane((pane) => liveComposer(pane).includes("keep my browsed draft"), TIMEOUT);
+      expect(fake.requests).toHaveLength(1);
+      expect(session.isAlive()).toBe(true);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "custom shortcut ctrl+f during a running turn ends the double-Esc interrupt, so the turn keeps running",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      writeProfile(fixture.settingsPath, { effort: "high", fast_mode: false, shortcuts: { "ctrl+f": "/version" } });
+      const held = heldFakeGatewayFinalText();
+      const fake = startFakeGateway([held.response], { models: CURRENT_CATALOG });
+      try {
+        session = await openShell(fixture, fake, CURRENT_FAST);
+        await session.sendLiteralText("keep running");
+        await session.sendKeys("Enter");
+        await session.waitForPane(() => fake.requests.length === 1, TIMEOUT);
+
+        // Esc arms the interrupt for one second.
+        await session.sendHexBytes(["1b"]);
+        await session.waitForText("esc again to interrupt", TIMEOUT);
+        // The shortcut ends it at once. Left armed, the hint would stay until
+        // its window runs out, after this wait gives up.
+        await session.sendHexBytes(["06"]);
+        await session.waitForPane((pane) => !pane.includes("esc again to interrupt"), 500);
+        // So the next Esc arms the interrupt again instead of stopping the turn.
+        await session.sendHexBytes(["1b"]);
+        await session.waitForText("esc again to interrupt", 2_000);
+
+        held.release("TURN_KEPT_RUNNING");
+        await session.waitForPane(replySettled("TURN_KEPT_RUNNING"), TIMEOUT);
+        expect(session.isAlive()).toBe(true);
+      } finally {
+        held.dispose();
+      }
     },
     TEST_TIMEOUT,
   );

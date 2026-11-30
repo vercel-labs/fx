@@ -2,6 +2,7 @@
 //! HTTP answer, and environment overrides that point a provider at it.
 const std = @import("std");
 const io_mod = @import("../core/shared/io.zig");
+const testing_listener = @import("../core/shared/testing_listener.zig");
 
 /// Sends `answer` to the first connection, then closes it.
 pub const AnswerServer = struct {
@@ -37,20 +38,32 @@ pub const AnswerServer = struct {
     pub fn start(alloc: std.mem.Allocator, answer: []const u8) !AnswerServer {
         const zio = io_mod.getIo();
         const address: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
-        const state = try alloc.create(State);
-        errdefer alloc.destroy(state);
-        state.* = .{
-            .server = try std.Io.net.IpAddress.listen(&address, zio, .{ .reuse_address = true }),
-            .answer = answer,
+        return serve(alloc, answer, try std.Io.net.IpAddress.listen(&address, zio, .{ .reuse_address = true }));
+    }
+
+    /// `start` on the IPv6 loopback address, or `error.SkipZigTest` on a host without IPv6.
+    pub fn startIpv6Loopback(alloc: std.mem.Allocator, answer: []const u8) !AnswerServer {
+        return serve(alloc, answer, try testing_listener.listenIpv6Loopback(io_mod.getIo()));
+    }
+
+    fn serve(alloc: std.mem.Allocator, answer: []const u8, server: std.Io.net.Server) !AnswerServer {
+        const zio = io_mod.getIo();
+        const state = alloc.create(State) catch |err| {
+            var unused = server;
+            unused.deinit(zio);
+            return err;
         };
+        errdefer alloc.destroy(state);
+        state.* = .{ .server = server, .answer = answer };
         errdefer state.server.deinit(zio);
         const thread = try std.Thread.spawn(.{}, State.run, .{state});
         return .{ .alloc = alloc, .state = state, .thread = thread };
     }
 
-    /// The URL of `path` on this server. The caller frees it.
+    /// The URL of `path` on this server, its address as a URL writes it,
+    /// such as `127.0.0.1:4321` or `[::1]:4321`. The caller frees it.
     pub fn url(self: AnswerServer, alloc: std.mem.Allocator, path: []const u8) ![]u8 {
-        return alloc.print("http://127.0.0.1:{d}{s}", .{ self.state.server.socket.address.getPort(), path });
+        return alloc.print("http://{f}{s}", .{ self.state.server.socket.address, path });
     }
 
     /// Waits for the answer to be sent and releases the server. Returns the
@@ -61,6 +74,20 @@ pub const AnswerServer = struct {
         const failure = self.state.failure;
         self.alloc.destroy(self.state);
         if (failure) |err| return err;
+    }
+
+    /// Releases a server whose client never connected, so its thread does not wait in `accept` forever.
+    pub fn abandon(self: AnswerServer) void {
+        const zio = io_mod.getIo();
+        const wake = std.Io.net.IpAddress.connect(&self.state.server.socket.address, zio, .{ .mode = .stream }) catch {
+            // Nothing can wake `accept` now, so a join would wait forever. Leave the thread and its State alive: the test's leak check then fails.
+            self.thread.detach();
+            return;
+        };
+        wake.close(zio);
+        self.thread.join();
+        self.state.server.deinit(zio);
+        self.alloc.destroy(self.state);
     }
 };
 
@@ -99,3 +126,8 @@ pub const Env = struct {
         self.alloc.destroy(self);
     }
 };
+
+test "an answer server that no client reaches is released by abandon" {
+    const server = try AnswerServer.start(std.testing.allocator, "HTTP/1.1 200 OK\r\n\r\n");
+    server.abandon();
+}

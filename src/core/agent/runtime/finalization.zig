@@ -54,6 +54,11 @@ pub const TurnFinalizationGuard = struct {
     /// them (D103). Borrowed from the turn's arena.
     saved_toolbox_menu: ?types.SavedToolboxMenu = null,
     toolbox_noted: ?types.ToolboxNoted = null,
+    /// The effort this turn asked for, for a model that takes effort changes
+    /// as messages, and the update it sends before its message. Every save of
+    /// the turn carries them, from the first (D106).
+    turn_effort: ?types.ReasoningEffort = null,
+    effort_update: ?types.ReasoningEffort = null,
     lease_allocator: Allocator = std.heap.c_allocator,
     agent_terminal_leases: std.ArrayList([]u8) = .empty,
     /// The turn's settled model calls, in the order they settled, for
@@ -79,7 +84,8 @@ pub const TurnFinalizationGuard = struct {
 
     /// The execution memory fx's history and the recovery checkpoint keep of
     /// this turn: the part after any in-turn compaction cut, with the runtime
-    /// context the turn captured and the model calls it made. `execution`
+    /// context the turn captured, the effort it asked for and the model calls
+    /// it made. `execution`
     /// holds the whole turn; a call settled since the last save is placed
     /// after the steps it holds. Borrows `execution`, the captured texts and
     /// the call records.
@@ -108,6 +114,8 @@ pub const TurnFinalizationGuard = struct {
         with_records.runtime_context = self.captured_runtime_context;
         with_records.toolbox_menu = self.saved_toolbox_menu;
         with_records.toolbox_noted = self.toolbox_noted;
+        with_records.turn_effort = self.turn_effort;
+        with_records.effort_update = self.effort_update;
         return with_records;
     }
 
@@ -345,6 +353,41 @@ pub fn finishExecutionOnlyFailureIfNeeded(
     );
     if (execution.isEmpty()) return false;
 
+    try finishFailedTurn(deps, finalization, job, execution, summary, finish_trace, terminal_materializing, trace_outcome);
+    return true;
+}
+
+/// A turn that a hook stopped before its first request is saved as a failed
+/// turn with its prompt even when it did nothing else, so each stopped turn
+/// keeps its prompt, not only one that happened to hold a turn note.
+pub fn finishFailureKeepingPrompt(
+    deps: *const AgentRuntimeDeps,
+    finalization: *TurnFinalizationGuard,
+    arena: Allocator,
+    job: QueuedPrompt,
+    current_turn_messages: []const ChatMessage,
+    summary: *TurnSummaryAccumulator,
+    finish_trace: *PromptFinishTrace,
+    terminal_materializing: *bool,
+    trace_outcome: []const u8,
+) !void {
+    const execution = try execution_memory.buildExecutionMemory(
+        arena,
+        current_turn_messages,
+    );
+    try finishFailedTurn(deps, finalization, job, execution, summary, finish_trace, terminal_materializing, trace_outcome);
+}
+
+fn finishFailedTurn(
+    deps: *const AgentRuntimeDeps,
+    finalization: *TurnFinalizationGuard,
+    job: QueuedPrompt,
+    execution: types.ExecutionMemory,
+    summary: *TurnSummaryAccumulator,
+    finish_trace: *PromptFinishTrace,
+    terminal_materializing: *bool,
+    trace_outcome: []const u8,
+) !void {
     terminal_materializing.* = true;
     try finishAssistantTerminalWithExecution(
         deps,
@@ -360,7 +403,6 @@ pub fn finishExecutionOnlyFailureIfNeeded(
         null,
         null,
     );
-    return true;
 }
 
 pub fn finalizeRetainedCandidateFailure(

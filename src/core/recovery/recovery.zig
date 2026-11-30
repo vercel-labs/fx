@@ -13,8 +13,10 @@
 //! A wait for a sign-in also resends now and then on
 //! its own, since a login can work again without the user (SignInPoll). A
 //! reply the content filter blocks is resent at once a few times before the
-//! request needs the user (FilterBounded). Comments below name the model
-//! property that pins each rule.
+//! request needs the user (FilterBounded). A send whose effort update
+//! messages the provider refuses goes again at once without them, once per
+//! request (DropsUpdatesOnce). Comments below name the model property that
+//! pins each rule.
 //!
 //! Outside code imports only this file, and this file imports only `std`.
 //! `scripts/check-recovery-boundary.sh` enforces both in CI.
@@ -88,6 +90,16 @@ pub const Failure = struct {
     /// The server's Retry-After, for `rate_limited` and `server`. Zero counts
     /// as absent.
     retry_after_ms: ?u32 = null,
+    /// With `rejected`: the server refused the effort update messages this
+    /// send carried, as a provider the AI Gateway falls back to that takes
+    /// none does. Sending again without them is then a real option.
+    updates_refused: bool = false,
+    /// fx's own words for what failed, such as a custom connection that sent
+    /// no first response within its bound. The status line shows them in
+    /// place of the kind's name until the next failure. Borrowed for the
+    /// `step` call; text longer than `max_cause_text_bytes` is left out. The
+    /// record never holds them, so a resumed request names its kind.
+    cause_text: ?[]const u8 = null,
 
     pub const Kind = enum(u8) {
         /// No path to the gateway; nothing was sent.
@@ -132,6 +144,9 @@ pub const Plan = struct {
 pub const Send = packed struct {
     compact_first: bool = false,
     no_fast: bool = false,
+    /// Leave out the request's effort update messages and name the turn's
+    /// own effort instead.
+    no_effort_updates: bool = false,
 };
 
 pub const Finish = enum { succeeded, cancelled, failed };
@@ -168,7 +183,9 @@ pub const Text = struct {
     len: u8 = 0,
     bytes: [capacity]u8 = @splat(0),
 
-    pub const capacity = 95;
+    /// The most `len` counts. A status that starts with a cause text of
+    /// `max_cause_text_bytes` still fits with any countdown and attempt.
+    pub const capacity = std.math.maxInt(u8);
 
     pub fn slice(text: *const Text) []const u8 {
         return text.bytes[0..text.len];
@@ -185,6 +202,8 @@ pub const State = struct {
     attempt: u16 = 0,
     /// The most recent failure, which the status line names.
     cause: ?Failure.Kind = null,
+    /// Its `Failure.cause_text`, empty when it had none. Never saved.
+    cause_text: Text = .{},
     /// Consecutive failures of `streak_kind`; offline never counts. A
     /// content filter's blocks count here too.
     streak: u8 = 0,
@@ -202,6 +221,9 @@ pub const State = struct {
     wait_until_ms: u64 = 0,
     // The rest is never saved.
     fast: bool = false,
+    /// The rest of this request goes without its effort update messages. A
+    /// new process builds the request again, with them.
+    no_effort_updates: bool = false,
     flowing: bool = false,
     /// When the latest resend went out.
     sent_ms: u64 = 0,
@@ -231,7 +253,7 @@ const Flags = packed struct(u8) {
     unused: u5 = 0,
 };
 
-const RetryLabel = enum { after_failure, compacting, resuming, after_sign_in, after_user, after_content_filter };
+const RetryLabel = enum { after_failure, compacting, resuming, after_sign_in, after_user, after_content_filter, without_effort_updates };
 
 // Policy.
 
@@ -271,6 +293,10 @@ const max_sign_in_wait_seconds: u64 = 999 * 3600 + 59 * 60;
 const record_version: u8 = 1;
 /// Short forms must fit a 48-column row after the two-column status sign.
 const short_columns = 46;
+/// The longest `Failure.cause_text` the status line shows. A custom
+/// connection's longest one is 147 bytes: a 64-byte name, a bound such as
+/// `86399999 ms`, and its setting.
+pub const max_cause_text_bytes = 160;
 /// Default retry budget for `fx ask`: 5 minutes from the request's first
 /// failure (`tests/tla/recovery/Recovery.tla` BudgetEnds).
 pub const default_retry_budget_ms: u64 = 5 * 60 * 1_000;
@@ -374,7 +400,10 @@ fn onFailed(state: *State, failure: Failure, now_ms: u64) Plan {
         else
             waitAfter(state, failure, now_ms),
         .too_long => if (state.flags.compacted) askUser(state, .too_long, now_ms) else compactAndSend(state, now_ms),
-        .rejected => askUser(state, .rejected, now_ms),
+        .rejected => if (failure.updates_refused and !state.no_effort_updates)
+            resendWithoutEffortUpdates(state, now_ms)
+        else
+            askUser(state, .rejected, now_ms),
         // The user signed in while a resend with the old login was on the
         // wire: resend at once with theirs.
         .sign_in => if (signed_in)
@@ -486,6 +515,7 @@ fn sendNow(state: *State, now_ms: u64, extra: Send) Plan {
     const send: Send = .{
         .compact_first = extra.compact_first,
         .no_fast = state.flags.no_fast,
+        .no_effort_updates = state.no_effort_updates,
     };
     return .{
         .save = encode(state, now_ms),
@@ -501,7 +531,7 @@ fn sendPlanned(state: *State, now_ms: u64) Plan {
     state.phase = .sending;
     state.flowing = false;
     state.sent_ms = now_ms;
-    return .{ .save = encode(state, now_ms), .send = .{ .no_fast = state.flags.no_fast } };
+    return .{ .save = encode(state, now_ms), .send = .{ .no_fast = state.flags.no_fast, .no_effort_updates = state.no_effort_updates } };
 }
 
 /// A transient failure waits before the next send, unless a budgeted host
@@ -510,7 +540,7 @@ fn sendPlanned(state: *State, now_ms: u64) Plan {
 fn waitAfter(state: *State, failure: Failure, now_ms: u64) Plan {
     if (state.first_failure_ms == null) state.first_failure_ms = now_ms;
     state.phase = .waiting;
-    state.cause = failure.kind;
+    noteCause(state, failure.kind, failure.cause_text);
     state.retry_label = .after_failure;
     const delay_ms = switch (failure.kind) {
         .offline => offlineDelay(state),
@@ -563,7 +593,7 @@ fn transientDelay(state: *State, failure: Failure) u32 {
 /// request, not a resend of the one that failed.
 fn compactAndSend(state: *State, now_ms: u64) Plan {
     state.flags.compacted = true;
-    state.cause = .too_long;
+    noteCause(state, .too_long, null);
     state.retry_label = .compacting;
     return sendNow(state, now_ms, .{ .compact_first = true });
 }
@@ -625,7 +655,7 @@ fn poll(state: *State, now_ms: u64) Plan {
     state.attempt +|= 1;
     return .{
         .save = encode(state, now_ms),
-        .send = .{ .no_fast = state.flags.no_fast },
+        .send = .{ .no_fast = state.flags.no_fast, .no_effort_updates = state.no_effort_updates },
         .status = show(state, signInStatus(state, now_ms)),
     };
 }
@@ -641,8 +671,21 @@ fn poll(state: *State, now_ms: u64) Plan {
 fn resendAfterContentFilter(state: *State, now_ms: u64) Plan {
     noteStreak(state, .content_filter);
     if (state.streak > content_filter_resends) return askUser(state, .content_filter, now_ms);
-    state.cause = .content_filter;
+    noteCause(state, .content_filter, null);
     state.retry_label = .after_content_filter;
+    return sendNow(state, now_ms, .{});
+}
+
+/// A provider the AI Gateway falls back to, when the model's own provider
+/// fails, can refuse a request's effort update messages, while the request
+/// without them is one it answers. So the module sends it again at once
+/// without them, and every later send of this request goes without them too.
+/// A second refusal needs the user, as any rejected request does
+/// (`tests/tla/recovery/Recovery.tla` DropsUpdatesOnce).
+fn resendWithoutEffortUpdates(state: *State, now_ms: u64) Plan {
+    state.no_effort_updates = true;
+    noteCause(state, .rejected, null);
+    state.retry_label = .without_effort_updates;
     return sendNow(state, now_ms, .{});
 }
 
@@ -650,6 +693,17 @@ fn resendAfterSignIn(state: *State, now_ms: u64) Plan {
     state.need = null;
     state.retry_label = .after_sign_in;
     return sendNow(state, now_ms, .{});
+}
+
+/// Records the failure the status line names, with fx's own words for it
+/// when they fit.
+fn noteCause(state: *State, kind: Failure.Kind, cause_text: ?[]const u8) void {
+    state.cause = kind;
+    state.cause_text = .{};
+    const text = cause_text orelse return;
+    if (text.len > max_cause_text_bytes) return;
+    @memcpy(state.cause_text.bytes[0..text.len], text);
+    state.cause_text.len = @intCast(text.len);
 }
 
 fn noteStreak(state: *State, kind: Failure.Kind) void {
@@ -698,6 +752,7 @@ fn elapsedMs(state: *const State, now_ms: u64) u64 {
 // Wording.
 
 fn reasonText(state: *const State) []const u8 {
+    if (state.cause_text.len > 0) return state.cause_text.slice();
     const cause = state.cause orelse return "Retrying";
     return switch (cause) {
         .offline => "Offline",
@@ -715,7 +770,7 @@ fn waitingStatus(state: *const State, now_ms: u64) Status {
     const remaining_ms = state.wait_until_ms -| now_ms;
     const next = Clock.of(@max(1, (remaining_ms +| 999) / 1000));
     const text = if (state.cause == .offline)
-        textOf("Offline · next try in {s}", .{next.slice()})
+        textOf("{s} · next try in {s}", .{ reasonText(state), next.slice() })
     else
         textOf("{s} · next try in {s} · attempt {d}", .{ reasonText(state), next.slice(), state.attempt });
     return .{ .kind = .waiting, .text = text };
@@ -727,6 +782,8 @@ fn retryingStatus(state: *const State) Status {
         .resuming => textOf("Resuming the interrupted request · attempt {d}", .{state.attempt}),
         .after_sign_in => textOf("Signed in · retrying · attempt {d}", .{state.attempt}),
         .after_user => textOf("Retrying · attempt {d}", .{state.attempt}),
+        // 34 columns, so it needs no short form.
+        .without_effort_updates => constText("Retrying without the effort change"),
         // 46 columns, so it needs no short form.
         .after_content_filter => textOf("Blocked by the content filter · retrying ({d}/{d})", .{
             state.streak,
@@ -986,6 +1043,38 @@ fn columns(text: []const u8) usize {
 
 fn startsWith(text: []const u8, prefix: []const u8) bool {
     return std.mem.startsWith(u8, text, prefix);
+}
+
+test "a failure's own words name it in the wait and the resend, and a failure without them keeps its kind's name" {
+    const words = "local did not send a first response within 120 s; raise timeouts.first_response_ms";
+    var state: State = .{};
+    _ = startNew(&state, 10_000, false);
+
+    const named = step(&state, .{ .failed = .{ .kind = .dropped, .cause_text = words } }, 19_000);
+    try testing.expectEqual(Status.Kind.waiting, named.status.?.kind);
+    try testing.expectEqualStrings(words ++ " · next try in 1s · attempt 1", named.status.?.text.slice());
+    const named_retry = tickUntilSend(&state, 19_000);
+    try testing.expectEqualStrings(words ++ " · retrying · attempt 2", named_retry.plan.status.?.text.slice());
+    // The record never holds the words.
+    const restored = decode(encode(&state, named_retry.at_ms)) orelse return error.TestExpectedRecord;
+    try testing.expectEqual(@as(?Failure.Kind, .dropped), restored.cause);
+    try testing.expectEqual(@as(u8, 0), restored.cause_text.len);
+
+    const dropped = fail(&state, .dropped, named_retry.at_ms + 500);
+    try testing.expect(startsWith(dropped.status.?.text.slice(), "Connection lost · next try in "));
+    const dropped_retry = tickUntilSend(&state, named_retry.at_ms + 500);
+    try testing.expectEqualStrings("Connection lost · retrying · attempt 3", dropped_retry.plan.status.?.text.slice());
+
+    const server = fail(&state, .server, dropped_retry.at_ms + 500);
+    try testing.expect(startsWith(server.status.?.text.slice(), "Gateway error · next try in "));
+}
+
+test "words longer than the status line takes leave the kind's name" {
+    const words: [max_cause_text_bytes + 1]u8 = @splat('w');
+    var state: State = .{};
+    _ = startNew(&state, 10_000, false);
+    const failed = step(&state, .{ .failed = .{ .kind = .dropped, .cause_text = &words } }, 19_000);
+    try testing.expectEqualStrings("Connection lost · next try in 1s · attempt 1", failed.status.?.text.slice());
 }
 
 test "an unreadable reply waits and resends as a dropped connection does, under its own name" {
@@ -1719,6 +1808,10 @@ test "every status fits, and every short form fits 46 columns" {
     try testing.expect(!std.mem.eql(u8, "Recovering", waitingStatus(&state, 0).text.slice()));
     state.retry_label = .after_failure;
     try testing.expect(!std.mem.eql(u8, "Recovering", retryingStatus(&state).text.slice()));
+    const longest_words: [max_cause_text_bytes]u8 = @splat('w');
+    noteCause(&state, .dropped, &longest_words);
+    try testing.expect(startsWith(waitingStatus(&state, 0).text.slice(), &longest_words));
+    try testing.expect(startsWith(retryingStatus(&state).text.slice(), &longest_words));
     for ([_]bool{ false, true }) |polling| {
         const longest: State = .{ .phase = .need_user, .need = .sign_in, .polling = polling, .wait_until_ms = std.math.maxInt(u64) };
         const status = signInStatus(&longest, std.math.maxInt(u64));
@@ -1760,6 +1853,66 @@ fn blockTimes(state: *State, blocks: usize, now_ms: u64) Plan {
     var plan: Plan = .{};
     for (0..blocks) |index| plan = fail(state, .content_filter, now_ms + 500 * index);
     return plan;
+}
+
+fn refuseUpdates(state: *State, now_ms: u64) Plan {
+    return step(state, .{ .failed = .{ .kind = .rejected, .updates_refused = true } }, now_ms);
+}
+
+test "a refused effort update sends the request again at once without it" {
+    var state: State = .{};
+    _ = startNew(&state, 10_000, false);
+    const plan = refuseUpdates(&state, 11_000);
+    try testing.expect(plan.save != null);
+    try testing.expectEqual(Send{ .no_effort_updates = true }, plan.send.?);
+    try testing.expectEqualStrings("Retrying without the effort change", plan.status.?.text.slice());
+    try testing.expectEqual(@as(u16, 2), state.attempt);
+    // The status line hands back to the thinking row as for any resend, and
+    // the answer finishes the request.
+    _ = step(&state, .responding, 11_500);
+    try testing.expectEqual(Finish.succeeded, step(&state, .succeeded, 12_000).finish.?);
+}
+
+test "every later send of the request goes without its effort updates" {
+    var state: State = .{};
+    _ = startNew(&state, 10_000, false);
+    _ = refuseUpdates(&state, 11_000);
+    // The resend fails on the way, and the one after the wait still leaves
+    // the updates out.
+    try testing.expect(fail(&state, .server, 12_000).send == null);
+    const retry = tickUntilSend(&state, 12_000);
+    try testing.expect(retry.plan.send.?.no_effort_updates);
+    // A rejected request that the user sends again leaves them out too.
+    try testing.expect(fail(&state, .rejected, retry.at_ms + 100).send == null);
+    try testing.expect(step(&state, .user_continue, retry.at_ms + 200).send.?.no_effort_updates);
+}
+
+test "a second refusal of effort updates needs the user, as any rejected request does" {
+    var state: State = .{};
+    _ = startNew(&state, 10_000, false);
+    _ = refuseUpdates(&state, 11_000);
+    const again = refuseUpdates(&state, 12_000);
+    try testing.expect(again.send == null);
+    try testing.expectEqual(Status.Kind.need_user, again.status.?.kind);
+    try testing.expectEqual(@as(?Status.Need, .rejected), again.status.?.need);
+}
+
+test "a rejected request whose effort updates no one refused asks the user, and a relaunch sends them again" {
+    var state: State = .{};
+    _ = startNew(&state, 10_000, false);
+    const rejected = fail(&state, .rejected, 11_000);
+    try testing.expect(rejected.send == null);
+    try testing.expectEqual(@as(?Status.Need, .rejected), rejected.status.?.need);
+
+    // The flag is not saved: a new process builds the request again, with
+    // its updates, and a refusal there drops them once more.
+    var dropped: State = .{};
+    _ = startNew(&dropped, 10_000, false);
+    const record = refuseUpdates(&dropped, 11_000).save.?;
+    var resumed: State = .{};
+    const relaunch = step(&resumed, .{ .start = .{ .resume_from = record } }, 20_000);
+    try testing.expect(!relaunch.send.?.no_effort_updates);
+    try testing.expect(refuseUpdates(&resumed, 21_000).send.?.no_effort_updates);
 }
 
 test "a blocked reply is resent at once three times, then the request needs the user" {

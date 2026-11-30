@@ -104,14 +104,7 @@ fn setupChoiceLabel(view: auth_runtime.PickerView, choice: auth_runtime.Choice) 
             },
             .provider, .source, .team => "",
         },
-        .provider => switch (choice) {
-            .provider => |provider| if (provider == .google)
-                "Google (AI Pro or Ultra plan, or Gemini API key)"
-            else
-                view.choiceLabel(choice),
-            else => view.choiceLabel(choice),
-        },
-        .change_team, .switch_credential => view.choiceLabel(choice),
+        .provider, .change_team, .switch_credential => view.choiceLabel(choice),
         .sign_in, .api_key => "",
     };
 }
@@ -1429,7 +1422,7 @@ fn slashMenuRowContent(
         .skill => |skill| .{
             .label = skill.name,
             .description = skill.description,
-            .metadata = if (include_metadata) skill_runtime.skillSourceShortLabel(skill.source) else "",
+            .metadata = if (include_metadata) skill_runtime.skillShortLabel(skill) else "",
         },
     };
 }
@@ -1451,7 +1444,7 @@ fn preparedSlashMenuRowContent(
         .skill => |skill| .{
             .label = skill.name,
             .description = skill.description,
-            .metadata = if (include_metadata) skill_runtime.skillSourceShortLabel(skill.source) else "",
+            .metadata = if (include_metadata) skill_runtime.skillShortLabel(skill.*) else "",
         },
     };
 }
@@ -1664,7 +1657,7 @@ fn composeSkillCompletionOptionRow(
         try row.append(alloc, ' ');
     }
 
-    const source = skill_runtime.skillSourceShortLabel(skill.source);
+    const source = skill_runtime.skillShortLabel(skill);
     if (before_label_width + visible < width_usize) {
         try row.appendSlice(alloc, ui_render.dim_style);
         const desc_remaining: u16 = @intCast(width_usize - before_label_width - visible);
@@ -2637,7 +2630,8 @@ test "auth picker renders the staged switch and disabled team screens" {
     try std.testing.expectEqual(@as(u16, 6), provider_rows);
     var google_row = try composeAuthPickerRow(alloc, provider_view, 5, provider_rows, 80);
     defer google_row.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, google_row.items, "Google (AI Pro or Ultra plan, or Gemini API key)") != null);
+    try std.testing.expect(std.mem.find(u8, google_row.items, "Google") != null);
+    try std.testing.expect(std.mem.find(u8, google_row.items, "Gemini API key") == null);
     try std.testing.expect(std.mem.find(u8, google_row.items, "available") != null);
     var provider_header = try composeAuthPickerRow(alloc, provider_view, 0, provider_rows, 80);
     defer provider_header.deinit(alloc);
