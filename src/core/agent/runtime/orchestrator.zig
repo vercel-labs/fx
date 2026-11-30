@@ -5430,6 +5430,43 @@ fn sentHistory(job: QueuedPrompt) []const HistoryTurn {
     return if (isResumedRequest(job)) session_runtime.withoutSupersededResumes(job.history) else job.history;
 }
 
+/// The options of the compaction request made from a step's own `options`.
+/// On a model that takes effort changes as messages, it names the session's
+/// first effort, the one a provider block saves as `reasoning_anchor`, even
+/// when the step names another: a lower-effort resend after a cut reply
+/// (FXC-1415), or a resend without the updates a fallback refused (D106).
+/// After such a refusal it sends no updates, as the compaction's own resend
+/// does (`text_completion.zig` compactWithProvider).
+fn compactionRequestOptions(
+    capabilities: model_capabilities.Capabilities,
+    options: model_capabilities.ResolvedProviderOptions,
+    effort_anchor: ?types.ReasoningEffort,
+    takes_effort_updates: bool,
+    updates_refused: bool,
+) model_capabilities.ResolvedProviderOptions {
+    const anchor = effort_anchor orelse return options;
+    if (!takes_effort_updates) return options;
+    var anchored = model_capabilities.withEffortUpdates(capabilities, options, anchor);
+    if (updates_refused) anchored.effort_updates = null;
+    return anchored;
+}
+
+test "a compaction request names the session's first effort, and sends no updates after a refusal" {
+    const effort = types.ReasoningEffort.literal;
+    const listed = [_]types.ReasoningEffort{ effort("low"), effort("medium"), effort("high") };
+    const capabilities: model_capabilities.Capabilities = .{ .reasoning_efforts = .fromSlice(&listed) };
+    const step: model_capabilities.ResolvedProviderOptions = .{ .reasoning = effort("low") };
+    const anchored = compactionRequestOptions(capabilities, step, effort("high"), true, false);
+    try std.testing.expectEqualStrings("high", anchored.reasoning.?.label());
+    try std.testing.expect(anchored.effort_updates != null);
+    const refused = compactionRequestOptions(capabilities, step, effort("high"), true, true);
+    try std.testing.expectEqualStrings("high", refused.reasoning.?.label());
+    try std.testing.expect(refused.effort_updates == null);
+    // No anchor, or a model that takes no updates, keeps the step's own options.
+    try std.testing.expectEqualStrings("low", compactionRequestOptions(capabilities, step, null, true, false).reasoning.?.label());
+    try std.testing.expectEqualStrings("low", compactionRequestOptions(capabilities, step, effort("high"), false, false).reasoning.?.label());
+}
+
 /// Whether `messages`, the part of the running turn a compaction kept, hold
 /// a step the model already answered.
 fn hasAssistantStep(messages: []const ChatMessage) bool {
@@ -9803,7 +9840,11 @@ fn processQueuedPromptLoop(
                         // before it, so the provider has most of it cached.
                         // After an overflow it no longer fits, and before a
                         // refold it holds the reasoning the provider refuses.
-                        .conversation = if (overflow_pending or refold_kept != null) null else request_data,
+                        .conversation = if (overflow_pending or refold_kept != null) null else compaction_request: {
+                            var anchored = request_data;
+                            anchored.provider_options = compactionRequestOptions(request_capabilities, request_data.provider_options, effort_anchor, takes_effort_updates, request_recovery.send.no_effort_updates);
+                            break :compaction_request anchored;
+                        },
                         .renewal_deps = deps,
                     };
                     defer summary_model.deinit();

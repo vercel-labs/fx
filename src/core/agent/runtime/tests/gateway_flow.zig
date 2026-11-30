@@ -3640,6 +3640,107 @@ test "a GPT-6 session saved with bound turns kept after fx's summary writes a ne
     try expectSavedEffort(&hooks, "low", null);
 }
 
+/// Six finished GPT-6 turns that started the session at high, so a
+/// compaction has older turns to cut. The second asked for xhigh and saved
+/// its update, so the compacted part holds one update message.
+fn turnsAtHigh() [6]HistoryTurn {
+    var turns: [6]HistoryTurn = @splat(turnThatAsked(types.ReasoningEffort.literal("high")));
+    turns[1].assistant.execution.turn_effort = types.ReasoningEffort.literal("xhigh");
+    turns[1].assistant.execution.effort_update = types.ReasoningEffort.literal("xhigh");
+    return turns;
+}
+
+const openai_compaction_block = "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"cmp_1\",\"encryptedContent\":\"x\"}}}]";
+
+/// The provider compaction request is request `index`, names the session's
+/// first effort, and its saved block says so too (D106).
+fn expectCompactionNamesAnchor(gateway: *FakeGateway, hooks: *const FakeAgentRuntimeDeps, index: usize, comptime anchor: []const u8) !void {
+    try expectBodyContains(gateway, index, "\"compactionTrigger\":true");
+    try expectBodyContains(gateway, index, "\"reasoning\":\"" ++ anchor ++ "\"");
+    var saved: ?[]const u8 = null;
+    for (hooks.history_turns.items) |turn| switch (turn) {
+        .compacted_summary => |summary| saved = summary.summary,
+        else => {},
+    };
+    try std.testing.expect(std.mem.find(u8, saved.?, "\"reasoning_anchor\":\"" ++ anchor ++ "\"") != null);
+}
+
+test "a GPT-6 compaction during the lower-effort resend after a cut reply names the session's first effort it saves (D106)" {
+    const alloc = std.testing.allocator;
+    const model = "openai/gpt-6.1-sol";
+    const overrides = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 400_000, .reasoning_efforts = .fromSlice(&gpt6_efforts) } }};
+    // The cut reply reports a nearly full window, so the resend compacts.
+    const completions = [_]FakeCompletion{
+        .{ .finish_reason = .length, .usage = .{ .input_tokens = 390_000 } },
+        .{ .content = "Compacted.", .provider_state_json = openai_compaction_block },
+        .{ .content = "Done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.available_capability_overrides = &overrides;
+    hooks.capability_overrides = &overrides;
+    var history = turnsAtHigh();
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.effort = types.ReasoningEffort.literal("medium");
+    var job = fixture.job();
+    job.model = @constCast(model);
+    job.history = &history;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
+    try expectBodyContains(&gateway, 0, "\"reasoning\":\"high\"");
+    try expectCompactionNamesAnchor(&gateway, &hooks, 1, "high");
+    // The compacted part goes as the agent's requests sent it, update included.
+    try expectBodyContains(&gateway, 1, "\"reasoningEffortUpdate\":\"xhigh\"");
+    // The block leads the resend, and the resend itself keeps its lowered effort and sends no update (FXC-1415).
+    try expectBodyContains(&gateway, 2, "cmp_1");
+    try expectBodyNotContains(&gateway, 2, "\"reasoning\":\"high\"");
+    try expectBodyNotContains(&gateway, 2, "reasoningEffortUpdate");
+}
+
+test "a GPT-6 compaction while a request goes again without its refused updates names the session's first effort it saves, with no update (D106)" {
+    const alloc = std.testing.allocator;
+    const model = "openai/gpt-6.1-sol";
+    const overrides = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 400_000, .reasoning_efforts = .fromSlice(&gpt6_efforts) } }};
+    const completions = [_]FakeCompletion{
+        .{ .status = .bad_request, .err_body = effort_update_refusal },
+        .{ .content = "Compacted.", .provider_state_json = openai_compaction_block },
+        .{ .content = "Done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.available_capability_overrides = &overrides;
+    hooks.capability_overrides = &overrides;
+    // A /compact arrives while the refused request is sent again.
+    hooks.compact_on_retrying = true;
+    var history = turnsAtHigh();
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.effort = types.ReasoningEffort.literal("medium");
+    var job = fixture.job();
+    job.model = @constCast(model);
+    job.history = &history;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
+    try expectBodyContains(&gateway, 0, "\"reasoningEffortUpdate\":\"medium\"");
+    try expectCompactionNamesAnchor(&gateway, &hooks, 1, "high");
+    // The fallback refused updates, so the compaction request sends none,
+    // as the compaction's own resend does (text_completion.zig compactWithProvider).
+    try expectBodyNotContains(&gateway, 1, "reasoningEffortUpdate");
+    // The block leads the resend, and the resend itself names the step's own effort with no update.
+    try expectBodyContains(&gateway, 2, "cmp_1");
+    try expectBodyContains(&gateway, 2, "\"reasoning\":\"medium\"");
+    try expectBodyNotContains(&gateway, 2, "reasoningEffortUpdate");
+}
+
 test "a Claude turn sends its own effort on the request, with no update, and saves none" {
     const alloc = std.testing.allocator;
     const model = "anthropic/claude-fable-5.2";
