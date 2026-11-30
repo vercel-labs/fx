@@ -23,13 +23,21 @@
 # tests/tla/drivers/lib/, the shared TLC code in tests/tla/lib/ (the MCP
 # driver's bridge runs it), the MCP fixtures in tests/e2e/fixtures/, or the
 # helpers the drivers load: tests/e2e/tmux-helpers.ts,
-# tests/evals/eval-helpers.ts, and tests/e2e/render-lab/tape.ts.
+# tests/evals/eval-helpers.ts, tests/e2e/render-lab/tape.ts,
+# tests/e2e/mcp-rules-paths.ts, and tests/e2e/conditional-guidance-oracle.ts.
 #
-# The MCP jobs also run for two files outside those folders that the host models
-# check and the host drivers run: src/core/app/app_mcp_runtime.zig (HostSwap.tla,
-# HostLifecycle.tla, SignIn.tla) and src/builtins/mcp.zig (ConfigEdit.tla,
-# HostSwap.tla). Files that only call into the host, such as src/main.zig and
-# src/core/tooling/tool_runtime.zig, are checked by the run on main.
+# The MCP jobs also run for three files outside those folders: two that the
+# host models check and the host drivers run, src/core/app/app_mcp_runtime.zig
+# (HostSwap.tla, HostLifecycle.tla, SignIn.tla) and src/builtins/mcp.zig
+# (ConfigEdit.tla, HostSwap.tla), and src/core/hosts/native_keychain.zig, whose
+# keychain_process_timeout is CallMax in StoreLockBudget.tla. Files that only
+# call into the host, such as src/main.zig and src/core/tooling/tool_runtime.zig,
+# are checked by the run on main. src/acp/sessions.zig (appendMcpConfigs) is also
+# modeled by ConfigEdit.tla, but a change to it starts only the libfx and ACP
+# jobs, not these MCP jobs, so when you change appendMcpConfigs, run
+# tests/tla/mcp_host/check.sh --model ConfigEdit and
+# bun test ./tests/tla/drivers/mcp_host/config-edit.test.ts by hand, or run
+# gh workflow run ci.yml --ref <branch>.
 #
 # transcript_window: the TLA+ transcript window job model-checks
 # tests/tla/transcript_window/ and drives the window's core along the model
@@ -49,8 +57,8 @@
 # tests/tla/drivers/session/live.test.ts, and
 # tests/tla/drivers/session/accepted-input.test.ts, the shared code in
 # tests/tla/lib/ and tests/tla/drivers/lib/, or the helpers those drivers load:
-# tests/e2e/tmux-helpers.ts, tests/e2e/saved-sessions.ts, and
-# tests/evals/eval-helpers.ts.
+# tests/e2e/tmux-helpers.ts, tests/e2e/saved-sessions.ts,
+# tests/evals/eval-helpers.ts, and tests/e2e/fixtures/mcp-modern-http.ts.
 #
 # managed_execution: the TLA+ shell quiet notice model job model-checks the
 # design configs of tests/tla/managed_execution/ and drives quiet_notice.zig
@@ -205,6 +213,10 @@ while IFS= read -r -d '' path; do
     src/acp/*)
       require_libfx "$path: code libfx owns changed"
       require_acp "$path: ACP code changed" ;;
+    # Before the src/core/hosts/* arm below, which would match this file and stop there.
+    src/core/hosts/native_keychain.zig)
+      require_libfx "$path: code libfx owns changed"
+      require_mcp "$path: the keychain timeout StoreLockBudget.tla checks changed" ;;
     src/core/hosts/* | src/core/session_manager/*)
       require_libfx "$path: code libfx owns changed" ;;
     src/mcp/* | src/core/mcp_host/* | src/core/mcp/* | src/core/shared/net_connect.zig)
@@ -242,6 +254,12 @@ while IFS= read -r -d '' path; do
       require_managed_execution "$path: a file the shell quiet notice driver loads changed"
       require_acp "$path: a file the ACP drivers load changed" ;;
     tests/e2e/saved-sessions.ts)
+      require_subagent "$path: a file the accepted-input driver loads changed" ;;
+    tests/e2e/mcp-rules-paths.ts | tests/e2e/conditional-guidance-oracle.ts)
+      require_mcp "$path: a file the MCP drivers load changed" ;;
+    # Before the mcp-* arm below, which would match this file and stop there.
+    tests/e2e/fixtures/mcp-modern-http.ts)
+      require_mcp "$path: a file the MCP drivers load changed"
       require_subagent "$path: a file the accepted-input driver loads changed" ;;
     tests/e2e/fixtures/mcp-* | tests/e2e/render-lab/tape.ts)
       require_mcp "$path: a file the MCP drivers load changed" ;;
