@@ -252,7 +252,8 @@ pub const Check = struct {
 
     /// Takes the catalog's Token Pass marks as the team's answer while AI
     /// Gateway has given none in this run (`token_pass_team.catalogAnswers`),
-    /// and saves it. Returns true when it changed what fx knows.
+    /// and saves it when the check saves answers (`use`). Returns true when
+    /// it changed what fx knows.
     pub fn observeCatalog(self: *Check, alloc: Allocator) bool {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -737,6 +738,74 @@ test "token pass check: a run that saves nothing takes the catalog's marks as th
                 try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io_mod.getIo(), ".fx", .{}));
             },
             .read_and_save => try std.testing.expectEqual(token_pass.Answer.has_pass, saved.?),
+        }
+    }
+}
+
+const HeldCredits = @import("credits_lookup_testing.zig").HeldCredits;
+/// How long a test waits for a released credits lookup to end.
+const test_lookup_limit_ms: i64 = 10_000;
+
+fn expectLookupDone(done: *std.Io.Event) !void {
+    const zio = io_mod.getIo();
+    const started = std.Io.Clock.Timestamp.now(zio, .awake);
+    const limit: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(test_lookup_limit_ms), .clock = .awake } };
+    const deadline = limit.toDeadline(zio);
+    while (!done.isSet()) {
+        done.waitTimeout(zio, deadline) catch |err| switch (err) {
+            // A spurious wakeup also ends the wait, before the deadline.
+            error.Timeout => if (started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds() >= test_lookup_limit_ms) {
+                return error.CreditsLookupDidNotFinish;
+            },
+            error.Canceled => return err,
+        };
+    }
+}
+
+fn readSavedAnswers(alloc: Allocator, dir: std.Io.Dir) ![]u8 {
+    var file = try dir.openFile(io_mod.getIo(), ".fx/token-pass.json", .{});
+    defer file.close(io_mod.getIo());
+    return io_mod.readFileToEnd(alloc, &file, 16 * 1024);
+}
+
+test "token pass check: a run that saves nothing starts from the saved answer and leaves it as it was when the check answers otherwise" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    defer token_pass_team.clear();
+    const named = name(alloc, .ai_gateway_api_key, "vck_example", null, null).?;
+    for ([_]SavedAnswerUse{ .read_only, .read_and_save }) |use| {
+        token_pass_team.clear();
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+        try token_pass_memory.save(alloc, home, &named.saved_as.?, .no_pass);
+        const before = try readSavedAnswers(alloc, tmp.dir);
+        defer alloc.free(before);
+
+        var credits: HeldCredits = .{ .has_pass = true };
+        var check: Check = .{ .named = named, .home = home, .use = use };
+        check.begin(alloc, credits.provider(), .{ .credential = "credential", .tenant = "tenant" });
+        // A failed check below must not leave the lookup reading `credits`
+        // after this scope; a second `finish` does nothing.
+        errdefer {
+            credits.release();
+            check.finish(alloc, "test_failed");
+        }
+        try std.testing.expect(check.had_saved);
+        try std.testing.expect(!check.hasPass());
+
+        credits.release();
+        const lookup = check.lookup.task orelse return error.CreditsLookupNotStarted;
+        try expectLookupDone(&lookup.done);
+        check.finish(alloc, "test_finished");
+        // The check's answer counts for this run either way.
+        try std.testing.expect(check.answered and check.has_pass);
+        const after = try readSavedAnswers(alloc, tmp.dir);
+        defer alloc.free(after);
+        switch (use) {
+            .read_only => try std.testing.expectEqualStrings(before, after),
+            .read_and_save => try std.testing.expectEqual(token_pass.Answer.has_pass, token_pass_memory.load(alloc, home, &named.saved_as.?).?),
         }
     }
 }
