@@ -2,13 +2,33 @@
 //! the host does it does through the engine's API and events: showing input
 //! forms, opening sign-in URLs, and rendering status.
 
+const std = @import("std");
 const http = @import("io/http.zig");
+
+/// How an HTTP server's requests leave the machine: `http` and `https` are
+/// the proxies the host reads, and `request` sends one request the host's
+/// way, direct when the host says so. The default sends it direct.
+pub const Proxy = struct {
+    http: ?*std.http.Client.Proxy = null,
+    https: ?*std.http.Client.Proxy = null,
+    request: *const fn (client: *std.http.Client, method: std.http.Method, uri: std.Uri, options: std.http.Client.RequestOptions) RequestError!std.http.Client.Request = directRequest,
+};
+
+/// What `Proxy.request` can fail with: std's errors, and a proxy that
+/// refused the tunnel or its credentials.
+pub const RequestError = std.http.Client.RequestError || error{ ProxyAuthenticationRequired, ProxyConnectFailed };
+
+fn directRequest(client: *std.http.Client, method: std.http.Method, uri: std.Uri, options: std.http.Client.RequestOptions) RequestError!std.http.Client.Request {
+    return client.request(method, uri, options);
+}
 
 pub const Host = struct {
     context: *anyopaque,
     /// Loads the trusted roots a server's client needs before a TLS
     /// request. Null uses the system store alone.
     prepare_tls: ?http.PrepareTls = null,
+    /// Outbound HTTP for the servers that use it.
+    proxy: Proxy = .{},
     /// Whether this exact tool call may run. Asked once per call,
     /// before anything about it is sent or any server starts for it. The
     /// tool's description and annotations are the server's, untrusted.

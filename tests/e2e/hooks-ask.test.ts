@@ -197,6 +197,23 @@ function allowShellHooks() {
   };
 }
 
+// An InstructionsLoaded hook. Its command runs once for each instruction file that exists and will load.
+function instructionsLoadedHooks(command: string) {
+  return { hooks: { InstructionsLoaded: [{ hooks: [{ type: "command", command }] }] } };
+}
+
+// Every string in a request's prompt, decoded from the JSON body, so a test matches what the model read.
+function promptText(body: string): string {
+  const strings: string[] = [];
+  const collect = (value: unknown): void => {
+    if (typeof value === "string") strings.push(value);
+    else if (Array.isArray(value)) value.forEach(collect);
+    else if (value && typeof value === "object") Object.values(value).forEach(collect);
+  };
+  collect((JSON.parse(body) as { prompt: unknown }).prompt);
+  return strings.join("\n");
+}
+
 type AskJson = {
   exit_code: number;
   output: string;
@@ -697,6 +714,49 @@ describe("fx ask with hooks", () => {
     expect(result.code).toBe(0);
     expect(bodies.length).toBeGreaterThanOrEqual(1);
     expect(bodies[0]).toContain(CONTEXT_MARK);
+  });
+
+  test("an InstructionsLoaded hook can keep the project AGENTS.md out of fx ask's first request", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    const marker = "PROJECT-RULE-MARK-4";
+    writeFileSync(join(root.workspace, "AGENTS.md"), `${marker}\n`);
+    writeProjectHooks(root, instructionsLoadedHooks("exit 2"));
+
+    const { result, bodies } = await ask(root, "Say hello.", [fakeGatewayFinalText("hello")]);
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(bodies.length).toBeGreaterThanOrEqual(1);
+    const first = promptText(bodies[0]!);
+    expect(first).not.toContain(marker);
+    expect(first).toContain('<project-rules-omitted from="AGENTS.md" reason="a hook left it out" />');
+  });
+
+  test("an InstructionsLoaded hook does not run for folders with no AGENTS.md", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    // The root AGENTS.md shows that the hook runs in this turn, so the silence for sub/ means something.
+    writeFileSync(join(root.workspace, "AGENTS.md"), "ROOT-RULE-MARK-2\n");
+    mkdirSync(join(root.workspace, "sub", "deep"), { recursive: true });
+    writeFileSync(join(root.workspace, "sub", "deep", "note.txt"), "note body\n");
+    const log = join(root.workspace, "instructions-log.txt");
+    writeProjectHooks(root, instructionsLoadedHooks(`cat >> '${log}'; echo >> '${log}'`));
+
+    const { result, bodies } = await ask(root, "Read the note.", [
+      fakeGatewayToolCall("note_read_1", "read_file", { path: "sub/deep/note.txt" }),
+      fakeGatewayFinalText("done"),
+    ]);
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(bodies).toHaveLength(2);
+    const logged = readFileSync(log, "utf8");
+    expect(logged).toContain("AGENTS.md");
+    expect(logged).not.toContain("sub/AGENTS.md");
+    expect(logged).not.toContain("sub/deep/AGENTS.md");
+    // An omission for the folder would name it, and a hook that left a file out would say so.
+    for (const body of bodies) {
+      const text = promptText(body);
+      expect(text).not.toContain('from="sub/');
+      expect(text).not.toContain('reason="a hook left it out"');
+    }
   });
 
   test("a UserPromptSubmit context stays in the resumed turn's request, right after the prompt", async () => {

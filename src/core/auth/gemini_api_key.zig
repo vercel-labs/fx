@@ -7,6 +7,7 @@ const io_mod = @import("../shared/io.zig");
 const native_keychain = @import("../hosts/native_keychain.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const secret = @import("secret.zig");
+const session_presence = @import("session_presence.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -95,20 +96,16 @@ fn presenceInProfile() host.SecretStorePresence {
         .follow_symlinks = false,
     }) catch |err| return if (err == error.FileNotFound) .missing else .unavailable;
     defer fx_dir.close(io_mod.getIo());
-    var file = fx_dir.openFile(io_mod.getIo(), profile_paths.gemini_api_key_file_name, .{
-        .mode = .read_only,
-        .allow_directory = false,
-        .follow_symlinks = false,
-        .resolve_beneath = true,
-    }) catch |err| return if (err == error.FileNotFound) .missing else .unavailable;
-    defer file.close(io_mod.getIo());
+    var current = (session_presence.openCurrent(fx_dir, profile_paths.gemini_api_key_file_name) catch
+        return .unavailable) orelse return .missing;
+    defer current.file.close(io_mod.getIo());
 
-    const stat = file.stat(io_mod.getIo()) catch return .unavailable;
+    const stat = current.stat;
     if (stat.kind != .file or stat.permissions.toMode() & 0o077 != 0) return .unavailable;
 
     var read_buf: [512]u8 = undefined;
     defer std.crypto.secureZero(u8, &read_buf);
-    var r = file.reader(io_mod.getIo(), &read_buf);
+    var r = current.file.reader(io_mod.getIo(), &read_buf);
     var total_bytes: usize = 0;
     var has_non_whitespace = false;
     while (true) {
@@ -117,7 +114,7 @@ fn presenceInProfile() host.SecretStorePresence {
         const n = r.interface.readSliceShort(&chunk) catch return .unavailable;
         if (n == 0) break;
         total_bytes += n;
-        if (total_bytes >= max_key_file_bytes) return .unavailable;
+        if (total_bytes > max_key_file_bytes) return .unavailable;
         if (!has_non_whitespace and std.mem.trim(u8, chunk[0..n], " \t\r\n").len > 0) {
             has_non_whitespace = true;
         }
@@ -152,30 +149,19 @@ fn loadFromProfile(alloc: Allocator) host.SecretStoreLoadError!?[]u8 {
 }
 
 fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) host.SecretStoreLoadError!?[]u8 {
-    var file = fx_dir.openFile(io_mod.getIo(), profile_paths.gemini_api_key_file_name, .{
-        .mode = .read_only,
-        .allow_directory = false,
-        .follow_symlinks = false,
-        .resolve_beneath = true,
-    }) catch |err| switch (err) {
-        error.FileNotFound => return null,
-        else => {
-            debug_trace.logf("gemini_api_key", "load failed step=open_file err={s}", .{@errorName(err)});
-            return error.StoredKeyUnreadable;
-        },
-    };
-    defer file.close(io_mod.getIo());
-
-    const stat = file.stat(io_mod.getIo()) catch |err| {
-        debug_trace.logf("gemini_api_key", "load failed step=stat err={s}", .{@errorName(err)});
+    var current = (session_presence.openCurrent(fx_dir.*, profile_paths.gemini_api_key_file_name) catch |err| {
+        debug_trace.logf("gemini_api_key", "load failed step=open_file err={s}", .{@errorName(err)});
         return error.StoredKeyUnreadable;
-    };
+    }) orelse return null;
+    defer current.file.close(io_mod.getIo());
+
+    const stat = current.stat;
     if (stat.kind != .file or stat.permissions.toMode() & 0o077 != 0) {
         debug_trace.logf("gemini_api_key", "load failed step=permissions err=StoredKeyInsecure", .{});
         return error.StoredKeyInsecure;
     }
 
-    const bytes = io_mod.readFileToEnd(alloc, &file, max_key_file_bytes) catch |err| switch (err) {
+    const bytes = io_mod.readFileToEnd(alloc, &current.file, max_key_file_bytes + 1) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             debug_trace.logf("gemini_api_key", "load failed step=read err={s}", .{@errorName(err)});
@@ -387,4 +373,57 @@ test "gemini key presence treats whitespace-only and newline-only files as missi
         try std.testing.expectEqual(host.SecretStorePresence.missing, presence());
         try std.testing.expect((try load(alloc)) == null);
     }
+}
+
+extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+
+test "gemini key presence and load refuse a fifo without blocking" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, ".fx");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+    const env = try TestEnv.install(alloc, home);
+    defer env.deinit();
+
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const fifo = try std.mem.printSentinel(&path_buf, "{s}/.fx/{s}", .{ home, profile_paths.gemini_api_key_file_name }, 0);
+    if (mkfifo(fifo, 0o600) != 0) return error.SkipZigTest;
+
+    try std.testing.expectEqual(host.SecretStorePresence.unavailable, presence());
+    try std.testing.expectError(error.StoredKeyUnreadable, load(alloc));
+}
+
+test "gemini key accepts and loads an exact max_key_file_bytes 0600 key file" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+    const env = try TestEnv.install(alloc, home);
+    defer env.deinit();
+
+    const max_key = try alloc.alloc(u8, max_key_file_bytes);
+    defer alloc.free(max_key);
+    @memset(max_key, 'k');
+
+    try save(alloc, max_key);
+    try std.testing.expectEqual(host.SecretStorePresence.present, presence());
+
+    const loaded = (try load(alloc)) orelse return error.TestUnexpectedMissingGeminiKey;
+    defer secret.zeroAndFree(alloc, loaded);
+    try std.testing.expectEqualStrings(max_key, loaded);
+
+    const over_key = try alloc.alloc(u8, max_key_file_bytes + 1);
+    defer alloc.free(over_key);
+    @memset(over_key, 'x');
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = ".fx/" ++ profile_paths.gemini_api_key_file_name,
+        .data = over_key,
+        .flags = .{ .permissions = .fromMode(0o600) },
+    });
+    try std.testing.expectEqual(host.SecretStorePresence.unavailable, presence());
+    try std.testing.expectError(error.StoredKeyUnreadable, load(alloc));
 }

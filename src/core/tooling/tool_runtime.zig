@@ -4,6 +4,8 @@ const observation = @import("../agent/runtime/observation.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
+const builtin_tools_built = build_options.builtin_tools;
 const agent_stream_provider = @import("../agent/stream_provider.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
@@ -316,7 +318,7 @@ pub const Context = struct {
             .mcp_runtime = mcpRuntimeCapabilities(self),
             .context_limits = self.context_limits,
             .auto_classifier = self.admissionAutoClassifier(),
-            .terminal_review_context = self.terminalReviewContext(),
+            .terminal_review_context = if (builtin_tools_built) self.terminalReviewContext() else null,
             .review_result_store = .{
                 .capability = self.session_child_capability,
                 .result_dir = self.tool_result_dir,
@@ -511,7 +513,7 @@ pub fn executeToolCallAuthorized(
             request.authority,
             request.classification_complete,
         )
-    else if (uses_file_mutation_contract)
+    else if (builtin_tools_built and uses_file_mutation_contract)
         file_mutation_execution.execute(.{
             .call_allocator = request.call_allocator,
             .result_allocator = request.result_allocator,
@@ -561,8 +563,8 @@ pub fn executeToolCallAuthorized(
         // Only a command that ran leaves a command result, which makes the call
         // `command_failed`; a call refused before its command started, and one
         // that succeeded, are not resolved again.
-        .reads_startup_files = outcome == .command_failed and
-            callReadsStartupFiles(execution_ctx, request.call_allocator, request.call),
+        .reads_startup_files = builtin_tools_built and outcome == .command_failed and
+            callReadsStartupFiles(execution_ctx, tool_dispatch.presentation_scratch_allocator, request.call),
     });
     if (request.command_replay_capture) |continued| {
         replay_continuation_transferred = result.command_replay_capture == continued;
@@ -575,9 +577,10 @@ pub fn executeToolCallAuthorized(
 /// `user` environment, as its routine-command rule does, in the login shell
 /// the snapshot captures. `interact` and `stop` calls, a `clean` profile, a
 /// clean start, a tty run in another shell, and a call that does not resolve
-/// read none of them.
-fn callReadsStartupFiles(ctx: Context, alloc: Allocator, call: ToolCall) bool {
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
+/// read none of them. Its scratch goes back to `scratch_alloc` when it
+/// returns, so the caller passes one that frees, not the turn's arena.
+fn callReadsStartupFiles(ctx: Context, scratch_alloc: Allocator, call: ToolCall) bool {
+    var arena_state = std.heap.ArenaAllocator.init(scratch_alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const command = tool_admission.runCommandContext(ctx.admissionInput(), arena, call) catch return false;
@@ -972,7 +975,7 @@ fn executeRegisteredTool(
     if (ctx.mcp_ctx != null and ctx.mcp_call_tool != null) {
         dispatch_ctx.mcp_call_capability = mcp_call_bridge.capability();
     }
-    dispatch_ctx.toolbox_run = toolbox_run.capability();
+    if (builtin_tools_built) dispatch_ctx.toolbox_run = toolbox_run.capability();
     const runtime_provider = if (registry.lookup(call.name)) |tool|
         tool.runtime_provider
     else
@@ -980,7 +983,7 @@ fn executeRegisteredTool(
     if (registry.lookup(call.name)) |tool| {
         dispatch_ctx.captured_command_host = tool.captured_command_host;
     }
-    switch (runtime_provider) {
+    if (builtin_tools_built) switch (runtime_provider) {
         .none => {},
         .run_command => dispatch_ctx.run_command_backend = .{
             .ctx = &command_backend,
@@ -994,7 +997,7 @@ fn executeRegisteredTool(
             .context = &subagent_provider,
             .execute_fn = executeSubagentProvider,
         },
-    }
+    };
     dispatch_ctx.mcp_execution_error_sink = &mcp_execution_error;
     attachContextNoticeSink(&dispatch_ctx, &context_notice_sink);
     const dispatched = try tool_dispatch.dispatchAuthorizedToolCall(
@@ -2137,8 +2140,8 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .output_chunk_ctx = ctx.output_chunk_ctx,
         .on_output_chunk = ctx.on_output_chunk,
         .command_timeout_ms = ctx.command_timeout_ms,
-        .ask_question_ctx = if (ctx.interactive or ctx.ask_user_questions) ctx.worker else null,
-        .ask_question_batch = if (ctx.interactive or ctx.ask_user_questions) requestQuestionBatchWithWorker else null,
+        .ask_question_ctx = if (builtin_tools_built and (ctx.interactive or ctx.ask_user_questions)) ctx.worker else null,
+        .ask_question_batch = if (builtin_tools_built and (ctx.interactive or ctx.ask_user_questions)) requestQuestionBatchWithWorker else null,
         .web_fetch_runtime = ctx.web_fetch_runtime,
         .web_fetch_artifact_store = ctx.web_fetch_artifact_store,
         .web_fetch_artifact_error = ctx.web_fetch_artifact_error,
@@ -5100,6 +5103,41 @@ test "trace keeps a user-profile run cancelled before it starts as reading no st
     try std.testing.expect(kept[0].outcome != .succeeded and kept[0].outcome != .command_failed);
     // The trace writes `redefined` only for a call marked as reading them.
     try std.testing.expect(!kept[0].reads_startup_files);
+}
+
+test "the startup-file check of a failed run leaves nothing in the call's allocator" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    var rt = TestRuntime{};
+    defer rt.deinit(std.testing.allocator);
+    var result_arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer result_arena_state.deinit();
+    const result_arena = result_arena_state.allocator();
+    const ctx = rt.context();
+    const call: ToolCall = .{ .id = "failed_run", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"ls -d missing .\"}" };
+    const command_ctx = try tool_admission.runCommandContext(ctx.admissionInput(), result_arena, call);
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    // The agent loop passes its turn's arena as a shell call's allocator.
+    const result = try executeToolCallAuthorized(ctx, .{
+        .call_allocator = turn.allocator(),
+        .result_allocator = result_arena,
+        .call = call,
+        .authority = .{ .run_command = .{ .shell_allowed = .{
+            .fingerprint = .init(command_ctx),
+            .source = .configured_rule,
+        } } },
+        .session_grants = ctx.session_grants,
+        .advertised_dynamic_tool_names = ctx.advertised_dynamic_tool_names,
+        .max_tool_result_bytes = ctx.max_tool_result_bytes,
+    });
+    defer if (result.command_replay_capture) |capture| capture.abort(result_arena);
+    // The command ran and failed, so the check ran and found the user profile.
+    try std.testing.expect(result.command_result_json != null);
+    var kept: [1]diagnostics.FailedToolCall = undefined;
+    try std.testing.expectEqual(@as(usize, 1), diagnostics.snapshotFailedToolCalls(&kept));
+    try std.testing.expect(kept[0].reads_startup_files);
+    try std.testing.expectEqual(@as(usize, 0), turn.requested_bytes);
 }
 
 test "tool-call metrics retain caller identity across returned results" {
