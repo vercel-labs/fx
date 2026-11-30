@@ -6017,6 +6017,8 @@ fn caseBeforeResidentRegistered(mode: StartMode) !void {
     defer start.deinit();
     const start_thread = try std.Thread.spawn(.{}, StartCall.run, .{&start});
     defer start_thread.join();
+    // A failed wait or second spawn must release the start before its join.
+    errdefer StartGate.releaseAll();
     try StartGate.waitFor(&StartGate.held);
 
     // The record is on disk and the start waits before it registers its
