@@ -37,7 +37,7 @@ import { LineQueue } from "./line-queue";
 import { RAW_ANSWER, RAW_KEYS, RAW_STATE, expectRawRetry, rawLinesAt, rawRequests } from "./mcp-raw-rounds";
 import { expectPermissionModeContext } from "./permission-mode-context";
 import { paddedPng, pngPixelSize, solidPng } from "./fixtures/image-encoding";
-import { childLines, childWork, copyV1Fixture, logLines, savedSessionIds, savedText, sessionDir } from "./saved-sessions";
+import { childLines, childWork, copyV1Fixture, logLines, parseCompleteJsonlLines, savedSessionIds, savedText, sessionDir } from "./saved-sessions";
 import { bearer, rotateFxLogin, startFakeIssuer, storedFxLoginToken, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import { ignoresFileModes } from "./file-modes";
 import {
@@ -18622,8 +18622,8 @@ test.skipIf(!tmuxAvailable())(
       const ids = savedSessionIds(root.home);
       expect(ids).toHaveLength(1);
       const eventsPath = join(sessionDir(root.home, ids[0]!), "log.jsonl");
-      const checkpointFrames = () => readFileSync(eventsPath, "utf8").trim().split("\n")
-        .map((line) => JSON.parse(line)).filter((line) => line.kind === "compacted");
+      const checkpointFrames = () =>
+        parseCompleteJsonlLines<{ kind?: string }>(readFileSync(eventsPath, "utf8")).filter((line) => line.kind === "compacted");
       const beforeCompaction = readFileSync(eventsPath);
       expect(checkpointFrames()).toHaveLength(0);
       await tui.sendText("/compact");

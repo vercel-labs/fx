@@ -44,7 +44,7 @@ import {
   hasEmptyComposer,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
-import { childLines, childWork, committedRootTurns, compactionRecordPath, copyV1Fixture, holdChildAnswer, type LogLine, logLines, onlySessionId, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot, waitForRootTurnCommitted } from "./saved-sessions";
+import { childLines, childWork, committedRootTurns, compactionRecordPath, copyV1Fixture, holdChildAnswer, type LogLine, logLines, onlySessionId, parseCompleteJsonlLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot, waitForRootTurnCommitted } from "./saved-sessions";
 
 // The session store: every `fx ask` entry and exit, the files it writes, and the faults a real disk and a real
 // crash produce: kills mid-stream and mid-tool, a torn tail, a flipped
@@ -191,12 +191,8 @@ async function waitForCommits(fixture: Fixture, id: string, count: number, timeo
   let seen = 0;
   while (Date.now() < deadline) {
     if (existsSync(path)) {
-      const text = readFileSync(path, "utf8");
-      seen = text
-        .slice(0, text.lastIndexOf("\n") + 1)
-        .split("\n")
-        .filter(Boolean)
-        .filter((line) => JSON.parse(line).kind === "turn_committed").length;
+      seen = parseCompleteJsonlLines(readFileSync(path, "utf8"))
+        .filter((line) => line.kind === "turn_committed").length;
       if (seen >= count) return;
     }
     await Bun.sleep(50);
