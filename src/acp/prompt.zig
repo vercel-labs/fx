@@ -1674,7 +1674,7 @@ test "a tool call announce that runs out of memory reports it and writes no fram
 
         var index: usize = 0;
         while (true) : (index += 1) {
-            var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = index });
+            var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = index });
             var frames: Frames = .{};
             defer frames.all.deinit(alloc);
             var state = try initTestAcpState(arena, "/tmp/workspace", .ask);
@@ -1709,7 +1709,7 @@ test "an image placeholder that runs out of memory reports it and keeps the prom
     var wrong: usize = 0;
     var index: usize = 0;
     while (true) : (index += 1) {
-        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = index });
+        var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = index });
         const result = parsePromptInput(failing.allocator(), params);
         const triggered = failing.has_induced_failure;
         if (result) |parsed_value| {

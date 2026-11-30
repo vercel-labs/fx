@@ -1,6 +1,7 @@
 //! The native/Wasm adapter for the shared semantic observer. This deliberately
 //! projects safe fields instead of serializing requests, history, or replay state.
 const std = @import("std");
+const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const observation = @import("../core/agent/runtime/observation.zig");
 const types = @import("../core/shared/types.zig");
 const limits = @import("../core/config/context_limits.zig");
@@ -608,7 +609,7 @@ test "a libfx hook event that runs out of memory is dropped and traced as OutOfM
     var dropped: usize = 0;
     var index: usize = 0;
     while (true) : (index += 1) {
-        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = index });
+        var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = index });
         var capture: Capture = .{};
         var writer = jsonrpc.Writer.initCallback(&capture, Capture.write);
         var bridge: Bridge = undefined;

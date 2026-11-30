@@ -3,6 +3,7 @@
 //! opens from the events the host stored through `libfx/journal_open`.
 //! The events themselves are `core/agent/runtime/journal.zig`'s.
 const std = @import("std");
+const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const observation = @import("../core/agent/runtime/observation.zig");
 const jsonrpc = @import("jsonrpc.zig");
 const journal = @import("../core/agent/runtime/journal.zig");
@@ -975,7 +976,7 @@ test "a journal append that runs out of memory reports it and writes no frame" {
     var wrong: usize = 0;
     var index: usize = 0;
     while (true) : (index += 1) {
-        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = index });
+        var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = index });
         var capture: TestCapture = .{};
         defer capture.frames.deinit(alloc);
         var writer = jsonrpc.Writer.initCallback(&capture, TestCapture.write);
