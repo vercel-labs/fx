@@ -6882,6 +6882,51 @@ test "after the first instance closes, it has no hidden draft to hand out" {
     try std.testing.expect(App.AgentsAppRuntime.hiddenDraftOf(&app, &second.agent) == null);
 }
 
+test "after the first instance closes, any other event left in its slot is dropped and traced, and a cue beside it still goes on" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "closed-first.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "host");
+
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const second = try addTestInstanceAgent(&app, "second");
+    try App.AgentsAppRuntime.closeFirstInstance(&app);
+    try std.testing.expect(app.screenAgent() == &second.agent);
+
+    // Only cues reach a closed first instance's queue today; these two
+    // stand in for anything else that would.
+    const gpa = std.heap.c_allocator;
+    try app.main_agent.worker.pushEvent(gpa, .{ .restore_failed_prompt = @constCast("closed prompt") });
+    try app.main_agent.worker.pushEvent(gpa, .{ .notification = .{ .kind = .turn_end } });
+    try app.main_agent.worker.pushEvent(gpa, .{ .append_agent_message = @constCast("closed message") });
+    try App.AgentsAppRuntime.tickChildren(&app, {}, App.tickAgentInContext);
+
+    try std.testing.expectEqual(false, app.main_agent.worker.hasPendingEvents());
+    try std.testing.expectEqual(@as(usize, 1), app.notifications.pending_turn_end_success);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 0), app.main_screen.draft.edit.input.items.len);
+
+    debug_trace.shutdown();
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 1024 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "event=closed_first_event_dropped"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "event=closed_first_event_dropped count=2 kinds=append_agent_message,restore_failed_prompt reason=first_instance_closed"));
+}
+
 // The per-step refresh of a selected MCP tool reads the host's rules through the agent's own deps, in
 // the mode of the agent that runs it: none in full access, so a tool a deny rule names stays, and the
 // host's rules in ask (tests/tla/mcp_host/McpRules.tla `FullAccessIgnoresRules`, `DenyHoldsOutside`).
