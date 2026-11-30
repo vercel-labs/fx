@@ -890,8 +890,9 @@ test "response language expectation splits words only at the listed Unicode spac
         const prompt = try joined_request(&buffer, &words, character, tail);
         errdefer std.debug.print("expected one word and a Latin expectation for U+{X:0>4}: {s}\n", .{ character, prompt });
         try std.testing.expect(!has_clause_without_english(prompt));
-        // U+1FFF is in the Greek block, and three letters of another script
-        // make a request that is not English (`minimum_non_latin_request_letters`).
+        // U+1FFF is in the Greek block, so the prompt joined with it has three
+        // letters of another script, and two or more make a request that is
+        // not English (`minimum_non_latin_request_letters`).
         const expected: ?Script = if (character == 0x1FFF) null else .latin;
         try std.testing.expectEqual(expected, infer_expectation(prompt));
     }
