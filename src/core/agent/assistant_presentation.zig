@@ -939,20 +939,21 @@ const EventCollector = struct {
     }
 };
 
-/// A pipe row with no delimiter row yet is a table header the stream has not
-/// finished. The preview adds a display-only delimiter row with the same
-/// column count, so the header shows as a table and never as raw pipes.
+/// A row that starts with a pipe and has no delimiter row yet is a table header
+/// the stream has not finished. The preview adds a display-only delimiter row
+/// with the same column count, so the header shows as a table and never as raw pipes.
 fn completeOpenTableHeader(alloc: Allocator, preview: *MarkdownProcessor) !bool {
     if (preview.in_pipe_block) {
         if (!isSingleHeaderLine(preview.pipe_buf.items)) return false;
-        if (!acceptsDelimiterNext(preview.line_buf.items)) return false;
         const header = std.mem.trimEnd(u8, preview.pipe_buf.items, "\n");
+        if (!startsWithPipe(header)) return false;
+        if (!acceptsDelimiterNext(preview.line_buf.items)) return false;
         try appendDelimiterRow(alloc, &preview.pipe_buf, tableColumnCount(header));
         preview.pipe_last_line_has_lf = true;
         return true;
     }
     const open = preview.line_buf.items;
-    if (open.len == 0 or !bp.isPipeLine(open) or bp.isSeparatorLine(open)) return false;
+    if (!startsWithPipe(open) or bp.isSeparatorLine(open)) return false;
     const columns = tableColumnCount(open);
     if (!try wouldFormTable(alloc, preview, columns)) return false;
     try preview.pipe_buf.appendSlice(alloc, open);
@@ -996,11 +997,30 @@ fn isSingleHeaderLine(pipe_buf: []const u8) bool {
     return pipe_buf.len > 0 and std.mem.findScalar(u8, pipe_buf, '\n') == pipe_buf.len - 1;
 }
 
-/// The open line may be the delimiter row that is still arriving. Then the
-/// preview waits for it, so it does not add a second one.
+/// Only a row that starts with a pipe may be a guessed table header. A list
+/// item, quote, or sentence with a pipe in it, such as `a || b` in inline
+/// code, stays text until a real delimiter row follows it.
+fn startsWithPipe(row: []const u8) bool {
+    const trimmed = tu.leftTrim(row);
+    return trimmed.len > 0 and trimmed[0] == pipe_byte;
+}
+
+/// The open line after a held header row decides whether the preview adds a
+/// delimiter row. Empty, or the start of a delimiter row with no dash yet
+/// (`|`, `| :`): it adds one. A delimiter row with a dash makes the table by
+/// itself, so the preview waits and does not add a second one. Any other line,
+/// such as a second text row, means the header is not a table.
 fn acceptsDelimiterNext(open: []const u8) bool {
     if (open.len == 0) return true;
-    return bp.isPipeLine(open) and !bp.isSeparatorLine(open);
+    return startsWithPipe(open) and hasOnlyDelimiterBytes(open) and !bp.isSeparatorLine(open);
+}
+
+fn hasOnlyDelimiterBytes(line: []const u8) bool {
+    for (line) |byte| switch (byte) {
+        pipe_byte, ':', '-', ' ', '\t' => {},
+        else => return false,
+    };
+    return true;
 }
 
 /// Counts the columns of a header row: the unescaped pipes between its outer pipes, plus one.
@@ -4576,6 +4596,10 @@ const preview_docs = [_]PreviewDoc{
     .{ .name = "table", .source = "Before table.\n| Name | Age |\n|------|-----|\n| Ana  | 30  |\n| Bob  | 7   |\nAfter table.\n" },
     .{ .name = "table-links", .source = "| Link |\n|------|\n| [first](https://first.example) |\n" },
     .{ .name = "s4-table-code", .source = "Before the table.\n\n| Key | Value |\n|-----|-------|\n| mode | **fast** |\n\n```sh\nls -la\n```\n\nAfter the code.\n" },
+    .{ .name = "list-pipes-in-code", .source = list_with_pipes_in_code },
+    .{ .name = "prose-pipes-in-code", .source = "Use `a || b` when the left side may be null.\nThen `c || d` falls back too.\n" },
+    .{ .name = "quote-pipes-in-code", .source = "> run `x | y` here\n> and `y | z` too\n" },
+    .{ .name = "pipes-then-table", .source = "1. use `a || b`\n2. or `c || d`\n\n| a | b |\n|---|---|\n| 1 | 2 |\n" },
 };
 
 const equal_docs = [_]PreviewDoc{
@@ -5011,6 +5035,31 @@ fn expectTailMatchesCommit(alloc: Allocator, source: []const u8, cut: usize, tal
     tally.compared_table_header += @intFromBool(result.table_header_completed);
 }
 
+/// The commit check above adds the same delimiter row the preview adds, so it
+/// cannot see a wrong guess. This checks the guess against the whole reply: the
+/// line after a guessed header is a real delimiter row, so the preview never
+/// shows a table that the final reply does not have. It holds for real replies
+/// such as `commit_documents`, not for fuzzed text, where a header row may be
+/// followed by anything and the preview cannot know that yet.
+fn expectGuessedDelimiterComesNext(alloc: Allocator, source: []const u8, cut: usize) !void {
+    link_id_counter = 1;
+    var held = MarkdownProcessor{};
+    defer held.deinit(alloc);
+    var pushed: std.ArrayList(Event) = .empty;
+    defer deinitEvents(alloc, &pushed);
+    try commitCollect(alloc, &held, source[0..cut], &pushed);
+    var tail: std.ArrayList(Event) = .empty;
+    defer deinitEvents(alloc, &tail);
+    const result = try held.renderProvisional(alloc, &tail);
+    if (!result.table_header_completed) return;
+    const held_header_bytes = if (held.in_pipe_block) held.pipe_buf.items.len else 0;
+    const header_start = cut - held.line_buf.items.len - held_header_bytes;
+    const header_end = std.mem.findScalarPos(u8, source, header_start, '\n') orelse return error.GuessedTableNotInReply;
+    const next_start = header_end + 1;
+    const next_end = std.mem.findScalarPos(u8, source, next_start, '\n') orelse source.len;
+    if (!bp.isSeparatorLine(source[next_start..next_end])) return error.GuessedTableNotInReply;
+}
+
 fn appendCopies(alloc: Allocator, dest: *std.ArrayList(Event), src: []const Event) !void {
     for (src) |event| {
         var copy = try event.clone(alloc);
@@ -5025,6 +5074,7 @@ test "preview equals commit at every cut point" {
     for (commit_documents) |doc| {
         for (1..doc.source.len + 1) |cut| {
             try expectTailMatchesCommit(alloc, doc.source, cut, &tally);
+            try expectGuessedDelimiterComesNext(alloc, doc.source, cut);
         }
     }
 }
@@ -5380,4 +5430,53 @@ test "open table row shows its open marks as styled text" {
     try renderPreviewDisplay(alloc, &processor, &preview);
     try std.testing.expect(std.mem.find(u8, preview.items, "**") == null);
     try expectPreviewHas(preview.items, ansi.bold_open ++ "d");
+}
+
+/// The list from a streamed reply that flashed as a table: two items whose
+/// inline code holds `||`, and no delimiter row anywhere.
+const list_with_pipes_in_code =
+    "* **All three fixes:**\n" ++
+    "  1. **(a) src/flow.ts:576:** records `cal.object` as mutated.\n" ++
+    "  2. **(b) src/facts.ts:829:** when `info === null || info.kind !== \"fn\"`, invalidates every arg.\n" ++
+    "  3. **(c) src/frame.ts:929:** drops `f.pinned` (`pRoot === root || overlaps(p)`) instead.\n" ++
+    "* And sharing is the follow-up.\n";
+
+fn previewTableCount(alloc: Allocator, source: []const u8) !usize {
+    link_id_counter = 1;
+    var held = MarkdownProcessor{};
+    defer held.deinit(alloc);
+    var pushed: std.ArrayList(Event) = .empty;
+    defer deinitEvents(alloc, &pushed);
+    try commitCollect(alloc, &held, source, &pushed);
+    var tail: std.ArrayList(Event) = .empty;
+    defer deinitEvents(alloc, &tail);
+    _ = try held.renderProvisional(alloc, &tail);
+    return countTag(tail.items, .table);
+}
+
+test "list items with pipes in inline code never preview as a table" {
+    const alloc = std.testing.allocator;
+    var cuts_with_table: usize = 0;
+    for (1..list_with_pipes_in_code.len + 1) |cut| {
+        cuts_with_table += @intFromBool(try previewTableCount(alloc, list_with_pipes_in_code[0..cut]) > 0);
+    }
+    try std.testing.expectEqual(@as(usize, 0), cuts_with_table);
+}
+
+test "a header row that starts with a pipe previews as a table until a text row follows it" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectEqual(@as(usize, 1), try previewTableCount(alloc, "| a | b"));
+    try std.testing.expectEqual(@as(usize, 1), try previewTableCount(alloc, "| a | b |\n"));
+    try std.testing.expectEqual(@as(usize, 1), try previewTableCount(alloc, "| a | b |\n| :"));
+    try std.testing.expectEqual(@as(usize, 1), try previewTableCount(alloc, "| a | b |\n|---"));
+    try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, "| a | b |\n| c"));
+    try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, "| a | b |\nnext line"));
+}
+
+test "a row that does not start with a pipe never previews as a table" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, "a | b"));
+    try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, "a | b |\n"));
+    try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, "Use `a || b` here.\nThen `c || d"));
+    try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, "> quote `x | y`\n> and `y | z"));
 }

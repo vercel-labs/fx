@@ -76,8 +76,10 @@ pub const Place = enum { prose, code, quoted, mark };
 /// Follows the code spans, quotations, and brackets of a text, one character
 /// at a time, for every scan that reads only prose. A run of backticks opens
 /// a code span that only a run of the same length closes, so a lone backtick
-/// inside a fenced block does not end the block. A code span, quotation, or
-/// bracket that is not closed runs to the end of the text.
+/// inside a fenced block does not end the block. Inside a quotation or
+/// brackets a backtick is quoted text, so a lone backtick in a quoted error
+/// message does not turn the rest of the text into code. A code span,
+/// quotation, or bracket that is not closed runs to the end of the text.
 pub const ProseFilter = struct {
     /// The length of the backtick run that opened the current code span, or
     /// 0 outside one.
@@ -85,14 +87,18 @@ pub const ProseFilter = struct {
     quote: Quote = .none,
     delimiter_depth: usize = 0,
 
-    /// Reads a run of `len` backticks, which opens a code span, closes the
-    /// one it has the length of, or sits inside one of another length.
-    pub fn backticks(self: *ProseFilter, len: usize) void {
+    /// Reads a run of `len` backticks and returns where it sits: quoted text
+    /// inside a quotation or brackets, or code, as the run that opens a code
+    /// span, closes the one it has the length of, or sits inside one of
+    /// another length.
+    pub fn backticks(self: *ProseFilter, len: usize) Place {
+        if (self.fence_len == 0 and (self.quote != .none or self.delimiter_depth > 0)) return .quoted;
         if (self.fence_len == 0) {
             self.fence_len = len;
         } else if (self.fence_len == len) {
             self.fence_len = 0;
         }
+        return .code;
     }
 
     /// Reads one character that is not a backtick and returns where it sits.
@@ -157,7 +163,7 @@ fn count_text(text: []const u8, prose_only: bool) Counts {
             if (codepoint == '`') {
                 var run_end = index + width;
                 while (run_end < text.len and text[run_end] == '`') : (run_end += 1) {}
-                filter.backticks(run_end - index);
+                _ = filter.backticks(run_end - index);
                 index = run_end;
                 continue;
             }
@@ -220,7 +226,9 @@ fn is_open_delimiter(codepoint: u21) bool {
         codepoint == 0xFF08 or codepoint == 0x3010 or codepoint == 0x300C;
 }
 
-fn is_close_delimiter(codepoint: u21) bool {
+/// The closing brackets that end a span the prose profiles skip:
+/// ) ] } and the full-width, lenticular, and corner brackets ） 】 」.
+pub fn is_close_delimiter(codepoint: u21) bool {
     return codepoint == ')' or codepoint == ']' or codepoint == '}' or
         codepoint == 0xFF09 or codepoint == 0x3011 or codepoint == 0x300D;
 }
