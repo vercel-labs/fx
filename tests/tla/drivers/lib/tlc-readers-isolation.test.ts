@@ -6,8 +6,9 @@ import { join } from "node:path";
 const here = import.meta.dir;
 const readers = join(here, "tlc-readers.test.ts");
 const toolchain = join(here, "tlc-toolchain.test.ts");
-const childTimeoutMs = 60_000;
-setDefaultTimeout(childTimeoutMs + 10_000);
+// Each test waits on a child bun test. A child that hangs fails this timeout, and
+// bun kills the processes that a timed-out test left running.
+setDefaultTimeout(70_000);
 
 async function bunTest(files: string[], tmp: string, extra: string[] = []) {
   const proc = Bun.spawn([process.execPath, "test", ...files, ...extra], {
@@ -16,7 +17,6 @@ async function bunTest(files: string[], tmp: string, extra: string[] = []) {
     stdout: "pipe",
     stderr: "pipe",
   });
-  const timer = setTimeout(() => proc.kill(), childTimeoutMs);
   try {
     const [stdout, stderr] = await Promise.all([
       new Response(proc.stdout).text(),
@@ -24,7 +24,6 @@ async function bunTest(files: string[], tmp: string, extra: string[] = []) {
     ]);
     return { exit: await proc.exited, output: `${stdout}${stderr}` };
   } finally {
-    clearTimeout(timer);
     if (proc.exitCode === null) proc.kill();
   }
 }
