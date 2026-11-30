@@ -1,10 +1,11 @@
-"""The five scripts/check-*-boundary.sh scripts on small trees, and the import
-list that they read from scripts/zig_imports.py."""
+"""The scripts/check-*-boundary.sh scripts on small trees, and the import list
+that they read from scripts/zig_imports.py."""
 
 from __future__ import annotations
 
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -78,9 +79,12 @@ class Tree:
         target.write_text(text, encoding="utf-8")
 
     def check(self, module: str) -> subprocess.CompletedProcess[str]:
-        script = REPO_ROOT / "scripts" / MODULES[module][0]
+        return self.run(MODULES[module][0])
+
+    def run(self, script: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            ["bash", str(script)], cwd=self.root, env=self.env, capture_output=True, text=True, timeout=60, check=False
+            ["bash", str(REPO_ROOT / "scripts" / script)],
+            cwd=self.root, env=self.env, capture_output=True, text=True, timeout=60, check=False,
         )
 
 
@@ -229,6 +233,80 @@ class BoundaryCheckTests(unittest.TestCase):
         )
 
 
+SESSION_MANAGER_CHECK = "check-session-manager-boundary.sh"
+ADAPTER = "src/core/session/session_adapter.zig"
+
+
+class SessionManagerBoundaryTests(unittest.TestCase):
+    """Only the session adapter imports the session manager module."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="fx-session-manager-")
+        self.tree = Tree(pathlib.Path(self._tmp.name))
+        self.tree.write("src/core/session_manager/api.zig", 'const storage = @import("storage.zig");\n')
+        self.tree.write("src/core/session_manager/storage.zig", 'const std = @import("std");\n')
+        self.tree.write(ADAPTER, 'const sm = @import("session_manager");\n')
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_only_the_adapter_imports_the_session_manager(self) -> None:
+        result = self.tree.run(SESSION_MANAGER_CHECK)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual("", result.stderr)
+
+    def test_an_import_of_the_session_manager_from_another_file_is_refused(self) -> None:
+        cases = {
+            "over several lines": over_lines("session_manager"),
+            "with an escaped name": 'const sm = @import("session\\x5fmanager");\n',
+            "by a path to its root file": 'const sm = @import("../session_manager/api.zig");\n',
+            "by a path to another of its files": 'const storage = @import("../session_manager/storage.zig");\n',
+        }
+        for case, text in cases.items():
+            with self.subTest(case):
+                self.tree.write("src/core/app/plant.zig", text)
+                result = self.tree.run(SESSION_MANAGER_CHECK)
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn(f"Only {ADAPTER} may import the session manager", result.stderr)
+                self.assertIn("src/core/app/plant.zig:1:", result.stderr)
+
+    def test_an_import_text_in_a_comment_or_a_string_is_not_an_import(self) -> None:
+        cases = {
+            "a comment": '// const sm = @import("session_manager");\n',
+            "a multiline string": 'const help =\n    \\\\@import("session_manager")\n;\n',
+            "a string": 'const text = "@import(\\"session_manager\\")";\n',
+        }
+        for case, text in cases.items():
+            with self.subTest(case):
+                self.tree.write("src/core/app/plant.zig", text)
+                result = self.tree.run(SESSION_MANAGER_CHECK)
+                self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_the_check_stops_with_exit_2_when_it_sees_no_import_by_the_adapter(self) -> None:
+        # Without the adapter's own import, the check would pass on any tree
+        # whose imports of the module it no longer sees.
+        self.tree.write(ADAPTER, 'const std = @import("std");\n')
+        result = self.tree.run(SESSION_MANAGER_CHECK)
+        self.assertEqual(2, result.returncode, result.stderr)
+        self.assertIn(f"{ADAPTER} does not import the session manager", result.stderr)
+
+    def test_a_folder_name_that_fakes_the_adapter_line_stops_the_check(self) -> None:
+        # A colon in a path would let a file outside the adapter show as the
+        # adapter in the import list, and pass or fake the floor.
+        fake = "src/core/session/session_adapter.zig:1:1:src/core/session_manager"
+        self.tree.write(f"{fake}/evil.zig", 'const sm = @import("session_manager");\n')
+        self.tree.write("src/core/session/leak.zig", 'const evil = @import("session_adapter.zig:1:1:src/core/session_manager/evil.zig");\n')
+        result = self.tree.run(SESSION_MANAGER_CHECK)
+        self.assertEqual(2, result.returncode, result.stdout + result.stderr)
+        self.assertIn("a file path that a line cannot show", result.stderr)
+
+    def test_the_check_stops_with_exit_2_when_the_import_list_fails(self) -> None:
+        os.symlink(self.tree.root / "src/ui/render.zig", self.tree.root / "src/core/app/link.zig")
+        result = self.tree.run(SESSION_MANAGER_CHECK)
+        self.assertEqual(2, result.returncode, result.stdout + result.stderr)
+        self.assertIn("not a regular file or folder (a symlink, pipe, or device): src/core/app/link.zig", result.stderr)
+
+
 def list_imports(cwd: pathlib.Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, str(LIST_SCRIPT), *args], cwd=cwd, capture_output=True, text=True, timeout=30, check=False
@@ -247,6 +325,19 @@ class ZigImportsTests(unittest.TestCase):
         target = self.root / path
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text, encoding="utf-8")
+
+    def test_a_file_path_that_a_line_cannot_show_stops_it_with_exit_2(self) -> None:
+        # The file is the first field of each line, so a colon or a new line
+        # in its path could fake the fields after it.
+        for case, folder in {"a colon": "src/a:1:b", "a new line": "src/a\nsrc/b"}.items():
+            with self.subTest(case):
+                self.write(f"{folder}/c.zig", 'const std = @import("std");\n')
+                for args in (("src",), ("--edges", "src")):
+                    result = list_imports(self.root, *args)
+                    self.assertEqual(2, result.returncode, result.stdout + result.stderr)
+                    self.assertEqual("", result.stdout)
+                    self.assertIn("a file path that a line cannot show", result.stderr)
+                shutil.rmtree(self.root / folder.split("/")[0] / folder.split("/")[1])
 
     def test_lists_every_call_with_its_first_line_and_decoded_path(self) -> None:
         self.write(
