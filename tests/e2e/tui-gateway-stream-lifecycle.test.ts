@@ -10839,6 +10839,43 @@ function steeringGridProblem(grid: string[], needles: string[]): string | null {
   return null;
 }
 
+function traceLineCount(trace: string): number {
+  return existsSync(trace) ? readFileSync(trace, "utf8").split("\n").length : 0;
+}
+
+// Waits for the first trace line after line `after` that contains `needle`,
+// and returns its index.
+async function waitForTraceLine(trace: string, after: number, needle: string): Promise<number> {
+  let found = -1;
+  await waitForCondition(() => {
+    const lines = existsSync(trace) ? readFileSync(trace, "utf8").split("\n") : [];
+    found = lines.findIndex((line, index) => index >= after && line.includes(needle));
+    return found >= 0;
+  }, `trace line ${JSON.stringify(needle)}`);
+  return found;
+}
+
+// Waits until a frame that began after line `after`, for `reason` when one is
+// given, is committed to the terminal.
+async function waitForCommittedFrame(trace: string, after: number, reason?: string): Promise<void> {
+  await waitForCondition(() => {
+    const lines = existsSync(trace) ? readFileSync(trace, "utf8").split("\n") : [];
+    let open = false;
+    for (let index = after; index < lines.length; index += 1) {
+      const line = lines[index];
+      if (line.includes("[frame_schedule] attempt_begin ")) {
+        const reasons = line.match(/(?:^|\s)reasons=(\S+)/)?.[1]?.split(",") ?? [];
+        open = reason === undefined || reasons.includes(reason);
+      } else if (line.includes("[frame_schedule] attempt_restore ")) {
+        open = false;
+      } else if (open && line.includes("[frame_schedule] attempt_end outcome=committed")) {
+        return true;
+      }
+    }
+    return false;
+  }, `a committed frame${reason ? ` for ${reason}` : ""}`);
+}
+
 test.skipIf(!tmuxAvailable())("queued steering keeps every row above the thinking row across a resize and Ctrl+L, after a prompt or a skill", async () => {
   const wrapped = "let's take it further though, and have astra implement it. have it be super careful, with lots of tests";
   const cases = [
@@ -10856,6 +10893,7 @@ test.skipIf(!tmuxAvailable())("queued steering keeps every row above the thinkin
     const workspace = join(root, "workspace");
     const skillDir = join(home, ".fx", "skills", "my-skill");
     const tape = join(root, "tape.fxtp");
+    const trace = join(root, "trace.log");
     const stderr = join(root, "stderr.log");
     const started = join(workspace, "started");
     const gate = join(workspace, "gate");
@@ -10902,11 +10940,15 @@ test.skipIf(!tmuxAvailable())("queued steering keeps every row above the thinkin
         FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
         FX_RECORD: tape,
         FX_DEBUG_RECORD_SILENT_BANNER: "1",
+        FX_TRACE_LOG: trace,
+        FX_TRACE_SCOPES: "frame_schedule,render",
       },
     });
     const sendSkillPrompt = async (label: string) => {
       await session!.sendLiteralText("$my-skill");
-      await session!.waitForPane((pane) => pane.includes("my-skill"), 5_000);
+      // The skill's picker row shows only when the picker is open, so Enter
+      // takes the skill instead of submitting the bare `$my-skill` text.
+      await session!.waitForPane((pane) => /my-skill +fx · Global/.test(pane) && pane.includes("enter use"), 5_000);
       await session!.sendKeys("Enter");
       await session!.sendLiteralText(` ${label}`);
       await session!.sendKeys("Enter");
@@ -10926,11 +10968,21 @@ test.skipIf(!tmuxAvailable())("queued steering keeps every row above the thinkin
     writeFileSync(gate, "");
     await waitForCondition(() => thinkingRequest, "the second request");
 
-    // Each step waits for the rows to hold; a clipped card never does.
+    // Each step waits until fx has drawn the frame for its action, then for
+    // the rows to hold; a clipped card never does.
     const steps: Array<[string, () => Promise<void>]> = [
       ["before the resize", async () => {}],
-      ["after the resize", () => session!.resizeWindow(steer.width - 4, steer.height)],
-      ["after Ctrl+L", () => session!.sendKeys("C-l")],
+      ["after the resize", async () => {
+        const mark = traceLineCount(trace);
+        await session!.resizeWindow(steer.width - 4, steer.height);
+        await waitForCommittedFrame(trace, mark, "resize");
+      }],
+      ["after Ctrl+L", async () => {
+        const mark = traceLineCount(trace);
+        await session!.sendKeys("C-l");
+        const reset = await waitForTraceLine(trace, mark, "visual_epoch_reset_requested trigger=ctrl_l");
+        await waitForCommittedFrame(trace, reset);
+      }],
     ];
     for (const [step, act] of steps) {
       await act();
@@ -10953,15 +11005,16 @@ test.skipIf(!tmuxAvailable())("queued steering keeps every row above the thinkin
     gateway = null;
     expect(readFileSync(stderr, "utf8")).toBe("");
 
-    // Every recorded frame that shows the thinking row under the newest card
-    // shows every card row too.
-    const probe = steer.needles[steer.needles.length - 1];
+    // Every recorded frame that shows the thinking row and any card row shows
+    // every card row and a blank row above the thinking row. Replay draws each
+    // grid row between `|` borders.
     const frames = replayTape(tape, ["--frames"])
       .split(/^--- frame \d+ .*$/m)
-      .filter((frame) => frame.includes("Thinking") && frame.includes(probe));
+      .map((frame) => frame.split("\n").filter((line) => line.startsWith("|") && line.endsWith("|")).map((line) => line.slice(1, -1)))
+      .filter((rows) => rows.some((row) => row.includes("Thinking")) && steer.needles.some((needle) => rows.some((row) => row.includes(needle))));
     if (frames.length === 0) problems.push(`${steer.name}: no recorded frame shows the queued cards`);
-    const clipped = frames.find((frame) => steer.needles.some((needle) => !frame.includes(needle)));
-    if (clipped) problems.push(`${steer.name}: a recorded frame clips a card row\n${clipped}`);
+    const bad = frames.find((rows) => steeringGridProblem(rows, steer.needles) !== null);
+    if (bad) problems.push(`${steer.name}: a recorded frame has ${steeringGridProblem(bad, steer.needles)}\n${bad.join("\n")}`);
     rmSync(root, { recursive: true, force: true });
     root = null;
   }
