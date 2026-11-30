@@ -1403,6 +1403,18 @@ describe("MCP login", () => {
     expect(login.stderr).not.toContain("\u001b");
   }, 60_000);
 
+  // The description is the server's own text and is not checked for control bytes where it is read; the sign-in's
+  // words escape it where they are printed.
+  test("fx mcp login prints a control byte in the error description escaped, never raw", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { codeExchangeAnswer: { status: 400, body: '{"error":"invalid_grant","error_description":"bad\\u001b[31m and \\u007f and \\u0007"}' } });
+    const root = createRoot(auth);
+    const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(login.code).toBe(1);
+    for (const raw of ["\u001b", "\u007f", "\u0007"]) expect(login.stderr).not.toContain(raw);
+    expect(login.stderr).toBe("Couldn't sign in to fixture: it didn't accept the sign-in (invalid_grant: bad\\x1b[31m and \\x7f and \\x07).\n");
+  }, 60_000);
+
   for (const [what, status, body] of [
     ["invalid_grant at 400", 400, '{"error":"invalid_\\u0067rant"}'],
     ["Slack's invalid_refresh_token at 200", 200, '{"ok":false,"error":"invalid_refresh_t\\u006fken"}'],
