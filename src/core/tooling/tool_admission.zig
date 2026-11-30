@@ -2088,34 +2088,14 @@ pub fn revalidateLiveActionPermissionOutcome(
         outcome.human_approval.kind == .none and
         outcome.decision != .permission_required)
     {
-        const still_noop = if (outcome.execution_authority) |*exec_auth| switch (exec_auth.*) {
-            .file_mutation => |*new_auth| blk: {
-                if (new_auth.prepared == null) {
-                    switch (try file_mutation.prepare(
-                        arena,
-                        call,
-                        new_auth.input,
-                        new_auth.policy_targets,
-                        new_auth.edit_failure_detail,
-                    )) {
-                        .prepared => |prep| new_auth.prepared = prep,
-                        .semantic_failure => {},
-                    }
-                }
-                break :blk if (new_auth.prepared) |prep|
-                    file_mutation_contract.preparedMutationIsNoop(prep)
-                else
-                    false;
-            },
-            else => false,
-        } else false;
+        const still_noop = try fileMutationStillNoop(arena, call, &outcome);
 
         if (!still_noop) {
             // A "Reveal once" disclosure grant covers only the unchanged no-op
             // it showed. When disk changes turn it into a mutation, drop
             // approved_once_grants so read_disclosure_required stays true and
             // auto-review or prompting runs.
-            var strict_outcome = try requestPermissionOutcome(
+            const strict_outcome = try requestPermissionOutcome(
                 input,
                 arena,
                 call,
@@ -2132,7 +2112,6 @@ pub fn revalidateLiveActionPermissionOutcome(
                     .{ call.id, call.name, @tagName(strict_outcome.decision) },
                 );
             }
-            _ = &strict_outcome;
             return strict_outcome;
         }
     }
@@ -2161,6 +2140,36 @@ pub fn revalidateLiveActionPermissionOutcome(
     // decision, shell_epoch, and grants.
     carryApprovedAuthority(&outcome, authority, human_approval);
     return outcome;
+}
+
+// A "Reveal once" grant covers only the unchanged no-op it showed. Prepare the
+// file mutation from the current disk when the recheck has not, and report
+// whether it is still a no-op.
+fn fileMutationStillNoop(
+    arena: Allocator,
+    call: ToolCall,
+    outcome: *command_admission.PermissionOutcome,
+) !bool {
+    const exec_auth = if (outcome.execution_authority) |*value| value else return false;
+    switch (exec_auth.*) {
+        .file_mutation => |*new_auth| {
+            if (new_auth.prepared == null) {
+                switch (try file_mutation.prepare(
+                    arena,
+                    call,
+                    new_auth.input,
+                    new_auth.policy_targets,
+                    new_auth.edit_failure_detail,
+                )) {
+                    .prepared => |prep| new_auth.prepared = prep,
+                    .semantic_failure => {},
+                }
+            }
+            const prep = new_auth.prepared orelse return false;
+            return file_mutation_contract.preparedMutationIsNoop(prep);
+        },
+        else => return false,
+    }
 }
 
 fn carryApprovedAuthority(
