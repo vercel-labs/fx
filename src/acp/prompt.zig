@@ -690,7 +690,7 @@ const AcpContext = struct {
         const shown = try tool_call_presentation.shownCall(arena, call);
         const mcp_identity = if (registry.lookup(shown.name) == null) self.mcpToolIdentity(arena, shown.name) else null;
         if (mcp_identity) |identity| self.rememberToolIdentity(shown.name, identity);
-        const presentation = tool_call_presentation.describeToolCall(registry, arena, shown, mcp_identity);
+        const presentation = try tool_call_presentation.describeToolCall(registry, arena, shown, mcp_identity);
         const name = acpToolName(shown.name);
         const kind = mapToolKind(name);
         const masked_arguments = try agent_execution_memory.redactToolArgumentsJson(
