@@ -11,6 +11,7 @@ from __future__ import annotations
 import fnmatch
 import pathlib
 import re
+import tempfile
 import unittest
 
 WORKFLOWS = pathlib.Path(__file__).resolve().parents[2] / ".github" / "workflows"
@@ -57,6 +58,11 @@ def problems(workflow: str) -> list[str]:
             if image != build_image:
                 found.append(f"{name} downloads fx-linux-x86_64 on {image}, not on build's {build_image}")
     return found
+
+
+def workflow_files(folder: pathlib.Path = WORKFLOWS) -> list[pathlib.Path]:
+    """Every workflow GitHub runs from `folder`: *.yml and *.yaml files."""
+    return sorted(path for pattern in ("*.yml", "*.yaml") for path in folder.glob(pattern))
 
 
 def unlimited_jobs(workflow: str) -> list[str]:
@@ -111,9 +117,18 @@ class CiJobLimitTests(unittest.TestCase):
                 self.assertIn("drivers downloads fx-linux-x86_64 on ubuntu-latest, not on build's ubuntu-24.04", problems(broken))
 
     def test_every_job_in_every_workflow_has_a_time_limit(self) -> None:
-        for path in sorted(WORKFLOWS.glob("*.yml")):
+        self.assertGreater(len(workflow_files()), 10)
+        for path in workflow_files():
             with self.subTest(path.name):
                 self.assertEqual([], unlimited_jobs(path.read_text(encoding="utf-8")))
+
+    def test_a_yaml_workflow_counts_as_a_workflow(self) -> None:
+        # GitHub runs .github/workflows/*.yaml as well as *.yml.
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = pathlib.Path(tmp)
+            for name in ("a.yml", "b.yaml", "notes.md"):
+                (folder / name).write_text("", encoding="utf-8")
+            self.assertEqual(["a.yml", "b.yaml"], [path.name for path in workflow_files(folder)])
 
     def test_a_reusable_workflow_call_needs_no_time_limit(self) -> None:
         workflow = "on: push\njobs:\n  gate:\n    uses: ./.github/workflows/ci.yml\n  run:\n    runs-on: ubuntu-24.04\n    steps: []\n"
