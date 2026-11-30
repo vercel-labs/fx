@@ -4469,9 +4469,6 @@ if (durabilityKind === "queue") {
   });
 }
 
-// A stream that hands out one byte per read, each after a turn of the event
-// loop, so a character arrives in pieces and two readers that read at once
-// take turns byte by byte.
 // A World whose read from line 1 hands over its first chunk cut inside the
 // first multi-byte character after that line, so a reader that falls back to
 // the start still holds the character's first byte when it does.
@@ -4519,6 +4516,9 @@ test("stream(cursor) after a line with no epoch reads from the start with its ow
   }
 });
 
+// A stream that hands out one byte per read, each after a turn of the event
+// loop, so a character arrives in pieces and two readers that read at once
+// take turns byte by byte.
 function oneByteAtATime(stream) {
   const reader = stream.getReader();
   let pending = new Uint8Array(0);
