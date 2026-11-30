@@ -16,7 +16,7 @@ const types = @import("../shared/types.zig");
 pub const Method = enum {
     /// Browser sign-in that yields an fx login session.
     oauth,
-    /// Browser sign-in for Google AI Pro or Ultra plan.
+    /// Browser sign-in for Google AI Ultra plan.
     plan,
     /// A pasted AI Gateway or Gemini API key held in the keychain or profile.
     api_key,

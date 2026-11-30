@@ -11426,11 +11426,11 @@ tmuxTest(
     await session.sendKeys("Enter");
     const methodList = await session.waitForPane(
       (pane) =>
-        pane.includes("plan    · Sign in with Google (AI Pro or Ultra)") &&
+        pane.includes("plan    · Sign in with Google (AI Ultra)") &&
         pane.includes("api-key · Gemini API key"),
       TIMEOUT,
     );
-    expect(methodList.indexOf("plan    · Sign in with Google (AI Pro or Ultra)")).toBeLessThan(
+    expect(methodList.indexOf("plan    · Sign in with Google (AI Ultra)")).toBeLessThan(
       methodList.indexOf("api-key · Gemini API key"),
     );
 

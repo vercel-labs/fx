@@ -5709,7 +5709,7 @@ fn signInRepairs(credential_source: ?types.CredentialSource) bool {
     };
 }
 
-test "signInRepairs enables sign-in repair for Google AI Pro or Ultra plan and disables it for Gemini API key" {
+test "signInRepairs enables sign-in repair for Google AI Ultra plan and disables it for Gemini API key" {
     try std.testing.expect(signInRepairs(.google_subscription));
     try std.testing.expect(!signInRepairs(.gemini_api_key));
     try std.testing.expect(!signInRepairs(null));

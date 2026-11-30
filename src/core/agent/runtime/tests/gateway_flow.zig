@@ -10396,7 +10396,7 @@ test "processQueuedPrompt keeps ending a rejected request at once when the host 
     try std.testing.expectEqual(std.http.Status.bad_request, hooks.http_status.?);
 }
 
-const no_plan_message = "Your Google account needs an active Google AI Pro or Google AI Ultra subscription to use your plan in fx.";
+const no_plan_message = "Your Google account needs an active Google AI Ultra subscription to use your plan in fx.";
 
 /// Runs a request whose provider answers that the account must change, on a
 /// host that can ask and presses Enter at any wait. Returns how many
