@@ -451,7 +451,7 @@ pub fn handleNewSession(state: *server.ServerState, alloc: Allocator, msg: *json
     }
     const session_host = mcp_preparation.takeHost();
     var session_host_owned = true;
-    defer if (session_host_owned) if (session_host) |h| h.destroy();
+    defer if (state.cfg.allowsAcpMcp() and session_host_owned) if (session_host) |h| h.destroy();
     const v2_store = server.sessionsStore(state) orelse return state.writer.writeError(alloc, msg.id, .{
         .code = ErrorCode.internal_error,
         .message = "Session store not available",
@@ -489,7 +489,7 @@ fn startV2Session(
 ) !void {
     const session_host = start.mcp_host;
     var session_host_owned = true;
-    defer if (session_host_owned) if (session_host) |h| h.destroy();
+    defer if (state.cfg.allowsAcpMcp() and session_host_owned) if (session_host) |h| h.destroy();
     const workspace_root = if (start.workspace) |binding| binding.root else state.workspace_root;
     // The new session replaces the active one, so its prompt ends first and
     // the wait below holds no prompt's `session/cancel` or EOF.
@@ -845,7 +845,7 @@ fn handleRestoreSession(
     }
     const session_host = mcp_preparation.takeHost();
     var session_host_owned = true;
-    defer if (session_host_owned) if (session_host) |h| h.destroy();
+    defer if (state.cfg.allowsAcpMcp() and session_host_owned) if (session_host) |h| h.destroy();
 
     if (state.active_session) |*active| {
         // Loading the active session into another workspace releases it and
@@ -1201,7 +1201,7 @@ fn reloadActiveSession(
         active.permission_mode = start.permission_mode;
         active.observer_hooks = observer_hooks;
     }
-    if (!in_place) if (previous_host) |h| h.stop();
+    if (state.cfg.allowsAcpMcp() and !in_place) if (previous_host) |h| h.stop();
     // A session whose host did not build when it opened gets one now, as
     // every reload gave it before.
     if (state.subagent_host == null) server.enableSubagentHost(state);
@@ -2000,6 +2000,7 @@ fn planToolCallFrame(
 
 fn activeSessionHost(state: *server.ServerState) ?*mcp_host.Host {
     if (comptime host_target.is_wasm) return null;
+    if (!state.cfg.allowsAcpMcp()) return null;
     const session = if (state.active_session) |*active| active else return null;
     return session.mcp_host;
 }
