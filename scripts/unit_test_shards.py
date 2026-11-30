@@ -190,8 +190,12 @@ def imports_text(files: dict[str, int]) -> str:
 _IMPORT_LINE = re.compile(r'^    _ = @import\("([^"]+)"\);$', re.MULTILINE)
 
 
-# Zig allows space, a line break too, between @import and its bracket.
-_ANY_IMPORT = re.compile(r'@import\s*\(')
+# The @import builtin itself: Zig allows space, a line break, or a line
+# comment between it and its bracket.
+_ANY_IMPORT = re.compile(r'@import(?![A-Za-z0-9_])')
+# The only lines imports_text writes: its header, blank lines, the test
+# block, and the list lines.
+_ALLOWED_LINE = re.compile(r'^(?://!.*|test \{|\}|    _ = @import\("[^"]+"\);)?$')
 
 
 def imports_problems(src: pathlib.Path = SRC, files: dict[str, int] | None = None) -> list[str]:
@@ -207,8 +211,10 @@ def imports_problems(src: pathlib.Path = SRC, files: dict[str, int] | None = Non
     fix = f"run python3 -m scripts.unit_test_shards imports > src/{IMPORTS_FILE}"
     listed = _IMPORT_LINE.findall(text)
     found = []
-    if len(_ANY_IMPORT.findall(text)) != len(listed):
-        found.append(f"src/{IMPORTS_FILE} has an import outside its list: {fix}")
+    bad_lines = [number for number, line in enumerate(text.splitlines(), 1) if not _ALLOWED_LINE.match(line)]
+    if bad_lines or len(_ANY_IMPORT.findall(text)) != len(listed):
+        where = f" (line {bad_lines[0]})" if bad_lines else ""
+        found.append(f"src/{IMPORTS_FILE} has an import or a line outside its list{where}: {fix}")
     test_paths = {f"{namespace}.zig" for namespace in (test_files(src) if files is None else files)}
     for name in listed:
         if not (src / name).is_file():
