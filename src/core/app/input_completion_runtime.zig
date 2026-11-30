@@ -1429,6 +1429,11 @@ pub fn CompletionRuntime(comptime App: type) type {
                     debug_trace.logf("input", "auth picker closed reason={s} stage={s}", .{ reason, @tagName(auth_picker.stage) });
                     if (comptime @hasDecl(App, "cancelPromptRetryAfterAuth")) app.cancelPromptRetryAfterAuth(composerAgentOf(app));
                     app.auth.closePicker(app.alloc);
+                    // An inline key entry keeps its `/login vercel api-key`
+                    // line in the composer until the next tick retires the
+                    // key column. Retire it now, as that tick does after Esc,
+                    // so the picker does not set the line aside as the draft.
+                    provider_picker_runtime.Runtime(App).closeKeyColumn(app);
                 }
             }
             if (comptime agents.hasAgentField(App, "session_persistence")) {

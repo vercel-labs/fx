@@ -7462,6 +7462,74 @@ describe("a subagent's wait shows in the view the person is on", () => {
   );
 
   test(
+    "S2m: Change model over the /login key field closes it and gives back an empty composer, not its command line",
+    async () => {
+      const secondModel = "openai/gpt-5-mini";
+      const childWaits = held();
+      let childCalls = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            if (childCalls === 1) return childWaits.promise.then(refused);
+            return text("child_again", "WAIT_S2M_CHILD_DONE");
+          }
+          if (!body.includes('"main_s2m"')) {
+            return toolCall("main_s2m", "subagent", { request: { action: "message", agent: "refuser", message: "WAIT_S2M_CHILD" } });
+          }
+          return text("main_s2m_done", "WAIT_S2M_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_S2M_TASK");
+          await session.waitForText("WAIT_S2M_MAIN_DONE", 30_000);
+          await session.sendText("/login");
+          await session.waitForPane((pane) => pane.includes("vercel") && pane.includes("codex"), 10_000);
+          await session.sendKeys("Enter");
+          await session.waitForPane((pane) => pane.includes("oauth") && pane.includes("api-key"), 10_000);
+          await session.sendKeys("Down");
+          await session.sendKeys("Enter");
+          // The test's own gateway key is listed first; `new` opens the field.
+          await session.waitForPane((pane) => pane.includes("new · paste a key"), 10_000);
+          await session.sendKeys("Down");
+          await session.sendKeys("Enter");
+          await session.waitForPane((pane) => pane.includes("Paste or type a key"), 10_000);
+          // Typed, not sent: the field stays open with a half-typed key.
+          await session.sendLiteral("S2MSECRET");
+          await session.waitForPane((pane) => !pane.includes("Paste or type a key"), 10_000);
+          childWaits.release();
+          const card = await session.waitForPane(
+            (pane) => pane.includes("refuser: The provider rejected this request") && pane.includes("Change model"),
+            30_000,
+          );
+          await session.sendKeys(cardDigit(card, "Change model"));
+          await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane), 15_000);
+          await session.sendKeys("Down");
+          await session.sendKeys("Enter");
+          const after = await session.waitForPane((pane) => pane.includes(`refuser continues with ${secondModel}`), 25_000);
+          await until("the subagent's next request", () => childCalls >= 2, 30_000);
+          // Esc on the key field leaves an empty composer; so does the pick.
+          const composer = await session.waitForPane((pane) => /^┃ *$/m.test(pane), 10_000);
+          expect(composer).not.toContain("/login vercel api-key");
+          expect(composer).not.toContain("no matching providers");
+          expect(after + composer).not.toContain("S2MSECRET");
+          expect(readFileSync(switchTrace, "utf8")).toContain("auth picker closed reason=card_model_picker stage=api_key");
+        },
+        undefined,
+        false,
+        { FX_DISABLE_KEYCHAIN: "1", FX_NO_OPEN_BROWSER: "1" },
+        {
+          models: [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: secondModel, type: "language", tags: ["tool-use"] },
+          ],
+        },
+      );
+      expect(childCalls).toBe(2);
+    },
+    TIMEOUT,
+  );
+
+  test(
     "S2b: the card's Change model for a refused request changes the subagent's model",
     async () => {
       const secondModel = "openai/gpt-5-mini";

@@ -12333,6 +12333,34 @@ test "a wait card's Change model closes the /login sign-in it shows over and can
     try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
 }
 
+test "a wait card's Change model over the /login key entry drops its command line instead of keeping it as the draft" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const refuser = try addTestChildAgent(&app, "refuser-id");
+    refuser.name = try alloc.dupe(u8, "refuser");
+    // `/login vercel api-key` opened its masked key field; its command line
+    // stays in the composer while the field is open.
+    try app.input_runtime.textReplacementState().replace(alloc, "/login vercel api-key");
+    try app.input_runtime.picker.beginProviderPickerFlow(alloc, "vercel", "api-key", .api_key);
+    app.auth.picker_active = true;
+    app.auth.picker_stage = .api_key;
+
+    try app.openModelPickerFor(&refuser.agent);
+
+    try std.testing.expect(!app.auth.pickerView().active);
+    try std.testing.expect(app.model_choice_target == &refuser.agent);
+    try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
+    // The pick gives back an empty composer, as Esc on the key field leaves it.
+    try std.testing.expectEqualStrings("", app.input_runtime.card_model_picker_draft.?.edit.input.items);
+    try std.testing.expect(app.input_runtime.picker.provider_picker_stage == .provider);
+}
+
 test "a worker's model picker closes /status, /statusline, and /workspace, and sets the draft aside" {
     const alloc = std.testing.allocator;
     const Menu = enum { info_panel, statusline, workspace };
