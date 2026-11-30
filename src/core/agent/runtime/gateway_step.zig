@@ -111,14 +111,10 @@ const ObservedEvents = struct {
     first_output_at_ms: ?i64 = null,
     fn emit(raw: *anyopaque, event: agent_stream_provider.Event) void {
         const self: *@This() = @ptrCast(@alignCast(raw));
-        if (self.first_output_at_ms == null and isOutput(event)) self.first_output_at_ms = io_mod.milliTimestamp();
-        if (self.observed) |call| switch (event) {
-            .content_delta, .reasoning_delta => |chunk| if (chunk.len > 0) {
-                call.output();
-            },
-            .tool_started => call.output(),
-            .tool_input_delta, .tool_input_progress => {},
-        };
+        if (isOutput(event)) {
+            if (self.first_output_at_ms == null) self.first_output_at_ms = io_mod.milliTimestamp();
+            if (self.observed) |call| call.output();
+        }
         self.upstream.emit(event);
     }
 
@@ -217,6 +213,58 @@ fn recordProviderResultMetric(
 fn firstOutputMs(started_at_ms: i64, first_output_at_ms: ?i64) ?u32 {
     const at_ms = first_output_at_ms orelse return null;
     return @intCast(std.math.clamp(at_ms - started_at_ms, 0, std.math.maxInt(u32)));
+}
+
+test "only reasoning, text, or a tool start counts as a call's first output" {
+    const tool: agent_stream_provider.Event = .{ .tool_started = .{ .id = "call_1", .name = "read" } };
+    try std.testing.expect(ObservedEvents.isOutput(tool));
+    try std.testing.expect(ObservedEvents.isOutput(.{ .content_delta = "a" }));
+    try std.testing.expect(ObservedEvents.isOutput(.{ .reasoning_delta = "a" }));
+    try std.testing.expect(!ObservedEvents.isOutput(.{ .content_delta = "" }));
+    try std.testing.expect(!ObservedEvents.isOutput(.{ .reasoning_delta = "" }));
+    try std.testing.expect(!ObservedEvents.isOutput(.{ .tool_input_delta = "{" }));
+    try std.testing.expect(!ObservedEvents.isOutput(.{ .tool_input_progress = .{ .id = "call_1", .arguments = "{" } }));
+}
+
+test "the first output time keeps the first output and passes every event on" {
+    const Upstream = struct {
+        count: usize = 0,
+        fn emit(raw: *anyopaque, _: agent_stream_provider.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.count += 1;
+        }
+    };
+    var upstream: Upstream = .{};
+    var events: ObservedEvents = .{ .upstream = .{ .context = &upstream, .emit_fn = Upstream.emit }, .observed = null };
+    ObservedEvents.emit(&events, .{ .content_delta = "" });
+    ObservedEvents.emit(&events, .{ .tool_input_delta = "{" });
+    try std.testing.expectEqual(@as(?i64, null), events.first_output_at_ms);
+    ObservedEvents.emit(&events, .{ .reasoning_delta = "think" });
+    const first = events.first_output_at_ms orelse return error.TestUnexpectedResult;
+    ObservedEvents.emit(&events, .{ .content_delta = "text" });
+    try std.testing.expectEqual(@as(?i64, first), events.first_output_at_ms);
+    try std.testing.expectEqual(@as(usize, 4), upstream.count);
+}
+
+test "the time to first output is clamped to the trace's range" {
+    try std.testing.expectEqual(@as(?u32, null), firstOutputMs(1_000, null));
+    try std.testing.expectEqual(@as(?u32, 250), firstOutputMs(1_000, 1_250));
+    // A clock that stepped back gives zero, not a wrapped count.
+    try std.testing.expectEqual(@as(?u32, 0), firstOutputMs(1_000, 900));
+    try std.testing.expectEqual(@as(?u32, std.math.maxInt(u32)), firstOutputMs(0, std.math.maxInt(i64)));
+}
+
+test "cache counts reach the trace as reported: zero stays zero, unreported stays out, and huge ones clamp" {
+    const no_effort: ?types.ReasoningEffort = null;
+    const unreported = gatewayCallFacts(.{}, &no_effort);
+    try std.testing.expectEqual(@as(?u32, null), unreported.cache_read_tokens);
+    try std.testing.expectEqual(@as(?u32, null), unreported.cache_write_tokens);
+    const zero = gatewayCallFacts(.{ .usage = .{ .cache_read_tokens = 0, .cache_write_tokens = 0 } }, &no_effort);
+    try std.testing.expectEqual(@as(?u32, 0), zero.cache_read_tokens);
+    try std.testing.expectEqual(@as(?u32, 0), zero.cache_write_tokens);
+    const huge = gatewayCallFacts(.{ .usage = .{ .cache_read_tokens = 1 << 40, .cache_write_tokens = 7 } }, &no_effort);
+    try std.testing.expectEqual(@as(?u32, std.math.maxInt(u32)), huge.cache_read_tokens);
+    try std.testing.expectEqual(@as(?u32, 7), huge.cache_write_tokens);
 }
 
 test "a reply's generation ID and served-by reach the trace only as valid text" {
