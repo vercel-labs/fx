@@ -838,7 +838,7 @@ fn liveSession(store: *Store, arena: Allocator, scratch: Allocator, item: sm.Sum
     };
     return .{
         .summary = summary,
-        .saved_model = savedModel(arena, peeked.state.prefs),
+        .saved_model = try savedModel(arena, peeked.state.prefs),
         .state = if (peeked.state.open_turn != null) .working else .idle,
         .agents = try liveAgents(store, arena, scratch, item.id, peeked.state.children.items, 1),
         .pid = pid,
@@ -847,10 +847,13 @@ fn liveSession(store: *Store, arena: Allocator, scratch: Allocator, item: sm.Sum
 
 /// The model a session's `prefs` saved, copied into `arena`, or null when
 /// it can't be read.
-fn savedModel(arena: Allocator, prefs: ?[]const u8) ?[]const u8 {
+fn savedModel(arena: Allocator, prefs: ?[]const u8) Allocator.Error!?[]const u8 {
     const raw = prefs orelse return null;
     const Saved = struct { model: ?[]const u8 = null };
-    const saved = json_decode.parseFromSliceLeaky(Saved, arena, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return null;
+    const saved = json_decode.parseFromSliceLeaky(Saved, arena, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
     return saved.model;
 }
 
@@ -1528,7 +1531,7 @@ fn doctorV1(store: *Store, alloc: Allocator, report: *Doctor, limit: usize, stop
             var scratch = std.heap.ArenaAllocator.init(alloc);
             defer scratch.deinit();
             const a = scratch.allocator();
-            if (parseV1Source(a, peeked.state.v1_source)) |source| {
+            if (try parseV1Source(a, peeked.state.v1_source)) |source| {
                 if (source.keeps()) report.keeps_left_out += 1;
             }
             for (peeked.state.children.items) |child| {
@@ -1544,7 +1547,7 @@ fn doctorV1(store: *Store, alloc: Allocator, report: *Doctor, limit: usize, stop
                         continue;
                     },
                 };
-                if (parseV1Source(a, child_state_value.state.v1_source)) |source| {
+                if (try parseV1Source(a, child_state_value.state.v1_source)) |source| {
                     if (source.keeps()) report.keeps_left_out += 1;
                 }
             }
@@ -4469,9 +4472,12 @@ pub const Session = struct {
                     .item => |piece| {
                         if (!std.mem.eql(u8, piece.type, child_report_type)) continue;
                         const data = try src.pieceData(arena, piece);
-                        const taken = std.json.parseFromSliceLeaky(ChildReportData, arena, data, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch {
-                            debug_trace.logf("session", "event=sessions_v2_child_report_unreadable session={s}", .{src.id});
-                            continue;
+                        const taken = std.json.parseFromSliceLeaky(ChildReportData, arena, data, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
+                            error.OutOfMemory => return error.OutOfMemory,
+                            else => {
+                                debug_trace.logf("session", "event=sessions_v2_child_report_unreadable session={s}", .{src.id});
+                                continue;
+                            },
                         };
                         try lines.append(arena, .{ .taken = .{ .child = taken.child, .work_id = taken.work_id } });
                     },
@@ -4678,7 +4684,10 @@ pub const Session = struct {
         const sa = scratch.allocator();
         const raw = (try self.handle.state(sa)).moved_files orelse return;
         const Value = struct { map: []const u8 };
-        const value = json_decode.parseFromSliceLeaky(Value, sa, raw, .{ .ignore_unknown_fields = true }) catch return error.InvalidSessionFormat;
+        const value = json_decode.parseFromSliceLeaky(Value, sa, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidSessionFormat,
+        };
         const bytes = self.store.manager.getBlob(sa, self.id(), value.map) catch |err| switch (err) {
             // A lost or damaged map damages the session, as a lost blob
             // does (D39); its old handles read as gone.
@@ -4688,7 +4697,10 @@ pub const Session = struct {
             },
             else => |e| return e,
         };
-        const map = json_decode.parseFromSliceLeaky(std.json.ArrayHashMap([]const u8), sa, bytes, .{}) catch return error.InvalidSessionFormat;
+        const map = json_decode.parseFromSliceLeaky(std.json.ArrayHashMap([]const u8), sa, bytes, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidSessionFormat,
+        };
         const host = self.host;
         try host.moved.ensureUnusedCapacity(host.alloc, @intCast(map.map.count()));
         for (map.map.keys(), map.map.values()) |key, hash| {
@@ -4706,7 +4718,10 @@ pub const Session = struct {
         const sa = scratch.allocator();
         const raw = (try self.handle.state(sa)).compaction_records orelse return;
         const Value = struct { map: []const u8 };
-        const value = json_decode.parseFromSliceLeaky(Value, sa, raw, .{ .ignore_unknown_fields = true }) catch return error.InvalidSessionFormat;
+        const value = json_decode.parseFromSliceLeaky(Value, sa, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidSessionFormat,
+        };
         const bytes = self.store.manager.getBlob(sa, self.id(), value.map) catch |err| switch (err) {
             // A lost or damaged map damages the session, as a lost blob
             // does (D39); its records read as gone.
@@ -4716,7 +4731,10 @@ pub const Session = struct {
             },
             else => |e| return e,
         };
-        const map = json_decode.parseFromSliceLeaky(std.json.ArrayHashMap([]const u8), sa, bytes, .{}) catch return error.InvalidSessionFormat;
+        const map = json_decode.parseFromSliceLeaky(std.json.ArrayHashMap([]const u8), sa, bytes, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidSessionFormat,
+        };
         const host = self.host;
         host.mutex.lockUncancelable(io_mod.getIo());
         defer host.mutex.unlock(io_mod.getIo());
@@ -4800,7 +4818,7 @@ fn sideFileLines(a: Allocator, handle: sm.Session, side: *io_mod.VerifiedDir, fo
         } else debug_trace.logf("session", "event=sessions_v2_move_dropped session={s} file={s} reason=not_utf8", .{ handle.id(), moved_client_prompt_file });
     }
     if (try readSideFile(a, side, moved_tool_identities_file, moved_tool_identities_max)) |record| {
-        if (isJsonObject(a, record)) {
+        if (try isJsonObject(a, record)) {
             try events.append(a, .{ .set = .{ .key = .tool_identities, .value = record } });
         } else debug_trace.logf("session", "event=sessions_v2_move_dropped session={s} file={s} reason=not_a_json_object", .{ handle.id(), moved_tool_identities_file });
     }
@@ -4910,8 +4928,11 @@ fn readSideFile(a: Allocator, side: *io_mod.VerifiedDir, name: []const u8, max_b
     };
 }
 
-fn isJsonObject(a: Allocator, bytes: []const u8) bool {
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{}) catch return false;
+fn isJsonObject(a: Allocator, bytes: []const u8) Allocator.Error!bool {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
     return parsed == .object;
 }
 
@@ -5730,7 +5751,7 @@ const Conversion = struct {
         var scratch = std.heap.ArenaAllocator.init(c.alloc);
         defer scratch.deinit();
         const a = scratch.allocator();
-        const source = parseV1Source(a, peeked.state.v1_source);
+        const source = try parseV1Source(a, peeked.state.v1_source);
         const unchanged = if (source) |known| std.mem.eql(u8, known.fingerprint, &(try v1_conversion.fingerprintOf(a, &locked.dir))) else false;
         const named: []const V1Source.Record = if (source) |known| known.left_out else &.{};
         const total = if (source) |known| known.leftOutCount() else 0;
@@ -5881,9 +5902,12 @@ fn holdsV2(store: *Store, alloc: Allocator, id: []const u8) bool {
     return true;
 }
 
-fn parseV1Source(a: Allocator, raw: ?[]const u8) ?V1Source {
+fn parseV1Source(a: Allocator, raw: ?[]const u8) Allocator.Error!?V1Source {
     const bytes = raw orelse return null;
-    const source = json_decode.parseFromSliceLeaky(V1Source, a, bytes, .{ .ignore_unknown_fields = true }) catch return null;
+    const source = json_decode.parseFromSliceLeaky(V1Source, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
     if (!source.keeps() and source.fingerprint.len != 64) return null;
     return source;
 }
@@ -5920,7 +5944,7 @@ fn cleanLeftovers(store: *Store, alloc: Allocator, root_id: []const u8, state: *
     };
     defer v1.deinit(alloc);
     for (ids.items, sources.items) |id, raw| {
-        const source = parseV1Source(a, raw) orelse {
+        const source = (parseV1Source(a, raw) catch return) orelse {
             debug_trace.logf("convert", "action=Kept session={s} reason=no_source", .{id});
             continue;
         };
@@ -6178,7 +6202,7 @@ fn strayReason(store: *Store, alloc: Allocator, stray: v1_conversion.Stray) !Str
         defer peeked.deinit(alloc);
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
-        const source = parseV1Source(scratch.allocator(), peeked.state.v1_source);
+        const source = try parseV1Source(scratch.allocator(), peeked.state.v1_source);
         return .{ .reason = try convertedReason(alloc, source), .keeps = if (source) |known| known.keeps() else false };
     } else |err| switch (err) {
         error.NotFound, error.InvalidArgument => {},
@@ -6604,9 +6628,12 @@ fn sinkHeld(sink: ReplaySink, held: *?HeldTurn) !void {
 
 /// Whether a continuation's marker says its yielded turn's pieces are in the
 /// log before it. A marker that does not decode says no, the copy format.
-fn continuedExtends(a: Allocator, data: []const u8) bool {
+fn continuedExtends(a: Allocator, data: []const u8) Allocator.Error!bool {
     const Marker = struct { extends: bool = false };
-    const marker = json_decode.parseFromSliceLeaky(Marker, a, data, .{ .ignore_unknown_fields = true }) catch return false;
+    const marker = json_decode.parseFromSliceLeaky(Marker, a, data, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
     return marker.extends;
 }
 
@@ -6862,7 +6889,7 @@ noinline fn replay(
                     }
                     if (std.mem.eql(u8, piece.type, continued_type)) {
                         continues = true;
-                        extends = continuedExtends(pa, try src.pieceData(pa, piece));
+                        extends = try continuedExtends(pa, try src.pieceData(pa, piece));
                         continue;
                     }
                     // A record decides nothing: one saved after the marker
@@ -6927,7 +6954,7 @@ noinline fn replay(
                         continue;
                     }
                     if (std.mem.eql(u8, piece.type, author_type)) {
-                        try builder.setUserAuthor(decodeAuthor(pa, try src.pieceData(pa, piece)));
+                        try builder.setUserAuthor(try decodeAuthor(pa, try src.pieceData(pa, piece)));
                         continue;
                     }
                     // A mark for `reportLines`, not part of the conversation.
@@ -6965,7 +6992,7 @@ noinline fn replay(
                     // A call record only shows in Ctrl+O, so one fx can't
                     // read costs that record, never the session.
                     if (kind == .model_call) {
-                        if (decodeModelCall(pa, data)) |record| {
+                        if (try decodeModelCall(pa, data)) |record| {
                             try builder.appendModelCall(record);
                         } else {
                             debug_trace.logf("session", "event=sessions_v2_model_call_unreadable session={s} dropped=call_record", .{src.id});
@@ -7499,9 +7526,12 @@ fn encodeAuthor(a: Allocator, author: types.MessageAuthor) ![]u8 {
 /// Who an `author` item names. Anything other than a readable `user` is
 /// read as a subagent's, so no item a reader cannot read ever counts as the
 /// user's words.
-fn decodeAuthor(a: Allocator, data: []const u8) types.MessageAuthor {
+fn decodeAuthor(a: Allocator, data: []const u8) Allocator.Error!types.MessageAuthor {
     const Wire = struct { by: []const u8 };
-    const wire = std.json.parseFromSliceLeaky(Wire, a, data, .{ .ignore_unknown_fields = true }) catch return .child;
+    const wire = std.json.parseFromSliceLeaky(Wire, a, data, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .child,
+    };
     if (std.mem.eql(u8, wire.by, "user")) return .user;
     if (std.mem.eql(u8, wire.by, "parent")) return .parent;
     return .child;
@@ -7602,11 +7632,14 @@ fn encodeBridgeCall(a: Allocator, record: types.BridgeCallRecord) ![]u8 {
 /// A bridge call's record from the log, or null when it can't be parsed or
 /// fails its checks, as a newer fx's outcome would. A newer fx's extra
 /// fields are ignored. Strings are in `arena`.
-fn decodeBridgeCall(arena: Allocator, data: []const u8) ?types.BridgeCallRecord {
+fn decodeBridgeCall(arena: Allocator, data: []const u8) Allocator.Error!?types.BridgeCallRecord {
     const record = json_decode.parseFromSliceLeaky(types.BridgeCallRecord, arena, data, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
-    }) catch return null;
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
     return if (types.validBridgeCallRecord(record)) record else null;
 }
 
@@ -7621,7 +7654,7 @@ fn attachBridgeCall(src: Source, a: Allocator, builder: *session_log.Conversatio
             return;
         },
     };
-    const record = decodeBridgeCall(a, data) orelse {
+    const record = (try decodeBridgeCall(a, data)) orelse {
         debug_trace.logf("session", "event=sessions_v2_bridge_call_invalid session={s} dropped=bridge_call_row", .{src.id});
         return;
     };
@@ -7663,7 +7696,7 @@ fn noteCancelledCommand(src: Source, a: Allocator, builder: *session_log.Convers
             return;
         },
     };
-    const call_id = decodeCancelledCommand(a, data) orelse {
+    const call_id = (try decodeCancelledCommand(a, data)) orelse {
         debug_trace.logf("session", "event=sessions_v2_cancelled_command_invalid session={s} dropped=cancelled_command_row", .{src.id});
         return;
     };
@@ -7672,8 +7705,11 @@ fn noteCancelledCommand(src: Source, a: Allocator, builder: *session_log.Convers
 
 /// The call id a `cancelled_command` item's data names, or null when the
 /// data isn't one. Fields a newer fx adds are ignored.
-fn decodeCancelledCommand(a: Allocator, data: []const u8) ?[]const u8 {
-    const value = json_decode.parseFromSliceLeaky(CancelledCommandData, a, data, .{ .ignore_unknown_fields = true }) catch return null;
+fn decodeCancelledCommand(a: Allocator, data: []const u8) Allocator.Error!?[]const u8 {
+    const value = json_decode.parseFromSliceLeaky(CancelledCommandData, a, data, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
     if (value.call_id.len == 0 or value.call_id.len > session_event.max_conversation_identity_bytes) return null;
     return value.call_id;
 }
@@ -8072,11 +8108,14 @@ fn encodePiece(alloc: Allocator, event: Event) ![]u8 {
 
 /// A call record from the log, or null when it can't be parsed or fails its
 /// checks. A newer fx's extra fields are ignored. Strings are in `arena`.
-fn decodeModelCall(arena: Allocator, data: []const u8) ?types.ModelCallRecord {
+fn decodeModelCall(arena: Allocator, data: []const u8) Allocator.Error!?types.ModelCallRecord {
     const record = json_decode.parseFromSliceLeaky(types.ModelCallRecord, arena, data, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
-    }) catch return null;
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
     session_event.validateConversationEventShape(.{ .model_call = record }, session_event.conversation_schema_version) catch return null;
     return record;
 }
@@ -8154,7 +8193,7 @@ fn fuzzConversationPiece(_: void, smith: *std.testing.Smith) !void {
         try std.testing.expect(opened.call_id.len > 0 and opened.call_id.len <= session_event.max_conversation_identity_bytes);
         try std.testing.expect(types.OpenedRecord.validTarget(opened.record.target));
     }
-    if (decodeModelCall(arena_state.allocator(), buffer[0..len])) |record| {
+    if (try decodeModelCall(arena_state.allocator(), buffer[0..len])) |record| {
         try std.testing.expect(types.validModelCallText(record.provider) and types.validModelCallText(record.model));
         inline for (.{ record.served_by, record.generation_id, record.finish, record.failure }) |text| {
             if (text) |value| try std.testing.expect(types.validModelCallText(value));
@@ -8914,11 +8953,11 @@ test "an author item a reader cannot read never counts as the user's" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try testing.expectEqual(types.MessageAuthor.user, decodeAuthor(a, "{\"by\":\"user\"}"));
-    try testing.expectEqual(types.MessageAuthor.parent, decodeAuthor(a, "{\"by\":\"parent\"}"));
-    try testing.expectEqual(types.MessageAuthor.child, decodeAuthor(a, "{\"by\":\"child\"}"));
-    try testing.expectEqual(types.MessageAuthor.child, decodeAuthor(a, "{\"by\":\"someone_new\"}"));
-    try testing.expectEqual(types.MessageAuthor.child, decodeAuthor(a, "not json"));
+    try testing.expectEqual(types.MessageAuthor.user, try decodeAuthor(a, "{\"by\":\"user\"}"));
+    try testing.expectEqual(types.MessageAuthor.parent, try decodeAuthor(a, "{\"by\":\"parent\"}"));
+    try testing.expectEqual(types.MessageAuthor.child, try decodeAuthor(a, "{\"by\":\"child\"}"));
+    try testing.expectEqual(types.MessageAuthor.child, try decodeAuthor(a, "{\"by\":\"someone_new\"}"));
+    try testing.expectEqual(types.MessageAuthor.child, try decodeAuthor(a, "not json"));
     try testing.expectEqualStrings("{\"by\":\"child\"}", try encodeAuthor(a, .child));
 }
 
@@ -13292,7 +13331,7 @@ test "a model call record keeps its request estimate through the session log" {
     };
     var out: std.Io.Writer.Allocating = .init(a);
     try std.json.Stringify.value(record, .{}, &out.writer);
-    const decoded = decodeModelCall(a, out.written()) orelse return error.TestUnexpectedResult;
+    const decoded = (try decodeModelCall(a, out.written())) orelse return error.TestUnexpectedResult;
     const estimate = decoded.request_estimate orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(u64, 4000), estimate.serialized_bytes);
     try testing.expectEqual(@as(u64, 900), estimate.text_tokens);
@@ -13300,7 +13339,7 @@ test "a model call record keeps its request estimate through the session log" {
     try testing.expectEqual(@as(?[32]u8, identity), estimate.image_identity);
 
     // A record an older fx wrote has no estimate, and still reads.
-    const older = decodeModelCall(a, "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"input_tokens\":12}") orelse return error.TestUnexpectedResult;
+    const older = (try decodeModelCall(a, "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"input_tokens\":12}")) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(?types.RequestEstimate, null), older.request_estimate);
     try testing.expectEqual(@as(?u64, 12), older.input_tokens);
 }
@@ -13309,14 +13348,14 @@ test "replay keeps a model call record a newer fx wrote and leaves out one it ca
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    const newer = decodeModelCall(a, "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"cost_usd\":0.01}").?;
+    const newer = (try decodeModelCall(a, "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"cost_usd\":0.01}")).?;
     try testing.expectEqualStrings("gateway", newer.provider);
     // Escape bytes from a provider, an outcome this fx doesn't know, a
     // negative time, and bytes that aren't JSON.
-    try testing.expect(decodeModelCall(a, "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"generation_id\":\"gen_\\u001b[2J\"}") == null);
-    try testing.expect(decodeModelCall(a, "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"outcome\":\"exploded\"}") == null);
-    try testing.expect(decodeModelCall(a, "{\"at_ms\":-1,\"provider\":\"gateway\",\"model\":\"m\"}") == null);
-    try testing.expect(decodeModelCall(a, "not json") == null);
+    try testing.expect((try decodeModelCall(a, "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"generation_id\":\"gen_\\u001b[2J\"}")) == null);
+    try testing.expect((try decodeModelCall(a, "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"outcome\":\"exploded\"}")) == null);
+    try testing.expect((try decodeModelCall(a, "{\"at_ms\":-1,\"provider\":\"gateway\",\"model\":\"m\"}")) == null);
+    try testing.expect((try decodeModelCall(a, "not json")) == null);
 }
 
 test "the calls a command made through fx mcp call come back on resume with their shell call, tool, and outcome only (D99)" {
@@ -13498,14 +13537,14 @@ test "replay reads a cancelled command item a newer fx wrote and leaves out one 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    try testing.expectEqualStrings("c", decodeCancelledCommand(a, "{\"call_id\":\"c\",\"exit_signal\":15}").?);
+    try testing.expectEqualStrings("c", (try decodeCancelledCommand(a, "{\"call_id\":\"c\",\"exit_signal\":15}")).?);
     // An empty or missing call id, one too long, and bytes that aren't JSON.
-    try testing.expect(decodeCancelledCommand(a, "{\"call_id\":\"\"}") == null);
-    try testing.expect(decodeCancelledCommand(a, "{\"tool\":\"shell\"}") == null);
+    try testing.expect((try decodeCancelledCommand(a, "{\"call_id\":\"\"}")) == null);
+    try testing.expect((try decodeCancelledCommand(a, "{\"tool\":\"shell\"}")) == null);
     const long_id = try a.alloc(u8, session_event.max_conversation_identity_bytes + 1);
     @memset(long_id, 'c');
-    try testing.expect(decodeCancelledCommand(a, try a.print("{{\"call_id\":\"{s}\"}}", .{long_id})) == null);
-    try testing.expect(decodeCancelledCommand(a, "not json") == null);
+    try testing.expect((try decodeCancelledCommand(a, try a.print("{{\"call_id\":\"{s}\"}}", .{long_id}))) == null);
+    try testing.expect((try decodeCancelledCommand(a, "not json")) == null);
 }
 
 test "a wait cancelled while it waited keeps its row and names on resume and in a fork (D102)" {
@@ -13851,16 +13890,16 @@ test "replay keeps a bridge call record a newer fx wrote and leaves out one it c
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    const newer = decodeBridgeCall(a, "{\"call_id\":\"c\",\"request_id\":\"r\",\"tool\":\"mcp_s_t\",\"outcome\":\"cancelled\",\"elapsed_ms\":4}").?;
+    const newer = (try decodeBridgeCall(a, "{\"call_id\":\"c\",\"request_id\":\"r\",\"tool\":\"mcp_s_t\",\"outcome\":\"cancelled\",\"elapsed_ms\":4}")).?;
     try testing.expectEqualStrings("mcp_s_t", newer.tool);
     try testing.expectEqual(types.BridgeCallOutcome.cancelled, newer.outcome);
     // An outcome this fx doesn't know, escape bytes, an empty name, a
     // missing field, and bytes that aren't JSON.
-    try testing.expect(decodeBridgeCall(a, "{\"call_id\":\"c\",\"request_id\":\"r\",\"tool\":\"t\",\"outcome\":\"exploded\"}") == null);
-    try testing.expect(decodeBridgeCall(a, "{\"call_id\":\"c\",\"request_id\":\"r\",\"tool\":\"t\\u001b]0;x\\u0007\",\"outcome\":\"failed\"}") == null);
-    try testing.expect(decodeBridgeCall(a, "{\"call_id\":\"\",\"request_id\":\"r\",\"tool\":\"t\",\"outcome\":\"failed\"}") == null);
-    try testing.expect(decodeBridgeCall(a, "{\"call_id\":\"c\",\"tool\":\"t\",\"outcome\":\"failed\"}") == null);
-    try testing.expect(decodeBridgeCall(a, "not json") == null);
+    try testing.expect((try decodeBridgeCall(a, "{\"call_id\":\"c\",\"request_id\":\"r\",\"tool\":\"t\",\"outcome\":\"exploded\"}")) == null);
+    try testing.expect((try decodeBridgeCall(a, "{\"call_id\":\"c\",\"request_id\":\"r\",\"tool\":\"t\\u001b]0;x\\u0007\",\"outcome\":\"failed\"}")) == null);
+    try testing.expect((try decodeBridgeCall(a, "{\"call_id\":\"\",\"request_id\":\"r\",\"tool\":\"t\",\"outcome\":\"failed\"}")) == null);
+    try testing.expect((try decodeBridgeCall(a, "{\"call_id\":\"c\",\"tool\":\"t\",\"outcome\":\"failed\"}")) == null);
+    try testing.expect((try decodeBridgeCall(a, "not json")) == null);
 }
 
 test "a compaction inside a turn drops the context notes it covers and keeps the later ones on resume (D93)" {
@@ -16740,7 +16779,7 @@ test "a copy names the first files it left out and counts them all (D56, D62)" {
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
     const peeked = try t.store.manager.peek(scratch.allocator(), id);
-    const source = parseV1Source(scratch.allocator(), peeked.state.v1_source).?;
+    const source = (try parseV1Source(scratch.allocator(), peeked.state.v1_source)).?;
     try testing.expectEqualStrings("", source.fingerprint);
     try testing.expectEqual(@as(usize, V1Source.max_records), source.left_out.len);
     try testing.expectEqual(@as(usize, total), source.left_out_total);
@@ -16778,7 +16817,7 @@ test "fx doctor counts each v1 folder a family's conversion kept, a subagent's i
     defer scratch.deinit();
     for (family) |id| {
         const peeked = try t.store.manager.peek(scratch.allocator(), id);
-        const source = parseV1Source(scratch.allocator(), peeked.state.v1_source).?;
+        const source = (try parseV1Source(scratch.allocator(), peeked.state.v1_source)).?;
         try testing.expectEqualStrings("", source.fingerprint);
         try testing.expectEqual(@as(usize, 1), source.left_out.len);
         try testing.expectEqualStrings("logs/commands/replay.bin", source.left_out[0].file);
@@ -18304,4 +18343,238 @@ test "eb03: fork copies lines 2..S byte-for-byte and appends input_withdrawn for
             try testing.expectEqualSlices(u64, &.{ pending1, pending2 }, tail_withdrawn.items);
         }
     }
+}
+
+test "FXC-2254: savedModel and session_adapter heap JSON parsers return OutOfMemory on parse OOM" {
+    const base_alloc = testing_allocator.no_resize;
+
+    // 1. savedModel
+    {
+        var failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = 0 });
+        var arena = std.heap.ArenaAllocator.init(failing.allocator());
+        defer arena.deinit();
+        try testing.expectError(error.OutOfMemory, savedModel(arena.allocator(), "{\"model\":\"m\"}"));
+        try testing.expect(failing.has_induced_failure);
+    }
+    // 2. isJsonObject
+    {
+        var failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = 0 });
+        var arena = std.heap.ArenaAllocator.init(failing.allocator());
+        defer arena.deinit();
+        try testing.expectError(error.OutOfMemory, isJsonObject(arena.allocator(), "{\"a\":1}"));
+        try testing.expect(failing.has_induced_failure);
+    }
+    // 3. parseV1Source
+    {
+        var failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = 0 });
+        var arena = std.heap.ArenaAllocator.init(failing.allocator());
+        defer arena.deinit();
+        try testing.expectError(
+            error.OutOfMemory,
+            parseV1Source(arena.allocator(), "{\"fingerprint\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"pad\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}"),
+        );
+        try testing.expect(failing.has_induced_failure);
+    }
+    // 4. continuedExtends
+    {
+        var failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = 0 });
+        var arena = std.heap.ArenaAllocator.init(failing.allocator());
+        defer arena.deinit();
+        try testing.expectError(
+            error.OutOfMemory,
+            continuedExtends(arena.allocator(), "{\"extends\":true,\"pad\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}"),
+        );
+        try testing.expect(failing.has_induced_failure);
+    }
+    // 5. decodeAuthor
+    {
+        var failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = 0 });
+        var arena = std.heap.ArenaAllocator.init(failing.allocator());
+        defer arena.deinit();
+        try testing.expectError(error.OutOfMemory, decodeAuthor(arena.allocator(), "{\"by\":\"\\u0075ser\"}"));
+        try testing.expect(failing.has_induced_failure);
+    }
+    // 6. decodeBridgeCall
+    {
+        var failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = 0 });
+        var arena = std.heap.ArenaAllocator.init(failing.allocator());
+        defer arena.deinit();
+        try testing.expectError(
+            error.OutOfMemory,
+            decodeBridgeCall(arena.allocator(), "{\"tool_call_id\":\"c1\",\"call_id\":\"b1\",\"tool\":\"t\",\"server\":\"s\",\"status\":\"ok\",\"at_ms\":1}"),
+        );
+        try testing.expect(failing.has_induced_failure);
+    }
+    // 7. decodeCancelledCommand
+    {
+        var failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = 0 });
+        var arena = std.heap.ArenaAllocator.init(failing.allocator());
+        defer arena.deinit();
+        try testing.expectError(error.OutOfMemory, decodeCancelledCommand(arena.allocator(), "{\"call_id\":\"\\u0063all_1\"}"));
+        try testing.expect(failing.has_induced_failure);
+    }
+    // 8. decodeModelCall
+    {
+        var failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = 0 });
+        var arena = std.heap.ArenaAllocator.init(failing.allocator());
+        defer arena.deinit();
+        try testing.expectError(error.OutOfMemory, decodeModelCall(arena.allocator(), "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\"}"));
+        try testing.expect(failing.has_induced_failure);
+    }
+}
+
+test "FXC-2254: reportLines returns OutOfMemory on child_report parse OOM" {
+    const base_alloc = testing_allocator.no_resize;
+    const FailAt = struct {
+        backing: Allocator,
+        target: usize,
+        calls: usize = 0,
+        induced: bool = false,
+
+        fn allocator(self: *@This()) Allocator {
+            return .{ .ptr = self, .vtable = &.{ .alloc = allocFn, .resize = resizeFn, .remap = remapFn, .free = freeFn } };
+        }
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const idx = self.calls;
+            self.calls += 1;
+            if (idx == self.target) {
+                self.induced = true;
+                return null;
+            }
+            return self.backing.rawAlloc(len, alignment, ret_addr);
+        }
+        fn resizeFn(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawResize(mem, alignment, new_len, ret_addr);
+        }
+        fn remapFn(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawRemap(mem, alignment, new_len, ret_addr);
+        }
+        fn freeFn(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(mem, alignment, ret_addr);
+        }
+    };
+
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(base_alloc, &t.store, "/w", .ask, testSeed(&model));
+    defer s.close();
+
+    var steering = [_]types.PersistedSteering{.{
+        .text = @constCast(agent_frame.report_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"\\u0063hild_1\",\"work_id\":\"w1\"}\n"),
+        .after_tool_step_count = 0,
+    }};
+    try s.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("go") },
+        .assistant = @constCast("ok"),
+        .execution = .{ .steering = &steering },
+    } }, types.ConversationLanguage.default());
+
+    var oom_seen: usize = 0;
+    var target: usize = 0;
+    while (target < 128) : (target += 1) {
+        var arena = std.heap.ArenaAllocator.init(base_alloc);
+        defer arena.deinit();
+        var fail_at = FailAt{ .backing = arena.allocator(), .target = target };
+        const res = s.reportLines(fail_at.allocator());
+        if (!fail_at.induced) {
+            const lines = try res;
+            try testing.expectEqual(@as(usize, 1), lines.len);
+            break;
+        }
+        if (res) |_| {
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            oom_seen += 1;
+        }
+    }
+    try testing.expect(oom_seen > 0);
+}
+
+test "FXC-2254: loadMovedMap and loadRecords return OutOfMemory instead of InvalidSessionFormat on parse OOM" {
+    const base_alloc = testing_allocator.no_resize;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(base_alloc, &t.store, "/w", .ask, testSeed(&model));
+    defer s.close();
+    const user_turn: types.UserTurn = .{ .text = @constCast("go") };
+    try s.appendProgress(user_turn, .{}, .{});
+    try s.commitTurn(.{ .assistant = .{ .user = user_turn, .assistant = @constCast("ok") } }, types.ConversationLanguage.default());
+
+    const zero_hash = "0000000000000000000000000000000000000000000000000000000000000000";
+    var map_buf: std.Io.Writer.Allocating = .init(base_alloc);
+    defer map_buf.deinit();
+    try map_buf.writer.writeByte('{');
+    for (0..64) |i| {
+        if (i > 0) try map_buf.writer.writeByte(',');
+        try map_buf.writer.print("\"k{d:0>2}\":\"{s}\"", .{ i, zero_hash });
+    }
+    try map_buf.writer.writeByte('}');
+    const empty_map_hash = try s.handle.putBlob(map_buf.written());
+    const moved_val = try std.mem.concat(base_alloc, u8, &.{
+        "{\"map\":\"",
+        &empty_map_hash,
+        "\",\"pad\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}",
+    });
+    defer base_alloc.free(moved_val);
+    const rec_val = try std.mem.concat(base_alloc, u8, &.{
+        "{\"map\":\"",
+        &empty_map_hash,
+        "\",\"pad\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}",
+    });
+    defer base_alloc.free(rec_val);
+    const blobs = [_][]const u8{&empty_map_hash};
+    _ = try s.handle.append(&.{
+        .{ .set = .{ .key = .moved_files, .value = moved_val, .blobs = &blobs } },
+        .{ .set = .{ .key = .compaction_records, .value = rec_val, .blobs = &blobs } },
+    });
+
+    const saved_alloc = s.alloc;
+    defer s.alloc = saved_alloc;
+
+    var moved_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 64) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = fail_index });
+        s.alloc = failing.allocator();
+        const res = s.loadMovedMap();
+        if (!failing.has_induced_failure) {
+            try res;
+            break;
+        }
+        if (res) |_| {
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            moved_oom = true;
+        }
+    }
+    try testing.expect(moved_oom);
+
+    var rec_oom = false;
+    fail_index = 0;
+    while (fail_index < 64) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = fail_index });
+        s.alloc = failing.allocator();
+        const res = s.loadRecords();
+        if (!failing.has_induced_failure) {
+            try res;
+            break;
+        }
+        if (res) |_| {
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            rec_oom = true;
+        }
+    }
+    try testing.expect(rec_oom);
 }
