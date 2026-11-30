@@ -5444,7 +5444,7 @@ fn discardCompletionProse(
 /// opposed to a turn that continues a yielded one. A resume's prompt is the
 /// resume prompt, so the prompt tells a yielded resume apart.
 fn isResumedRequest(job: QueuedPrompt) bool {
-    return job.recovery_resume != null and (!job.continues_yielded_turn or session_runtime.isResumePrompt(job.prompt));
+    return job.recovery_resume != null and (job.continuation == null or session_runtime.isResumePrompt(job.prompt));
 }
 
 /// The history this turn's requests send: a resumed request leaves out the
@@ -7584,9 +7584,9 @@ fn processQueuedPromptInner(
     );
     // A resumed request continues the turn fx stopped, so the stopped turn is
     // projected without its abort note, as a steering continuation is, and
-    // superseded resumes are dropped. A turn that continues a yielded one
+    // superseded resumes are dropped. A turn that continues a stopped one
     // projects its history as that turn did, so it is a resumed request when
-    // the yielded turn was one. A resume's prompt is the resume prompt, so the
+    // the stopped turn was one. A resume's prompt is the resume prompt, so the
     // prompt tells us which.
     const resumed_request = isResumedRequest(job);
     const resumed_history = sentHistory(job);
@@ -9136,7 +9136,7 @@ fn processQueuedPromptLoop(
     // A turn that continues a yielded one sends the request the yield
     // stopped, so the recovery module shows no retry for it.
     var recovery_resume: ?types.RecoveryResume = if (job.recovery_resume) |resumed|
-        .{ .record = resumed.record, .stale = resumed.stale, .continues = job.continues_yielded_turn }
+        .{ .record = resumed.record, .stale = resumed.stale, .continues = job.continuation == .yielded }
     else
         null;
     // Whether this prompt has sent a request yet, for a host that stops the
