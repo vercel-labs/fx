@@ -36,6 +36,11 @@ const storeI32 = (address, value) => [...i32(address), ...i32(value), 0x36, 0x02
 // fd_write(2, the one iovec at 0..7, nwritten at 8), then drops its errno.
 const writeToStderr = [...i32(2), ...i32(0), ...i32(1), ...i32(8), 0x10, 0x00, 0x1a];
 
+// Calls proc_exit(exitCode), which names the failed check, unless the i32 at `address` is `value`.
+const expectI32 = (address, value, exitCode) => [
+  ...i32(address), 0x28, 0x02, 0x00, ...i32(value), 0x47, 0x04, 0x40, ...i32(exitCode), 0x10, 0x01, 0x0b,
+];
+
 // How `_start` ends after its writes: it returns, calls proc_exit(0), or waits
 // on an empty stdin (fd_read), so the host can abort it while it runs.
 const endings = {
@@ -50,7 +55,14 @@ function stderrModule(chunks, ending = "return") {
   const code = [];
   let address = 64;
   for (const chunk of chunks) {
-    code.push(...storeI32(0, address), ...storeI32(4, chunk.length), ...writeToStderr);
+    code.push(
+      ...storeI32(0, address),
+      ...storeI32(4, chunk.length),
+      ...writeToStderr,
+      ...expectI32(8, chunk.length, 101),
+      ...expectI32(0, address, 102),
+      ...expectI32(4, chunk.length, 102),
+    );
     data.push(...chunk);
     address += chunk.length;
   }
@@ -72,12 +84,14 @@ function stderrModule(chunks, ending = "return") {
 }
 
 // Runs `run`, which may call console.warn, and returns its value with the text
-// warned. `throws` makes console.warn throw on every call, as a host's may.
-async function warnings(run, { throws = false } = {}) {
+// warned. `throws` makes console.warn throw on every call, as a host's may, and
+// `onText` runs on each text, as a host's may call back into the runtime.
+async function warnings(run, { throws = false, onText = () => {} } = {}) {
   const warned = [];
   const warn = console.warn;
   console.warn = (text) => {
     warned.push(text);
+    onText(text);
     if (throws) throw new Error("console.warn threw");
   };
   try {
@@ -147,4 +161,24 @@ const thrownAtAbort = await warnings(async () => {
 }, { throws: true });
 assert.equal(thrownAtAbort.value, 130, "a console.warn that throws at abort() still settles exited with 130");
 
-console.log("wasm stderr passed: whole text, cut characters at a normal end, proc_exit, abort, two runtimes, and a console.warn that throws");
+// The module reads nwritten back after each fd_write, and the iovec at 0..7;
+// a mismatch exits 101 (nwritten) or 102 (the iovec).
+const readBack = await runModule([[0x61], [0xc3, 0xa9], [0xf0, 0x9f, 0x98, 0x80]]);
+assert.equal(readBack.value, 0, "after each fd_write, nwritten holds the bytes written and the iovec at 0..7 is unchanged (101 nwritten, 102 iovec)");
+assert.equal(readBack.text, "a\u00e9\u{1f600}", "every chunk is written once");
+
+// A console.warn that calls markExited(0) while abort() flushes the tail: the
+// first exit settles `exited`, and exitCode agrees with it.
+{
+  let runtime;
+  const reentered = await warnings(async () => {
+    runtime = await instantiate({ wasm: stderrModule([[0xe2, 0x82]], "hold"), env: {} });
+    runtime.abort();
+    return runtime.exited;
+  }, { onText: (text) => { if (text.includes("\ufffd")) runtime.markExited(0); } });
+  assert.equal(reentered.value, 130, "a markExited(0) from console.warn during abort's tail flush does not change the first exit's code");
+  assert.equal(runtime.exitCode, 130, "exitCode agrees with the code exited settled with");
+  assert.equal(reentered.text, "\ufffd", "the tail is flushed once");
+}
+
+console.log("wasm stderr passed: whole text, cut characters at a normal end, proc_exit, abort, two runtimes, a console.warn that throws, a re-entrant markExited, and nwritten read back after each write");
