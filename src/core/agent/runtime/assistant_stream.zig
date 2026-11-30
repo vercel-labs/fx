@@ -982,7 +982,7 @@ fn sendAssistantTail(stream_ctx: *StreamChunkContext) !void {
     defer deinitEventList(alloc, &tail);
     stream_ctx.tail_previews_built += 1;
     _ = try stream_ctx.markdown.renderProvisional(alloc, &tail);
-    if (std.meta.eql(tail.items, stream_ctx.sent_tail.items)) return;
+    if (eventSlicesEqual(tail.items, stream_ctx.sent_tail.items)) return;
     try deliverAssistantTail(sink, stream_ctx, try tail.toOwnedSlice(alloc));
 }
 
@@ -3323,4 +3323,38 @@ test "staged language preview does not advance link_id_counter before accept" {
     for (capture.text_spans.items) |span| try committed.appendSlice(alloc, span);
     try std.testing.expect(std.mem.find(u8, committed.items, "id=fx-1;") != null);
     try std.testing.expect(std.mem.find(u8, committed.items, "id=fx-2;") == null);
+}
+
+test "sendAssistantTail skips duplicate non-empty provisional tail by value" {
+    const alloc = std.testing.allocator;
+    var capture = StreamCapture{};
+    defer capture.deinit(alloc);
+    var tail_cap = StagedTailCapture{ .alloc = alloc };
+    defer tail_cap.deinit();
+    var hook_set = capture.hooks();
+
+    var stream_ctx = StreamChunkContext{
+        .hooks = &hook_set,
+        .semantic_presentation = .{
+            .ctx = &tail_cap,
+            .table = StagedTailCapture.nopTable,
+            .code_block = StagedTailCapture.nopCodeBlock,
+            .thematic_rule = StagedTailCapture.nopRule,
+            .assistant_tail = StagedTailCapture.push,
+            .paced_steps = true,
+        },
+        .turn_id = 1,
+        .alloc = alloc,
+    };
+    defer stream_ctx.deinit();
+
+    try streamAssistantChunk(&stream_ctx, "**hello");
+    try std.testing.expectEqual(@as(usize, 1), tail_cap.calls);
+    try std.testing.expect(stream_ctx.sent_tail.items.len > 0);
+
+    try sendAssistantTail(&stream_ctx);
+    try std.testing.expectEqual(@as(usize, 1), tail_cap.calls);
+
+    try streamAssistantChunk(&stream_ctx, " world");
+    try std.testing.expectEqual(@as(usize, 3), tail_cap.calls);
 }
