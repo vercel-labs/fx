@@ -1,0 +1,48 @@
+{
+  "covers": [
+    "U7-cancel"
+  ],
+  "title": "The user cancels the turn while the copy question is open: refused, nothing written.",
+  "setup": {
+    "calls": {
+      "c1": {
+        "req": "remote",
+        "rule": "none",
+        "floor": "none",
+        "sub": false,
+        "repo": "A"
+      }
+    },
+    "surface": "interactive",
+    "login": "valid",
+    "configured": false,
+    "configValid": true,
+    "destOk": true,
+    "sandbox": true,
+    "records": {
+      "A": "none"
+    },
+    "answers": [],
+    "cancels": {
+      "c1": 1
+    },
+    "retries": {},
+    "newTurns": 0,
+    "loginChange": null,
+    "outcomes": {
+      "c1": [
+        "refused"
+      ]
+    },
+    "prompts": 1,
+    "writes": 0,
+    "sandboxAfter": true,
+    "recordsAfter": {
+      "A": "none"
+    }
+  },
+  "tamper": {
+    "setup": "write-without-yes"
+  },
+  "drive": {}
+}

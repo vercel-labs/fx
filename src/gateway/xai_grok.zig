@@ -13,11 +13,12 @@ const responses_protocol = @import("responses_protocol.zig");
 const tool_call_ids = @import("tool_call_ids.zig");
 const sse_stream = @import("sse.zig");
 const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
+const vercel_model_policy = @import("vercel_model_policy.zig");
 
 const Allocator = std.mem.Allocator;
 const endpoint = "https://cli-chat-proxy.grok.com/v1/responses";
 // The proxy gates this as Grok wire compatibility; fx identifies itself separately below.
-const version_lookup = @import("provider_versions.zig");
+const versions = @import("../core/gateway/provider_versions.zig");
 const e2e_endpoint_env = "FX_TEST_XAI_GROK_RESPONSES_URL";
 const max_error_body_bytes: usize = 256 * 1024;
 const max_sse_line_bytes: usize = 1024 * 1024;
@@ -34,7 +35,21 @@ pub const agent_stream_provider = stream_provider.Provider{
     .stream_fn = streamCompletion,
     .build_request_fn = buildRequestForProvider,
     .project_replay_fn = responses_protocol.selectReplayParts,
+    // Grok's own replies bind nothing, but a session can keep Claude's or
+    // GPT's from before a switch, and fx's own summary here keeps none of them.
+    .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
 };
+
+test "Grok replies bind no reasoning, but the kept replies of Claude 4.6 and GPT-6 on do" {
+    // A session can hold replies other routes wrote before a switch to Grok.
+    for ([_][]const u8{ "grok-4.20", "grok-4.5", "xai/grok-4", "gemini-4-hydrogen", "claude-sonnet-4-5-20250929", "gpt-5.4-mini" }) |model| {
+        try std.testing.expect(!agent_stream_provider.bindsReasoning(model));
+    }
+    for ([_][]const u8{ "anthropic/claude-opus-4.6", "claude-opus-4-6", "claude-sonnet-4.6", "openai/gpt-6.1-sol", "gpt-6.1-sol" }) |model| {
+        try std.testing.expect(agent_stream_provider.bindsReasoning(model));
+    }
+    try std.testing.expect(agent_stream_provider.providerCompaction("anthropic/claude-opus-4.6") == null);
+}
 
 /// Rejects a model id that could not travel in a request header.
 pub fn validateModel(model: []const u8) !void {
@@ -271,15 +286,11 @@ pub fn streamPrepared(
     defer auth_headers.deinit(alloc);
     const request_endpoint = responsesEndpoint() catch |err| return stream_provider.failResult(err);
     const uri = try std.Uri.parse(request_endpoint);
-    const compatibility = if (auth_headers.include_subscription_headers)
-        try version_lookup.resolve(alloc, .grok, request.cancel_flag, request.deadline)
-    else
-        null;
 
     var extra_headers_buf: [max_extra_headers]std.http.Header = undefined;
     const extra_headers = extraHeaders(&extra_headers_buf, .{
         .subscription = auth_headers.include_subscription_headers,
-        .client_version = if (compatibility) |*version| version.slice() else null,
+        .client_version = if (auth_headers.include_subscription_headers) versions.grok_client_version else null,
         .account_id = auth_headers.account_id,
         .model = request.model,
         .session_id = request.session_id,
@@ -833,31 +844,7 @@ fn writeTestErrorResponse(zio: std.Io, stream: std.Io.net.Stream, body_bytes: us
     try writer.interface.flush();
 }
 
-const XaiTestEnvironment = struct {
-    alloc: Allocator,
-    map: std.process.Environ.Map,
-
-    fn install(alloc: Allocator, responses_url: []const u8) !*@This() {
-        const self = try alloc.create(@This());
-        errdefer alloc.destroy(self);
-        self.* = .{
-            .alloc = alloc,
-            .map = std.process.Environ.Map.init(alloc),
-        };
-        errdefer self.map.deinit();
-        try self.map.put(e2e_endpoint_env, responses_url);
-        try self.map.put("FX_TEST_GROK_CLIENT_VERSION", "1.0.6");
-        io_mod.setEnvironMap(&self.map);
-        return self;
-    }
-
-    fn deinit(self: *@This()) void {
-        io_mod.resetEnvironForTest();
-        self.map.deinit();
-        const alloc = self.alloc;
-        alloc.destroy(self);
-    }
-};
+const raw_answer_testing = @import("raw_answer_testing.zig");
 
 fn runXaiTestStream(deadline: ?std.Io.Clock.Timestamp) !stream_provider.Result {
     var delivery = stream_provider.DeliveryCertainty.init();
@@ -888,7 +875,7 @@ test "xAI Grok request deadline closes slow headers and stalled SSE" {
             .{fixture.port()},
         );
         defer std.testing.allocator.free(url);
-        const environment = try XaiTestEnvironment.install(std.testing.allocator, url);
+        const environment = try raw_answer_testing.Env.install(std.testing.allocator, &.{.{ e2e_endpoint_env, url }});
         defer environment.deinit();
 
         const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
@@ -916,7 +903,7 @@ test "xAI Grok agent stream closes a silent body as stalled so recovery restarts
     try fixture.start();
     const url = try std.testing.allocator.print("http://127.0.0.1:{d}/responses", .{fixture.port()});
     defer std.testing.allocator.free(url);
-    const environment = try XaiTestEnvironment.install(std.testing.allocator, url);
+    const environment = try raw_answer_testing.Env.install(std.testing.allocator, &.{.{ e2e_endpoint_env, url }});
     defer environment.deinit();
 
     var delivery = stream_provider.DeliveryCertainty.init();
@@ -962,7 +949,7 @@ test "xAI Grok error-body reader accepts the exact bound and replaces one beyond
             .{fixture.port()},
         );
         defer std.testing.allocator.free(url);
-        const environment = try XaiTestEnvironment.install(std.testing.allocator, url);
+        const environment = try raw_answer_testing.Env.install(std.testing.allocator, &.{.{ e2e_endpoint_env, url }});
         defer environment.deinit();
 
         var result = try runXaiTestStream(null);
@@ -1179,4 +1166,35 @@ test "an xAI event that is not JSON resends, and a duplicate key still ends the 
     try std.testing.expect(gateway_client.networkFailureEvidence(error.MalformedXaiGrokSseEvent, .possibly_sent) != null);
     try expectTestSseError(error.InvalidXaiGrokSseEvent, partial ++ "data: {\"type\":\"a\",\"type\":\"b\"}\n\n");
     try std.testing.expect(gateway_client.networkFailureEvidence(error.InvalidXaiGrokSseEvent, .possibly_sent) == null);
+}
+
+test "eb03: ChatMessage.input_id leaves Grok request body byte-identical" {
+    const alloc = std.testing.allocator;
+    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "Be concise." }};
+    const without_id = [_]types.ChatMessage{
+        .{ .role = .user, .content = "initial prompt" },
+        .{ .role = .assistant, .content = "working" },
+        .{ .role = .user, .content = "follow up steer", .restored_steering = true },
+    };
+    var with_id = without_id;
+    with_id[0].input_id = 42;
+    with_id[2].input_id = 43;
+
+    const body_without = try buildRequest(alloc, .{
+        .model = "grok-3",
+        .instructions = &instructions,
+        .messages = &without_id,
+        .tool_choice = .auto,
+        .provider_options = .{},
+    });
+    defer alloc.free(body_without);
+    const body_with = try buildRequest(alloc, .{
+        .model = "grok-3",
+        .instructions = &instructions,
+        .messages = &with_id,
+        .tool_choice = .auto,
+        .provider_options = .{},
+    });
+    defer alloc.free(body_with);
+    try std.testing.expectEqualStrings(body_without, body_with);
 }

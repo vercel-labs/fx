@@ -185,7 +185,7 @@ function askEnv(
 
 /** Pids of processes whose command line contains `fragment`. */
 function processesMatching(fragment: string, options: { exact?: boolean } = {}): number[] {
-  const listing = execFileSync("ps", ["-axo", "pid=,command="], { encoding: "utf8" });
+  const listing = execFileSync("ps", ["-ww", "-axo", "pid=,command="], { encoding: "utf8" });
   return listing.split("\n").flatMap((line) => {
     const match = line.trim().match(/^(\d+)\s+(.*)$/);
     if (!match) return [];
@@ -401,7 +401,7 @@ test.skipIf(!tmuxAvailable())(
 
     // The turn ends with the command still running.
     releaseFinal();
-    await session.waitForText("CHECK_VERB_DONE", TIMEOUT);
+    await session.waitForReplyAndTurnEnd("CHECK_VERB_DONE", TIMEOUT);
     await session.waitForText("● Waited for python3 · 2 calls", TIMEOUT);
     await session.sendText("/quit");
     await session.waitForText("CHECK_SHELL>", TIMEOUT);
@@ -531,7 +531,7 @@ test.skipIf(!tmuxAvailable())(
 
     await active.sendText("Start the command and return control while it remains active.");
     await active.sendKeys("Enter");
-    await active.waitForText("PHASE_ONE_READY", TIMEOUT);
+    await active.waitForReplyAndTurnEnd("PHASE_ONE_READY", TIMEOUT);
     expect(sessionId.length).toBeGreaterThan(0);
     expect(toolResultEnvelope(
       gateway.requests[1]!.body,
@@ -558,19 +558,27 @@ test.skipIf(!tmuxAvailable())(
   async () => {
     const fixture = createFixture("fx-shell-force-stop-");
     const pidPath = join(fixture.workspace, "stubborn.pid");
+    // The redirect creates the file empty before printf writes, so the pid
+    // goes to a temporary file that a rename puts in place whole.
+    const pidTempPath = `${pidPath}.tmp`;
     let sessionId = "";
     const gateway = startFakeGateway([
       fakeGatewayToolCall("shell_stubborn_run", "shell", {
         request: {
           action: "run",
-          command: `printf '%s' "$$" > ${JSON.stringify(pidPath)}; trap '' TERM; while :; do sleep 1; done`,
+          command: `trap '' TERM; printf '%s' "$$" > ${JSON.stringify(pidTempPath)} && mv ${JSON.stringify(pidTempPath)} ${JSON.stringify(pidPath)}; while :; do sleep 1; done`,
           profile: "clean",
           yield_time_ms: 0,
         },
       }),
-      (body) => {
+      async (body) => {
         sessionId = findSessionId(JSON.parse(body)) ?? "";
         if (!sessionId) return new Response("missing session id", { status: 500 });
+        // The run returns before its shell starts. Stop only once the shell
+        // ignores TERM, so the stop must force it; a stop before the start is
+        // "a force stop that lands before its command starts reports it
+        // stopped" in src/core/execution/managed_execution.zig.
+        await waitForFile(pidPath);
         return fakeGatewayToolCall("shell_stubborn_stop", "shell", {
           request: {
             action: "stop",
@@ -626,7 +634,7 @@ test.skipIf(!tmuxAvailable())(
       fakeGatewayToolCall("reused_shell_call", "shell", {
         request: {
           action: "run",
-          command: `printf first > ${JSON.stringify(firstMarker)}; sleep 30`,
+          command: `printf first > ${JSON.stringify(`${firstMarker}.tmp`)} && mv ${JSON.stringify(`${firstMarker}.tmp`)} ${JSON.stringify(firstMarker)}; sleep 30`,
           profile: "clean",
           yield_time_ms: 0,
         },
@@ -635,7 +643,7 @@ test.skipIf(!tmuxAvailable())(
       fakeGatewayToolCall("reused_shell_call", "shell", {
         request: {
           action: "run",
-          command: `printf second > ${JSON.stringify(secondMarker)}; sleep 30`,
+          command: `printf second > ${JSON.stringify(`${secondMarker}.tmp`)} && mv ${JSON.stringify(`${secondMarker}.tmp`)} ${JSON.stringify(secondMarker)}; sleep 30`,
           profile: "clean",
           yield_time_ms: 0,
         },
@@ -647,10 +655,10 @@ test.skipIf(!tmuxAvailable())(
 
     await active.sendText("Run the first captured command.");
     await active.sendKeys("Enter");
-    await active.waitForText("FIRST_REUSED_CALL_DONE", TIMEOUT);
+    await active.waitForReplyAndTurnEnd("FIRST_REUSED_CALL_DONE", TIMEOUT);
     await active.sendText("Run the second captured command.");
     await active.sendKeys("Enter");
-    await active.waitForText("SECOND_REUSED_CALL_DONE", TIMEOUT);
+    await active.waitForReplyAndTurnEnd("SECOND_REUSED_CALL_DONE", TIMEOUT);
 
     const firstSessionId = findSessionId(JSON.parse(gateway.requests[1]!.body));
     const secondSessionId = findSessionId(JSON.parse(gateway.requests[3]!.body));
@@ -846,7 +854,7 @@ test.skipIf(!tmuxAvailable())(
     sessions.push(session);
     await session.waitForComposer(TIMEOUT);
     await session.sendText("Run and observe the session.");
-    await session.waitForText("WIDTH_FLOW_DONE", TIMEOUT);
+    await session.waitForReplyAndTurnEnd("WIDTH_FLOW_DONE", TIMEOUT);
     await Bun.sleep(300);
 
     // The 126-column activity cap used to freeze these phrases with trailing
@@ -919,7 +927,7 @@ test.skipIf(!tmuxAvailable())(
     sessions.push(session);
     await session.waitForComposer(TIMEOUT);
     await session.sendText("Run and observe the session.");
-    await session.waitForText("FULL_WIDTH_FLOW_DONE", TIMEOUT);
+    await session.waitForReplyAndTurnEnd("FULL_WIDTH_FLOW_DONE", TIMEOUT);
     await Bun.sleep(300);
 
     // The main view shows the launch command's steps in short form. The
@@ -1038,7 +1046,7 @@ test.skipIf(!tmuxAvailable())(
     await session.sendText(`${FX_BIN} 2>${fixture.stderrPath}`);
     await session.waitForStableComposer(TIMEOUT);
     await session.sendText("Run and observe the session.");
-    await session.waitForText("RESUME_WIDTH_DONE", TIMEOUT);
+    await session.waitForReplyAndTurnEnd("RESUME_WIDTH_DONE", TIMEOUT);
     await session.sendText("/quit");
     await session.waitForText("RESUME_SHELL>", TIMEOUT);
 
@@ -1293,7 +1301,7 @@ test.skipIf(!tmuxAvailable())(
 
     const first = await launch(fixture, gateway);
     await first.sendText("Start the managed TTY.");
-    await first.waitForText("SHELL_TTY_RESUME_STARTED", TIMEOUT);
+    await first.waitForReplyAndTurnEnd("SHELL_TTY_RESUME_STARTED", TIMEOUT);
     expect(sessionId).toMatch(/^shell-[A-Za-z0-9_-]{22}$/);
     const shellPid = await waitForRecordedPid(fixture.home, sessionId);
     expect(processAlive(shellPid)).toBe(true);
@@ -1459,7 +1467,7 @@ test("TTY stop reaches a background job the terminal started", async () => {
   const gateway = startFakeGateway([
     ttyRun(
       "shell_tty_signal_run",
-      `sleep 43.5 & printf '%s' "$!" > ${JSON.stringify(pidFile)}; printf 'BG_READY\\n'; wait`,
+      `sleep 43.5 & printf '%s' "$!" > ${JSON.stringify(`${pidFile}.tmp`)} && mv ${JSON.stringify(`${pidFile}.tmp`)} ${JSON.stringify(pidFile)}; printf 'BG_READY\\n'; wait`,
       { yield_time_ms: 0 },
     ),
     async (body) => {

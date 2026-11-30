@@ -28,6 +28,7 @@ import {
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
+  turnSettled,
 } from "./tmux-helpers";
 
 const TIMEOUT = 20_000;
@@ -78,7 +79,7 @@ async function disablePromptHistory(
   await session.waitForText("←→ change", TIMEOUT);
   await session.sendLiteral("prompt history");
   await session.waitForPane(
-    (pane) => pane.includes("Prompt history") && !pane.includes("Startup scrollback"),
+    (pane) => pane.includes("Prompt history") && !pane.includes("Status line context"),
     TIMEOUT,
   );
   await session.sendKeys("Left");
@@ -230,8 +231,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         session = await TmuxSession.create({ cmd: `${JSON.stringify(FX_BIN)} --resume ${JSON.stringify(id)}`, cwd: fixture.workspace, env: { ...env, FX_PROVIDER: override } });
         await session.waitForComposer(TIMEOUT);
         await session.sendText(`resume check ${index}`);
-        await session.waitForText("local reply", TIMEOUT);
-        await session.waitForComposer(TIMEOUT);
+        await session.waitForPane((pane) => pane.includes("local reply") && hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
         const until = Date.now() + TIMEOUT;
         while (fixture.requests.length < index + 2 && Date.now() < until) await Bun.sleep(20);
         expect(fixture.requests).toHaveLength(index + 2);
@@ -296,8 +296,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
       await session.waitForComposer(TIMEOUT);
       for (let turn = 1; turn <= 5; turn++) {
         await session.sendText("remember context " + "detail ".repeat(500));
-        await session.waitForText(`local reply ${turn}`, TIMEOUT);
-        await session.waitForComposer(TIMEOUT);
+        await session.waitForPane((pane) => pane.includes(`local reply ${turn}`) && hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
       }
       expect(fixture.requests).toHaveLength(6);
       const status = await readStatusPanel(session, TIMEOUT);
@@ -370,9 +369,8 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
                 permission_mode: "ask",
                 effort: "low",
                 fast_mode: false,
-                startup_scrollback: true,
                 prompt_history: { enabled: true, future: "keep-a-history" },
-                statusLine: {
+                status_line: {
                   sandbox: false,
                   context: false,
                   session: false,
@@ -386,9 +384,8 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
                 permission_mode: "ask",
                 effort: "high",
                 fast_mode: false,
-                startup_scrollback: true,
                 prompt_history: { enabled: true, future: "keep-b-history" },
-                statusLine: {
+                status_line: {
                   sandbox: false,
                   context: false,
                   session: false,
@@ -435,8 +432,6 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         await session.waitForText("* statusline: session:", TIMEOUT);
         await session.sendText("/statusline workspace");
         await session.waitForText("* statusline: workspace:", TIMEOUT);
-        await session.sendText("/settings startup-scrollback off");
-        await session.waitForText("startup_scrollback: off", TIMEOUT);
         await disablePromptHistory(session, join(home, ".fx", "settings.json"));
         await session.sendText("/quit");
         await session.waitForSessionEnd(TIMEOUT);
@@ -448,7 +443,6 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         expect(stored.effort).toBe("auto");
         expect(stored.fast_mode).toBe(true);
         expect(stored.fast_mode_model_bound).toBe(true);
-        expect(stored.startup_scrollback).toBe(false);
         expect(stored.prompt_history).toMatchObject({ enabled: false });
         expect(stored.status_line).toMatchObject({
           context: true,
@@ -465,9 +459,8 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
           expect(override).not.toHaveProperty("permission_mode");
           expect(override).not.toHaveProperty("effort");
           expect(override).not.toHaveProperty("fast_mode");
-          expect(override).not.toHaveProperty("startup_scrollback");
           expect(override.prompt_history).toEqual({ future: historyFuture });
-          expect(override.statusLine).toEqual({ sandbox: false, workspace: false, future: statusFuture });
+          expect(override.status_line).toEqual({ sandbox: false, workspace: false, future: statusFuture });
           expect(override.future_workspace).toEqual({ nested: futureWorkspace });
         }
         expect(readFileSync(join(workspaceA, ".fx.json"), "utf8")).toBe(projectABytes);
@@ -478,7 +471,6 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
           "permission_mode",
           "effort",
           "fast_mode",
-          "startup_scrollback",
           "prompt_history_enabled",
           "statusline_context",
           "statusline_session",
@@ -502,7 +494,6 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         await session.sendText("/settings");
         const pane = await session.waitForText("←→ change", TIMEOUT);
         expect(pane).toContain("anthropic/claude-opus-4.7");
-        expect(pane).toContain("Startup scrollback");
         expect(pane).toContain("Prompt history");
         await session.sendKeys("Escape");
         await session.waitForPane(
@@ -641,8 +632,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         const localEffective = await session.waitForText("local-b *", TIMEOUT);
         expect(localEffective).not.toContain("user *");
 
-        // The older `user` scope word still works.
-        await session.sendText('/allowlist user remove command "user *"');
+        await session.sendText('/allowlist global remove command "user *"');
         await session.waitForText("* allowlist: removed command", TIMEOUT);
         await session.sendText("/quit");
         await session.waitForSessionEnd(TIMEOUT);
@@ -685,7 +675,6 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         const settingsBytes =
           JSON.stringify({
             output_level: { legacy: true },
-            startup_scrollback: true,
             workspaces: {
               [workspaceRoot]: {
                 output_level: ["quiet", 7],
@@ -716,11 +705,8 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         );
         await session.sendKeys("C-u");
         await session.waitForPane(hasEmptyComposer, TIMEOUT);
-        await session.sendText("/settings startup-scrollback off");
-        await session.waitForText(
-          "startup_scrollback: off (applies on next launch)",
-          TIMEOUT,
-        );
+        await session.sendText("/statusline context");
+        await session.waitForText("* statusline: context:", TIMEOUT);
         await session.waitForStableComposer(TIMEOUT);
         await session.sendText("/quit");
         await session.waitForSessionEnd(TIMEOUT);
@@ -730,7 +716,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
           readFileSync(join(home, ".fx", "settings.json"), "utf8"),
         );
         expect(stored.output_level).toEqual({ legacy: true });
-        expect(stored.startup_scrollback).toBe(false);
+        expect(stored.status_line).toMatchObject({ context: true });
         expect(stored.workspaces[workspaceRoot]).toEqual({
           output_level: ["quiet", 7],
           future_workspace: { keep: true },
@@ -1545,7 +1531,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         expect(stored.fast_mode_model_bound).toBe(true);
 
         await session.sendText("Use portable auto.");
-        await session.waitForText("portable auto complete", TIMEOUT);
+        await session.waitForReplyAndTurnEnd("portable auto complete", TIMEOUT);
         const footer = await session.waitForText("0k/750k 0%", TIMEOUT);
         expect(footer).toContain("new-reasoning-model");
         expect(footer).not.toMatch(/[*✓!✗⊘i] context:/);
@@ -1640,8 +1626,8 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
           stderrPath,
         });
         await session.waitForText("Run /help", TIMEOUT);
-        await session.sendText("/settings startup-scrollback off");
-        await session.waitForText("startup_scrollback: off", TIMEOUT);
+        await session.sendText("/statusline context");
+        await session.waitForText("* statusline: context:", TIMEOUT);
         await session.sendText("/quit");
         await session.waitForSessionEnd(TIMEOUT);
         session = null;
@@ -1683,8 +1669,8 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         const stderrPath = join(root, "stderr.log");
         mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
         mkdirSync(workspace);
-        writeFileSync(settingsPath, '{"statusLine":{"workspace":false}}\n', { mode: 0o600 });
-        writeFileSync(externalSettings, '{"statusLine":{"workspace":false}}\n', { mode: 0o600 });
+        writeFileSync(settingsPath, '{"status_line":{"workspace":false}}\n', { mode: 0o600 });
+        writeFileSync(externalSettings, '{"status_line":{"workspace":false}}\n', { mode: 0o600 });
 
         session = await TmuxSession.create({
           cwd: realpathSync(workspace),
@@ -1702,7 +1688,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
           (pane) => pane.includes("workspace-write-failure-visible"),
           TIMEOUT,
         );
-        expect(JSON.parse(readFileSync(externalSettings, "utf8")).statusLine.workspace).toBe(false);
+        expect(JSON.parse(readFileSync(externalSettings, "utf8")).status_line.workspace).toBe(false);
 
         await session.sendText("/quit");
         await session.waitForSessionEnd(TIMEOUT);
@@ -1713,6 +1699,62 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
       }
     },
     30_000,
+  );
+
+  test(
+    "fx config sets, reads, lists, and unsets sandbox_team and refuses a value that is not a Vercel name",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-sandbox-config-")));
+      try {
+        const home = join(root, "home");
+        const cwd = join(root, "workspace");
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        mkdirSync(cwd);
+        const settingsPath = join(home, ".fx", "settings.json");
+        writeFileSync(settingsPath, "{}\n", { mode: 0o600 });
+        const env = { ...NO_AUTH, HOME: home, FX_DISABLE_KEYCHAIN: "1" };
+        const settings = () => JSON.parse(readFileSync(settingsPath, "utf8"));
+
+        const set = await runFx(["config", "set", "sandbox_team", "acme"], { cwd, env });
+        expect([set.code, set.stdout, set.stderr]).toEqual([0, "sandbox_team set to acme in ~/.fx/settings.json.\n", ""]);
+        expect(settings()).toEqual({ sandbox_team: "acme" });
+        const get = await runFx(["config", "get", "sandbox_team"], { cwd, env });
+        expect([get.code, get.stdout, get.stderr]).toEqual([0, "acme\n", ""]);
+        const list = await runFx(["config", "list", "--global", "--show-origin"], { cwd, env });
+        expect([list.code, list.stdout]).toEqual([0, "file:~/.fx/settings.json\tsandbox_team=acme\n"]);
+
+        const bad = await runFx(["config", "set", "sandbox_project", "acme corp"], { cwd, env });
+        expect([bad.code, bad.stdout, bad.stderr]).toEqual([
+          2,
+          "",
+          "fx config: invalid value for sandbox_project: acme corp (use 1 to 100 letters, digits, -, _, or .)\n",
+        ]);
+        const tooLong = await runFx(["config", "set", "sandbox_project", "a".repeat(101)], { cwd, env });
+        expect(tooLong.code).toBe(2);
+        const dotTeam = await runFx(["config", "set", "sandbox_team", ".."], { cwd, env });
+        expect(dotTeam.code).toBe(2);
+        const dotProj = await runFx(["config", "set", "sandbox_project", "."], { cwd, env });
+        expect(dotProj.code).toBe(2);
+        expect(settings()).toEqual({ sandbox_team: "acme" });
+
+        const unset = await runFx(["config", "unset", "sandbox_team"], { cwd, env });
+        expect([unset.code, unset.stdout]).toEqual([0, "sandbox_team removed from ~/.fx/settings.json.\n"]);
+        expect(settings()).toEqual({});
+        const unsetGet = await runFx(["config", "get", "sandbox_team"], { cwd, env });
+        expect([unsetGet.code, unsetGet.stdout]).toEqual([1, ""]);
+
+        writeFileSync(settingsPath, JSON.stringify({ sandbox_team: "bad team", sandbox_project: "bad/proj" }) + "\n", { mode: 0o600 });
+        const badTeamGet = await runFx(["config", "get", "sandbox_team"], { cwd, env });
+        expect([badTeamGet.code, badTeamGet.stdout]).toEqual([1, ""]);
+        expect(badTeamGet.stderr).toContain("malformed_settings");
+        const badProjGet = await runFx(["config", "get", "sandbox_project"], { cwd, env });
+        expect([badProjGet.code, badProjGet.stdout]).toEqual([1, ""]);
+        expect(badProjGet.stderr).toContain("malformed_settings");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
   );
 
   serialTest("config diagnostics preserve invalid, oversized, and unsafe primaries", async () => {
@@ -1735,7 +1777,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
       expect(malformedStatus.stderr).toContain("malformed_settings");
       expect(readFileSync(settingsPath, "utf8")).toBe(malformed);
 
-      const malformedStatusLine = "{\"statusLine\":{\"context\":1}}\n";
+      const malformedStatusLine = "{\"status_line\":{\"context\":1}}\n";
       writeFileSync(settingsPath, malformedStatusLine, { mode: 0o600 });
       const malformedStatusLineStatus = await runFx(["status", "--json"], {
         cwd: workspaceRoot,
@@ -1851,11 +1893,11 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
           secondSession.waitForText("Run /help", TIMEOUT),
         ]);
         await Promise.all([
-          session.sendText("/settings startup-scrollback off"),
+          session.sendText("/statusline session"),
           secondSession.sendText("/statusline context"),
         ]);
         await Promise.all([
-          session.waitForText("startup_scrollback: off", TIMEOUT),
+          session.waitForText("* statusline: session:", TIMEOUT),
           secondSession.waitForText("* statusline: context:", TIMEOUT),
         ]);
         await Promise.all([
@@ -1873,8 +1915,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
           readFileSync(join(home, ".fx", "settings.json"), "utf8"),
         );
         expect(stored.future_global).toEqual({ nested: "keep-global" });
-        expect(stored.startup_scrollback).toBe(false);
-        expect(stored.status_line).toMatchObject({ context: true });
+        expect(stored.status_line).toMatchObject({ context: true, session: true });
         expect(stored.workspaces[workspaceRoot]).toMatchObject({
           future_workspace: {
             nested: { keep: true },

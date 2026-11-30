@@ -179,4 +179,201 @@ describe("macOS platform E2E list", () => {
     expect(() => restrictToFiles(files, manifest, ["z.test.ts"])).toThrow("not a discovered test");
     expect(() => restrictToFiles(files, manifest, ["a.test.ts", "a.test.ts"])).toThrow("duplicate");
   });
+
+  test("macos-shard-weights.json lists exactly the macOS platform tests with positive integer weights", () => {
+    const weights: unknown = JSON.parse(
+      readFileSync(join(import.meta.dir, "macos-shard-weights.json"), "utf8"),
+    );
+    expect(Array.isArray(weights)).toBe(true);
+    const entries = weights as Array<{ file: string; weight: number }>;
+    const weightFiles = entries.map((entry) => entry.file);
+    expect(weightFiles).toEqual([...(listed as string[])].sort());
+    for (const entry of entries) {
+      expect(Number.isSafeInteger(entry.weight)).toBe(true);
+      expect(entry.weight).toBeGreaterThan(0);
+    }
+  });
+
+  test("sharding macOS platform tests with --weights macos-shard-weights.json balances both shards within 55%", () => {
+    const weights = JSON.parse(
+      readFileSync(join(import.meta.dir, "macos-shard-weights.json"), "utf8"),
+    ) as Array<{ file: string; weight: number }>;
+    const weightByFile = new Map(weights.map((entry) => [entry.file, entry.weight]));
+    const totalWeight = weights.reduce((sum, entry) => sum + entry.weight, 0);
+
+    const shardTotals: number[] = [];
+    for (const shardIndex of ["0", "1"]) {
+      const result = Bun.spawnSync({
+        cmd: [
+          process.execPath,
+          "ci-shards.ts",
+          "--shard-count",
+          "2",
+          "--shard-index",
+          shardIndex,
+          "--only",
+          "macos-platform-tests.json",
+          "--weights",
+          "macos-shard-weights.json",
+        ],
+        cwd: import.meta.dir,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(result.exitCode).toBe(0);
+      const selected = result.stdout.toString("utf8").trim().split("\n").filter(Boolean);
+      shardTotals.push(selected.reduce((sum, file) => sum + (weightByFile.get(file) ?? 0), 0));
+    }
+
+    expect(Math.max(...shardTotals)).toBeLessThanOrEqual(totalWeight * 0.55);
+  });
+
+  test("--weights rejects a custom manifest with an extra or missing entry", () => {
+    const baseWeights = JSON.parse(
+      readFileSync(join(import.meta.dir, "macos-shard-weights.json"), "utf8"),
+    ) as Array<{ file: string; weight: number }>;
+    const root = mkdtempSync(join(tmpdir(), "fx-ci-shard-weights-"));
+    try {
+      const extraPath = join(root, "extra.json");
+      writeFileSync(
+        extraPath,
+        JSON.stringify([...baseWeights, { file: "acp.test.ts", weight: 1 }]),
+      );
+      const extraRun = Bun.spawnSync({
+        cmd: [
+          process.execPath,
+          "ci-shards.ts",
+          "--shard-count",
+          "2",
+          "--shard-index",
+          "0",
+          "--only",
+          "macos-platform-tests.json",
+          "--weights",
+          extraPath,
+        ],
+        cwd: import.meta.dir,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(extraRun.exitCode).toBe(1);
+      expect(extraRun.stderr.toString("utf8")).toContain("stale manifest entry: acp.test.ts");
+
+      const missingPath = join(root, "missing.json");
+      writeFileSync(missingPath, JSON.stringify(baseWeights.slice(1)));
+      const missingRun = Bun.spawnSync({
+        cmd: [
+          process.execPath,
+          "ci-shards.ts",
+          "--shard-count",
+          "2",
+          "--shard-index",
+          "0",
+          "--only",
+          "macos-platform-tests.json",
+          "--weights",
+          missingPath,
+        ],
+        cwd: import.meta.dir,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(missingRun.exitCode).toBe(1);
+      expect(missingRun.stderr.toString("utf8")).toContain(`missing manifest entry: ${baseWeights[0]!.file}`);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("without --weights, --shard-count 4 matches the default manifest plan for indexes 0..3", () => {
+    const defaultManifest: unknown = JSON.parse(
+      readFileSync(join(import.meta.dir, "ci-shard-weights.json"), "utf8"),
+    );
+    const expectedPlan = buildShardPlan(rootTests, defaultManifest, 4);
+    for (let index = 0; index < 4; index += 1) {
+      const result = Bun.spawnSync({
+        cmd: [
+          process.execPath,
+          "ci-shards.ts",
+          "--shard-count",
+          "4",
+          "--shard-index",
+          String(index),
+        ],
+        cwd: import.meta.dir,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout.toString("utf8")).toBe(`${selectShard(expectedPlan, index).join("\n")}\n`);
+    }
+  });
+
+  test("rejects unknown, repeated, and valueless flags while accepting valid forms", () => {
+    const runCli = (args: string[]) =>
+      Bun.spawnSync({
+        cmd: [process.execPath, "ci-shards.ts", ...args],
+        cwd: import.meta.dir,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+
+    const unknown = runCli([
+      "--shard-count",
+      "2",
+      "--shard-index",
+      "0",
+      "--only",
+      "macos-platform-tests.json",
+      "--weight",
+      "macos-shard-weights.json",
+    ]);
+    expect(unknown.exitCode).not.toBe(0);
+    const unknownLines = unknown.stderr.toString("utf8").trim().split("\n").filter(Boolean);
+    expect(unknownLines).toHaveLength(1);
+    expect(unknownLines[0]).toContain("--weight");
+
+    for (const [flag, args] of [
+      ["--shard-count", ["--shard-count", "4", "--shard-count", "4", "--shard-index", "0"]],
+      ["--shard-index", ["--shard-count", "4", "--shard-index", "0", "--shard-index", "1"]],
+      ["--only", ["--shard-count", "2", "--shard-index", "0", "--only", "macos-platform-tests.json", "--only", "macos-platform-tests.json"]],
+      ["--weights", ["--shard-count", "2", "--shard-index", "0", "--weights", "ci-shard-weights.json", "--weights", "ci-shard-weights.json"]],
+    ] as const) {
+      const repeated = runCli([...args]);
+      expect(repeated.exitCode).not.toBe(0);
+      const lines = repeated.stderr.toString("utf8").trim().split("\n").filter(Boolean);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain(flag);
+    }
+
+    for (const [flag, args] of [
+      ["--weights", ["--shard-count", "2", "--shard-index", "0", "--weights"]],
+      ["--only", ["--shard-count", "2", "--shard-index", "0", "--only"]],
+      ["--shard-count", ["--shard-index", "0", "--shard-count"]],
+      ["--shard-index", ["--shard-count", "4", "--shard-index"]],
+    ] as const) {
+      const missingVal = runCli([...args]);
+      expect(missingVal.exitCode).not.toBe(0);
+      const lines = missingVal.stderr.toString("utf8").trim().split("\n").filter(Boolean);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain(flag);
+    }
+
+    for (const [token, args] of [
+      ["--shard-index", ["--shard-count", "2", "--shard-index", ""]],
+      ["--shard-index", ["--shard-count", "2", "--shard-index", "   "]],
+      ["--shard-count", ["--shard-count", "", "--shard-index", "0"]],
+      ["extra", ["--shard-count", "2", "--shard-index", "0", "extra"]],
+    ] as const) {
+      const invalid = runCli([...args]);
+      expect(invalid.exitCode).not.toBe(0);
+      const lines = invalid.stderr.toString("utf8").trim().split("\n").filter(Boolean);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain(token);
+    }
+
+    const valid = runCli(["--shard-count", "8", "--shard-index", "0"]);
+    expect(valid.exitCode).toBe(0);
+    expect(valid.stdout.toString("utf8").trim().length).toBeGreaterThan(0);
+  });
 });

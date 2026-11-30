@@ -65,6 +65,11 @@ pub const Slot = struct {
     /// Why the owner refused this server's last tool list, in its words; null
     /// while it refused none. A list it accepted clears them.
     list_refusal: ?[]u8 = null,
+    /// The owner's engine waits for this server's first tool list, as its last status said: the session shows the
+    /// server as loading until the list comes.
+    tools_pending: bool = false,
+    /// How many tools of the list the owner's engine left out, by reason, as the frame that brought the list said.
+    dropped: tools.Dropped = .{},
     /// How the last process ended, and the stdout line that answered
     /// nothing, as the engine keeps them for a failure's text.
     exit: ?mcp.stdio.Exit = null,
@@ -321,6 +326,8 @@ pub const Shared = struct {
             .tools = slot.tools_store.current.len(),
             .last_error = slot.last_error,
             .list_refusal = slot.list_refusal,
+            .tools_pending = slot.tools_pending,
+            .dropped = slot.dropped,
             .exit = slot.exit,
             .stray_line = slot.stray_line,
         };
@@ -403,6 +410,7 @@ pub const Shared = struct {
         }
         s.calls.clearRetainingCapacity();
         for (s.slots.items) |*slot| {
+            slot.tools_pending = false;
             if (!slot.needing) continue;
             slot.needing = false;
             // The failed listing never reaches the session, so its request for
@@ -462,6 +470,7 @@ pub const Shared = struct {
                 // The words of a refused list stand until an accepted one
                 // clears them, in a status as in a listing frame.
                 replace(s.gpa, &slot.list_refusal, update.list_refusal);
+                slot.tools_pending = update.tools_pending;
             },
             .tools => |page| {
                 const i = s.indexByKey(page.key) orelse {
@@ -473,6 +482,7 @@ pub const Shared = struct {
                 // answered: a refusal replaces the words, an accepted list
                 // clears them, as the owner's status does.
                 replace(s.gpa, &slot.list_refusal, page.list_refusal);
+                slot.tools_pending = false;
                 // A listing replaces the list, even with none: an old list
                 // must not outlive the server saying it has no tools. A
                 // listing fx could not read, or could not keep, changes
@@ -486,6 +496,7 @@ pub const Shared = struct {
                     if (parsed) |parsed_page| {
                         if (slot.tools_store.addPage(s.gpa, parsed_page)) |_| {
                             slot.tools_store.publish();
+                            slot.dropped = page.dropped;
                         } else |err| {
                             // Only out of memory fails here; the session keeps
                             // the list it had.
@@ -626,6 +637,7 @@ pub const Shared = struct {
                 slot.refused = true;
                 slot.registered = false;
                 slot.needing = false;
+                slot.tools_pending = false;
                 const name = s.gpa.dupe(u8, slot.name) catch |err| {
                     debug_trace.logf("mcp", "shared refusal dropped server={s} reason=out of memory err={s}", .{ slot.name, @errorName(err) });
                     return;
@@ -749,6 +761,30 @@ fn waitForSocket(alloc: Allocator, home: []const u8) ![]u8 {
         }
     }
     return error.SocketNeverAppeared;
+}
+
+/// Welcomes one client and holds the connection: the test feeds the frames
+/// after the welcome and sets `stop` when it is done with it, so no owner or
+/// server process runs for it.
+fn welcomingOwner(io: std.Io, path: []const u8, stop: *std.Io.Event) void {
+    const address = std.Io.net.UnixAddress.init(path) catch return;
+    var server = address.listen(io, .{}) catch return;
+    defer server.deinit(io);
+    // The first connection is `waitForSocket`'s probe for the socket: it sends
+    // nothing and is closed here, so the next one is the client's.
+    const probe = server.accept(io) catch return;
+    probe.close(io);
+    const stream = server.accept(io) catch return;
+    defer stream.close(io);
+    var storage: [256]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&storage);
+    const welcome: wire.OwnerMessage = .{ .welcome = .{ .owner = 1 } };
+    const frame = wire.encode(fixed.allocator(), welcome) catch return;
+    var buffer: [4096]u8 = undefined;
+    var writer = stream.writer(io, &buffer);
+    writer.interface.writeAll(frame) catch return;
+    writer.interface.flush() catch return;
+    stop.waitUncancelable(io);
 }
 
 fn wakeNothing(_: *anyopaque) void {}
@@ -894,6 +930,63 @@ test "a refused tool list's words reach this session's status, and an accepted l
     const accepted: wire.OwnerMessage = .{ .tools = .{ .key = key, .ok = true, .fresh = true, .needs_auth = false, .tools = "[]" } };
     try feedOwner(&shared, a, accepted);
     try testing.expectEqual(@as(?[]const u8, null), shared.status("fake").list_refusal);
+}
+
+test "a shared server that waits for its first tool list shows as pending until the list comes or the owner goes" {
+    const alloc = testing.allocator;
+    const home = try shortHome(alloc, "pending");
+    defer {
+        removeTestDir(home);
+        alloc.free(home);
+    }
+    var woken: u8 = 0;
+    var shared = try sharedFor(alloc, home, &woken);
+    defer shared.deinit();
+    const argv = [_][]const u8{"true"};
+    try shared.add("fake", .{ .name = "fake", .transport = .{ .stdio = .{ .argv = &argv } } });
+    const key = shared.slots.items[0].key;
+    var arena: std.heap.ArenaAllocator = .init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try testing.expect(!shared.status("fake").tools_pending);
+    try feedOwner(&shared, a, .{ .status = .{ .key = key, .phase = .ready, .tools_pending = true } });
+    try testing.expect(shared.status("fake").tools_pending);
+    // The list comes: nothing waits any more.
+    try feedOwner(&shared, a, .{ .tools = .{ .key = key, .ok = true, .fresh = true, .needs_auth = false, .tools = "[]" } });
+    try testing.expect(!shared.status("fake").tools_pending);
+
+    // The owner goes while the list is on its way: the listing ends with it.
+    try feedOwner(&shared, a, .{ .status = .{ .key = key, .phase = .ready, .tools_pending = true } });
+    try testing.expect(shared.status("fake").tools_pending);
+    shared.client.close();
+    while (shared.take()) |_| {}
+    try testing.expect(!shared.status("fake").tools_pending);
+}
+
+test "a shared server the owner refuses stops showing its tool list as pending" {
+    const alloc = testing.allocator;
+    const home = try shortHome(alloc, "refusedpending");
+    defer {
+        removeTestDir(home);
+        alloc.free(home);
+    }
+    var woken: u8 = 0;
+    var shared = try sharedFor(alloc, home, &woken);
+    defer shared.deinit();
+    const argv = [_][]const u8{"true"};
+    try shared.add("fake", .{ .name = "fake", .transport = .{ .stdio = .{ .argv = &argv } } });
+    const key = shared.slots.items[0].key;
+    var arena: std.heap.ArenaAllocator = .init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try feedOwner(&shared, a, .{ .status = .{ .key = key, .phase = .ready, .tools_pending = true } });
+    try testing.expect(shared.status("fake").tools_pending);
+    // The session runs the server itself from now on: the owner's listing is
+    // none of its business any more.
+    try feedOwner(&shared, a, .{ .refused = .{ .reason = .too_many_keys, .key = key } });
+    try testing.expect(!shared.status("fake").tools_pending);
 }
 
 test "a tools page fx cannot read leaves the last good list in place" {
@@ -1098,6 +1191,76 @@ test "an owner that goes away ends a call in flight as lost" {
         }
     }
     try testing.expect(lost);
+}
+
+test "a refused call ends as never run, and the other calls stay in flight" {
+    const alloc = testing.allocator;
+    const home = try shortHome(alloc, "refcall");
+    defer {
+        removeTestDir(home);
+        alloc.free(home);
+    }
+    const run = try std.Io.Dir.path.join(alloc, &.{ home, owner.run_dir_name });
+    defer alloc.free(run);
+    try std.Io.Dir.cwd().createDir(testing.io, run, .fromMode(0o700));
+    const path = try std.Io.Dir.path.join(alloc, &.{ home, owner.run_dir_name, owner.socket_name });
+    defer alloc.free(path);
+    var stop: std.Io.Event = .unset;
+    const thread = try std.Thread.spawn(.{}, welcomingOwner, .{ testing.io, path, &stop });
+    var joined = false;
+    defer if (!joined) {
+        stop.set(testing.io);
+        thread.join();
+    };
+    const socket = try waitForSocket(alloc, home);
+    alloc.free(socket);
+
+    var woken: u8 = 0;
+    var shared = try sharedFor(alloc, home, &woken);
+    defer shared.deinit();
+    const argv = [_][]const u8{"true"};
+    try shared.add("fake", .{ .name = "fake", .transport = .{ .stdio = .{ .argv = &argv } } });
+    const key = shared.slots.items[0].key;
+
+    // Two calls are in flight on the one shared server.
+    const first = try shared.call("fake", "slow", "{}");
+    const second = try shared.call("fake", "slow", "{}");
+    try testing.expectEqual(@as(usize, 2), shared.calls.count());
+
+    // The owner refuses the first: it ends as a call that never went out.
+    var arena: std.heap.ArenaAllocator = .init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const refused: wire.OwnerMessage = .{ .refused = .{ .reason = .too_many_calls, .key = key, .call = sharedId(first).? } };
+    try feedOwner(&shared, a, refused);
+    const ended = try takeCalled(&shared, "fake", first);
+    try testing.expectEqual(engine.Outcome.transport_failed, ended.kind.called.outcome);
+    try testing.expect(!ended.kind.called.maybe_ran);
+    try testing.expect(!ended.kind.called.timed_out);
+    try testing.expect(ended.kind.called.answer == null);
+
+    // The other call is still in flight, and ends normally when its frame comes.
+    try testing.expectEqual(@as(usize, 1), shared.calls.count());
+    try testing.expect(shared.calls.get(sharedId(second).?) != null);
+    const answered: wire.OwnerMessage = .{ .called = .{
+        .id = sharedId(second).?,
+        .outcome = .result,
+        .maybe_ran = true,
+        .timed_out = false,
+    } };
+    try feedOwner(&shared, a, answered);
+    const done = try takeCalled(&shared, "fake", second);
+    try testing.expectEqual(engine.Outcome.result, done.kind.called.outcome);
+    try testing.expectEqual(@as(usize, 0), shared.calls.count());
+
+    // A refused call is not a refused key: this server stays the shared one.
+    try testing.expect(shared.slots.items[0].registered);
+    try testing.expect(!shared.slots.items[0].refused);
+    try testing.expect(shared.nextRefused() == null);
+
+    stop.set(testing.io);
+    thread.join();
+    joined = true;
 }
 
 test "an fx home whose socket path is too long cannot share" {

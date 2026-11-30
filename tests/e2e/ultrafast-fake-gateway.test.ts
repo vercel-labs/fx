@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { LineQueue } from "./line-queue";
 import {
   fakeGatewayFinalText,
@@ -60,6 +60,19 @@ function ultrafastCatalogModel() {
         },
       },
     },
+  };
+}
+
+const NEON_MODEL = "google/gemini-4-neon";
+
+/** A Google model on the Gateway: fx sends Ultrafast only to OpenAI models, so it has none. */
+function neonCatalogModel() {
+  return {
+    id: NEON_MODEL,
+    type: "language" as const,
+    owned_by: "google",
+    tags: ["tool-use", "reasoning"],
+    pricing: { input: "0.000003", output: "0.000015" },
   };
 }
 
@@ -219,7 +232,7 @@ class AcpClient {
     args: string[] = [],
   ) {
     const processEnv = Object.fromEntries(
-      Object.entries({ ...process.env, NO_COLOR: "1", ...env }).filter(
+      Object.entries(fxChildEnv({ NO_COLOR: "1", ...env })).filter(
         (entry): entry is [string, string] => entry[1] !== undefined,
       ),
     );
@@ -1112,7 +1125,7 @@ describe("ultrafast fake Gateway", () => {
           await session.sendKeys("Escape");
           await session.waitForPane((pane) => hasEmptyComposer(pane) && !pane.includes("←→ change"), TIMEOUT);
           await session.sendText("Return the Settings disabled marker.");
-          await session.waitForText("Settings disabled Ultra", TIMEOUT);
+          await session.waitForReplyAndTurnEnd("Settings disabled Ultra", TIMEOUT);
           const settled = await session.waitForStableComposer(TIMEOUT);
           expect(settled).not.toContain("⚡︎");
           expect(await session.captureFullScrollback()).toContain("Settings disabled Ultra");
@@ -1177,7 +1190,7 @@ describe("ultrafast fake Gateway", () => {
             .toMatchObject({ ultrafast_mode: true, models: { gateway: ULTRA_MODEL }, effort: "xhigh" });
           expect(gateway.requests).toEqual([]);
           await session.sendText("Return the model picker marker.");
-          await session.waitForText("marker selection response", TIMEOUT);
+          await session.waitForReplyAndTurnEnd("marker selection response", TIMEOUT);
           expect(gateway.requests).toHaveLength(1);
           expectUltrafastRequest(gateway.requests[0]!.body);
           await session.sendText("/ultrafast off");
@@ -1235,6 +1248,85 @@ describe("ultrafast fake Gateway", () => {
           expect(JSON.parse(readFileSync(join(root.home, ".fx", "settings.json"), "utf8")))
             .toMatchObject({ ultrafast_mode: false });
           expect(session.paneStatus()).toEqual({ dead: false, status: null });
+          expect(gateway.requests).toEqual([]);
+          await session.sendText("/quit");
+          await session.waitForSessionEnd(TIMEOUT);
+          expect(session.paneStatus()).toEqual({ dead: true, status: 0 });
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+        } finally {
+          if (session) await session.kill();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+
+    test(
+      "status shows a saved request on a model without Ultrafast until it is turned off",
+      async () => {
+        const root = createIsolatedRoot({ ultrafast_mode: true, models: { gateway: NEON_MODEL } });
+        const gateway = startFakeGateway([], { models: [neonCatalogModel(), ultrafastCatalogModel()] });
+        const stderrPath = join(root.root, "stderr.txt");
+        let session: TmuxSession | null = null;
+        try {
+          session = await TmuxSession.create({
+            cwd: root.workspace,
+            isolated: true,
+            stderrPath,
+            env: fakeGatewayEnv(root, gateway, { FX_MODEL: undefined, FX_PROVIDER: undefined }),
+          });
+          await session.waitForComposer(TIMEOUT);
+          await waitForGatewayModelCatalog(gateway);
+
+          await session.sendText("/ultrafast status");
+          await session.waitForText("* ultrafast: requested: on", TIMEOUT);
+          await session.sendText("/ultrafast on");
+          await session.waitForText("* ultrafast: requested on", TIMEOUT);
+          expect(await session.captureFullScrollback()).not.toContain("does not come with");
+          await session.sendText("/ultrafast off");
+          await session.waitForText("* ultrafast: requested off", TIMEOUT);
+          await session.sendText("/ultrafast");
+          await session.waitForText("* ultrafast: This model does not come with an Ultrafast mode.", TIMEOUT);
+          expect(gateway.requests).toEqual([]);
+          await session.sendText("/quit");
+          await session.waitForSessionEnd(TIMEOUT);
+          expect(session.paneStatus()).toEqual({ dead: true, status: 0 });
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+        } finally {
+          if (session) await session.kill();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+
+    test(
+      "an OpenAI model whose catalog did not load is never called a model without Ultrafast",
+      async () => {
+        const root = createIsolatedRoot();
+        const gateway = startFakeGateway([], { models: () => new Response("catalog down", { status: 500 }) });
+        const stderrPath = join(root.root, "stderr.txt");
+        let session: TmuxSession | null = null;
+        try {
+          session = await TmuxSession.create({
+            cwd: root.workspace,
+            isolated: true,
+            stderrPath,
+            env: fakeGatewayEnv(root, gateway),
+          });
+          await session.waitForComposer(TIMEOUT);
+          await waitForGatewayModelCatalog(gateway);
+
+          await session.sendText("/ultrafast status");
+          await session.waitForText("* ultrafast: requested: off", TIMEOUT);
+          await session.sendText("/ultrafast on");
+          await session.waitForPane(
+            (pane) => /Ultrafast availability for this model is still loading|fx cannot confirm that this model has an Ultrafast mode/.test(normalizeTerminalWhitespace(pane)),
+            TIMEOUT,
+          );
+          expect(await session.captureFullScrollback()).not.toContain("does not come with");
           expect(gateway.requests).toEqual([]);
           await session.sendText("/quit");
           await session.waitForSessionEnd(TIMEOUT);
@@ -1309,7 +1401,7 @@ describe("ultrafast fake Gateway", () => {
           await session.waitForComposer(TIMEOUT);
           await waitForGatewayModelCatalog(gateway);
           await session.sendText("Return the downgrade sentinel.");
-          await session.waitForText("downgraded answer", TIMEOUT);
+          await session.waitForReplyAndTurnEnd("downgraded answer", TIMEOUT);
           const scrollback = normalizeTerminalWhitespace(
             await session.captureFullScrollback(),
           );

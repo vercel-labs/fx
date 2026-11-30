@@ -62,6 +62,71 @@ pub const ConversationRuntimeContext = struct {
     messages: []const []const u8,
 };
 
+/// A turn effort's item data (D106), `{"effort":"low","update":"low"}`: the
+/// reasoning effort the turn asked for, and the update it sent before its
+/// message, left out for none. Saved for a model that takes effort changes as
+/// messages.
+pub const ConversationTurnEffort = struct {
+    effort: types.ReasoningEffort,
+    update: ?types.ReasoningEffort = null,
+
+    pub fn jsonStringify(self: ConversationTurnEffort, writer: anytype) !void {
+        try writer.beginObject();
+        try writer.objectField("effort");
+        try writer.write(self.effort.label());
+        if (self.update) |*update| {
+            try writer.objectField("update");
+            try writer.write(update.label());
+        }
+        try writer.endObject();
+    }
+
+    pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !ConversationTurnEffort {
+        const Wire = struct { effort: []const u8, update: ?[]const u8 = null };
+        const wire = try json_decode.innerParse(Wire, alloc, source, options);
+        const update: ?types.ReasoningEffort = if (wire.update) |label|
+            types.ReasoningEffort.parse(label) orelse return error.UnexpectedToken
+        else
+            null;
+        return .{ .effort = types.ReasoningEffort.parse(wire.effort) orelse return error.UnexpectedToken, .update = update };
+    }
+};
+
+/// A toolbox menu's item data (D103): the bytes the turn kept for the
+/// conversation, and the hash of what they list.
+pub const ConversationToolboxMenu = struct {
+    text: []const u8,
+    entries_hash: u64,
+};
+
+/// `T` without the fields `omitted` names: every other field, with its type
+/// and default. A type parses a frame or piece as this when some of its
+/// fields live only in memory or in items of their own, so strict parsing
+/// refuses one of them as any unknown field.
+fn WithoutFields(comptime T: type, comptime omitted: []const []const u8) type {
+    const info = @typeInfo(T).@"struct";
+    const count = info.field_names.len - omitted.len;
+    var names: [count][]const u8 = undefined;
+    var field_types: [count]type = undefined;
+    var attrs: [count]std.lang.Type.Struct.FieldAttributes = undefined;
+    var index: usize = 0;
+    for (info.field_names, info.field_types, info.field_attrs) |name, field_type, attr| {
+        if (isNamed(omitted, name)) continue;
+        names[index] = name;
+        field_types[index] = field_type;
+        attrs[index] = .{ .default_value_ptr = attr.default_value_ptr };
+        index += 1;
+    }
+    return @Struct(.auto, null, &names, &field_types, &attrs);
+}
+
+fn isNamed(comptime names: []const []const u8, comptime name: []const u8) bool {
+    for (names) |candidate| {
+        if (std.mem.eql(u8, candidate, name)) return true;
+    }
+    return false;
+}
+
 pub const ConversationAssistant = struct {
     text: []const u8,
     provider_replay: ?types.ProviderReplay = null,
@@ -72,6 +137,54 @@ pub const ConversationUser = struct {
     text: []const u8,
     images: []const types.ImageAttachment = &.{},
     work_id: ?[]const u8 = null,
+    /// In-memory only: carried to `Session.writePieces` to emit `input_delivered`
+    /// in the same batch; never written into item JSON.
+    input_id: ?u64 = null,
+
+    /// The frame: every field but `input_id`, so a frame that names it is
+    /// refused as any unknown field.
+    const Wire = WithoutFields(ConversationUser, &.{"input_id"});
+
+    pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !ConversationUser {
+        const wire = try json_decode.innerParse(Wire, alloc, source, options);
+        var user: ConversationUser = .{ .text = wire.text };
+        inline for (@typeInfo(Wire).@"struct".field_names) |name| @field(user, name) = @field(wire, name);
+        return user;
+    }
+
+    pub fn jsonStringify(self: ConversationUser, writer: *std.json.Stringify) !void {
+        try writer.beginObject();
+        try writer.objectField("text");
+        try writer.write(self.text);
+        try writer.objectField("images");
+        try writer.write(self.images);
+        try writer.objectField("work_id");
+        try writer.write(self.work_id);
+        try writer.endObject();
+    }
+};
+
+pub const ConversationSteering = struct {
+    text: []const u8,
+    /// In-memory only: carried to `Session.writePieces` to emit `input_delivered`
+    /// in the same batch; never written into item JSON.
+    input_id: ?u64 = null,
+
+    /// The frame: its text alone, so a frame that names `input_id` is refused
+    /// as any unknown field.
+    const Wire = WithoutFields(ConversationSteering, &.{"input_id"});
+
+    pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !ConversationSteering {
+        const wire = try json_decode.innerParse(Wire, alloc, source, options);
+        return .{ .text = wire.text };
+    }
+
+    pub fn jsonStringify(self: ConversationSteering, writer: *std.json.Stringify) !void {
+        try writer.beginObject();
+        try writer.objectField("text");
+        try writer.write(self.text);
+        try writer.endObject();
+    }
 };
 
 pub const ConversationToolCall = struct {
@@ -107,11 +220,41 @@ pub const ConversationToolResult = struct {
     /// Never in the piece, which an older fx reads strictly: a v2 session
     /// saves it as a `subagent_started` item right after it (D101).
     subagent_started: bool = false,
+    /// Never in the piece either: a v2 session saves it as an
+    /// `opened_record` item right after it (D105).
+    opened_record: ?types.OpenedRecord = null,
+
+    /// The fields only their own items carry. The piece never holds one, and
+    /// a piece that does is refused as any unknown field, so a name in it
+    /// cannot skip its item's checks (`OpenedRecord.validTarget`).
+    const item_fields = [_][]const u8{ "subagent_started", "opened_record" };
+
+    fn isItemField(comptime name: []const u8) bool {
+        return isNamed(&item_fields, name);
+    }
+
+    /// The piece: every field above but `item_fields`.
+    const Piece = WithoutFields(ConversationToolResult, &item_fields);
+
+    pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !ConversationToolResult {
+        const piece = try json_decode.innerParse(Piece, alloc, source, options);
+        // The item fields keep their defaults: only their items set them.
+        var result: ConversationToolResult = .{
+            .call_id = piece.call_id,
+            .tool_name = piece.tool_name,
+            .status = piece.status,
+            .artifact_ref = piece.artifact_ref,
+            .stored_bytes = piece.stored_bytes,
+            .completeness = piece.completeness,
+        };
+        inline for (@typeInfo(Piece).@"struct".field_names) |name| @field(result, name) = @field(piece, name);
+        return result;
+    }
 
     pub fn jsonStringify(self: ConversationToolResult, writer: *std.json.Stringify) !void {
         try writer.beginObject();
         inline for (@typeInfo(ConversationToolResult).@"struct".field_names) |field_name| {
-            const written = if (comptime std.mem.eql(u8, field_name, "subagent_started"))
+            const written = if (comptime isItemField(field_name))
                 false
             else
                 !std.mem.eql(u8, field_name, "review_feedback") or self.review_feedback;
@@ -214,7 +357,7 @@ pub const ConversationEvent = union(enum) {
     assistant: ConversationAssistant,
     tool_call: ConversationToolCall,
     tool_result: ConversationToolResult,
-    steering: ConversationText,
+    steering: ConversationSteering,
     turn_completed: ConversationTurnCompleted,
     interrupted: ConversationInterruption,
     context_checkpoint: ConversationCheckpoint,
@@ -225,6 +368,15 @@ pub const ConversationEvent = union(enum) {
     /// user message. Only a v2 session saves one, as its `runtime_context`
     /// item (D94).
     runtime_context: ConversationRuntimeContext,
+    /// The toolbox menu a turn kept for the conversation, and what its
+    /// change note told it, right after its user message. Only a v2 session
+    /// saves them, as its `toolbox_menu` and `toolbox_noted` items (D103).
+    toolbox_menu: ConversationToolboxMenu,
+    toolbox_noted: types.ToolboxNoted,
+    /// The effort a turn asked for, right after its user message. Only a v2
+    /// session saves one, as its `turn_effort` item, which an older fx leaves
+    /// out (D17, D106).
+    turn_effort: ConversationTurnEffort,
     /// A settled model call, for Ctrl+O and never for the model. Only a v2
     /// session saves one, as its `model_call` item, which an older fx leaves
     /// out (D17).
@@ -311,6 +463,8 @@ pub fn validateConversationTransition(
         // context; only a v2 session saves them (D93, D94).
         .context_note => return rejectInvalidConversationEvent("context-note-v1"),
         .runtime_context => return rejectInvalidConversationEvent("runtime-context-v1"),
+        .toolbox_menu, .toolbox_noted => return rejectInvalidConversationEvent("toolbox-v1"),
+        .turn_effort => return rejectInvalidConversationEvent("turn-effort-v1"),
         .model_call => return rejectInvalidConversationEvent("model-call-v1"),
     }
 }
@@ -336,7 +490,7 @@ fn validateModelCallRecord(record: types.ModelCallRecord) ConversationTransition
     if (!types.validModelCallText(record.provider) or !types.validModelCallText(record.model)) {
         return rejectInvalidConversationEvent("model-call-identity");
     }
-    inline for (.{ record.served_by, record.generation_id, record.finish, record.failure }) |text| {
+    inline for (.{ record.served_by, record.served_model, record.generation_id, record.finish, record.failure }) |text| {
         if (text) |value| if (!types.validModelCallText(value)) return rejectInvalidConversationEvent("model-call-text");
     }
 }
@@ -379,7 +533,12 @@ pub fn validateConversationEventShape(event: ConversationEvent, schema_version: 
             if (value.messages.len == 0) return rejectInvalidConversationEvent("runtime-context-empty");
             for (value.messages) |text| try validateConversationText(text);
         },
+        // A toolbox that holds nothing keeps an empty menu.
+        .toolbox_menu => |value| try validateOptionalConversationText(value.text),
+        .toolbox_noted => {},
         .model_call => |value| try validateModelCallRecord(value),
+        // Its decoder accepts only an effort label.
+        .turn_effort => {},
         .tool_call => |call| {
             try validateConversationIdentity(call.call_id);
             try validateConversationIdentity(call.tool_name);
@@ -573,9 +732,13 @@ pub fn decodeConversationFrameLeaky(
     }
     validateConversationEventShape(value.event, value.schema_version) catch
         return error.InvalidConversationFrame;
-    // Every caller reads a v1 log, which never holds a context note or
-    // runtime context; only a v2 session saves them (D93, D94).
-    if (value.event == .context_note or value.event == .runtime_context or value.event == .model_call) return error.InvalidConversationFrame;
+    // Every caller reads a v1 log, which never holds a context note, runtime
+    // context, toolbox record or turn effort; only a v2 session saves them
+    // (D93, D94, D103, D106).
+    switch (value.event) {
+        .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .model_call => return error.InvalidConversationFrame,
+        else => {},
+    }
     return value;
 }
 
@@ -595,6 +758,7 @@ pub fn appendHistoryTurnConversationEvents(
                 .text = entry.user.text,
                 .images = entry.user.images,
                 .work_id = entry.user.work_id,
+                .input_id = entry.user.input_id,
             } });
             try appendExecutionConversationEvents(alloc, events, entry.execution);
             const follows_standalone = entry.execution.tool_steps.len > 0 and
@@ -612,6 +776,7 @@ pub fn appendHistoryTurnConversationEvents(
                 .text = entry.user.text,
                 .images = entry.user.images,
                 .work_id = entry.user.work_id,
+                .input_id = entry.user.input_id,
             } });
             try appendExecutionConversationEvents(alloc, events, entry.execution);
             if (entry.tool_call) |call| {
@@ -697,8 +862,14 @@ pub fn appendExecutionConversationEvents(
     events: *std.ArrayList(ConversationEvent),
     execution: types.ExecutionMemory,
 ) !void {
-    // Right after the user message, where every save of the turn has it, so
-    // a streamed turn keeps the same prefix (D94).
+    // Right after the user message, where every save of the turn has them,
+    // so a streamed turn keeps the same prefix (D94, D103, D106). The effort
+    // comes first: the save before the first request has it, but no runtime
+    // context yet. The toolbox records follow: the turn has them before its
+    // first step captures the runtime context.
+    if (execution.turn_effort) |effort| try events.append(alloc, .{ .turn_effort = .{ .effort = effort, .update = execution.effort_update } });
+    if (execution.toolbox_menu) |menu| try events.append(alloc, .{ .toolbox_menu = .{ .text = menu.text, .entries_hash = menu.entries_hash } });
+    if (execution.toolbox_noted) |noted| try events.append(alloc, .{ .toolbox_noted = noted });
     if (execution.runtime_context) |texts| try events.append(alloc, .{ .runtime_context = .{ .messages = texts } });
     var note_index: usize = 0;
     try appendContextNoteConversationEvents(alloc, events, execution.context_notes, &note_index, 0);
@@ -761,6 +932,7 @@ pub fn appendExecutionConversationEvents(
                 .command_process_presentation = result.command_process_presentation,
                 .terminal_action_presentation = result.terminal_action_presentation,
                 .subagent_started = result.subagent_started,
+                .opened_record = result.opened_record,
             } });
         }
         const completed_steps = step_index + 1;
@@ -843,7 +1015,7 @@ fn appendSteeringConversationEvents(
         if (assistant.len > 0) try events.append(alloc, .{ .assistant = .{ .text = assistant } });
     }
     if (steering.text.len > 0) {
-        try events.append(alloc, .{ .steering = .{ .text = steering.text } });
+        try events.append(alloc, .{ .steering = .{ .text = steering.text, .input_id = steering.input_id } });
     }
 }
 
@@ -3282,6 +3454,73 @@ test "conversation cancellation provenance rejects invalid values and retains st
             try std.testing.expectError(error.InvalidConversationFrame, decodeConversationFrame(alloc, bytes));
         }
     }
+}
+
+test "a v1 user or steering frame that names input_id is refused as any unknown field, and one without it reads as before" {
+    const alloc = std.testing.allocator;
+    const user = "\"user\":{\"text\":\"look\",\"images\":[],\"work_id\":\"w1\"";
+    const steering = "\"steering\":{\"text\":\"and this\"";
+    for ([_][]const u8{ user, steering }) |event| {
+        const plain = try alloc.print("{{\"schema_version\":1,\"seq\":1,\"timestamp_ms\":1,\"event\":{{{s}}}}}}}\n", .{event});
+        defer alloc.free(plain);
+        var decoded = try decodeConversationFrame(alloc, plain);
+        defer decoded.deinit();
+        switch (decoded.value.event) {
+            .user => |read| {
+                try std.testing.expectEqualStrings("look", read.text);
+                try std.testing.expectEqualStrings("w1", read.work_id.?);
+                try std.testing.expect(read.input_id == null);
+            },
+            .steering => |read| {
+                try std.testing.expectEqualStrings("and this", read.text);
+                try std.testing.expect(read.input_id == null);
+            },
+            else => return error.TestUnexpectedEvent,
+        }
+        for ([_][]const u8{ ",\"input_id\":7", ",\"future_field\":true" }) |extra| {
+            const bytes = try alloc.print("{{\"schema_version\":1,\"seq\":1,\"timestamp_ms\":1,\"event\":{{{s}{s}}}}}}}\n", .{ event, extra });
+            defer alloc.free(bytes);
+            errdefer std.debug.print("frame: {s}", .{bytes});
+            try std.testing.expectError(error.InvalidConversationFrame, decodeConversationFrame(alloc, bytes));
+        }
+    }
+
+    // A user event that holds an input ID writes none, and reads back without it.
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try std.json.Stringify.value(ConversationEnvelope{ .seq = 1, .timestamp_ms = 1, .event = .{ .user = .{ .text = "look", .input_id = 7 } } }, .{}, &out.writer);
+    try out.writer.writeByte('\n');
+    var again = try decodeConversationFrame(alloc, out.written());
+    defer again.deinit();
+    try std.testing.expect(again.value.event.user.input_id == null);
+}
+
+test "a tool result piece refuses the fields a v2 session saves as items of their own, as any unknown field (D101, D105)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fields = "\"call_id\":\"c\",\"tool_name\":\"read_tool_result\",\"status\":\"success\",\"artifact_ref\":\"r\",\"stored_bytes\":1,\"completeness\":\"complete\"";
+    const read = try json_decode.parseFromSliceLeaky(ConversationToolResult, arena, "{" ++ fields ++ "}", .{});
+    try std.testing.expectEqualStrings("c", read.call_id);
+    try std.testing.expect(read.opened_record == null and !read.subagent_started);
+    inline for ([_][]const u8{
+        ",\"opened_record\":{\"kind\":\"read\",\"target\":\"secret.rs\"}",
+        ",\"subagent_started\":true",
+        ",\"future_field\":true",
+    }) |extra| {
+        errdefer std.debug.print("extra: {s}\n", .{extra});
+        try std.testing.expectError(error.UnknownField, json_decode.parseFromSliceLeaky(ConversationToolResult, arena, "{" ++ fields ++ extra ++ "}", .{}));
+    }
+
+    // A result that holds both writes neither, and reads back without them.
+    var written = read;
+    written.subagent_started = true;
+    written.opened_record = .{ .kind = .read, .target = "src/client.rs" };
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try std.json.Stringify.value(written, .{}, &out.writer);
+    const again = try json_decode.parseFromSliceLeaky(ConversationToolResult, arena, out.written(), .{});
+    try std.testing.expectEqualStrings("c", again.call_id);
+    try std.testing.expect(again.opened_record == null and !again.subagent_started);
 }
 
 test "journal cancellation provenance survives reduction and durable checkpoint reload" {

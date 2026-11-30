@@ -10,10 +10,11 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  watch,
   writeFileSync,
 } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { latestTraceReportPath, readTraceReport } from "./trace-report";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { EVAL_ERROR_PREFIX } from "./shell-eval-error";
@@ -25,6 +26,7 @@ import {
   fakeGatewaySerializedToolCall,
   fakeGatewayToolCall,
   fakeShellRun,
+  heldFakeGatewayFinalText,
   startDynamicFakeGateway,
   startFakeGateway,
   terminalFixtureShell,
@@ -61,6 +63,7 @@ const sessions: TmuxSession[] = [];
 afterEach(async () => {
   for (const session of sessions.splice(0)) await session.kill();
   for (const gateway of gateways.splice(0)) gateway.stop();
+  for (const watcher of openOutputWatchers.splice(0)) watcher.close();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
@@ -106,10 +109,66 @@ function shellQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
-function terminalCommand(args: string[]): string {
+function terminalCommand(args: string[], stdinFrom?: string): string {
   const fx = [FX_BIN, ...args].map(shellQuote).join(" ");
-  const script = `${fx}; code=$?; printf '\\n__FX_EXIT_%s__\\n' "$code"; exit "$code"`;
+  const redirect = stdinFrom === undefined ? "" : ` < ${shellQuote(stdinFrom)}`;
+  const script = `${fx}${redirect}; code=$?; printf '\\n__FX_EXIT_%s__\\n' "$code"; exit "$code"`;
   return `/bin/sh -c ${shellQuote(script)}`;
+}
+
+const MCP_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
+const MCP_TOOL = "mcp_fixture_echo";
+const MCP_MODEL = "openai/gpt-5";
+const MCP_TIMEOUT = 60_000;
+
+/** A profile whose MCP fixture asks one form, with `field` as its only question. */
+function writeMcpFormProfile(root: { root: string; home: string }, field: Record<string, unknown>): void {
+  mkdirSync(join(root.home, ".fx"), { recursive: true });
+  writeFileSync(
+    join(root.home, ".fx", "mcp.json"),
+    JSON.stringify({
+      mcp: {
+        fixture: {
+          type: "local",
+          command: [process.execPath, MCP_FIXTURE],
+          enabled: true,
+          environment: {
+            FX_MCP_WIRE_LOG: join(root.root, "mcp-wire.jsonl"),
+            FX_MCP_PID_PATH: join(root.root, "mcp.pid"),
+            FX_MCP_MODE: "mrtr_input_required",
+            FX_MCP_COMPACT_FIELD: JSON.stringify(field),
+          },
+        },
+      },
+    }),
+  );
+}
+
+function directCommand(args: string[]): string {
+  return [FX_BIN, ...args].map(shellQuote).join(" ");
+}
+
+const openOutputWatchers: Array<ReturnType<typeof watch>> = [];
+
+/**
+ * Resolves with the raw pane output once it holds `needle`. The pipe copies the
+ * output to the file asynchronously, so each write to the folder checks the file
+ * again. The test's own timeout ends a wait that never sees `needle`; afterEach
+ * closes any watcher still open.
+ */
+function readOutputUntil(path: string, needle: string): Promise<string> {
+  return new Promise((resolve) => {
+    let watcher: ReturnType<typeof watch> | undefined;
+    const check = (): void => {
+      const text = existsSync(path) ? readFileSync(path, "utf8") : "";
+      if (!text.includes(needle)) return;
+      watcher?.close();
+      resolve(text);
+    };
+    watcher = watch(dirname(path), check);
+    openOutputWatchers.push(watcher);
+    check();
+  });
 }
 
 function fakeGatewayStreamingText(lines: string[], delayMs: number) {
@@ -142,6 +201,57 @@ function fakeGatewayStreamingText(lines: string[], delayMs: number) {
     }),
     { headers: { "content-type": "text/event-stream" } },
   );
+}
+
+/** A profile whose MCP fixture asks for one form field with the given schema. */
+function createMcpFormRoot(field: Record<string, unknown>) {
+  const root = createRoot();
+  mkdirSync(join(root.home, ".fx"), { recursive: true });
+  writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({}));
+  writeFileSync(
+    join(root.home, ".fx", "mcp.json"),
+    JSON.stringify({
+      mcp: {
+        fixture: {
+          type: "local",
+          command: [process.execPath, MCP_FIXTURE],
+          enabled: true,
+          environment: {
+            FX_MCP_WIRE_LOG: join(root.root, "mcp-wire.jsonl"),
+            FX_MCP_PID_PATH: join(root.root, "mcp.pid"),
+            FX_MCP_MODE: "mrtr_input_required",
+            FX_MCP_EXPECT_ELICITATION: "both",
+            FX_MCP_COMPACT_FIELD: JSON.stringify(field),
+          },
+        },
+      },
+    }),
+  );
+  return root;
+}
+
+function mcpFormEnv(home: string, gateway: ReturnType<typeof startFakeGateway>) {
+  return { ...gatewayEnv(home, gateway), FX_MODEL: MCP_MODEL, NO_COLOR: undefined };
+}
+
+/** Real permission prompts: the settings file picks "ask", so the env must not override it. */
+function permissionAskEnv(home: string, gateway: ReturnType<typeof startFakeGateway>) {
+  return { ...gatewayEnv(home, gateway), FX_PERMISSION_MODE: undefined, NO_COLOR: undefined };
+}
+
+function createAskPermissionRoot() {
+  const root = createRoot();
+  mkdirSync(join(root.home, ".fx"), { recursive: true });
+  writeFileSync(
+    join(root.home, ".fx", "settings.json"),
+    JSON.stringify({ permission_mode: "ask", sandbox: "none" }),
+  );
+  return root;
+}
+
+/** Whitespace removed, so a sentence that wrapped at any column still matches. */
+function withoutWhitespace(text: string): string {
+  return text.replace(/\s+/g, "");
 }
 
 describe("fx ask presentation", () => {
@@ -564,6 +674,235 @@ describe("fx ask presentation", () => {
       expect(pane).not.toContain("# Ask presentation");
       expect(pane).not.toContain("**bold**");
       expect(escaped).toContain("\x1b[");
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "ask in a terminal stream error after a partial line keeps the committed text once",
+    async () => {
+      const root = createRoot();
+      const finalText = "A complete replacement response.";
+      const gateway = startFakeGateway([
+        fakeGatewaySse([
+          { type: "text-delta", id: "answer_1", delta: "Streaming **bold" },
+          { type: "finish", finishReason: { unified: "error", raw: "provider_error" } },
+        ]),
+        fakeGatewayFinalText(finalText),
+      ]);
+      gateways.push(gateway);
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--auto", "--no-save", "Fail mid line."]),
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
+        width: 120,
+        height: 40,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+      await session.waitForText(finalText, TIMEOUT);
+      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      const scrollback = await session.captureFullScrollback();
+
+      expect(scrollback.split(finalText).length - 1).toBe(1);
+      expect(scrollback.split("Streaming **bold").length - 1).toBe(1);
+      expect(scrollback).not.toContain("Streaming bold");
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "ask in a terminal Ctrl+C on a partial line commits the held text once and leaves no tail",
+    async () => {
+      const root = createRoot();
+      const held = heldFakeGatewayFinalText();
+      const gateway = startFakeGateway([() => held.response]);
+      gateways.push(gateway);
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--auto", "--no-save", "Cancel mid line."]),
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
+        width: 120,
+        height: 40,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+      held.send("Streaming **bold");
+      await session.waitForText("Streaming bold", TIMEOUT);
+      await session.sendKeys("C-c");
+      await session.waitForText("Streaming **bold", TIMEOUT);
+      const scrollback = await session.captureFullScrollback();
+      held.dispose();
+
+      expect(scrollback.split("Streaming **bold").length - 1).toBe(1);
+      expect(scrollback).not.toContain("Streaming bold");
+    },
+    TIMEOUT * 2,
+  );
+
+  // tmux's "Pane is dead" row is not fx's output. tmux draws it only once
+  // it has the command's exit status, which can come after it marks the
+  // pane dead, and on CI it can still be missing when the capture runs.
+  // So the rows leave it out, with the blank rows after fx's output. Only
+  // the exact row goes, so another row that starts with the same words stays.
+  const tmuxDeadPaneRow = /^Pane is dead \(status \d+, [^)]*\)$/;
+  // tmux's default `remain-on-exit-format`, the same in tmux 3.4, 3.6 and
+  // 3.6a. It draws the rows that `tmuxDeadPaneRow` matches.
+  const tmuxDeadPaneFormat =
+    "Pane is dead (#{?#{!=:#{pane_dead_status},},status #{pane_dead_status},}" +
+    "#{?#{!=:#{pane_dead_signal},},signal #{pane_dead_signal},}, #{t:pane_dead_time})";
+  const rowsOf = (text: string) => {
+    const rows = text
+      .replace(/\b\d+(?:h\d+m\d+s|m\d+s|s)\b/g, "Ns")
+      .replace(/↑\d+(?:\.\d+)?k? ↓\d+(?:\.\d+)?k?/g, "↑N ↓N")
+      .split("\n")
+      .map((row) => row.trimEnd())
+      .filter((row) => !tmuxDeadPaneRow.test(row));
+    while (rows.length > 0 && rows[rows.length - 1] === "") rows.pop();
+    return rows;
+  };
+  // A run is over once the shell prints its exit marker and tmux marks
+  // the pane dead, which it does after it reads the last output. A
+  // session that is gone can show no marker, so the wait fails at once
+  // then, and it gives up well before the test's own timeout, so a
+  // failure shows the pane.
+  const waitForExit = async (target: TmuxSession) => {
+    await target.waitForPane((pane) => {
+      if (pane.includes("__FX_EXIT_0__")) return true;
+      if (!target.isAlive()) throw new Error(`${target.name} ended before it showed its exit marker`);
+      return false;
+    }, 10_000);
+    await target.waitForPane(() => target.paneStatus().dead, 10_000);
+  };
+
+  test("screen rows leave out only tmux's own Pane is dead row", () => {
+    const ownRow = "Pane is dead is a row at column 0 that tmux did not draw.";
+    // The rows tmux 3.4 and 3.6a draw when the pane's command exits.
+    expect(rowsOf(`${ownRow}\n__FX_EXIT_0__\n\nPane is dead (status 0, Wed Nov 25 21:27:52 2026)\n\n`))
+      .toEqual([ownRow, "__FX_EXIT_0__"]);
+    expect(rowsOf(`${ownRow}\n__FX_EXIT_3__\n\nPane is dead (status 3, Thu Nov  5 09:07:02 2026)\n`))
+      .toEqual([ownRow, "__FX_EXIT_3__"]);
+    expect(rowsOf("")).toEqual([]);
+    // A row for a pane that a signal ended stays. Each run in these tests
+    // exits with status 0 after its exit marker, so a signal row means the run
+    // did not end cleanly, and the comparison shows it instead of hiding it.
+    const signalRow = "Pane is dead (signal 15, Wed Nov 25 21:27:52 2026)";
+    expect(rowsOf(`${ownRow}\n\n${signalRow}\n`)).toEqual([ownRow, "", signalRow]);
+  });
+
+  test.skipIf(!tmuxAvailable())(
+    "ask in a terminal keeps its own Pane is dead row and drops tmux's in the screen rows",
+    async () => {
+      const root = createRoot();
+      const reply = "Pane is dead is a row fx wrote.";
+      const gateway = startFakeGateway([fakeGatewayFinalText(`First row.\n\n${reply}\n`)]);
+      gateways.push(gateway);
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--auto", "--no-save", "Write the row."]),
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
+        width: 120,
+        height: 40,
+        remainOnExit: true,
+        stderrPath,
+      });
+      sessions.push(session);
+      await waitForExit(session);
+      const rows = rowsOf(await session.captureFullScrollback());
+
+      // fx indents its reply rows by two columns.
+      expect(rows).toContain(`  ${reply}`);
+      // tmux may not have drawn its row yet, so the format is checked as text.
+      // Its expansion would not help: tmux fills in the status and time at the
+      // same moment it draws the row.
+      expect(session.remainOnExitFormat()).toBe(tmuxDeadPaneFormat);
+      // A row tmux did draw matches the pattern, so it is not left.
+      expect(rows.filter((row) => row.startsWith("Pane is dead ("))).toEqual([]);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "ask in a terminal shows streamed words formatted before their line ends",
+    async () => {
+      const root = createRoot();
+      const prompt = "Stream the formatted reply.";
+      const calibration = "Calibration **bold** line.\n\n";
+      const streamedLine = "Streaming **bold";
+      const streamedRest = " words** and `code` here.\n\n| a | b |";
+      const ending = "\n|---|---|\n| 1 | 2 |\n\nDone.\n";
+      const fullReply = `${calibration}${streamedLine}${streamedRest}${ending}`;
+      const boldSgr = /\x1b\[(?:[0-9;]*;)?1(?:;[0-9;]*)?m/;
+      const sgrBeforeBold = (row: string) =>
+        row.slice(0, row.indexOf("bold")).match(/(?:\x1b\[[0-9;]*m)+$/)?.[0] ?? "";
+      const startAsk = async (
+        gateway: ReturnType<typeof startFakeGateway>,
+        label: string,
+      ) => {
+        const stderrPath = join(root.root, `${label}-stderr.log`);
+        writeFileSync(stderrPath, "");
+        const session = await TmuxSession.create({
+          isolated: true,
+          cmd: terminalCommand(["ask", "--auto", "--no-save", prompt]),
+          cwd: root.workspace,
+          env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
+          width: 120,
+          height: 40,
+          remainOnExit: true,
+          stderrPath,
+        });
+        sessions.push(session);
+        return { session, stderrPath };
+      };
+
+      const held = heldFakeGatewayFinalText();
+      const heldGateway = startFakeGateway([() => held.response]);
+      gateways.push(heldGateway);
+      const { session, stderrPath } = await startAsk(heldGateway, "streamed");
+      held.send(calibration);
+      await session.waitForText("Calibration bold line.", TIMEOUT);
+      held.send(streamedLine);
+      await session.waitForText("Streaming bold", 5_000);
+
+      const escapedMid = await session.captureFullScrollbackEscapes();
+      const plainMid = await session.captureFullScrollback();
+      expect(plainMid).not.toContain("**");
+      const calibrationRow =
+        escapedMid.split("\n").find((row) => row.includes("Calibration")) ?? "";
+      const streamedRow =
+        escapedMid.split("\n").find((row) => row.includes("Streaming")) ?? "";
+      expect(sgrBeforeBold(calibrationRow)).toMatch(boldSgr);
+      expect(sgrBeforeBold(streamedRow)).toBe(sgrBeforeBold(calibrationRow));
+
+      held.send(streamedRest);
+      await session.waitForText("words", TIMEOUT);
+      await session.waitForText("code", TIMEOUT);
+      const plainPartial = await session.captureFullScrollback();
+      expect(plainPartial).not.toContain("**");
+      expect(plainPartial).not.toContain("`");
+      expect(
+        plainPartial.split("\n").some((row) => row.trimStart().startsWith("| a")),
+      ).toBe(false);
+
+      held.send(ending);
+      held.release("");
+      await waitForExit(session);
+      const streamed = await session.captureFullScrollback();
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      const onePieceGateway = startFakeGateway([fakeGatewayFinalText(fullReply)]);
+      gateways.push(onePieceGateway);
+      const onePiece = await startAsk(onePieceGateway, "one-piece");
+      await waitForExit(onePiece.session);
+      expect(rowsOf(streamed)).toEqual(
+        rowsOf(await onePiece.session.captureFullScrollback()),
+      );
     },
     TIMEOUT,
   );
@@ -1127,6 +1466,42 @@ describe("fx ask presentation", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
+    "a shell snapshot fallback in terminal mode is a notice on its own row",
+    async () => {
+      const root = createRoot();
+      // A 9 MB alias exceeds the 8 MiB capture limit, so the snapshot falls back once.
+      writeStartupFiles(
+        root.home,
+        "alias fxbig=\"$(head -c 9000000 /dev/zero | tr '\\0' x)\"\n" +
+          "alias fxsmall='printf FX_FULL_STARTUP_ALIAS'\n",
+      );
+      const gateway = startFakeGateway([
+        userShellRun("first", "fxsmall"),
+        fakeGatewayFinalText("Fallback checked.\n"),
+      ]);
+      gateways.push(gateway);
+
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--yolo", "--no-save", "Check the fallback."]),
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
+        width: 120,
+        height: 40,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+
+      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      const scrollback = await session.captureFullScrollback();
+      const notice = "shell snapshot unavailable (the captured state exceeded 8 MiB)";
+      expect(occurrences(scrollback, notice)).toBe(1);
+      expect(scrollback).toMatch(/^⚠ startup: shell snapshot unavailable /m);
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
     "TTY resize mid-stream preserves prior scrollback without clearing the screen",
     async () => {
       const root = createRoot();
@@ -1179,6 +1554,37 @@ describe("fx ask presentation", () => {
       expect(scrollback).toContain("FINAL_AFTER_RESIZE");
       expect(scrollback).not.toContain("• Thinking");
       expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "a gateway error in terminal mode prints on its own row",
+    async () => {
+      const root = createRoot();
+      const message = "The gateway refused this request for a test reason.";
+      const gateway = startFakeGateway([
+        () => Response.json({ error: { message, type: "invalid_request_error" } }, { status: 400 }),
+      ]);
+      gateways.push(gateway);
+
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--yolo", "--no-save", "Trigger the gateway error."]),
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
+        width: 120,
+        height: 40,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+
+      await session.waitForPane((pane) => /__FX_EXIT_\d+__/.test(pane), TIMEOUT);
+      const scrollback = await session.captureFullScrollback();
+      expect(occurrences(scrollback, message)).toBe(1);
+      expect(scrollback).toMatch(
+        /^fx ask: API request failed · HTTP 400 · invalid_request_error: The gateway refused this request for a test reason\.\s*$/m,
+      );
     },
     TIMEOUT,
   );
@@ -1241,6 +1647,444 @@ describe("fx ask presentation", () => {
       expect(scrollback).not.toContain("• Thinking");
     },
     TIMEOUT,
+  );
+
+  // `fx ask` shows no question, so the prose before one ends its line as it
+  // does before any other tool.
+  const ASK_QUESTION = { questions: [{ question: "Choose next step?", options: [{ label: "Run tests" }, { label: "Stop" }] }] };
+  for (const [placement, settings, call] of [
+    ["direct", {}, { name: "ask_user_question", input: ASK_QUESTION }],
+    ["toolbox", { tool_placement: { ask_user_question: "toolbox" } }, { name: "toolbox", input: { run: "ask_user_question", arguments: ASK_QUESTION } }],
+  ] as const) {
+    test.skipIf(!tmuxAvailable())(
+      `ask in a terminal ends the prose line before a ${placement} question`,
+      async () => {
+        const root = createShortRoot();
+        mkdirSync(join(root.home, ".fx"), { recursive: true });
+        writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify(settings));
+        const gateway = startFakeGateway([
+          fakeGatewaySse([
+            { type: "text-delta", id: "prose_1", delta: "One question first." },
+            { type: "tool-call", toolCallId: "ask_1", toolName: call.name, input: call.input },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]),
+          fakeGatewayFinalText("Done after the question."),
+        ]);
+        gateways.push(gateway);
+
+        const session = await TmuxSession.create({
+          isolated: true,
+          cmd: terminalCommand(["ask", "--no-save", "Ask me, then finish."]),
+          cwd: root.workspace,
+          env: { ...gatewayEnv(root.home, gateway), NO_COLOR: "1" },
+          width: 100,
+          height: 30,
+          remainOnExit: true,
+        });
+        sessions.push(session);
+
+        await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+        const rows = (await session.captureFullScrollback()).split("\n").map((row) => row.trimEnd());
+        const prose = rows.indexOf("  One question first.");
+        expect(prose, rows.join("\n")).toBeGreaterThan(0);
+        expect(rows[prose + 1]).toBe("  Done after the question.");
+      },
+      TIMEOUT,
+    );
+  }
+
+  test.skipIf(!tmuxAvailable())(
+    "a titled MCP choice lists each option with one number and reviews its title",
+    async () => {
+      const root = createRoot();
+      writeMcpFormProfile(root, {
+        type: "string",
+        title: "Team",
+        oneOf: [
+          { const: "design", title: "Design" },
+          { const: "documentation", title: "Documentation" },
+          { const: "operations", title: "Operations" },
+          { const: "acme-playground", title: "Acme Playground" },
+        ],
+      });
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("select_mcp", "toolbox", { open: MCP_TOOL }),
+        fakeGatewayToolCall("call_mcp", "toolbox", { run: MCP_TOOL, arguments: { text: "hello" } }),
+        fakeGatewayFinalText("Team saved.\n"),
+      ], { models: [{ id: MCP_MODEL, type: "language", tags: ["tool-use"] }] });
+      gateways.push(gateway);
+
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--auto", "--no-save", "Choose the team."]),
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), FX_MODEL: MCP_MODEL, NO_COLOR: undefined },
+        width: 100,
+        height: 40,
+        minimumHistoryLines: 200,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+
+      await session.waitForText("Choose a number or enter a value:", 60_000);
+      const menu = await session.captureFullScrollback();
+      expect(menu).toMatch(/^ {2}1\. Design$/m);
+      expect(menu).toMatch(/^ {2}4\. Acme Playground$/m);
+      expect(menu).not.toContain("[4]");
+
+      await session.sendText("4");
+      await session.waitForText("Current values:", TIMEOUT);
+      const review = await session.captureFullScrollback();
+      expect(review).toMatch(/^- Team: Acme Playground$/m);
+      expect(review).not.toContain("acme-playground");
+
+      await session.sendText("1");
+      await session.waitForText("Team saved.", TIMEOUT);
+      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      expect(readFileSync(join(root.root, "mcp-wire.jsonl"), "utf8")).toContain(
+        '"answer":"acme-playground"',
+      );
+    },
+    90_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "a typed label that matches two titled choices asks again, and a number names its choice",
+    async () => {
+      const root = createRoot();
+      writeMcpFormProfile(root, {
+        type: "string",
+        title: "Team",
+        oneOf: [
+          { const: "a", title: "Decline" },
+          { const: "c", title: "Decline" },
+          { const: "d", title: "Decline (c)" },
+        ],
+      });
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("select_mcp", "toolbox", { open: MCP_TOOL }),
+        fakeGatewayToolCall("call_mcp", "toolbox", { run: MCP_TOOL, arguments: { text: "hello" } }),
+        fakeGatewayFinalText("Team saved.\n"),
+      ], { models: [{ id: MCP_MODEL, type: "language", tags: ["tool-use"] }] });
+      gateways.push(gateway);
+      const tracePath = join(root.root, "fx-trace.log");
+
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--auto", "--no-save", "Choose the team."]),
+        cwd: root.workspace,
+        env: {
+          ...gatewayEnv(root.home, gateway),
+          FX_MODEL: MCP_MODEL,
+          NO_COLOR: undefined,
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "mcp",
+        },
+        width: 100,
+        height: 40,
+        minimumHistoryLines: 200,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+
+      await session.waitForText("Choose a number or enter a value:", 60_000);
+      await session.sendText("Decline (c)");
+      await session.waitForText("That matches more than one choice. Type its number.", 15_000);
+      await session.sendText("3");
+      await session.waitForText("Current values:", TIMEOUT);
+      const review = await session.captureFullScrollback();
+      expect(review).toMatch(/^- Team: Decline \(c\)$/m);
+
+      await session.sendText("1");
+      await session.waitForText("Team saved.", TIMEOUT);
+      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      expect(readFileSync(join(root.root, "mcp-wire.jsonl"), "utf8")).toContain('"answer":"d"');
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).toContain("dropped an ambiguous typed choice answer");
+      expect(trace).not.toContain("Decline (c)");
+    },
+    90_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "a typed title shaped like an option index names its own choice",
+    async () => {
+      const root = createRoot();
+      writeMcpFormProfile(root, {
+        type: "string",
+        title: "Team",
+        oneOf: [
+          { const: "a", title: '{"option":1}' },
+          { const: "b", title: "Beta" },
+        ],
+      });
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("select_mcp", "toolbox", { open: MCP_TOOL }),
+        fakeGatewayToolCall("call_mcp", "toolbox", { run: MCP_TOOL, arguments: { text: "hello" } }),
+        fakeGatewayFinalText("Team saved.\n"),
+      ], { models: [{ id: MCP_MODEL, type: "language", tags: ["tool-use"] }] });
+      gateways.push(gateway);
+
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--auto", "--no-save", "Choose the team."]),
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), FX_MODEL: MCP_MODEL, NO_COLOR: undefined },
+        width: 100,
+        height: 40,
+        minimumHistoryLines: 200,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+
+      await session.waitForText("Choose a number or enter a value:", 60_000);
+      await session.sendText('{"option":1}');
+      await session.waitForText("Current values:", TIMEOUT);
+      const review = await session.captureFullScrollback();
+      expect(review).toContain('- Team: {"option":1}');
+      expect(review).not.toContain("- Team: Beta");
+
+      await session.sendText("1");
+      await session.waitForText("Team saved.", TIMEOUT);
+      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      expect(readFileSync(join(root.root, "mcp-wire.jsonl"), "utf8")).toContain('"answer":"a"');
+    },
+    90_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "fx ask in a terminal answers ask_user_question as unavailable and opens no choice prompt",
+    async () => {
+      const root = createRoot();
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("question", "ask_user_question", {
+          questions: [{
+            question: "Pick one",
+            options: [{ label: "Alpha", description: "First" }, { label: "Beta", description: "Second" }],
+          }],
+        }),
+        fakeGatewayFinalText("Question unavailable handled.\n"),
+      ]);
+      gateways.push(gateway);
+
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--auto", "--no-save", "Ask me a question."]),
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
+        width: 100,
+        height: 40,
+        minimumHistoryLines: 200,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+
+      await session.waitForText("Question unavailable handled.", TIMEOUT);
+      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      const screen = await session.captureFullScrollback();
+      expect(screen).not.toContain("Choose a number or enter a value:");
+      expect(screen).not.toContain("Pick one");
+      expect(gateway.requests[1]?.body).toContain("only available in the interactive shell");
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "an MCP form answered mid-turn keeps its lines, and the next tool and the final reply stay visible",
+    async () => {
+      const root = createMcpFormRoot({ type: "string", title: "Release note" });
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("select_mcp", "toolbox", { open: MCP_TOOL }),
+        fakeGatewayToolCall("call_mcp", "toolbox", { run: MCP_TOOL, arguments: { text: "hello" } }),
+        fakeGatewayToolCall("after_form", "shell", {
+          request: { action: "run", profile: "clean", yield_time_ms: 30_000, command: "printf after-form-output" },
+        }),
+        fakeGatewayFinalText("Form and shell complete.\n"),
+      ], { models: [{ id: MCP_MODEL, type: "language", tags: ["tool-use"] }] });
+      gateways.push(gateway);
+
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--auto", "--no-save", "Fill the form, then run a command."]),
+        cwd: root.workspace,
+        env: mcpFormEnv(root.home, gateway),
+        width: 120,
+        height: 40,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+
+      await session.waitForText("Enter a value:", MCP_TIMEOUT);
+      await session.sendText("local-value");
+      await session.waitForText("Current values:", MCP_TIMEOUT);
+      await session.sendText("1");
+      await session.waitForText("Form and shell complete.", MCP_TIMEOUT);
+      await session.waitForText("__FX_EXIT_0__", MCP_TIMEOUT);
+
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback).toContain("Enter a value: local-value");
+      expect(scrollback).toContain("Running printf after-form-output");
+      expect(scrollback).toContain("Form and shell complete.");
+    },
+    MCP_TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "a long MCP form prompt line keeps its full text at 120 columns",
+    async () => {
+      const question =
+        "Describe the release note for the ask presentation fix, keeping every word of this long prompt line " +
+        "visible across the wrapped rows until the tail LONG_PROMPT_TAIL is printed.";
+      const root = createMcpFormRoot({ type: "string", title: question });
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("select_mcp", "toolbox", { open: MCP_TOOL }),
+        fakeGatewayToolCall("call_mcp", "toolbox", { run: MCP_TOOL, arguments: { text: "hello" } }),
+        fakeGatewayFinalText("Long prompt answered.\n"),
+      ], { models: [{ id: MCP_MODEL, type: "language", tags: ["tool-use"] }] });
+      gateways.push(gateway);
+
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--auto", "--no-save", "Answer the long prompt."]),
+        cwd: root.workspace,
+        env: mcpFormEnv(root.home, gateway),
+        width: 120,
+        height: 40,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+
+      await session.waitForText("Enter a value:", MCP_TIMEOUT);
+      await session.sendText("local-value");
+      await session.waitForText("Current values:", MCP_TIMEOUT);
+      await session.sendText("1");
+      await session.waitForText("Long prompt answered.", MCP_TIMEOUT);
+      await session.waitForText("__FX_EXIT_0__", MCP_TIMEOUT);
+
+      const scrollback = await session.captureFullScrollback();
+      expect(withoutWhitespace(scrollback)).toContain(withoutWhitespace(question));
+    },
+    MCP_TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "an approval prompt in terminal mode keeps its lines, and the next tool and the final reply stay visible",
+    async () => {
+      const root = createAskPermissionRoot();
+      writeFileSync(join(root.workspace, "approval-fixture.txt"), "approval fixture contents\n");
+      const marker = join(root.workspace, "approved-marker.txt");
+      const gateway = startFakeGateway([
+        fakeShellRun("approve_shell", `touch ${JSON.stringify(marker)}`, { timeout_ms: 600_000 }),
+        fakeGatewayToolCall("after_approval", "read_file", { path: "approval-fixture.txt" }),
+        fakeGatewayFinalText("Approval flow complete.\n"),
+      ]);
+      gateways.push(gateway);
+
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--no-save", "Touch the marker, then read the fixture."]),
+        cwd: root.workspace,
+        env: permissionAskEnv(root.home, gateway),
+        width: 120,
+        height: 40,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+
+      await session.waitForText("Approve? [y/N]", MCP_TIMEOUT);
+      await session.sendText("y");
+      await session.waitForText("Approval flow complete.", MCP_TIMEOUT);
+      await session.waitForText("__FX_EXIT_0__", MCP_TIMEOUT);
+
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback).toMatch(/^fx wants to run:\s*$/m);
+      expect(scrollback).toContain("Approve? [y/N] y");
+      expect(scrollback).toContain("Reading approval-fixture.txt");
+      expect(scrollback).toContain("Approval flow complete.");
+      expect(existsSync(marker)).toBe(true);
+    },
+    MCP_TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "a blocked tool in terminal mode shows its guidance on its own line",
+    async () => {
+      const root = createAskPermissionRoot();
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("blocked_install", "install_skill", { source: "owner/repo@blocked-skill" }),
+        fakeGatewayFinalText("Blocked action handled.\n"),
+      ]);
+      gateways.push(gateway);
+
+      // With stdin from /dev/null the approval prompt is unavailable, so the call is refused with guidance.
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--no-save", "Install the blocked skill."], "/dev/null"),
+        cwd: root.workspace,
+        env: permissionAskEnv(root.home, gateway),
+        width: 120,
+        height: 40,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+
+      // A refused call ends the run with status 1, so no later reply prints.
+      await session.waitForText("__FX_EXIT_1__", MCP_TIMEOUT);
+
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback).toMatch(
+        /^⚠ permission: fx ask: permission required for tool execution in noninteractive mode\s*$/m,
+      );
+      expect(scrollback).toContain("fx ask: rerun with --auto to review this exact action automatically");
+    },
+    MCP_TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "Ctrl-C while an MCP form is open ends fx and turns autowrap back on",
+    async () => {
+      const root = createMcpFormRoot({ type: "string", title: "Release note" });
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("select_mcp", "toolbox", { open: MCP_TOOL }),
+        fakeGatewayToolCall("call_mcp", "toolbox", { run: MCP_TOOL, arguments: { text: "hello" } }),
+        fakeGatewayFinalText("Form was not answered.\n"),
+      ], { models: [{ id: MCP_MODEL, type: "language", tags: ["tool-use"] }] });
+      gateways.push(gateway);
+
+      // fx is the pane's own process, so the Ctrl-C reaches fx and no wrapper shell.
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: directCommand(["ask", "--auto", "--no-save", "Fill the form, then cancel it."]),
+        cwd: root.workspace,
+        env: mcpFormEnv(root.home, gateway),
+        width: 120,
+        height: 40,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+      const outputPath = join(root.root, "pane-output.bin");
+      session.startPaneOutputCapture(outputPath);
+
+      await session.waitForText("Enter a value:", MCP_TIMEOUT);
+      await session.sendKeys("C-c");
+      await session.waitForText("Pane is dead", MCP_TIMEOUT);
+
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback).toMatch(/^MCP server fixture requests Release note \(required\)\s*$/m);
+      expect(scrollback).toMatch(/^Reason: Choose the next step\s*$/m);
+      expect(scrollback).toMatch(/^Enter a value: \^C\s*$/m);
+      // fx ends by re-raising SIGINT, which a shell reports as exit 130. tmux 3.6 names the
+      // signal "2" in its dead-pane line and tmux 3.6a names it "int".
+      expect(session.paneStatus()).toEqual({ dead: true, status: null });
+      expect(scrollback).toMatch(/Pane is dead \(signal (2|int),/);
+
+      // The restore sequence comes after the last autowrap change, and it turns autowrap on.
+      const output = await readOutputUntil(outputPath, "\x1b[?25h\x1b[?7h");
+      const lastAutowrapOff = output.lastIndexOf("\x1b[?7l");
+      expect(output.lastIndexOf("\x1b[?7h")).toBeGreaterThan(lastAutowrapOff);
+      expect(output.slice(lastAutowrapOff)).toContain("\x1b[?25h\x1b[?7h");
+    },
+    MCP_TIMEOUT,
   );
 });
 
@@ -1456,7 +2300,7 @@ describe("fx ask shell startup files", () => {
       try {
         await session.waitForComposer(TIMEOUT);
         await session.sendText("Check the secret.");
-        await session.waitForText("SECRET_CHECK_DONE", TIMEOUT);
+        await session.waitForReplyAndTurnEnd("SECRET_CHECK_DONE", TIMEOUT);
         await session.sendText("/trace");
         await session.waitForText("Trace saved at", TIMEOUT);
       } finally {

@@ -19,6 +19,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { awaitBoundedPending, DEFAULT_PROXY_FLUSH_TIMEOUT_MS, fxChildEnv, tapTextStream } from "./eval-helpers";
 
 const UPSTREAM = "https://ai-gateway.vercel.sh";
 
@@ -199,9 +200,18 @@ export function parseStreamUsage(stream: string): Usage | null {
   return usage;
 }
 
-export function startProxy(variant: Variant, testKey: string, transform?: Transform) {
+export function startProxy(
+  variant: Variant,
+  testKey: string,
+  transform?: Transform,
+  options?: { upstream?: string; stopTimeoutMs?: number },
+) {
+  const upstreamBase = options?.upstream ?? UPSTREAM;
+  const stopTimeoutMs = options?.stopTimeoutMs ?? DEFAULT_PROXY_FLUSH_TIMEOUT_MS;
   const requests: RecordedRequest[] = [];
   const pending: Promise<void>[] = [];
+  const upstreamAbort = new AbortController();
+  let openStreams = 0;
   // A transform that throws fails its run: the request gets a 501, which fx
   // does not retry, or the stream ends with an error, and runOne marks the run
   // failed with the message.
@@ -262,21 +272,26 @@ export function startProxy(variant: Variant, testKey: string, transform?: Transf
       }
       const headers = new Headers(req.headers);
       for (const name of ["host", "content-length", "accept-encoding"]) headers.delete(name);
-      const response = await fetch(UPSTREAM + url.pathname + url.search, { method: req.method, headers, body: raw });
+      const response = await fetch(upstreamBase + url.pathname + url.search, {
+        method: req.method,
+        headers,
+        body: raw,
+        signal: upstreamAbort.signal,
+      });
       record.status = response.status;
       const outHeaders = new Headers(response.headers);
       for (const name of ["content-encoding", "content-length"]) outHeaders.delete(name);
       if (!response.body) return new Response(null, { status: response.status, headers: outHeaders });
       const stream = transform?.event && record.agent ? response.body.pipeThrough(transformStream(transform, model, transformFailed)) : response.body;
-      const [toClient, toRecord] = stream.tee();
+      openStreams += 1;
+      const { stream: toClient, done } = tapTextStream(stream, (text) => {
+        record.usage = parseStreamUsage(text);
+        record.providerSearch = /"toolName":"(exa_search|perplexity_search|parallel_search|web_search)"/.test(text);
+      });
       pending.push(
-        new Response(toRecord)
-          .text()
-          .then((text) => {
-            record.usage = parseStreamUsage(text);
-            record.providerSearch = /"toolName":"(exa_search|perplexity_search|parallel_search|web_search)"/.test(text);
-          })
-          .catch(() => {}),
+        done.finally(() => {
+          openStreams -= 1;
+        }),
       );
       return new Response(toClient, { status: response.status, headers: outHeaders });
     },
@@ -286,7 +301,12 @@ export function startProxy(variant: Variant, testKey: string, transform?: Transf
     requests,
     transformErrors,
     async stop() {
-      await Promise.allSettled(pending);
+      await awaitBoundedPending(pending, stopTimeoutMs, () => {
+        if (openStreams > 0) {
+          console.error(`tool-schema-ab proxy: ${openStreams} response streams still open after ${stopTimeoutMs} ms`);
+        }
+      });
+      upstreamAbort.abort();
       server.stop(true);
     },
   };
@@ -1282,8 +1302,7 @@ export async function runOne(arm: Arm, model: string, task: Task, trial: number,
   const prompt = task.prompt({ port });
   const timeoutSec = task.timeoutSec ?? 300;
   const started = Date.now();
-  const env: Record<string, string | undefined> = {
-    ...process.env,
+  const env: Record<string, string | undefined> = fxChildEnv({
     HOME: home,
     NO_COLOR: "1",
     FX_SOUND: "0",
@@ -1294,7 +1313,7 @@ export async function runOne(arm: Arm, model: string, task: Task, trial: number,
     FX_MAX_AGENT_STEPS: "30",
     FX_GATEWAY_BASE_URL: proxy.url,
     FX_GATEWAY_CHAT_URL: `${proxy.url}/v4/ai/language-model`,
-  };
+  }, { keepCredentials: true });
   const askArgs = ["ask", "--full-access", "--json", ...(noSave ? ["--no-save"] : []), "--timeout", String(timeoutSec), "--", prompt];
   const child = spawn(arm.bin, askArgs, {
     cwd: repo,
@@ -1312,7 +1331,6 @@ export async function runOne(arm: Arm, model: string, task: Task, trial: number,
   }, (timeoutSec + 60) * 1000);
   const exit: number | null = await new Promise((done) => child.on("close", (code) => done(code)));
   clearTimeout(timer);
-  await Bun.sleep(300);
   await proxy.stop();
 
   let output = "";
