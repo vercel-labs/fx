@@ -183,8 +183,9 @@ function createRuntime(options) {
   const warnStderr = (text) => { if (text) console.warn(text); };
   const markExited = (code) => {
     if (exitCode !== null) return;
-    warnStderr(stderrDecoder.decode());
     exitCode = code;
+    // A host's console.warn may throw here; that must not keep `exited` from settling with `code`.
+    try { warnStderr(stderrDecoder.decode()); } catch {}
     exitedResolve(code);
   };
   const memory = () => instance.exports.memory;
