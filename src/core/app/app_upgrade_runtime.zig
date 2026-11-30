@@ -292,8 +292,8 @@ pub fn Runtime(comptime App: type) type {
         /// Whether `agent` holds the handoff an upgrade asked for
         /// (`requestResumeHandoffForUpgrade`). The test app keeps it as a flag.
         fn holdsUpgradeHandoff(agent: *const AppAgent) bool {
-            if (comptime @hasField(AppAgent, "upgrade_handoff")) return agent.upgrade_handoff;
-            if (comptime @hasField(AppAgent, "session_persistence") and
+            if (comptime agents.hasAgentField(App, "upgrade_handoff")) return agent.upgrade_handoff;
+            if (comptime agents.hasAgentField(App, "session_persistence") and
                 @hasField(@FieldType(AppAgent, "session_persistence"), "resume_handoff_intent"))
             {
                 return agent.session_persistence.resume_handoff_intent == .upgrade_requested;
