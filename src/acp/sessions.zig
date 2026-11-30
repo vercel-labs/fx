@@ -498,8 +498,8 @@ fn startV2Session(
     // request the wait below makes, carry that provider's credential, not
     // the one a saved chat or a switch to another provider left.
     var own_credential = try server.newSessionCredential(state);
-    defer if (own_credential) |*credential| credential.deinit(state.alloc);
-    try server.awaitTokenPassForNewSession(state, if (own_credential) |*credential| credential else null);
+    defer own_credential.deinit(state.alloc);
+    try server.awaitTokenPassForNewSession(state, &own_credential);
     const v2 = session_adapter.Session.create(alloc, v2_store, workspace_root, .acp, .{
         .preferences = .{
             .provider = state.provider,
@@ -538,7 +538,11 @@ fn startV2Session(
         .v2 = v2,
         .model = model_copy,
         .provider = state.provider,
-        .credential = if (own_credential) |*credential| credential else null,
+        .credential = switch (own_credential) {
+            .already_matching => .keep,
+            .prepared => |*credential| .{ .adopt = credential },
+            .unavailable => .clear,
+        },
         .fast_mode = state.fast_mode,
         .ultrafast_mode = state.ultrafast_mode,
         .effort = state.effort,
@@ -959,7 +963,7 @@ fn handleRestoreSession(
         .v2 = v2.?,
         .model = model_copy,
         .provider = effective_provider,
-        .credential = if (staged_credential) |*credential| credential else null,
+        .credential = if (staged_credential) |*credential| .{ .adopt = credential } else .keep,
         .fast_mode = durable.preferences.fast_mode,
         .ultrafast_mode = restoredUltrafastMode(state, durable.preferences.ultrafast_mode),
         .effort = durable.preferences.effort,
@@ -1324,7 +1328,7 @@ const SessionActivation = struct {
     v2: *session_adapter.Session,
     model: []u8,
     provider: model_provider.ProviderId,
-    credential: ?*credentials.Credential = null,
+    credential: CredentialChange = .keep,
     fast_mode: bool,
     ultrafast_mode: bool,
     effort: types.ReasoningEffort,
@@ -1369,12 +1373,29 @@ fn restoredToolIdentities(
     return tool_call_identities.restore(alloc, session);
 }
 
+/// What the server's credential becomes when a session activates, once the
+/// session it replaces is released.
+const CredentialChange = union(enum) {
+    /// The server's credential already serves the session's provider.
+    keep,
+    /// The session's provider's credential, staged before activation.
+    adopt: *credentials.Credential,
+    /// The session's provider has no credential that can be read, so the
+    /// session holds none rather than another provider's.
+    clear,
+};
+
 fn activateSession(state: *server.ServerState, activation: SessionActivation) !void {
     server.stopSubagentsForSwitch(state);
     try server.releaseActiveSession(state);
     const client_system_prompt: []u8 = activation.client_system_prompt orelse &.{};
     if (activation.workspace) |binding| try workspace_binding.commit(state, binding);
-    if (activation.credential) |credential| server.adoptServerCredential(state, credential);
+    switch (activation.credential) {
+        .keep => {},
+        .adopt => |credential| server.adoptServerCredential(state, credential),
+        .clear => server.clearServerCredential(state),
+    }
+    state.credential_provider = activation.provider;
     const start = server.loadStartingMode(state, state.alloc);
     // Nothing after this load can fail before the session takes ownership.
     const tool_identities = try restoredToolIdentities(state.alloc, activation.v2);

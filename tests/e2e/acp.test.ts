@@ -15,9 +15,11 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   truncateSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -2819,6 +2821,231 @@ describe("acp: model-independent", () => {
         });
       } finally {
         releaseCredits();
+        await client?.close();
+        client = undefined;
+        gateway.stop();
+        fixture.close();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP session/new on a configured provider after a chat on another configured provider sends only its own key",
+    async () => {
+      // Both connections' keys have the `.configured` source, so the source
+      // alone cannot tell the server's key from `other`'s.
+      const fixture = createConfiguredProviderFixture(undefined, {
+        "/v1/models": () => Response.json({ object: "list", data: [{ id: "remote-model", object: "model" }] }),
+      });
+      const otherRequests: Array<{ path: string; authorization: string | null }> = [];
+      const other = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          const path = new URL(request.url).pathname;
+          otherRequests.push({ path, authorization: request.headers.get("authorization") });
+          if (path !== "/v1/chat/completions") return new Response("unexpected endpoint", { status: 500 });
+          return configuredCompletion(((await request.json()) as any).model);
+        },
+      });
+      try {
+        const providers = fixture.settings.providers as Record<string, any>;
+        providers.remote.fetch_models = true;
+        providers.other = {
+          protocol: "openai-chat-completions",
+          base_url: `http://127.0.0.1:${other.port}/v1`,
+          auth: { type: "bearer", env: "FX_TEST_OTHER_PROVIDER_TOKEN" },
+          model_metadata: { "other-model": { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true } },
+        };
+        (fixture.settings.models as Record<string, string>).other = "other-model";
+        fixture.settings.provider = "remote";
+        fixture.save();
+        client = await AcpClient.create({
+          cwd: fixture.workspace,
+          env: { ...fixture.env, FX_TEST_OTHER_PROVIDER_TOKEN: "other-provider-secret" },
+        });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        const first = await client.request("session/new", { mcpServers: [] }, 2) as any;
+        const switched = await client.request("session/set_config_option", { sessionId: first.result.sessionId, configId: "provider", value: "other" }, 3) as any;
+        sendPrompt(client, 4, "Chat on other.");
+        const otherTurn = await readResponse(client, 4);
+        const remoteBefore = fixture.requests.length;
+        const second = await client.request("session/new", { mcpServers: [] }, 5) as any;
+        const duringNew = fixture.requests.length;
+        sendPrompt(client, 6, "First prompt on remote.");
+        const remoteTurn = await readResponse(client, 6);
+        const authsOf = (requests: Array<{ authorization: string | null }>) => [...new Set(requests.map((request) => request.authorization))];
+        expect({
+          switchError: switched.error?.message ?? null,
+          otherTurn: otherTurn.result?.stopReason ?? otherTurn.error?.message,
+          secondModel: second.result.configOptions.find((option: any) => option.id === "model").currentValue,
+          newSessionPaths: fixture.requests.slice(remoteBefore, duringNew).map((request) => request.path),
+          remoteTurn: remoteTurn.result?.stopReason ?? remoteTurn.error?.message,
+          firstPromptAuths: authsOf(fixture.requests.slice(duringNew).filter((request) => request.path === "/v1/chat/completions")),
+          // Every request `remote` ever got, its model lists included.
+          remoteAuths: authsOf(fixture.requests),
+          otherAuths: authsOf(otherRequests),
+          stderr: client.stderr,
+        }).toEqual({
+          switchError: null,
+          otherTurn: "end_turn",
+          secondModel: "remote-model",
+          newSessionPaths: ["/v1/models"],
+          remoteTurn: "end_turn",
+          firstPromptAuths: ["Bearer own-provider-token"],
+          remoteAuths: ["Bearer own-provider-token"],
+          otherAuths: ["Bearer other-provider-secret"],
+          stderr: "",
+        });
+      } finally {
+        await client?.close();
+        client = undefined;
+        other.stop(true);
+        fixture.close();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP session/new asks AI Gateway for its public catalog when its key cannot be read after another provider's chat",
+    async () => {
+      const outcomes: Array<Record<string, unknown>> = [];
+      for (const chatOn of ["google", "local"]) {
+        const fixture = createConfiguredProviderFixture();
+        const gemini = Bun.serve({
+          hostname: "127.0.0.1",
+          port: 0,
+          fetch(request) {
+            if (new URL(request.url).pathname !== "/v1beta/models") return new Response("unexpected endpoint", { status: 500 });
+            return Response.json({ models: [{ name: "models/gemini-3.8-flash", displayName: "Gemini 3.8 Flash", supportedGenerationMethods: ["generateContent"], thinking: true }] });
+          },
+        });
+        const gateway = startDynamicFakeGateway(_raw => finalText("ACP_UNREACHABLE_GATEWAY_TURN"), {
+          models: [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: "anthropic/claude-sonnet-4", type: "language", tags: ["tool-use"] },
+          ],
+        });
+        // AI Gateway's credential is an fx login, which the client removes
+        // once the chat on the other provider holds the server's credential.
+        writeSeededFxAuth(fixture.home, "team_123");
+        const signIn = join(fixture.home, ".fx", "auth.json");
+        try {
+          fixture.settings.provider = "gateway";
+          fixture.save();
+          client = await AcpClient.create({
+            cwd: fixture.workspace,
+            env: {
+              ...fixture.env,
+              AI_GATEWAY_API_KEY: undefined,
+              VERCEL_OIDC_TOKEN: undefined,
+              FX_DISABLE_KEYCHAIN: "1",
+              GEMINI_API_KEY: "fake-acp-gemini-secret",
+              FX_TEST_GEMINI_BASE_URL: `http://127.0.0.1:${gemini.port}`,
+              FX_GATEWAY_BASE_URL: gateway.baseUrl,
+              FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            },
+          });
+          await client.request("initialize", { protocolVersion: 1 }, 1);
+          const first = await client.request("session/new", { mcpServers: [] }, 2) as any;
+          const switched = await client.request("session/set_config_option", { sessionId: first.result.sessionId, configId: "provider", value: chatOn }, 3) as any;
+          unlinkSync(signIn);
+          const catalogBefore = gateway.modelRequests.length;
+          const second = await client.request("session/new", { mcpServers: [] }, 4) as any;
+          const catalogAfter = gateway.modelRequests.length;
+          sendPrompt(client, 5, "First prompt without a key.");
+          const prompted = await readResponse(client, 5);
+          const gatewayAuths = [...gateway.modelRequests.map((request) => request.headers.get("authorization")), ...gateway.requests.map((request) => request.headers.get("authorization"))];
+          outcomes.push({
+            chatOn,
+            switchError: switched.error?.message ?? null,
+            newSessionError: second.error?.message ?? null,
+            newSessionCatalogAuths: [...new Set(gateway.modelRequests.slice(catalogBefore, catalogAfter).map((request) => request.headers.get("authorization")))],
+            modelOptions: (second.result?.configOptions?.find((option: any) => option.id === "model")?.options ?? []).map((option: any) => option.value),
+            promptError: prompted.error?.message ?? null,
+            gatewayTurns: gateway.requests.length,
+            otherSecretToGateway: gatewayAuths.some((auth) => auth?.includes("fake-acp-gemini-secret") ?? false),
+            stderr: client.stderr,
+          });
+        } finally {
+          await client?.close();
+          client = undefined;
+          gateway.stop();
+          gemini.stop(true);
+          fixture.close();
+        }
+      }
+      expect(outcomes).toEqual(["google", "local"].map((chatOn) => ({
+        chatOn,
+        switchError: null,
+        newSessionError: null,
+        newSessionCatalogAuths: [null],
+        // The public catalog, with the model the server selected.
+        modelOptions: ["anthropic/claude-sonnet-4", FAKE_GATEWAY_MODEL, "spacexai/grok-4.7"],
+        promptError: "fx needs access to Vercel AI Gateway. Run fx login to sign in, fx login vercel --api-key to use an API key, or set AI_GATEWAY_API_KEY.",
+        gatewayTurns: 0,
+        otherSecretToGateway: false,
+        stderr: "",
+      })));
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP session/new that fails after it staged a credential leaves the active chat's credential in place",
+    async () => {
+      // The active chat is on AI Gateway with an fx login, which the client
+      // then removes: only the credential the chat holds can serve its next
+      // prompt. The server's own provider is `remote`, so `session/new`
+      // stages `remote`'s key, and then fails to create the session.
+      const fixture = createConfiguredProviderFixture();
+      const gateway = startDynamicFakeGateway(_raw => finalText("ACP_ACTIVE_GATEWAY_CHAT_OK"));
+      writeSeededFxAuth(fixture.home, "team_123");
+      const signIn = join(fixture.home, ".fx", "auth.json");
+      const sessions = join(fixture.home, ".fx", "sessions");
+      try {
+        fixture.settings.provider = "remote";
+        fixture.save();
+        client = await AcpClient.create({
+          cwd: fixture.workspace,
+          env: { ...fixture.env, AI_GATEWAY_API_KEY: undefined, VERCEL_OIDC_TOKEN: undefined, FX_DISABLE_KEYCHAIN: "1", FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl },
+        });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        const first = await client.request("session/new", { mcpServers: [] }, 2) as any;
+        const switched = await client.request("session/set_config_option", { sessionId: first.result.sessionId, configId: "provider", value: "gateway" }, 3) as any;
+        sendPrompt(client, 4, "Chat on AI Gateway.");
+        const before = await readResponse(client, 4);
+        unlinkSync(signIn);
+        // A file where the session folder should be makes the store refuse
+        // a new session.
+        renameSync(sessions, `${sessions}.aside`);
+        writeFileSync(sessions, "not a folder");
+        const remoteBefore = fixture.requests.length;
+        const failed = await client.request("session/new", { mcpServers: [] }, 5) as any;
+        rmSync(sessions);
+        renameSync(`${sessions}.aside`, sessions);
+        sendPrompt(client, 6, "Chat on AI Gateway again.");
+        const after = await readResponse(client, 6);
+        expect({
+          switchError: switched.error?.message ?? null,
+          before: before.result?.stopReason ?? before.error?.message,
+          failed: failed.error?.message ?? null,
+          after: after.result?.stopReason ?? after.error?.message,
+          gatewayAuths: [...new Set(gateway.requests.map((request) => request.headers.get("authorization")))],
+          remoteRequestsAfterSwitch: fixture.requests.slice(remoteBefore).length,
+          stderr: client.stderr,
+        }).toEqual({
+          switchError: null,
+          before: "end_turn",
+          failed: "Failed to create session",
+          after: "end_turn",
+          gatewayAuths: [`Bearer ${SEEDED_GATEWAY_TOKEN}`],
+          remoteRequestsAfterSwitch: 0,
+          stderr: "",
+        });
+      } finally {
         await client?.close();
         client = undefined;
         gateway.stop();
