@@ -161,6 +161,7 @@ async function readLoginAddress(
       : chunk === timedOut
         ? `it was still running after ${timeoutMs} ms, so it was stopped`
         : `it closed its stdout but was still running ${exitGraceMs} ms later, so it was stopped`;
+    stdout += utf8.end();
     throw new Error([
       `fx mcp login printed no sign-in address, after ${Math.round(performance.now() - started)} ms: ${how}`,
       `stdout: ${JSON.stringify(stdout)}`,
