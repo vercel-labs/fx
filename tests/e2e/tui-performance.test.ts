@@ -39,14 +39,14 @@ const ACTIVE_TURN_DESCRIPTOR_BUDGET = 7;
 const TIMEOUT = 60_000;
 
 const LOCAL_MENU_ACTIONS = [
-  { name: "helpOpen", command: "/help", marker: "Commands " },
+  { name: "helpOpen", command: "/help", marker: "[All]  General" },
   { name: "settingsOpen", command: "/settings", marker: "Settings" },
   { name: "modelOpen", command: "/model", marker: "Models " },
   { name: "resumeOpen", command: "/resume", marker: "Sessions " },
-  { name: "mcpOpen", command: "/mcp", marker: "MCP servers" },
+  { name: "mcpOpen", command: "/mcp", marker: "MCP servers  none yet" },
   { name: "usageOpen", command: "/usage", marker: "Usage: API key" },
   { name: "statuslineOpen", command: "/statusline", marker: "Status line" },
-  { name: "workspaceOpen", command: "/workspace", marker: "enter use" },
+  { name: "workspaceOpen", command: "/workspace", marker: "Additional directories" },
 ] as const;
 
 const MEASURED_ACTION_NAMES = [
@@ -183,6 +183,8 @@ async function measureAction(
   const fromIndex = readCompleteTape(tapePath).length;
   action();
   await waitReady();
+  // fx writes each tape frame after handing the bytes to the terminal, and the
+  // default tape has no per-frame ready signal; bound the re-read to 100 ms.
   const deadline = Date.now() + 100;
   let lastError: unknown;
   while (true) {
