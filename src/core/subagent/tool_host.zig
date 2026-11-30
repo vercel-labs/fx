@@ -1785,7 +1785,18 @@ pub const Runtime = struct {
         }
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
         defer scratch.deinit();
-        const name = self.childName(scratch.allocator(), end.child_id) catch end.child_id;
+        const name = self.childName(scratch.allocator(), end.child_id) catch |err| {
+            debug_trace.logf("mailbox", "leftovers dropped child={s} count={d} err={s}", .{ end.child_id, end.leftovers.len, @errorName(err) });
+            for (end.leftovers, 0..) |work, index| {
+                const queued = for (self.pending.items) |item| {
+                    if (std.mem.eql(u8, item.work.id, work.id)) break true;
+                } else false;
+                if (queued) continue;
+                debug_trace.eventf("mailbox", "dropped", .{}, "child={s} work_id={s} reason={s}", .{ end.child_id, work.id, @errorName(err) });
+                drops.note(index);
+            }
+            return;
+        };
         var at: usize = self.pending.items.len;
         for (self.pending.items, 0..) |item, index| if (std.mem.eql(u8, item.child_id, end.child_id)) {
             at = index;
@@ -2143,7 +2154,10 @@ pub const Runtime = struct {
             }) catch "")
         else
             self.reportOutput(a, reported) catch (if (end.start_failure != null) start_failed_report_fallback else "");
-        const agent = self.childName(a, end.child_id) catch end.child_id;
+        const agent = self.childName(a, end.child_id) catch |err| blk: {
+            debug_trace.logf("mailbox", "child name unavailable child={s} err={s}", .{ end.child_id, @errorName(err) });
+            break :blk end.child_id;
+        };
         const idle = !notice and facts.idle();
         sink.post(self, .{ .report = .{
             .agent = agent,
@@ -3651,7 +3665,10 @@ pub const Runtime = struct {
         const sink = self.report_sink orelse return self.refuse(alloc, .{ .no_parent = .unreachable_now });
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
-        const agent = if (from_root) "" else self.childName(arena.allocator(), options.caller_id) catch options.caller_id;
+        const agent = if (from_root) "" else self.childName(arena.allocator(), options.caller_id) catch |err| blk: {
+            debug_trace.logf("mailbox", "child name unavailable child={s} err={s}", .{ options.caller_id, @errorName(err) });
+            break :blk options.caller_id;
+        };
         // What the user typed in the turn that sends it, from that turn's
         // own worker, so the parent sees the user's own words.
         const typed: []const []const u8 = if (options.caller_worker) |worker|
@@ -14676,4 +14693,395 @@ test "FXC-1882: modelOverrideFailureMessage returns OutOfMemory instead of Write
     }
     try std.testing.expect(saw_ambiguous_oom);
     try std.testing.expect(saw_unknown_oom);
+}
+
+const SingleShotFailAllocator = struct {
+    backing: Allocator,
+    fail_from: ?usize = null,
+    fail_count: usize = 0,
+    calls: usize = 0,
+
+    fn allocator(self: *SingleShotFailAllocator) Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    fn armRange(self: *SingleShotFailAllocator, from: usize, count: usize) void {
+        self.calls = 0;
+        self.fail_from = from;
+        self.fail_count = count;
+    }
+
+    fn disarm(self: *SingleShotFailAllocator) void {
+        self.fail_from = null;
+        self.fail_count = 0;
+    }
+
+    fn shouldFail(self: *SingleShotFailAllocator) bool {
+        const index = self.calls;
+        self.calls += 1;
+        const from = self.fail_from orelse return false;
+        return index >= from and index < from + self.fail_count;
+    }
+
+    const vtable: Allocator.VTable = .{
+        .alloc = allocFn,
+        .resize = resizeFn,
+        .remap = remapFn,
+        .free = freeFn,
+    };
+
+    fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *SingleShotFailAllocator = @ptrCast(@alignCast(ctx));
+        if (self.shouldFail()) return null;
+        return self.backing.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *SingleShotFailAllocator = @ptrCast(@alignCast(ctx));
+        return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *SingleShotFailAllocator = @ptrCast(@alignCast(ctx));
+        return self.backing.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *SingleShotFailAllocator = @ptrCast(@alignCast(ctx));
+        self.backing.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+test "FXC-2139 T1: queueLeftoversLocked drops leftovers with OOM and trace instead of falling back to child_id" {
+    const alloc = testing_allocator.no_resize;
+    var shot = SingleShotFailAllocator{ .backing = alloc };
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ parent.home, "trace-t1.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(shot.allocator(), &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "seed" } }, "call-1", null);
+    try waitUntilQuiet(runtime);
+    const child_id = try reviewerId(runtime, arena);
+    try std.testing.expect(!std.mem.eql(u8, child_id, "reviewer"));
+
+    const leftover = child_state.ActiveWork{
+        .id = try arena.dupe(u8, "work-leftover"),
+        .message = try arena.dupe(u8, "follow up"),
+        .created_at_ms = 2,
+    };
+    const leftovers = [_]child_state.ActiveWork{leftover};
+
+    var drops: Runtime.LeftoverDrops = .{};
+    // Fail only the childName arena chunk allocation so insertPendingLocked would
+    // still succeed on main if queueLeftoversLocked fell back to child_id.
+    shot.armRange(0, 1);
+    {
+        runtime.admission_mutex.lockUncancelable(io_mod.getIo());
+        defer runtime.admission_mutex.unlock(io_mod.getIo());
+        runtime.queueLeftoversLocked(.{
+            .child_id = child_id,
+            .work_id = "call-1",
+            .outcome = .completed,
+            .report_owed = false,
+            .leftovers = &leftovers,
+        }, &drops);
+    }
+    shot.disarm();
+
+    try std.testing.expect(drops.has(0));
+    {
+        runtime.admission_mutex.lockUncancelable(io_mod.getIo());
+        defer runtime.admission_mutex.unlock(io_mod.getIo());
+        try std.testing.expectEqual(@as(usize, 0), runtime.pending.items.len);
+    }
+    try std.testing.expect(runtime.reportDroppedLeftovers(.{
+        .child_id = child_id,
+        .work_id = "call-1",
+        .outcome = .completed,
+        .report_owed = false,
+        .leftovers = &leftovers,
+    }, drops));
+    try std.testing.expect(std.mem.find(u8, fixture.reports.items[fixture.reports.items.len - 1], "fx ran out of memory") != null);
+
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{ .mode = .read_only });
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "leftovers dropped child=") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "err=OutOfMemory") != null);
+}
+
+test "FXC-2139 T2: postReportWith falls back to child_id on childName OOM and logs debug_trace" {
+    const alloc = testing_allocator.no_resize;
+    var shot = SingleShotFailAllocator{ .backing = alloc };
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ parent.home, "trace-t2.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(shot.allocator(), &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "seed" } }, "call-1", null);
+    try waitUntilQuiet(runtime);
+    const child_id = try reviewerId(runtime, arena);
+
+    // A drop notice skips idleFactsAfterEnd; fail both the notice print and
+    // childName's arena chunk so childName hits OutOfMemory while MailboxFixture
+    // still receives the report with agent == child_id.
+    shot.armRange(0, 2);
+    const posted = runtime.deliverEnd(.{
+        .child_id = child_id,
+        .work_id = "",
+        .outcome = .cancelled,
+        .report_owed = false,
+        .dropped_by_user = 1,
+    });
+    shot.disarm();
+
+    try std.testing.expect(posted);
+    try std.testing.expect(std.mem.startsWith(u8, fixture.reports.items[fixture.reports.items.len - 1], child_id));
+
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{ .mode = .read_only });
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "child name unavailable child=") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "err=OutOfMemory") != null);
+}
+
+test "FXC-2139 T3: messageParent falls back to caller_id on childName OOM and logs debug_trace" {
+    const alloc = testing_allocator.no_resize;
+    var shot = SingleShotFailAllocator{ .backing = alloc };
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ parent.home, "trace-t3.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+
+    const Capture = struct {
+        agent: ?[]u8 = null,
+        child_id: ?[]u8 = null,
+
+        fn post(raw: ?*anyopaque, _: *Runtime, delivery: Delivery) PostReportError!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            switch (delivery) {
+                .message => |msg| {
+                    if (self.agent) |old| std.testing.allocator.free(old);
+                    if (self.child_id) |old| std.testing.allocator.free(old);
+                    self.agent = try std.testing.allocator.dupe(u8, msg.agent);
+                    self.child_id = try std.testing.allocator.dupe(u8, msg.child_id);
+                },
+                .report => {},
+            }
+        }
+
+        fn deinit(self: *@This()) void {
+            if (self.agent) |v| std.testing.allocator.free(v);
+            if (self.child_id) |v| std.testing.allocator.free(v);
+        }
+    };
+
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "seed" } }, "call-1", null);
+    try waitUntilQuiet(runtime);
+    const child_id = try reviewerId(runtime, arena);
+
+    var capture: Capture = .{};
+    defer capture.deinit();
+    runtime.report_sink = .{ .context = &capture, .post_fn = Capture.post };
+
+    var req = try model_contract.validateRequest(alloc, .{ .message = .{ .agent = "parent", .message = "hello parent" } });
+    defer req.deinit(alloc);
+
+    // Sweep fail index until childName's arena chunk fails inside executeManaged
+    // -> messageParent while encodeManaged still succeeds.
+    var hit_fallback = false;
+    var fail_idx: usize = 0;
+    while (fail_idx < 12) : (fail_idx += 1) {
+        capture.deinit();
+        capture = .{};
+        shot.armRange(fail_idx, 1);
+        const maybe_res = runtime.executeManaged(shot.allocator(), &req, .{
+            .caller_id = child_id,
+            .invocation_id = "child-call-1",
+            .defaults = .{ .provider = .gateway, .model = "test", .effort = .auto, .conversation_language = session.ConversationLanguage.literal("en") },
+            .max_result_bytes = 4096,
+            .timestamp_ms = 2,
+        });
+        shot.disarm();
+        const res = maybe_res catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        defer shot.allocator().free(res.body);
+        try std.testing.expect(std.mem.find(u8, res.body, "\"ok\":true") != null);
+        if (std.mem.eql(u8, capture.agent.?, child_id)) {
+            hit_fallback = true;
+            try std.testing.expectEqualStrings(child_id, capture.child_id.?);
+            break;
+        }
+    }
+    try std.testing.expect(hit_fallback);
+
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{ .mode = .read_only });
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "child name unavailable child=") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "err=OutOfMemory") != null);
+}
+
+test "FXC-2139 T4: Store.load OOM callers keep safe fallbacks and emit trace diagnostics" {
+    const alloc = testing_allocator.no_resize;
+    var shot = SingleShotFailAllocator{ .backing = alloc };
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. onlyApprovalWaits (:1428) + idleFactsAfterEnd (:2198)
+    {
+        var parent: child_state.TestParent = undefined;
+        try parent.init(alloc);
+        defer parent.deinit();
+
+        const trace_path = try std.Io.Dir.path.join(alloc, &.{ parent.home, "trace-t4a.log" });
+        defer alloc.free(trace_path);
+        debug_trace.resetForTest();
+        defer debug_trace.resetForTest();
+        try debug_trace.configureForTest(alloc, trace_path);
+
+        var fixture = MailboxFixture{};
+        defer fixture.deinit();
+        const runtime = try mailboxRuntime(shot.allocator(), &fixture, &parent);
+        defer runtime.deinit();
+
+        _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "seed" } }, "call-1", null);
+        try waitUntilQuiet(runtime);
+        const child_id = try reviewerId(runtime, arena);
+
+        {
+            runtime.admission_mutex.lockUncancelable(io_mod.getIo());
+            defer runtime.admission_mutex.unlock(io_mod.getIo());
+            const busy_copy = try alloc.dupe(u8, child_id);
+            try runtime.busy.append(alloc, busy_copy);
+        }
+        defer {
+            runtime.admission_mutex.lockUncancelable(io_mod.getIo());
+            defer runtime.admission_mutex.unlock(io_mod.getIo());
+            while (runtime.busy.items.len > 0) alloc.free(runtime.busy.pop().?);
+        }
+
+        shot.armRange(0, 1);
+        try std.testing.expect(!runtime.onlyApprovalWaits());
+        shot.disarm();
+
+        var idle_arena_state = std.heap.ArenaAllocator.init(shot.allocator());
+        defer idle_arena_state.deinit();
+        shot.armRange(0, 1);
+        const facts = runtime.idleFactsAfterEnd(idle_arena_state.allocator(), .{
+            .child_id = child_id,
+            .work_id = "call-1",
+            .outcome = .completed,
+            .report_owed = false,
+        });
+        shot.disarm();
+        try std.testing.expect(!facts.open);
+
+        var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{ .mode = .read_only });
+        defer trace_file.close(io_mod.getIo());
+        const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
+        defer alloc.free(trace);
+        try std.testing.expect(std.mem.find(u8, trace, "approval wait check failed err=OutOfMemory") != null);
+        try std.testing.expect(std.mem.find(u8, trace, "event=idle_unknown child=") != null);
+    }
+
+    // 2. continueYieldedWorks (:1964) and continueOneYieldedChildLocked (:2016)
+    {
+        var parent: child_state.TestParent = undefined;
+        try parent.init(alloc);
+        defer parent.deinit();
+        _ = try yieldedReviewer(alloc, arena, &parent);
+
+        const trace_path = try std.Io.Dir.path.join(alloc, &.{ parent.home, "trace-t4b.log" });
+        defer alloc.free(trace_path);
+        debug_trace.resetForTest();
+        defer debug_trace.resetForTest();
+        try debug_trace.configureForTest(alloc, trace_path);
+
+        var children2 = child_state.V2Children.init(shot.allocator(), parent.parent, parent.home);
+        defer children2.deinit();
+        var fixture2 = MailboxFixture{ .hold = true };
+        defer fixture2.deinit();
+        const runtime2 = try Runtime.create(shot.allocator(), &children2, .{ .resolve_fn = MailboxFixture.resolve }, .{ .context = &fixture2, .run_fn = MailboxFixture.run, .restarting_fn = MailboxFixture.restarting });
+        defer runtime2.deinit();
+
+        // Fail initial load (:1964).
+        shot.armRange(0, 1);
+        runtime2.continueYieldedWorks();
+        shot.disarm();
+
+        // Fail inner load (:2016): sweep fail index past the outer arena's load.
+        var fail_idx: usize = 1;
+        while (fail_idx < 16) : (fail_idx += 1) {
+            shot.armRange(fail_idx, 1);
+            runtime2.continueYieldedWorks();
+            shot.disarm();
+            var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{ .mode = .read_only });
+            defer trace_file.close(io_mod.getIo());
+            const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
+            defer alloc.free(trace);
+            if (std.mem.find(u8, trace, "reason=state_load err=OutOfMemory") != null and
+                std.mem.find(u8, trace, "child=") != null)
+            {
+                break;
+            }
+        }
+
+        var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{ .mode = .read_only });
+        defer trace_file.close(io_mod.getIo());
+        const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
+        defer alloc.free(trace);
+        try std.testing.expect(std.mem.find(u8, trace, "event=continue_yielded_skipped reason=state_load err=OutOfMemory") != null);
+        try std.testing.expect(std.mem.find(u8, trace, "reason=state_load err=OutOfMemory") != null);
+        try std.testing.expect(std.mem.find(u8, trace, "child=") != null);
+    }
 }
