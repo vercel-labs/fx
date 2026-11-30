@@ -92,6 +92,10 @@ scenario("a monitor's output wakes an idle agent, at most once every ten seconds
   const shell = await profile.launch({ env: TRACED });
   await shell.session.sendText("Watch the poller.");
   await shell.session.waitForText("WATCHING_STARTED", 30_000);
+  // The footer counts the running monitor, and its start row reads as a
+  // monitor's, not a shell run's.
+  const started = await shell.session.waitForText(/\b1 monitor\b/, 10_000);
+  expect(started).toContain("Started monitor");
   // No one typed again: the first line starts a turn by itself.
   const firstAt = Date.now();
   await shell.session.waitForText("SAW_FIRST_EVENT", 30_000);
@@ -120,11 +124,32 @@ scenario("a monitor's output wakes an idle agent, at most once every ten seconds
   const seen = monitorTrace(profile, "event=event").length;
   await shell.session.sendText("Stop the poller.");
   await shell.session.waitForText("POLLER_STOPPED", 30_000);
+  await shell.session.waitForPane((pane) => !/\b1 monitor\b/.test(pane), 10_000);
   expect(processAlive(pid)).toBe(false);
   // Stopping it sent no end event of its own.
   expect(monitorTrace(profile, "event=event")).toHaveLength(seen);
   expect(monitorTrace(profile, "event=stop id=shell-1 reason=agent_stop")).toHaveLength(1);
   expect(shell.stderrText()).toBe("");
+});
+
+scenario("a command that ends at once starts no monitor, and the agent hears why", async (profile) => {
+  profile.script("Watch the bad command.", [
+    () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: "echo 'fatal: not a git repository' >&2; exit 128", label: "bad" }),
+    () => fakeGatewayFinalText("BAD_ANSWERED"),
+  ]);
+  const shell = await profile.launch({ env: TRACED });
+  await shell.session.sendText("Watch the bad command.");
+  await shell.session.waitForText("BAD_ANSWERED", 30_000);
+  // The start's own result says no monitor runs, how the command ended, and
+  // what it printed, so the agent need not wait for an event to learn it.
+  const result = profile.gateway.requests.at(-1)!.body;
+  expect(result).toContain("monitor not started");
+  expect(result).toContain("exited with code 128");
+  expect(result).toContain("fatal: not a git repository");
+  expect(monitorTrace(profile, "event=not_started")).toHaveLength(1);
+  expect(monitorTrace(profile, "event=start ")).toHaveLength(0);
+  expect(monitorRequests(profile)).toHaveLength(0);
+  expect(await shell.session.capturePane()).not.toMatch(/\b1 monitor\b/);
 });
 
 scenario("a quiet monitor costs no model request, and a command that ends sends one last event", async (profile) => {

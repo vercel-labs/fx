@@ -6,7 +6,6 @@
 //! of one counter, no model call.
 
 const std = @import("std");
-const command_contract = @import("../execution/command_contract.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
@@ -50,6 +49,14 @@ pub fn Runtime(comptime App: type) type {
         /// Saves the record when the monitors changed, and posts the restart
         /// note and the events that are due. Runs on the main loop each pass.
         pub fn tick(app: *App) void {
+            tickMonitors(app);
+            // A monitor that started or ended changes the footer's count.
+            if (app.main_agent.monitors.takeCountChange()) {
+                if (comptime @hasField(App, "shell")) app.shell.render_requests.request(.footer);
+            }
+        }
+
+        fn tickMonitors(app: *App) void {
             const agent = &app.main_agent;
             const registry = &agent.monitors;
             const now_ms = io_mod.milliTimestamp();
@@ -357,30 +364,13 @@ pub fn Runtime(comptime App: type) type {
             const composed = try event.compose(app.alloc, snapshot.output_delta);
             if (snapshot.state == .running) return .{ .body = composed.text, .more_lines = composed.more_lines };
             defer composed.deinit(app.alloc);
-            const ending = try event.endedText(app.alloc, endedOf(snapshot.state));
+            const ending = try event.endedText(app.alloc, monitor.endedOf(snapshot.state));
             defer app.alloc.free(ending);
             const body = if (composed.text.len == 0)
                 try app.alloc.dupe(u8, ending)
             else
                 try app.alloc.print("{s}\n{s}", .{ composed.text, ending });
             return .{ .body = body, .more_lines = composed.more_lines };
-        }
-
-        fn endedOf(state: managed_execution.SnapshotState) event.Ended {
-            return switch (state) {
-                .running => .unknown,
-                .completed => |status| fromStatus(status),
-                .stopped => |status| if (status) |known| fromStatus(known) else .unknown,
-                .lost => .unknown,
-            };
-        }
-
-        fn fromStatus(status: command_contract.CommandStatus) event.Ended {
-            return switch (status) {
-                .exit_code => |code| .{ .exit_code = code },
-                .signal => |number| .{ .signal = number },
-                .finished, .indeterminate => .unknown,
-            };
         }
     };
 }

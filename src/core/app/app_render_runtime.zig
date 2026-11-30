@@ -993,6 +993,9 @@ pub fn Runtime(comptime App: type) type {
                     items.session_title = app_session_runtime.Runtime(App).cachedSessionTitle(agent);
                 }
             }
+            if (comptime @hasField(App, "monitor_enabled") and agents.hasAgentField(App, "monitors")) {
+                if (app.monitor_enabled) items.monitor_count = agent.monitors.count();
+            }
             return items;
         }
 

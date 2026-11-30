@@ -8,6 +8,8 @@
 const std = @import("std");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const command_contract = @import("../execution/command_contract.zig");
+const managed_execution = @import("../execution/managed_execution.zig");
 
 const event_mod = @import("event.zig");
 
@@ -102,6 +104,8 @@ pub const Registry = struct {
     restart_note: ?[]u8 = null,
     last_note_ms: i64 = 0,
     last_save_ms: i64 = 0,
+    /// How many monitors the footer last showed (`takeCountChange`).
+    shown_count: usize = 0,
     /// The session whose monitors these are, so a switch to another session
     /// (`/new`, `/resume`) is noticed (`followSession`). Owned.
     session: ?[]u8 = null,
@@ -190,6 +194,17 @@ pub const Registry = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         return self.items.items.len;
+    }
+
+    /// Whether the number of monitors changed since the last call, so the
+    /// footer that shows it is drawn again.
+    pub fn takeCountChange(self: *Registry) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.items.items.len == self.shown_count) return false;
+        self.shown_count = self.items.items.len;
+        return true;
     }
 
     /// Copies every monitor's loop facts. Caller frees each with `deinit`
@@ -507,6 +522,24 @@ pub const Registry = struct {
     }
 };
 
+/// How a command in `state` ended, for its last event.
+pub fn endedOf(state: managed_execution.SnapshotState) event_mod.Ended {
+    return switch (state) {
+        .running => .unknown,
+        .completed => |status| endedFromStatus(status),
+        .stopped => |status| if (status) |known| endedFromStatus(known) else .unknown,
+        .lost => .unknown,
+    };
+}
+
+fn endedFromStatus(status: command_contract.CommandStatus) event_mod.Ended {
+    return switch (status) {
+        .exit_code => |code| .{ .exit_code = code },
+        .signal => |number| .{ .signal = number },
+        .finished, .indeterminate => .unknown,
+    };
+}
+
 /// Frees the strings of entries `takeChange` copied, not the slice.
 pub fn freeEntries(alloc: Allocator, entries: []const saved.Entry) void {
     for (entries) |entry| {
@@ -537,6 +570,21 @@ pub const Batch = struct {
 pub fn freeBatch(alloc: Allocator, batch: Batch) void {
     for (batch.events) |entry| alloc.free(entry.text);
     alloc.free(batch.events);
+}
+
+test "the footer is drawn again only when the number of monitors changes" {
+    var registry: Registry = .{ .alloc = std.testing.allocator };
+    defer registry.deinit();
+    try std.testing.expect(!registry.takeCountChange());
+    try registry.add("shell-1", "ci", "true");
+    try std.testing.expect(registry.takeCountChange());
+    try std.testing.expect(!registry.takeCountChange());
+    try registry.add("shell-2", "log", "true");
+    _ = registry.remove("shell-1");
+    // One added and one removed: the same count, nothing to draw.
+    try std.testing.expect(!registry.takeCountChange());
+    _ = registry.remove("shell-2");
+    try std.testing.expect(registry.takeCountChange());
 }
 
 test "a registry adds, finds, marks, and removes a monitor" {
