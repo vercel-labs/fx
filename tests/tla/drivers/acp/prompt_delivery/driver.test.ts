@@ -1,23 +1,23 @@
 // Checks that prompt_delivery/driver.ts refuses an --only that selects no plan,
 // or that is not a valid pattern, and writes no report when it does. The stub
-// binary only has to exist: the driver refuses the value before it starts fx.
+// binary logs its starts: the driver refuses the value before it starts fx.
 //
 //   bun test ./tests/tla/drivers/acp/prompt_delivery/driver.test.ts
 
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { loggingStub } from "../../lib/refusal";
 import { ONLY_REFUSALS, acpReports, runRefusal } from "../refusal";
 
 const driver = join(import.meta.dir, "driver.ts");
 
 function scratch() {
   const root = mkdtempSync(join(tmpdir(), "fx-prompt-delivery-driver-"));
-  const stub = join(root, "fx");
-  writeFileSync(stub, "stub\n");
+  const { bin, started } = loggingStub(root);
   const out = join(root, "out");
-  return { root, out, env: { FX_BIN: stub, FX_TLA_OUT: out }, log: join(root, "driver.log") };
+  return { root, out, started, env: { FX_BIN: bin, FX_TLA_OUT: out }, log: join(root, "driver.log") };
 }
 
 test("driver.ts --only with no plan that matches fails and writes no report", async () => {
@@ -28,6 +28,7 @@ test("driver.ts --only with no plan that matches fails and writes no report", as
     expect(run.exit).not.toBe(0);
     expect(run.output).toContain("matches no plan");
     expect(acpReports(s.out)).toEqual([]);
+    expect(existsSync(s.started)).toBe(false);
   } finally {
     rmSync(s.root, { recursive: true, force: true });
   }
@@ -53,6 +54,7 @@ for (const [name, args, message] of ONLY_REFUSALS) {
       expect(run.exit).not.toBe(0);
       expect(run.output).toContain(message);
       expect(acpReports(s.out)).toEqual([]);
+      expect(existsSync(s.started)).toBe(false);
     } finally {
       rmSync(s.root, { recursive: true, force: true });
     }
