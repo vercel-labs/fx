@@ -6,6 +6,12 @@
     "invariant": "NoUseOfStoppedHost"
   },
   {
+    "description": "Removing the last server closes the reused host's servers before Swap(None) even while a lease is held (loadHost empty reload)",
+    "old": "    /\\ owesStop' = IF cur = None THEN owesStop ELSE [owesStop EXCEPT ![cur] = (leases[cur] = 0)]",
+    "new": "    /\\ owesStop' = IF cur = None THEN owesStop ELSE [owesStop EXCEPT ![cur] = (n = None \\/ leases[cur] = 0)]",
+    "invariant": "NoUseOfStoppedHost"
+  },
+  {
     "description": "The swap waits for the old host's leases to end",
     "old": "    /\\ swaps < MaxSwaps  \\* the bound\n",
     "new": "    /\\ swaps < MaxSwaps  \\* the bound\n    /\\ IF cur = None THEN TRUE ELSE leases[cur] = 0\n",

@@ -558,12 +558,15 @@ test.skipIf(!tmuxAvailable())(
   async () => {
     const fixture = createFixture("fx-shell-force-stop-");
     const pidPath = join(fixture.workspace, "stubborn.pid");
+    // The redirect creates the file empty before printf writes, so the pid
+    // goes to a temporary file that a rename puts in place whole.
+    const pidTempPath = `${pidPath}.tmp`;
     let sessionId = "";
     const gateway = startFakeGateway([
       fakeGatewayToolCall("shell_stubborn_run", "shell", {
         request: {
           action: "run",
-          command: `trap '' TERM; printf '%s' "$$" > ${JSON.stringify(pidPath)}; while :; do sleep 1; done`,
+          command: `trap '' TERM; printf '%s' "$$" > ${JSON.stringify(pidTempPath)} && mv ${JSON.stringify(pidTempPath)} ${JSON.stringify(pidPath)}; while :; do sleep 1; done`,
           profile: "clean",
           yield_time_ms: 0,
         },

@@ -347,6 +347,74 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
+  "an open abandoned on a hidden instance lets a theme change on the shown one apply once its finalize ends",
+  async () => {
+    const fixture = setup();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      writeFileSync(fixture.release, "");
+      const finalizeHeld = join(fixture.root, "finalize-held");
+      const finalizeRelease = join(fixture.root, "finalize-release");
+      Object.assign(fixture.env, {
+        FX_TEST_SESSION_FINALIZE_HELD: finalizeHeld,
+        FX_TEST_SESSION_FINALIZE_RELEASE: finalizeRelease,
+        FX_TRACE_SCOPES: "frame_commit,session,theme",
+      });
+      active = await TmuxSession.create({
+        cmd: `${FX_BIN} --instances 2`,
+        cwd: fixture.workspace,
+        env: fixture.env,
+        stderrPath: fixture.stderrPath,
+        width: 100,
+        height: 30,
+      });
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText("/resume");
+      await active.waitForPane((pane) => pane.includes(NEWER) && pane.includes(OLDER), TIMEOUT);
+      await active.sendKeys("Enter");
+      await waitForFile(`${finalizeHeld}.1`);
+      // Esc gives the open up while its worker finalizes; a finalize does
+      // not stop midway, so the worker runs on.
+      await active.sendKeys("Escape");
+      await waitForTrace(fixture.tracePath, "event=picker_open_cancelled reason=escape stage=finalize");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("enter resume") && !stripAnsi(pane).includes(OPENING), TIMEOUT);
+      await active.sendKeys("Escape");
+      await active.waitForPane((pane) => !stripAnsi(pane).includes("enter resume"), TIMEOUT);
+
+      // Instance 2 shows; the first one, never polled while hidden, keeps
+      // the abandoned open.
+      await active.sendHexBytes(["18"]);
+      await active.waitForPane((pane) => pane.includes("Agents 2"), TIMEOUT);
+      await active.sendKeys("Down");
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
+
+      writeFileSync(finalizeRelease, "");
+      turnTerminalLight(active);
+      const settled = await waitForTrace(fixture.tracePath, "theme_update_settled light=true");
+      // No poll of the hidden instance freed the open first.
+      expect(settled).not.toContain("event=picker_open_dropped");
+      // The redraw in the new theme still shows instance 2.
+      await active.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-open artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
   "quitting while a session opens exits at once and leaves the session to open again",
   async () => {
     const fixture = setup();

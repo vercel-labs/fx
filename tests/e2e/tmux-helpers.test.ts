@@ -34,6 +34,7 @@ import {
   fakeGatewayToolCall,
   heldFakeGatewayFinalText,
   isVolatileTokenStatusRow,
+  lastComposerLine,
   localCreditsEnv,
   paneExitMatches,
   paneStatusFromTmux,
@@ -53,7 +54,6 @@ const TMUX_DEFAULT_TEST_SWITCHES = new Set<string>([
 ]);
 const UNIT_ONLY_TEST_ENV_KEYS = new Set<string>([
   "FX_TEST_AI_GATEWAY_API_KEY",
-  "FX_TEST_C04_STREAM_ANSI_OSC8_FIXTURE",
   "FX_TEST_MCP_OAUTH_CREDENTIALS_V1",
   "FX_TEST_SETTINGS_TEAM",
   "FX_TEST_SHELL_PARITY_ALL_SHELLS",
@@ -1212,4 +1212,13 @@ test("FXC-2117: parseCompleteJsonlLines ignores a half-written trailing JSONL li
     { seq: 1, kind: "meta" },
   ]);
   expect(parseCompleteJsonlLines('{"seq":1')).toEqual([]);
+});
+
+test("lastComposerLine returns the final unindented composer line or undefined", () => {
+  expect(lastComposerLine("")).toBeUndefined();
+  expect(lastComposerLine("• Ready\n  status\n❯ prompt\n")).toBeUndefined();
+  expect(lastComposerLine("┃ SWITCH_USER HIDDEN_FAIL_PROMPT\n\n  reply\n\n┃   ")).toBe("┃");
+  expect(lastComposerLine("┃ first   \r\n  body\r\n┃ second   \r\n")).toBe("┃ second");
+  expect(lastComposerLine("  ┃ item\n  ┃ second")).toBeUndefined();
+  expect(lastComposerLine("┃ search\n  ┃ item")).toBe("┃ search");
 });

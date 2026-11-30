@@ -191,7 +191,8 @@ test "an OAuth resource and client metadata URL follow fx's URL rules" {
 }
 
 test "an endpoint, an OAuth resource and a client metadata URL refuse a bracketed host that is no IPv6 literal and a port" {
-    // `std.Uri.parse` takes each of these: it finds the last `]` and the last `:`, and reads the last as host `[::1]` and port 8080.
+    // `std.Uri.parse` takes each of these but the last two: it finds the last `]` and the last `:`, and reads `http://[::1]evil.test:8080/mcp`
+    // as host `[::1]` and port 8080. It refuses the last two itself, an empty port and one past 65535.
     const refused = [_][]const u8{
         "https://[]/mcp",                 "https://[]:443/mcp", "https://[::1]:foo]/mcp",
         "https://[::1]::1]/mcp",          "https://[::1]]/mcp", "https://[::1]:80]/mcp",

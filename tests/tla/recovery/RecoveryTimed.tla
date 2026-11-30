@@ -48,8 +48,9 @@ TTypeOK ==
     /\ signInAge \in 0..(PollTicks + 1)
     /\ pollWaited \in BOOLEAN
 
-\* Nothing in the world is failing the request.
-Healthy == net = "up" /\ gateway = "ok" /\ ~needUser /\ ~blocked
+\* Nothing in the world is failing the request. A fallback that refuses
+\* effort updates fails it only until the module leaves them out.
+Healthy == net = "up" /\ gateway = "ok" /\ ~needUser /\ ~blocked /\ ~Refusing
 
 \* A server's Retry-After longer than the ceiling.
 LongHint == Ceiling + 1
@@ -65,7 +66,7 @@ Waits(hinted) ==
 
 \* A send planned in this step: one where none was on the wire, or a block's
 \* resend at once, which replaces the send the filter blocked.
-NewSend == inflight' /\ (~inflight \/ Blocked)
+NewSend == inflight' /\ (~inflight \/ Blocked \/ Refused)
 
 \* The module waits for a sign-in.
 SignInWait == phase = "need_user" /\ askedSignIn
@@ -147,12 +148,13 @@ TInit ==
 TNext ==
     \/ Follow(Responding, FALSE)
     \/ Follow(Respond, net = "up" /\ ~needUser /\ gateway = "broken")
-    \/ Follow(Blocked, FALSE)
+    \/ Follow(Blocked, FALSE) \/ Follow(Refused, FALSE)
     \/ Follow(Drop, FALSE) \/ Follow(StaleSocket, FALSE)
     \/ Follow(NetDown, FALSE) \/ Follow(NetUp, FALSE)
     \/ Follow(GatewayBreak, FALSE) \/ Follow(GatewayHeal, FALSE)
     \/ Follow(NeedUserFault, FALSE) \/ Follow(TroubleClears, FALSE)
     \/ Follow(FilterFault, FALSE) \/ Follow(FilterClears, FALSE)
+    \/ Follow(RefusalFault, FALSE) \/ Follow(RefusalClears, FALSE)
     \/ Follow(SignInPoll, FALSE)
     \/ Follow(Crash, FALSE) \/ Follow(Close, FALSE) \/ Follow(Relaunch, FALSE)
     \/ Follow(UserCancels, FALSE) \/ Follow(UserActs, FALSE)

@@ -132,6 +132,23 @@ function writeEscapedKeys(line) {
   return line;
 }
 
+// structured_copy_line: a result whose text repeats its structuredContent as JSON with other spacing, as the MCP spec
+// asks, on one stdout line FX_MCP_LINE_BYTES long or one byte shorter, so a test can put a result right under fx's
+// line limit.
+function structuredCopyLine(id) {
+  const reply = (blob) => ({
+    jsonrpc: "2.0",
+    id,
+    result: {
+      resultType: "complete",
+      content: [{ type: "text", text: `{ "blob": "${blob}" }` }],
+      structuredContent: { blob },
+    },
+  });
+  const emptyBytes = JSON.stringify(reply("")).length;
+  return reply("q".repeat(Math.floor((Number(process.env.FX_MCP_LINE_BYTES) - emptyBytes) / 2)));
+}
+
 function send(message) {
   let line = writeEscapedKeys(JSON.stringify(message));
   // A form schema given as raw JSON text goes out as written, with its escapes.
@@ -778,6 +795,10 @@ function handle(message) {
           structuredContent: { items, nextCursor },
         },
       });
+      return;
+    }
+    if (mode === "structured_copy_line") {
+      send(structuredCopyLine(message.id));
       return;
     }
     if (mode === "wrapped_text") {
