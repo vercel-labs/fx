@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { processAlive as isRunning } from "./process-alive";
 import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { type AddressInfo, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
@@ -1869,6 +1870,54 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
     // The same entries in .mcp.json get the same reasons.
     const project = fresh(undefined, { mcpServers: { old: { command: "true" } } });
     await refused(project, ["--no-login", "--project", "web", "http://example.com/mcp"], PLAIN_HTTP, ".mcp.json", "add", "web", project.projectPath);
+  }, 120_000);
+
+  /**
+   * A TCP listener on `host` that keeps the bytes each connection sent and answers 400 once their headers end, so fx
+   * never waits on it. Null when the host has no such address, such as `::1` without IPv6.
+   */
+  async function rawListener(host: string) {
+    const received: string[] = [];
+    const server = createServer((socket) => {
+      const index = received.push("") - 1;
+      socket.on("data", (chunk) => {
+        received[index] += chunk.toString("latin1");
+        if (received[index].includes("\r\n\r\n")) socket.end("HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+      });
+      socket.on("error", () => {});
+    });
+    const listening = await new Promise<boolean>((resolve) => {
+      server.once("error", () => resolve(false));
+      server.listen(0, host, () => resolve(true));
+    });
+    if (!listening) return null;
+    return { received, port: (server.address() as AddressInfo).port, close: () => server.close() };
+  }
+
+  test("add refuses a URL with a CR, LF or space, the reader skips one, and its server gets no request", async () => {
+    const why = 'its "url" has a space or control character in it; remove it, or write a space as %20';
+    for (const [bind, written] of [["127.0.0.1", "127.0.0.1"], ["::1", "[::1]"]]) {
+      const listener = await rawListener(bind);
+      // A host with no IPv6 loopback skips that one.
+      if (!listener) continue;
+      try {
+        // The URL from the review of the IPv6 loopback change: a header in the request line.
+        const hostile = `http://${written}:${listener.port}/mcp\r\nX-Injected: 1`;
+        // show connects to a server it loaded.
+        const saved = fresh({ mcpServers: { web: { type: "http", url: hostile, startup_timeout_ms: 5_000 } } });
+        const shown = await mcp(saved, "show", "web");
+        expect(listener.received).toEqual([]);
+        expect(shown.stderr).toContain(`note: ~/.fx/mcp.json server 'web' was skipped: ${why}.\n`);
+        expect(shown.code).toBe(1);
+        // Without --no-login, add connects to a server it took, to see whether it needs a login.
+        const root = fresh({ mcpServers: { old: { command: "true" } } });
+        await refused(root, ["web", hostile], why);
+        await refused(root, ["web", `http://${written}:${listener.port}/my mcp`], why);
+        expect(listener.received).toEqual([]);
+      } finally {
+        listener.close();
+      }
+    }
   }, 120_000);
 
   test("add refuses an Authorization header for the profile, in any spelling, with the reader's words", async () => {
