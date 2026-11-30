@@ -443,7 +443,7 @@ EndFail(p) ==
     /\ ps' = [ps EXCEPT ![p] = Idle(ps[p].req)]
     /\ faults' = faults + 1
     /\ seen' = 0
-    /\ UNCHANGED <<lock, wall, answered, stranded, up>>
+    /\ UNCHANGED <<lock, wall, answered, stranded, up, split>>
 
 -----------------------------------------------------------------------------
 (* The world.                                                              *)
