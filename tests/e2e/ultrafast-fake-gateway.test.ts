@@ -1281,6 +1281,8 @@ describe("ultrafast fake Gateway", () => {
 
           await session.sendText("/ultrafast status");
           await session.waitForText("* ultrafast: requested: on", TIMEOUT);
+          await session.sendText("/ultrafast on");
+          await session.waitForText("* ultrafast: requested on", TIMEOUT);
           expect(await session.captureFullScrollback()).not.toContain("does not come with");
           await session.sendText("/ultrafast off");
           await session.waitForText("* ultrafast: requested off", TIMEOUT);
@@ -1329,6 +1331,7 @@ describe("ultrafast fake Gateway", () => {
           await session.sendText("/quit");
           await session.waitForSessionEnd(TIMEOUT);
           expect(session.paneStatus()).toEqual({ dead: true, status: 0 });
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
         } finally {
           if (session) await session.kill();
           gateway.stop();

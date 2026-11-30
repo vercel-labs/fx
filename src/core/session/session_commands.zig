@@ -974,7 +974,14 @@ pub fn Commands(comptime App: type) type {
         fn applyUltrafastMode(app: *App, agent: *AppAgent, enabled: bool, announce: bool, persist: bool) !void {
             const capabilities = model_capabilities.resolveForApp(App, app, provider_runtime.modelOf(app, agent));
             if (enabled and !capabilities.supports_ultrafast_mode) {
-                if (announce) try writeUltrafastOnRefused(app, agent);
+                // A request that is already on stays on, so it is reported as `/ultrafast status` reports it.
+                if (announce) {
+                    if (agent.worker.agent_turn_settings.ultrafast_mode) {
+                        try app.writeDomainNotice(.{ .topic = "ultrafast", .tone = .neutral, .body = "requested on" }, true);
+                    } else {
+                        try writeUltrafastOnRefused(app, agent);
+                    }
+                }
                 app.shell.render_requests.request(.footer);
                 return;
             }
@@ -3375,6 +3382,24 @@ test "session_commands /ultrafast status never hides an active request" {
             try expectTranscriptContains(&app, "* ultrafast: requested: on");
             try std.testing.expect(std.mem.find(u8, app.text(), "does not come with") == null);
         }
+    }
+}
+
+test "session_commands /ultrafast on with a request already on reports it instead of refusing" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "google/gemini-4-neon", "openai/gpt-6-astra" }) |model| {
+        var app = try FakeApp.init(alloc, "/tmp/workspace", model);
+        defer app.deinit();
+        app.agent().worker.agent_turn_settings.ultrafast_mode = true;
+
+        try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), "on");
+
+        try std.testing.expect(app.agent().worker.agent_turn_settings.ultrafast_mode);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.text(), "* ultrafast: requested on"));
+        try std.testing.expect(std.mem.find(u8, app.text(), "does not come with") == null);
+        try std.testing.expect(std.mem.find(u8, app.text(), "cannot confirm") == null);
+        try std.testing.expect(std.mem.find(u8, app.text(), "still loading") == null);
+        try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
     }
 }
 
