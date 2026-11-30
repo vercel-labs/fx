@@ -2924,7 +2924,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       if (KEEP_LARGE_SKILL_ARTIFACTS) {
         console.log(`fx resize artifacts:\n${roots.join("\n")}`);
         console.log(
-          `Cleanup: rm -rf ${roots.map(quoteShellPath).join(" ")}`,
+          `Cleanup: rm -rf ${roots.map(shellQuote).join(" ")}`,
         );
       }
     },
