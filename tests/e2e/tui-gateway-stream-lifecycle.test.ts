@@ -10973,3 +10973,130 @@ test.skipIf(!tmuxAvailable())("a message submitted while a turn runs stays visib
     });
   }
 }, 60_000);
+
+// A resize resets the shell cursor to 1,1 while queued messages wait above
+// the thinking row. Every frame until the reply keeps each queued message,
+// and none sits directly on the thinking row, whether a skill notice or an
+// earlier prompt ends the transcript (`a steering card keeps its rows and
+// the blank row above the thinking row after a cursor reset` in
+// src/core/app/app_render_runtime.zig).
+const RESET_WRAPPED_STEER = "let's take it further though, and have astra implement it. have it be super careful, with lots of tests";
+for (const variant of [
+  { name: "a skill notice, one message", tail: "skill", queued: ["RESET_NOTICE_SINGLE"], seen: ["RESET_NOTICE_SINGLE"] },
+  { name: "an earlier prompt, one message", tail: "prompt", queued: ["RESET_PROMPT_SINGLE"], seen: ["RESET_PROMPT_SINGLE"] },
+  { name: "an earlier prompt, a wrapped message", tail: "prompt", queued: [RESET_WRAPPED_STEER], seen: ["let's take it further", "careful, with lots of tests"] },
+  { name: "an earlier prompt, two messages", tail: "prompt", queued: ["RESET_PROMPT_OLDER", "RESET_PROMPT_NEWER"], seen: ["RESET_PROMPT_OLDER", "RESET_PROMPT_NEWER"] },
+] as const) test.skipIf(!tmuxAvailable())(`queued messages after ${variant.name} keep their rows and the gap above Thinking through a resize`, async () => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), "fx-steer-reset-")));
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  const skillDir = join(home, ".fx", "skills", "my-skill");
+  const tape = join(root, "tape.fxtp");
+  const stderr = join(root, "stderr.log");
+  const started = join(workspace, "started");
+  const gate = join(workspace, "gate");
+  mkdirSync(workspace, { recursive: true });
+  mkdirSync(skillDir, { recursive: true });
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ model: MODEL }));
+  writeFileSync(join(skillDir, "SKILL.md"), "---\nname: my-skill\ndescription: Skill fixture for the reset test.\n---\nSkill body.\n");
+
+  const held = heldFakeGatewayFinalText();
+  let requests = 0;
+  let heldArrived = false;
+  const host = startDynamicFakeGateway(async (raw) => {
+    if (raw.includes("Generate a short title")) return fakeGatewayFinalText("title");
+    requests += 1;
+    if (requests === 1) {
+      const command = `touch ${started}; i=0; while [ ! -f ${gate} ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done; echo SHELL_DONE`;
+      return fakeGatewayToolCall("shell_1", "shell", { action: "run", command });
+    }
+    if (requests === 2) {
+      heldArrived = true;
+      return held.response;
+    }
+    return fakeGatewayFinalText(`RESET_TURN_DONE_${requests}`);
+  });
+  gateway = host;
+  session = await TmuxSession.create({
+    cwd: workspace,
+    stderrPath: stderr,
+    width: 80,
+    height: 24,
+    env: {
+      HOME: home,
+      AI_GATEWAY_API_KEY: "fake-steer-reset",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0",
+      FX_MODEL: MODEL,
+      FX_PERMISSION_MODE: "full-access",
+      FX_GATEWAY_BASE_URL: host.baseUrl,
+      FX_GATEWAY_CHAT_URL: host.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
+      FX_RECORD: tape,
+      FX_DEBUG_RECORD_SILENT_BANNER: "1",
+    },
+  });
+  try {
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("RESET_TURN_START");
+    await waitForCondition(() => existsSync(started), "the shell call started");
+    const sendSkill = async (text: string) => {
+      await session!.sendLiteralText("$my-skill");
+      await session!.waitForPane((pane) => pane.includes("my-skill"), 5_000);
+      await session!.sendKeys("Enter");
+      await session!.sendLiteralText(` ${text}`);
+      await session!.sendKeys("Enter");
+    };
+    // The first queued message becomes the transcript's tail at the tool
+    // boundary: a skill message leaves a skill notice, a plain one a prompt.
+    const tail = variant.tail === "skill" ? "RESET_SKILL_TAIL" : "RESET_PROMPT_TAIL";
+    if (variant.tail === "skill") await sendSkill(tail);
+    else await session.sendText(tail);
+    await session.waitForPane((pane) => pane.includes(tail) && hasEmptyComposer(pane), 10_000);
+    for (const message of variant.queued) {
+      await sendSkill(message);
+      await session.waitForPane((pane) => hasEmptyComposer(pane), 10_000);
+    }
+    writeFileSync(gate, "");
+    await waitForCondition(() => heldArrived, "the held request after the tool");
+    await session.waitForPane((pane) => pane.includes("Thinking") && variant.seen.every((text) => pane.includes(text)), 10_000);
+    // Pacing only: the frames after the resize, not these waits, prove the rows.
+    await Bun.sleep(150);
+    await session.resizeWindow(76, 24);
+    await Bun.sleep(300);
+    held.release("RESET_REPLY");
+    const last = `RESET_TURN_DONE_${2 + variant.queued.length}`;
+    await session.waitForPane(
+      (pane) => pane.includes(last) && hasEmptyComposer(pane) && turnSettled(pane),
+      TIMEOUT,
+    );
+    await session.sendText("/quit");
+    expect(await session.waitForSessionEnd(10_000)).toBe(true);
+    session = null;
+  } catch (error) {
+    throw new Error(`${error}\nstderr:\n${existsSync(stderr) ? readFileSync(stderr, "utf8") : ""}`);
+  }
+  expect(readFileSync(stderr, "utf8").trim()).toBe("");
+
+  const framesText = new TextDecoder().decode(
+    Bun.spawnSync([FX_BIN, "replay", tape, "--frames"], { stdout: "pipe", stderr: "pipe" }).stdout,
+  );
+  const frames = framesText.split(/^--- frame \d+ .*$/m).slice(1);
+  const tail = variant.tail === "skill" ? "RESET_SKILL_TAIL" : "RESET_PROMPT_TAIL";
+  const first = frames.findIndex((frame) => frame.includes("Thinking") && variant.seen.every((text) => frame.includes(text)));
+  expect(first).toBeGreaterThanOrEqual(0);
+  const missing: string[] = [];
+  const touching: string[] = [];
+  for (let index = first; index < frames.length; index += 1) {
+    const frame = frames[index]!;
+    if (frame.includes("RESET_REPLY")) break;
+    if (!frame.includes(tail) || !frame.includes("Thinking")) continue;
+    const lost = variant.seen.filter((text) => !frame.includes(text));
+    if (lost.length > 0) missing.push(`frame ${index} lost ${JSON.stringify(lost)}\n${frame}`);
+    const rows = frame.split("\n").map((row) => row.replace(/^\|/, "").replace(/\|$/, ""));
+    const thinking = rows.findIndex((row) => /^(• | {2})Thinking/.test(row));
+    if (thinking > 0 && rows[thinking - 1]!.trim().startsWith("┃")) touching.push(`frame ${index}\n${frame}`);
+  }
+  expect({ missing: missing.slice(0, 1), touching: touching.slice(0, 1) }).toEqual({ missing: [], touching: [] });
+}, 60_000);
