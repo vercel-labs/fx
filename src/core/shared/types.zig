@@ -518,6 +518,8 @@ pub fn plainErrorText(raw: []const u8, buf: []u8) []const u8 {
         .{ "TlsInitializationFailed", "couldn't make a secure connection" },
         .{ "CertificateBundleLoadFailure", tls_roots.load_failed_text },
         .{ "SslCertFileUnusable", tls_roots.unusable_file_text },
+        .{ "ProxyAuthenticationRequired", "the proxy rejected its credentials (407); check the user and password in HTTPS_PROXY" },
+        .{ "ProxyConnectFailed", "the proxy refused the connection" },
         .{ "Timeout", "timed out" },
         .{ "StreamStalled", "stream stalled" },
         .{ "UnknownHostName", "cannot resolve host" },

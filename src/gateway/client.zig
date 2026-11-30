@@ -10,9 +10,9 @@ const debug_trace = @import("../core/shared/debug_trace.zig");
 const local_address = @import("../core/shared/local_address.zig");
 const http_pool = @import("../core/shared/http_pool.zig");
 const tls_roots = @import("../core/shared/tls_roots.zig");
+const net_proxy = @import("../core/shared/net_proxy.zig");
 const input_loop_guard = @import("../core/shared/input_loop_guard.zig");
 const io_mod = @import("../core/shared/io.zig");
-const ipv6_loopback = @import("../core/shared/ipv6_loopback.zig");
 const select_watch = @import("../core/shared/select_watch.zig");
 const mem_utils = @import("../core/shared/mem_utils.zig");
 const types = @import("../core/shared/types.zig");
@@ -79,7 +79,11 @@ pub fn isConnectivityFailure(err: anyerror) bool {
 }
 
 fn isRetryableAgentNetworkError(err: anyerror) bool {
+    // A proxy that refuses a tunnel, such as with 502 when it cannot reach
+    // the host, can pass on the next try; a 407 (ProxyAuthenticationRequired)
+    // cannot, so it is not here.
     return err == error.TlsInitializationFailed or
+        err == error.ProxyConnectFailed or
         err == error.ConnectionSetupTimedOut or
         err == error.UnknownHostName or
         err == error.NameServerFailure or
@@ -490,7 +494,7 @@ const UsageGetOperation = struct {
 };
 
 pub fn fetchGatewayGetResult(alloc: std.mem.Allocator, api_key: ?[]const u8, path: []const u8) !GetResult {
-    var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
+    var client = net_proxy.newClient(alloc);
     defer client.deinit();
     return fetchGatewayGet(alloc, api_key, path, &client);
 }
@@ -928,7 +932,7 @@ pub fn postGatewayCompletion(
     var attempt: usize = 0;
     while (attempt < retry_count) : (attempt += 1) {
         debug_trace.logf("stream", "open attempt={d}/{d} url={s} payload_bytes={d}", .{ attempt + 1, retry_count, request_url, payload.len });
-        var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
+        var client = net_proxy.newClient(alloc);
         defer client.deinit();
 
         const auth_header = try alloc.print("Bearer {s}", .{api_key});
@@ -1458,7 +1462,7 @@ const RequestOpenOperation = struct {
             return opened.request;
         }
         try tls_roots.prepareClient(self.client, self.uri);
-        return ipv6_loopback.request(self.client, self.method, self.uri, self.options);
+        return net_proxy.open(self.client, self.method, self.uri, self.options);
     }
 };
 
@@ -1728,7 +1732,7 @@ var own_client_open_jobs: std.atomic.Value(u32) = .init(0);
 
 fn createOwnClient() !*std.http.Client {
     const client = try own_client_gpa.create(std.http.Client);
-    client.* = .{ .allocator = own_client_gpa, .io = io_mod.getIo() };
+    client.* = net_proxy.newClient(own_client_gpa);
     return client;
 }
 
@@ -3114,7 +3118,7 @@ pub fn fetchWithClient(client: *std.http.Client, options: std.http.Client.FetchO
     std.debug.assert(options.redirect_behavior == .unhandled);
     const uri = try fetchUri(options);
     try tls_roots.prepareClient(client, uri);
-    var req = try ipv6_loopback.request(client, fetchMethod(options), uri, fetchRequestOptions(options));
+    var req = try net_proxy.open(client, fetchMethod(options), uri, fetchRequestOptions(options));
     defer req.deinit();
     return fetchOnRequest(&req, options, false);
 }

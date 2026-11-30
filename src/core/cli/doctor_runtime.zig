@@ -200,6 +200,12 @@ fn appendConfigDiagnosticChecks(
             try appendCheckOwnedStaticFix(checks, alloc, "config", .warn, detail, "fix, disable, or remove that mod, then run fx doctor again");
             continue;
         }
+        // The cause is an environment variable, not a settings file.
+        if (diagnostic.cause == .unsupported_proxy) {
+            const detail = try alloc.dupe(u8, diagnostic.message orelse "a proxy variable is not used");
+            try appendCheckOwnedStaticFix(checks, alloc, "env", .warn, detail, "set the proxy variable to an http:// URL, or unset it");
+            continue;
+        }
         const file = switch (diagnostic.layer) {
             .user => profile_paths.displayText("~/.fx/settings.json"),
             .project => ".fx.json",
@@ -345,6 +351,7 @@ fn causeRejectsLayer(cause: @FieldType(config_runtime.ConfigDiagnostic, "cause")
             .private_state_permissions_tightened,
             .reserved_provider_id,
             .mod_provider_problem,
+            .unsupported_proxy,
             => return false,
         }
     }
@@ -1433,6 +1440,19 @@ fn checkEveryConfigDiagnostic(alloc: Allocator) !void {
 
 test "a config check that runs out of memory at any allocation leaks nothing, whatever the diagnostic" {
     try std.testing.checkAllAllocationFailures(checks_oom_allocator, checkEveryConfigDiagnostic, .{});
+}
+
+test "an ignored proxy note names the variable in doctor, not a settings file" {
+    const alloc = std.testing.allocator;
+    var checks: std.ArrayList(Check) = .empty;
+    defer releaseChecks(alloc, &checks);
+    var note = "HTTPS_PROXY names a socks5 proxy, which fx does not support, so fx connects directly. Use an http:// proxy URL.".*;
+    try appendConfigDiagnosticChecks(&checks, alloc, &.{.{ .layer = .user, .cause = .unsupported_proxy, .message = &note }});
+    try std.testing.expectEqual(@as(usize, 1), checks.items.len);
+    try std.testing.expectEqualStrings("env", checks.items[0].name);
+    try std.testing.expectEqual(CheckStatus.warn, checks.items[0].status);
+    try std.testing.expectEqualStrings(&note, checks.items[0].detail);
+    try std.testing.expect(std.mem.find(u8, checks.items[0].fix.?, "settings.json") == null);
 }
 
 fn checkUnknownSettings(alloc: Allocator, path: []const u8) !void {
