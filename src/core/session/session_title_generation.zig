@@ -26,9 +26,7 @@ pub const default_timeout_ms: u32 = 15_000;
 /// How long a turn that has ended still waits for its title before it
 /// cancels the call. The title runs alongside the whole turn, so only a
 /// call slower than the turn waits at all, and a stuck model call holds the
-/// turn's end for at most this long instead of `default_timeout_ms`. A read
-/// of the shared sign-in that waits for another fx process's lock can hold it
-/// longer, because cancelling does not interrupt that wait.
+/// turn's end for at most this long instead of `default_timeout_ms`.
 pub const after_turn_grace_ms: u32 = 2_000;
 const max_output_tokens: u32 = 128;
 const content_capture_limit: usize = 4 * 1024;

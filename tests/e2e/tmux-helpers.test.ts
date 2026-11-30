@@ -33,6 +33,7 @@ import {
   fakeGatewayToolCall,
   heldFakeGatewayFinalText,
   isVolatileTokenStatusRow,
+  lastComposerLine,
   localCreditsEnv,
   paneExitMatches,
   paneStatusFromTmux,
@@ -996,4 +997,13 @@ test("FXC-1250: turnSettled is false for every live turn row and true once settl
   for (const pane of settledPanes) {
     expect(turnSettled(pane)).toBe(true);
   }
+});
+
+test("lastComposerLine returns the final unindented composer line or undefined", () => {
+  expect(lastComposerLine("")).toBeUndefined();
+  expect(lastComposerLine("• Ready\n  status\n❯ prompt\n")).toBeUndefined();
+  expect(lastComposerLine("┃ SWITCH_USER HIDDEN_FAIL_PROMPT\n\n  reply\n\n┃   ")).toBe("┃");
+  expect(lastComposerLine("┃ first   \r\n  body\r\n┃ second   \r\n")).toBe("┃ second");
+  expect(lastComposerLine("  ┃ item\n  ┃ second")).toBeUndefined();
+  expect(lastComposerLine("┃ search\n  ┃ item")).toBe("┃ search");
 });

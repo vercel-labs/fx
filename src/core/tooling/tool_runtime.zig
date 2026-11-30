@@ -3479,6 +3479,8 @@ fn testReviewTurn() permission_auto_classifier.ReviewTurnContext {
     };
 }
 
+const shell_snapshot = @import("../terminal/shell_snapshot.zig");
+
 const TestRuntime = struct {
     observer: ?*observation.Observer = null,
     agent_stream_provider: agent_stream_provider.Provider = agent_stream_provider.unavailable_provider,
@@ -3545,6 +3547,7 @@ const TestRuntime = struct {
     fn deinit(self: *TestRuntime, alloc: Allocator) void {
         self.worker.deinit(alloc);
         self.session.deinit(alloc);
+        shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
     }
 
     fn context(self: *TestRuntime) Context {

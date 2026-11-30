@@ -122,6 +122,13 @@ pub fn stopAll() void {
     }
 }
 
+/// Test-only: lets runs start again after a test that called `stopAll`, so a
+/// later test sees the same state whichever tests ran before it.
+pub fn resetStopForTest() void {
+    if (comptime !builtin.is_test) @compileError("resetStopForTest is test-only");
+    stopping.store(false, .seq_cst);
+}
+
 const stop_wait_ms = 500;
 const stop_poll_ms = 5;
 

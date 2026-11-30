@@ -12,7 +12,6 @@ import {
   startDynamicFakeGateway,
   fakeGatewayFinalText,
   composerContains,
-  isComposerLine,
   isEmptyComposerLine,
   lastComposerLine,
   TmuxSession,
@@ -7899,7 +7898,11 @@ test(
         expect(failAttempts).toBe(2);
         expect(composerContains(pane, "HIDDEN_FAIL_PROMPT")).toBe(false);
         await showAgent(session, "main");
-        await session.waitForPane((current) => composerContains(current, "SWITCH_USER HIDDEN_FAIL_PROMPT"), 10_000);
+        const restored = await session.waitForPane(
+          (current) => lastComposerLine(current) === "┃ SWITCH_USER HIDDEN_FAIL_PROMPT",
+          10_000,
+        );
+        expect(lastComposerLine(restored)).toBe("┃ SWITCH_USER HIDDEN_FAIL_PROMPT");
       },
     );
   },
@@ -7909,8 +7912,7 @@ test(
 // The transcript's user cards also start with the composer glyph, so only the
 // last composer line on the pane is the live input.
 function liveComposerLine(pane: string): string {
-  const lines = pane.split("\n").filter(isComposerLine);
-  return lines[lines.length - 1] ?? "";
+  return lastComposerLine(pane) ?? "";
 }
 
 test(

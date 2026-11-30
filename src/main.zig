@@ -5993,8 +5993,9 @@ test "semantic code block preserves indentation on wrapped continuation rows" {
 }
 
 test {
-    _ = @import("core/app/terminal_clipboard_runtime.zig");
-    _ = @import("ui/terminal/clipboard_protocol.zig");
+    // Every file with named tests, so a test build filtered by name still
+    // compiles them (scripts/unit_test_shards.py).
+    _ = @import("unit_test_files.zig");
     _ = @import("core/agent/runtime/journal.zig");
     _ = @import("acp/libfx_journal.zig");
     _ = @import("mcp/mcp.zig");
@@ -6072,6 +6073,7 @@ test {
     _ = @import("core/app/usage_host.zig");
     _ = @import("usage/usage.zig");
     _ = credits_lookup;
+    _ = token_pass_check;
     _ = @import("core/app/app_entry_runtime.zig");
     _ = @import("core/app/app_input_runtime.zig");
     _ = input_submit_runtime;

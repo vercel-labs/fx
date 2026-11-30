@@ -2708,7 +2708,10 @@ pub fn Runtime(comptime App: type) type {
                 app.shell.render_requests.request(.footer);
                 return;
             }
-            if (modelPickerShortcutBlocked(app, agent)) return;
+            if (modelPickerShortcutBlockReason(app, agent)) |reason| {
+                debug_trace.logf("input", "open_model_catalog ignored reason={s}", .{reason});
+                return;
+            }
             // Before the draft is set aside: the query is the menu's, not a
             // draft to give back.
             _ = cancelEffortMenu(app, "model_menu_opened");
@@ -2849,17 +2852,26 @@ pub fn Runtime(comptime App: type) type {
 
         /// Surfaces that own the keyboard make Ctrl+P a no-op instead of
         /// borrowing a composer they are already using.
-        fn modelPickerShortcutBlocked(app: *App, agent: *AppAgent) bool {
-            if (settingsMenuActive(app) or helpMenuActive(app) or
-                skillsMenuActive(app) or sessionMenuActive(agent) or forkMenuActive(agent) or mcpHostMenuActive(app) or
-                agentsMenuActive(app) or usageMenuActive(app)) return true;
+        fn modelPickerShortcutBlockReason(app: *App, agent: *AppAgent) ?[]const u8 {
+            if (settingsMenuActive(app)) return "settings_menu_active";
+            if (helpMenuActive(app)) return "help_menu_active";
+            if (skillsMenuActive(app)) return "skills_menu_active";
+            if (sessionMenuActive(agent)) return "session_menu_active";
+            if (forkMenuActive(agent)) return "fork_menu_active";
+            if (mcpHostMenuActive(app)) return "mcp_menu_active";
+            if (agentsMenuActive(app)) return "agents_menu_active";
+            if (usageMenuActive(app)) return "usage_menu_active";
             if (comptime @hasField(App, "auth")) {
-                if (app.auth.pickerView().active) return true;
+                if (app.auth.pickerView().active) return "auth_picker_active";
             }
             if (comptime @hasField(App, "terminal")) {
-                if (app.terminal.fullTranscriptScreenActive()) return true;
+                if (app.terminal.fullTranscriptScreenActive()) return "full_transcript_active";
             }
-            return false;
+            return null;
+        }
+
+        fn modelPickerShortcutBlocked(app: *App, agent: *AppAgent) bool {
+            return modelPickerShortcutBlockReason(app, agent) != null;
         }
 
         /// Ctrl+T is a no-op while another surface owns the keyboard, and
@@ -19399,4 +19411,66 @@ test "app_input_runtime mouse and paste ingress update the idle upgrade quiet ti
         100,
     );
     try std.testing.expect(app.upgrader.last_user_input_ms.? > 2_000);
+}
+
+test "FXC-2205: app.mcp-only probes work without mcpHostMenuKey" {
+    const McpOnlyFakeApp = struct {
+        alloc: std.mem.Allocator,
+        input_runtime: core_input_runtime.Runtime = .{},
+        shell: struct {
+            render_requests: RenderRequests = .{},
+            const RenderRequests = struct {
+                pub fn request(_: *@This(), _: anytype) void {}
+            };
+        } = .{},
+        mcp: McpProbe = .{},
+
+        const McpProbe = struct {
+            active: bool = true,
+            active_calls: usize = 0,
+            close_calls: usize = 0,
+            filter_calls: usize = 0,
+            last_filter: [32]u8 = undefined,
+            last_filter_len: usize = 0,
+
+            pub fn hostMenuActive(self: *@This()) bool {
+                self.active_calls += 1;
+                return self.active;
+            }
+
+            pub fn closeHostMenu(self: *@This()) void {
+                self.close_calls += 1;
+                self.active = false;
+            }
+
+            pub fn hostMenuFilterChanged(self: *@This(), query: []const u8) void {
+                self.filter_calls += 1;
+                const len = @min(query.len, self.last_filter.len);
+                @memcpy(self.last_filter[0..len], query[0..len]);
+                self.last_filter_len = len;
+            }
+        };
+    };
+
+    const alloc = std.testing.allocator;
+    var app: McpOnlyFakeApp = .{ .alloc = alloc };
+    defer app.input_runtime.deinit(alloc);
+
+    try app.input_runtime.edit_state.input.appendSlice(alloc, "gh");
+    Runtime(McpOnlyFakeApp).syncMcpHostMenu(&app);
+    try std.testing.expectEqual(@as(usize, 1), app.mcp.filter_calls);
+    try std.testing.expectEqualStrings("gh", app.mcp.last_filter[0..app.mcp.last_filter_len]);
+
+    try std.testing.expect(Runtime(McpOnlyFakeApp).exitMcpHostMenuIfActive(&app));
+    try std.testing.expectEqual(@as(usize, 1), app.mcp.close_calls);
+    try std.testing.expect(!app.mcp.active);
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.input.items.len);
+
+    app.mcp.active = true;
+    try app.input_runtime.edit_state.input.appendSlice(alloc, "mcp");
+    try std.testing.expect(app_worker_runtime.Runtime(McpOnlyFakeApp).giveBackBorrowedComposer(&app));
+    try std.testing.expectEqual(@as(usize, 2), app.mcp.close_calls);
+    try std.testing.expect(!app.mcp.active);
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.input.items.len);
+    try std.testing.expect(app.mcp.active_calls >= 2);
 }
