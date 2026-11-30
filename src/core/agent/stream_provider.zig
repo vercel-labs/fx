@@ -862,9 +862,9 @@ pub const Provider = struct {
         return find(model);
     }
 
-    /// A reply `model` wrote through this provider keeps its reasoning only
-    /// after the exact messages it was written after, so fx's own summary
-    /// keeps no such reply.
+    /// A reply `model` wrote keeps its reasoning only after the exact
+    /// messages it was written after, for any model whose replies a session
+    /// on this provider may hold, so fx's own summary keeps no such reply.
     pub fn bindsReasoning(self: Provider, model: []const u8) bool {
         if (self.binds_reasoning_fn) |binds| return binds(model);
         return self.providerCompaction(model) != null;

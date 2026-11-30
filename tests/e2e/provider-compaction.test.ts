@@ -270,6 +270,19 @@ function startDirectRoute(route: "google" | "grok") {
     env,
     /** Whether a turn's request on this route followed fx's summary. */
     sentSummary: () => requests.some((raw) => raw.includes("<compacted_conversation>")),
+    /**
+     * The items after fx's summary, in the first turn's request on this
+     * route that sends it, that are not the user's input: the turns the
+     * summary kept raw, by their kind.
+     */
+    keptAfterSummary: () => {
+      const raw = requests.find((one) => one.includes("<compacted_conversation>"));
+      if (raw === undefined) return undefined;
+      const items = (JSON.parse(raw) as { input: { type?: string; role?: string }[] }).input;
+      const summary = items.findIndex((item) => JSON.stringify(item).includes("<compacted_conversation>"));
+      const user = (item: { type?: string; role?: string }) => (route === "google" ? item.type === "user_input" : item.role === "user");
+      return items.slice(summary + 1).filter((item) => !user(item)).map((item) => item.role ?? item.type);
+    },
     stop: () => server.stop(true),
   };
 }
@@ -906,15 +919,21 @@ describe("provider compaction", () => {
       const models = [{ id: claude, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }];
       const direct = startDirectRoute(route);
       try {
-        await withSession(claude, { models }, async (session, { observed, edits }) => {
+        await withSession(claude, { models }, async (session, { observed, counts, edits }) => {
           const { root, home, cwd, env, sessionId } = session;
           if (route === "grok") writeGrokLogin(home);
           const seventh = await ask({ ...env, ...direct.env, FX_AUTO_COMPACT_PERCENT: "10" }, cwd, root, "t7", ["--resume", sessionId, "--provider", route, "--model", direct.model], "TURN 7 Continue.");
           expect(seventh.code, seventh.stderr).toBe(0);
           expect(direct.sentSummary()).toBe(true);
+          // The summary keeps none of the Claude turns raw. Without this,
+          // turn 8 hides the fault: it summarizes the kept turns again
+          // before Claude gets them, and Claude accepts that.
+          expect(direct.keptAfterSummary()).toEqual([]);
           const eighth = await ask(env, cwd, root, "t8", ["--resume", sessionId, "--provider", "gateway", "--model", claude], "TURN 8 Continue.");
           expect(edits).toEqual([]);
           expect(eighth.code, eighth.stderr).toBe(0);
+          // No Gateway fx summary: nothing kept needs one.
+          expect(counts.fx).toBe(0);
           expect(isFxSummary(conversationOf(agentRequestFor(observed, 0, 8)!)[0]!)).toBe(true);
         });
       } finally {
