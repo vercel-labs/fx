@@ -13,6 +13,7 @@ const quiet_notice = @import("../../core/execution/quiet_notice.zig");
 const mcp_call_bridge = @import("../../core/mcp_host/mcp_call_bridge.zig");
 const mcp_call_capability = @import("../../core/tooling/mcp_call_capability.zig");
 const io_mod = @import("../../core/shared/io.zig");
+const testing_threads = @import("../../core/shared/testing_threads.zig");
 const self_exe = @import("../../core/shared/self_exe.zig");
 const mem_utils = @import("../../core/shared/mem_utils.zig");
 const pathing = @import("../../core/workspace/pathing.zig");
@@ -6005,7 +6006,7 @@ fn expectIndexedOutcome(result: SecondCall) !void {
     try std.testing.expectEqual(terminal_managed_observer.SyncOutcome.indexed, try result.outcome);
 }
 
-fn caseBeforeResidentRegistered(mode: StartMode) !void {
+fn caseBeforeResidentRegistered(mode: StartMode, starter: *testing_threads.Starter) !void {
     if (comptime builtin.target.os.tag == .wasi) return;
     var t: TtySteeringCancelTest = undefined;
     try t.init();
@@ -6015,16 +6016,21 @@ fn caseBeforeResidentRegistered(mode: StartMode) !void {
     defer StartGate.disarm();
     var start = StartCall{ .t = &t, .command = idle_command, .yield_ms = mode.yield_ms, .steered = mode.steered };
     defer start.deinit();
-    const start_thread = try std.Thread.spawn(.{}, StartCall.run, .{&start});
+    const start_thread = try starter.spawn(StartCall.run, .{&start});
     defer start_thread.join();
-    // A failed wait or second spawn must release the start before its join.
-    errdefer StartGate.releaseAll();
+    // A failed wait or second spawn must release the start before its join, and
+    // a steered case must put the yield flag back first, or the start waits out
+    // its steer yield.
+    errdefer {
+        if (mode.steered) t.yield_flag.store(true, .release);
+        StartGate.releaseAll();
+    }
     try StartGate.waitFor(&StartGate.held);
 
     // The record is on disk and the start waits before it registers its
     // resident. The second caller either finishes or holds a copy.
     var sync = SyncCall{ .t = &t, .named_id = unknown_terminal_id };
-    const sync_thread = try std.Thread.spawn(.{}, SyncCall.run, .{&sync});
+    const sync_thread = try starter.spawn(SyncCall.run, .{&sync});
     defer sync_thread.join();
     defer StartGate.releaseAll();
     try StartGate.waitFor(&StartGate.progress);
@@ -6186,11 +6192,25 @@ fn caseWideWindow(mode: StartMode) !void {
 }
 
 test "start in flight: a sync before the resident is registered opens no copy and the start survives" {
-    try caseBeforeResidentRegistered(plain_mode);
+    var starter: testing_threads.Starter = .{};
+    try caseBeforeResidentRegistered(plain_mode, &starter);
 }
 
 test "start in flight, steered: a sync before the resident is registered opens no copy and the start survives" {
-    try caseBeforeResidentRegistered(steered_mode);
+    var starter: testing_threads.Starter = .{};
+    try caseBeforeResidentRegistered(steered_mode, &starter);
+}
+
+test "a start in flight, plain or steered, joins inside the gate's wait when the sync cannot start" {
+    // The start waits out its steer yield unless the failed sync puts the yield
+    // flag back, so both modes must end inside the gate's own bounded wait.
+    for ([_]StartMode{ plain_mode, steered_mode }) |mode| {
+        var starter: testing_threads.Starter = .{ .fail_at = 1 };
+        const began = io_mod.milliTimestamp();
+        try std.testing.expectError(error.SystemResources, caseBeforeResidentRegistered(mode, &starter));
+        const elapsed_ms = io_mod.milliTimestamp() - began;
+        try std.testing.expect(elapsed_ms < StartGate.max_wait_ms);
+    }
 }
 
 test "start in flight: a sync before the slot is reserved finds nothing to inspect and succeeds" {
