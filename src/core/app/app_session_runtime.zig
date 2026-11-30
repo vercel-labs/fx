@@ -15482,8 +15482,8 @@ const SwitchSaveNoticeApp = struct {
     fn toolRegistry(_: *const SwitchSaveNoticeApp, _: anytype) tool_dispatch.Registry {
         return builtin_tools.advertisement_set.registry;
     }
-    fn historicalToolActivityKind(self: *SwitchSaveNoticeApp, _: anytype, call: types.ToolCall) types.ToolActivityKind {
-        return tool_dispatch.toolActivityKindForCall(self.alloc, builtin_tools.advertisement_set.registry, call);
+    fn historicalToolActivityKind(_: *SwitchSaveNoticeApp, _: anytype, call: types.ToolCall) types.ToolActivityKind {
+        return tool_dispatch.toolActivityKindForCall(builtin_tools.advertisement_set.registry, call);
     }
 };
 
