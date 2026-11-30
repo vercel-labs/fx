@@ -73,11 +73,6 @@ fn buildPendingPromptDraft(
     };
 }
 
-/// What a prompt sent in the moment after the held turns were let go for an
-/// update's restart gets: they stopped for the relaunch, which comes once the
-/// composer is empty (`app_upgrade_runtime.zig` `finishWaitingRestart`).
-const restart_held_submit_notice = "fx restarts for the update once the prompt is empty; clear it, or send it after the restart";
-
 pub fn SubmitRuntime(comptime App: type) type {
     return struct {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
@@ -701,13 +696,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             if (comptime runtime_profile.allows(App, .auto_upgrade) and @hasField(App, "upgrader") and @hasField(@FieldType(App, "upgrader"), "restart")) {
                 if (!submitsQuit(app) and !submitsNothing(app) and !app_upgrade_runtime.Runtime(App).restartWhenIdleForPrompt(app)) {
                     debug_trace.logf("input", "submit held reason=upgrade_restart_releasing input_bytes={d}", .{app.input_runtime.edit_state.input.items.len});
-                    if (app_upgrade_runtime.Runtime(App).noteHeldPrompt(app)) {
-                        try app.writeDomainNotice(.{
-                            .topic = "update",
-                            .tone = .neutral,
-                            .body = restart_held_submit_notice,
-                        }, true);
-                    }
+                    try app_upgrade_runtime.Runtime(App).writeHeldPromptNotice(app);
                     return;
                 }
             }
