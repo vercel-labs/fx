@@ -41,6 +41,7 @@ import {
   isComposerLine,
   isEmptyComposerLine,
   isVolatileTokenStatusRow,
+  lastComposerLine,
   paneExitMatches,
   startDynamicFakeGateway,
   startFakeGateway,
@@ -10139,8 +10140,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 function liveComposerLine(pane: string): string {
-  const lines = pane.split("\n").filter(isComposerLine);
-  return lines[lines.length - 1] ?? "";
+  return lastComposerLine(pane) ?? "";
 }
 
 test.skipIf(!tmuxAvailable())(

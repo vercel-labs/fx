@@ -8,7 +8,6 @@ import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
 import {
   fakeGatewayFinalText,
-  isComposerLine,
   isEmptyComposerLine,
   lastComposerLine,
   startDynamicFakeGateway,
@@ -58,8 +57,7 @@ function rows(start: string): ReportRow[] {
 }
 
 function liveComposerLine(pane: string): string {
-  const lines = pane.split("\n").filter(isComposerLine);
-  return lines[lines.length - 1] ?? "";
+  return lastComposerLine(pane) ?? "";
 }
 
 function composerText(pane: string): string {
