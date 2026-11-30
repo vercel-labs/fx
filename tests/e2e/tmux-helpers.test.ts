@@ -1081,34 +1081,6 @@ test("FXC-2117: turnSettled is false for every recovery.zig live row across blin
       label: "⚠ Sign-in expired · waiting 1m 12s · next try in 4s",
       shortLabel: "⚠ Sign-in expired · waiting 1m 12s",
     },
-    { name: "dailyLimitStatus <60s", label: "⚠ Daily limit reached · resets in under a minute" },
-    { name: "dailyLimitStatus h+min", label: "⚠ Daily limit reached · resets in 2 h 15 min", shortLabel: "⚠ Daily limit reached" },
-    { name: "dailyLimitStatus h", label: "⚠ Daily limit reached · resets in 2 h" },
-    { name: "dailyLimitStatus min", label: "⚠ Daily limit reached · resets in 15 min" },
-    { name: "dailyLimitStatus bare", label: "⚠ Daily limit reached" },
-    { name: "needStatus sign_in", label: "⚠ Sign-in expired" },
-    { name: "needStatus quota", label: "⚠ Out of credits" },
-    {
-      name: "needStatus content_filter",
-      label: "⚠ Blocked by the content filter · press Esc and rephrase",
-      shortLabel: "⚠ Blocked by content filter · Esc, then rephrase",
-    },
-    { name: "needStatus rejected", label: "⚠ The provider rejected this request · press Esc" },
-    {
-      name: "needStatus too_long",
-      label: "⚠ Still too long after compacting · press Esc and shorten your message",
-      shortLabel: "⚠ Still too long · Esc, then shorten it",
-    },
-    {
-      name: "needStatus crash_loop",
-      label: "⚠ This request crashed fx twice · Enter to retry, Esc to cancel",
-      shortLabel: "⚠ Crashed fx twice · Enter retries, Esc cancels",
-    },
-    {
-      name: "needStatus stale",
-      label: "⚠ Interrupted more than a day ago · Enter to resume, Esc to cancel",
-      shortLabel: "⚠ Over a day old · Enter resumes, Esc cancels",
-    },
   ];
 
   const retryingRows: Array<{ name: string; label: string }> = [
@@ -1153,6 +1125,53 @@ test("FXC-2117: turnSettled is false for every recovery.zig live row across blin
   }
 
   expect(failures).toEqual([]);
+});
+
+test("FXC-2117: turnSettled is true for recovery.zig stopped need-user and daily-limit rows across narrow wraps", () => {
+  const stoppedRows: Array<{ name: string; label: string; shortLabel?: string }> = [
+    { name: "dailyLimitStatus <60s", label: "⚠ Daily limit reached · resets in under a minute" },
+    { name: "dailyLimitStatus h+min", label: "⚠ Daily limit reached · resets in 2 h 15 min", shortLabel: "⚠ Daily limit reached" },
+    { name: "dailyLimitStatus h", label: "⚠ Daily limit reached · resets in 2 h" },
+    { name: "dailyLimitStatus min", label: "⚠ Daily limit reached · resets in 15 min" },
+    { name: "dailyLimitStatus bare", label: "⚠ Daily limit reached" },
+    { name: "needStatus sign_in", label: "⚠ Sign-in expired" },
+    { name: "needStatus quota", label: "⚠ Out of credits" },
+    {
+      name: "needStatus content_filter",
+      label: "⚠ Blocked by the content filter · press Esc and rephrase",
+      shortLabel: "⚠ Blocked by content filter · Esc, then rephrase",
+    },
+    { name: "needStatus rejected", label: "⚠ The provider rejected this request · press Esc" },
+    {
+      name: "needStatus too_long",
+      label: "⚠ Still too long after compacting · press Esc and shorten your message",
+      shortLabel: "⚠ Still too long · Esc, then shorten it",
+    },
+    {
+      name: "needStatus crash_loop",
+      label: "⚠ This request crashed fx twice · Enter to retry, Esc to cancel",
+      shortLabel: "⚠ Crashed fx twice · Enter retries, Esc cancels",
+    },
+    {
+      name: "needStatus stale",
+      label: "⚠ Interrupted more than a day ago · Enter to resume, Esc to cancel",
+      shortLabel: "⚠ Over a day old · Enter resumes, Esc cancels",
+    },
+  ];
+
+  const unexpectedUnsettled: Array<{ name: string; cols: number; rendered: string }> = [];
+  for (const row of stoppedRows) {
+    for (const cols of [80, 40, 32]) {
+      const rendered = wrapStaticActivityRow(row.label, cols, {
+        shortLabel: row.shortLabel,
+        preserveTrailingContext: true,
+      });
+      if (!turnSettled(`${rendered}\n\n┃`)) {
+        unexpectedUnsettled.push({ name: row.name, cols, rendered });
+      }
+    }
+  }
+  expect(unexpectedUnsettled).toEqual([]);
 });
 
 test("FXC-2117: turnSettled still settles on non-live terminal failure and finished recovery notices", () => {
