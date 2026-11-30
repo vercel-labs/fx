@@ -2110,8 +2110,10 @@ fn handleSteeringPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonr
     // libfx kernel hosts steer through `libfx/steer`.
     if (state.cfg.minimalKernel()) return writePromptInProgress(state, alloc, msg.id);
     const params = msg.params_raw orelse return writePromptInProgress(state, alloc, msg.id);
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch
-        return writePromptInProgress(state, alloc, msg.id);
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return writePromptInProgress(state, alloc, msg.id),
+    };
     defer parsed.deinit();
     if (parsed.value != .object or !(acp_types.fxMetaBool(parsed.value.object, "steer") orelse false)) {
         return writePromptInProgress(state, alloc, msg.id);
@@ -2930,12 +2932,15 @@ fn requireActiveSessionTarget(
         });
         return false;
     };
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch {
-        try state.writer.writeError(alloc, msg.id, .{
-            .code = ErrorCode.invalid_params,
-            .message = "Invalid params",
-        });
-        return false;
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            try state.writer.writeError(alloc, msg.id, .{
+                .code = ErrorCode.invalid_params,
+                .message = "Invalid params",
+            });
+            return false;
+        },
     };
     defer parsed.deinit();
     return requireParsedActiveSessionTarget(state, alloc, msg.id, parsed.value);
@@ -4462,11 +4467,13 @@ fn handleCloseSession(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Messa
         .code = ErrorCode.invalid_params,
         .message = "Missing params",
     });
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch
-        return state.writer.writeError(alloc, msg.id, .{
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,
             .message = "Invalid params",
-        });
+        }),
+    };
     defer parsed.deinit();
     const session_id = namedSessionIdOf(parsed.value) orelse
         return state.writer.writeError(alloc, msg.id, .{
@@ -4501,8 +4508,10 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
         .message = "Missing params",
     });
 
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch
-        return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Invalid params" });
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Invalid params" }),
+    };
     defer parsed.deinit();
 
     const root = parsed.value;
@@ -5229,8 +5238,10 @@ fn handleSetMode(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !
         .message = "Missing params",
     });
 
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch
-        return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Invalid params" });
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Invalid params" }),
+    };
     defer parsed.deinit();
 
     if (!try requireParsedActiveSessionTarget(state, alloc, msg.id, parsed.value)) return;
