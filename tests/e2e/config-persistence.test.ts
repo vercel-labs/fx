@@ -1731,6 +1731,10 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         ]);
         const tooLong = await runFx(["config", "set", "sandbox_project", "a".repeat(101)], { cwd, env });
         expect(tooLong.code).toBe(2);
+        const dotTeam = await runFx(["config", "set", "sandbox_team", ".."], { cwd, env });
+        expect(dotTeam.code).toBe(2);
+        const dotProj = await runFx(["config", "set", "sandbox_project", "."], { cwd, env });
+        expect(dotProj.code).toBe(2);
         expect(settings()).toEqual({ sandbox_team: "acme" });
 
         const unset = await runFx(["config", "unset", "sandbox_team"], { cwd, env });
@@ -1738,6 +1742,14 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         expect(settings()).toEqual({});
         const unsetGet = await runFx(["config", "get", "sandbox_team"], { cwd, env });
         expect([unsetGet.code, unsetGet.stdout]).toEqual([1, ""]);
+
+        writeFileSync(settingsPath, JSON.stringify({ sandbox_team: "bad team", sandbox_project: "bad/proj" }) + "\n", { mode: 0o600 });
+        const badTeamGet = await runFx(["config", "get", "sandbox_team"], { cwd, env });
+        expect([badTeamGet.code, badTeamGet.stdout]).toEqual([1, ""]);
+        expect(badTeamGet.stderr).toContain("malformed_settings");
+        const badProjGet = await runFx(["config", "get", "sandbox_project"], { cwd, env });
+        expect([badProjGet.code, badProjGet.stdout]).toEqual([1, ""]);
+        expect(badProjGet.stderr).toContain("malformed_settings");
       } finally {
         rmSync(root, { recursive: true, force: true });
       }

@@ -37,13 +37,35 @@ pub fn killAndReap(child: *std.process.Child, label: []const u8) void {
             return;
         },
     };
-    var status: c_int = undefined;
-    while (true) switch (std.posix.errno(std.c.waitpid(pid, &status, 0))) {
-        .INTR => continue,
-        else => break,
-    };
+    reapBlocking(pid);
     child.id = null;
 }
+
+/// Waits without a bound until `pid` is reaped, and asks again while the
+/// wait is interrupted. Only for a child that is sure to end, such as one
+/// sent SIGKILL.
+pub fn reapBlocking(pid: std.posix.pid_t) void {
+    var system: BlockingWaitpid = .{};
+    reapBlockingWith(pid, &system);
+}
+
+/// `waiter.waitpid(pid, status)` makes one blocking call. Tests pass a fake
+/// waiter.
+fn reapBlockingWith(pid: std.posix.pid_t, waiter: anytype) void {
+    while (true) {
+        var status: c_int = undefined;
+        const reply = waiter.waitpid(pid, &status);
+        if (reply.waited == -1 and reply.err == .INTR) continue;
+        return;
+    }
+}
+
+const BlockingWaitpid = struct {
+    fn waitpid(_: *BlockingWaitpid, pid: std.posix.pid_t, status: *c_int) WaitpidResult {
+        const waited = std.c.waitpid(pid, status, 0);
+        return .{ .waited = waited, .err = std.posix.errno(waited) };
+    }
+};
 
 const WaitStep = enum { retry, still_running, exited, failed };
 
@@ -57,13 +79,14 @@ fn classifyWaitpid(pid: std.posix.pid_t, waited: std.posix.pid_t, err: std.posix
 }
 
 /// One waitpid call and the errno it set. `err` is read right after the call.
-const WaitpidResult = struct {
+pub const WaitpidResult = struct {
     waited: std.posix.pid_t,
     err: std.posix.E,
 };
 
-const SystemWaitpid = struct {
-    fn waitpid(_: *SystemWaitpid, pid: std.posix.pid_t, status: *c_int) WaitpidResult {
+/// The waiter that makes the real non-blocking waitpid call.
+pub const SystemWaitpid = struct {
+    pub fn waitpid(_: *SystemWaitpid, pid: std.posix.pid_t, status: *c_int) WaitpidResult {
         const waited = std.c.waitpid(pid, status, std.c.W.NOHANG);
         return .{ .waited = waited, .err = std.posix.errno(waited) };
     }
@@ -74,21 +97,34 @@ fn reapExited(child: *std.process.Child) !?std.process.Child.Term {
     return reapExitedWith(child, &system);
 }
 
-/// `waiter.waitpid(pid, status)` makes one call. Tests pass a fake waiter.
-fn reapExitedWith(child: *std.process.Child, waiter: anytype) !?std.process.Child.Term {
-    const pid = child.id orelse return error.WaitFailed;
+pub const PollResult = enum { still_running, exited, failed };
+
+/// Asks without blocking whether `pid` has exited, and asks again while the
+/// call is interrupted. On `.exited` the child is reaped and `status` holds
+/// how it ended. `waiter.waitpid(pid, status)` makes one call; tests pass a
+/// fake waiter.
+pub fn pollExit(pid: std.posix.pid_t, status: *c_int, waiter: anytype) PollResult {
     while (true) {
-        var status: c_int = undefined;
-        const reply = waiter.waitpid(pid, &status);
+        const reply = waiter.waitpid(pid, status);
         switch (classifyWaitpid(pid, reply.waited, reply.err)) {
             .retry => continue,
-            .still_running => return null,
-            .failed => return error.WaitFailed,
-            .exited => {
-                child.id = null;
-                return termFromStatus(status);
-            },
+            .still_running => return .still_running,
+            .exited => return .exited,
+            .failed => return .failed,
         }
+    }
+}
+
+fn reapExitedWith(child: *std.process.Child, waiter: anytype) !?std.process.Child.Term {
+    const pid = child.id orelse return error.WaitFailed;
+    var status: c_int = undefined;
+    switch (pollExit(pid, &status, waiter)) {
+        .still_running => return null,
+        .failed => return error.WaitFailed,
+        .exited => {
+            child.id = null;
+            return termFromStatus(status);
+        },
     }
 }
 
@@ -250,4 +286,13 @@ test "waitWithDeadline fails on a waitpid error that is not EINTR" {
     };
     try std.testing.expectError(error.WaitFailed, reapExitedWith(&child, &fake));
     try std.testing.expectEqual(@as(usize, 1), fake.calls);
+}
+
+test "a blocking reap that a signal interrupted waits again until the child is reaped" {
+    var fake = FakeWaitpid{ .replies = &.{
+        .{ .waited = -1, .err = .INTR },
+        .{ .waited = 7, .err = .SUCCESS },
+    } };
+    reapBlockingWith(7, &fake);
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
 }

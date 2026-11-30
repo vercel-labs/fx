@@ -158,20 +158,6 @@ pub const Registry = struct {
         return null;
     }
 
-    /// The first noted request waiting on `root_id`, matching the set `refuseNoted`
-    /// answers. The caller frees it.
-    pub fn firstNotedRequest(
-        self: *Registry,
-        alloc: Allocator,
-        root_id: []const u8,
-    ) Error!?PendingRequest {
-        self.mutex.lockUncancelable(io_mod.getIo());
-        defer self.mutex.unlock(io_mod.getIo());
-        if (self.closed) return error.RegistryClosed;
-        const index = self.firstNotedIndexLocked(root_id) orelse return null;
-        return try dupePendingRequestLocked(alloc, &self.bindings.items[index]);
-    }
-
     /// Snapshots the request ids of every currently noted request waiting on
     /// `root_id`, so a caller can ask only approvals left unanswered by the
     /// ended turn without stealing newly posted requests (`AskClient`).

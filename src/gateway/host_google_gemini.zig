@@ -134,6 +134,7 @@ fn mapHttpError(
     );
     return .{ .failed = .{
         .kind = plan.kind,
+        .needs_account_change = plan.needs_account_change,
         .http_status = opened.status,
         .detail = detail,
         .retry_after_seconds = plan.retry_after_seconds,

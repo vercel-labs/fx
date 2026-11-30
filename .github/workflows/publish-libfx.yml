@@ -287,19 +287,19 @@ jobs:
           # LIBFX_VERSION sets the version of libfx, of each platform's
           # package, and of the optional dependencies that pin them.
           node sdk/scripts/package-libfx.mjs sdk/dist native-addons/*.node
-          cp sdk/dist/libfx/package.json /tmp/libfx-manifest.json
-          npm pack ./sdk/dist/libfx --ignore-scripts --json > /tmp/libfx-pack.json
-          mv "$(jq -r '.[0].filename' /tmp/libfx-pack.json)" libfx-package.tgz
+          cp sdk/dist/libfx/package.json "$RUNNER_TEMP/libfx-manifest.json"
+          npm pack ./sdk/dist/libfx --ignore-scripts --json > "$RUNNER_TEMP/libfx-pack.json"
+          mv "$(jq -r '.[0].filename' "$RUNNER_TEMP/libfx-pack.json")" libfx-package.tgz
           mkdir libfx-native
           for package in sdk/dist/libfx-*/; do
             npm pack "./$package" --ignore-scripts --pack-destination libfx-native --json
-          done | jq -s add > /tmp/libfx-native-pack.json
+          done | jq -s add > "$RUNNER_TEMP/libfx-native-pack.json"
           sha256sum libfx-package.tgz libfx-native/*.tgz > libfx-packages.sha256
 
       - name: Validate package archive
         run: |
           node -e '
-            const report = require("/tmp/libfx-pack.json")[0];
+            const report = require(`${process.env.RUNNER_TEMP}/libfx-pack.json`)[0];
             const names = new Set(report.files.map(({ path }) => path));
             const required = [
               "package.json", "README.md", "LICENSE", "browser.js", "browser-agent.js", "browser-terminal.js", "node.js", "node.cjs", "node-wasm.js", "bundled-asset.js", "fx-sdk.js", "engine.js", "xterm.js", "wasm-runtime.js", "wasm-terminal.js", "wasm-module.js",
@@ -320,8 +320,8 @@ jobs:
       - name: Validate platform package archives
         run: |
           node -e '
-            const manifest = require("/tmp/libfx-manifest.json");
-            const reports = require("/tmp/libfx-native-pack.json");
+            const manifest = require(`${process.env.RUNNER_TEMP}/libfx-manifest.json`);
+            const reports = require(`${process.env.RUNNER_TEMP}/libfx-native-pack.json`);
             const pinned = manifest.optionalDependencies;
             const names = reports.map(({ name }) => name).sort();
             if (names.join() !== Object.keys(pinned).sort().join()) throw new Error(`packed platform packages ${names.join(", ")} do not match the pinned ${Object.keys(pinned).join(", ")}`);
@@ -517,7 +517,7 @@ jobs:
           mkdir registry
           for archive in libfx-package.tgz libfx-native/*.tgz; do
             name=$(tar -xzOf "$archive" package/package.json | jq -r .name)
-            npm pack "${name}@${LIBFX_VERSION}" --ignore-scripts --registry=https://registry.npmjs.org/ --pack-destination registry --json > /tmp/libfx-registry-pack.json
-            cmp "$archive" "registry/$(jq -r '.[0].filename' /tmp/libfx-registry-pack.json)"
+            npm pack "${name}@${LIBFX_VERSION}" --ignore-scripts --registry=https://registry.npmjs.org/ --pack-destination registry --json > "$RUNNER_TEMP/libfx-registry-pack.json"
+            cmp "$archive" "registry/$(jq -r '.[0].filename' "$RUNNER_TEMP/libfx-registry-pack.json")"
             echo "verified ${name}@${LIBFX_VERSION}"
           done

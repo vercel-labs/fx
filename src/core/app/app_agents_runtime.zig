@@ -41,6 +41,7 @@ const worker_runtime = @import("../agent/worker_runtime.zig");
 const permission_request = @import("../permissions/permission_request.zig");
 const io_mod = @import("../shared/io.zig");
 const testing_event = @import("../shared/testing_event.zig");
+const testing_threads = @import("../shared/testing_threads.zig");
 const activity_status = @import("../output/activity_status.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const shared_theme = @import("../shared/theme.zig");
@@ -155,8 +156,8 @@ pub const ChildAgent = struct {
     /// Whether it has events for the loop to handle or assistant text left to
     /// pace out in `pacer`, the pacer that holds its text: its own slot's
     /// while it is hidden, the app's while it is on screen (`pacerOf`).
-    fn hasUnapplied(self: *ChildAgent, pacer: *AssistantPacer) bool {
-        return self.agent.worker.hasPendingEvents() or pacer.hasPending() or pacer.hasTail();
+    fn hasUnapplied(self: *ChildAgent, pacer: *AssistantPacer, worker: WorkerRead) bool {
+        return worker.eventsPending(&self.agent) or pacer.hasPending() or pacer.hasTail();
     }
 };
 
@@ -373,7 +374,8 @@ pub const TraceRow = struct {
     name: []const u8,
     profile: []const u8,
     title: []const u8,
-    /// What it is doing, as the agent list says, such as `needs_you`.
+    /// What it is doing, as the agent list says, such as `needs_you`, or
+    /// `unavailable` in a crash report while its worker lock is busy.
     state: []const u8,
     model: []const u8,
     effort: []const u8,
@@ -416,11 +418,11 @@ fn moreUrgent(a: InstanceState, b: InstanceState) InstanceState {
 /// `request_waits` is whether the agent's status row shows a request that
 /// waits for the user. `last_end` is how a subagent's last turn ended, and
 /// `.done` for an instance, whose states it never changes.
-fn instanceState(agent: *agents.Agent, request_waits: bool, last_end: LastEnd) InstanceState {
+fn instanceState(agent: *agents.Agent, request_waits: bool, last_end: LastEnd, worker: WorkerRead) InstanceState {
     if (agent.approval_prompt.isActive()) return .needs_approval;
     if (agent.question_prompt.isActive()) return .has_question;
     if (request_waits) return .needs_you;
-    if (turnInFlight(agent)) return .working;
+    if (worker.inFlight(agent)) return .working;
     if (agent.finished_unseen) return .finished;
     return switch (last_end) {
         .done => .idle,
@@ -433,6 +435,31 @@ fn instanceState(agent: *agents.Agent, request_waits: bool, last_end: LastEnd) I
 fn turnInFlight(agent: *agents.Agent) bool {
     return agent.worker.isProcessing() or agent.worker.queuedPromptCount() > 0;
 }
+
+/// How an agent's state reads its worker. `live` takes the worker lock for
+/// each read, and only for a read the state turns on. `snapshot` is what one
+/// try of that lock read, for a crash report, which never waits on a worker
+/// (`Runtime.traceRows`).
+const WorkerRead = union(enum) {
+    live,
+    snapshot: *const worker_runtime.StateSnapshot,
+
+    /// `turnInFlight`.
+    fn inFlight(self: WorkerRead, agent: *agents.Agent) bool {
+        return switch (self) {
+            .live => turnInFlight(agent),
+            .snapshot => |state| state.processing or state.queued_count > 0,
+        };
+    }
+
+    /// Whether events wait for the main loop.
+    fn eventsPending(self: WorkerRead, agent: *agents.Agent) bool {
+        return switch (self) {
+            .live => agent.worker.hasPendingEvents(),
+            .snapshot => |state| state.pending_event_count > 0,
+        };
+    }
+};
 
 /// Whether a request that waits for `need` is one a subagent's parent may
 /// send again: a refused or a day-old one. A sign-in, credits, the content
@@ -525,17 +552,17 @@ test "a failed or stopped row asks no more of the user than an idle one and sort
 
 test "an agent's state says how its last turn ended only when nothing else claims the row" {
     var agent: agents.Agent = .{};
-    try std.testing.expectEqual(InstanceState.idle, instanceState(&agent, false, .done));
-    try std.testing.expectEqual(InstanceState.failed, instanceState(&agent, false, .failed));
-    try std.testing.expectEqual(InstanceState.stopped, instanceState(&agent, false, .stopped));
+    try std.testing.expectEqual(InstanceState.idle, instanceState(&agent, false, .done, .live));
+    try std.testing.expectEqual(InstanceState.failed, instanceState(&agent, false, .failed, .live));
+    try std.testing.expectEqual(InstanceState.stopped, instanceState(&agent, false, .stopped, .live));
     // A request only the user can continue outranks it.
-    try std.testing.expectEqual(InstanceState.needs_you, instanceState(&agent, true, .failed));
+    try std.testing.expectEqual(InstanceState.needs_you, instanceState(&agent, true, .failed, .live));
     // So does a turn going: the next turn starts over.
     agent.worker.worker_processing = true;
-    try std.testing.expectEqual(InstanceState.working, instanceState(&agent, false, .failed));
-    try std.testing.expectEqual(InstanceState.working, instanceState(&agent, false, .stopped));
+    try std.testing.expectEqual(InstanceState.working, instanceState(&agent, false, .failed, .live));
+    try std.testing.expectEqual(InstanceState.working, instanceState(&agent, false, .stopped, .live));
     agent.worker.worker_processing = false;
-    try std.testing.expectEqual(InstanceState.failed, instanceState(&agent, false, .failed));
+    try std.testing.expectEqual(InstanceState.failed, instanceState(&agent, false, .failed, .live));
 }
 
 test "a subagent's footer name says how its last turn ended once no turn is going" {
@@ -1084,10 +1111,44 @@ pub fn Runtime(comptime App: type) type {
             try body(context, app, agent);
         }
 
+        /// Runs `body` with `agent` in context and where its draft lives:
+        /// null for the composer while `agent` is on screen, or its stashed
+        /// draft while it is hidden, with its transcript on the screen as
+        /// `visitScreen` puts it. Returns false, running nothing, when no
+        /// open agent is at `agent`, which is compared by address only.
+        pub fn withAgentDraft(
+            app: *App,
+            agent: *const anyopaque,
+            context: anytype,
+            comptime body: fn (@TypeOf(context), *App, ?*composer_stash.State) anyerror!void,
+        ) !bool {
+            if (agent == @as(*const anyopaque, agents.screenAgentOf(app))) {
+                try body(context, app, null);
+                return true;
+            }
+            if (comptime !@hasField(App, "screen_owner")) return false;
+            const Target = struct { agent: *agents.Agent, screen: *ScreenSlot };
+            const target: Target = if (agent == @as(*const anyopaque, &app.main_agent))
+                .{ .agent = &app.main_agent, .screen = &app.main_screen }
+            else for (app.child_agents.items) |child| {
+                if (agent == @as(*const anyopaque, &child.agent)) break .{ .agent = &child.agent, .screen = &child.screen };
+            } else return false;
+            const Visit = struct {
+                context: @TypeOf(context),
+                draft: *composer_stash.State,
+
+                fn run(self: @This(), visited: *App, _: *agents.Agent) anyerror!void {
+                    try body(self.context, visited, self.draft);
+                }
+            };
+            try visitScreen(app, target.agent, target.screen, Visit{ .context = context, .draft = &target.screen.draft }, Visit.run);
+            return true;
+        }
+
         /// True when the hidden `child` has events for the loop to handle or
         /// assistant text left to pace out.
         pub fn hasPendingWork(child: *ChildAgent) bool {
-            return child.hasUnapplied(&child.screen.pacer);
+            return child.hasUnapplied(&child.screen.pacer, .live);
         }
 
         /// Handles the work of every hidden agent that has any, each in its
@@ -1486,6 +1547,9 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !@hasField(App, "model_choice_target")) return;
             if (app.model_choice_target == null) return;
             if (modelPickerHolds(app)) return;
+            if (comptime @hasField(App, "hook_gate")) {
+                if (app.hook_gate.holdsPickerChoice()) return;
+            }
             app.model_choice_target = null;
             // The person left the picker without a choice: the card comes
             // back, and so does the draft the picker borrowed the composer for.
@@ -2149,7 +2213,8 @@ pub fn Runtime(comptime App: type) type {
         /// Logs the work each agent still holds as fx exits for an upgrade's
         /// restart. After Ctrl+G's checks only reports can be here: queued
         /// work refuses Ctrl+G (`queuedWorkElsewhere`), a prompt sent during
-        /// the wait stays in the composer, and a message is refused
+        /// the wait goes out and the restart waits until it has run
+        /// (`restartWhenIdleForPrompt`), and a message is refused
         /// (`reserveMessagePlace`, `WorkerRuntime.postMailWith`). Each report
         /// stays owed in its parent's log and comes again after the restart.
         pub fn logHeldWork(app: *App) void {
@@ -2409,16 +2474,16 @@ pub fn Runtime(comptime App: type) type {
         pub fn anyStashedDraft(app: *const App) bool {
             if (comptime @hasField(App, "instances")) {
                 if (app.instances.agents_menu.draft) |*draft| {
-                    if (draft.hasDraft()) return true;
+                    if (draft.holdsInput()) return true;
                 }
             }
             if (comptime @hasField(App, "main_screen")) {
-                if (app.main_screen.draft.hasDraft()) return true;
+                if (app.main_screen.draft.holdsInput()) return true;
             }
             if (comptime @hasField(App, "child_agents")) {
                 for (app.child_agents.items) |child| {
                     if (comptime @hasField(@TypeOf(child.*), "screen")) {
-                        if (child.screen.draft.hasDraft()) return true;
+                        if (child.screen.draft.holdsInput()) return true;
                     }
                 }
             }
@@ -3207,8 +3272,9 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// The app's subagents in the order they started, for `/trace`.
-        /// Main loop only. `alloc` owns each row's `status`.
-        pub fn traceRows(app: *App, alloc: Allocator, out: *std.ArrayList(TraceRow)) !void {
+        /// Main loop only. `alloc` owns each row's `status`. A crash report
+        /// (`crash_report`) never waits on a subagent's worker.
+        pub fn traceRows(app: *App, alloc: Allocator, out: *std.ArrayList(TraceRow), crash_report: bool) !void {
             for (app.child_agents.items) |child| {
                 const agent = &child.agent;
                 if (agent.role != .subagent) continue;
@@ -3218,13 +3284,24 @@ pub fn Runtime(comptime App: type) type {
                     .name = child.name,
                     .profile = if (child.profile.len > 0) child.profile else profiles.main_name,
                     .title = agent.session_title.items,
-                    .state = @tagName(stateOf(app, child)),
+                    .state = try traceState(app, child, alloc, crash_report),
                     .model = model,
                     .effort = effortLabel(app, agent, model),
                     .status = try statusText(app, child, alloc),
                     .host = child.parent_host,
                 });
             }
+        }
+
+        /// What `child`'s trace row says it is doing. A crash report reads its
+        /// worker in one try of the worker lock, and says `unavailable` while
+        /// another thread holds it, so the save never waits on a worker
+        /// (`RULES.md` R2.3).
+        fn traceState(app: *App, child: *ChildAgent, alloc: Allocator, crash_report: bool) ![]const u8 {
+            if (!crash_report) return @tagName(stateOf(app, child));
+            const worker = (try child.agent.worker.trySnapshotState(alloc)) orelse return "unavailable";
+            defer worker.deinit(alloc);
+            return @tagName(stateRead(app, child, .{ .snapshot = &worker }));
         }
 
         /// A copy of the label on agent `target`'s status row, or empty.
@@ -3277,7 +3354,7 @@ pub fn Runtime(comptime App: type) type {
         /// finish while the reply is shown. Its reply reaches the history
         /// only after that.
         fn resultPending(app: *App, child: *ChildAgent) bool {
-            return child.hasUnapplied(pacerOf(app, child));
+            return child.hasUnapplied(pacerOf(app, child), .live);
         }
 
         /// What agent `target`, null for the first instance, waits for or
@@ -3290,6 +3367,11 @@ pub fn Runtime(comptime App: type) type {
         /// says how its last turn ended: failed or stopped, else idle, and
         /// an instance stays idle (`LastEnd`).
         fn stateOf(app: *App, target: ?*ChildAgent) InstanceState {
+            return stateRead(app, target, .live);
+        }
+
+        /// `stateOf`, reading the agent's worker as `worker` says.
+        fn stateRead(app: *App, target: ?*ChildAgent, worker: WorkerRead) InstanceState {
             if (target) |child| {
                 if (app.approval_lender == child) return .needs_approval;
                 if (app.question_lender == child) return .has_question;
@@ -3302,11 +3384,11 @@ pub fn Runtime(comptime App: type) type {
                 if (parentRoutedApproval(child) and child.agent.approval_prompt.isActive()) return .working;
             }
             const last_end: LastEnd = if (target) |child| (if (child.agent.role == .subagent) child.last_end else .done) else .done;
-            const state = instanceState(targetAgent(app, target), requestWaitsForUser(app, target), last_end);
+            const state = instanceState(targetAgent(app, target), requestWaitsForUser(app, target), last_end, worker);
             const child = target orelse return state;
             if (child.agent.role != .subagent) return state;
             return switch (state) {
-                .idle, .finished, .failed, .stopped => if (resultPending(app, child)) .working else state,
+                .idle, .finished, .failed, .stopped => if (child.hasUnapplied(pacerOf(app, child), worker)) .working else state,
                 .working, .waiting, .needs_approval, .has_question, .needs_you => state,
             };
         }
@@ -4065,6 +4147,9 @@ pub fn Runtime(comptime App: type) type {
                 if (menu.highlight == .agent and menu.highlight.agent == child) menu.highlight = .on_screen;
                 if (menu.origin == .agent and menu.origin.agent == child) menu.origin = .on_screen;
             }
+            // A clipboard read it started finishes without it, before a new
+            // agent can take its address.
+            if (comptime @hasField(App, "clipboard_read")) app.clipboard_read.forget(&child.agent);
             if (!released) return;
             child.screen.deinit(app.alloc);
             if (child.name.len > 0) app.alloc.free(child.name);
@@ -4450,9 +4535,10 @@ test "a slot thread's hand-off returns once the main loop takes it" {
     var cancel = std.atomic.Value(bool).init(false);
     // The loop side never runs here, so the turn is never read.
     var post = Post{ .turn = undefined };
+    var stopping = std.atomic.Value(bool).init(false);
     const Loop = struct {
-        fn take(box: *Handoffs) void {
-            while (true) {
+        fn take(box: *Handoffs, stop: *std.atomic.Value(bool)) void {
+            while (!stop.load(.acquire)) {
                 box.mutex.lockUncancelable(io_mod.getIo());
                 if (box.posts.pop()) |taken| {
                     taken.settle(.taken);
@@ -4464,9 +4550,15 @@ test "a slot thread's hand-off returns once the main loop takes it" {
             }
         }
     };
-    const thread = try std.Thread.spawn(.{}, Loop.take, .{&handoffs});
-    try postAndWait(&handoffs, &post, &cancel);
-    thread.join();
+    // The loop thread joins once when this block ends, so a failing step below
+    // cannot leave it running; the loop waits for a post, so a failed post stops
+    // it before the join.
+    {
+        const thread = try std.Thread.spawn(.{}, Loop.take, .{ &handoffs, &stopping });
+        defer thread.join();
+        errdefer stopping.store(true, .release);
+        try postAndWait(&handoffs, &post, &cancel);
+    }
     try std.testing.expectEqual(Post.State.taken, post.state.load(.acquire));
 }
 
@@ -4495,7 +4587,9 @@ test "a hand-off whose cancel is already set is never queued for the main loop" 
     try std.testing.expectEqual(@as(usize, 0), handoffs.posts.capacity);
 }
 
-test "the cancel a run's wait repeats ends the question that run waits on" {
+/// Runs a question beside the cancel of the run that waits on it; `starter`
+/// starts the asker and the waiter.
+fn cancelBesideQuestion(starter: *testing_threads.Starter) !void {
     const alloc = std.testing.allocator;
     var worker = worker_runtime.WorkerRuntime{};
     defer worker.deinit(alloc);
@@ -4544,21 +4638,42 @@ test "the cancel a run's wait repeats ends the question that run waits on" {
 
     var answered = std.atomic.Value(bool).init(false);
     var returned: std.Io.Event = .unset;
-    const asker = try std.Thread.spawn(.{}, Side.ask, .{ &worker, &entries, &answered, &returned });
     var outcome: agents.ChildRunCompletion.Outcome = .completed;
-    const waiter = try std.Thread.spawn(.{}, Side.wait, .{ &completion, &cancel, &worker, &outcome });
-    const opened = Side.questionOpens(&worker);
-    cancel.store(true, .seq_cst);
-    const ended = opened and testing_event.setInTime(&returned);
-    // A question that stayed open is released, so the test fails instead of hanging.
-    if (!ended) worker.requestStop();
-    completion.finish(.cancelled);
-    waiter.join();
-    asker.join();
+    var opened = false;
+    var ended = false;
+    // Both threads join once when this block ends, so a failing assertion below
+    // cannot join one twice.
+    {
+        const asker = try starter.spawn(Side.ask, .{ &worker, &entries, &answered, &returned });
+        defer asker.join();
+        // The asker waits until an answer or a stop, so a failed waiter start
+        // must stop it before its join.
+        errdefer worker.requestStop();
+        const waiter = try starter.spawn(Side.wait, .{ &completion, &cancel, &worker, &outcome });
+        defer waiter.join();
+        opened = Side.questionOpens(&worker);
+        cancel.store(true, .seq_cst);
+        ended = opened and testing_event.setInTime(&returned);
+        // A question that stayed open is released, so the test fails instead of hanging.
+        if (!ended) worker.requestStop();
+        completion.finish(.cancelled);
+    }
     try std.testing.expect(opened);
     try std.testing.expect(ended);
     try std.testing.expect(!answered.load(.acquire));
     try std.testing.expectEqual(agents.ChildRunCompletion.Outcome.cancelled, outcome);
+}
+
+test "the cancel a run's wait repeats ends the question that run waits on" {
+    var starter: testing_threads.Starter = .{};
+    try cancelBesideQuestion(&starter);
+}
+
+test "a waiter that cannot start still ends the asker's question" {
+    // The asker blocks until an answer or a stop, so the failed waiter start
+    // must stop it, or the asker's join never returns.
+    var starter: testing_threads.Starter = .{ .fail_at = 1 };
+    try std.testing.expectError(error.SystemResources, cancelBesideQuestion(&starter));
 }
 
 test "the switch list follows the registry's start order, with an unlisted agent kept after it" {

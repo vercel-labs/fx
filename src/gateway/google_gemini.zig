@@ -85,7 +85,7 @@ pub fn resolveThinkingLevel(
 }
 
 /// Caller owns the returned slice.
-pub fn unsupportedThinkingLevelMessage(
+fn unsupportedThinkingLevelMessage(
     alloc: Allocator,
     model_id: []const u8,
     effort: types.ReasoningEffort,
@@ -111,7 +111,7 @@ fn writeUnsupportedThinkingLevelMessage(
         count += 1;
     }
     if (count == 0) {
-        try writer.writeAll("; model is not in the Gemini catalog");
+        try writer.writeAll("; model has no known thinking levels");
     }
 }
 
@@ -170,7 +170,7 @@ fn selectBaseUrl(override_url: ?[]const u8) ![]const u8 {
 }
 
 /// Caller owns the returned endpoint URL.
-pub fn selectEndpointForRoute(alloc: Allocator, route: Route, override_url: ?[]const u8) ![]u8 {
+fn selectEndpointForRoute(alloc: Allocator, route: Route, override_url: ?[]const u8) ![]u8 {
     const path = switch (route) {
         .api_key => api_key_path,
         .plan => plan_path,
@@ -180,7 +180,7 @@ pub fn selectEndpointForRoute(alloc: Allocator, route: Route, override_url: ?[]c
 
 /// The model list URL for one page; both routes list models at the same
 /// path. `page_token` is percent-encoded. Caller owns the returned URL.
-pub fn selectModelsUrl(alloc: Allocator, override_url: ?[]const u8, page_token: ?[]const u8) ![]u8 {
+fn selectModelsUrl(alloc: Allocator, override_url: ?[]const u8, page_token: ?[]const u8) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     out.writer.print("{s}{s}?pageSize={d}", .{ try selectBaseUrl(override_url), models_path, models_page_size }) catch return error.OutOfMemory;
@@ -204,7 +204,7 @@ pub fn modelsUrl(alloc: Allocator, page_token: ?[]const u8) ![]u8 {
 }
 
 /// Caller owns the returned endpoint URL.
-pub fn selectInteractionsEndpoint(alloc: Allocator, override_url: ?[]const u8) ![]u8 {
+fn selectInteractionsEndpoint(alloc: Allocator, override_url: ?[]const u8) ![]u8 {
     return selectEndpointForRoute(alloc, .api_key, override_url);
 }
 
@@ -298,6 +298,7 @@ pub fn formatResetDuration(alloc: Allocator, seconds: u64) Allocator.Error![]u8 
 pub const HttpFailurePlan = struct {
     kind: stream_provider.FailureKind,
     daily_limit: bool = false,
+    needs_account_change: bool = false,
     message: []u8,
     interactive_message: ?[]u8 = null,
     retry_after_seconds: ?u64,
@@ -452,6 +453,7 @@ fn planRouteNotEntitledFailure(
     );
     return .{
         .kind = .forbidden,
+        .needs_account_change = true,
         .message = message,
         .interactive_message = interactive_message,
         .retry_after_seconds = retry_after_seconds,
@@ -464,6 +466,7 @@ fn refusedApiKeyFailure(alloc: Allocator, retry_after_seconds: ?u64) Allocator.E
     const interactive_message = try alloc.dupe(u8, refused_api_key_tui_message);
     return .{
         .kind = .forbidden,
+        .needs_account_change = true,
         .message = message,
         .interactive_message = interactive_message,
         .retry_after_seconds = retry_after_seconds,
@@ -683,6 +686,7 @@ pub fn streamPrepared(
             .failed = .{
                 .kind = plan.kind,
                 .daily_limit = plan.daily_limit,
+                .needs_account_change = plan.needs_account_change,
                 .http_status = response.head.status,
                 .detail = detail,
                 .interactive_detail = interactive_detail,
@@ -1088,6 +1092,62 @@ test "a model only the live list names sends no thinking level on auto and refus
         error.UnsupportedGoogleThinkingLevel,
         resolveThinkingLevel("gemini-3.8-flash", types.ReasoningEffort.literal("high")),
     );
+    const msg = try unsupportedThinkingLevelMessage(alloc, "gemini-3.8-flash", types.ReasoningEffort.literal("high"));
+    defer alloc.free(msg);
+    try std.testing.expectEqualStrings("gemini-3.8-flash does not support reasoning effort \"high\"; model has no known thinking levels", msg);
+}
+
+test "each Google model sends the exact thinking level for every fx effort or refuses it" {
+    const alloc = std.testing.allocator;
+    const literal = types.ReasoningEffort.literal;
+    const efforts = [_]types.ReasoningEffort{
+        .auto,             literal("none"), literal("minimal"), literal("low"),
+        literal("medium"), literal("high"), literal("xhigh"),   literal("max"),
+    };
+    // One expected level for each effort above; null means fx refuses the
+    // effort before it builds a body.
+    const Row = struct { model: []const u8, levels: []const ?[]const u8 };
+    const rows = [_]Row{
+        .{ .model = "gemini-4-hydrogen", .levels = &.{ "high", null, null, "low", "medium", "high", "xhigh", null } },
+        .{ .model = "gemini-4-neon", .levels = &.{ "high", null, null, "low", "medium", "high", "xhigh", null } },
+        .{ .model = "gemini-4-carbon", .levels = &.{ "medium", null, null, "low", "medium", "high", null, null } },
+        .{ .model = "gemini-3.5-flash-lite", .levels = &.{ "low", null, "minimal", "low", "medium", "high", null, null } },
+        .{ .model = "gemini-flash-lite-latest", .levels = &.{ "low", null, "minimal", "low", "medium", "high", null, null } },
+    };
+    const messages = [_]types.ChatMessage{.{ .role = .user, .content = "Hi." }};
+    for (rows) |row| {
+        for (efforts, row.levels) |effort, level| {
+            errdefer std.debug.print("model={s} effort={s}\n", .{ row.model, effort.label() });
+            const request: stream_provider.RequestData = .{
+                .model = row.model,
+                .messages = &messages,
+                .tool_choice = .none,
+                .provider_options = .{ .reasoning = effort },
+            };
+            const expected = level orelse {
+                if (buildRequest(alloc, request)) |body| {
+                    alloc.free(body);
+                    return error.TestExpectedUnsupportedGoogleThinkingLevel;
+                } else |err| try std.testing.expectEqual(error.UnsupportedGoogleThinkingLevel, err);
+                continue;
+            };
+            const body = try buildRequest(alloc, request);
+            defer alloc.free(body);
+            const field = try alloc.print("\"thinking_level\":\"{s}\"", .{expected});
+            defer alloc.free(field);
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "\"thinking_level\""));
+            try std.testing.expect(std.mem.find(u8, body, field) != null);
+        }
+    }
+
+    const live_only = try buildRequest(alloc, .{
+        .model = "gemini-3.8-flash",
+        .messages = &messages,
+        .tool_choice = .none,
+        .provider_options = .{ .reasoning = .auto },
+    });
+    defer alloc.free(live_only);
+    try std.testing.expect(std.mem.find(u8, live_only, "thinking_level") == null);
 }
 
 test "the model list URL asks for one full page and percent-encodes the page token" {
@@ -1280,6 +1340,7 @@ test "Google Gemini classifyHttpFailure covers every gemini_errors Classificatio
         forbidden_needle: ?[]const u8 = null,
         interactive_forbidden_needle: ?[]const u8 = null,
         expected_retry_after: ?u64 = null,
+        needs_account_change: bool = false,
     }{
         .{
             .status = .too_many_requests,
@@ -1324,6 +1385,7 @@ test "Google Gemini classifyHttpFailure covers every gemini_errors Classificatio
             .kind = .forbidden,
             .needle = "Your Google account needs an active Google AI Pro or Google AI Ultra subscription to use your plan in fx. Upgrade: https://one.google.com/",
             .interactive_needle = "Use a Gemini API key: /provider google api-key",
+            .needs_account_change = true,
         },
         .{
             .route = .api_key,
@@ -1420,6 +1482,7 @@ test "Google Gemini classifyHttpFailure covers every gemini_errors Classificatio
             .kind = .forbidden,
             .needle = "Google refused this Gemini API key. Paste a valid key: fx login google --api-key.",
             .interactive_needle = "Google refused this Gemini API key. Paste a valid key: /provider google api-key",
+            .needs_account_change = true,
             .forbidden_needle = "API key not valid",
         },
         .{
@@ -1429,6 +1492,7 @@ test "Google Gemini classifyHttpFailure covers every gemini_errors Classificatio
             .kind = .forbidden,
             .needle = "Your Google account needs an active Google AI Pro or Google AI Ultra subscription to use your plan in fx. Upgrade: https://one.google.com/",
             .interactive_needle = "Use a Gemini API key: /provider google api-key",
+            .needs_account_change = true,
         },
     };
 
@@ -1437,6 +1501,7 @@ test "Google Gemini classifyHttpFailure covers every gemini_errors Classificatio
         defer alloc.free(plan.message);
         defer if (plan.interactive_message) |msg| alloc.free(msg);
         try std.testing.expectEqual(case.kind, plan.kind);
+        try std.testing.expectEqual(case.needs_account_change, plan.needs_account_change);
         try std.testing.expectEqual(case.expected_retry_after, plan.retry_after_seconds);
         try std.testing.expect(std.mem.find(u8, plan.message, case.needle) != null);
         if (case.forbidden_needle) |forbidden| {
@@ -1475,6 +1540,7 @@ test "Google Gemini refused API key 400 tells the person which key to paste" {
     defer result.deinit(alloc);
 
     try std.testing.expectEqual(stream_provider.FailureKind.forbidden, result.failed.kind);
+    try std.testing.expect(result.failed.needs_account_change);
     try std.testing.expectEqual(std.http.Status.bad_request, result.failed.http_status.?);
     try std.testing.expectEqualStrings(
         "Google refused this Gemini API key. Paste a valid key: fx login google --api-key.",

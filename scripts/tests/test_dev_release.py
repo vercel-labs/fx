@@ -463,11 +463,17 @@ class DevReleaseStepTests(unittest.TestCase):
             for edit, wrong in edits.items():
                 with self.subTest(step=step, edit=edit):
                     self.write_answers({RUNS_PATH: {"workflow_runs": []}})
+                    (self.root / "curl_calls").unlink(missing_ok=True)
                     result = self.run_step(
                         job, step, [OLD_SHA], script=script.replace(call, wrong),
                         EVENT_NAME="schedule", BUILD_SHA=BUILD_SHA, REPO="vercel-labs/fx",
                     )
                     self.assertIn("fake curl refuses", result.stderr, result.stdout + result.stderr)
+                    # The step catches curl's failure, so it goes on, but with
+                    # no commit read: the refused call never answered.
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(self.calls("curl"), 0)
+                    self.assertIn("no readable commit", result.stdout)
 
     def test_channel_falls_back_to_dev_json_without_scheduled_runs(self) -> None:
         self.write_answers({RUNS_PATH: {"workflow_runs": []}})

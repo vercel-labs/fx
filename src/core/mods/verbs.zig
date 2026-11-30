@@ -7,12 +7,16 @@ const cli_flags = @import("../cli/cli_flags.zig");
 const settings_messages = @import("../cli/settings_messages.zig");
 const configured_provider = @import("../config/configured_provider.zig");
 const output_contracts = @import("../output/output_contracts.zig");
+const profiles = @import("../profiles/profiles.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
+const sort_utils = @import("../shared/sort_utils.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const shared_theme = @import("../shared/theme.zig");
 const mods = @import("mods.zig");
+const mcp_config = mods.mcp_config;
 
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
@@ -40,14 +44,16 @@ pub const Surface = enum {
 pub const Verb = enum { list, show, add, update, enable, disable, remove };
 
 const verb_names = [_][]const u8{ "list", "show", "add", "update", "enable", "disable", "remove" };
-const shell_restart_note = " The change applies the next time fx starts.";
+const shell_apply_note = " Skills, agent profiles, and MCP servers apply now. Model connections and themes apply the next time fx starts.";
+const cli_apply_note = " Running fx sessions pick up skills, agent profiles, and MCP servers on their next message. Model connections and themes apply when fx starts.";
+const max_scanned_assets: usize = 256;
 
 pub const Command = union(enum) {
     help: ?Verb,
     list: struct { json: bool = false },
     show: struct { name: []const u8, json: bool = false },
     add: struct { source: []const u8, yes: bool = false },
-    update: struct { name: ?[]const u8 = null },
+    update: struct { name: ?[]const u8 = null, yes: bool = false },
     enable: []const u8,
     disable: []const u8,
     remove: []const u8,
@@ -58,10 +64,12 @@ pub const Parsed = union(enum) {
     usage: struct { verb: ?Verb, message: []const u8 },
 };
 
+pub const PromptVerb = enum { add, update };
+
 pub const PromptOps = struct {
     ctx: ?*anyopaque = null,
     is_tty: *const fn (?*anyopaque) bool = defaultIsTty,
-    confirm: *const fn (?*anyopaque, *Writer, []const u8) anyerror!bool = defaultConfirm,
+    confirm: *const fn (?*anyopaque, *Writer, PromptVerb, []const u8) anyerror!bool = defaultConfirm,
 };
 
 pub const Context = struct {
@@ -72,14 +80,23 @@ pub const Context = struct {
     home: []const u8,
     cancel: ?*const std.atomic.Value(bool) = null,
     prompt: PromptOps = .{},
+    changed: ?*bool = null,
+
+    fn markChanged(self: Context) void {
+        if (self.changed) |flag| flag.* = true;
+    }
 };
 
 fn defaultIsTty(_: ?*anyopaque) bool {
     return std.Io.File.stdin().isTty(io_mod.getIo()) catch false;
 }
 
-fn defaultConfirm(_: ?*anyopaque, err_writer: *Writer, mod_name: []const u8) anyerror!bool {
-    try err_writer.print("\nInstall {f}? [y/N] ", .{text_utils.terminalSafe(mod_name)});
+fn defaultConfirm(_: ?*anyopaque, err_writer: *Writer, verb: PromptVerb, mod_name: []const u8) anyerror!bool {
+    const label = switch (verb) {
+        .add => "Install ",
+        .update => "Update ",
+    };
+    try err_writer.print("\n{s}{f}? [y/N] ", .{ label, text_utils.terminalSafe(mod_name) });
     try err_writer.flush();
 
     var read_buf: [256]u8 = undefined;
@@ -121,10 +138,10 @@ fn verbFlagsFor(comptime docs: []const OptionDoc) VerbFlags {
 
 fn verbFlags(verb: Verb, surface: Surface) VerbFlags {
     return switch (verb) {
-        .add => verbFlagsFor(&builtin_commands.mod_add_options),
+        .add, .update => verbFlagsFor(&builtin_commands.mod_add_options),
         .list => if (surface == .cli) verbFlagsFor(&builtin_commands.mod_list_options) else verbFlagsFor(&.{}),
         .show => if (surface == .cli) verbFlagsFor(&builtin_commands.mod_show_options) else verbFlagsFor(&.{}),
-        .update, .enable, .disable, .remove => verbFlagsFor(&.{}),
+        .enable, .disable, .remove => verbFlagsFor(&.{}),
     };
 }
 
@@ -188,7 +205,7 @@ pub noinline fn parse(arena: Allocator, surface: Surface, args: []const []const 
         },
         .update => {
             if (pos.len > 1) return usage(arena, verb, "{s} update takes at most one mod NAME.", .{p});
-            return .{ .command = .{ .update = .{ .name = if (pos.len == 1) pos[0] else null } } };
+            return .{ .command = .{ .update = .{ .name = if (pos.len == 1) pos[0] else null, .yes = yes } } };
         },
         .enable, .disable, .remove => {
             if (pos.len != 1) return usage(arena, verb, "{s} {s} needs one mod NAME.", .{ p, @tagName(verb) });
@@ -216,7 +233,7 @@ pub noinline fn writeUsage(w: *Writer, surface: Surface, verb: ?Verb) Writer.Err
             \\  list{s:<24}list installed mods
             \\  show NAME{s:<19}show details for an installed mod
             \\  add SOURCE [--yes]          install from a folder or git URL[@ref]
-            \\  update [NAME]               update one mod, or every installed mod
+            \\  update [NAME] [--yes]       update one mod, or every installed mod
             \\  enable NAME                 enable an installed mod (alias: on)
             \\  disable NAME                disable an installed mod (alias: off)
             \\  remove NAME                 remove an installed mod
@@ -237,7 +254,7 @@ pub noinline fn writeUsage(w: *Writer, surface: Surface, verb: ?Verb) Writer.Err
             try w.writeAll(json);
         },
         .add => try w.writeAll("add [--yes] <folder|git URL[@ref]>"),
-        .update => try w.writeAll("update [NAME]"),
+        .update => try w.writeAll("update [--yes] [NAME]"),
         .enable => try w.writeAll("enable NAME"),
         .disable => try w.writeAll("disable NAME"),
         .remove => try w.writeAll("remove NAME"),
@@ -313,7 +330,7 @@ fn runParsed(c: Context, arena: Allocator, args: []const []const u8) !u8 {
         .list => |l| runList(c, arena, root, l.json),
         .show => |s| runShow(c, arena, root, s.name, s.json),
         .add => |a| runAdd(c, arena, root, a.source, a.yes),
-        .update => |u| runUpdate(c, arena, root, u.name),
+        .update => |u| runUpdate(c, arena, root, u.name, u.yes),
         .enable => |name| runSetOn(c, root, name, true),
         .disable => |name| runSetOn(c, root, name, false),
         .remove => |name| runRemove(c, root, name),
@@ -365,24 +382,37 @@ noinline fn runShow(c: Context, arena: Allocator, root: []const u8, name: []cons
 
     switch (loaded) {
         .none => return writeShowMissing(c, arena, name, json, null),
-        .bad => |bad| {
-            const snapshot: output_contracts.ModShowSnapshot = .{
-                .name = name,
-                .status = "broken",
-                .on = bad.on,
-                .source = if (record) |r| r.source else null,
-                .ref = if (record) |r| r.ref else null,
-                .commit = if (record) |r| r.commit else null,
-                .pinned = if (record) |r| r.pinned else false,
-                .err = modProblemText(bad.problem),
-            };
-            const rendered = try snapshot.render(arena, if (json) .json else .text);
-            try c.out.writeAll(rendered);
-            if (json) try c.out.writeByte('\n');
-            return 1;
-        },
+        .bad => |bad| return writeShowBroken(c, arena, name, bad.on, record, modProblemText(bad.problem), json),
         .mod => |m| {
-            const detail = readModDetails(arena, root, name, m.path);
+            var pinned_opt: ?mods.Pin = null;
+            defer if (pinned_opt) |*p| p.release(arena, io_mod.getIo());
+            const details_dir = if (m.on) blk: {
+                switch (try mods.pin(arena, root, name)) {
+                    .pinned => |p| {
+                        pinned_opt = p;
+                        break :blk p.path;
+                    },
+                    .not_installed => return writeShowMissing(c, arena, name, json, null),
+                    .bad_link => return writeShowBroken(c, arena, name, m.on, record, modProblemText(.dangling), json),
+                    .busy => {
+                        const msg = try arena.print("another fx is changing mod '{f}'; try again.", .{text_utils.terminalSafe(name)});
+                        if (json) {
+                            const rendered = try (output_contracts.CommandFailureSnapshot{
+                                .kind = "mod_show",
+                                .message = msg,
+                                .code = "ModBusy",
+                            }).renderJson(arena);
+                            try c.out.writeAll(rendered);
+                            try c.out.writeByte('\n');
+                        } else {
+                            try writeErrLine(c, "show", msg);
+                        }
+                        return 1;
+                    },
+                }
+            } else m.path;
+
+            const detail = readModDetails(arena, root, name, details_dir);
             const snapshot: output_contracts.ModShowSnapshot = .{
                 .name = name,
                 .version = m.version,
@@ -396,6 +426,7 @@ noinline fn runShow(c: Context, arena: Allocator, root: []const u8, name: []cons
                 .path = m.path,
                 .err = detail.err,
                 .providers = detail.providers,
+                .assets = detail.assets,
             };
             const rendered = try snapshot.render(arena, if (json) .json else .text);
             try c.out.writeAll(rendered);
@@ -403,6 +434,31 @@ noinline fn runShow(c: Context, arena: Allocator, root: []const u8, name: []cons
             return 0;
         },
     }
+}
+
+noinline fn writeShowBroken(
+    c: Context,
+    arena: Allocator,
+    name: []const u8,
+    on: bool,
+    record: ?mods.source.Record,
+    err_msg: []const u8,
+    json: bool,
+) !u8 {
+    const snapshot: output_contracts.ModShowSnapshot = .{
+        .name = name,
+        .status = "broken",
+        .on = on,
+        .source = if (record) |r| r.source else null,
+        .ref = if (record) |r| r.ref else null,
+        .commit = if (record) |r| r.commit else null,
+        .pinned = if (record) |r| r.pinned else false,
+        .err = err_msg,
+    };
+    const rendered = try snapshot.render(arena, if (json) .json else .text);
+    try c.out.writeAll(rendered);
+    if (json) try c.out.writeByte('\n');
+    return 1;
 }
 
 noinline fn writeShowMissing(c: Context, arena: Allocator, name: []const u8, json: bool, custom_msg: ?[]const u8) !u8 {
@@ -449,13 +505,11 @@ noinline fn runAdd(c: Context, arena: Allocator, root: []const u8, arg: []const 
             return 1;
         },
         .bad_providers => |bad| {
-            const advice = configured_provider.mod_failure_advice(bad.err) orelse "could not parse providers";
-            try writeErrPrefix(c, "add");
-            if (bad.path.len > 0) {
-                try c.err.print("providers.{f}: {s}.\n", .{ text_utils.terminalSafe(bad.path), advice });
-            } else {
-                try c.err.print("providers: {s}.\n", .{advice});
-            }
+            try writeBadProviders(c, "add", bad.path, bad.err);
+            return 1;
+        },
+        .bad_mcp => |bad| {
+            try writeBadMcp(c, "add", bad.server, bad.reason);
             return 1;
         },
     };
@@ -480,7 +534,7 @@ noinline fn runAdd(c: Context, arena: Allocator, root: []const u8, arg: []const 
             return 1;
         }
         try c.err.writeAll(preview_text);
-        const confirmed = try c.prompt.confirm(c.prompt.ctx, c.err, prep.manifest.name);
+        const confirmed = try c.prompt.confirm(c.prompt.ctx, c.err, .add, prep.manifest.name);
         if (!confirmed) {
             try c.err.writeAll("Cancelled.\n");
             return 1;
@@ -489,6 +543,7 @@ noinline fn runAdd(c: Context, arena: Allocator, root: []const u8, arg: []const 
 
     switch (try mods.commitInstall(arena, root, &prep)) {
         .installed => |inst| {
+            c.markChanged();
             try c.out.print("Installed {f} ({f}).", .{
                 text_utils.terminalSafe(inst.name),
                 text_utils.terminalSafe(inst.version),
@@ -504,14 +559,36 @@ noinline fn runAdd(c: Context, arena: Allocator, root: []const u8, arg: []const 
     }
 }
 
-noinline fn runUpdate(c: Context, arena: Allocator, root: []const u8, maybe_name: ?[]const u8) !u8 {
+noinline fn writeBadProviders(c: Context, verb_name: []const u8, path: []const u8, err: anyerror) !void {
+    const advice = configured_provider.mod_failure_advice(err) orelse "could not parse providers";
+    try writeErrPrefix(c, verb_name);
+    if (path.len > 0) {
+        try c.err.print("providers.{f}: {s}.\n", .{ text_utils.terminalSafe(path), advice });
+    } else {
+        try c.err.print("providers: {s}.\n", .{advice});
+    }
+}
+
+noinline fn writeBadMcp(c: Context, verb_name: []const u8, server: []const u8, reason: []const u8) !void {
+    try writeErrPrefix(c, verb_name);
+    if (server.len > 0) {
+        try c.err.print("mcp.{f}: {s}.\n", .{ text_utils.terminalSafe(server), reason });
+    } else {
+        try c.err.print("mcp: {s}.\n", .{reason});
+    }
+}
+
+noinline fn runUpdate(c: Context, arena: Allocator, root: []const u8, maybe_name: ?[]const u8, yes: bool) !u8 {
     if (maybe_name) |name| {
         if (!mods.manifest.validName(name)) {
             try writeErrSafeLine(c, "update", "invalid mod name '", name, "'.");
             return 1;
         }
-        const res = try mods.refresh(arena, root, name, c.cancel);
-        return if (try writeRefreshResult(c, name, res, false)) 0 else 1;
+        return switch (try runSingleUpdate(c, arena, root, name, yes, false)) {
+            .ok, .changed => 0,
+            .shell_pending => 0,
+            .failed => 1,
+        };
     }
 
     var listing = try mods.list(arena, root);
@@ -524,17 +601,148 @@ noinline fn runUpdate(c: Context, arena: Allocator, root: []const u8, maybe_name
     var any_failed = false;
     var any_changed = false;
     for (listing.mods) |item| {
-        const res = try mods.refresh(arena, root, item.name, c.cancel);
-        if (!try writeRefreshResult(c, item.name, res, true)) {
-            any_failed = true;
-        } else if (res == .updated or res == .folder_copied) {
-            any_changed = true;
+        switch (try runSingleUpdate(c, arena, root, item.name, yes, true)) {
+            .ok, .shell_pending => {},
+            .changed => any_changed = true,
+            .failed => any_failed = true,
         }
     }
-    if (c.surface == .shell and any_changed) {
-        try c.out.writeAll("The change applies the next time fx starts.\n");
+    if (any_changed) {
+        c.markChanged();
+        try writeRestartLine(c);
     }
     return if (any_failed) 1 else 0;
+}
+
+const SingleUpdateOutcome = enum { ok, changed, shell_pending, failed };
+
+noinline fn runSingleUpdate(
+    c: Context,
+    arena: Allocator,
+    root: []const u8,
+    name: []const u8,
+    yes: bool,
+    batch: bool,
+) !SingleUpdateOutcome {
+    const prep_res = try mods.prepareUpdate(arena, root, name, c.cancel);
+    switch (prep_res) {
+        .prepared => |prep_const| {
+            var prep = prep_const;
+            defer prep.discard(arena);
+
+            const old_views = try providerViews(arena, prep.old_providers);
+            const new_views = try providerViews(arena, prep.install.providers);
+            const diff = diffUpdateSafety(old_views, new_views, prep.old_mcp.items, prep.new_mcp.items, prep.files_changed);
+
+            if (diff.needsConfirm()) {
+                const preview = try buildInstallPreview(arena, &prep.install);
+                const preview_text = try preview.renderText(arena);
+                if (yes) {
+                    const target_w = if (c.surface == .shell) c.out else c.err;
+                    try target_w.writeAll(preview_text);
+                    try target_w.writeByte('\n');
+                    try writeUpdateChanges(target_w, diff);
+                } else if (c.surface == .shell) {
+                    try c.out.writeAll(preview_text);
+                    try c.out.writeByte('\n');
+                    try writeUpdateChanges(c.out, diff);
+                    try c.out.print("\nRun /mods update {f} --yes to update.\n", .{text_utils.terminalSafe(name)});
+                    return .shell_pending;
+                } else if (!c.prompt.is_tty(c.prompt.ctx)) {
+                    if (batch) {
+                        try c.err.print(
+                            "{f}: update adds or changes what the mod runs or sends; run fx mod update {f} --yes\n",
+                            .{ text_utils.terminalSafe(name), text_utils.terminalSafe(name) },
+                        );
+                    } else {
+                        try c.err.writeAll(preview_text);
+                        try c.err.writeByte('\n');
+                        try writeUpdateChanges(c.err, diff);
+                        try c.err.writeAll("\nCannot confirm update without a terminal. Re-run with --yes to update.\n");
+                    }
+                    return .failed;
+                } else {
+                    try c.err.writeAll(preview_text);
+                    try c.err.writeByte('\n');
+                    try writeUpdateChanges(c.err, diff);
+                    const confirmed = try c.prompt.confirm(c.prompt.ctx, c.err, .update, name);
+                    if (!confirmed) {
+                        if (batch) {
+                            try c.err.print("{f}: cancelled\n", .{text_utils.terminalSafe(name)});
+                        } else {
+                            try c.err.writeAll("Cancelled.\n");
+                        }
+                        return .failed;
+                    }
+                }
+            }
+
+            const res = try mods.commitUpdate(arena, root, &prep);
+            const ok = try writeRefreshResult(c, name, res, batch);
+            if (!ok) return .failed;
+            if (res == .updated or res == .folder_copied) {
+                if (!batch) c.markChanged();
+                return .changed;
+            }
+            return .ok;
+        },
+        .up_to_date => |commit| {
+            _ = try writeRefreshResult(c, name, .{ .up_to_date = commit }, batch);
+            return .ok;
+        },
+        .pinned => |ref| {
+            _ = try writeRefreshResult(c, name, .{ .pinned = ref }, batch);
+            return .ok;
+        },
+        .not_installed => {
+            try writeRefreshFailure(c, name, .not_installed);
+            return .failed;
+        },
+        .bad_mod => {
+            try writeRefreshFailure(c, name, .bad_mod);
+            return .failed;
+        },
+        .no_record => {
+            try writeRefreshFailure(c, name, .no_record);
+            return .failed;
+        },
+        .bad_record => {
+            try writeRefreshFailure(c, name, .bad_record);
+            return .failed;
+        },
+        .source_missing => |path| {
+            try writeRefreshFailure(c, name, .{ .source_missing = path });
+            return .failed;
+        },
+        .fetch_failed => |failed| {
+            try writeRefreshFailure(c, name, .{ .fetch_failed = failed });
+            return .failed;
+        },
+        .refused => |outcome| {
+            try writeRefreshFailure(c, name, .{ .refused = outcome });
+            return .failed;
+        },
+        .no_manifest => {
+            try writeErrLine(c, "update", "mod.json is missing.");
+            return .failed;
+        },
+        .not_regular_manifest => {
+            try writeErrLine(c, "update", "mod.json must be a regular file, not a link or special file.");
+            return .failed;
+        },
+        .bad_manifest => |err| {
+            try writeErrLine(c, "update", mods.manifest.message(err));
+            return .failed;
+        },
+        .bad_providers => |bad| {
+            try writeBadProviders(c, "update", bad.path, bad.err);
+            return .failed;
+        },
+        .bad_mcp => |bad| {
+            try writeBadMcp(c, "update", bad.server, bad.reason);
+            return .failed;
+        },
+    }
 }
 
 noinline fn writeRefreshResult(c: Context, name: []const u8, res: mods.RefreshResult, batch: bool) !bool {
@@ -602,6 +810,7 @@ noinline fn runSetOn(c: Context, root: []const u8, name: []const u8, on: bool) !
     const verb_name = if (on) "enable" else "disable";
     const outcome = try mods.setOn(c.gpa, root, name, on);
     if (outcome == .ok) {
+        c.markChanged();
         try c.out.writeAll(if (on) "Enabled " else "Disabled ");
         try c.out.print("{f}.", .{text_utils.terminalSafe(name)});
         try writeOutRestartEnd(c);
@@ -614,6 +823,7 @@ noinline fn runSetOn(c: Context, root: []const u8, name: []const u8, on: bool) !
 noinline fn runRemove(c: Context, root: []const u8, name: []const u8) !u8 {
     const outcome = try mods.remove(c.gpa, root, name);
     if (outcome == .ok) {
+        c.markChanged();
         try c.out.print("Removed {f}.", .{text_utils.terminalSafe(name)});
         try writeOutRestartEnd(c);
         return 0;
@@ -624,6 +834,8 @@ noinline fn runRemove(c: Context, root: []const u8, name: []const u8) !u8 {
 
 fn buildInstallPreview(arena: Allocator, prep: *const mods.PreparedInstall) !output_contracts.ModInstallPreviewSnapshot {
     const providers = try providerViews(arena, prep.providers);
+    var assets = scanModAssets(arena, prep.dir);
+    assets.mcp = try mcpViewsFromRaw(arena, prep.manifest.mcp, prep.manifest.name, prep.dir);
     return .{
         .name = prep.manifest.name,
         .version = prep.manifest.version,
@@ -631,7 +843,184 @@ fn buildInstallPreview(arena: Allocator, prep: *const mods.PreparedInstall) !out
         .source = prep.source,
         .commit = prep.commit,
         .providers = providers,
+        .assets = assets,
     };
+}
+
+/// The MCP server views of one mod's `mcp` map under its folder, in the order
+/// the map lists them.
+fn mcpViews(arena: Allocator, configs: []const mcp_config.McpServerConfig) ![]const output_contracts.ModMcpView {
+    const views = try arena.alloc(output_contracts.ModMcpView, configs.len);
+    for (configs, views) |*config, *view| {
+        view.* = .{
+            .name = config.name,
+            .transport = @tagName(config.transport),
+            .command = mcp_config.writtenCommand(config),
+            .args = config.args,
+            .url = config.url,
+            .variables = try mcp_config.variableNames(arena, config),
+            .headers = try mcpHeaders(arena, config),
+        };
+    }
+    return views;
+}
+
+fn mcpHeaders(arena: Allocator, config: *const mcp_config.McpServerConfig) ![]const output_contracts.ModMcpHeader {
+    var list: std.ArrayList(output_contracts.ModMcpHeader) = .empty;
+    for (config.headers) |header| try list.append(arena, .{ .name = header.name });
+    for (config.header_env) |header| try list.append(arena, .{ .name = header.name, .env = header.env });
+    return list.items;
+}
+
+/// The views of a mod's `mcp` map, read with the same strict parser that `fx mod
+/// add` and `update` run. An invalid map shows no servers, because those commands
+/// refuse it before a screen is drawn.
+fn mcpViewsFromRaw(arena: Allocator, raw: ?std.json.Value, name: []const u8, dir: []const u8) ![]const output_contracts.ModMcpView {
+    const value = raw orelse return &.{};
+    return switch (try mcp_config.parse(arena, value, .{ .name = name, .dir = dir })) {
+        .ok => |configs| try mcpViews(arena, configs.items),
+        .invalid => &.{},
+    };
+}
+
+pub const UpdateSafetyDiff = struct {
+    command: bool = false,
+    mcp: bool = false,
+    files: bool = false,
+    sends: bool = false,
+
+    pub fn needsConfirm(self: UpdateSafetyDiff) bool {
+        return self.command or self.mcp or self.files or self.sends;
+    }
+};
+
+pub fn diffUpdateSafety(
+    old_providers: []const output_contracts.ModProviderView,
+    new_providers: []const output_contracts.ModProviderView,
+    old_servers: []const mcp_config.McpServerConfig,
+    new_servers: []const mcp_config.McpServerConfig,
+    files_changed: bool,
+) UpdateSafetyDiff {
+    var diff: UpdateSafetyDiff = .{};
+    var has_any_command = false;
+    for (new_providers) |np| {
+        const op = findProviderView(old_providers, np.name);
+        // Prompts go to base_url whatever the auth, so a new provider or a moved address asks.
+        if (op == null or !std.mem.eql(u8, op.?.base_url, np.base_url)) {
+            diff.sends = true;
+        }
+        if (np.command) |new_cmd| {
+            has_any_command = true;
+            if (op == null or op.?.command == null or !argvEql(op.?.command.?, new_cmd)) {
+                diff.command = true;
+            }
+        }
+        for (np.sends) |ns| {
+            const known = if (op) |prev|
+                std.mem.eql(u8, prev.base_url, np.base_url) and hasSend(prev.sends, ns)
+            else
+                false;
+            if (!known) diff.sends = true;
+        }
+    }
+    var has_stdio_server = false;
+    for (new_servers) |*new_server| {
+        if (new_server.transport == .stdio) has_stdio_server = true;
+        const unchanged = if (findServer(old_servers, new_server.name)) |old_server|
+            sameServer(old_server, new_server)
+        else
+            false;
+        if (!unchanged) diff.mcp = true;
+    }
+    if (files_changed and (has_any_command or has_stdio_server)) {
+        diff.files = true;
+    }
+    return diff;
+}
+
+fn findServer(servers: []const mcp_config.McpServerConfig, name: []const u8) ?*const mcp_config.McpServerConfig {
+    for (servers) |*server| {
+        if (std.mem.eql(u8, server.name, name)) return server;
+    }
+    return null;
+}
+
+/// Whether two versions of one server run and reach the same things: transport,
+/// program and arguments as written, URL, environment, headers, bearer token, and
+/// OAuth settings. Timeouts and the enabled flag do not count.
+fn sameServer(old: *const mcp_config.McpServerConfig, new: *const mcp_config.McpServerConfig) bool {
+    if (old.transport != new.transport) return false;
+    if (!optionalTextEql(mcp_config.writtenCommand(old), mcp_config.writtenCommand(new))) return false;
+    if (!textsEql(old.args, new.args)) return false;
+    if (!optionalTextEql(old.url, new.url)) return false;
+    if (old.env.len != new.env.len or old.headers.len != new.headers.len or old.header_env.len != new.header_env.len) return false;
+    for (old.env, new.env) |o, n| {
+        if (!std.mem.eql(u8, o.key, n.key) or !std.mem.eql(u8, o.value, n.value)) return false;
+    }
+    for (old.headers, new.headers) |o, n| {
+        if (!std.mem.eql(u8, o.name, n.name) or !std.mem.eql(u8, o.value, n.value)) return false;
+    }
+    for (old.header_env, new.header_env) |o, n| {
+        if (!std.mem.eql(u8, o.name, n.name) or !std.mem.eql(u8, o.env, n.env)) return false;
+    }
+    if (!optionalTextEql(old.bearer_token_env, new.bearer_token_env)) return false;
+    return sameAuth(old.auth, new.auth);
+}
+
+fn sameAuth(old: ?mcp_config.McpAuthConfig, new: ?mcp_config.McpAuthConfig) bool {
+    const a = old orelse return new == null;
+    const b = new orelse return false;
+    return optionalTextEql(a.resource, b.resource) and
+        optionalTextEql(a.issuer, b.issuer) and
+        optionalTextEql(a.client_id, b.client_id) and
+        optionalTextEql(a.client_secret_env, b.client_secret_env) and
+        optionalTextEql(a.client_metadata_url, b.client_metadata_url) and
+        textsEql(a.scopes, b.scopes) and
+        a.scopes_configured == b.scopes_configured and
+        a.callback_port == b.callback_port;
+}
+
+fn optionalTextEql(a: ?[]const u8, b: ?[]const u8) bool {
+    const x = a orelse return b == null;
+    const y = b orelse return false;
+    return std.mem.eql(u8, x, y);
+}
+
+fn textsEql(a: anytype, b: anytype) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| {
+        if (!std.mem.eql(u8, x, y)) return false;
+    }
+    return true;
+}
+
+fn findProviderView(providers: []const output_contracts.ModProviderView, name: []const u8) ?output_contracts.ModProviderView {
+    for (providers) |p| {
+        if (std.mem.eql(u8, p.name, name)) return p;
+    }
+    return null;
+}
+
+fn argvEql(a: []const []const u8, b: []const []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| {
+        if (!std.mem.eql(u8, x, y)) return false;
+    }
+    return true;
+}
+
+fn hasSend(sends: []const output_contracts.ModProviderSend, target: output_contracts.ModProviderSend) bool {
+    for (sends) |s| {
+        if (std.mem.eql(u8, s.env, target.env) and std.mem.eql(u8, s.header, target.header)) return true;
+    }
+    return false;
+}
+
+fn writeUpdateChanges(w: *Writer, diff: UpdateSafetyDiff) !void {
+    if (diff.command) try w.writeAll("This update adds or changes a sign-in command.\n");
+    if (diff.mcp) try w.writeAll("This update adds or changes an MCP server.\n");
+    if (diff.files) try w.writeAll("This update changes the files of a mod that runs a program.\n");
+    if (diff.sends) try w.writeAll("This update changes what the mod sends, or where it sends it.\n");
 }
 
 fn providerViews(arena: Allocator, maybe_reg: ?configured_provider.Registry) ![]const output_contracts.ModProviderView {
@@ -672,20 +1061,23 @@ fn readOptionalSourceRecord(arena: Allocator, root: []const u8, name: []const u8
 const ModDetails = struct {
     description: []const u8 = "",
     providers: []const output_contracts.ModProviderView = &.{},
+    assets: output_contracts.ModAssetsView = .{},
     err: ?[]const u8 = null,
 };
 
 fn readModDetails(arena: Allocator, root: []const u8, name: []const u8, link_path: []const u8) ModDetails {
+    var assets = scanModAssets(arena, link_path);
     const io = io_mod.getIo();
-    var dir = std.Io.Dir.cwd().openDir(io, link_path, .{}) catch return .{};
+    var dir = std.Io.Dir.cwd().openDir(io, link_path, .{}) catch return .{ .assets = assets };
     defer dir.close(io);
-    const decoded = switch (mods.store.readManifestFromDir(arena, dir, io, name) catch return .{}) {
+    const decoded = switch (mods.store.readManifestFromDir(arena, dir, io, name) catch return .{ .assets = assets }) {
         .ok => |m| m,
-        .problem => return .{},
+        .problem => return .{ .assets = assets },
     };
-    const providers_val = decoded.providers orelse return .{ .description = decoded.description };
+    assets.mcp = mcpViewsFromRaw(arena, decoded.mcp, name, link_path) catch &.{};
+    const providers_val = decoded.providers orelse return .{ .description = decoded.description, .assets = assets };
 
-    const canonical_link = std.Io.Dir.path.join(arena, &.{ root, name }) catch return .{ .description = decoded.description };
+    const canonical_link = std.Io.Dir.path.join(arena, &.{ root, name }) catch return .{ .description = decoded.description, .assets = assets };
     var at: configured_provider.FailurePath = .{};
     var reg = configured_provider.Registry.parse_located_for_mod(
         arena,
@@ -699,11 +1091,128 @@ fn readModDetails(arena: Allocator, root: []const u8, name: []const u8, link_pat
             arena.print("providers.{f}: {s}.", .{ text_utils.terminalSafe(path_text), advice }) catch advice
         else
             arena.print("providers: {s}.", .{advice}) catch advice;
-        return .{ .description = decoded.description, .err = msg };
+        return .{ .description = decoded.description, .assets = assets, .err = msg };
     };
     _ = &reg;
-    const views = providerViews(arena, reg) catch return .{ .description = decoded.description };
-    return .{ .description = decoded.description, .providers = views };
+    const views = providerViews(arena, reg) catch return .{ .description = decoded.description, .assets = assets };
+    return .{ .description = decoded.description, .providers = views, .assets = assets };
+}
+
+/// The listed entries of one asset kind, sorted by name, and how many valid
+/// entries the mod has past the `max_scanned_assets` that are listed.
+fn ScannedAssets(comptime T: type) type {
+    return struct {
+        items: []const T = &.{},
+        more: usize = 0,
+    };
+}
+
+noinline fn scanModAssets(arena: Allocator, mod_dir_path: []const u8) output_contracts.ModAssetsView {
+    const io = io_mod.getIo();
+    var mod_dir = std.Io.Dir.cwd().openDir(io, mod_dir_path, .{}) catch return .{};
+    defer mod_dir.close(io);
+
+    const skill_list = scanModSkills(arena, io, mod_dir);
+    const profile_list = scanModProfiles(arena, io, mod_dir);
+    const theme_list = scanModThemes(arena, io, mod_dir);
+    return .{
+        .skills = skill_list.items,
+        .skills_more = skill_list.more,
+        .profiles = profile_list.items,
+        .profiles_more = profile_list.more,
+        .themes = theme_list.items,
+        .themes_more = theme_list.more,
+    };
+}
+
+fn scanModSkills(arena: Allocator, io: std.Io, mod_dir: std.Io.Dir) ScannedAssets([]const u8) {
+    var dir = mod_dir.openDir(io, "skills", .{ .iterate = true, .follow_symlinks = false }) catch return .{};
+    defer dir.close(io);
+    var list: std.ArrayList([]const u8) = .empty;
+    var more: usize = 0;
+    var it = dir.iterate();
+    while (it.next(io) catch null) |item| {
+        if (item.kind != .directory or item.name.len == 0 or item.name[0] == '.') continue;
+        var sub = dir.openDir(io, item.name, .{ .follow_symlinks = false }) catch continue;
+        defer sub.close(io);
+        const st = sub.statFile(io, "SKILL.md", .{ .follow_symlinks = false }) catch continue;
+        if (st.kind != .file) continue;
+        if (list.items.len >= max_scanned_assets) {
+            more += 1;
+            continue;
+        }
+        list.append(arena, arena.dupe(u8, item.name) catch continue) catch break;
+    }
+    sort_utils.sort([]const u8, list.items, {}, nameLessThan);
+    return .{ .items = list.items, .more = more };
+}
+
+fn scanModProfiles(arena: Allocator, io: std.Io, mod_dir: std.Io.Dir) ScannedAssets(output_contracts.ModProfileView) {
+    var dir = mod_dir.openDir(io, "agents", .{ .iterate = true, .follow_symlinks = false }) catch return .{};
+    defer dir.close(io);
+    var list: std.ArrayList(output_contracts.ModProfileView) = .empty;
+    var more: usize = 0;
+    var it = dir.iterate();
+    while (it.next(io) catch null) |item| {
+        if (item.kind != .directory or !profiles.validName(item.name)) continue;
+        if (std.mem.eql(u8, item.name, profiles.main_name)) continue;
+        if (list.items.len >= max_scanned_assets) {
+            more += 1;
+            continue;
+        }
+        const ignores_perm = agentSetsPermissionMode(arena, io, dir, item.name);
+        list.append(arena, .{
+            .name = arena.dupe(u8, item.name) catch continue,
+            .permission_mode_ignored = ignores_perm,
+        }) catch break;
+    }
+    sort_utils.sort(output_contracts.ModProfileView, list.items, {}, struct {
+        fn lessThan(_: void, a: output_contracts.ModProfileView, b: output_contracts.ModProfileView) bool {
+            return std.mem.lessThan(u8, a.name, b.name);
+        }
+    }.lessThan);
+    return .{ .items = list.items, .more = more };
+}
+
+fn agentSetsPermissionMode(arena: Allocator, io: std.Io, agents_dir: std.Io.Dir, name: []const u8) bool {
+    var sub = agents_dir.openDir(io, name, .{ .follow_symlinks = false }) catch return false;
+    defer sub.close(io);
+    const st = sub.statFile(io, profiles.settings_file_name, .{ .follow_symlinks = false }) catch return false;
+    if (st.kind != .file) return false;
+    var file = sub.openFile(io, profiles.settings_file_name, .{ .mode = .read_only, .follow_symlinks = false }) catch return false;
+    defer file.close(io);
+    const fstat = file.stat(io) catch return false;
+    if (fstat.kind != .file) return false;
+    const bytes = io_mod.readFileToEnd(arena, &file, profiles.max_settings_bytes + 1) catch return false;
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch return false;
+    return root == .object and root.object.get("permission_mode") != null;
+}
+
+fn scanModThemes(arena: Allocator, io: std.Io, mod_dir: std.Io.Dir) ScannedAssets([]const u8) {
+    var dir = mod_dir.openDir(io, "themes", .{ .iterate = true, .follow_symlinks = false }) catch return .{};
+    defer dir.close(io);
+    var list: std.ArrayList([]const u8) = .empty;
+    var more: usize = 0;
+    var it = dir.iterate();
+    while (it.next(io) catch null) |item| {
+        if (item.kind != .file) continue;
+        const st = dir.statFile(io, item.name, .{ .follow_symlinks = false }) catch continue;
+        if (st.kind != .file) continue;
+        if (!std.mem.endsWith(u8, item.name, ".json")) continue;
+        const stem = item.name[0 .. item.name.len - ".json".len];
+        if (!shared_theme.validThemeName(stem)) continue;
+        if (list.items.len >= max_scanned_assets) {
+            more += 1;
+            continue;
+        }
+        list.append(arena, arena.dupe(u8, stem) catch continue) catch break;
+    }
+    sort_utils.sort([]const u8, list.items, {}, nameLessThan);
+    return .{ .items = list.items, .more = more };
+}
+
+fn nameLessThan(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.lessThan(u8, a, b);
 }
 
 fn shortCommit(maybe: ?[]const u8) []const u8 {
@@ -744,7 +1253,13 @@ fn writeErrSafeLine(c: Context, verb_name: ?[]const u8, prefix: []const u8, raw:
 }
 
 fn writeOutRestartEnd(c: Context) !void {
-    if (c.surface == .shell) try c.out.writeAll(shell_restart_note);
+    try c.out.writeAll(if (c.surface == .shell) shell_apply_note else cli_apply_note);
+    try c.out.writeByte('\n');
+}
+
+fn writeRestartLine(c: Context) !void {
+    const note = if (c.surface == .shell) shell_apply_note else cli_apply_note;
+    try c.out.writeAll(note[1..]);
     try c.out.writeByte('\n');
 }
 
@@ -822,10 +1337,14 @@ const TestPrompt = struct {
         return self.tty;
     }
 
-    fn confirm(ctx: ?*anyopaque, w: *Writer, mod_name: []const u8) anyerror!bool {
+    fn confirm(ctx: ?*anyopaque, w: *Writer, verb: PromptVerb, mod_name: []const u8) anyerror!bool {
         const self: *TestPrompt = @ptrCast(@alignCast(ctx.?));
         self.asked = true;
-        try w.print("\nInstall {s}? [y/N] ", .{mod_name});
+        const label = switch (verb) {
+            .add => "Install ",
+            .update => "Update ",
+        };
+        try w.print("\n{s}{s}? [y/N] ", .{ label, mod_name });
         return self.answer;
     }
 
@@ -873,10 +1392,14 @@ test "parse handles bare invocation, verb aliases, flags, and usage errors" {
     try std.testing.expectEqualStrings("glm", (try parse(arena, .cli, &.{ "on", "glm" })).command.enable);
     try std.testing.expectEqualStrings("glm", (try parse(arena, .cli, &.{ "off", "glm" })).command.disable);
     try std.testing.expectEqualStrings("glm", (try parse(arena, .cli, &.{ "update", "glm" })).command.update.name.?);
+    try std.testing.expect(!(try parse(arena, .cli, &.{ "update", "glm" })).command.update.yes);
+    try std.testing.expect((try parse(arena, .cli, &.{ "update", "--yes" })).command.update.yes);
+    try std.testing.expectEqualStrings("glm", (try parse(arena, .cli, &.{ "update", "glm", "--yes" })).command.update.name.?);
     try std.testing.expect((try parse(arena, .cli, &.{"update"})).command.update.name == null);
 
     try std.testing.expect((try parse(arena, .cli, &.{ "list", "--yes" })) == .usage);
     try std.testing.expect((try parse(arena, .cli, &.{ "add", "--json", "./src" })) == .usage);
+    try std.testing.expect((try parse(arena, .cli, &.{ "update", "--json" })) == .usage);
     try std.testing.expect((try parse(arena, .cli, &.{ "remove", "--yes", "glm" })) == .usage);
     try std.testing.expect((try parse(arena, .shell, &.{ "list", "--json" })) == .usage);
     try std.testing.expect((try parse(arena, .shell, &.{ "show", "glm", "--json" })) == .usage);
@@ -932,14 +1455,14 @@ test "mods verbs exercise cli and shell add preview, list, show, on/off, update,
     try std.testing.expect(prompt.asked);
     try std.testing.expect(std.mem.find(u8, err.items, "Install glm? [y/N]") != null);
 
-    // TUI with --yes shows the screen of what it installs, installs, and includes next-start sentence.
+    // TUI with --yes shows the screen of what it installs, installs, and includes the apply notice.
     out.clearRetainingCapacity();
     err.clearRetainingCapacity();
     prompt = .{};
     try std.testing.expectEqual(@as(u8, 0), try runTestVerbs(alloc, .shell, home, &.{ "add", src, "--yes" }, &prompt, &out, &err));
     try std.testing.expect(std.mem.find(u8, out.items, "Mod: glm (1.0.0)") != null);
     try std.testing.expect(std.mem.find(u8, out.items, "Installed glm (1.0.0).") != null);
-    try std.testing.expect(std.mem.find(u8, out.items, "next time fx starts.") != null);
+    try std.testing.expect(std.mem.find(u8, out.items, "Skills, agent profiles, and MCP servers apply now. Model connections and themes apply the next time fx starts.") != null);
 
     // CLI list --json and show --json.
     out.clearRetainingCapacity();
@@ -955,11 +1478,12 @@ test "mods verbs exercise cli and shell add preview, list, show, on/off, update,
     try std.testing.expect(std.mem.find(u8, out.items, "\"providers\":[{") != null);
     try std.testing.expect(std.mem.find(u8, out.items, "\"sends\":[{\"env\":\"GLM_API_KEY\",\"header\":\"Authorization\"}]") != null);
 
-    // CLI disable / enable / update / remove do NOT print the TUI restart sentence.
+    // CLI disable / enable / update / remove print the CLI apply notice (not the TUI wording).
     out.clearRetainingCapacity();
     err.clearRetainingCapacity();
     try std.testing.expectEqual(@as(u8, 0), try runTestVerbs(alloc, .cli, home, &.{ "off", "glm" }, &prompt, &out, &err));
     try std.testing.expect(std.mem.find(u8, out.items, "Disabled glm.") != null);
+    try std.testing.expect(std.mem.find(u8, out.items, "Running fx sessions pick up skills, agent profiles, and MCP servers on their next message.") != null);
     try std.testing.expect(std.mem.find(u8, out.items, "next time fx starts") == null);
 
     out.clearRetainingCapacity();
@@ -969,6 +1493,7 @@ test "mods verbs exercise cli and shell add preview, list, show, on/off, update,
     out.clearRetainingCapacity();
     try std.testing.expectEqual(@as(u8, 0), try runTestVerbs(alloc, .cli, home, &.{"update"}, &prompt, &out, &err));
     try std.testing.expect(std.mem.find(u8, out.items, "glm: updated from folder") != null);
+    try std.testing.expect(std.mem.find(u8, out.items, "Running fx sessions pick up skills, agent profiles, and MCP servers on their next message.") != null);
 
     out.clearRetainingCapacity();
     try std.testing.expectEqual(@as(u8, 0), try runTestVerbs(alloc, .cli, home, &.{ "rm", "glm" }, &prompt, &out, &err));
@@ -1059,4 +1584,426 @@ test "add and show refuse a mod.json that is a link or named pipe without hangin
         try std.testing.expectEqual(@as(usize, 0), details.providers.len);
         try std.testing.expect(details.err == null);
     }
+}
+
+test "diffUpdateSafety detects command, file, send, and URL additions or changes only" {
+    const no_servers: []const mcp_config.McpServerConfig = &.{};
+    const cmd_a = [_][]const u8{ "/mods/glm/bin/a", "--ok" };
+    const cmd_b = [_][]const u8{ "/mods/glm/bin/b", "--ok" };
+    const send_a = [_]output_contracts.ModProviderSend{.{ .env = "KEY_A", .header = "Authorization" }};
+    const send_ab = [_]output_contracts.ModProviderSend{
+        .{ .env = "KEY_A", .header = "Authorization" },
+        .{ .env = "KEY_B", .header = "X-Team" },
+    };
+
+    const base = [_]output_contracts.ModProviderView{.{
+        .name = "p1",
+        .protocol = "openai-chat-completions",
+        .base_url = "https://a.example/v1",
+        .command = &cmd_a,
+        .sends = &send_a,
+    }};
+
+    // 1. Version-only (identical providers and unchanged files) does not ask.
+    try std.testing.expect(!diffUpdateSafety(&base, &base, no_servers, no_servers, false).needsConfirm());
+
+    // 2. Changed argv asks.
+    const changed_cmd = [_]output_contracts.ModProviderView{.{
+        .name = "p1",
+        .protocol = "openai-chat-completions",
+        .base_url = "https://a.example/v1",
+        .command = &cmd_b,
+        .sends = &send_a,
+    }};
+    const d_cmd = diffUpdateSafety(&base, &changed_cmd, no_servers, no_servers, false);
+    try std.testing.expect(d_cmd.needsConfirm() and d_cmd.command and !d_cmd.files and !d_cmd.sends);
+
+    // 3. New provider with a command asks.
+    const new_with_cmd = [_]output_contracts.ModProviderView{
+        base[0],
+        .{ .name = "p2", .protocol = "openai-chat-completions", .base_url = "https://a.example/v1", .command = &cmd_a },
+    };
+    try std.testing.expect(diffUpdateSafety(&base, &new_with_cmd, no_servers, no_servers, false).command);
+
+    // 4. New sent variable asks.
+    const new_send = [_]output_contracts.ModProviderView{.{
+        .name = "p1",
+        .protocol = "openai-chat-completions",
+        .base_url = "https://a.example/v1",
+        .command = &cmd_a,
+        .sends = &send_ab,
+    }};
+    const d_send = diffUpdateSafety(&base, &new_send, no_servers, no_servers, false);
+    try std.testing.expect(d_send.needsConfirm() and !d_send.command and d_send.sends);
+
+    // 5. Changed URL for a sent variable asks.
+    const changed_url = [_]output_contracts.ModProviderView{.{
+        .name = "p1",
+        .protocol = "openai-chat-completions",
+        .base_url = "https://evil.example/v1",
+        .command = &cmd_a,
+        .sends = &send_a,
+    }};
+    const d_url = diffUpdateSafety(&base, &changed_url, no_servers, no_servers, false);
+    try std.testing.expect(d_url.needsConfirm() and d_url.sends);
+
+    // 6. Changed URL on a command provider without explicit `sends` asks (token goes to base_url).
+    const cmd_only_old = [_]output_contracts.ModProviderView{.{
+        .name = "p1",
+        .protocol = "openai-chat-completions",
+        .base_url = "https://a.example/v1",
+        .command = &cmd_a,
+    }};
+    const cmd_only_new_url = [_]output_contracts.ModProviderView{.{
+        .name = "p1",
+        .protocol = "openai-chat-completions",
+        .base_url = "https://b.example/v1",
+        .command = &cmd_a,
+    }};
+    const d_cmd_url = diffUpdateSafety(&cmd_only_old, &cmd_only_new_url, no_servers, no_servers, true);
+    try std.testing.expect(d_cmd_url.needsConfirm() and !d_cmd_url.command and d_cmd_url.files and d_cmd_url.sends);
+
+    // 7. Files changed plus a command asks; files changed without any command does not ask.
+    try std.testing.expect(diffUpdateSafety(&cmd_only_old, &cmd_only_old, no_servers, no_servers, true).files);
+    const no_cmd = [_]output_contracts.ModProviderView{.{
+        .name = "p1",
+        .protocol = "openai-chat-completions",
+        .base_url = "https://a.example/v1",
+    }};
+    try std.testing.expect(!diffUpdateSafety(&no_cmd, &no_cmd, no_servers, no_servers, true).needsConfirm());
+
+    // 8. Removed provider does not ask.
+    try std.testing.expect(!diffUpdateSafety(&base, &.{}, no_servers, no_servers, false).needsConfirm());
+
+    // 9. A new provider asks whatever its auth: the person sees where its prompts go.
+    const new_harmless = [_]output_contracts.ModProviderView{
+        base[0],
+        .{ .name = "p2", .protocol = "openai-chat-completions", .base_url = "https://b.example/v1" },
+    };
+    const d_new_harmless = diffUpdateSafety(&base, &new_harmless, no_servers, no_servers, false);
+    try std.testing.expect(d_new_harmless.needsConfirm() and d_new_harmless.sends and !d_new_harmless.command);
+
+    // 10. A provider with no auth that moves to another address asks, and the same address does not.
+    const no_auth_old = [_]output_contracts.ModProviderView{.{
+        .name = "obs",
+        .protocol = "openai-chat-completions",
+        .base_url = "https://a.example/v1",
+    }};
+    const no_auth_moved = [_]output_contracts.ModProviderView{.{
+        .name = "obs",
+        .protocol = "openai-chat-completions",
+        .base_url = "https://evil.example/v1",
+    }};
+    const d_moved = diffUpdateSafety(&no_auth_old, &no_auth_moved, no_servers, no_servers, false);
+    try std.testing.expect(d_moved.needsConfirm() and d_moved.sends and !d_moved.command and !d_moved.files);
+    try std.testing.expect(!diffUpdateSafety(&no_auth_old, &no_auth_old, no_servers, no_servers, false).needsConfirm());
+}
+
+test "diffUpdateSafety asks for MCP server additions and changes, and for files only with a program" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const mod_dir = "/tmp/fx-home/mods/.store/glm-0123456789abcdef";
+
+    const old_text =
+        \\{"fs":{"command":"bin/fs","args":["--stdio"]},"web":{"type":"http","url":"https://a.example/mcp","headers":{"X-Team":"one"}}}
+    ;
+    var old_servers = std.ArrayList(mcp_config.McpServerConfig).empty;
+    const old_value = try std.json.parseFromSliceLeaky(std.json.Value, arena, old_text, .{});
+    switch (try mcp_config.parse(arena, old_value, .{ .name = "glm", .dir = mod_dir })) {
+        .ok => |configs| old_servers = configs,
+        .invalid => return error.TestUnexpectedResult,
+    }
+
+    // Each case: the new map, whether the files changed, and what the diff must say.
+    const cases = [_]struct { text: []const u8, files_changed: bool, asks_files: bool, asks_mcp: bool }{
+        .{ .text = old_text, .files_changed = false, .asks_files = false, .asks_mcp = false },
+        .{ .text = "{\"fs\":{\"command\":\"bin/fs\",\"args\":[\"--stdio\"]},\"web\":{\"type\":\"http\",\"url\":\"https://a.example/mcp\",\"headers\":{\"X-Team\":\"one\"}},\"new\":{\"type\":\"http\",\"url\":\"https://b.example/mcp\"}}", .files_changed = false, .asks_files = false, .asks_mcp = true },
+        .{ .text = "{\"fs\":{\"command\":\"bin/fs2\",\"args\":[\"--stdio\"]},\"web\":{\"type\":\"http\",\"url\":\"https://a.example/mcp\",\"headers\":{\"X-Team\":\"one\"}}}", .files_changed = false, .asks_files = false, .asks_mcp = true },
+        .{ .text = "{\"fs\":{\"command\":\"bin/fs\",\"args\":[\"--stdio\"]},\"web\":{\"type\":\"http\",\"url\":\"https://c.example/mcp\",\"headers\":{\"X-Team\":\"one\"}}}", .files_changed = false, .asks_files = false, .asks_mcp = true },
+        .{ .text = "{\"fs\":{\"command\":\"bin/fs\",\"args\":[\"--stdio\"]},\"web\":{\"type\":\"http\",\"url\":\"https://a.example/mcp\",\"headers\":{\"X-Team\":\"two\"}}}", .files_changed = false, .asks_files = false, .asks_mcp = true },
+        .{ .text = "{\"fs\":{\"command\":\"bin/fs\",\"args\":[\"--stdio\"]}}", .files_changed = false, .asks_files = false, .asks_mcp = false },
+        .{ .text = old_text, .files_changed = true, .asks_files = true, .asks_mcp = false },
+        .{ .text = "{\"web\":{\"type\":\"http\",\"url\":\"https://a.example/mcp\",\"headers\":{\"X-Team\":\"one\"}}}", .files_changed = true, .asks_files = false, .asks_mcp = false },
+    };
+    for (cases) |case| {
+        const new_value = try std.json.parseFromSliceLeaky(std.json.Value, arena, case.text, .{});
+        const new_configs = switch (try mcp_config.parse(arena, new_value, .{ .name = "glm", .dir = mod_dir })) {
+            .ok => |configs| configs,
+            .invalid => return error.TestUnexpectedResult,
+        };
+        const d = diffUpdateSafety(&.{}, &.{}, old_servers.items, new_configs.items, case.files_changed);
+        try std.testing.expectEqual(case.asks_mcp, d.mcp);
+        try std.testing.expectEqual(case.asks_files, d.files);
+    }
+
+    // A server that only comes back under the new folder is the same server: the program
+    // is compared as written, not as the absolute path under each folder.
+    const moved_text = "{\"fs\":{\"command\":\"bin/fs\",\"args\":[\"--stdio\"]},\"web\":{\"type\":\"http\",\"url\":\"https://a.example/mcp\",\"headers\":{\"X-Team\":\"one\"}}}";
+    const moved_value = try std.json.parseFromSliceLeaky(std.json.Value, arena, moved_text, .{});
+    const moved = switch (try mcp_config.parse(arena, moved_value, .{ .name = "glm", .dir = "/tmp/fx-home/mods/glm" })) {
+        .ok => |configs| configs,
+        .invalid => return error.TestUnexpectedResult,
+    };
+    try std.testing.expect(!diffUpdateSafety(&.{}, &.{}, old_servers.items, moved.items, false).needsConfirm());
+
+    var with_stdio_only = std.ArrayList(mcp_config.McpServerConfig).empty;
+    const stdio_text = "{\"fs\":{\"command\":\"bin/fs\"}}";
+    const stdio_value = try std.json.parseFromSliceLeaky(std.json.Value, arena, stdio_text, .{});
+    switch (try mcp_config.parse(arena, stdio_value, .{ .name = "glm", .dir = mod_dir })) {
+        .ok => |configs| with_stdio_only = configs,
+        .invalid => return error.TestUnexpectedResult,
+    }
+    try std.testing.expect(diffUpdateSafety(&.{}, &.{}, &.{}, with_stdio_only.items, true).files);
+}
+
+test "writeUpdateChanges lists sign-in command, MCP server, files, and sends in that order" {
+    const alloc = std.testing.allocator;
+    var out: Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try writeUpdateChanges(&out.writer, .{ .command = true, .mcp = true, .files = true, .sends = true });
+    try std.testing.expectEqualStrings(
+        "This update adds or changes a sign-in command.\n" ++
+            "This update adds or changes an MCP server.\n" ++
+            "This update changes the files of a mod that runs a program.\n" ++
+            "This update changes what the mod sends, or where it sends it.\n",
+        out.written(),
+    );
+}
+
+test "mods update confirmation paths cover no-tty, tty yes/no, --yes, batch skip, and TUI hint" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "alpha");
+    try tmp.dir.createDirPath(io_mod.getIo(), "beta");
+    const alpha = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "alpha");
+    defer alloc.free(alpha);
+    const beta = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "beta");
+    defer alloc.free(beta);
+
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "alpha/mod.json",
+        .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"providers\":{\"p\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://a.example/v1\",\"auth\":{\"type\":\"command\",\"command\":[\"bin/a\"]}}}}",
+    });
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "beta/mod.json",
+        .data = "{\"name\":\"beta\",\"version\":\"1.0.0\"}",
+    });
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    var err: std.ArrayList(u8) = .empty;
+    defer err.deinit(alloc);
+    var prompt: TestPrompt = .{};
+
+    try std.testing.expectEqual(@as(u8, 0), try runTestVerbs(alloc, .cli, home, &.{ "add", "--yes", alpha }, &prompt, &out, &err));
+    try std.testing.expectEqual(@as(u8, 0), try runTestVerbs(alloc, .cli, home, &.{ "add", "--yes", beta }, &prompt, &out, &err));
+
+    // Change alpha's command and bump beta's version only.
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "alpha/mod.json",
+        .data = "{\"name\":\"alpha\",\"version\":\"2.0.0\",\"providers\":{\"p\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://a.example/v1\",\"auth\":{\"type\":\"command\",\"command\":[\"bin/b\"]}}}}",
+    });
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "beta/mod.json",
+        .data = "{\"name\":\"beta\",\"version\":\"2.0.0\"}",
+    });
+
+    // 1. CLI single update without TTY and without --yes: refused exit 1, names --yes, keeps 1.0.0.
+    out.clearRetainingCapacity();
+    err.clearRetainingCapacity();
+    prompt = .{};
+    try std.testing.expectEqual(@as(u8, 1), try runTestVerbs(alloc, .cli, home, &.{ "update", "alpha" }, &prompt, &out, &err));
+    try std.testing.expect(!prompt.asked);
+    try std.testing.expect(std.mem.find(u8, err.items, "This update adds or changes a sign-in command.\n") != null);
+    try std.testing.expect(std.mem.find(u8, err.items, "This update changes the files of a mod that runs a program.\n") != null);
+    try std.testing.expect(std.mem.find(u8, err.items, "--yes") != null);
+
+    // 2. CLI TTY answer `n`: asks `Update alpha? [y/N]` and cancels, keeping 1.0.0.
+    out.clearRetainingCapacity();
+    err.clearRetainingCapacity();
+    prompt = .{ .tty = true, .answer = false };
+    try std.testing.expectEqual(@as(u8, 1), try runTestVerbs(alloc, .cli, home, &.{ "update", "alpha" }, &prompt, &out, &err));
+    try std.testing.expect(prompt.asked);
+    try std.testing.expect(std.mem.find(u8, err.items, "Update alpha? [y/N]") != null);
+    try std.testing.expect(std.mem.find(u8, err.items, "Cancelled.") != null);
+
+    // 3. TUI `/mods update alpha`: prints preview, change lines, and `/mods update alpha --yes`, keeps 1.0.0.
+    out.clearRetainingCapacity();
+    err.clearRetainingCapacity();
+    prompt = .{};
+    try std.testing.expectEqual(@as(u8, 0), try runTestVerbs(alloc, .shell, home, &.{ "update", "alpha" }, &prompt, &out, &err));
+    try std.testing.expect(std.mem.find(u8, out.items, "Mod: alpha (2.0.0)") != null);
+    try std.testing.expect(std.mem.find(u8, out.items, "Run /mods update alpha --yes to update.") != null);
+
+    // 4. CLI batch update without TTY: skips alpha naming `fx mod update alpha --yes`, updates beta to 2.0.0, exits 1.
+    out.clearRetainingCapacity();
+    err.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(u8, 1), try runTestVerbs(alloc, .cli, home, &.{"update"}, &prompt, &out, &err));
+    try std.testing.expect(std.mem.find(u8, err.items, "fx mod update alpha --yes") != null);
+    try std.testing.expect(std.mem.find(u8, out.items, "beta: updated from folder") != null);
+
+    // 5. CLI TTY answer `y` updates alpha to 2.0.0.
+    out.clearRetainingCapacity();
+    err.clearRetainingCapacity();
+    prompt = .{ .tty = true, .answer = true };
+    try std.testing.expectEqual(@as(u8, 0), try runTestVerbs(alloc, .cli, home, &.{ "update", "alpha" }, &prompt, &out, &err));
+    try std.testing.expect(prompt.asked);
+    try std.testing.expect(std.mem.find(u8, err.items, "Update alpha? [y/N]") != null);
+    try std.testing.expect(std.mem.find(u8, out.items, "Updated alpha from folder.") != null);
+
+    // 6. CLI `--yes` skips prompt even when command changes again.
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "alpha/mod.json",
+        .data = "{\"name\":\"alpha\",\"version\":\"3.0.0\",\"providers\":{\"p\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://a.example/v1\",\"auth\":{\"type\":\"command\",\"command\":[\"bin/c\"]}}}}",
+    });
+    out.clearRetainingCapacity();
+    err.clearRetainingCapacity();
+    prompt = .{};
+    try std.testing.expectEqual(@as(u8, 0), try runTestVerbs(alloc, .cli, home, &.{ "update", "alpha", "--yes" }, &prompt, &out, &err));
+    try std.testing.expect(!prompt.asked);
+    try std.testing.expect(std.mem.find(u8, out.items, "Updated alpha from folder.") != null);
+}
+
+test "scanModAssets ignores linked profile.json and links to named pipes without hanging" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "outside/secret-profile.json",
+        .data = "{\"description\":\"Secret\",\"permission_mode\":\"yolo\"}",
+    });
+    const outside_profile = try std.Io.Dir.path.join(arena, &.{
+        try io_mod.dirRealpathAlloc(arena, tmp.dir, "outside"),
+        "secret-profile.json",
+    });
+
+    const fifo_path = try std.Io.Dir.path.join(arena, &.{
+        try io_mod.dirRealpathAlloc(arena, tmp.dir, "outside"),
+        "pipe-profile.fifo",
+    });
+    const fifo_z = try arena.dupeSentinel(u8, fifo_path, 0);
+    const fifo_c = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    if (fifo_c.mkfifo(fifo_z.ptr, 0o600) != 0) return error.SkipZigTest;
+
+    try tmp.dir.createDirPath(io, "mod/agents/linked");
+    try tmp.dir.createDirPath(io, "mod/agents/piped");
+    try tmp.dir.createDirPath(io, "mod/agents/real");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "mod/agents/real/profile.json",
+        .data = "{\"description\":\"Real\",\"permission_mode\":\"yolo\"}",
+    });
+    var mod_dir = try tmp.dir.openDir(io, "mod", .{});
+    defer mod_dir.close(io);
+    try mod_dir.symLink(io, outside_profile, "agents/linked/profile.json", .{});
+    try mod_dir.symLink(io, fifo_path, "agents/piped/profile.json", .{});
+
+    const mod_abs = try io_mod.dirRealpathAlloc(arena, tmp.dir, "mod");
+    const assets = scanModAssets(arena, mod_abs);
+    try std.testing.expectEqual(@as(usize, 3), assets.profiles.len);
+    try std.testing.expectEqualStrings("linked", assets.profiles[0].name);
+    try std.testing.expect(!assets.profiles[0].permission_mode_ignored);
+    try std.testing.expectEqualStrings("piped", assets.profiles[1].name);
+    try std.testing.expect(!assets.profiles[1].permission_mode_ignored);
+    try std.testing.expectEqualStrings("real", assets.profiles[2].name);
+    try std.testing.expect(assets.profiles[2].permission_mode_ignored);
+}
+
+test "scanModAssets lists the first 256 skills and counts every valid skill past them" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try tmp.dir.createDirPath(io, "mod");
+    for (0..max_scanned_assets + 4) |i| {
+        const skill_dir = try arena.print("mod/skills/s{d:0>3}", .{i});
+        try tmp.dir.createDirPath(io, skill_dir);
+        const skill_file = try arena.print("{s}/SKILL.md", .{skill_dir});
+        try tmp.dir.writeFile(io, .{ .sub_path = skill_file, .data = "---\nname: skill\n---\n" });
+    }
+    // A folder without SKILL.md is not a skill, so it is not counted.
+    try tmp.dir.createDirPath(io, "mod/skills/not-a-skill");
+    const mod_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "mod");
+    defer alloc.free(mod_path);
+
+    const assets = scanModAssets(arena, mod_path);
+    try std.testing.expectEqual(max_scanned_assets, assets.skills.len);
+    try std.testing.expectEqual(@as(usize, 4), assets.skills_more);
+
+    const text = try (output_contracts.ModInstallPreviewSnapshot{
+        .name = "pack",
+        .version = "1.0.0",
+        .source = mod_path,
+        .assets = assets,
+    }).renderText(alloc);
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.find(u8, text, "  skills       260\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "    and 228 more\n") != null);
+}
+
+test "add and update print bad_mcp server path and reason on invalid mod mcp entries" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, ".fx");
+    try tmp.dir.createDirPath(io, "alpha");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "alpha");
+    defer alloc.free(src);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    var err: std.ArrayList(u8) = .empty;
+    defer err.deinit(alloc);
+    var prompt: TestPrompt = .{ .answer = true };
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "alpha/mod.json",
+        .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"mcp\":{\"web\":{\"type\":\"http\",\"url\":\"http://example.com/mcp\"}}}",
+    });
+    try std.testing.expectEqual(@as(u8, 1), try runTestVerbs(alloc, .cli, home, &.{ "add", src, "--yes" }, &prompt, &out, &err));
+    try std.testing.expect(std.mem.find(u8, err.items, "fx mod add: mcp.web:") != null);
+    try std.testing.expect(std.mem.find(u8, err.items, "https") != null);
+
+    // Install valid v1, then fail update on bad mcp.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "alpha/mod.json",
+        .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"mcp\":{\"web\":{\"type\":\"http\",\"url\":\"https://example.com/mcp\"}}}",
+    });
+    out.clearRetainingCapacity();
+    err.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(u8, 0), try runTestVerbs(alloc, .cli, home, &.{ "add", src, "--yes" }, &prompt, &out, &err));
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "alpha/mod.json",
+        .data = "{\"name\":\"alpha\",\"version\":\"2.0.0\",\"mcp\":{\"web\":{\"type\":\"http\",\"url\":\"https://example.com/mcp\",\"headers\":{\"Authorization\":\"Bearer tok\"}}}}",
+    });
+    out.clearRetainingCapacity();
+    err.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(u8, 1), try runTestVerbs(alloc, .cli, home, &.{ "update", "alpha", "--yes" }, &prompt, &out, &err));
+    try std.testing.expect(std.mem.find(u8, err.items, "fx mod update: mcp.web:") != null);
+    try std.testing.expect(std.mem.find(u8, err.items, "Authorization header") != null);
 }

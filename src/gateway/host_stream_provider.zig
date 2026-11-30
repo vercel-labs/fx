@@ -287,28 +287,12 @@ pub const GetResponse = struct {
 };
 
 /// Sends one GET through the host and reads its whole body, up to
-/// `max_body_bytes`. Checks `cancel_flag` and `deadline` before every host
-/// call, and pulses while the host has nothing ready, so a single-threaded
-/// runtime keeps serving input meanwhile. Headers reach the host as a JSON
-/// list of `{name, value}` objects. The handle is closed before returning.
-pub fn get(
-    alloc: Allocator,
-    transport: Transport,
-    url: []const u8,
-    headers: []const std.http.Header,
-    max_body_bytes: usize,
-    cancel_flag: *std.atomic.Value(bool),
-    deadline: ?std.Io.Clock.Timestamp,
-    cooperative_pulse: ?stream_provider.CooperativePulse,
-) !GetResponse {
-    return getBounded(alloc, transport, url, headers, max_body_bytes, cancel_flag, deadline, cooperative_pulse) catch |err| switch (err) {
-        error.ResponseTooLarge => error.HostStreamFailed,
-        else => |other| other,
-    };
-}
-
-/// `get`, but a body over `max_body_bytes` fails with `error.ResponseTooLarge`,
-/// so a caller can tell a size cap from a failed stream.
+/// `max_body_bytes`. A body over the limit fails with `error.ResponseTooLarge`,
+/// so a caller can tell a size cap from a failed stream. Checks `cancel_flag`
+/// and `deadline` before every host call, and pulses while the host has nothing
+/// ready, so a single-threaded runtime keeps serving input meanwhile. Headers
+/// reach the host as a JSON list of `{name, value}` objects. The handle is
+/// closed before returning.
 pub fn getBounded(
     alloc: Allocator,
     transport: Transport,
@@ -825,7 +809,7 @@ test "a host GET waits for its status and body while pulsing, then closes" {
     var host: ScriptedGet = .{ .pending_statuses = 2, .not_ready_reads = 1, .chunks = &.{ "hello ", "world" } };
     var pulses: CountingPulse = .{};
     var cancel_flag = std.atomic.Value(bool).init(false);
-    const response = try get(
+    const response = try getBounded(
         std.testing.allocator,
         host.transport(),
         "https://usage.example.test/v1/report",
@@ -847,18 +831,16 @@ test "a host GET waits for its status and body while pulsing, then closes" {
     try std.testing.expectEqual(@as(usize, 1), host.closes);
 }
 
-test "a host GET stops at its limit, on cancellation, on a failed status and at its deadline" {
+test "a host GET stops on cancellation, on a failed status and at its deadline" {
     const io = std.testing.io;
     const Case = struct {
         host: ScriptedGet,
-        max_body_bytes: usize = 64,
         cancelled_before: bool = false,
         cancel_on_pulse: bool = false,
         expired: bool = false,
         expected: anyerror,
     };
     const cases = [_]Case{
-        .{ .host = .{ .chunks = &.{ "hello ", "world" } }, .max_body_bytes = 5, .expected = error.HostStreamFailed },
         .{ .host = .{}, .cancelled_before = true, .expected = error.Cancelled },
         .{ .host = .{ .pending_statuses = 1 }, .cancel_on_pulse = true, .expected = error.Cancelled },
         .{ .host = .{ .status_result = -1 }, .expected = error.HostStreamFailed },
@@ -870,12 +852,12 @@ test "a host GET stops at its limit, on cancellation, on a failed status and at 
         var cancel_flag = std.atomic.Value(bool).init(case.cancelled_before);
         var pulses: CountingPulse = .{ .cancel_flag = if (case.cancel_on_pulse) &cancel_flag else null };
         const deadline: ?std.Io.Clock.Timestamp = if (case.expired) std.Io.Clock.Timestamp.now(io, .awake) else null;
-        try std.testing.expectError(case.expected, get(
+        try std.testing.expectError(case.expected, getBounded(
             std.testing.allocator,
             host.transport(),
             "https://usage.example.test/v1/report",
             &.{},
-            case.max_body_bytes,
+            64,
             &cancel_flag,
             deadline,
             pulses.callback(),
@@ -886,14 +868,12 @@ test "a host GET stops at its limit, on cancellation, on a failed status and at 
     }
 }
 
-test "a host GET over its limit reports ResponseTooLarge to getBounded and HostStreamFailed to get" {
+test "a host GET over its limit reports ResponseTooLarge" {
     const url = "https://usage.example.test/v1/report";
     var cancel_flag = std.atomic.Value(bool).init(false);
     var bounded_host: ScriptedGet = .{ .chunks = &.{ "hello ", "world" } };
     try std.testing.expectError(error.ResponseTooLarge, getBounded(std.testing.allocator, bounded_host.transport(), url, &.{}, 5, &cancel_flag, null, null));
     try std.testing.expectEqual(bounded_host.opens, bounded_host.closes);
-    var plain_host: ScriptedGet = .{ .chunks = &.{ "hello ", "world" } };
-    try std.testing.expectError(error.HostStreamFailed, get(std.testing.allocator, plain_host.transport(), url, &.{}, 5, &cancel_flag, null, null));
 }
 
 test "a key quoted in a gateway error never reaches the failure detail" {

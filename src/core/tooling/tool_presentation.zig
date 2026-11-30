@@ -787,6 +787,13 @@ pub const RunCommandActivity = struct {
     compatibility_tool: ?*const tool_dispatch.Tool,
 };
 
+/// fx's own web search, or a provider's that a row counts as one: OpenAI's
+/// `web_search_preview` and Google's `google_search`. A provider's search
+/// under its own name, such as `exa_search`, is `isProviderSearchAlias`.
+pub fn isWebSearchName(name: []const u8) bool {
+    return std.mem.eql(u8, name, "web_search") or std.mem.eql(u8, name, "web_search_preview") or std.mem.eql(u8, name, "google_search");
+}
+
 pub fn isProviderSearchAlias(name: []const u8) bool {
     return std.mem.eql(u8, name, "exa_search") or
         std.mem.eql(u8, name, "perplexity_search") or
@@ -1293,7 +1300,10 @@ pub fn formatShortSafeTarget(alloc: Allocator, input: ToolActionInput) ![]const 
         call.resolved_display_target orelse
         tool_dispatch.presentationLabelValue(presentation, args) orelse
         "";
-    const abbreviated = abbreviateWorkspacePath(input.workspace_root, value);
+    const abbreviated = if (presentation.label_arg_kind == .path)
+        abbreviateWorkspacePath(input.workspace_root, value)
+    else
+        value;
     const encoded = try text_utils.encodeTerminalSafe(
         alloc,
         abbreviated,
@@ -2343,4 +2353,17 @@ test "formatShortSafeTarget pins long UTF-8 clipping, web_search, and subagent t
     });
     defer alloc.free(subagent_target);
     try std.testing.expectEqualStrings("· check tests", subagent_target);
+}
+
+test "formatShortSafeTarget keeps non-path labels unchanged when equal to workspace root" {
+    const alloc = std.testing.allocator;
+    const registry = test_builtin_tools.advertisement_set.registry;
+
+    const grep_pattern_root = try formatShortSafeTarget(alloc, .{
+        .tool_registry = registry,
+        .call = .{ .id = "gf1", .name = "grep_files", .arguments_json = "{\"pattern\":\"/tmp/ws\"}" },
+        .workspace_root = "/tmp/ws",
+    });
+    defer alloc.free(grep_pattern_root);
+    try std.testing.expectEqualStrings("/tmp/ws", grep_pattern_root);
 }
