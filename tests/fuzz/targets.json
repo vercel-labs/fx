@@ -1,5 +1,6 @@
 {
   "targets": [
+    {"name": "acp_preview_idempotency_key", "module": "fx", "test": "ACP Preview accepts only bounded Unicode idempotency keys on fuzzed bytes", "iterations": 150000},
     {"name": "kept_sign_outs", "module": "fx", "test": "a kept sign-out record parses or is refused on fuzzed bytes, and what parses writes back the same", "iterations": 400000},
     {"name": "gemini_interactions_stream", "module": "fx", "test": "gemini interactions consume_stream parses or refuses fuzzed SSE bytes cleanly", "iterations": 400000},
     {"name": "gemini_errors_classify", "module": "fx", "test": "gemini errors classify returns for fuzzed status, body, and header bytes", "iterations": 400000},
