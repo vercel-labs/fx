@@ -1086,11 +1086,15 @@ test "a host tool request that runs out of memory before it is written reports i
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     // Answers the request once it is written, so a run without an
-    // out-of-memory failure finishes. The answer uses the arena.
+    // out-of-memory failure finishes. The answer uses the arena. It counts
+    // the cancel frames the client receives: a request that was never written
+    // must send none.
     const Host = struct {
         state: *server.ServerState,
+        cancel_frames: usize = 0,
         fn write(raw: ?*anyopaque, frame: []const u8) !void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (std.mem.find(u8, frame, "\"$/cancel_request\"") != null) self.cancel_frames += 1;
             if (std.mem.find(u8, frame, "\"libfx/tool_call\"") == null) return;
             const result = try self.state.alloc.dupe(u8, "{\"content\":\"done\"}");
             self.state.outbound_mutex.lockUncancelable(io_mod.getIo());
@@ -1102,6 +1106,7 @@ test "a host tool request that runs out of memory before it is written reports i
     var fail_once: testing_allocator.FailOnce = .{};
     const alloc = fail_once.allocator();
     var wrong: usize = 0;
+    var cancelled_runs: usize = 0;
     var index: usize = 0;
     while (true) : (index += 1) {
         fail_once = .{};
@@ -1113,11 +1118,14 @@ test "a host tool request that runs out of memory before it is written reports i
         const result = callHostTool(&state, alloc, "todo", "call_1", "{}", 1024, null);
         const triggered = fail_once.count > index;
         if (triggered and testing_allocator.notOutOfMemory("callHostTool", result)) wrong += 1;
+        if (answerer.cancel_frames != 0) cancelled_runs += 1;
         if (result) |found| found.deinit(alloc) else |_| {}
         if (state.pending_outbound.count() != 0) wrong += 1;
         if (!triggered) break;
     }
     try std.testing.expectEqual(@as(usize, 0), wrong);
+    if (cancelled_runs != 0) std.debug.print("callHostTool: {d} run(s) sent $/cancel_request for a request that was never written\n", .{cancelled_runs});
+    try std.testing.expectEqual(@as(usize, 0), cancelled_runs);
 }
 
 test "permission params that run out of memory report it, not a write failure" {
@@ -1257,21 +1265,6 @@ fn callHostTool(
     const state: *server.ServerState = @ptrCast(@alignCast(raw_state));
     if (cancel_flag) |flag| if (flag.load(.seq_cst)) return error.Cancelled;
     if (server.outboundClosedOrCancelled(state)) return error.Cancelled;
-    const outbound_id = (server.beginOutboundRequest(state, .host_tool) catch
-        return .{ .failure = try alloc.dupe(u8, "Host tool request failed") }) orelse
-        return if (server.outboundClosedOrCancelled(state))
-            error.Cancelled
-        else
-            .{ .failure = try alloc.dupe(u8, "Host tool request limit reached") };
-    var awaiting = true;
-    errdefer if (awaiting) {
-        server.cancelOutboundRequest(state, outbound_id);
-        if (server.awaitOutboundResponse(state, outbound_id, .host_tool)) |owned| {
-            var abandoned = owned;
-            abandoned.deinit(state.alloc);
-        }
-    };
-
     var params: std.Io.Writer.Allocating = .init(alloc);
     defer params.deinit();
     params.writer.writeAll("{\"sessionId\":") catch return error.OutOfMemory;
@@ -1287,15 +1280,31 @@ fn callHostTool(
     params.writer.writeAll(",\"input\":") catch return error.OutOfMemory;
     params.writer.writeAll(arguments_json) catch return error.OutOfMemory;
     params.writer.writeByte('}') catch return error.OutOfMemory;
+
+    const outbound_id = (server.beginOutboundRequest(state, .host_tool) catch
+        return .{ .failure = try alloc.dupe(u8, "Host tool request failed") }) orelse
+        return if (server.outboundClosedOrCancelled(state))
+            error.Cancelled
+        else
+            .{ .failure = try alloc.dupe(u8, "Host tool request limit reached") };
+    var awaiting = true;
+    errdefer if (awaiting) {
+        server.cancelOutboundRequest(state, outbound_id);
+        if (server.awaitOutboundResponse(state, outbound_id, .host_tool)) |owned| {
+            var abandoned = owned;
+            abandoned.deinit(state.alloc);
+        }
+    };
     state.writer.writeRequest(
         alloc,
         .{ .integer = @intCast(outbound_id) },
         "libfx/tool_call",
         params.written(),
     ) catch |err| {
-        // The client never got the request, so no answer comes. Forget it
-        // here: the errdefer above runs only on an error return, and a
-        // leftover entry would keep one of the outbound slots for good.
+        // The request was never written, so no answer comes and no cancel
+        // goes out for it. Clear `awaiting` so the errdefer above skips it,
+        // then drop the slot here.
+        awaiting = false;
         server.discardOutboundRequest(state, outbound_id);
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return .{ .failure = try alloc.dupe(u8, "Host tool request failed") };
