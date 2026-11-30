@@ -34,9 +34,11 @@ concurrency:
   # this, merges land faster than a run can finish and main never reports a
   # result. GitHub keeps only the newest waiting run. A called workflow uses
   # its caller's github context here, so the dev gate needs a group of its own
-  # or it would join the queue of the push runs on main.
+  # or it would join the queue of the push runs on main. When the merge queue
+  # builds an entry again on the same base, the new run gets the same ref, so
+  # it cancels the run for the abandoned commit instead of waiting for it.
   group: ${{ inputs.dev_gate && format('ci-dev-gate-{0}', github.run_id) || format('ci-{0}{1}', github.event_name == 'workflow_dispatch' && 'dispatch-' || '', github.ref) }}
-  cancel-in-progress: ${{ !inputs.dev_gate && github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ !inputs.dev_gate && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
 
 env:
   # The number of unit test shards; each runs in its own zig_mode job.

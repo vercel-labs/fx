@@ -48,6 +48,35 @@ def job_condition(workflow: str, check: str) -> str:
     raise AssertionError(f"no job reports {check}")
 
 
+def cancels_in_progress(workflow: str, event: str, dev_gate: bool = False) -> bool:
+    """Evaluates the workflow's top-level `cancel-in-progress` for one event.
+    It reads `true`, `false`, or an expression over `github.event_name` and
+    `inputs.dev_gate` built from `!`, `&&`, `||`, `==`, `!=`, and brackets."""
+    block = re.search(r"^concurrency:\n((?:[ \t].*\n|\n)*)", workflow, re.MULTILINE)
+    if block is None:
+        raise AssertionError("the workflow has no top-level concurrency")
+    value = re.search(r"^  cancel-in-progress: (.+)$", block.group(1), re.MULTILINE)
+    if value is None:
+        raise AssertionError("the workflow's concurrency has no cancel-in-progress")
+    text = value.group(1).strip()
+    expression = re.fullmatch(r"\$\{\{(.*)\}\}", text)
+    source = expression.group(1) if expression else text
+    names = {"github.event_name": repr(event), "inputs.dev_gate": repr(dev_gate), "true": "True", "false": "False"}
+    tokens = re.findall(r"'[^']*'|[A-Za-z_][A-Za-z0-9_.]*|&&|\|\||==|!=|!|\(|\)|\S", source)
+    words = {"&&": " and ", "||": " or ", "!": " not ", "==": "==", "!=": "!=", "(": "(", ")": ")"}
+    python = []
+    for token in tokens:
+        if token.startswith("'"):
+            python.append(repr(token[1:-1]))
+        elif token in words:
+            python.append(words[token])
+        elif token in names:
+            python.append(names[token])
+        else:
+            raise AssertionError(f"cancel-in-progress uses {token!r}, which this test does not read")
+    return bool(eval("".join(python), {"__builtins__": {}}, {}))
+
+
 class MergeGroupTests(unittest.TestCase):
     def test_every_required_check_runs_on_merge_group(self) -> None:
         for check, file in REQUIRED_CHECKS.items():
@@ -72,6 +101,34 @@ class MergeGroupTests(unittest.TestCase):
     def test_the_trigger_reader_sees_a_missing_merge_group(self) -> None:
         self.assertEqual({"pull_request", "push"}, triggers("on:\n  pull_request:\n  push:\n    branches: [main]\njobs:\n"))
 
+
+    def test_a_queue_run_cancels_an_older_run_on_its_ref(self) -> None:
+        # The queue builds an entry again on the same base after an entry
+        # ahead of it leaves, and the new run gets the same ref. Without a
+        # cancel, it waits in the concurrency group until the old run for the
+        # abandoned commit ends.
+        for file in sorted(set(REQUIRED_CHECKS.values())):
+            with self.subTest(file):
+                workflow = (WORKFLOWS / file).read_text(encoding="utf-8")
+                self.assertTrue(cancels_in_progress(workflow, "merge_group"))
+
+    def test_a_push_to_main_still_waits_for_the_running_ci(self) -> None:
+        workflow = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+        self.assertFalse(cancels_in_progress(workflow, "push"))
+        self.assertTrue(cancels_in_progress(workflow, "pull_request"))
+        self.assertFalse(cancels_in_progress(workflow, "merge_group", dev_gate=True))
+
+    def test_the_cancel_reader_evaluates_each_form(self) -> None:
+        def workflow(value: str) -> str:
+            return f"concurrency:\n  group: g\n  cancel-in-progress: {value}\n\njobs:\n"
+        self.assertTrue(cancels_in_progress(workflow("true"), "push"))
+        self.assertFalse(cancels_in_progress(workflow("false"), "merge_group"))
+        only_pr = workflow("${{ !inputs.dev_gate && github.event_name == 'pull_request' }}")
+        self.assertFalse(cancels_in_progress(only_pr, "merge_group"))
+        self.assertTrue(cancels_in_progress(only_pr, "pull_request"))
+        self.assertFalse(cancels_in_progress(only_pr, "pull_request", dev_gate=True))
+        with self.assertRaises(AssertionError):
+            cancels_in_progress(workflow("${{ github.ref == 'x' }}"), "push")
 
 if __name__ == "__main__":
     unittest.main()
