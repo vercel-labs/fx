@@ -1269,6 +1269,9 @@ pub fn runWithTransport(
     }
 
     var reader = reader_value;
+    // Frees a buffer a read ahead grew when the input ends before its lines
+    // are taken.
+    defer reader.deinit();
     state.input_reader = &reader;
     while (!state.terminate_connection) {
         reapActivePrompt(&state, false);

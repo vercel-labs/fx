@@ -2508,6 +2508,12 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
+  // How long the reply to a cancel or EOF of a request that waits for a held
+  // catalog may take. The catalog stays held until after the reply, and the
+  // trace names what ended the wait, so the budget only allows for a slow
+  // build, such as one with ThreadSanitizer.
+  const CATALOG_WAIT_REPLY_MS = 5_000;
+
   // A gateway whose catalog, while `held` is set, answers only once the test
   // releases it.
   function startHeldCatalogGateway(text: string) {
@@ -2578,8 +2584,8 @@ describe("acp: model-independent", () => {
             }
             const reply = await readResponse(client, 1, 8_000);
             // A reader blocked by the wait reads the cancel or EOF only once
-            // the catalog arrives.
-            expect([label, Date.now() - sentAt < 1_000]).toEqual([label, true]);
+            // the catalog arrives, which is held until after this reply.
+            expect([label, Date.now() - sentAt < CATALOG_WAIT_REPLY_MS]).toEqual([label, true]);
             expect([label, reply.error]).toEqual([label, { code: -32800, message: "Request cancelled" }]);
             // The watch reads the lines in order, so the EOF after them ends
             // the wait only when they did not.
@@ -2610,12 +2616,14 @@ describe("acp: model-independent", () => {
   );
 
   test(
-    "ACP answers a session/new that waits for the model catalog at once on EOF or its $/cancel_request, not another request's, then the requests sent during the wait",
+    "ACP answers a session/new that waits for the model catalog at once on EOF or its $/cancel_request, also behind more than 64 KiB of other lines, not another request's, then the requests sent during the wait",
     async () => {
       const held = startHeldCatalogGateway("ACP_SESSION_NEW_CATALOG_WAIT_OK");
       const roots: string[] = [];
       try {
-        for (const way of ["$/cancel_request", "EOF", "another request's $/cancel_request, then EOF"] as const) {
+        const ways = ["$/cancel_request", "$/cancel_request behind 150 KiB of other lines", "EOF", "another request's $/cancel_request, then EOF"] as const;
+        for (const way of ways) {
+          const cancels = way.startsWith("$/cancel_request");
           const root = createIsolatedRoot("fx-acp-session-new-catalog-wait-");
           roots.push(root.root);
           const tracePath = join(root.root, "trace.log");
@@ -2625,13 +2633,19 @@ describe("acp: model-independent", () => {
             cwd: root.workspace,
             env: { ...fakeGatewayEnv(root, held.gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,acp" },
           });
-          await client.request("initialize", { protocolVersion: 1 }, 1, 1_000);
+          await client.request("initialize", { protocolVersion: 1 }, 1, CATALOG_WAIT_REPLY_MS);
           client.send({ jsonrpc: "2.0", id: 2, method: "session/new", params: { mcpServers: [] } });
           await waitForCondition(`${way}: session/new to wait for the catalog`, () => trace().includes("model catalog first load wait started"));
           // Read during the wait, and answered after it.
           client.send({ jsonrpc: "2.0", id: 3, method: "session/list", params: { cwd: root.workspace } });
           const sentAt = Date.now();
-          if (way === "$/cancel_request") {
+          if (cancels) {
+            // More than the reader's 64 KiB buffer comes before the cancel:
+            // notifications fx ignores.
+            if (way !== "$/cancel_request") {
+              const pad = "x".repeat(50 * 1024);
+              for (let line = 0; line < 3; line++) client.send({ jsonrpc: "2.0", method: "fx/test_padding", params: { pad } });
+            }
             client.send({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: 2 } });
           } else {
             if (way !== "EOF") client.send({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: 3 } });
@@ -2643,13 +2657,14 @@ describe("acp: model-independent", () => {
             const message = await client.readLine(8_000) as any;
             if (message.id === 2 || message.id === 3) answered.push(message);
           }
-          expect([way, Date.now() - sentAt < 1_000]).toEqual([way, true]);
+          expect([way, Date.now() - sentAt < CATALOG_WAIT_REPLY_MS]).toEqual([way, true]);
           expect([way, answered.map((message) => message.id)]).toEqual([way, [2, 3]]);
           expect([way, answered[0].error]).toEqual([way, { code: -32800, message: "Request cancelled" }]);
           expect([way, answered[1].error, Array.isArray(answered[1].result?.sessions)]).toEqual([way, undefined, true]);
-          expect([way, trace().includes("input watch: the waiting request was cancelled")]).toEqual([way, way === "$/cancel_request"]);
-          expect([way, trace().includes("input watch: the input ended")]).toEqual([way, way !== "$/cancel_request"]);
-          if (way === "$/cancel_request") {
+          expect([way, trace().includes("input watch: the waiting request was cancelled")]).toEqual([way, cancels]);
+          expect([way, trace().includes("input watch: the input ended")]).toEqual([way, !cancels]);
+          expect([way, trace().includes("input watch stopped")]).toEqual([way, false]);
+          if (cancels) {
             // The load goes on, and the next session/new takes it.
             held.held = false;
             held.release();
@@ -2697,7 +2712,7 @@ describe("acp: model-independent", () => {
             held.held = true;
             rmSync(tracePath, { force: true });
             client = await AcpClient.create({ cwd: root.workspace, env });
-            await client.request("initialize", { protocolVersion: 1 }, 1, 1_000);
+            await client.request("initialize", { protocolVersion: 1 }, 1, CATALOG_WAIT_REPLY_MS);
             client.send({ jsonrpc: "2.0", id: 2, method, params: { sessionId, cwd: root.workspace, mcpServers: [] } });
             await waitForCondition(`${label}: the chat to wait for the catalog`, () => trace().includes("model catalog first load wait started"));
             const sentAt = Date.now();
@@ -2711,7 +2726,7 @@ describe("acp: model-independent", () => {
               expect([label, await client.waitForExit(8_000)]).toEqual([label, 0]);
             }
             const reply = await readResponse(client, 2, 8_000);
-            expect([label, Date.now() - sentAt < 1_000]).toEqual([label, true]);
+            expect([label, Date.now() - sentAt < CATALOG_WAIT_REPLY_MS]).toEqual([label, true]);
             // The chat is open by the time the wait starts, so the reply is
             // the usual one, with the models fx has.
             const model = reply.result?.configOptions?.find((option: any) => option.id === "model");
@@ -2763,7 +2778,7 @@ describe("acp: model-independent", () => {
         held.held = true;
         rmSync(tracePath, { force: true });
         client = await AcpClient.create({ cwd: root.workspace, env });
-        await client.request("initialize", { protocolVersion: 1 }, 1, 1_000);
+        await client.request("initialize", { protocolVersion: 1 }, 1, CATALOG_WAIT_REPLY_MS);
         client.send({ jsonrpc: "2.0", id: 2, method: "session/load", params: { sessionId, cwd: root.workspace, mcpServers: [] } });
         await waitForCondition("session/load to wait for the catalog", () => waits() === 1);
         client.send({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: 2 } });
@@ -2775,7 +2790,7 @@ describe("acp: model-independent", () => {
         const sentAt = Date.now();
         client.send({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: 3 } });
         const cancelled = await readResponse(client, 3, 8_000);
-        expect(Date.now() - sentAt).toBeLessThan(1_000);
+        expect(Date.now() - sentAt).toBeLessThan(CATALOG_WAIT_REPLY_MS);
         expect(cancelled.error).toEqual({ code: -32800, message: "Request cancelled" });
 
         // Nothing of the new session is left.

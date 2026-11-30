@@ -68,8 +68,8 @@ pub const Watch = struct {
         self.stop_pipe = .{ -1, -1 };
     }
 
-    /// Reads until the input ends, a line cancels the request, the buffer is
-    /// full, or `stop` wakes it. It checks the lines already in the buffer
+    /// Reads until the input ends, a line cancels the request, the read ahead
+    /// holds its limit (`Reader.read_ahead_limit`), or `stop` wakes it. It checks the lines already in the buffer
     /// first: the client can send a cancel together with its request.
     fn run(self: *Watch) void {
         const reader = self.reader.?;
@@ -105,16 +105,18 @@ pub const Watch = struct {
                 debug_trace.logf("acp", "input watch stopped: the input cannot be polled", .{});
                 return;
             }
-            switch (reader.readAhead()) {
+            switch (reader.readAhead(self.alloc)) {
                 .read => {},
                 .ended => {
                     debug_trace.logf("acp", "input watch: the input ended", .{});
                     self.cancelled.store(true, .seq_cst);
                     return;
                 },
-                // The reader takes the rest of the line itself after the wait.
+                // The read ahead holds its limit, one frame's, or memory ran
+                // out. The reader takes the rest itself after the wait, which
+                // then goes on until the load ends.
                 .full => {
-                    debug_trace.logf("acp", "input watch stopped: a line fills the buffer bytes={d}", .{reader.unread().len});
+                    debug_trace.logf("acp", "input watch stopped: the read ahead is full bytes={d}", .{reader.unread().len});
                     return;
                 },
             }
@@ -202,6 +204,11 @@ const PipeInput = struct {
     reader: jsonrpc.Reader,
     /// Counted on the watch's thread.
     reads: std.atomic.Value(usize) = .init(0),
+    /// When set, each read waits for `release` first, so a test can catch
+    /// the watch inside a read.
+    hold: bool = false,
+    in_read: std.atomic.Value(bool) = .init(false),
+    release: std.atomic.Value(bool) = .init(false),
 
     fn init(self: *PipeInput) !void {
         self.* = .{ .fds = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true }), .reader = undefined };
@@ -210,15 +217,36 @@ const PipeInput = struct {
     }
 
     fn deinit(self: *PipeInput) void {
+        self.reader.deinit();
         _ = std.c.close(self.fds[0]);
         if (self.fds[1] >= 0) _ = std.c.close(self.fds[1]);
     }
 
     fn read(raw: ?*anyopaque, destination: []u8) usize {
         const self: *PipeInput = @ptrCast(@alignCast(raw.?));
+        if (self.hold) {
+            self.in_read.store(true, .seq_cst);
+            // A read the test never releases ends the input, so the test
+            // fails rather than hangs.
+            awaitFlag(&self.release) catch {
+                self.in_read.store(false, .seq_cst);
+                return 0;
+            };
+        }
         const count = std.posix.read(self.fds[0], destination) catch 0;
         _ = self.reads.fetchAdd(1, .seq_cst);
+        self.in_read.store(false, .seq_cst);
         return count;
+    }
+
+    /// Waits, up to 10 s of real time, until `flag` is set.
+    fn awaitFlag(flag: *const std.atomic.Value(bool)) !void {
+        const deadline_ms = io_mod.milliTimestamp() + 10_000;
+        while (!flag.load(.seq_cst)) {
+            if (io_mod.milliTimestamp() > deadline_ms) return error.TestFlagNotSet;
+            // A failed yield only spins once more.
+            std.Thread.yield() catch {};
+        }
     }
 
     /// Waits, up to 10 s of real time, until the watch has read `count` times.
@@ -231,8 +259,14 @@ const PipeInput = struct {
         }
     }
 
+    /// Blocks while the pipe is full, until a reader takes enough.
     fn send(self: *PipeInput, bytes: []const u8) !void {
-        if (std.c.write(self.fds[1], bytes.ptr, bytes.len) != @as(isize, @intCast(bytes.len))) return error.TestUnexpectedResult;
+        var rest = bytes;
+        while (rest.len > 0) {
+            const written = std.c.write(self.fds[1], rest.ptr, rest.len);
+            if (written <= 0) return error.TestUnexpectedResult;
+            rest = rest[@intCast(written)..];
+        }
     }
 
     fn end(self: *PipeInput) void {
@@ -368,6 +402,146 @@ test "stop ends a watch that read nothing and leaves the input to the reader" {
     try std.testing.expectEqual(@as(usize, 0), input.reads.load(.seq_cst));
     try input.send("{\"id\":3}\n");
     try input.expectLine(alloc, "{\"id\":3}");
+}
+
+test "stop returns only once the watch's thread has ended, also when the thread is inside a read" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var input: PipeInput = undefined;
+    try input.init();
+    defer input.deinit();
+    input.hold = true;
+    var request = try jsonrpc.parseMessage(alloc, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{}}");
+    defer jsonrpc.freeMessage(alloc, &request);
+
+    var watch: Watch = .{ .alloc = alloc, .reader = &input.reader, .request = &request };
+    watch.start();
+    try input.send("{\"id\":3}\n");
+    // The watch's thread is inside its read, held there.
+    try PipeInput.awaitFlag(&input.in_read);
+    const Stopper = struct {
+        fn run(target: *Watch, returned: *std.atomic.Value(bool)) void {
+            target.stop();
+            returned.store(true, .seq_cst);
+        }
+    };
+    var returned = std.atomic.Value(bool).init(false);
+    const stopper = try std.Thread.spawn(.{}, Stopper.run, .{ &watch, &returned });
+    // A stop that does not join returns within this window, while the read
+    // is still held. A stop that joins returns only after the release below,
+    // so the window adds no wait to what the test proves.
+    const window_end_ms = io_mod.milliTimestamp() + 200;
+    while (!returned.load(.seq_cst) and io_mod.milliTimestamp() < window_end_ms) {
+        // A failed yield only spins once more.
+        std.Thread.yield() catch {};
+    }
+    const returned_during_read = returned.load(.seq_cst);
+    input.release.store(true, .seq_cst);
+    stopper.join();
+
+    try std.testing.expect(!returned_during_read);
+    try std.testing.expect(watch.thread == null);
+    // The line the held read took is the reader's.
+    input.end();
+    try input.expectLine(alloc, "{\"id\":3}");
+    try std.testing.expect((try input.reader.readLine(alloc)) == null);
+}
+
+/// `count` lines, `{"id":0}` to `{"id":count-1}`, each with its newline.
+fn testLines(alloc: Allocator, count: usize) ![]u8 {
+    var bytes: std.Io.Writer.Allocating = .init(alloc);
+    defer bytes.deinit();
+    for (0..count) |id| try bytes.writer.print("{{\"id\":{d}}}\n", .{id});
+    return bytes.toOwnedSlice();
+}
+
+fn expectTestLines(input: *PipeInput, alloc: Allocator, count: usize) !void {
+    for (0..count) |id| {
+        const expected = try alloc.print("{{\"id\":{d}}}", .{id});
+        defer alloc.free(expected);
+        try input.expectLine(alloc, expected);
+    }
+}
+
+test "a cancel behind more than 64 KiB of other lines still ends the wait, and the reader takes every line" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const cancel = "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancel_request\",\"params\":{\"requestId\":2}}";
+    var input: PipeInput = undefined;
+    try input.init();
+    defer input.deinit();
+    var request = try jsonrpc.parseMessage(alloc, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{}}");
+    defer jsonrpc.freeMessage(alloc, &request);
+    const count = 15_000;
+    const lines = try testLines(alloc, count);
+    defer alloc.free(lines);
+    try std.testing.expect(lines.len > 2 * 64 * 1024);
+
+    var watch: Watch = .{ .alloc = alloc, .reader = &input.reader, .request = &request };
+    watch.start();
+    // The pipe holds less than this, so the send goes on only as the watch
+    // reads; another thread sends, so a watch that stops early fails the
+    // checks below rather than hanging the test.
+    const sender = try std.Thread.spawn(.{}, sendThenEnd, .{ &input, lines, cancel ++ "\n" });
+    // The thread ends on its own once it reads the cancel.
+    watch.thread.?.join();
+    watch.thread = null;
+    watch.closeStopPipe();
+    const cancelled = watch.cancelled.load(.seq_cst);
+    const ended = input.reader.ended;
+    // The reader takes what the watch left, which lets the sender finish.
+    try expectTestLines(&input, alloc, count);
+    try input.expectLine(alloc, cancel);
+    sender.join();
+
+    try std.testing.expect(cancelled);
+    try std.testing.expect(!ended);
+    try std.testing.expect((try input.reader.readLine(alloc)) == null);
+}
+
+/// Sends `bytes`, then `last`, then ends the input, from a thread of its own.
+fn sendThenEnd(input: *PipeInput, bytes: []const u8, last: []const u8) void {
+    input.send(bytes) catch return;
+    input.send(last) catch return;
+    input.end();
+}
+
+test "past the read ahead's limit the watch stops reading, and the reader takes every line itself" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const cancel = "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancel_request\",\"params\":{\"requestId\":2}}";
+    var input: PipeInput = undefined;
+    try input.init();
+    defer input.deinit();
+    input.reader.read_ahead_limit = 128 * 1024;
+    var request = try jsonrpc.parseMessage(alloc, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{}}");
+    defer jsonrpc.freeMessage(alloc, &request);
+    // More than the limit and a full pipe: the sender still waits when the
+    // watch stops.
+    const count = 20_000;
+    const lines = try testLines(alloc, count);
+    defer alloc.free(lines);
+    try std.testing.expect(lines.len > 128 * 1024 + 64 * 1024);
+
+    var watch: Watch = .{ .alloc = alloc, .reader = &input.reader, .request = &request };
+    watch.start();
+    // The watch stops at the limit, so the rest waits in the pipe until the
+    // reader takes it: another thread sends.
+    const sender = try std.Thread.spawn(.{}, sendThenEnd, .{ &input, lines, cancel ++ "\n" });
+    // The thread ends on its own at the limit, without the cancel.
+    watch.thread.?.join();
+    watch.thread = null;
+    watch.closeStopPipe();
+    const cancelled = watch.cancelled.load(.seq_cst);
+    const held = input.reader.unread().len;
+    // The reader takes the rest, which lets the sender finish.
+    try expectTestLines(&input, alloc, count);
+    try input.expectLine(alloc, cancel);
+    sender.join();
+
+    try std.testing.expect(!cancelled);
+    try std.testing.expectEqual(@as(usize, 128 * 1024), held);
+    try std.testing.expect((try input.reader.readLine(alloc)) == null);
 }
 
 test "a watch outside the read loop, or of a reader with no file, starts nothing" {
