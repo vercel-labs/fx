@@ -1,13 +1,13 @@
 {
   "libfx": {
-    "packed": 4151000,
+    "packed": 4160000,
     "unpacked": 11592736
   },
   "fx-core.wasm": {
     "bytes": 2507736
   },
   "fx-term.wasm": {
-    "bytes": 4592000
+    "bytes": 4607000
   },
   "engine.js": {
     "gzip": 34600
@@ -19,7 +19,7 @@
     "gzip": 490
   },
   "@libfx/libfx-darwin-arm64": {
-    "packed": 3197374,
+    "packed": 3208000,
     "unpacked": 6960096
   },
   "@libfx/libfx-darwin-x64": {
