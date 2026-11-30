@@ -3735,10 +3735,20 @@ pub fn Runtime(comptime App: type) type {
             if (!agent.session_persistence.session_picker.active) return false;
             // Esc while a row opens drops that open; the picker stays.
             if (app_session_runtime.Runtime(App).cancelSessionPickerOpen(app, agent)) return true;
+            closeSessionMenu(app, agent);
+            return true;
+        }
+
+        /// Closes the session picker and drops the open its row runs, as two
+        /// Esc presses do. The agents list closes it before it opens: the
+        /// list may show another instance, and a hidden one is never
+        /// polled (`tests/tla/session_picker/SessionOpen.tla` SwitchAway).
+        pub fn closeSessionMenu(app: *App, agent: *AppAgent) void {
+            if (comptime !agents.hasAgentField(App, "session_persistence")) return;
+            if (!agent.session_persistence.session_picker.active) return;
             app_session_runtime.Runtime(App).cancelSessionPickerToComposer(app, agent);
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
             paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
-            return true;
         }
 
         fn cancelForkMenu(app: *App, agent: *AppAgent) bool {
