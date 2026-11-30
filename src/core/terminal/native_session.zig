@@ -1372,12 +1372,14 @@ const SupportedRegistry = struct {
         defer recovered.deinit();
         for (recovered.sessions.items) |*durable| {
             if (!(try durable.close_cleanup_pending())) continue;
-            try finalizeRecoveredClose(
+            switch (try finalizeRecoveredClose(
                 self.alloc,
                 self.profile.process_provider,
                 durable.record,
-            );
-            try durable.finish_close(io_mod.milliTimestamp());
+            )) {
+                .finished => try durable.finish_close(io_mod.milliTimestamp()),
+                .pending => {},
+            }
         }
     }
 
@@ -1486,25 +1488,41 @@ const SupportedRegistry = struct {
     }
 };
 
+const RecoveredClose = enum { finished, pending };
+
+/// Ends what a recovered terminal left running, and says whether its close can
+/// finish. A process that cannot be read, such as a root-owned one on macOS,
+/// is never signalled and never taken for gone, so the close stays pending and
+/// the next `list` tries again. It is no error: `list` goes on working.
 fn finalizeRecoveredClose(
     alloc: Allocator,
     process_provider: process_provider_mod.Provider,
     record: terminal_store.Record,
-) !void {
-    const pid = record.pid orelse return;
-    const token_text = record.process_token orelse return;
+) !RecoveredClose {
+    const pid = record.pid orelse return .finished;
+    const token_text = record.process_token orelse return .finished;
     const token = process_identity.ProcessInstanceToken.parse(token_text) catch
         return error.ProcessIdentityUnavailable;
     switch (process_provider.matchToken(alloc, pid, token)) {
-        .missing, .mismatched => return,
-        .unavailable => return error.ProcessIdentityUnavailable,
+        .missing, .mismatched => return .finished,
+        .unavailable => return keepRecoveredClosePending(record.session_id, "process_identity_unavailable"),
         .matched => {},
     }
     process_provider.signalProcess(alloc, pid, token) catch |err| switch (err) {
-        error.ProcessIdentityMismatch, error.ProcessNotFound => return,
-        error.ProcessIdentityIndeterminate => return error.ProcessIdentityUnavailable,
+        error.ProcessIdentityMismatch, error.ProcessNotFound => return .finished,
+        error.ProcessIdentityIndeterminate => return keepRecoveredClosePending(record.session_id, "process_identity_indeterminate"),
         else => return err,
     };
+    return .finished;
+}
+
+fn keepRecoveredClosePending(session_id: []const u8, reason: []const u8) RecoveredClose {
+    debug_trace.logf(
+        "terminal_store",
+        "recovered close kept pending id={s} reason={s}",
+        .{ session_id, reason },
+    );
+    return .pending;
 }
 
 fn requireCloseCandidate(
@@ -2023,7 +2041,7 @@ const Session = struct {
 
     fn recordProcessTreeForExit(self: *Session) ?process_tree.Tracker {
         const target = self.signalTarget() orelse return null;
-        if (!self.matchesSignalTarget(target)) return null;
+        if (!self.matchesSignalTarget(target, "exit_tree")) return null;
         var tree = process_tree.Tracker.init(self.alloc) catch |err| {
             debug_trace.logf("terminal", "exit process tree unavailable id={s} err={s}", .{ self.id, @errorName(err) });
             return null;
@@ -2415,8 +2433,32 @@ const Session = struct {
         };
     }
 
-    fn matchesSignalTarget(self: *Session, target: SignalTarget) bool {
-        return self.signalTargetMatch(target) == .matched;
+    /// Whether `target` is still the process it was. When that is false or
+    /// unknown, the step goes without signalling, and the trace names `step`.
+    fn matchesSignalTarget(self: *Session, target: SignalTarget, step: []const u8) bool {
+        const match = self.signalTargetMatch(target);
+        self.traceSignalSkipped(step, match);
+        return match == .matched;
+    }
+
+    /// Nothing is signalled when the child's identity is unavailable or names
+    /// another process, so the trace is the only record of the skipped step. A
+    /// child that is gone has nothing left to signal, and says nothing.
+    fn traceSignalSkipped(
+        self: *const Session,
+        step: []const u8,
+        match: process_identity.TokenMatch,
+    ) void {
+        const reason = switch (match) {
+            .mismatched => "child_identity_mismatched",
+            .unavailable => "child_identity_unavailable",
+            .matched, .missing => return,
+        };
+        debug_trace.logf(
+            "terminal",
+            "terminal child not signalled id={s} step={s} reason={s}",
+            .{ self.id, step, reason },
+        );
     }
 
     fn signalTargetMatch(self: *Session, target: SignalTarget) process_identity.TokenMatch {
@@ -2438,7 +2480,7 @@ const Session = struct {
         signal: contracts.Signal,
     ) !?bool {
         const target = self.signalTarget() orelse return null;
-        if (!self.matchesSignalTarget(target)) return false;
+        if (!self.matchesSignalTarget(target, "tree")) return false;
         if (failSignalStageForTest("refresh")) {
             return error.ProcessIdentityUnavailable;
         }
@@ -2449,7 +2491,7 @@ const Session = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.ProcessIdentityUnavailable,
         };
-        if (!self.matchesSignalTarget(target)) return false;
+        if (!self.matchesSignalTarget(target, "tree_recheck")) return false;
         // Killing the process group ends the launcher, which hangs up the
         // terminal's foreground job, and a shell outside the group that sees
         // its job end runs its next command. Stopped first, nothing can.
@@ -2488,7 +2530,7 @@ const Session = struct {
         target: SignalTarget,
         signal: contracts.Signal,
     ) ProcessGroupDelivery {
-        if (!self.matchesSignalTarget(target)) {
+        if (!self.matchesSignalTarget(target, "group")) {
             return if (processGroupMissing(target.pid)) .missing else .failed;
         }
         while (true) switch (std.c.errno(std.c.kill(
@@ -2513,11 +2555,15 @@ const Session = struct {
         var pid_buffer: [32]u8 = undefined;
         const pid_text = std.mem.print(&pid_buffer, "{d}", .{pid.?}) catch
             return false;
-        if (self.durable.profile.process_provider.matchToken(
+        const match = self.durable.profile.process_provider.matchToken(
             self.alloc,
             pid_text,
             token.?,
-        ) != .matched) return false;
+        );
+        if (match != .matched) {
+            self.traceSignalSkipped("process", match);
+            return false;
+        }
         return std.c.kill(-pid.?, signal) == 0;
     }
 
@@ -5348,6 +5394,254 @@ test "exit close skips sessions that already ended" {
     registry.sessions[0] = null;
 }
 
+/// A process provider for the recovered-close tests. The owner's process is
+/// gone, the terminal's process answers as the test says, and every signal is
+/// counted.
+const RecoveredCloseProvider = struct {
+    const owner_pid = "4243";
+    var terminal_answer: process_identity.TokenMatch = .missing;
+    var signal_error: ?process_provider_mod.ProviderError = null;
+    var signals: usize = 0;
+
+    fn capture(
+        _: ?*anyopaque,
+        _: Allocator,
+        _: []const u8,
+    ) process_provider_mod.ProviderError!process_identity.ProcessInstanceToken {
+        return error.Unsupported;
+    }
+
+    fn match(
+        _: ?*anyopaque,
+        _: Allocator,
+        pid: []const u8,
+        _: process_identity.ProcessInstanceToken,
+    ) process_identity.TokenMatch {
+        return if (std.mem.eql(u8, pid, owner_pid)) .missing else terminal_answer;
+    }
+
+    fn signal(
+        _: ?*anyopaque,
+        _: Allocator,
+        _: []const u8,
+        _: process_identity.ProcessInstanceToken,
+    ) process_provider_mod.ProviderError!void {
+        signals += 1;
+        if (signal_error) |err| return err;
+    }
+
+    const provider: process_provider_mod.Provider = .{
+        .capture_token_fn = capture,
+        .match_token_fn = match,
+        .signal_process_fn = signal,
+    };
+};
+
+const recovered_close_id = "terminal-recovered-close";
+
+/// What one `list` did to the recovered terminal.
+const RecoveredCloseList = struct {
+    /// The close the dead owner began is still unfinished.
+    pending: bool = false,
+    /// Signals the provider was asked to send during this `list`.
+    signals: usize = 0,
+    /// The `terminal_store` lines of this `list`, one trace file for each.
+    trace: []u8 = &.{},
+    /// Why this `list` failed, or null when it succeeded.
+    failure: ?contracts.StructuredErrorCode = null,
+};
+
+/// A `list` that fails is no list that keeps working.
+fn expectListed(list: RecoveredCloseList) !void {
+    try std.testing.expectEqual(@as(?contracts.StructuredErrorCode, null), list.failure);
+}
+
+/// Starts a terminal for an owner whose process is gone, begins its close and
+/// leaves it unfinished, as an fx that was killed during the close would. Then
+/// lists the owner's terminals once for each of `answers`, with `answers[i]` as
+/// what the identity check says about the terminal's own process during the
+/// i-th `list`. The caller frees each `trace`.
+fn listRecoveredClose(
+    alloc: Allocator,
+    answers: []const process_identity.TokenMatch,
+    signal_error: ?process_provider_mod.ProviderError,
+    lists: []RecoveredCloseList,
+) !void {
+    const session_child_store = @import("../session/session_child_store.zig");
+    var fixture = try TestDurableFixture.init(alloc);
+    defer fixture.deinit();
+    fixture.profile.process_provider = RecoveredCloseProvider.provider;
+    RecoveredCloseProvider.signal_error = signal_error;
+    defer RecoveredCloseProvider.signal_error = null;
+
+    const persistence = testPersistence("/workspace");
+    const authority = contracts.AuthorityClaim{
+        .principal = persistence.grant.principal,
+        .actor = persistence.grant.actor,
+        .generation = persistence.grant.generation,
+        .proof = persistence.proof,
+    };
+    const token = try process_identity.ProcessInstanceToken.parse(
+        "macos:00000000000000000000000000000000:1:2",
+    );
+    var owner_buffer: [256]u8 = undefined;
+    const owner_identity = try terminal_store.formatOwnerIdentity(
+        &owner_buffer,
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        4243,
+        token,
+    );
+    {
+        var durable = try terminal_store.DurableSession.create(&fixture.profile, .{
+            .session_id = recovered_close_id,
+            .host_identity = owner_identity,
+            .shell = "/bin/zsh",
+            .cwd = "/workspace",
+            .command = "sleep 30",
+            .backend = .native,
+            .dimensions = .{ .rows = 24, .columns = 80 },
+            .persistence = persistence,
+            .now_ms = 1,
+        });
+        defer durable.deinit();
+        try durable.mark_started("424242", token, 2);
+        try requireCloseCandidate(recovered_close_id, durable.begin_close(authority, 3));
+    }
+
+    const io = io_mod.getIo();
+    var owner_dir = try fixture.profile.sessions_dir.dir.openDir(
+        io,
+        "terminal-test-owner",
+        .{ .iterate = true, .follow_symlinks = false },
+    );
+    defer owner_dir.close(io);
+    const display_path = try session_layout.sessionDirPath(
+        alloc,
+        fixture.profile.display_sessions_path,
+        "terminal-test-owner",
+    );
+    defer alloc.free(display_path);
+    var owner = try session_child_store.SessionChildCapability.init(
+        alloc,
+        owner_dir,
+        display_path,
+        .writable,
+    );
+    defer owner.deinit();
+    var claim = try terminal_store.loadOrCreateOwnerCatalogClaim(alloc, &owner, .{
+        .profile_user = "terminal-test",
+        .durable_session_id = "terminal-test-owner",
+        .workspace_root = "/workspace",
+        .transport_role = .interactive,
+        .actor = .agent,
+    });
+    defer claim.deinit();
+    var probe: WorkProbe = .{};
+    var registry = SupportedRegistry.init(
+        alloc,
+        .{ .context = &probe, .update_fn = WorkProbe.update },
+        &fixture.profile,
+        "test-host",
+    );
+
+    for (answers, lists, 0..) |answer, *list, run| {
+        RecoveredCloseProvider.terminal_answer = answer;
+        RecoveredCloseProvider.signals = 0;
+        var name_buffer: [32]u8 = undefined;
+        const name = try std.mem.print(&name_buffer, "trace-{d}.log", .{run});
+        const trace_path = try std.Io.Dir.path.join(alloc, &.{ fixture.home, name });
+        defer alloc.free(trace_path);
+        debug_trace.resetForTest();
+        defer debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(alloc, trace_path, "terminal_store");
+        var result = try registry.list(.{ .owner_authority = claim.view() });
+        defer result.deinit(alloc);
+        debug_trace.shutdown();
+        switch (result.view()) {
+            .success => |success| switch (success) {
+                .list => |listed| try std.testing.expectEqual(@as(usize, 1), listed.sessions.len),
+                else => return error.TestUnexpectedResult,
+            },
+            .failure => |failure| list.failure = failure.code,
+        }
+
+        var trace_file = try std.Io.Dir.openFileAbsolute(io, trace_path, .{});
+        defer trace_file.close(io);
+        list.trace = try io_mod.readFileToEnd(alloc, &trace_file, 1 << 20);
+        list.signals = RecoveredCloseProvider.signals;
+        const durable = try fixture.profile.open_terminal(recovered_close_id);
+        defer fixture.profile.release_terminal(durable);
+        list.pending = try durable.close_cleanup_pending();
+    }
+}
+
+const kept_pending_unavailable =
+    " [terminal_store] recovered close kept pending id=terminal-recovered-close reason=process_identity_unavailable\n";
+const kept_pending_indeterminate =
+    " [terminal_store] recovered close kept pending id=terminal-recovered-close reason=process_identity_indeterminate\n";
+
+test "a recovered close whose process cannot be read stays pending, and list keeps working" {
+    if (!isSupported()) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var lists: [2]RecoveredCloseList = .{ .{}, .{} };
+    defer for (lists) |list| alloc.free(list.trace);
+    try listRecoveredClose(alloc, &.{ .unavailable, .missing }, null, &lists);
+    for (lists) |list| try expectListed(list);
+
+    // The process cannot be read: nothing is signalled, the close is not
+    // finished, and the trace says why, once.
+    try std.testing.expect(lists[0].pending);
+    try std.testing.expectEqual(@as(usize, 0), lists[0].signals);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, lists[0].trace, kept_pending_unavailable));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, lists[0].trace, "recovered close kept pending"));
+
+    // Once the process is gone, the next list finishes the close, and says nothing.
+    try std.testing.expect(!lists[1].pending);
+    try std.testing.expectEqual(@as(usize, 0), lists[1].signals);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, lists[1].trace, "recovered close kept pending"));
+}
+
+test "a recovered close whose process is gone or is another one finishes without a signal" {
+    if (!isSupported()) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var lists: [1]RecoveredCloseList = .{.{}};
+    defer for (lists) |list| alloc.free(list.trace);
+    for ([_]process_identity.TokenMatch{ .missing, .mismatched }) |answer| {
+        alloc.free(lists[0].trace);
+        lists[0] = .{};
+        try listRecoveredClose(alloc, &.{answer}, null, &lists);
+        try expectListed(lists[0]);
+        try std.testing.expect(!lists[0].pending);
+        try std.testing.expectEqual(@as(usize, 0), lists[0].signals);
+        try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, lists[0].trace, "recovered close kept pending"));
+    }
+}
+
+test "a recovered close signals the process it still matches, and finishes" {
+    if (!isSupported()) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var lists: [1]RecoveredCloseList = .{.{}};
+    defer for (lists) |list| alloc.free(list.trace);
+    try listRecoveredClose(alloc, &.{.matched}, null, &lists);
+    try expectListed(lists[0]);
+    try std.testing.expect(!lists[0].pending);
+    try std.testing.expectEqual(@as(usize, 1), lists[0].signals);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, lists[0].trace, "recovered close kept pending"));
+}
+
+test "a recovered close whose signal cannot confirm the process stays pending" {
+    if (!isSupported()) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var lists: [1]RecoveredCloseList = .{.{}};
+    defer for (lists) |list| alloc.free(list.trace);
+    try listRecoveredClose(alloc, &.{.matched}, error.ProcessIdentityIndeterminate, &lists);
+    try expectListed(lists[0]);
+    try std.testing.expect(lists[0].pending);
+    try std.testing.expectEqual(@as(usize, 1), lists[0].signals);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, lists[0].trace, kept_pending_indeterminate));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, lists[0].trace, "recovered close kept pending"));
+}
+
 test "durable release and exit wait survive resident session removal" {
     if (!isSupported()) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -5781,15 +6075,28 @@ fn traceOfExitClose(
     dir: []const u8,
     answer: process_identity.TokenMatch,
 ) ![]u8 {
-    var name_buffer: [48]u8 = undefined;
-    const name = try std.mem.print(&name_buffer, "trace-{s}.log", .{@tagName(answer)});
-    const trace_path = try std.Io.Dir.path.join(alloc, &.{ dir, name });
+    LauncherIdentity.answer = answer;
+    return traceOfAction(alloc, session, dir, @tagName(answer), &Session.endLauncherSession);
+}
+
+/// Runs `action` on the session once and returns what that run traced. The
+/// trace goes to a file named for `name`, so no line of another run is in the
+/// result.
+fn traceOfAction(
+    alloc: Allocator,
+    session: *Session,
+    dir: []const u8,
+    name: []const u8,
+    action: *const fn (*Session) void,
+) ![]u8 {
+    var name_buffer: [96]u8 = undefined;
+    const file_name = try std.mem.print(&name_buffer, "trace-{s}.log", .{name});
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ dir, file_name });
     defer alloc.free(trace_path);
     debug_trace.resetForTest();
     defer debug_trace.resetForTest();
     try debug_trace.configureForTestWithScopes(alloc, trace_path, "terminal");
-    LauncherIdentity.answer = answer;
-    session.endLauncherSession();
+    action(session);
     debug_trace.shutdown();
     var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
     defer trace_file.close(io_mod.getIo());
@@ -5804,6 +6111,242 @@ fn expectOneTraceLine(trace: []const u8, message: []const u8) !void {
     try std.testing.expect(at > 0);
     for (trace[0..at]) |digit| try std.testing.expect(std.ascii.isDigit(digit));
     try std.testing.expectEqualStrings(message, trace[at + scope.len ..]);
+}
+
+/// What the identity check answers in a test, one answer for each call and the
+/// last answer for every call after them.
+const AnswersInOrder = struct {
+    var answers: []const process_identity.TokenMatch = &.{};
+    var calls: usize = 0;
+
+    fn match(_: []const u8, _: process_identity.ProcessInstanceToken) process_identity.TokenMatch {
+        const at = @min(calls, answers.len - 1);
+        calls += 1;
+        return answers[at];
+    }
+};
+
+/// A step of the terminal's signal family that checks the terminal child's
+/// identity before it signals, and the call that reaches it.
+const SkipStep = struct {
+    /// The `step=` that the trace names for this step.
+    step: []const u8,
+    /// The answers of the checks that come before this one in the same call.
+    /// They all match, so the call gets as far as this step.
+    earlier: []const process_identity.TokenMatch = &.{},
+    run: *const fn (*Session) void,
+};
+
+fn recordExitTreeForSkipTest(session: *Session) void {
+    var tree = session.recordProcessTreeForExit() orelse return;
+    tree.deinit();
+}
+
+fn signalTreeForSkipTest(session: *Session) void {
+    // Only the trace matters. The step under test ends in a result or in an
+    // error that the trace of another test covers.
+    _ = session.signalTerminalProcesses(.kill) catch null;
+}
+
+fn signalGroupForSkipTest(session: *Session) void {
+    const target = session.signalTarget() orelse return;
+    _ = session.signalVerifiedProcessGroup(target, .kill);
+}
+
+fn signalProcessForSkipTest(session: *Session) void {
+    _ = session.signalNative(std.c.SIG.KILL);
+}
+
+/// A session whose terminal child has a valid identity token. Each test sets
+/// the pid.
+fn initSkipSession(alloc: Allocator, fixture: *TestDurableFixture) !Session {
+    const id = try alloc.dupe(u8, "terminal-signal-skip");
+    var session = try Session.init(
+        alloc,
+        .{ .context = null, .update_fn = ignoreWorkUpdate },
+        &fixture.profile,
+        "test-host",
+        id,
+        .{
+            .cwd = "/workspace",
+            .shell = .{ .executable = .{ .path = "/bin/zsh" } },
+        },
+        testPersistence("/workspace"),
+    );
+    session.child_token = try process_identity.ProcessInstanceToken.parse(
+        "linux:00112233445566778899aabbccddeeff:1",
+    );
+    return session;
+}
+
+/// Makes the identity check answer `skip`'s earlier checks with a match and
+/// the check that it names with `answer`. `buffer` holds the answers, so it
+/// must outlive the run.
+fn answerSkipStep(
+    comptime skip: SkipStep,
+    buffer: *[skip.earlier.len + 1]process_identity.TokenMatch,
+    answer: process_identity.TokenMatch,
+) void {
+    @memcpy(buffer[0..skip.earlier.len], skip.earlier);
+    buffer[skip.earlier.len] = answer;
+    AnswersInOrder.answers = buffer;
+    AnswersInOrder.calls = 0;
+}
+
+/// Runs `skip` once with `answer` as the result of the check that it names,
+/// and returns what that run traced.
+fn traceOfSkipStep(
+    alloc: Allocator,
+    session: *Session,
+    dir: []const u8,
+    comptime skip: SkipStep,
+    answer: process_identity.TokenMatch,
+) ![]u8 {
+    var answers: [skip.earlier.len + 1]process_identity.TokenMatch = undefined;
+    answerSkipStep(skip, &answers, answer);
+    defer AnswersInOrder.answers = &.{};
+    var name_buffer: [64]u8 = undefined;
+    const name = try std.mem.print(&name_buffer, "{s}-{s}", .{ skip.step, @tagName(answer) });
+    return traceOfAction(alloc, session, dir, name, skip.run);
+}
+
+/// Checks the trace of `skip` for each answer of the identity check. A child
+/// whose identity is unavailable or names another process is not signalled, and
+/// the trace says which step was skipped and why, in one line. A child that is
+/// gone has nothing to signal and says nothing. A child that matches goes on to
+/// signal, which is not a skip. No process has the child's pid, so no answer
+/// can signal anything.
+fn expectSkipTraces(comptime skip: SkipStep) !void {
+    if (!isSupported()) return error.SkipZigTest;
+    if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture = try TestDurableFixture.init(alloc);
+    defer fixture.deinit();
+    var session = try initSkipSession(alloc, &fixture);
+    defer session.deinitUnlaunched();
+    session.child_pid = std.math.maxInt(std.posix.pid_t);
+    process_identity.process_token_match_for_test = &AnswersInOrder.match;
+    defer process_identity.process_token_match_for_test = null;
+
+    const skipped = "terminal child not signalled id=terminal-signal-skip step=" ++ skip.step ++ " reason=";
+    const answers = [_]struct { answer: process_identity.TokenMatch, line: []const u8 }{
+        .{ .answer = .unavailable, .line = skipped ++ "child_identity_unavailable\n" },
+        .{ .answer = .mismatched, .line = skipped ++ "child_identity_mismatched\n" },
+    };
+    for (answers) |expected| {
+        const trace = try traceOfSkipStep(alloc, &session, fixture.home, skip, expected.answer);
+        defer alloc.free(trace);
+        try expectOneTraceLine(trace, expected.line);
+    }
+
+    const missing = try traceOfSkipStep(alloc, &session, fixture.home, skip, .missing);
+    defer alloc.free(missing);
+    try std.testing.expectEqualStrings("", missing);
+
+    const matched = try traceOfSkipStep(alloc, &session, fixture.home, skip, .matched);
+    defer alloc.free(matched);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, matched, "terminal child not signalled"));
+}
+
+/// Checks that `skip` signals the terminal child's group only when its identity
+/// check matches. The child here is a real process that leads a group of its
+/// own and ends on a kill, so a signal sent after a skipped check shows as its
+/// end.
+fn expectSkipSendsNothing(comptime skip: SkipStep) !void {
+    if (!isSupported()) return error.SkipZigTest;
+    if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var fixture = try TestDurableFixture.init(alloc);
+    defer fixture.deinit();
+    var session = try initSkipSession(alloc, &fixture);
+    defer session.deinitUnlaunched();
+
+    // The leader reports once it leads its own session, then waits for a
+    // signal. Its output pipe closes when it ends, so the pipe says when it is
+    // gone.
+    const script =
+        \\import os, signal, sys
+        \\os.setsid()
+        \\sys.stdout.write("1\n"); sys.stdout.flush()
+        \\signal.alarm(30); signal.pause()
+    ;
+    var leader = try std.process.spawn(io, .{
+        .argv = &.{ "python3", "-c", script },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    defer leader.kill(io);
+    const reports = leader.stdout.?.handle;
+    var fds = [_]std.posix.pollfd{.{ .fd = reports, .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expect(try std.posix.poll(&fds, 15_000) != 0);
+    var line: [8]u8 = undefined;
+    _ = try std.posix.read(reports, &line);
+    session.child_pid = leader.id.?;
+    process_identity.process_token_match_for_test = &AnswersInOrder.match;
+    defer process_identity.process_token_match_for_test = null;
+    var answers: [skip.earlier.len + 1]process_identity.TokenMatch = undefined;
+    defer AnswersInOrder.answers = &.{};
+
+    for ([_]process_identity.TokenMatch{ .unavailable, .mismatched, .missing }) |answer| {
+        answerSkipStep(skip, &answers, answer);
+        skip.run(&session);
+        fds[0].revents = 0;
+        try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&fds, 200));
+    }
+
+    answerSkipStep(skip, &answers, .matched);
+    skip.run(&session);
+    fds[0].revents = 0;
+    try std.testing.expect(try std.posix.poll(&fds, 15_000) != 0);
+    try std.testing.expectEqual(@as(usize, 0), try std.posix.read(reports, &line));
+}
+
+const exit_tree_step: SkipStep = .{ .step = "exit_tree", .run = &recordExitTreeForSkipTest };
+const tree_step: SkipStep = .{ .step = "tree", .run = &signalTreeForSkipTest };
+const tree_recheck_step: SkipStep = .{
+    .step = "tree_recheck",
+    .earlier = &.{.matched},
+    .run = &signalTreeForSkipTest,
+};
+const group_step: SkipStep = .{ .step = "group", .run = &signalGroupForSkipTest };
+const process_step: SkipStep = .{ .step = "process", .run = &signalProcessForSkipTest };
+
+test "the exit close traces why it did not record the terminal's process tree" {
+    try expectSkipTraces(exit_tree_step);
+}
+
+test "a tree signal traces why it did not read the terminal's process tree" {
+    try expectSkipTraces(tree_step);
+}
+
+test "a tree signal traces why it stopped after it read the terminal's process tree" {
+    try expectSkipTraces(tree_recheck_step);
+}
+
+test "a process group signal traces why it did not signal the terminal's group" {
+    try expectSkipTraces(group_step);
+}
+
+test "a process signal traces why it did not signal the terminal's child" {
+    try expectSkipTraces(process_step);
+}
+
+test "a tree signal reaches the terminal's child only when its identity matches" {
+    try expectSkipSendsNothing(tree_step);
+}
+
+test "a tree signal that stops after it read the tree sends nothing" {
+    try expectSkipSendsNothing(tree_recheck_step);
+}
+
+test "a process group signal reaches the terminal's group only when its identity matches" {
+    try expectSkipSendsNothing(group_step);
+}
+
+test "a process signal reaches the terminal's child only when its identity matches" {
+    try expectSkipSendsNothing(process_step);
 }
 
 test "only an on value fails the next terminal cancellation open" {

@@ -1719,3 +1719,11 @@ export function tmuxAvailable(): boolean {
     return false;
   }
 }
+
+export function lastComposerLine(pane: string): string | undefined {
+  const barLines = pane
+    .split("\n")
+    .map((line) => line.trimEnd())
+    .filter((line) => line.startsWith("┃"));
+  return barLines.at(-1);
+}

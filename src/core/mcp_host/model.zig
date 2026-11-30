@@ -268,7 +268,7 @@ pub const Catalog = struct {
             .ended => |e| if (e.outcome == .needs_auth) try c.runtime.refusedLogin(arena, server) else null,
             else => null,
         };
-        const result = render(arena, server, name, answer, max_tool_result_bytes, how, refused) catch |err| {
+        const result = render(arena, server, name, answer, max_tool_result_bytes, options.view, how, refused) catch |err| {
             if (observed) |call| call.end(.failure, @errorName(err));
             return err;
         };
@@ -958,7 +958,7 @@ fn statusOf(statuses: []const runtime_mod.Status, name: []const u8) ?runtime_mod
     return null;
 }
 
-fn render(arena: Allocator, server: []const u8, name: []const u8, answer: runtime_mod.CallResult, max_bytes: usize, how: SignIn, refused: ?[]const u8) !?tool_mcp_runtime.CallResult {
+fn render(arena: Allocator, server: []const u8, name: []const u8, answer: runtime_mod.CallResult, max_bytes: usize, view: tool_mcp_runtime.ResultView, how: SignIn, refused: ?[]const u8) !?tool_mcp_runtime.CallResult {
     const response = switch (answer) {
         .result => |r| if (r.structured) |structured|
             try arena.print("{{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{{\"content\":{s},\"structuredContent\":{s},\"isError\":{s}}}}}", .{ r.content, structured, if (r.is_error) "true" else "false" })
@@ -977,6 +977,7 @@ fn render(arena: Allocator, server: []const u8, name: []const u8, answer: runtim
         .response = response,
         .max_tool_result_bytes = max_bytes,
         .protocol = .modern,
+        .view = view,
     });
 }
 
@@ -1496,7 +1497,7 @@ fn failureWith(code: i64, message: []const u8, data: ?[]const u8) runtime_mod.Ca
 }
 
 fn renderedFailure(a: Allocator, code: i64, message: []const u8, data: ?[]const u8, max_bytes: usize) ![]const u8 {
-    const out = (try render(a, "srv", "mcp_srv_tool", failureWith(code, message, data), max_bytes, .terminal, null)).?;
+    const out = (try render(a, "srv", "mcp_srv_tool", failureWith(code, message, data), max_bytes, .as_sent, .terminal, null)).?;
     try testing.expectEqual(tool_mcp_runtime.CallStatus.protocol_failure, out.status);
     return out.model_output;
 }
@@ -1578,7 +1579,7 @@ test "what the model got before stays the same: an error without data, a -32042,
     // A message with escapes is still the server's text, written as text.
     try testing.expectEqualStrings("MCP protocol error -32603: line one\nline two", try renderedFailure(a, -32603, "\"line one\\nline two\"", null, 4096));
     try testing.expectEqualStrings("MCP protocol error -32042: URL elicitation required", try renderedFailure(a, -32042, "\"URL elicitation required\"", null, 4096));
-    const ok = (try render(a, "srv", "mcp_srv_tool", .{ .result = .{ .content = "[{\"type\":\"text\",\"text\":\"hi\"}]", .structured = null, .is_error = false } }, 4096, .terminal, null)).?;
+    const ok = (try render(a, "srv", "mcp_srv_tool", .{ .result = .{ .content = "[{\"type\":\"text\",\"text\":\"hi\"}]", .structured = null, .is_error = false } }, 4096, .as_sent, .terminal, null)).?;
     try testing.expectEqual(tool_mcp_runtime.CallStatus.success, ok.status);
     try testing.expectEqualStrings("{\"server\":\"srv\",\"tool\":\"mcp_srv_tool\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"isError\":false}}", ok.model_output);
 }

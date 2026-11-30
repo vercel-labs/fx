@@ -24,7 +24,7 @@ const json_option = command_specs.OptionDoc{ .flag = "--json", .description = "E
 pub const json_only_options = [_]command_specs.OptionDoc{json_option};
 
 const login_providers = [_]command_specs.SubcommandDoc{
-    .{ .usage = "vercel", .description = "Vercel AI Gateway (the default)", .options = &login_options },
+    .{ .usage = "vercel", .description = "Vercel AI Gateway (the default when fx can't ask in a terminal)", .options = &login_options },
     .{ .usage = "codex", .description = "ChatGPT subscription" },
     .{ .usage = "grok", .description = "Grok subscription" },
     .{ .usage = "google", .description = "Sign in with Google (AI Pro or Ultra), or paste a Gemini API key with --api-key", .options = &google_login_options },
@@ -249,7 +249,7 @@ pub const mcp_approve_options = [_]command_specs.OptionDoc{
 };
 
 pub const mod_add_options = [_]command_specs.OptionDoc{
-    .{ .flag = "--yes", .description = "Skip the install confirmation prompt" },
+    .{ .flag = "--yes", .description = "Skip the install or update confirmation prompt" },
 };
 pub const mod_list_options = [_]command_specs.OptionDoc{json_option};
 pub const mod_show_options = [_]command_specs.OptionDoc{json_option};
@@ -261,7 +261,7 @@ const mod_subcommands = [_]command_specs.SubcommandDoc{
     .{ .usage = "list", .description = "List installed mods", .options = &mod_list_options },
     .{ .usage = "show NAME", .description = "Show details for an installed mod", .options = &mod_show_options },
     .{ .usage = "add SOURCE", .description = "Install a mod from a folder or git URL[@ref]", .options = &mod_add_options },
-    .{ .usage = "update [NAME]", .description = "Update one mod, or every installed mod" },
+    .{ .usage = "update [NAME]", .description = "Update one mod, or every installed mod", .options = &mod_add_options },
     .{ .usage = "enable NAME", .description = "Enable an installed mod (alias: on)" },
     .{ .usage = "disable NAME", .description = "Disable an installed mod (alias: off)" },
     .{ .usage = "remove NAME", .description = "Remove an installed mod" },

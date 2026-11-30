@@ -78,6 +78,15 @@
 #   silent-failure    a failed request does not say why             FailureSaysSo
 #   rejoin-no-run     a woken request whose token is gone waits      WaitingHasRun
 #                     with no run to answer it
+#   collect-expired   a woken request takes a token marked expired   NoExpiredTokenSent
+#   today-shutdown    a token request after shutdown starts a run   NoRunAfterShutdown
+#   shutdown-keeps-run  shutdown leaves a run going                 NoRunAfterShutdown
+#   commit-no-recheck a request that awaited a task starts a run    NoRunAfterShutdown
+#                     after shutdown (no closing check on re-lock)
+#   shutdown-no-wait  shutdown returns while a stopped task or an   ShutdownWaits
+#                     await is still going
+#   today-await       fx before the fix: commit-no-recheck and      NoRunAfterShutdown
+#                     shutdown-no-wait together
 #
 # configured-auth-today-waiter is fx before the fix: a request a run woke fails
 # with "lost" when another request's 401 dropped the token first (NoLostDelivery).
@@ -137,8 +146,13 @@ ConfiguredAuth configured-auth-design-b-deep -
 ConfiguredAuth configured-auth-today TokenFromHelper
 ConfiguredAuth configured-auth-today-revoked RejectedOnlyAfterRefresh
 ConfiguredAuth configured-auth-today-waiter NoLostDelivery
+ConfiguredAuth configured-auth-today-collect-expired NoExpiredTokenSent
 ConfiguredAuth configured-auth-today-shutdown NoRunAfterShutdown
 ConfiguredAuth configured-auth-mutation-shutdown-keeps-run NoRunAfterShutdown
+ConfiguredAuth configured-auth-design-b-await -
+ConfiguredAuth configured-auth-today-await NoRunAfterShutdown
+ConfiguredAuth configured-auth-mutation-commit-no-recheck NoRunAfterShutdown
+ConfiguredAuth configured-auth-mutation-shutdown-no-wait ShutdownWaits
 ConfiguredAuth configured-auth-mutation-no-single-flight OneRunPerConnection
 ConfiguredAuth configured-auth-mutation-refresh-loop RefreshCapped
 ConfiguredAuth configured-auth-mutation-resend-same ResendHasNewToken

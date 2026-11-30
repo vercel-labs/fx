@@ -943,6 +943,7 @@ const AUTH_MUTANTS: Mutant[] = [
   { name: "refused keeps the refused token", target: "if (sent != 0 and state.cached == sent) {", planted: "if (sent != 0 and state.cached == sent and false) {" },
   { name: "keeps a helper nobody waits on", target: "if (state.waiters == 0 and state.running) {", planted: "if (false) {" },
   { name: "starts a helper after shutdown", target: "if (state.closed) return .{ .fail = .helper };", planted: "if (false) return .{ .fail = .helper };" },
+  { name: "delivers a token marked expired to a woken waiter", target: "return has_token and state.cached != 0 and !state.cached_expired;", planted: "return has_token and state.cached != 0;" },
 ];
 
 const connOf = (r: string): string => (r === "r3" ? "c2" : "c1");
@@ -953,7 +954,7 @@ async function loadAuthGraph(out: string, requests: string[], label: string): Pr
   const dir = join(out, `auth-graph-${label}`);
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "Driver.cfg"), ["INIT Init", "NEXT Next", "CONSTANTS", `    Requests = ${set(requests)}`,
-    `    MaxGen = ${AUTH_MAX_GEN}`, "    Design = \"b\"", "    Bug = \"none\"", "    Nonideal = TRUE", `    Exits = ${walkExits}`, "CHECK_DEADLOCK FALSE", ""].join("\n"));
+    `    MaxGen = ${AUTH_MAX_GEN}`, "    Design = \"b\"", "    Bug = \"none\"", "    Nonideal = TRUE", `    Exits = ${walkExits}`, "    Awaits = FALSE", "CHECK_DEADLOCK FALSE", ""].join("\n"));
   const run = await runTlc(dir, "ConfiguredAuth", "Driver.cfg", ["ConfiguredAuth.tla"], tlaDir, ["-dump", "dot,actionlabels", "graph"]);
   if (run.exitCode !== 0) {
     console.log(`TLC failed on ConfiguredAuth.tla (exit ${run.exitCode}); see ${join(dir, "tlc.log")}`);
@@ -1290,7 +1291,7 @@ function obsValue(obs: AuthObs): string {
 }
 
 function authTraceConstants(bug: string): string[] {
-  return ['Requests = {"r1", "r2"}', "MaxGen = 3", 'Design = "b"', `Bug = ${str(bug)}`, "Nonideal = TRUE", "Exits = FALSE"];
+  return ['Requests = {"r1", "r2"}', "MaxGen = 3", 'Design = "b"', `Bug = ${str(bug)}`, "Nonideal = TRUE", "Exits = FALSE", "Awaits = FALSE"];
 }
 
 function buildAuthObservations(
