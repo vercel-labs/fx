@@ -521,6 +521,7 @@ jobs:
           node --experimental-wasm-jspi sdk/tests/test-host-tool-cancel.mjs wasm
           node --experimental-wasm-jspi sdk/tests/test-mcp-adapter.mjs http wasm
           node --experimental-wasm-jspi sdk/tests/test-skills-adapter.mjs host wasm
+          node --experimental-wasm-jspi sdk/tests/test-wasm-stderr.mjs
 
       - name: Test durable sessions on Wasm
         run: |
