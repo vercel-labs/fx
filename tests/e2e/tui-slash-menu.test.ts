@@ -4041,45 +4041,68 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
-    "with a model chosen by flag or settings, the first TUI prompt does not wait for a slow credits check",
+    "with a model chosen by flag, env, settings, or launch profile, the first TUI prompt does not wait for a slow credits check",
     async () => {
-      for (const mode of ["flag", "settings", "default"] as const) {
+      for (const mode of ["cli_flag", "env", "settings", "profile", "default"] as const) {
         const fixture = createModelsMenuFixture();
         const apiKey = `fake-chosen-model-${mode}-key`;
         const tracePath = join(fixture.home, "trace.log");
-        const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
         let creditsResponded = false;
         let creditsRespondedAtFirstRequest: boolean | null = null;
+        let resolveCreditsGate: (() => void) | null = null;
+        const creditsGate = new Promise<void>((resolve) => {
+          resolveCreditsGate = resolve;
+        });
+        let resolveCreditsSeen: (() => void) | null = null;
+        const creditsSeen = new Promise<void>((resolve) => {
+          resolveCreditsSeen = resolve;
+        });
+        const releaseCredits = () => {
+          resolveCreditsGate?.();
+          resolveCreditsGate = null;
+        };
         if (mode === "settings") {
           writeFileSync(fixture.settingsPath, JSON.stringify({ model: "provider/fast-model" }));
+        } else if (mode === "profile") {
+          const profileDir = join(fixture.home, ".fx", "agents", "custom");
+          mkdirSync(profileDir, { recursive: true });
+          writeFileSync(
+            join(profileDir, "profile.json"),
+            JSON.stringify({ description: "Uses the plain model", model: "provider/plain-model" }),
+          );
         }
         gateway = startFakeGateway([
           () => {
             if (creditsRespondedAtFirstRequest === null) creditsRespondedAtFirstRequest = creditsResponded;
+            releaseCredits();
             return fakeGatewayFinalText(`CHOICE_${mode.toUpperCase()}`);
           },
         ], {
           models: tokenPassPickerModels,
           usage: (url) => {
             if (url.pathname !== "/coding-agent/v1/credits") return null;
-            return new Promise<Response>((resolve) => {
-              const timer = setTimeout(() => {
-                pendingTimers.delete(timer);
-                creditsResponded = true;
-                resolve(Response.json({
-                  balance: "12.50",
-                  total_used: "1.25",
-                  token_pass: { remaining: "79.92906", resets_at: "2026-12-05T08:00:00.000Z" },
-                }));
-              }, 1_500);
-              pendingTimers.add(timer);
+            resolveCreditsSeen?.();
+            resolveCreditsSeen = null;
+            return creditsGate.then(() => {
+              creditsResponded = true;
+              return Response.json({
+                balance: "12.50",
+                total_used: "1.25",
+                token_pass: { remaining: "79.92906", resets_at: "2026-12-05T08:00:00.000Z" },
+              });
             });
           },
         });
         try {
           const env = tokenPassEnv(fixture, gateway, apiKey, tracePath);
-          if (mode === "flag") (env as Record<string, string | undefined>).FX_MODEL = "provider/plain-model";
+          if (mode === "env") (env as Record<string, string | undefined>).FX_MODEL = "provider/plain-model";
+          const cmd = mode === "cli_flag"
+            ? `${FX_BIN} --model provider/plain-model`
+            : mode === "profile"
+              ? `${FX_BIN} --profile custom`
+              : FX_BIN;
           session = await TmuxSession.create({
+            cmd,
             cwd: fixture.workspace,
             stderrPath: fixture.stderrPath,
             env,
@@ -4087,16 +4110,25 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
             height: 40,
           });
           await session.waitForComposer(10_000);
+          await creditsSeen;
           await session.sendText("Go now.");
+          if (mode === "default") {
+            // Release `/credits` once the prompt is submitted so the default path
+            // receives the Token Pass decision within its 2 s wait budget.
+            releaseCredits();
+          }
           await session.waitForReplyAndTurnEnd(`CHOICE_${mode.toUpperCase()}`, 10_000);
 
           if (mode === "default") {
             expect(creditsRespondedAtFirstRequest).toBe(true);
             expect(gateway.requests.map(chatModelOf)).toEqual(["deepseek/deepseek-v4.1-flash"]);
           } else {
-            expect(creditsRespondedAtFirstRequest).toBe(false);
+            expect(creditsRespondedAtFirstRequest, `mode=${mode}`).toBe(false);
+            expect(readFileSync(tracePath, "utf8"), `mode=${mode}`).not.toContain(
+              "first prompt sent before the check answered",
+            );
             expect(gateway.requests.map(chatModelOf)).toEqual([
-              mode === "flag" ? "provider/plain-model" : "provider/fast-model",
+              mode === "settings" ? "provider/fast-model" : "provider/plain-model",
             ]);
           }
           expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
@@ -4104,7 +4136,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
           expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
           session = null;
         } finally {
-          for (const timer of pendingTimers) clearTimeout(timer);
+          releaseCredits();
           await session?.kill();
           session = null;
           gateway?.stop();

@@ -21,6 +21,7 @@ const token_pass = @import("../gateway/token_pass.zig");
 const token_pass_memory = @import("../gateway/token_pass_memory.zig");
 const token_pass_team = @import("../gateway/token_pass_team.zig");
 const model_catalog = @import("../gateway/model_catalog.zig");
+const config_runtime = @import("../config/config_runtime.zig");
 const credits_lookup = @import("credits_lookup.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const session_commands = @import("../session/session_commands.zig");
@@ -330,6 +331,8 @@ pub const State = struct {
     fx_moved_to_default: bool = false,
     /// Whether this run's transcript says Token Pass is active.
     default_noted: bool = false,
+    /// Where `main_agent`'s own start model came from (`startup.model_source`).
+    start_model_source: config_runtime.ModelSource = .compiled_default,
 
     pub fn deinit(self: *State) void {
         self.lookup.deinit();
@@ -545,7 +548,7 @@ pub fn Runtime(comptime App: type) type {
             const state = &app.token_pass_check;
             if (state.start_settled) return .current;
             if (agent != &app.main_agent or agent.session.agent.history.items.len != 0 or
-                app.instances.seed.model_source != .compiled_default)
+                state.start_model_source != .compiled_default)
             {
                 state.start_settled = true;
                 return .current;
@@ -566,8 +569,8 @@ pub fn Runtime(comptime App: type) type {
         fn applyStartModel(app: *App) !void {
             const state = &app.token_pass_check;
             if (state.start_settled) return;
+            if (state.start_model_source != .compiled_default) return;
             const seed = &app.instances.seed;
-            if (seed.model_source != .compiled_default) return;
             const agent = &app.main_agent;
             if (provider_runtime.providerOf(app, agent) != .gateway) return;
             if (agent.session.agent.history.items.len != 0) return;
@@ -772,7 +775,6 @@ test "token pass check: the transcript says Token Pass is active only once it is
 }
 
 test "token pass check: collectPendingPrompt settles at once when a model was already chosen" {
-    const config_runtime = @import("../config/config_runtime.zig");
     const FakeApp = struct {
         token_pass_check: State = .{},
         main_agent: struct {
@@ -792,17 +794,25 @@ test "token pass check: collectPendingPrompt settles at once when a model was al
     };
     const now = io_mod.awakeMilliTimestamp();
 
-    for ([_]config_runtime.ModelSource{ .user_global, .process_override }) |source| {
+    for ([_]config_runtime.ModelSource{ .user_global, .user_workspace, .process_override }) |source| {
         var app: FakeApp = .{
-            .token_pass_check = .{ .started_ms = now },
+            .token_pass_check = .{ .started_ms = now, .start_model_source = source },
             .instances = .{ .seed = .{ .model_source = source } },
         };
         try std.testing.expectEqual(Readiness.current, Runtime(FakeApp).collectPendingPrompt(&app, &app.main_agent));
         try std.testing.expect(app.token_pass_check.start_settled);
     }
 
+    // A launch profile sets main's own start model while keeping the instance seed compiled_default.
+    var profile_app: FakeApp = .{
+        .token_pass_check = .{ .started_ms = now, .start_model_source = .process_override },
+        .instances = .{ .seed = .{ .model_source = .compiled_default } },
+    };
+    try std.testing.expectEqual(Readiness.current, Runtime(FakeApp).collectPendingPrompt(&profile_app, &profile_app.main_agent));
+    try std.testing.expect(profile_app.token_pass_check.start_settled);
+
     var default_app: FakeApp = .{
-        .token_pass_check = .{ .started_ms = now },
+        .token_pass_check = .{ .started_ms = now, .start_model_source = .compiled_default },
         .instances = .{ .seed = .{ .model_source = .compiled_default } },
     };
     try std.testing.expectEqual(Readiness.pending, Runtime(FakeApp).collectPendingPrompt(&default_app, &default_app.main_agent));
