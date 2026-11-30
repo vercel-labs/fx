@@ -1711,7 +1711,12 @@ pub fn awaitPermissionDecision(state: *ServerState, id: u64) types.ToolPermissio
     defer response.deinit(state.alloc);
     if (response.cancelled or response.error_json != null) return .deny;
     const raw = response.result_json orelse return .deny;
-    const parsed = std.json.parseFromSlice(std.json.Value, state.alloc, raw, .{}) catch return .deny;
+    // The tool's permission callback takes a decision, not an error, so an
+    // answer this cannot read is a deny (R4.2), and the trace says why.
+    const parsed = std.json.parseFromSlice(std.json.Value, state.alloc, raw, .{}) catch |err| {
+        debug_trace.logf("acp", "event=permission_answer_dropped bytes={d} err={s}", .{ raw.len, @errorName(err) });
+        return .deny;
+    };
     defer parsed.deinit();
     return parsePermissionDecision(parsed.value) orelse .deny;
 }
@@ -1869,7 +1874,11 @@ fn handleRequestCancellation(
     params: ?[]const u8,
 ) void {
     const raw = params orelse return;
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch return;
+    // A notification gets no answer, so a cancel this cannot read is traced.
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| {
+        debug_trace.logf("acp", "event=cancel_request_dropped bytes={d} err={s}", .{ raw.len, @errorName(err) });
+        return;
+    };
     defer parsed.deinit();
     if (parsed.value != .object) return;
     const value = parsed.value.object.get("requestId") orelse return;
@@ -1919,15 +1928,30 @@ fn handleRequestCancellation(
     };
 }
 
-fn libfxSessionId(alloc: Allocator, msg: *const jsonrpc.Message) !std.json.Parsed(std.json.Value) {
+fn libfxSessionId(alloc: Allocator, msg: *const jsonrpc.Message) error{ InvalidLibfxParams, OutOfMemory }!std.json.Parsed(std.json.Value) {
     const raw = msg.params_raw orelse return error.InvalidLibfxParams;
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch
-        return error.InvalidLibfxParams;
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidLibfxParams,
+    };
     if (parsed.value != .object) {
         parsed.deinit();
         return error.InvalidLibfxParams;
     }
     return parsed;
+}
+
+/// Answers `invalid` for libfx params that are not an object, and passes
+/// running out of memory on to the caller.
+fn writeLibfxParamsError(
+    state: *ServerState,
+    alloc: Allocator,
+    id: ?jsonrpc.RequestId,
+    err: error{ InvalidLibfxParams, OutOfMemory },
+    invalid: jsonrpc.RpcError,
+) !void {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    return state.writer.writeError(alloc, id, invalid);
 }
 
 fn activeLibfxSession(
@@ -1969,7 +1993,7 @@ fn handleKernelWithdraw(
     alloc: Allocator,
     msg: *const jsonrpc.Message,
 ) !void {
-    var parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
+    var parsed = libfxSessionId(alloc, msg) catch |err| return writeLibfxParamsError(state, alloc, msg.id, err, .{
         .code = ErrorCode.invalid_params,
         .message = "Invalid libfx withdraw params",
     });
@@ -2005,7 +2029,7 @@ fn handleKernelHandoff(
     alloc: Allocator,
     msg: *const jsonrpc.Message,
 ) !void {
-    var parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
+    var parsed = libfxSessionId(alloc, msg) catch |err| return writeLibfxParamsError(state, alloc, msg.id, err, .{
         .code = ErrorCode.invalid_params,
         .message = "Invalid libfx handoff params",
     });
@@ -2030,7 +2054,7 @@ fn handleKernelYield(
     alloc: Allocator,
     msg: *const jsonrpc.Message,
 ) !void {
-    var parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
+    var parsed = libfxSessionId(alloc, msg) catch |err| return writeLibfxParamsError(state, alloc, msg.id, err, .{
         .code = ErrorCode.invalid_params,
         .message = "Invalid libfx yield params",
     });
@@ -2110,8 +2134,10 @@ fn handleSteeringPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonr
     // libfx kernel hosts steer through `libfx/steer`.
     if (state.cfg.minimalKernel()) return writePromptInProgress(state, alloc, msg.id);
     const params = msg.params_raw orelse return writePromptInProgress(state, alloc, msg.id);
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch
-        return writePromptInProgress(state, alloc, msg.id);
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return writePromptInProgress(state, alloc, msg.id),
+    };
     defer parsed.deinit();
     if (parsed.value != .object or !(acp_types.fxMetaBool(parsed.value.object, "steer") orelse false)) {
         return writePromptInProgress(state, alloc, msg.id);
@@ -2221,7 +2247,7 @@ fn handleKernelCheckpoint(
     alloc: Allocator,
     msg: *const jsonrpc.Message,
 ) !void {
-    var parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
+    var parsed = libfxSessionId(alloc, msg) catch |err| return writeLibfxParamsError(state, alloc, msg.id, err, .{
         .code = ErrorCode.invalid_params,
         .message = "Invalid libfx checkpoint params",
     });
@@ -2255,7 +2281,7 @@ fn handleKernelRestore(
     alloc: Allocator,
     msg: *const jsonrpc.Message,
 ) !void {
-    var parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
+    var parsed = libfxSessionId(alloc, msg) catch |err| return writeLibfxParamsError(state, alloc, msg.id, err, .{
         .code = ErrorCode.invalid_params,
         .message = "Invalid libfx restore params",
     });
@@ -2319,7 +2345,7 @@ fn handleKernelJournalOpen(
     alloc: Allocator,
     msg: *const jsonrpc.Message,
 ) !void {
-    var parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
+    var parsed = libfxSessionId(alloc, msg) catch |err| return writeLibfxParamsError(state, alloc, msg.id, err, .{
         .code = ErrorCode.invalid_params,
         .message = "Invalid libfx journal params",
     });
@@ -2563,7 +2589,7 @@ fn handleKernelJournalImages(
         .code = ErrorCode.invalid_params,
         .message = "libfx journal images are too large",
     };
-    var parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, invalid);
+    var parsed = libfxSessionId(alloc, msg) catch |err| return writeLibfxParamsError(state, alloc, msg.id, err, invalid);
     defer parsed.deinit();
     const active = activeLibfxSession(state, parsed.value) orelse
         return state.writer.writeError(alloc, msg.id, .{
@@ -2623,7 +2649,7 @@ fn handleKernelSnapshot(
     alloc: Allocator,
     msg: *const jsonrpc.Message,
 ) !void {
-    var parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
+    var parsed = libfxSessionId(alloc, msg) catch |err| return writeLibfxParamsError(state, alloc, msg.id, err, .{
         .code = ErrorCode.invalid_params,
         .message = "Invalid libfx snapshot params",
     });
@@ -2711,7 +2737,7 @@ fn handleKernelFollowUp(
     alloc: Allocator,
     msg: *const jsonrpc.Message,
 ) !void {
-    var parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
+    var parsed = libfxSessionId(alloc, msg) catch |err| return writeLibfxParamsError(state, alloc, msg.id, err, .{
         .code = ErrorCode.invalid_params,
         .message = "Invalid libfx follow-up params",
     });
@@ -2746,7 +2772,7 @@ fn handleKernelSteer(
     alloc: Allocator,
     msg: *const jsonrpc.Message,
 ) !void {
-    var parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
+    var parsed = libfxSessionId(alloc, msg) catch |err| return writeLibfxParamsError(state, alloc, msg.id, err, .{
         .code = ErrorCode.invalid_params,
         .message = "Invalid libfx steer params",
     });
@@ -2930,12 +2956,15 @@ fn requireActiveSessionTarget(
         });
         return false;
     };
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch {
-        try state.writer.writeError(alloc, msg.id, .{
-            .code = ErrorCode.invalid_params,
-            .message = "Invalid params",
-        });
-        return false;
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            try state.writer.writeError(alloc, msg.id, .{
+                .code = ErrorCode.invalid_params,
+                .message = "Invalid params",
+            });
+            return false;
+        },
     };
     defer parsed.deinit();
     return requireParsedActiveSessionTarget(state, alloc, msg.id, parsed.value);
@@ -2947,7 +2976,11 @@ fn notificationTargetsActiveSession(
     params: ?[]const u8,
 ) bool {
     const raw = params orelse return false;
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch return false;
+    // A notification gets no answer, so one this cannot read is traced.
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| {
+        debug_trace.logf("acp", "event=session_notification_dropped bytes={d} err={s}", .{ raw.len, @errorName(err) });
+        return false;
+    };
     defer parsed.deinit();
     const decision = parsedSessionTargetDecision(state, parsed.value);
     if (decision != .exact) {
@@ -3182,8 +3215,10 @@ fn parseInitializeRequest(
     allow_libfx: bool,
 ) !InitializeRequest {
     const raw = params orelse return error.InvalidInitializeParams;
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch
-        return error.InvalidInitializeParams;
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidInitializeParams,
+    };
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidInitializeParams;
 
@@ -3797,11 +3832,12 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         alloc,
         msg.params_raw,
         state.cfg.minimalKernel(),
-    ) catch {
-        return state.writer.writeError(alloc, msg.id, .{
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,
             .message = "Invalid initialize params",
-        });
+        }),
     };
     defer request.deinit(alloc);
 
@@ -4462,11 +4498,13 @@ fn handleCloseSession(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Messa
         .code = ErrorCode.invalid_params,
         .message = "Missing params",
     });
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch
-        return state.writer.writeError(alloc, msg.id, .{
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,
             .message = "Invalid params",
-        });
+        }),
+    };
     defer parsed.deinit();
     const session_id = namedSessionIdOf(parsed.value) orelse
         return state.writer.writeError(alloc, msg.id, .{
@@ -4501,8 +4539,10 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
         .message = "Missing params",
     });
 
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch
-        return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Invalid params" });
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Invalid params" }),
+    };
     defer parsed.deinit();
 
     const root = parsed.value;
@@ -5229,8 +5269,10 @@ fn handleSetMode(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !
         .message = "Missing params",
     });
 
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch
-        return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Invalid params" });
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Invalid params" }),
+    };
     defer parsed.deinit();
 
     if (!try requireParsedActiveSessionTarget(state, alloc, msg.id, parsed.value)) return;
@@ -6592,4 +6634,139 @@ test "the busy check for a session not open reports running out of memory, not t
     // With memory, the same request gets its -32002 answer.
     try std.testing.expect(try answerUnknownSessionWhileBusy(&state, std.testing.allocator, &msg));
     try std.testing.expectEqual(@as(usize, 1), sink.frames);
+}
+
+/// Fails one allocation, the next after `failNext`, so a parse can run out of
+/// memory while the answer after it is still written.
+/// std.testing.FailingAllocator keeps failing once it starts, so that answer
+/// would fail too and hide the wrong one.
+const FailOnce = struct {
+    fail_at: ?usize = null,
+    count: usize = 0,
+
+    fn allocator(self: *FailOnce) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = allocate, .resize = Allocator.noResize, .remap = Allocator.noRemap, .free = free } };
+    }
+
+    fn failNext(self: *FailOnce) void {
+        self.fail_at = self.count;
+    }
+
+    fn allocate(raw: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+        const self: *FailOnce = @ptrCast(@alignCast(raw));
+        defer self.count += 1;
+        if (self.fail_at == self.count) return null;
+        return std.testing.allocator.rawAlloc(len, alignment, ret);
+    }
+
+    fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
+        std.testing.allocator.rawFree(memory, alignment, ret);
+    }
+};
+
+/// A server with no session open, whose writer counts the frames it writes.
+const OomProbe = struct {
+    frames: usize = 0,
+    fail_once: FailOnce = .{},
+    state: ServerState = undefined,
+
+    fn init(self: *OomProbe) void {
+        self.state.writer = jsonrpc.Writer.initCallback(self, write);
+        self.state.cfg.minimal_kernel = false;
+        self.state.initialized = false;
+        self.state.active_session = null;
+    }
+
+    fn write(raw: ?*anyopaque, _: []const u8) !void {
+        const self: *OomProbe = @ptrCast(@alignCast(raw.?));
+        self.frames += 1;
+    }
+};
+
+test "ACP requests whose params run out of memory report it, not a protocol answer" {
+    var probe: OomProbe = .{};
+    probe.init();
+    const oom = probe.fail_once.allocator();
+    var msg: jsonrpc.Message = .{
+        .id = .{ .integer = 1 },
+        .params_raw = "{\"sessionId\":\"s1\",\"protocolVersion\":1,\"_meta\":{\"fx\":{\"steer\":true}}}",
+    };
+    var wrong: usize = 0;
+    inline for (.{
+        .{ "handleSteeringPrompt", handleSteeringPrompt },
+        .{ "requireActiveSessionTarget", requireActiveSessionTarget },
+        .{ "handleCloseSession", handleCloseSession },
+        .{ "handleSetConfigOption", handleSetConfigOption },
+        .{ "handleSetMode", handleSetMode },
+        .{ "handleInitialize", handleInitialize },
+        .{ "handleKernelWithdraw", handleKernelWithdraw },
+    }) |case| {
+        probe.fail_once.failNext();
+        const frames = probe.frames;
+        if (case[1](&probe.state, oom, &msg)) |found| {
+            std.debug.print("{s}: expected error.OutOfMemory, found {any}\n", .{ case[0], found });
+            wrong += 1;
+        } else |err| if (err != error.OutOfMemory) {
+            std.debug.print("{s}: expected error.OutOfMemory, found error.{s}\n", .{ case[0], @errorName(err) });
+            wrong += 1;
+        }
+        if (probe.frames != frames) {
+            std.debug.print("{s}: wrote an answer while out of memory\n", .{case[0]});
+            wrong += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+}
+
+test "ACP notifications and permission answers that run out of memory are traced as dropped" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "oom-trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "acp");
+
+    var probe: OomProbe = .{};
+    probe.init();
+    const oom = probe.fail_once.allocator();
+    probe.fail_once.failNext();
+    try std.testing.expect(!notificationTargetsActiveSession(&probe.state, oom, "{\"sessionId\":\"s1\"}"));
+    probe.fail_once.failNext();
+    handleRequestCancellation(&probe.state, oom, "{\"requestId\":1}");
+
+    var state = ServerState{
+        .alloc = oom,
+        .cfg = undefined,
+        .writer = jsonrpc.Writer.initCallback(&probe, OomProbe.write),
+    };
+    defer state.pending_outbound.deinit(state.alloc);
+    const id = beginPermissionRequest(&state) orelse return error.TestExpectedEqual;
+    handleClientResponse(&state, alloc, &.{
+        .id = .{ .integer = @intCast(id) },
+        .result_raw = "{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow_once\"}}",
+    });
+    probe.fail_once.failNext();
+    try std.testing.expectEqual(types.ToolPermissionDecision.deny, awaitPermissionDecision(&state, id));
+    debug_trace.shutdown();
+
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
+    defer alloc.free(trace);
+    var missing: usize = 0;
+    for ([_][]const u8{
+        "event=session_notification_dropped bytes=18 err=OutOfMemory",
+        "event=cancel_request_dropped bytes=15 err=OutOfMemory",
+        "event=permission_answer_dropped bytes=58 err=OutOfMemory",
+    }) |line| {
+        if (std.mem.find(u8, trace, line) == null) {
+            std.debug.print("the trace has no line \"{s}\"\n", .{line});
+            missing += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), missing);
 }
