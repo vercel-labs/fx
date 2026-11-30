@@ -5556,7 +5556,7 @@ describe("acp: model-independent", () => {
                   {
                     type: "command",
                     // Each pid file is written whole: a temp file named for this shell, then mv into place.
-                    command: `sleep 30 & echo $! > '${childPidFile}.$$.tmp' && mv '${childPidFile}.$$.tmp' '${childPidFile}'; echo $$ > '${pidFile}.$$.tmp' && mv '${pidFile}.$$.tmp' '${pidFile}'; wait`,
+                    command: `sleep 30 & echo $! > '${childPidFile}'.$$.tmp && mv '${childPidFile}'.$$.tmp '${childPidFile}'; echo $$ > '${pidFile}'.$$.tmp && mv '${pidFile}'.$$.tmp '${pidFile}'; wait`,
                     timeout: 60,
                   },
                 ],
@@ -5627,7 +5627,7 @@ describe("acp: model-independent", () => {
             PreToolUse: [
               {
                 matcher: "shell",
-                hooks: [{ type: "command", command: `echo $$ > '${pidFile}.$$.tmp' && mv '${pidFile}.$$.tmp' '${pidFile}'; exec sleep 30`, timeout: 60 }],
+                hooks: [{ type: "command", command: `echo $$ > '${pidFile}'.$$.tmp && mv '${pidFile}'.$$.tmp '${pidFile}'; exec sleep 30`, timeout: 60 }],
               },
             ],
           },
