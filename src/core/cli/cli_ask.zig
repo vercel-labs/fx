@@ -2696,7 +2696,6 @@ fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .release_agent_terminal_lease = releaseAgentTerminalLease,
         .append_runtime_context = appendRuntimeContext,
         .append_static_context = appendStaticContext,
-        .validate_tool_call = validateToolCall,
         .validate_tool_call_texts = validateToolCallTexts,
         .snapshot_mcp_definition = snapshotMcpDefinition,
         .resolve_unselected_mcp_tool = resolveUnselectedMcpTool,
@@ -2937,12 +2936,6 @@ fn snapshotMcpDefinition(raw_ctx: *anyopaque, arena: Allocator, name: []const u8
 fn resolveUnselectedMcpTool(raw_ctx: *anyopaque, arena: Allocator, name: []const u8) !?tool_mcp_runtime.SelectedTool {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     return tool_runtime.resolveUnselectedMcpTool(ctx.toolContext(), arena, name);
-}
-
-fn validateToolCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationResult {
-    const texts = try validateToolCallTexts(raw_ctx, arena, call);
-    if (texts.display_output) |d| arena.free(d);
-    return texts.result;
 }
 
 fn validateToolCallTexts(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationTexts {
@@ -6286,12 +6279,14 @@ test "fx ask deps validate malformed registered calls" {
     const deps = agentRuntimeDeps(&ctx);
     try deps.finalize_turn(deps.ctx, 8, .completed, null);
     try std.testing.expectEqual(@as(usize, 0), ctx.worker.worker_events.items.len);
-    const validate = deps.validate_tool_call orelse return error.TestExpectedEqual;
-    const result = try validate(deps.ctx, alloc, .{
+    const validate = deps.validate_tool_call_texts orelse return error.TestExpectedEqual;
+    const texts = try validate(deps.ctx, alloc, .{
         .id = "fetch",
         .name = "web_fetch",
         .arguments_json = "{\"url\":1}",
     });
+    defer if (texts.display_output) |display| alloc.free(display);
+    const result = texts.result;
     defer alloc.free(result.failure);
     try std.testing.expectEqualStrings("web_fetch field \"url\" must be a string", result.failure);
 }
@@ -6353,12 +6348,12 @@ test "CLI prompt projection configures web search then blocks native execution" 
         try std.testing.expectEqualStrings("stale-key", live.api_key);
     }
 
-    const validate = deps.validate_tool_call orelse return error.TestExpectedEqual;
-    const validation = try validate(deps.ctx, arena, .{
+    const validate = deps.validate_tool_call_texts orelse return error.TestExpectedEqual;
+    const validation = (try validate(deps.ctx, arena, .{
         .id = "search",
         .name = "web_search",
         .arguments_json = "{\"query\":\"x\"}",
-    });
+    })).result;
     try std.testing.expectEqualStrings("web_search field \"query\" must contain at least two characters", validation.failure);
     {
         var live = try ctx.web_search_runtime.inputsSnapshot(alloc);
@@ -6580,12 +6575,14 @@ test "fx ask deps reject malformed native web_search calls" {
     defer ctx.deinit();
 
     const deps = agentRuntimeDeps(&ctx);
-    const validate = deps.validate_tool_call orelse return error.TestExpectedEqual;
-    const result = try validate(deps.ctx, alloc, .{
+    const validate = deps.validate_tool_call_texts orelse return error.TestExpectedEqual;
+    const texts = try validate(deps.ctx, alloc, .{
         .id = "search",
         .name = "web_search",
         .arguments_json = "{\"query\":\"x\"}",
     });
+    defer if (texts.display_output) |display| alloc.free(display);
+    const result = texts.result;
     defer alloc.free(result.failure);
     try std.testing.expectEqualStrings("web_search field \"query\" must contain at least two characters", result.failure);
 }

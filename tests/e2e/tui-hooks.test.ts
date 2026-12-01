@@ -481,6 +481,7 @@ test.skipIf(!tmuxAvailable())(
     // Each process the hook started holds the FIFO open, so end of file means all have exited (a group check races the exit).
     expect(await hookGone).toBe(true);
     await session.waitForText("/hook test was cancelled", 5_000);
+    expect(await session.captureFullScrollback()).not.toMatch(/failed:\s+was\s+cancelled/);
   },
   TEST_TIMEOUT,
 );
@@ -554,6 +555,7 @@ test.skipIf(!tmuxAvailable())(
     // Each process the hook started holds the FIFO open, so end of file means all have exited (a group check races the exit).
     expect(await hookGone).toBe(true);
     await session.waitForText("The permission mode change was cancelled", 5_000);
+    expect(await session.captureFullScrollback()).not.toMatch(/failed:\s+was\s+cancelled/);
     expect(await session.capturePane()).toContain("full access ·");
   },
   TEST_TIMEOUT,
@@ -714,6 +716,7 @@ test.skipIf(!tmuxAvailable())(
     // Each process the hook started holds the FIFO open, so end of file means all have exited (a group check races the exit).
     expect(await hookGone).toBe(true);
     await session.waitForText("The model change was cancelled. Its hooks were stopped.", 5_000);
+    expect(await session.captureFullScrollback()).not.toMatch(/failed:\s+was\s+cancelled/);
     expect(await session.capturePane()).not.toContain(`Switched to ${SWITCH_MODEL}`);
   },
   TEST_TIMEOUT,

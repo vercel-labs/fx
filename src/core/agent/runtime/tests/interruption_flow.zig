@@ -207,6 +207,37 @@ test "automatic text steering resumes the same turn without interrupted history"
     try std.testing.expectEqualStrings("second update", execution.steering[1].text);
 }
 
+test "a steer that joins before a step's first request does not spend the step" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{toolCall("call_read", "read_file", "{\"path\":\"a\"}")};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "Answer" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var fixture = PromptFixture{};
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.exec_plans = &.{.{ .result = .{ .model_output = "first output" } }};
+    // The tool's run sets the cancel and its result stands, so the cancel is
+    // seen at the top of step 2, before its request goes out.
+    hooks.set_on_exec = &fixture.cancel_flag;
+    const steering = [_][]const u8{"STEER_BEFORE_REQUEST"};
+    hooks.immediate_steering_messages = &steering;
+    hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+    var config = fixture.config();
+    // Step 2 is the last step: the steer joins its request and must not spend it.
+    config.agent_step_limit = 2;
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try expectBodyContainsInOrder(&gateway, 1, &.{ "first output", "user_steering", "STEER_BEFORE_REQUEST" });
+    try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+    try std.testing.expectEqualStrings("Answer", hooks.finish_assistant_text.?);
+}
+
 test "streamed presentation preserves raw partial through cancellation" {
     const alloc = std.testing.allocator;
     const invisible_chunks = [_][]const u8{" \t\r\n"};

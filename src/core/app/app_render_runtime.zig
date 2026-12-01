@@ -610,6 +610,7 @@ pub fn Runtime(comptime App: type) type {
             shimmer_pos: i16,
             steering: *const SteeringProjection,
         ) render_input.RenderContext {
+            const copy_query = app.input_runtime.picker.activeCopyPickerQuery(&app.input_runtime.edit_state);
             const model_query = app.input_runtime.picker.activeModelPickerQuery(&app.input_runtime.edit_state);
             // `/effort ` lists the current model's levels, whatever a `/model`
             // flow left pending.
@@ -672,7 +673,19 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
 
-            const provider_query = if (model_query == null)
+            var copy_picker_failed = false;
+            if (copy_query) |query| {
+                picker_items = input_completion_runtime.CompletionRuntime(App).copyPickerCompletions(app, agent) catch |err| blk: {
+                    debug_trace.logf("input", "copy picker failed err={s}", .{@errorName(err)});
+                    copy_picker_failed = true;
+                    break :blk &.{};
+                };
+                picker_index = input_completion_runtime.CompletionRuntime(App).copyPickerIndex(app, picker_items);
+                picker_window_start = input_completion_runtime.CompletionRuntime(App).copyPickerWindowStart(app, picker_items.len, picker_index);
+                picker_anchor = query.token_start;
+            }
+
+            const provider_query = if (model_query == null and copy_query == null)
                 app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state)
             else
                 null;
@@ -717,7 +730,7 @@ pub fn Runtime(comptime App: type) type {
             }
 
             const completion_rt = input_completion_runtime.CompletionRuntime(App);
-            const file_query = if (model_query == null and provider_query == null and completion_rt.hasFileQuery(app))
+            const file_query = if (copy_query == null and model_query == null and provider_query == null and completion_rt.hasFileQuery(app))
                 app.input_runtime.picker.activeFilePickerQuery(&app.input_runtime.edit_state)
             else
                 null;
@@ -841,10 +854,11 @@ pub fn Runtime(comptime App: type) type {
                 .ctrl_c_pending = app.input_runtime.gestures.ctrlCExitArmed(),
                 .shimmer_pos = shimmer_pos,
                 .now_ms = now_ms,
-                .model_query_active = model_query != null and !effort_command_without_levels,
+                .model_query_active = copy_query != null or (model_query != null and !effort_command_without_levels),
+                .copy_query_active = copy_query != null,
                 .model_picker_stage = model_picker_stage,
                 .model_completions_loading = if (model_query != null and model_picker_stage == .model) app.isModelCacheLoading() else false,
-                .model_completions_failed = if (model_query != null and model_picker_stage == .model) app.isModelCacheFailed() else false,
+                .model_completions_failed = copy_picker_failed or (copy_query != null and app.input_runtime.picker.copy_snapshot_stale) or (if (model_query != null and model_picker_stage == .model) app.isModelCacheFailed() else false),
                 .model_completions = picker_items,
                 .model_completion_index = picker_index,
                 .model_completion_window_start = picker_window_start,
@@ -3494,17 +3508,15 @@ fn sentMessageRow(screen: *const vt_emulator.Grid) !u16 {
     return error.TestExpectedSentMessage;
 }
 
-/// Every cell from the column after the rail to the column before the right
-/// edge has `fill`, and the rail's column and the last one keep the
-/// terminal's background.
+/// Every cell from the column after the rail to the screen's last column has
+/// `fill`, and the rail's column keeps the terminal's background.
 fn expectSentMessageFill(screen: *const vt_emulator.Grid, fill: vt_emulator.Color) !void {
     const row = try sentMessageRow(screen);
     try std.testing.expect(screen.cellAt(row, 1).?.style.bg.eql(.default));
     var col: u16 = 2;
-    while (col < screen.cols) : (col += 1) {
+    while (col <= screen.cols) : (col += 1) {
         try std.testing.expect(screen.cellAt(row, col).?.style.bg.eql(fill));
     }
-    try std.testing.expect(screen.cellAt(row, screen.cols).?.style.bg.eql(.default));
 }
 
 test "a new terminal background on the same side repaints sent messages in its fill" {
@@ -4709,6 +4721,7 @@ const CoordinatorTestApp = struct {
     model_cache: model_cache_runtime.Runtime = model_cache_runtime.Runtime.init(std.testing.allocator, "/v1/models"),
     model_cache_loading: bool = false,
     fast_mode: bool = false,
+    hidden_fast_mode: bool = false,
     statusline_context: bool = false,
     intrinsic_fast_model: ?[]const u8 = null,
     gateway_metadata_model: ?[]const u8 = null,
@@ -4779,6 +4792,11 @@ const CoordinatorTestApp = struct {
 
     fn isModelCacheFailed(_: *CoordinatorTestApp) bool {
         return false;
+    }
+
+    /// The screen's agent keeps `fast_mode`; any other agent keeps `hidden_fast_mode`, as the app's slots do.
+    pub fn fastModeOf(self: *const CoordinatorTestApp, who: *const @FieldType(CoordinatorTestApp, "main_agent")) bool {
+        return if (who == &self.main_agent) self.fast_mode else self.hidden_fast_mode;
     }
 
     pub fn resolvedModelCapabilities(self: *CoordinatorTestApp, model: []const u8) model_capabilities.Capabilities {
@@ -5433,6 +5451,35 @@ test "core.app_render_runtime hides an effort a listed model does not offer whil
     // The listed model offers no levels, so the catalog's reload is not a reason to show the chosen one.
     try std.testing.expect(!ctx.model_supports_effort);
     try std.testing.expectEqual(types.ReasoningEffort.auto, ctx.effort);
+}
+
+test "core.app_render_runtime footer fast indicator follows the agent in context, not the screen's fast mode" {
+    const alloc = std.testing.allocator;
+    var app = CoordinatorTestApp{
+        .alloc = alloc,
+        .shell = .{},
+        .statusline_context = true,
+    };
+    defer app.deinit();
+    try app.selected_model.appendSlice(alloc, "anthropic/claude-opus-4.8");
+    app.fast_mode = false;
+    app.hidden_fast_mode = true;
+    // A second agent of the screen's type that is not on screen. It shares the
+    // screen agent's buffers, so it is never deinitialised.
+    var hidden = app.main_agent;
+
+    var upgrade_status_buf: [64]u8 = undefined;
+    var waiting_note_buf: [128]u8 = undefined;
+    const steering: SteeringProjection = .{};
+    const ctx = Runtime(CoordinatorTestApp).footerContext(
+        &app,
+        &hidden,
+        &upgrade_status_buf,
+        &waiting_note_buf,
+        0,
+        &steering,
+    );
+    try std.testing.expect(ctx.fast_indicator_active);
 }
 
 test "core.app_render_runtime reads the active model's capabilities once for the footer" {

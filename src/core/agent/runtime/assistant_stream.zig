@@ -279,6 +279,13 @@ pub const StreamChunkContext = struct {
         self.response_started = true;
     }
 
+    /// The turn now holds the text a cut-off attempt wrote, before steering
+    /// that joined, so a later cancel or failure of the step does not add
+    /// that text to the turn again.
+    pub fn forgetInterruptedSource(self: *StreamChunkContext) void {
+        self.interrupted_source.clearRetainingCapacity();
+    }
+
     pub fn beginRecoveryAttempt(self: *StreamChunkContext) !void {
         if (self.response_language_staging()) {
             self.drop_staged_response_language_candidate();
