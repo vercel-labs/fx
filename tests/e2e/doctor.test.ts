@@ -6,7 +6,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, symlinkSy
 import { writeChatGptLogin, writeGrokLogin } from "./usage-fakes";
 import { createConfiguredProviderFixture } from "./fixtures/chat-completions";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
+import { shellQuote, cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
 import { TmuxSession, tmuxAvailable } from "./tmux-helpers";
 
 const MODEL = "fake/doctor-model";
@@ -317,7 +317,7 @@ describe("fx doctor exit code and output", () => {
     const r = makeRoot();
     // Another fx on PATH gives a long install warning and fix.
     writeScript(join(r.bin, "fx"), "exit 0");
-    const cmd = `/bin/sh -c ${JSON.stringify(`${JSON.stringify(FX_BIN)} doctor; echo DOCTOR-ENDED`)}`;
+    const cmd = `/bin/sh -c ${shellQuote(`${shellQuote(FX_BIN)} doctor; echo DOCTOR-ENDED`)}`;
     const session = await TmuxSession.create({ cmd, cwd: r.workspace, env: env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), remainOnExit: true, width: 60 });
     try {
       await session.waitForText("DOCTOR-ENDED", 15_000);
@@ -431,7 +431,7 @@ describe("fx doctor local checks", () => {
       // Like gh, it prints the remote it read, here with its token, on both
       // streams.
       writeScript(join(r.bin, "gh"), [
-        `{ echo "args=$*"; echo "cwd=$(/bin/pwd -P)"; echo "prompt=$GH_PROMPT_DISABLED"; echo "notifier=$GH_NO_UPDATE_NOTIFIER"; echo "host=$GH_HOST"; } > '${log}'`,
+        `{ echo "args=$*"; echo "cwd=$(/bin/pwd -P)"; echo "prompt=$GH_PROMPT_DISABLED"; echo "notifier=$GH_NO_UPDATE_NOTIFIER"; echo "host=$GH_HOST"; } > ${shellQuote(log)}`,
         `echo '{"url":"${url}"}'`,
         `echo "could not resolve ${url}" >&2`,
         "exit 1",
@@ -498,7 +498,7 @@ describe("fx doctor MCP", () => {
       },
     }));
     writeFileSync(join(r.workspace, ".mcp.json"), JSON.stringify({
-      mcpServers: { project: { command: "/bin/sh", args: ["-c", `: > '${marker}'; /bin/sleep 30`] } },
+      mcpServers: { project: { command: "/bin/sh", args: ["-c", `: > ${shellQuote(marker)}; /bin/sleep 30`] } },
     }));
     const trace = join(r.root, "trace.log");
     const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key", FX_TEST_DOCTOR_DEADLINE_MS: "3000", FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "doctor" }));
@@ -578,7 +578,7 @@ describe("fx doctor MCP", () => {
     const fake = join(r.root, "fake-bin");
     mkdirSync(fake);
     const argsLog = join(r.root, "args.log");
-    writeScript(join(fake, "fx"), `for a in "$@"; do printf '[%s]' "$a"; done >> '${argsLog}'; echo >> '${argsLog}'`);
+    writeScript(join(fake, "fx"), `for a in "$@"; do printf '[%s]' "$a"; done >> ${shellQuote(argsLog)}; echo >> ${shellQuote(argsLog)}`);
     for (const fix of fixes) expect(spawnSync("/bin/sh", ["-c", fix], { env: { PATH: `${fake}:/usr/bin:/bin` } }).status).toBe(0);
     expect(existsSync(marker) || existsSync(`${marker}2`)).toBe(false);
     const got = readFileSync(argsLog, "utf8").trim().split("\n").sort();
@@ -638,7 +638,7 @@ describe("fx doctor MCP", () => {
     for (const [args, width] of [["", 120], ["", 30], [" --json", 120]] as const) {
       // The word after doctor ends marks the end of its output, which a
       // narrow pane can wrap.
-      const cmd = `/bin/sh -c ${JSON.stringify(`${JSON.stringify(FX_BIN)} doctor${args}; echo DOCTOR-ENDED`)}`;
+      const cmd = `/bin/sh -c ${shellQuote(`${shellQuote(FX_BIN)} doctor${args}; echo DOCTOR-ENDED`)}`;
       const session = await TmuxSession.create({ cmd, cwd: r.workspace, env: env(r, { FX_TEST_DOCTOR_DEADLINE_MS: "2000" }), remainOnExit: true, width });
       try {
         // The slow server holds doctor for its whole 2 s limit.
@@ -678,7 +678,7 @@ describe("fx doctor MCP", () => {
     // the limit when every slot is still taken.
     const names = Array.from({ length: 20 }, (_, i) => `late${i}`);
     const mcp: Record<string, unknown> = {};
-    for (const name of names) mcp[name] = { command: "/bin/sh", args: ["-c", `: > '${join(r.root, name)}'; /bin/sleep 30`] };
+    for (const name of names) mcp[name] = { command: "/bin/sh", args: ["-c", `: > ${shellQuote(join(r.root, name))}; /bin/sleep 30`] };
     writeFileSync(join(r.home, ".fx", "mcp.json"), JSON.stringify({ mcp }));
     const trace = join(r.root, "trace.log");
     const result = await doctor(r, env(r, { FX_TEST_DOCTOR_DEADLINE_MS: "1", FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "doctor" }));

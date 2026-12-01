@@ -4,7 +4,7 @@
 // the call, and whether the tool's list was loaded when the command began does not.
 // tests/tla/drivers/mcp_host/subagent-access.test.ts runs the same scripts against the model.
 import { describe, expect, test } from "bun:test";
-import { FX_BIN } from "../evals/eval-helpers";
+import { shellQuote, FX_BIN } from "../evals/eval-helpers";
 import { LARGE_RESULT, LARGE_TOOL, LIST_CHANGE_RELEASE, NOT_SET_VARIABLE, OTHER_TOOL, SMALL_RESULT, SMALL_TOOL, runPaths, seen, shellStep, type PathsRun } from "./mcp-rules-paths";
 
 /** What `fx mcp call` and `fx mcp call help` both say when fx has no MCP tool by that name for this agent. */
@@ -28,7 +28,7 @@ function expectRan(text: string, result: string) {
 
 const bridge = (...tools: string[]) => tools.map((tool) => `bridge_call:${tool}`);
 const openSmall = `open_small:${SMALL_TOOL}`;
-const mcp = (rest: string) => `"${FX_BIN}" mcp call ${rest}`;
+const mcp = (rest: string) => `${shellQuote(FX_BIN)} mcp call ${rest}`;
 
 describe("a subagent's fx mcp call", () => {
   for (const loaded of [false, true]) {
@@ -221,7 +221,7 @@ describe("a subagent's fx mcp call", () => {
         shellStep("call_before", mcp(`${added} '{"text":"hello"}'`)),
         // The server's file says it sent list_changed, not that fx read it. fx has read it when a search lists the tool,
         // so the step polls the search, for at most POLLS tries, and only then does the call run.
-        shellStep("change_list", `{ touch ${LIST_CHANGE_RELEASE}; ${listsTheTool}; }`),
+        shellStep("change_list", `{ touch ${shellQuote(LIST_CHANGE_RELEASE)}; ${listsTheTool}; }`),
         shellStep("call_after", mcp(`${added} '{"text":"hello"}'`)),
       ],
       label: "list-changed",

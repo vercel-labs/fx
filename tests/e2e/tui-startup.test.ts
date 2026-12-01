@@ -452,7 +452,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
 
       try {
         session = await TmuxSession.create({
-          cmd: `${FX_BIN} "fix the launch prompt fixture"`,
+          cmd: `${shellQuote(FX_BIN)} "fix the launch prompt fixture"`,
           cwd: root,
           env: {
             HOME: home,
@@ -516,7 +516,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
       try {
         writeFileSync(stderrPath, "");
         session = await TmuxSession.create({
-          cmd: `${FX_BIN} "first launch fixture prompt"`,
+          cmd: `${shellQuote(FX_BIN)} "first launch fixture prompt"`,
           cwd: root,
           env,
           stderrPath,
@@ -532,7 +532,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
         expect(readFileSync(stderrPath, "utf8")).toBe("");
 
         session = await TmuxSession.create({
-          cmd: `${FX_BIN} -c "second launch fixture prompt"`,
+          cmd: `${shellQuote(FX_BIN)} -c "second launch fixture prompt"`,
           cwd: root,
           env,
           stderrPath,
@@ -981,7 +981,7 @@ describe.skipIf(SKIP_TMUX)("tui: startup errors", () => {
 
       try {
         session = await TmuxSession.create({
-          cmd: limited,
+          cmd: shellQuote(limited),
           cwd: root,
           env: {
             HOME: home,

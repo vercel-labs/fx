@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-  cleanupIsolatedTestHome,
+  shellQuote, cleanupIsolatedTestHome,
   createIsolatedTestHome,
   FX_BIN,
   REPO_ROOT,
@@ -509,7 +509,7 @@ tmuxTest(
     cleanups.push(() => google.stop());
 
     const session = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       env: {
         HOME: home,
         AI_GATEWAY_API_KEY: "test-gateway-key",
@@ -719,7 +719,7 @@ tmuxTest(
     expect((await login.closePromise).code).toBe(0);
 
     const session = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       env: {
         HOME: home,
         AI_GATEWAY_API_KEY: "test-gateway-key",
@@ -805,7 +805,7 @@ tmuxTest(
     expect((await login.closePromise).code).toBe(0);
 
     const session = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       env: {
         HOME: home,
         AI_GATEWAY_API_KEY: "test-gateway-key",

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { onlySessionId } from "./saved-sessions";
 import { createConfiguredProviderFixture } from "./fixtures/chat-completions";
+import { shellQuote } from "../evals/eval-helpers";
 
 // The shared tmux helper imports eval helpers; do not load repository dotenv files.
 process.env.FX_E2E_DISABLE_DOTENV = "1";
@@ -229,7 +230,7 @@ describe("Ctrl+O full detail", () => {
       // The same details, in the same places, after quitting and resuming,
       // and each prompt keeps the time it was sent.
       await session.kill();
-      session = await start(`${binary} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
+      session = await start(`${shellQuote(binary)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
       const resumed = await fullDetail(session);
       expectTwoTurns(resumed);
       const [liveTimes, resumedTimes] = [promptTimes(live), promptTimes(resumed)];
@@ -261,7 +262,7 @@ describe("Ctrl+O full detail", () => {
       await session.kill();
       // The resume comes well after the prompt, so its time can't pass for it.
       await Bun.sleep(3_000);
-      session = await start(`${binary} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
+      session = await start(`${shellQuote(binary)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
       const resumed = await fullDetail(session);
       expectInOrder(resumed, [["┃ Stop me midway"], ["Checking the folder."], [MODEL, "in 120", "out 18", genId(4)], ["Ran", "printf"]]);
       const [sent, shown] = [promptTimes(live)[0]!, promptTimes(resumed)[0]!];
@@ -346,7 +347,7 @@ describe("Ctrl+O full detail", () => {
       const order = [["┃ Start and stop"], ["PARTIAL_ANSWER_BEFORE_ESC"], [MODEL, "cancelled"]];
       expectInOrder(await fullDetail(session), order);
       await session.kill();
-      session = await start(`${binary} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
+      session = await start(`${shellQuote(binary)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
       expectInOrder(await fullDetail(session), order);
     } finally {
       await session?.kill();
@@ -446,7 +447,7 @@ describe("Ctrl+O full detail", () => {
       const order = [["┃ Answer from the local provider"], ["LOCAL_PROVIDER_REPLY"], ["local-model", "in 12", "out 3", "chatcmpl-FDX42"]];
       expectInOrder(await fullDetail(session), order);
       await session.kill();
-      session = await start(`${binary} --resume ${onlySessionId(f.home)}`, f.workspace, f.env);
+      session = await start(`${shellQuote(binary)} --resume ${onlySessionId(f.home)}`, f.workspace, f.env);
       expectInOrder(await fullDetail(session), order);
     } finally {
       await session?.kill();

@@ -18,7 +18,7 @@ import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
-import { FX_BIN, fxChildEnv, REPO_ROOT, runFx, pinnedClientVersions } from "../evals/eval-helpers";
+import { shellQuote, FX_BIN, fxChildEnv, REPO_ROOT, runFx, pinnedClientVersions } from "../evals/eval-helpers";
 import { closeStatusPanel, panelAuth, readStatusPanel, waitForStatusPanel } from "./info-panel";
 import { fakeResponsesTitleDefault, TITLE_GENERATION_MARKER } from "./tmux-helpers";
 import { readTapeFrames } from "./render-lab/tape";
@@ -403,7 +403,7 @@ async function startFx(
   launchArgs: string[] = [],
 ): Promise<TmuxSession> {
   return TmuxSession.create({
-    cmd: [FX_BIN, ...launchArgs, ...(resumeId ? ["--resume", `'${resumeId}'`] : [])].join(" "),
+    cmd: [shellQuote(FX_BIN), ...launchArgs, ...(resumeId ? ["--resume", `${shellQuote(resumeId)}`] : [])].join(" "),
     cwd,
     env: {
       HOME: testHome,
@@ -4858,7 +4858,7 @@ async function startFxWithoutAuth(
   cwd?: string,
 ): Promise<TmuxSession> {
   return TmuxSession.create({
-    cmd: FX_BIN,
+    cmd: shellQuote(FX_BIN),
     cwd,
     env: {
       HOME: testHome,
@@ -6454,7 +6454,7 @@ function codexLogoutEnv(testHome: string, revokeUrl: string): Record<string, str
  */
 const FX_EXITED = "fx exited with";
 function startOnTerminal(args: string, env: Record<string, string | undefined>): Promise<TmuxSession> {
-  return TmuxSession.create({ cmd: `${FX_BIN} ${args}; echo "${FX_EXITED} $?"; sleep 60`, env });
+  return TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} ${args}; echo "${FX_EXITED} $?"; sleep 60`, env });
 }
 
 /**

@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runFx } from "../evals/eval-helpers";
+import { shellQuote, runFx } from "../evals/eval-helpers";
 import { readStatusPanel } from "./info-panel";
 import {
   FAKE_GATEWAY_MODEL,
@@ -94,7 +94,7 @@ describe("yolo permission mode", () => {
       const fake = startFakeGateway([
         fakeShellRun(
           "yolo_command",
-          `printf 'YOLO_COMMAND_OK\\n' > ${JSON.stringify(markerPath)}`,
+          `printf 'YOLO_COMMAND_OK\\n' > ${shellQuote(markerPath)}`,
           { timeout_ms: 600_000 },
         ),
         fakeGatewayFinalText("YOLO_HEADLESS_DONE"),
@@ -255,7 +255,7 @@ describe("yolo permission mode", () => {
       const fake = startFakeGateway([
         fakeShellRun(
           "legacy_ps",
-          `ps -p $$ -o pid= > ${JSON.stringify(psPath)}; printf x >> ${JSON.stringify(attemptsPath)}`,
+          `ps -p $$ -o pid= > ${shellQuote(psPath)}; printf x >> ${shellQuote(attemptsPath)}`,
           { timeout_ms: 600_000 },
         ),
         fakeGatewayFinalText("LEGACY_PS_DONE"),
@@ -395,7 +395,7 @@ describe.skipIf(!tmuxAvailable())("yolo interactive mode", () => {
           await toolCallGate;
           return fakeShellRun(
             "live_auto_command",
-            `printf 'LIVE_AUTO_OK\\n' > ${JSON.stringify(markerPath)}`,
+            `printf 'LIVE_AUTO_OK\\n' > ${shellQuote(markerPath)}`,
             { timeout_ms: 600_000 },
           );
         },
@@ -474,7 +474,7 @@ describe.skipIf(!tmuxAvailable())("yolo interactive mode", () => {
           await toolCallGate;
           return fakeShellRun(
             "live_ask_command",
-            `printf 'LIVE_ASK_WRONG\\n' > ${JSON.stringify(markerPath)}`,
+            `printf 'LIVE_ASK_WRONG\\n' > ${shellQuote(markerPath)}`,
             { timeout_ms: 600_000 },
           );
         },

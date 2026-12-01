@@ -1198,7 +1198,7 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
     let passed = false;
     try {
       terminal = await TmuxSession.create({
-        cmd: binary,
+        cmd: shellQuote(binary),
         cwd: workspace,
         isolated: true,
         env: {

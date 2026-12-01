@@ -1618,7 +1618,7 @@ describe("MCP login", () => {
     const root = await refusedSavedLogin();
     let seen = "";
     gateway = startFakeGateway([
-      fakeGatewayToolCall("run_call", "shell", { action: "run", command: `"${FX_BIN}" mcp call list fixture; echo "list=$?"` }),
+      fakeGatewayToolCall("run_call", "shell", { action: "run", command: `${shellQuote(FX_BIN)} mcp call list fixture; echo "list=$?"` }),
       (body: string) => {
         seen = toolResultText(body, "run_call");
         return fakeGatewayFinalText("CALL_DONE");
@@ -1643,10 +1643,10 @@ describe("MCP login", () => {
     const root = createRoot(auth);
     const sentence = "MCP server 'fixture' needs a login. Ask the user to run fx mcp login fixture in a terminal, then try again.";
     const command = [
-      `"${FX_BIN}" mcp call ${TOOL_NAME} '{}' 2>&1; echo "call=$?"`,
-      `"${FX_BIN}" mcp call help ${TOOL_NAME} 2>&1; echo "help=$?"`,
-      `"${FX_BIN}" mcp call list fixture 2>&1; echo "list=$?"`,
-      `"${FX_BIN}" mcp call search fixture 2>&1; echo "search=$?"`,
+      `${shellQuote(FX_BIN)} mcp call ${TOOL_NAME} '{}' 2>&1; echo "call=$?"`,
+      `${shellQuote(FX_BIN)} mcp call help ${TOOL_NAME} 2>&1; echo "help=$?"`,
+      `${shellQuote(FX_BIN)} mcp call list fixture 2>&1; echo "list=$?"`,
+      `${shellQuote(FX_BIN)} mcp call search fixture 2>&1; echo "search=$?"`,
     ].join("; ");
     let seen = "";
     gateway = startFakeGateway([

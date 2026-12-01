@@ -45,6 +45,7 @@ import { constants as osConstants, tmpdir } from "node:os";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
+import { shellQuote } from "../../evals/eval-helpers";
 
 // The sandbox's scripts need GNU find, xargs, dirname and realpath, and bash 4 or later, as the Linux sandbox has them.
 // On a Mac the fake puts Homebrew's copies first, for its own commands only, when Homebrew has them.
@@ -476,10 +477,19 @@ export function startFakeVercelApi(options: FakeVercelOptions): FakeVercelApi {
   // One pass, longest root first, and a root must end where a path name ends:
   // `/work/repo` must not match inside `/work/repo-b`, and a mapped path must
   // not be mapped again.
-  const rootPattern = macRoots.length === 0
+  // A shell-quoted path writes each `'` as `'\''`, so a root with a quote also
+  // matches in that form and maps to the same form of its private path.
+  const quotedInside = (path: string) => path.replaceAll("'", "'\\''");
+  const rootForms = new Map<string, string>();
+  for (const root of macRoots) {
+    rootForms.set(root, remotePath(root));
+    if (root.includes("'")) rootForms.set(quotedInside(root), quotedInside(remotePath(root)));
+  }
+  const rootTexts = [...rootForms.keys()].sort((a, b) => b.length - a.length);
+  const rootPattern = rootTexts.length === 0
     ? null
-    : new RegExp(`(?:${macRoots.map((root) => root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})(?![^/\\s"'\`:;,=)\\]}])`, "g");
-  const rewrite = (arg: string) => rootPattern === null ? arg : arg.replace(rootPattern, (root) => remotePath(root));
+    : new RegExp(`(?:${rootTexts.map((root) => root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})(?![^/\\s"'\`:;,=)\\]}])`, "g");
+  const rewrite = (arg: string) => rootPattern === null ? arg : arg.replace(rootPattern, (root) => rootForms.get(root) ?? root);
 
   /// A session takes the sandbox's size when it starts; a later resize waits
   /// for the next session.
@@ -1241,7 +1251,7 @@ async function selfTest(): Promise<number> {
     // First use: the setup command makes the Mac path inside the private root only.
     const setup = await readLines(await post(`/v2/sandboxes/sessions/${session}/cmd`, {
       command: "bash",
-      args: ["-c", `mkdir -p ${mac} && cd ${mac} && git init -q`],
+      args: ["-c", `mkdir -p ${shellQuote(mac)} && cd ${shellQuote(mac)} && git init -q`],
       sudo: true,
       wait: true,
       logs: true,
@@ -1282,7 +1292,7 @@ async function selfTest(): Promise<number> {
     check("exec stream carries stdout and stderr", output(lines, "stdout") === "hi\n" && output(lines, "stderr") === "err\n", lines);
     check("exec stream ends with the exit code", lines.at(-1)?.command?.exitCode === 7, lines.at(-1));
     check("exec ran in the mapped repository", existsSync(join(api.remotePath(mac), "made.txt")) && !existsSync(join(mac, "made.txt")));
-    const mapped = await readLines(await exec(session, `printf '%s|%s|%s' ${mac}/f ${macB}/f ${mac}x/f`));
+    const mapped = await readLines(await exec(session, `printf '%s|%s|%s' ${shellQuote(`${mac}/f`)} ${shellQuote(`${macB}/f`)} ${shellQuote(`${mac}x/f`)}`));
     check("each Mac root maps once, and a root that only starts the same is its own",
       output(mapped, "stdout") === `${api.remotePath(mac)}/f|${api.remotePath(macB)}/f|${mac}x/f`, output(mapped, "stdout"));
 

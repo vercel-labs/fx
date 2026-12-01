@@ -3,7 +3,7 @@ import { processAlive as isRunning } from "./process-alive";
 import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { shellQuote, FX_BIN, runFx } from "../evals/eval-helpers";
 import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
 import { logLines, onlySessionId } from "./saved-sessions";
 import { fakeGatewayFinalText, fakeGatewayToolCall, heldFakeGatewayFinalText, startDynamicFakeGateway, startFakeGateway, TmuxSession, tmuxAvailable } from "./tmux-helpers";
@@ -396,7 +396,7 @@ describe("fx mcp", () => {
       expect(shown.tools).toEqual([{ name: "a", description: "the good one" }]);
 
       const activeGateway = startFakeGateway([
-        fakeGatewayToolCall("list_fixture", "shell", { action: "run", command: `"${FX_BIN}" mcp call list fixture` }),
+        fakeGatewayToolCall("list_fixture", "shell", { action: "run", command: `${shellQuote(FX_BIN)} mcp call list fixture` }),
         fakeGatewayToolCall("run_a", "toolbox", { run: "mcp_fixture_a", arguments: {} }),
         fakeGatewayFinalText("TOOL_A_GIVEN"),
       ], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
@@ -447,7 +447,7 @@ describe("fx mcp", () => {
       expect(shown.tools).toEqual([{ name: "a", description: "the first good one" }]);
 
       const activeGateway = startFakeGateway([
-        fakeGatewayToolCall("list_fixture", "shell", { action: "run", command: `"${FX_BIN}" mcp call list fixture` }),
+        fakeGatewayToolCall("list_fixture", "shell", { action: "run", command: `${shellQuote(FX_BIN)} mcp call list fixture` }),
         fakeGatewayToolCall("run_a", "toolbox", { run: "mcp_fixture_a", arguments: {} }),
         fakeGatewayFinalText("TOOL_A_GIVEN"),
       ], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
@@ -515,7 +515,7 @@ describe("fx mcp", () => {
         const activeGateway = startFakeGateway([
           fakeGatewayToolCall("search_web", "toolbox", { search: "web tools", server: "web" }),
           fakeGatewayToolCall("search_any", "toolbox", { search: "weather forecast" }),
-          fakeGatewayToolCall("list_web", "shell", { action: "run", command: `"${FX_BIN}" mcp call list web` }),
+          fakeGatewayToolCall("list_web", "shell", { action: "run", command: `${shellQuote(FX_BIN)} mcp call list web` }),
           fakeGatewayFinalText("LIST_REASON_TOLD"),
         ], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
         gateway = activeGateway;
@@ -564,7 +564,7 @@ describe("fx mcp", () => {
   test("tells the model the refusal of a server that crashed once and is ready again, not its old crash", async () => {
     const root = createRoot();
     const marker = join(root.workspace, "started");
-    const script = `if [ ! -e "${marker}" ]; then : > "${marker}"; echo "first start crashes" >&2; exit 3; fi; : > "${marker}.ready"; exec "$@"`;
+    const script = `if [ ! -e ${shellQuote(marker)} ]; then : > ${shellQuote(marker)}; echo "first start crashes" >&2; exit 3; fi; : > ${shellQuote(`${marker}.ready`)}; exec "$@"`;
     writeFileSync(root.profilePath, JSON.stringify({
       mcpServers: {
         web: {
@@ -578,9 +578,9 @@ describe("fx mcp", () => {
     // has a deadline and says which one ran out. The failure word is written in two pieces so that only the output has it,
     // not this command, which the model's request carries too.
     const wait = [
-      `for i in $(seq 1 150); do [ -e "${marker}.ready" ] && break; sleep 0.2; done`,
-      `[ -e "${marker}.ready" ] || { echo "WAIT_FAIL""ED the second process never started"; exit 1; }`,
-      `for i in $(seq 1 150); do "${FX_BIN}" mcp show web 2>&1 | grep -q "ready, tool list refused" && exit 0; sleep 0.2; done`,
+      `for i in $(seq 1 150); do [ -e ${shellQuote(`${marker}.ready`)} ] && break; sleep 0.2; done`,
+      `[ -e ${shellQuote(`${marker}.ready`)} ] || { echo "WAIT_FAIL""ED the second process never started"; exit 1; }`,
+      `for i in $(seq 1 150); do ${shellQuote(FX_BIN)} mcp show web 2>&1 | grep -q "ready, tool list refused" && exit 0; sleep 0.2; done`,
       `echo "WAIT_FAIL""ED show never said ready with its list refused"; exit 1`,
     ].join("; ");
     const activeGateway = startFakeGateway([

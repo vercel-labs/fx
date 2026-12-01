@@ -20,7 +20,7 @@ import {
 import { tmpdir, userInfo } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { latestTraceReportPath, readTraceReport } from "./trace-report";
-import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { shellQuote, FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import {
   AMBIGUOUS_CAPABILITY_CLAUSES,
   AUTO_EXA_WITHOUT_DURABLE_TOOLS_SERIALIZED_TOOL_NAMES,
@@ -331,7 +331,7 @@ test("the user talks to the parent while its subagent works, and a stop ends the
   let tui: TmuxSession | undefined;
   try {
     tui = await TmuxSession.create({
-      cmd: JSON.stringify(FX_BIN), cwd: root.workspace, isolated: true, remainOnExit: true,
+      cmd: shellQuote(FX_BIN), cwd: root.workspace, isolated: true, remainOnExit: true,
       stderrPath: join(root.root, "stderr.log"),
       env: {
         PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: root.home,
@@ -1587,7 +1587,7 @@ describe("gateway stream lifecycle", () => {
     let session: TmuxSession | null = null;
     try {
       session = await TmuxSession.create({
-        cmd: FX_BIN, cwd: root.workspace, isolated: true, remainOnExit: true, width: 100, height: 30, stderrPath: stderr,
+        cmd: shellQuote(FX_BIN), cwd: root.workspace, isolated: true, remainOnExit: true, width: 100, height: 30, stderrPath: stderr,
         env: { ...fixtureEnv(root, gateway, trace), FX_PERMISSION_MODE: "auto", FX_DISABLE_KEYCHAIN: "1", FX_SOUND: "0", FX_AUTO_UPGRADE: "0" },
       });
       await session.waitForStableComposer(15_000);
@@ -3546,7 +3546,7 @@ describe("gateway stream lifecycle", () => {
     let tui: TmuxSession | null = null;
     try {
       tui = await TmuxSession.create({
-        cmd: binary,
+        cmd: shellQuote(binary),
         cwd: root.workspace,
         env: fixtureEnv(root, gateway, join(root.root, "trace.log")),
         stderrPath,
@@ -3576,7 +3576,7 @@ describe("gateway stream lifecycle", () => {
       rmSync(skillDirectory, { recursive: true, force: true });
       const resumeStderr = join(root.root, "resume-stderr.log");
       tui = await TmuxSession.create({
-        cmd: `${binary} --resume last`,
+        cmd: `${shellQuote(binary)} --resume last`,
         cwd: root.workspace,
         env: fixtureEnv(root, gateway, join(root.root, "resume-trace.log")),
         stderrPath: resumeStderr,
@@ -3687,7 +3687,7 @@ describe("gateway stream lifecycle", () => {
         let tui: TmuxSession | null = null;
         try {
           tui = await TmuxSession.create({
-            cmd: binary,
+            cmd: shellQuote(binary),
             cwd: root.workspace,
             isolated: true,
             remainOnExit: true,
@@ -4604,7 +4604,7 @@ describe("gateway stream lifecycle", () => {
           type: "tool-call",
           toolCallId: "external_write",
           toolName: "shell",
-          input: { action: "run", command: `printf '%s' '${sentinel}' > '${externalPath}'` },
+          input: { action: "run", command: `printf '%s' ${shellQuote(sentinel)} > ${shellQuote(externalPath)}` },
         },
         {
           type: "tool-call",
@@ -4672,7 +4672,7 @@ describe("gateway stream lifecycle", () => {
           toolName: "shell",
           input: {
             action: "run",
-            command: `mkdir made-in-batch && printf '%s\\n' '${marker}' > made-in-batch/found.txt`,
+            command: `mkdir made-in-batch && printf '%s\\n' ${shellQuote(marker)} > made-in-batch/found.txt`,
           },
         },
         {
@@ -5351,7 +5351,7 @@ describe("gateway stream lifecycle", () => {
         if (tmuxAvailable()) {
           const stderrPath = join(root.root, "tui-stderr.log");
           const tui = await TmuxSession.create({
-            cmd: `${FX_BIN} --resume last`,
+            cmd: `${shellQuote(FX_BIN)} --resume last`,
             cwd: root.workspace,
             env: fixtureEnv(root, gateway, join(root.root, "tui-trace.log")),
             stderrPath,
@@ -5653,7 +5653,7 @@ describe("gateway stream lifecycle", () => {
     const firstTracePath = join(root.root, "first-trace.log");
     const resumeTracePath = join(root.root, "resume-trace.log");
     const sideEffectPath = join(root.workspace, "FX_MALFORMED_RESUME_SENTINEL");
-    const malformedArguments = `{"command":"touch ${sideEffectPath}"`;
+    const malformedArguments = `{"command":"touch ${shellQuote(sideEffectPath)}"`;
     const callId = "malformed_resume_command_1";
     const responses = [
       fakeGatewaySerializedToolCall(
@@ -6508,7 +6508,7 @@ describe("gateway stream lifecycle", () => {
           // comes with a replay handle.
           return fakeShellRun(
             timeoutCallId,
-            `sleep 30 & child=$!; printf '%s' "$child" > ${JSON.stringify(childPidPath)}; printf 'PRE-TIMEOUT-OUT\\377\\n'; wait "$child"`,
+            `sleep 30 & child=$!; printf '%s' "$child" > ${shellQuote(childPidPath)}; printf 'PRE-TIMEOUT-OUT\\377\\n'; wait "$child"`,
             { profile: "clean", timeout_ms: 500 },
           );
         }
@@ -6606,7 +6606,7 @@ describe("gateway stream lifecycle", () => {
         case 0:
           return fakeShellRun(
             timeoutCallId,
-            `printf 'PRE-TIMEOUT\n'; sleep 2; printf '${trailingMarker}\n'; printf '${trailingMarker}' > ${JSON.stringify(effectPath)}`,
+            `printf 'PRE-TIMEOUT\n'; sleep 2; printf '${trailingMarker}\n'; printf ${shellQuote(trailingMarker)} > ${shellQuote(effectPath)}`,
             { yield_time_ms: 30_000, timeout_ms: 500 },
           );
         case 1: {
@@ -6654,16 +6654,16 @@ describe("gateway stream lifecycle", () => {
     const pidPath = join(root.workspace, "escaped-timeout.pid");
     const timeoutCallId = "terminal_timeout_reaps_setsid_1";
     const command = [
-      "python3 -c 'import os,time",
+      "python3 -c 'import os,sys,time",
       "pid=os.fork()",
       "if pid == 0:",
       " os.setsid()",
       " null=os.open(\"/dev/null\",os.O_RDWR)",
       " os.dup2(null,0); os.dup2(null,1); os.dup2(null,2)",
-      ` open(${JSON.stringify(pidPath)},\"w\").write(str(os.getpid()))`,
+      ' open(sys.argv[1],\"w\").write(str(os.getpid()))',
       " time.sleep(30)",
       "else:",
-      " while True: time.sleep(1)'",
+      ` while True: time.sleep(1)' ${shellQuote(pidPath)}`,
     ].join("\n");
     let step = 0;
     let escapedPid: number | null = null;
@@ -6754,7 +6754,7 @@ describe("gateway stream lifecycle", () => {
       "while True: time.sleep(1)",
     ].join("\n");
     const command =
-      `/usr/bin/env -i PATH=/usr/bin:/bin /bin/bash ${JSON.stringify(scriptPath)}`;
+      `/usr/bin/env -i PATH=/usr/bin:/bin /bin/bash ${shellQuote(scriptPath)}`;
     const readyMarker = "TIMEOUT_FIXTURE_PYTHON_READY:";
     // Resolve Apple's developer-tool launcher before starting the cleanup deadline.
     // The response is a readiness handshake, not a guessed startup sleep.
@@ -6781,11 +6781,11 @@ describe("gateway stream lifecycle", () => {
             writeFileSync(
               scriptPath,
               `#!/bin/bash
-${JSON.stringify(pythonPath)} - ${JSON.stringify(pidPath)} <<'PY'
+${shellQuote(pythonPath)} - ${shellQuote(pidPath)} <<'PY'
 ${python}
 PY
-printf '%s\\n' ${JSON.stringify(trailingMarker)}
-printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
+printf '%s\\n' ${shellQuote(trailingMarker)}
+printf '%s' ${shellQuote(trailingMarker)} > ${shellQuote(effectPath)}
 `,
             );
             chmodSync(scriptPath, 0o700);
@@ -7446,7 +7446,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     const startCallId = "shell_detached_daemon_start";
     const probeCallId = "shell_detached_daemon_probe";
     const startCommand = [
-      `sleep 30 >/dev/null 2>&1 & printf '%s' "$!" > ${JSON.stringify(jobPidPath)}`,
+      `sleep 30 >/dev/null 2>&1 & printf '%s' "$!" > ${shellQuote(jobPidPath)}`,
       "python3 -c 'import os,sys,time",
       "ready_r,ready_w=os.pipe()",
       "if os.fork() == 0:",
@@ -7455,13 +7455,13 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       " if os.fork() > 0: os._exit(0)",
       " null=os.open(\"/dev/null\",os.O_RDWR)",
       " os.dup2(null,0); os.dup2(null,1); os.dup2(null,2)",
-      ` with open(${JSON.stringify(daemonPidPath)},\"w\") as f: f.write(str(os.getpid()))`,
+      ' with open(sys.argv[1],\"w\") as f: f.write(str(os.getpid()))',
       " os.write(ready_w,b\"R\"); os.close(ready_w)",
       " time.sleep(30)",
       " os._exit(0)",
       "os.close(ready_w)",
       "if os.read(ready_r,1) != b\"R\": sys.exit(1)",
-      "print(\"DAEMON-STARTED\")'",
+      `print(\"DAEMON-STARTED\")' ${shellQuote(daemonPidPath)}`,
     ].join("\n");
     let step = 0;
     let daemonPid: number | null = null;
@@ -7603,8 +7603,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           }
           const command = [
             advice
-              .replace("<cmd>", `python3 ${JSON.stringify(serverPath)} ${port} ${JSON.stringify(pidPath)}`)
-              .replace(">log", `>${JSON.stringify(logPath)}`),
+              .replace("<cmd>", `python3 ${shellQuote(serverPath)} ${port} ${shellQuote(pidPath)}`)
+              .replace(">log", `>${shellQuote(logPath)}`),
             `until python3 -c 'import socket; socket.create_connection(("127.0.0.1", ${port}), 1).close()' 2>/dev/null; do sleep 0.1; done`,
             "printf SERVICE-READY",
           ].join("\n");
@@ -8512,9 +8512,9 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
             return fakeShellRun(
               firstCallId,
               [
-                `printf '%s\\n' "$PPID" > ${JSON.stringify(firstHelperPidPath)}`,
-                `mv -f ${JSON.stringify(replacementBin)} ${JSON.stringify(liveBin)}`,
-                `readlink ${JSON.stringify(`/proc/${fxPid}/exe`)} > ${JSON.stringify(parentExePath)}`,
+                `printf '%s\\n' "$PPID" > ${shellQuote(firstHelperPidPath)}`,
+                `mv -f ${shellQuote(replacementBin)} ${shellQuote(liveBin)}`,
+                `readlink ${shellQuote(`/proc/${fxPid}/exe`)} > ${shellQuote(parentExePath)}`,
                 "printf 'first-terminal-exec-ok\\n'",
               ].join("; "),
               { timeout_ms: 600_000 },
@@ -8523,7 +8523,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
             return fakeShellRun(
               secondCallId,
               [
-                `printf '%s\\n' "$PPID" > ${JSON.stringify(secondHelperPidPath)}`,
+                `printf '%s\\n' "$PPID" > ${shellQuote(secondHelperPidPath)}`,
                 "printf 'second-terminal-exec-ok\\n'",
               ].join("; "),
               { timeout_ms: 600_000 },
@@ -8617,7 +8617,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     const pidPath = join(root.workspace, "active-command.pid");
     const command = [
       'trap "" TERM',
-      `printf "%s %s" "$$" "$PPID" > ${JSON.stringify(pidPath)}`,
+      `printf "%s %s" "$$" "$PPID" > ${shellQuote(pidPath)}`,
       "while :; do sleep 1; done",
     ].join("; ");
     const gateway = startGateway(() =>
@@ -8700,7 +8700,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     const command = [
       "printf 'run\\n' >> cancelled-executions.txt",
       "printf 'CANCELLED-REPLAY-NEEDLE\\n'",
-      `printf ready > ${JSON.stringify(readyPath)}`,
+      `printf ready > ${shellQuote(readyPath)}`,
       "trap 'exit 0' TERM",
       "while :; do sleep 1; done",
     ].join("; ");
@@ -9554,7 +9554,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
 
         const compactionStderrPath = join(root.root, "compaction-stderr.log");
         tui = await TmuxSession.create({
-          cmd: `${FX_BIN} --resume ${sessionId}`,
+          cmd: `${shellQuote(FX_BIN)} --resume ${sessionId}`,
           cwd: root.workspace,
           env: fixtureEnv(root, gateway, tracePath),
           stderrPath: compactionStderrPath,
@@ -9681,7 +9681,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
 
         const resumedStderrPath = join(root.root, "resumed-stderr.log");
         tui = await TmuxSession.create({
-          cmd: `${FX_BIN} --resume ${sessionId}`,
+          cmd: `${shellQuote(FX_BIN)} --resume ${sessionId}`,
           cwd: root.workspace,
           env: fixtureEnv(root, gateway, tracePath),
           stderrPath: resumedStderrPath,
@@ -9861,7 +9861,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           await tui.waitForPane(() => paneExitMatches(tui!.paneStatus(), 0), 15000);
           expect(readFileSync(stderrPath, "utf8")).toBe("");
           await tui.kill();
-          tui = await TmuxSession.create({ cmd: `${FX_BIN} --resume ${sessionId}`, cwd: root.workspace, env, stderrPath, remainOnExit: true });
+          tui = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume ${sessionId}`, cwd: root.workspace, env, stderrPath, remainOnExit: true });
           await tui.waitForPane((text) => hasEmptyComposer(text) && text.includes("WAITER_REPORT_NOTED"), 15000);
           expect(restartReport).toMatch(/\\"outcome\\":\\"cancelled\\"/);
           await tui.sendText("Continue without repeating cancelled work.");
@@ -10814,7 +10814,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       if (responseIndex++ === 0) {
         return fakeShellRun(
           "prompt_too_long_tool_1",
-          `printf 'once\\n' >> '${sideEffectPath}'`,
+          `printf 'once\\n' >> ${shellQuote(sideEffectPath)}`,
           { timeout_ms: 600_000 },
         );
       }
@@ -11471,7 +11471,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     let session: TmuxSession | null = null;
     try {
       session = await TmuxSession.create({
-        cmd: FX_BIN, cwd: root.workspace, isolated: true, remainOnExit: true, width: 120, height: 38, stderrPath: stderr,
+        cmd: shellQuote(FX_BIN), cwd: root.workspace, isolated: true, remainOnExit: true, width: 120, height: 38, stderrPath: stderr,
         env: { ...fixtureEnv(root, gateway, trace), FX_PERMISSION_MODE: "auto", FX_DISABLE_KEYCHAIN: "1", FX_SOUND: "0", FX_AUTO_UPGRADE: "0",
           FX_TRACE_SCOPES: "agent,tool,permission,subagent" },
       });
@@ -11570,7 +11570,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     let session: TmuxSession | null = null;
     try {
       session = await TmuxSession.create({
-        cmd: FX_BIN, cwd: root.workspace, isolated: true, remainOnExit: true, width: 120, height: 38, stderrPath: stderr,
+        cmd: shellQuote(FX_BIN), cwd: root.workspace, isolated: true, remainOnExit: true, width: 120, height: 38, stderrPath: stderr,
         env: { ...fixtureEnv(root, gateway, trace), FX_PERMISSION_MODE: "yolo", FX_DISABLE_KEYCHAIN: "1", FX_SOUND: "0", FX_AUTO_UPGRADE: "0",
           FX_TRACE_SCOPES: "agent,tool,permission,subagent" },
       });
@@ -12374,7 +12374,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     const root = createFixtureRoot("subagent-wait-running-shell");
     const releasePath = join(root.root, "release");
     const effectPath = join(root.root, "effect.log");
-    const command = `while [ ! -e '${releasePath}' ]; do sleep 0.05; done; printf 'RAN\\n' >> '${effectPath}'; printf 'WAIT_SHELL_DONE\\n'`;
+    const command = `while [ ! -e ${shellQuote(releasePath)} ]; do sleep 0.05; done; printf 'RAN\\n' >> ${shellQuote(effectPath)}; printf 'WAIT_SHELL_DONE\\n'`;
     let sessionId = "";
     let waitResult: Record<string, unknown> = {};
     let interactResult: ShellResult | null = null;
@@ -12933,10 +12933,10 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
             "sleep 30 & descendant=$!",
             // The pids are written in full before the marker the test waits
             // for, so the test never reads a missing or empty pid file.
-            `printf '%s %s %s' "$$" "$PPID" "$descendant" > ${JSON.stringify(pidsPath)}`,
-            `printf STARTED > ${JSON.stringify(startedPath)}`,
+            `printf '%s %s %s' "$$" "$PPID" "$descendant" > ${shellQuote(pidsPath)}`,
+            `printf STARTED > ${shellQuote(startedPath)}`,
             "sleep 3",
-            `printf FINISHED > ${JSON.stringify(finishedPath)}`,
+            `printf FINISHED > ${shellQuote(finishedPath)}`,
             "kill \"$descendant\" 2>/dev/null || true",
             "wait \"$descendant\" 2>/dev/null || true",
           ].join("; "),
@@ -13265,7 +13265,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       type: "tool-call",
       toolCallId: "cut_call",
       toolName: "shell",
-      input: { request: { action: "run", command: `printf ran > ${CUT_CALL_SENTINEL}` } },
+      input: { request: { action: "run", command: `printf ran > ${shellQuote(CUT_CALL_SENTINEL)}` } },
     },
     {
       type: "finish",
@@ -13990,7 +13990,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     let tui: TmuxSession | undefined;
     try {
       tui = await TmuxSession.create({
-        cmd: JSON.stringify(FX_BIN), cwd: root.workspace, isolated: true, remainOnExit: true, stderrPath,
+        cmd: shellQuote(FX_BIN), cwd: root.workspace, isolated: true, remainOnExit: true, stderrPath,
         env: {
           PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: root.home,
           AI_GATEWAY_API_KEY: "fake-empty-report-key", FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1",
@@ -14076,7 +14076,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     gateway: { baseUrl: string; chatUrl: string },
     paths: ReturnType<typeof handoffPaths>,
   ) => TmuxSession.create({
-    cmd: JSON.stringify(FX_BIN), cwd: root.workspace, isolated: true, remainOnExit: true, stderrPath: paths.stderr,
+    cmd: shellQuote(FX_BIN), cwd: root.workspace, isolated: true, remainOnExit: true, stderrPath: paths.stderr,
     env: {
       PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: root.home,
       AI_GATEWAY_API_KEY: "fake-empty-handoff-key", FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1",

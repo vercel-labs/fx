@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { FX_BIN } from "../evals/eval-helpers";
+import { FX_BIN, shellQuote } from "../evals/eval-helpers";
 import { readTapeFrames, stdoutFrames, type TapeFrame } from "./render-lab/tape";
 import { rootSessionIds, waitForRootTurnCommitted } from "./saved-sessions";
 import {
@@ -78,7 +78,7 @@ function launchFx(
   options: LaunchOptions = {},
 ): Promise<TmuxSession> {
   return TmuxSession.create({
-    cmd: JSON.stringify(options.cmd ?? FX_BIN),
+    cmd: shellQuote(options.cmd ?? FX_BIN),
     cwd: fixture.workspace,
     isolated: true,
     stderrPath: fixture.stderr,

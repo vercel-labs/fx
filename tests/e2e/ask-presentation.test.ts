@@ -347,7 +347,7 @@ describe("fx ask presentation", () => {
           action: "run",
           profile: "clean",
           yield_time_ms: 30_000,
-          command: `printf nested > ${JSON.stringify(nestedExecMarker)}`,
+          command: `printf nested > ${shellQuote(nestedExecMarker)}`,
         },
       }),
       fakeGatewayToolCall("shell-neighbor-run", "shell", {
@@ -915,7 +915,7 @@ describe("fx ask presentation", () => {
 
       const session = await TmuxSession.create({
         isolated: true,
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
         width: 82,
@@ -1970,7 +1970,7 @@ describe("fx ask presentation", () => {
       writeFileSync(join(root.workspace, "approval-fixture.txt"), "approval fixture contents\n");
       const marker = join(root.workspace, "approved-marker.txt");
       const gateway = startFakeGateway([
-        fakeShellRun("approve_shell", `touch ${JSON.stringify(marker)}`, { timeout_ms: 600_000 }),
+        fakeShellRun("approve_shell", `touch ${shellQuote(marker)}`, { timeout_ms: 600_000 }),
         fakeGatewayToolCall("after_approval", "read_file", { path: "approval-fixture.txt" }),
         fakeGatewayFinalText("Approval flow complete.\n"),
       ]);

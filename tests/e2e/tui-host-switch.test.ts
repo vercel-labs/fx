@@ -4,7 +4,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFile
 import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
+import { shellQuote, cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
 import { startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import {
   FAKE_GATEWAY_MODEL,
@@ -535,7 +535,7 @@ async function withFx(
   switchTrace = env.FX_TRACE_LOG ?? join(home, "fx-trace.log");
   const launch = async (args = "") => {
     const session = await TmuxSession.create({
-      cmd: args ? `${JSON.stringify(FX_BIN)} ${args}` : FX_BIN,
+      cmd: args ? `${shellQuote(FX_BIN)} ${args}` : shellQuote(FX_BIN),
       cwd: workspace,
       stderrPath,
       env: {
@@ -4189,7 +4189,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
             slowCallServed = true;
             // The loop stops after 1200 checks, so a failed test cannot leave the call running.
             return toolCall("follow_slow", "shell", {
-              request: { action: "run", command: `i=0; while [ ! -e '${gateFile}' ] && [ "$i" -lt 1200 ]; do sleep 0.1; i=$((i + 1)); done; echo SLOW-DONE`, yield_time_ms: 150_000 },
+              request: { action: "run", command: `i=0; while [ ! -e ${shellQuote(gateFile)} ] && [ "$i" -lt 1200 ]; do sleep 0.1; i=$((i + 1)); done; echo SLOW-DONE`, yield_time_ms: 150_000 },
             });
           }
           return text("row_done", rowReply);
@@ -5063,7 +5063,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
               { type: "tool-call", toolCallId: "ended_broken", toolName: "subagent", input: { request: { action: "message", agent: "broken", message: "ENDED_BROKEN run the bench" } } },
               { type: "tool-call", toolCallId: "ended_cut", toolName: "subagent", input: { request: { action: "message", agent: "cut", message: "ENDED_CUT work slowly" } } },
               { type: "tool-call", toolCallId: "ended_fine", toolName: "subagent", input: { request: { action: "message", agent: "fine", message: "ENDED_FINE say hello" } } },
-              { type: "tool-call", toolCallId: "ended_hold", toolName: "shell", input: { request: { action: "run", command: `cat ${fifoPath}` } } },
+              { type: "tool-call", toolCallId: "ended_hold", toolName: "shell", input: { request: { action: "run", command: `cat ${shellQuote(fifoPath)}` } } },
               { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
             ]);
           }
@@ -5615,7 +5615,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         if (!body.includes('"main_solo"')) {
           // A step's tools run in order: the message, then a command that
           // runs until the test opens its gate, which the report waits for.
-          const command = `touch ${started}; i=0; while [ ! -f ${gate} ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done; echo MAIN_WAITED`;
+          const command = `touch ${shellQuote(started)}; i=0; while [ ! -f ${shellQuote(gate)} ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done; echo MAIN_WAITED`;
           return fakeGatewaySse([
             { type: "tool-call", toolCallId: "main_solo", toolName: "subagent", input: { request: { action: "message", agent: "solo", message: "SOLO_TASK answer at once" } } },
             { type: "tool-call", toolCallId: "main_wait", toolName: "shell", input: { action: "run", command } },

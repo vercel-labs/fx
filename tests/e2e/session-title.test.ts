@@ -3,7 +3,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { traceReportNames, waitForNewTraceReport, type TraceReport } from "./trace-report";
-import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { shellQuote, FX_BIN, runFx } from "../evals/eval-helpers";
 import { logLines, rootSessionIds, storeRoot } from "./saved-sessions";
 import {
   bearer,
@@ -392,7 +392,7 @@ test.skipIf(SKIP_TMUX)("tui trace report shows an installed session title", asyn
   let tui: TmuxSession | undefined;
   try {
     tui = await TmuxSession.create({
-      cmd: JSON.stringify(FX_BIN),
+      cmd: shellQuote(FX_BIN),
       cwd: root.workspace,
       isolated: true,
       remainOnExit: true,
@@ -423,7 +423,7 @@ test.skipIf(SKIP_TMUX)("tui trace report explains why no session title was gener
   let tui: TmuxSession | undefined;
   try {
     tui = await TmuxSession.create({
-      cmd: JSON.stringify(FX_BIN),
+      cmd: shellQuote(FX_BIN),
       cwd: root.workspace,
       isolated: true,
       remainOnExit: true,
@@ -456,7 +456,7 @@ test.skipIf(SKIP_TMUX)("tui shows the generated session title", async () => {
   let tui: TmuxSession | undefined;
   try {
     tui = await TmuxSession.create({
-      cmd: JSON.stringify(FX_BIN),
+      cmd: shellQuote(FX_BIN),
       cwd: root.workspace,
       isolated: true,
       remainOnExit: true,
@@ -486,7 +486,7 @@ test.skipIf(SKIP_TMUX)("tui generates a title in the fresh session an upgrade re
   let tui: TmuxSession | undefined;
   try {
     tui = await TmuxSession.create({
-      cmd: JSON.stringify(installedFx),
+      cmd: shellQuote(installedFx),
       cwd: root.workspace,
       isolated: true,
       remainOnExit: true,
@@ -675,7 +675,7 @@ test.skipIf(SKIP_TMUX)("tui sends the title with the login another fx refreshed 
   let tui: TmuxSession | undefined;
   try {
     tui = await TmuxSession.create({
-      cmd: JSON.stringify(FX_BIN),
+      cmd: shellQuote(FX_BIN),
       cwd: root.workspace,
       isolated: true,
       remainOnExit: true,
@@ -709,7 +709,7 @@ test.skipIf(SKIP_TMUX)("tui gets a title when the login is due for refresh at th
   let tui: TmuxSession | undefined;
   try {
     tui = await TmuxSession.create({
-      cmd: JSON.stringify(FX_BIN),
+      cmd: shellQuote(FX_BIN),
       cwd: root.workspace,
       isolated: true,
       remainOnExit: true,
@@ -779,7 +779,7 @@ test.skipIf(SKIP_TMUX)("tui titles a session once, from its first prompt, when t
   let tui: TmuxSession | undefined;
   try {
     tui = await TmuxSession.create({
-      cmd: JSON.stringify(FX_BIN),
+      cmd: shellQuote(FX_BIN),
       cwd: root.workspace,
       isolated: true,
       remainOnExit: true,
@@ -815,7 +815,7 @@ test.skipIf(SKIP_TMUX)("tui titles the next session after /new when the first se
   let tui: TmuxSession | undefined;
   try {
     tui = await TmuxSession.create({
-      cmd: JSON.stringify(FX_BIN),
+      cmd: shellQuote(FX_BIN),
       cwd: root.workspace,
       isolated: true,
       remainOnExit: true,

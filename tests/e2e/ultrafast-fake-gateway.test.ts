@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { shellQuote, FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { LineQueue } from "./line-queue";
 import {
   fakeGatewayFinalText,
@@ -1004,7 +1004,7 @@ describe("ultrafast fake Gateway", () => {
           let session: TmuxSession | null = null;
           try {
             session = await TmuxSession.create({
-              cmd: `"${FX_BIN}" ${scenario.flag}`,
+              cmd: `${shellQuote(FX_BIN)} ${scenario.flag}`,
               cwd: root.workspace,
               isolated: true,
               stderrPath,

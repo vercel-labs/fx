@@ -82,8 +82,8 @@ async function startFx(
   }
   const active = await TmuxSession.create({
     cmd: withGateway
-      ? FX_BIN
-      : `env -u AI_GATEWAY_API_KEY -u VERCEL_OIDC_TOKEN FX_DISABLE_KEYCHAIN=1 FX_TEST_SKIP_ONBOARDING=1 ${FX_BIN}`,
+      ? shellQuote(FX_BIN)
+      : `env -u AI_GATEWAY_API_KEY -u VERCEL_OIDC_TOKEN FX_DISABLE_KEYCHAIN=1 FX_TEST_SKIP_ONBOARDING=1 ${shellQuote(FX_BIN)}`,
     env: {
       HOME: testHome,
       ...(gateway
@@ -1227,7 +1227,7 @@ tmuxTest(
     );
     gateway = localGateway;
     const active = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       cwd: workspace,
       env: {
         HOME: testHome,
@@ -1393,7 +1393,7 @@ tmuxTest(
     );
     gateway = localGateway;
     const active = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       env: {
         HOME: testHome,
         AI_GATEWAY_API_KEY: "fake-repeated-image-key",
@@ -1504,7 +1504,7 @@ tmuxTest(
     );
     gateway = localGateway;
     const active = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       env: {
         HOME: testHome,
         AI_GATEWAY_API_KEY: "fake-image-id-key",
@@ -1596,7 +1596,7 @@ tmuxTest(
     );
     gateway = localGateway;
     const active = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       env: {
         HOME: testHome,
         AI_GATEWAY_API_KEY: "fake-image-yank-key",
@@ -1666,7 +1666,7 @@ tmuxTest(
     );
     gateway = localGateway;
     const active = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       env: {
         HOME: testHome,
         AI_GATEWAY_API_KEY: "fake-pending-image-key",
@@ -1784,7 +1784,7 @@ tmuxTest(
     ]);
     gateway = localGateway;
     const active = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       env: {
         HOME: testHome,
         AI_GATEWAY_API_KEY: "fake-current-rail-key",

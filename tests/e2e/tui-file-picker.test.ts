@@ -18,7 +18,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, HAS_API_KEY, runFx } from "../evals/eval-helpers";
+import { shellQuote, FX_BIN, HAS_API_KEY, runFx } from "../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -221,7 +221,7 @@ async function startMockFx(
 ): Promise<TmuxSession> {
   gateway = startFakeGateway(responses);
   session = await TmuxSession.create({
-    cmd: FX_BIN,
+    cmd: shellQuote(FX_BIN),
     cwd: current.workspace,
     env: mockFxEnvironment(current, gateway, extraEnv),
     width: 112,
@@ -496,7 +496,7 @@ describe("@ file picker", () => {
       for (const name of names) writeFileSync(join(current.workspace, name), "x");
       gateway = startFakeGateway([]);
       session = await TmuxSession.create({
-        cmd: FX_BIN, cwd: current.workspace, env: mockFxEnvironment(current, gateway),
+        cmd: shellQuote(FX_BIN), cwd: current.workspace, env: mockFxEnvironment(current, gateway),
         isolated: true, width: 112, height: 40, stderrPath: current.stderrPath,
       });
       const active = session;
@@ -1833,7 +1833,7 @@ describe("@ file picker", () => {
       writeFileSync(join(current.workspace, "second", "beta.txt"), "second");
       gateway = startFakeGateway([]);
       session = await TmuxSession.create({
-        cmd: FX_BIN, cwd: current.workspace, env: mockFxEnvironment(current, gateway),
+        cmd: shellQuote(FX_BIN), cwd: current.workspace, env: mockFxEnvironment(current, gateway),
         isolated: true, width: 112, height: 32, stderrPath: current.stderrPath,
       });
       const active = session;
@@ -1889,7 +1889,7 @@ describe("@ file picker", () => {
       git(current.workspace, "add", "b.txt", "c.txt");
       gateway = startFakeGateway([fakeGatewayFinalText("PRESENTED_PICKER_OK")]);
       session = await TmuxSession.create({
-        cmd: FX_BIN, cwd: current.workspace, env: mockFxEnvironment(current, gateway),
+        cmd: shellQuote(FX_BIN), cwd: current.workspace, env: mockFxEnvironment(current, gateway),
         isolated: true, width: 112, height: 32, stderrPath: current.stderrPath,
       });
       const active = session;
@@ -1981,7 +1981,7 @@ describe("@ file picker", () => {
       writeFileSync(join(current.home, "other", "ktop.txt"), "not an immediate child");
       gateway = startFakeGateway([fakeGatewayFinalText("FUZZY_HOME_OK")]);
       session = await TmuxSession.create({
-        cmd: FX_BIN, cwd: current.workspace, env: mockFxEnvironment(current, gateway),
+        cmd: shellQuote(FX_BIN), cwd: current.workspace, env: mockFxEnvironment(current, gateway),
         isolated: true, width: 112, height: 32, stderrPath: current.stderrPath,
       });
       const active = session;
@@ -2028,7 +2028,7 @@ describe("@ file picker", () => {
       git(current.workspace, "add", "local-target.txt", ".gitignore");
       gateway = startFakeGateway([fakeGatewayFinalText("SHORTCUT_FLOW_OK")]);
       session = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: current.workspace,
         env: mockFxEnvironment(current, gateway),
         isolated: true,
@@ -2351,7 +2351,7 @@ describe("@ file picker", () => {
         writeFileSync(current.stderrPath, "");
         const activeGateway = gateway!;
         session = await TmuxSession.create({
-          cmd: `${FX_BIN} --resume last`,
+          cmd: `${shellQuote(FX_BIN)} --resume last`,
           cwd: current.workspace,
           env: mockFxEnvironment(current, activeGateway, {
             FX_RECORD: join(current.root, `resume-${cycle}.fxtape`),
@@ -2407,7 +2407,7 @@ describe("@ file picker", () => {
       );
 
       session = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: current.workspace,
         env: {
           HOME: current.home,
@@ -2504,7 +2504,7 @@ function savedSnapshot(current: Fixture): string | null {
 async function launchFileIndex(current: Fixture): Promise<TmuxSession> {
   gateway = startFakeGateway([]);
   session = await TmuxSession.create({
-    cmd: FX_BIN,
+    cmd: shellQuote(FX_BIN),
     cwd: current.workspace,
     env: mockFxEnvironment(current, gateway, { FX_HOME: join(current.home, ".fx") }),
     width: 112,

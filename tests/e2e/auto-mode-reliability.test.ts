@@ -493,7 +493,7 @@ describe("lean auto mode reliability", () => {
           (body) => {
             expect(body).toContain("review_caution");
             return commandCall(
-              `printf "$(touch ${substitutionMarker})"`,
+              `printf "$(touch ${shellQuote(substitutionMarker)})"`,
               "substitution_bypass",
             );
           },
@@ -2613,7 +2613,7 @@ describe("lean auto mode reliability", () => {
       );
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway),
         stderrPath,
@@ -2664,7 +2664,7 @@ describe("lean auto mode reliability", () => {
       const stderrPath = join(root.root, "saved-allow-stderr.log");
       writeFileSync(stderrPath, "");
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway),
         stderrPath,
@@ -2777,7 +2777,7 @@ describe("lean auto mode reliability", () => {
       const stderrPath = join(root.root, "saved-deny-stderr.log");
       writeFileSync(stderrPath, "");
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway),
         stderrPath,
@@ -2850,7 +2850,7 @@ describe("lean auto mode reliability", () => {
         ],
       );
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: { ...gatewayEnv(root, gateway), PATH: failingClipboardPath(root), TMPDIR: root.root },
         stderrPath,
@@ -2939,7 +2939,7 @@ describe("lean auto mode reliability", () => {
         [reviewerDown, reviewerDown],
       );
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: { ...gatewayEnv(root, gateway), PATH: failingClipboardPath(root), TMPDIR: root.root },
         stderrPath,
@@ -3001,7 +3001,7 @@ describe("lean auto mode reliability", () => {
         [reviewerBusy, fakeGatewayPermissionDecision("clear", "retried_clear")],
       );
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: { ...gatewayEnv(root, gateway), PATH: failingClipboardPath(root), TMPDIR: root.root },
         stderrPath,

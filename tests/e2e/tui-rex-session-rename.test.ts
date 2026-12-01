@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
+import { shellQuote, cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
 import { waitForRootTurnCommitted } from "./saved-sessions";
 import {
   FAKE_GATEWAY_MODEL,
@@ -95,7 +95,7 @@ function createFixture(options: FixtureOptions = {}): Fixture {
 
 function launchFx(fixture: Fixture, gateway: Gateway, args = ""): Promise<TmuxSession> {
   return TmuxSession.create({
-    cmd: `${JSON.stringify(FX_BIN)}${args}`,
+    cmd: `${shellQuote(FX_BIN)}${args}`,
     cwd: fixture.workspace,
     isolated: true,
     stderrPath: fixture.stderr,

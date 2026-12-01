@@ -9,6 +9,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { shellQuote } from "../evals/eval-helpers";
 import { contentText } from "./conditional-guidance-oracle";
 import { startManyMcpHttpServers } from "./fixtures/mcp-many";
 import { fakeGatewayFinalText, fakeGatewayToolCall, startDynamicFakeGateway } from "./tmux-helpers";
@@ -87,7 +88,7 @@ const hidesTool = (tool: string) => (text: string) => text.includes(tool) && !te
 
 function steps(bin: string): Step[] {
   const sh = (command: string) => shellStep("", command).args;
-  const mcp = (rest: string) => `"${bin}" mcp call ${rest}`;
+  const mcp = (rest: string) => `${shellQuote(bin)} mcp call ${rest}`;
   const out: Step[] = [];
   const add = (path: PathName, tool: string, name: string, args: Record<string, unknown>, shown: (text: string) => boolean) =>
     out.push({ id: `p_${path}_${tool}`, name, args, path, tool, shown });

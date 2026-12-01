@@ -7989,7 +7989,7 @@ describe("cli: completion", () => {
       writeFileSync(harness, [
         // The way help says to load it. bash 3.2 loads nothing through
         // source <(...), so eval is the line that works everywhere.
-        `eval "$(cat '${script}')"`,
+        `eval "$(cat ${shellQuote(script)})"`,
         'comp() { COMP_WORDS=("$@"); COMP_CWORD=$(( ${#COMP_WORDS[@]} - 1 )); COMPREPLY=(); _fx; echo "${COMPREPLY[*]}"; }',
         ...cases.map(([words]) => `comp ${quoted(words)}`),
         "",
@@ -8010,7 +8010,7 @@ describe("cli: completion", () => {
       // compsys filters by the typed prefix itself, so the stubs do too.
       writeFileSync(harness, [
         "compdef() { :; }",
-        `source '${script}'`,
+        `source ${shellQuote(script)}`,
         '_fx_test_print() { local prefix=${words[CURRENT]}; local -a out; out=(${(M)@:#${prefix}*}); print -r -- "${out[*]}"; }',
         '_describe() { local -a items; items=("${(@P)4}"); _fx_test_print "${(@)items%%:*}"; }',
         'compadd() { if [[ $1 == -a ]]; then _fx_test_print "${(@P)2}"; else _fx_test_print "$@"; fi; }',
@@ -8036,7 +8036,7 @@ describe("cli: completion", () => {
         // As in the bash and zsh harnesses, file completion offers nothing,
         // so only the words fx itself offers are compared.
         const stubFiles = "function __fish_complete_path; end";
-        const run = spawnSync("fish", ["--no-config", "-c", `source '${script}'; ${stubFiles}; complete -C '${line}'`], {
+        const run = spawnSync("fish", ["--no-config", "-c", `source ${shellQuote(script)}; ${stubFiles}; complete -C ${shellQuote(line)}`], {
           cwd: home,
           encoding: "utf8",
         });
