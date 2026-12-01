@@ -10,7 +10,6 @@ const testing_allocator = @import("../shared/testing_allocator.zig");
 const mcp_contract = @import("mcp_contract.zig");
 const http_config = @import("http_config.zig");
 const text_utils = @import("../shared/text_utils.zig");
-const json_depth = @import("../shared/json_depth.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 
 const Allocator = std.mem.Allocator;
@@ -438,7 +437,6 @@ noinline fn failProfileParseDynamic(err: anyerror) anyerror!ProfileParseResult {
 /// a misspelled or ignored key, as the runtime reads it (`parseProfileServers`); `diagnostic` holds the warning either
 /// way. Without it, the first entry fx can't read fails the file.
 pub fn parseProfileDocument(alloc: Allocator, json_text: []const u8, skipped: ?*std.ArrayList(WorkspaceDiagnostic)) !ProfileParseResult {
-    if (json_depth.exceeds(json_text)) return failProfileParse(error.McpConfigInvalidJson);
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, json_text, .{}) catch |err| switch (err) {
         error.OutOfMemory => return failProfileParse(error.OutOfMemory),
         else => return failProfileParse(error.McpConfigInvalidJson),
@@ -690,7 +688,6 @@ pub fn misspelledKey(alloc: Allocator, text: []const u8) Allocator.Error!?Misspe
 /// limit and the cut are `misspelledKey`'s. `fx mcp remove` uses it to say where a
 /// name it can't find is, and it writes nothing.
 pub fn misspelledKeyHolding(alloc: Allocator, text: []const u8, name: ?[]const u8) Allocator.Error!?MisspelledKey {
-    if (json_depth.exceeds(text)) return null;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, text, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
@@ -784,10 +781,6 @@ fn parseWorkspaceJsonInternal(
     var result: WorkspaceParseResult = .{};
     errdefer result.deinit(alloc);
 
-    if (json_depth.exceeds(json_text)) {
-        try result.diagnostics.append(alloc, .{ .cause = .invalid_json });
-        return result;
-    }
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, json_text, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
@@ -2703,30 +2696,4 @@ test "parseProfileServerMap with mod policy and renderWorkspaceDiagnostic name t
     const rendered = try renderWorkspaceDiagnostic(alloc, diag);
     defer alloc.free(rendered);
     try std.testing.expect(std.mem.startsWith(u8, rendered, "~/.fx/mods/alpha/mod.json server 'web' was skipped:"));
-}
-
-test "an MCP config past the depth limit is refused before it parses, and one at the limit reaches the parse" {
-    const limit = json_depth.max_depth;
-    const past = text_utils.repeat("[", limit + 1) ++ text_utils.repeat("]", limit + 1);
-    const at = text_utils.repeat("[", limit) ++ text_utils.repeat("]", limit);
-
-    var profile_failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    try std.testing.expectError(error.McpConfigInvalidJson, parseProfileDocument(profile_failing.allocator(), past, null));
-    var profile_reached = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    try std.testing.expectError(error.OutOfMemory, parseProfileDocument(profile_reached.allocator(), at, null));
-
-    var key_failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    try std.testing.expect((try misspelledKey(key_failing.allocator(), past)) == null);
-    var key_reached = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    try std.testing.expectError(error.OutOfMemory, misspelledKey(key_reached.allocator(), at));
-
-    // The one allocation a refusal makes is its diagnostic, so a parse, which needs more, fails at index 1.
-    var workspace_failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
-    var refused = try parseWorkspaceJson(workspace_failing.allocator(), past, .workspace, .{});
-    defer refused.deinit(workspace_failing.allocator());
-    try std.testing.expectEqual(@as(usize, 1), refused.diagnostics.items.len);
-    try std.testing.expectEqual(WorkspaceDiagnosticCause.invalid_json, refused.diagnostics.items[0].cause);
-    var workspace_reached = try parseWorkspaceJson(std.testing.allocator, at, .workspace, .{});
-    defer workspace_reached.deinit(std.testing.allocator);
-    try std.testing.expectEqual(WorkspaceDiagnosticCause.root_must_be_object, workspace_reached.diagnostics.items[0].cause);
 }
