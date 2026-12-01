@@ -1471,7 +1471,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                 // The query text leaves the composer first, so the choice can
                 // give the person's draft back in its place.
                 app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                try session_commands.Commands(App).selectModelFromPicker(app, agent, model, agent.effort, pickerFastMode(app, agent, model), false);
+                try session_commands.Commands(App).selectModelFromPicker(app, agent, model, pickerTarget(app, agent).effort, pickerFastMode(app, agent, model), false);
                 app.shell.render_requests.request(.footer);
                 return;
             }
@@ -1503,12 +1503,18 @@ pub fn CompletionRuntime(comptime App: type) type {
             return capabilities;
         }
 
+        /// The agent a picker pick applies to: the one a wait card or worker
+        /// bridge opened the picker for (`openModelPickerForAgent`), else `agent`.
+        fn pickerTarget(app: *App, agent: *AppAgent) *AppAgent {
+            return session_commands.Commands(App).modelChoiceTarget(app) orelse agent;
+        }
+
         /// The Fast mode a pick without a speed stage keeps: the target agent's
         /// own setting, but normal speed for a Token Pass model of a team with
         /// Token Pass.
         fn pickerFastMode(app: *App, agent: *AppAgent, model: []const u8) bool {
             if (token_pass_team.paysFor(model)) return false;
-            return session_commands.Commands(App).fastModeOf(app, agent);
+            return session_commands.Commands(App).fastModeOf(app, pickerTarget(app, agent));
         }
 
         pub fn beginExactModelSelection(app: *App, agent: *AppAgent, model: []const u8) !void {
@@ -1532,8 +1538,9 @@ pub fn CompletionRuntime(comptime App: type) type {
                     const capabilities = model_capabilities.resolveForApp(App, app, model);
                     if (capabilities.reasoning_efforts.len > 0) {
                         const effort_index = model_capabilities.reasoningEffortIndex(capabilities, model_capabilities.reasoningEffortAtIndex(capabilities, app.input_runtime.picker.model_picker_effort_index));
+                        const target = pickerTarget(app, agent);
                         try setModelComposerText(app, "/model {s} ", .{model});
-                        try app.input_runtime.picker.beginModelPickerFlow(app.alloc, model, effort_index, session_commands.Commands(App).fastModeOf(app, agent), agent.worker.agent_turn_settings.ultrafast_mode, .effort);
+                        try app.input_runtime.picker.beginModelPickerFlow(app.alloc, model, effort_index, session_commands.Commands(App).fastModeOf(app, target), target.worker.agent_turn_settings.ultrafast_mode, .effort);
                     } else {
                         try restoreModelPickerModelStage(app, model);
                     }
@@ -1900,9 +1907,25 @@ const InlineCompletionTestApp = struct {
     }
 };
 
+const ModelPickerTestAgent = struct {
+    effort: types.ReasoningEffort = .auto,
+    fast_mode: bool = false,
+    worker: struct {
+        agent_turn_settings: struct {
+            ultrafast_mode: bool = false,
+        } = .{},
+    } = .{},
+};
+
+/// `main_agent` is the screen's agent and `hidden_agent` a subagent the picker
+/// may change through `model_choice_target`. Each keeps its own fast mode, as
+/// the app does: `fastModeOf` reads the agent's own flag.
 const ModelPickerCompletionTestApp = struct {
     alloc: std.mem.Allocator,
     input_runtime: core_input_runtime.Runtime = .{},
+    main_agent: ModelPickerTestAgent = .{},
+    hidden_agent: ModelPickerTestAgent = .{},
+    model_choice_target: ?*ModelPickerTestAgent = null,
 
     fn deinit(self: *ModelPickerCompletionTestApp) void {
         self.input_runtime.deinit(self.alloc);
@@ -1915,6 +1938,16 @@ const ModelPickerCompletionTestApp = struct {
                 types.ReasoningEffort.literal("high"),
             }),
         };
+    }
+
+    pub fn fastModeOf(_: *const ModelPickerCompletionTestApp, agent: *const ModelPickerTestAgent) bool {
+        return agent.fast_mode;
+    }
+
+    /// No model list: the step back under test reads completions only for a
+    /// model without levels, and its test model has levels.
+    pub fn modelCompletions(_: *const ModelPickerCompletionTestApp, _: []const u8, _: *[32][]const u8) usize {
+        return 0;
     }
 };
 
@@ -1939,6 +1972,78 @@ test "model picker effort completion labels survive capability resolution" {
     try std.testing.expectEqualStrings("default", values[0].displayLabel());
     try std.testing.expectEqualStrings("future-tier", values[1].displayLabel());
     try std.testing.expectEqualStrings("high", values[2].displayLabel());
+}
+
+/// Opens the speed stage of a pick of "test/model" at the level "high", as the
+/// `/model` column leaves it when the model has levels and speeds.
+fn openModelPickerSpeedStageForTest(comptime Rt: type, alloc: std.mem.Allocator, app: *ModelPickerCompletionTestApp) !void {
+    // The text comes first: replacing the composer clears the picker's flow.
+    try Rt.setModelComposerText(app, "/model {s} {s} ", .{ "test/model", "high" });
+    try app.input_runtime.picker.beginModelPickerFlow(alloc, "test/model", 0, false, false, .fast);
+}
+
+test "model picker step back from speed takes the hidden agent's fast mode when the screen's is off" {
+    const alloc = std.testing.allocator;
+    const rt = CompletionRuntime(ModelPickerCompletionTestApp);
+    var app = ModelPickerCompletionTestApp{ .alloc = alloc };
+    defer app.deinit();
+    app.main_agent.fast_mode = false;
+    app.hidden_agent.fast_mode = true;
+    app.model_choice_target = &app.hidden_agent;
+    try openModelPickerSpeedStageForTest(rt, alloc, &app);
+
+    try std.testing.expect(try rt.stepBackModelPicker(&app, &app.main_agent));
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.picker.model_picker_fast_index);
+}
+
+test "model picker step back from speed takes the hidden agent's normal speed when the screen's is on" {
+    const alloc = std.testing.allocator;
+    const rt = CompletionRuntime(ModelPickerCompletionTestApp);
+    var app = ModelPickerCompletionTestApp{ .alloc = alloc };
+    defer app.deinit();
+    app.main_agent.fast_mode = true;
+    app.hidden_agent.fast_mode = false;
+    app.model_choice_target = &app.hidden_agent;
+    try openModelPickerSpeedStageForTest(rt, alloc, &app);
+
+    try std.testing.expect(try rt.stepBackModelPicker(&app, &app.main_agent));
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.model_picker_fast_index);
+}
+
+test "model picker step back from speed follows the screen's fast mode without a choice target" {
+    const alloc = std.testing.allocator;
+    const rt = CompletionRuntime(ModelPickerCompletionTestApp);
+    var app = ModelPickerCompletionTestApp{ .alloc = alloc };
+    defer app.deinit();
+    app.main_agent.fast_mode = true;
+    app.hidden_agent.fast_mode = false;
+    try openModelPickerSpeedStageForTest(rt, alloc, &app);
+    try std.testing.expect(try rt.stepBackModelPicker(&app, &app.main_agent));
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.picker.model_picker_fast_index);
+
+    app.main_agent.fast_mode = false;
+    app.hidden_agent.fast_mode = true;
+    try openModelPickerSpeedStageForTest(rt, alloc, &app);
+    try std.testing.expect(try rt.stepBackModelPicker(&app, &app.main_agent));
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.model_picker_fast_index);
+}
+
+// This test covers the Fast mode of a pick without a speed stage. The pick's
+// effort is not tested here: that pick runs the whole session chain. A model
+// with no effort levels and no speed ignores both values, because the effort
+// applies only with levels and the speed is clamped without fast support.
+test "model picker pick without a speed stage keeps the choice target's fast mode" {
+    const alloc = std.testing.allocator;
+    const rt = CompletionRuntime(ModelPickerCompletionTestApp);
+    var app = ModelPickerCompletionTestApp{ .alloc = alloc };
+    defer app.deinit();
+    app.main_agent.fast_mode = true;
+    app.hidden_agent.fast_mode = false;
+    app.model_choice_target = &app.hidden_agent;
+    try std.testing.expect(!rt.pickerFastMode(&app, &app.main_agent, "test/model"));
+
+    app.model_choice_target = null;
+    try std.testing.expect(rt.pickerFastMode(&app, &app.main_agent, "test/model"));
 }
 
 test "inline slash completion uses the shared visible suffix and acceptance path" {
