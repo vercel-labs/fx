@@ -27,6 +27,8 @@ pub const Fault = struct {
     next_write: ?WritePlan = null,
     /// One-shot: the next sync fails, so durability is unknown.
     fail_next_sync: bool = false,
+    /// One-shot: the next read fails, so the reader gets `fail_error`.
+    fail_next_read: bool = false,
     /// What a planned write failure or a failed sync reports: `Io` unless
     /// a test names an OS cause (D29).
     fail_error: storage.Error = error.Io,
@@ -177,6 +179,11 @@ pub const Fault = struct {
     pub fn takeSyncFailure(f: *Fault) bool {
         defer f.fail_next_sync = false;
         return f.fail_next_sync;
+    }
+
+    pub fn takeReadFailure(f: *Fault) bool {
+        defer f.fail_next_read = false;
+        return f.fail_next_read;
     }
 
     /// Before the first write to an inode, everything already in it is
@@ -446,6 +453,25 @@ test "a failed sync is reported and changes nothing on disk" {
     try testing.expectError(error.Io, s.sync(file));
     try s.sync(file);
     try testing.expectEqual(@as(u64, 4), fault.files.items[0].synced);
+}
+
+test "an injected read failure fails one read with its cause, and the next read works" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fault = Fault.init(testing.allocator, testing.io, 4);
+    defer fault.deinit();
+    const s: storage.Storage = .{ .io = testing.io, .fault = &fault };
+    const root: storage.Dir = .{ .handle = tmp.dir };
+    const file = try s.createFile(root, "log");
+    defer s.closeFile(file);
+    try s.writeAt(file, "abc\n", 0);
+    try s.sync(file);
+    var buffer: [4]u8 = undefined;
+    fault.fail_error = error.Refused;
+    fault.fail_next_read = true;
+    try testing.expectError(error.Refused, s.readAt(file, &buffer, 0));
+    try testing.expectEqual(@as(usize, 4), try s.readAt(file, &buffer, 0));
+    try testing.expectEqualStrings("abc\n", &buffer);
 }
 
 test "names are undone by a power loss only until their folder is synced" {
