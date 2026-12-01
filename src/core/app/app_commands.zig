@@ -1482,6 +1482,10 @@ pub fn Handlers(comptime App: type) type {
             return app.input_runtime.restoreShortcutModelPickerDraft(app.alloc);
         }
 
+        /// The menus `closeQueryMenus` closes, in its order; a trace names
+        /// each by its tag.
+        const QueryMenu = enum { settings, model, mcp, skills, sessions };
+
         /// Closes the menu that searches with the composer, if one is open,
         /// and clears its query once (`clearClosedMenuQuery`), so the surface
         /// that replaces it never keeps the query as the draft: `/settings`,
@@ -1494,19 +1498,19 @@ pub fn Handlers(comptime App: type) type {
         /// agent type; an app without session pickers passes `{}`.
         pub fn closeQueryMenus(app: *App, agent: anytype, reason: []const u8) bool {
             // `/settings` can hold an open `/model` list, so more than one can close.
-            var closed: [5][]const u8 = undefined;
+            var closed: [std.enums.values(QueryMenu).len]QueryMenu = undefined;
             var closed_count: usize = 0;
             if (comptime @hasField(App, "input_runtime") and @hasField(@TypeOf(app.input_runtime), "settings_menu")) {
                 if (app.input_runtime.settings_menu.active) {
                     app.input_runtime.settings_menu.close();
-                    closed[closed_count] = "settings";
+                    closed[closed_count] = .settings;
                     closed_count += 1;
                 }
             }
             if (comptime @hasField(App, "model_cache")) {
                 if (app.model_cache.menu.active) {
                     app.model_cache.closeMenu();
-                    closed[closed_count] = "model";
+                    closed[closed_count] = .model;
                     closed_count += 1;
                 }
             }
@@ -1516,34 +1520,47 @@ pub fn Handlers(comptime App: type) type {
             {
                 if (app.mcp.hostMenuActive()) {
                     app.mcp.closeHostMenu();
-                    closed[closed_count] = "mcp";
+                    closed[closed_count] = .mcp;
                     closed_count += 1;
                 }
             }
             if (comptime @hasField(App, "skills")) {
                 if (app.skills.menu.active and !app.skills.menu.origin.isMention()) {
                     app.skills.closeMenu();
-                    closed[closed_count] = "skills";
+                    closed[closed_count] = .skills;
                     closed_count += 1;
                 }
             }
             if (comptime agents.hasAgentField(App, "session_persistence")) {
                 if (agent.session_persistence.session_picker.active) {
                     app_session_runtime.Runtime(App).cancelSessionPickerToComposer(app, agent);
-                    closed[closed_count] = "sessions";
+                    closed[closed_count] = .sessions;
                     closed_count += 1;
                 }
             }
             if (closed_count == 0) return false;
-            var names_buf: [64]u8 = undefined;
-            var names: std.Io.Writer = .fixed(&names_buf);
-            for (closed[0..closed_count], 0..) |name, index| {
-                if (index > 0) names.writeByte(',') catch {};
-                names.writeAll(name) catch {};
+            // Sized for all five names and their commas, so it always fits.
+            var names: [query_menu_names_max_len]u8 = undefined;
+            var len: usize = 0;
+            for (closed[0..closed_count], 0..) |menu, index| {
+                const name = @tagName(menu);
+                if (index > 0) {
+                    names[len] = ',';
+                    len += 1;
+                }
+                @memcpy(names[len..][0..name.len], name);
+                len += name.len;
             }
-            clearClosedMenuQuery(app, reason, names.buffered());
+            clearClosedMenuQuery(app, reason, names[0..len]);
             return true;
         }
+
+        const query_menu_names_max_len = blk: {
+            const menus = std.enums.values(QueryMenu);
+            var total: usize = menus.len - 1;
+            for (menus) |menu| total += @tagName(menu).len;
+            break :blk total;
+        };
 
         /// Clears the composer that a closed menu searched with, so its query
         /// is never kept as the draft. Only for menus that a typed command
