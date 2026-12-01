@@ -371,6 +371,13 @@ const redirect_location_bytes = 8192;
 
 const GetError = error{ Failed, Cancelled, SslCertFileUnusable };
 
+/// How a request that never opened ends an upgrade transfer. A cancel the
+/// person made stays a cancel, so it stops the transfer at once instead of
+/// reading as a failed fetch (RULES.md R2.4).
+fn openFailure(err: anyerror) GetError {
+    return if (err == error.Canceled) error.Cancelled else error.Failed;
+}
+
 /// Sends a GET for `url` in `req` and reads the answer's head, following up
 /// to `max_upgrade_redirects` redirects. Each hop is a new request opened with
 /// `net_proxy.open`, so it takes the proxy route of its own host, with the
@@ -395,7 +402,7 @@ fn getFollowingRedirects(
             error.SslCertFileUnusable => error.SslCertFileUnusable,
             else => error.Failed,
         };
-        req.* = net_proxy.open(client, .GET, uri, upgrade_request_options) catch return error.Failed;
+        req.* = net_proxy.open(client, .GET, uri, upgrade_request_options) catch |err| return openFailure(err);
         req.accept_encoding = identity_only_accept_encoding;
         if (req.connection) |conn| setRecvTimeout(conn);
         publishConnection(control, req);
@@ -828,6 +835,12 @@ fn acceptEncodingLine(head: []const u8) []const u8 {
 }
 
 const sha256_of_x_hex = "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881";
+
+test "an upgrade transfer whose request is canceled ends as a cancel" {
+    try std.testing.expectEqual(error.Cancelled, openFailure(error.Canceled));
+    try std.testing.expectEqual(error.Failed, openFailure(error.ProxyConnectFailed));
+    try std.testing.expectEqual(error.Failed, openFailure(error.ConnectionRefused));
+}
 
 test "upgrade check takes a whole latest.txt answer" {
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
