@@ -7722,6 +7722,7 @@ test "FXC-2260: ProcessObserver.abort test cleans up started observer on early e
     });
     const pgid = child.id.?;
     defer cleanupChild(&child);
+    // Best-effort test cleanup: the process group may already be gone.
     errdefer _ = std.posix.kill(-pgid, std.posix.SIG.KILL) catch {};
 
     try std.testing.expectError(

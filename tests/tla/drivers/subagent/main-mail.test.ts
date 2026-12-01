@@ -375,6 +375,7 @@ async function checkTrace(observations: Obs[], dir: string): Promise<{ verdict: 
     "  Joins = TRUE",
     "  Commits = FALSE",
     "  Handoff = FALSE",
+    "  HangUps = FALSE",
     `  Bug = "none"`,
     "INVARIANTS",
     "  NotAllMatched",
