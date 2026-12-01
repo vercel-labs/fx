@@ -2777,10 +2777,6 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        fn closeHelpMenu(app: *App, clear_query: bool) bool {
-            return app.input_runtime.closeHelpMenu(app.alloc, "cancel", clear_query);
-        }
-
         fn closeSettingsMenu(app: *App, clear_query: bool) bool {
             if (!app.input_runtime.settings_menu.active) return false;
             app.input_runtime.settings_menu.close();
@@ -3309,7 +3305,7 @@ pub fn Runtime(comptime App: type) type {
             // does. Over a draft the menu set aside, Enter runs nothing and
             // gives the draft back.
             if (app.input_runtime.help_menu_draft != null) {
-                _ = app.input_runtime.closeHelpMenu(app.alloc, "enter_over_draft", true);
+                _ = app.input_runtime.closeHelpMenu(app.alloc, "enter_over_draft");
                 try app.writeDomainNotice(.{
                     .topic = "help",
                     .tone = .warning,
@@ -3990,7 +3986,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn cancelHelpMenu(app: *App) bool {
-            return closeHelpMenu(app, true);
+            return app.input_runtime.closeHelpMenu(app.alloc, "cancel");
         }
 
         fn cancelSettingsMenu(app: *App) bool {
@@ -20777,7 +20773,7 @@ test "FXC-2205: app.mcp-only probes work without mcpHostMenuKey" {
 
     app.mcp.active = true;
     try app.input_runtime.edit_state.input.appendSlice(alloc, "mcp");
-    try std.testing.expect(app_worker_runtime.Runtime(McpOnlyFakeApp).giveBackBorrowedComposer(&app));
+    try std.testing.expect(app_worker_runtime.Runtime(McpOnlyFakeApp).giveBackBorrowedComposer(&app, "failed_prompt_restored"));
     try std.testing.expectEqual(@as(usize, 2), app.mcp.close_calls);
     try std.testing.expect(!app.mcp.active);
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.input.items.len);
