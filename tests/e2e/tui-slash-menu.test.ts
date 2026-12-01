@@ -5287,14 +5287,12 @@ describe.skipIf(SKIP)("tui: custom shortcuts", () => {
     "ctrl+2": TARGET_PRESET,
     "alt+m": "/model",
   };
-  // Shell-quotes one argument for the fake shell tool call.
-  const quote = (text: string) => `'${text.replace(/'/g, `'\\''`)}'`;
   // Runs the worktree's own binary through `fx config set`, with HOME and FX_HOME
   // both pinned to the fixture profile, so no mutation reaches the developer's ~/.fx.
   function setterCommand(fixture: { home: string }, chord: string, value: string): string {
     const profileDir = join(fixture.home, ".fx");
-    return `HOME=${quote(fixture.home)} FX_HOME=${quote(profileDir)} ${quote(FX_BIN)} ` +
-      `config set shortcuts.${chord} ${quote(value)} && printf 'SETTER_%s\\n' OK`;
+    return `HOME=${shellQuote(fixture.home)} FX_HOME=${shellQuote(profileDir)} ${shellQuote(FX_BIN)} ` +
+      `config set shortcuts.${chord} ${shellQuote(value)} && printf 'SETTER_%s\\n' OK`;
   }
 
   const CATALOG = [
