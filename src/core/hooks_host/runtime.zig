@@ -13,6 +13,7 @@ const process = @import("process.zig");
 const live_groups = @import("live_groups.zig");
 const test_signal = @import("test_signal.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
+const testing_pid = @import("../shared/testing_pid.zig");
 
 pub const Options = struct {
     /// The `experimental.hooks` setting. When false, fx reads no hook file and only builtins run.
@@ -2266,7 +2267,7 @@ fn waitForHookPid(signal: *test_signal.Signal) !std.posix.pid_t {
         error.Timeout => return error.HookDidNotStart,
         else => return err,
     };
-    return std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, line, " \n"), 10);
+    return testing_pid.parse(line);
 }
 
 /// Writes a SessionEnd hook that records its pid in `pid_path` and then sleeps 30 s.

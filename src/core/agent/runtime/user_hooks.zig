@@ -13,6 +13,7 @@ const host_target = @import("../../hosts/target.zig");
 const old_hooks = @import("../../hooks/hooks.zig");
 const io_mod = @import("../../shared/io.zig");
 const testing_listener = @import("../../shared/testing_listener.zig");
+const testing_pid = @import("../../shared/testing_pid.zig");
 const profile_paths = @import("../../shared/profile_paths.zig");
 const permission_auto_classifier = @import("../../permissions/auto_classifier.zig");
 const runtime_tool_batch = @import("tool_batch.zig");
@@ -3453,7 +3454,7 @@ fn waitForPid(signal: *hooks_host.test_signal.Signal) !std.posix.pid_t {
         error.Timeout => return error.HookDidNotStart,
         else => return err,
     };
-    return std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, line, " \n"), 10);
+    return testing_pid.parse(line);
 }
 
 /// A ConfigChange event for a setting, as `configChange` builds it. `source` is also the match value.
