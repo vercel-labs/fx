@@ -10,18 +10,19 @@ const session_runtime = @import("../core/session/session.zig");
 const session_codec = @import("../core/session/session_codec.zig");
 const types = @import("../core/shared/types.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
+const quiesce = @import("../core/quiesce/quiesce.zig");
+const continuation = @import("../core/continuation/continuation.zig");
 const session_adapter = @import("../core/session/session_adapter.zig");
 const checkpoint_codec = @import("../core/agent/runtime/checkpoint.zig");
 const execution_memory = @import("../core/agent/execution_memory.zig");
-const runtime_execution_memory = @import("../core/agent/runtime/execution_memory.zig");
 const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
 
 const Allocator = std.mem.Allocator;
 
 pub const Event = journal.Event;
 pub const max_load_bytes = journal.max_load_bytes;
-/// What the model is told when libfx continues a turn a crash left open.
-const resume_notice = runtime_execution_memory.resume_notice;
+/// What a save of the running turn is for (`Journal.yieldsAt`).
+pub const QuiesceKind = quiesce.Boundary.Kind;
 
 /// A host's id for a turn, kept in place so copying a journal copies it.
 pub const TurnId = struct {
@@ -87,12 +88,9 @@ pub const Journal = struct {
     next_turn_id: TurnId = .{},
     open_turn_id: TurnId = .{},
     last_turn_id: TurnId = .{},
-    /// When the running turn stops, in milliseconds since the epoch, if the
-    /// host gave a time: its first progress at or after it yields.
-    yield_at_ms: ?i64 = null,
-    /// Set once the running turn has sent a model request in this prompt. A
-    /// turn yields only after one, so every prompt makes progress.
-    yield_armed: bool = false,
+    /// When the running turn stops: the host's time, if it gave one, and
+    /// whether the prompt has sent a model request yet (`src/core/quiesce/`).
+    quiesce: quiesce.State = .{},
     /// The host stores every input before it hands it in, so a progress that
     /// places one, or a turn's first, need not wait for the host.
     inputs_durable: bool = false,
@@ -194,20 +192,20 @@ pub const Journal = struct {
 
     /// Starts a turn's time limit: `yield_at_ms` is when it stops, or null.
     pub fn startYieldClock(self: *Journal, yield_at_ms: ?i64) void {
-        self.yield_at_ms = yield_at_ms;
-        self.yield_armed = false;
+        _ = quiesce.step(&self.quiesce, .{ .start = .{ .stop_at_ms = yield_at_ms } });
     }
 
-    /// Whether the progress just sent, before a model request at `now_ms`,
-    /// is where the turn yields. The first request of a prompt always goes
-    /// out, so each prompt makes progress however late it starts.
-    pub fn yieldsAt(self: *Journal, now_ms: i64) bool {
-        const deadline = self.yield_at_ms orelse return false;
-        if (!self.yield_armed) {
-            self.yield_armed = true;
-            return false;
-        }
-        return now_ms >= deadline;
+    /// Whether the progress just sent at `now_ms`, a save of kind `kind`, is
+    /// where the turn yields: its time limit has passed, or its host asked it
+    /// to stop (`stop_requested`, from `libfx/yield`). Only the save right
+    /// before a model request can be, and the first request of a prompt always
+    /// goes out, so each prompt makes progress however late it starts.
+    pub fn yieldsAt(self: *Journal, now_ms: i64, kind: QuiesceKind, stop_requested: bool) bool {
+        return quiesce.step(&self.quiesce, .{ .boundary = .{
+            .now_ms = now_ms,
+            .stop_requested = stop_requested,
+            .kind = kind,
+        } }) == .yield;
     }
 
     /// Keeps `checkpoint`, the progress a yield stopped at, as the pending
@@ -218,7 +216,7 @@ pub const Journal = struct {
         self.dropPendingResume(session_alloc);
         self.pending_resume = owned;
         self.pending_resume_yielded = true;
-        self.yield_at_ms = null;
+        self.quiesce.stop_at_ms = null;
     }
 
     fn clearPlaced(self: *Journal, alloc: Allocator) void {
@@ -779,10 +777,11 @@ pub fn open(
     } };
 }
 
-/// An owned copy of `pending` ready to continue: unless the turn yielded,
-/// the model is told the session was interrupted; then it sees the inputs
-/// the turn accepted and never placed, and the attempt budget starts over,
-/// so repeated crashes never turn into a refusal to resume.
+/// An owned copy of `pending` ready to continue, as `session_codec.resumedCheckpoint`
+/// builds it: unless the turn yielded, the model is told once per turn that the session was
+/// interrupted; then it sees the inputs the turn accepted and never placed,
+/// and the attempt budget starts over, so repeated crashes never turn into a
+/// refusal to resume.
 pub fn resumeCheckpoint(
     alloc: Allocator,
     pending: session_codec.RecoveryCheckpoint,
@@ -791,20 +790,10 @@ pub fn resumeCheckpoint(
 ) !session_codec.RecoveryCheckpoint {
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
-    var view = pending;
-    const old = view.execution.steering;
-    const notices: usize = if (yielded) 0 else 1;
-    const steering = try scratch.allocator().alloc(types.PersistedSteering, old.len + notices + inputs.len);
-    @memcpy(steering[0..old.len], old);
-    const after = view.execution.tool_steps.len;
-    if (!yielded) steering[old.len] = .{ .text = @constCast(resume_notice), .after_tool_step_count = after };
-    for (inputs, steering[old.len + notices ..]) |input, *entry| {
-        entry.* = .{ .text = input.text, .after_tool_step_count = after };
-    }
-    view.execution.steering = steering;
-    view.consumed_provider_attempts = 0;
-    view.outstanding_reservation = false;
-    return view.dupe(alloc);
+    const texts = try scratch.allocator().alloc([]const u8, inputs.len);
+    for (inputs, texts) |input, *text| text.* = input.text;
+    const stop: continuation.Stop = if (yielded) .yielded else .interrupted;
+    return session_codec.resumedCheckpoint(alloc, pending, stop, texts);
 }
 
 /// Forgets a response whose calls never reached the journal. After a
@@ -855,20 +844,14 @@ fn finishedResult(finished: []const journal.Finished, id: []const u8) ?journal.F
 /// `finished` and the turn's text; allocates in `scratch`.
 fn answerRunning(scratch: Allocator, turn: *session_codec.RecoveryCheckpoint, calls: []types.ToolCall, finished: []const journal.Finished) Allocator.Error!void {
     if (calls.len == 0) return;
-    const unfinished = session_adapter.unfinished_tool_output;
     const results = try scratch.alloc(types.PersistedToolResult, calls.len);
     for (calls, results) |call, *result| {
-        const recorded = finishedResult(finished, call.id);
-        const output: []const u8 = if (recorded) |entry| entry.output else unfinished;
-        result.* = .{
-            .tool_call_id = @constCast(call.id),
-            .tool_name = @constCast(call.name),
-            .status = if (recorded) |entry| (if (entry.failed) .failure else .success) else .failure,
-            .output = @constCast(output),
-            .tool_images = if (recorded) |entry| entry.images else &.{},
-            .output_bytes = output.len,
-            .stored_output_bytes = output.len,
-        };
+        const recorded: ?session_codec.RecordedResult = if (finishedResult(finished, call.id)) |value| .{
+            .failed = value.failed,
+            .output = value.output,
+            .images = value.images,
+        } else null;
+        result.* = session_codec.answeredResult(call.id, call.name, recorded);
     }
     const old = turn.execution.tool_steps;
     const steps = try scratch.alloc(types.ToolExecutionStep, old.len + 1);
@@ -880,7 +863,10 @@ fn answerRunning(scratch: Allocator, turn: *session_codec.RecoveryCheckpoint, ca
     };
     turn.execution.tool_steps = steps;
     turn.assistant_source = @constCast("");
-    turn.tool_state = .confirmed;
+    // The answers are a finished step now, so the turn goes on as a plain resend
+    // after its notice, as the CLI's does (`session_codec.resumedCheckpoint`): the
+    // model reads no prompt about a confirmed tool.
+    turn.tool_state = .none;
 }
 
 /// Runs again each call of `checkpoint`'s step `step_index`, the step that
@@ -994,6 +980,24 @@ test "a progress places the follow-up its turn runs" {
     // Nothing is left to settle when the turn ends.
     try session.endUnplaced(alloc, alloc, "session");
     try std.testing.expect(std.mem.find(u8, capture.frames.items, "input_withdrawn") == null);
+}
+
+test "a host's stop request yields the turn at the request save after its first" {
+    const alloc = std.testing.allocator;
+    var capture: TestCapture = .{};
+    defer capture.frames.deinit(alloc);
+    var writer = jsonrpc.Writer.initCallback(&capture, TestCapture.write);
+    var session: Journal = .{ .writer = &writer };
+    defer session.deinit(alloc);
+
+    session.startYieldClock(null);
+    // The prompt's first request goes out, and a compaction or another save
+    // never stops the turn.
+    try std.testing.expect(!session.yieldsAt(0, .request, true));
+    try std.testing.expect(!session.yieldsAt(0, .compaction, true));
+    try std.testing.expect(!session.yieldsAt(0, .other, true));
+    try std.testing.expect(!session.yieldsAt(0, .request, false));
+    try std.testing.expect(session.yieldsAt(0, .request, true));
 }
 
 test "a follow-up whose turn ended before its request is withdrawn, so it never runs again" {
@@ -1151,6 +1155,62 @@ test "a progress after a snapshot that holds its turn carries all of it" {
     const after = capture.frames.items.len;
     try session.appendProgress(alloc, alloc, "session", progress, "fake/model");
     try std.testing.expect(std.mem.find(u8, capture.frames.items[after..], "\"base\":2,") != null);
+}
+
+test "a turn resumed again keeps its one resume notice where it was" {
+    const alloc = std.testing.allocator;
+    var progress = try testProgress(alloc);
+    defer progress.deinit(alloc);
+
+    // A turn cut off during its first request is resumed, and the model is told.
+    var first = try resumeCheckpoint(alloc, progress, &.{}, false);
+    defer first.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), first.execution.steering.len);
+    try std.testing.expectEqualStrings(continuation.resume_notice, first.execution.steering[0].text);
+    try std.testing.expectEqual(@as(usize, 0), first.execution.steering[0].after_tool_step_count);
+
+    // It runs a step after the notice and is cut off again. The next resume
+    // keeps that notice, the turn's only one, before the step, and places the
+    // input the crashed turn accepted after the step.
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    var calls = [_]types.ToolCall{.{ .id = "call-1", .name = "read", .arguments_json = "{}" }};
+    var stepped = first;
+    try answerRunning(scratch.allocator(), &stepped, &calls, &.{});
+    var input_id = "steer-1".*;
+    var input_text = "and the tests".*;
+    const inputs = [_]journal.PendingInput{.{ .id = &input_id, .text = &input_text }};
+    var second = try resumeCheckpoint(alloc, stepped, &inputs, false);
+    defer second.deinit(alloc);
+    const steering = second.execution.steering;
+    try std.testing.expectEqual(@as(usize, 2), steering.len);
+    try std.testing.expectEqualStrings(continuation.resume_notice, steering[0].text);
+    try std.testing.expectEqual(@as(usize, 0), steering[0].after_tool_step_count);
+    try std.testing.expectEqualStrings("and the tests", steering[1].text);
+    try std.testing.expectEqual(@as(usize, 1), steering[1].after_tool_step_count);
+    try std.testing.expectEqual(@as(usize, 0), second.consumed_provider_attempts);
+
+    // A turn that yielded continues without a notice, and keeps one it already
+    // has where it was.
+    var quiet = try resumeCheckpoint(alloc, progress, &.{}, true);
+    defer quiet.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), quiet.execution.steering.len);
+    var yielded = try resumeCheckpoint(alloc, second, &.{}, true);
+    defer yielded.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), yielded.execution.steering.len);
+    try std.testing.expectEqualStrings(continuation.resume_notice, yielded.execution.steering[0].text);
+    try std.testing.expectEqual(@as(usize, 0), yielded.execution.steering[0].after_tool_step_count);
+}
+
+test "a resumed turn that stopped between steps carries no confirmed-tool prompt" {
+    const alloc = std.testing.allocator;
+    var progress = try testProgress(alloc);
+    defer progress.deinit(alloc);
+    progress.tool_state = .confirmed;
+
+    var resumed = try resumeCheckpoint(alloc, progress, &.{}, false);
+    defer resumed.deinit(alloc);
+    try std.testing.expectEqual(session_codec.RecoveryToolState.none, resumed.tool_state);
 }
 
 test "a resumed turn runs again the calls the host asks for and leaves the rest to the model" {

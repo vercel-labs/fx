@@ -9,6 +9,7 @@
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const types = @import("../shared/types.zig");
 
 pub const max_model_len: usize = 64;
 pub const max_error_len: usize = 48;
@@ -17,6 +18,15 @@ pub const max_gateway_schema_diagnostic_len: usize = 160;
 pub const max_gateway_request_shape_len: usize = 512;
 /// The gateway's own words for a failed call, so a trace says why it failed.
 pub const max_gateway_error_message_len: usize = 200;
+/// The gateway's generation ID and the provider that served the call, cut to
+/// the same limit a model call record uses.
+pub const max_generation_id_len: usize = types.model_call_text_max_bytes;
+pub const max_served_by_len: usize = types.model_call_text_max_bytes;
+/// The reasoning effort the request sent, cut to the name limit.
+pub const max_effort_len: usize = types.ReasoningEffort.max_name_bytes;
+/// Fits a custom connection's id (`configured_provider.max_id_bytes`, checked
+/// where the agent runtime records a call).
+pub const max_provider_len: usize = 64;
 pub const ring_capacity: usize = 32;
 /// Failed calls kept apart from the window, so later successful calls never
 /// push them out.
@@ -36,6 +46,13 @@ pub const NetworkCall = struct {
     response_bytes: u32 = 0,
     input_tokens: u32 = 0,
     output_tokens: u32 = 0,
+    /// Input tokens the provider read from its prompt cache and wrote to it;
+    /// null when the reply reported none.
+    cache_read_tokens: ?u32 = null,
+    cache_write_tokens: ?u32 = null,
+    /// Milliseconds from the call's start to its first streamed output; null
+    /// when none arrived.
+    first_output_ms: ?u32 = null,
     is_web_search: bool = false,
     web_search_requests: u32 = 0,
     turn_id: u64 = 0,
@@ -57,6 +74,16 @@ pub const NetworkCall = struct {
     gateway_request_shape_len: u16 = 0,
     gateway_error_message_buf: [max_gateway_error_message_len]u8 = @splat(0),
     gateway_error_message_len: u16 = 0,
+    generation_id_buf: [max_generation_id_len]u8 = @splat(0),
+    generation_id_len: u16 = 0,
+    served_by_buf: [max_served_by_len]u8 = @splat(0),
+    served_by_len: u16 = 0,
+    effort_buf: [max_effort_len]u8 = @splat(0),
+    effort_len: u8 = 0,
+    /// The provider a model call went to, such as `google`. Web search and
+    /// fetch calls have none.
+    provider_buf: [max_provider_len]u8 = @splat(0),
+    provider_len: u8 = 0,
 
     pub fn model(self: *const NetworkCall) []const u8 {
         return self.model_buf[0..self.model_len];
@@ -86,6 +113,18 @@ pub const NetworkCall = struct {
         return self.gateway_error_message_buf[0..self.gateway_error_message_len];
     }
 
+    pub fn generationId(self: *const NetworkCall) []const u8 {
+        return self.generation_id_buf[0..self.generation_id_len];
+    }
+
+    pub fn servedBy(self: *const NetworkCall) []const u8 {
+        return self.served_by_buf[0..self.served_by_len];
+    }
+
+    pub fn effort(self: *const NetworkCall) []const u8 {
+        return self.effort_buf[0..self.effort_len];
+    }
+
     pub fn setModel(self: *NetworkCall, name: []const u8) void {
         self.model_len = @intCast(keepPrefix(&self.model_buf, name));
     }
@@ -110,17 +149,40 @@ pub const NetworkCall = struct {
         self.gateway_request_shape_len = @intCast(keepPrefix(&self.gateway_request_shape_buf, shape));
     }
 
+    pub fn setGenerationId(self: *NetworkCall, id: []const u8) void {
+        self.generation_id_len = @intCast(keepPrefix(&self.generation_id_buf, id));
+    }
+
+    pub fn setServedBy(self: *NetworkCall, provider: []const u8) void {
+        self.served_by_len = @intCast(keepPrefix(&self.served_by_buf, provider));
+    }
+
+    pub fn setEffort(self: *NetworkCall, name: []const u8) void {
+        self.effort_len = @intCast(keepPrefix(&self.effort_buf, name));
+    }
+
+    pub fn providerName(self: *const NetworkCall) []const u8 {
+        return self.provider_buf[0..self.provider_len];
+    }
+
+    pub fn setProvider(self: *NetworkCall, name: []const u8) void {
+        self.provider_len = @intCast(keepPrefix(&self.provider_buf, name));
+    }
+
     /// Keeps `message` as one line the trace can quote: control bytes and
     /// double quotes become spaces and single quotes, and a cut never splits
-    /// a UTF-8 sequence. Bytes that are not UTF-8 become `?`.
+    /// a UTF-8 sequence. Bytes that are not UTF-8 become `?`. The cut also
+    /// keeps no part of a secret it splits, since `/trace` masks the kept
+    /// text only when it finds a secret whole.
     pub fn setGatewayErrorMessage(self: *NetworkCall, message: []const u8) void {
+        const kept = message[0..text_utils.secretSafePrefixLen(message, max_gateway_error_message_len)];
         var out: usize = 0;
         var at: usize = 0;
-        while (at < message.len) {
-            const byte = message[at];
+        while (at < kept.len) {
+            const byte = kept[at];
             const width: usize = std.unicode.utf8ByteSequenceLength(byte) catch 0;
-            const valid = width > 0 and at + width <= message.len and
-                (width == 1 or std.unicode.utf8ValidateSlice(message[at .. at + width]));
+            const valid = width > 0 and at + width <= kept.len and
+                (width == 1 or std.unicode.utf8ValidateSlice(kept[at .. at + width]));
             if (!valid) {
                 if (out + 1 > max_gateway_error_message_len) break;
                 self.gateway_error_message_buf[out] = '?';
@@ -136,7 +198,7 @@ pub const NetworkCall = struct {
                     else => byte,
                 };
             } else {
-                @memcpy(self.gateway_error_message_buf[out .. out + width], message[at .. at + width]);
+                @memcpy(self.gateway_error_message_buf[out .. out + width], kept[at .. at + width]);
             }
             out += width;
             at += width;
@@ -498,6 +560,10 @@ const text_fields = [_]TextField{
     .{ .set = NetworkCall.setProviderStopReason, .get = NetworkCall.providerStopReason, .limit = max_stop_reason_len },
     .{ .set = NetworkCall.setGatewaySchemaDiagnostic, .get = NetworkCall.gatewaySchemaDiagnostic, .limit = max_gateway_schema_diagnostic_len },
     .{ .set = NetworkCall.setGatewayRequestShape, .get = NetworkCall.gatewayRequestShape, .limit = max_gateway_request_shape_len },
+    .{ .set = NetworkCall.setGenerationId, .get = NetworkCall.generationId, .limit = max_generation_id_len },
+    .{ .set = NetworkCall.setServedBy, .get = NetworkCall.servedBy, .limit = max_served_by_len },
+    .{ .set = NetworkCall.setEffort, .get = NetworkCall.effort, .limit = max_effort_len },
+    .{ .set = NetworkCall.setProvider, .get = NetworkCall.providerName, .limit = max_provider_len },
 };
 
 test "network call text cuts end on a UTF-8 boundary" {
@@ -540,6 +606,17 @@ fn fuzzNetworkCallText(_: void, smith: *std.testing.Smith) !void {
             try std.testing.expect(kept.len + 3 >= @min(value.len, field.limit));
         }
     }
+}
+
+test "generation id and served-by keep 256 bytes, and effort keeps its 64-byte name" {
+    var call: NetworkCall = .{};
+    const long: [300]u8 = @splat('g');
+    call.setGenerationId(&long);
+    call.setServedBy(&long);
+    call.setEffort(&long);
+    try std.testing.expectEqual(@as(usize, 256), call.generationId().len);
+    try std.testing.expectEqual(@as(usize, 256), call.servedBy().len);
+    try std.testing.expectEqual(@as(usize, 64), call.effort().len);
 }
 
 test "fuzzed network call text stays a bounded prefix that keeps UTF-8 whole" {
@@ -702,12 +779,23 @@ test "records from many threads keep both network rings bounded and in order" {
 
     var done = std.atomic.Value(bool).init(false);
     var errors = std.atomic.Value(u32).init(0);
-    const reader = try std.Thread.spawn(.{}, Reader.run, .{ &done, &errors });
     var threads: [thread_count]std.Thread = undefined;
-    for (&threads, 0..) |*thread, index| thread.* = try std.Thread.spawn(.{}, Worker.run, .{index});
-    for (threads) |thread| thread.join();
-    done.store(true, .release);
-    reader.join();
+    // Every thread joins once when this block ends, so a failing assertion
+    // below cannot join one twice. The reader's defer runs after the workers'
+    // because it is registered first, and it sets `done` before it joins.
+    {
+        const reader = try std.Thread.spawn(.{}, Reader.run, .{ &done, &errors });
+        defer {
+            done.store(true, .release);
+            reader.join();
+        }
+        var started: usize = 0;
+        defer for (threads[0..started]) |thread| thread.join();
+        for (&threads, 0..) |*thread, index| {
+            thread.* = try std.Thread.spawn(.{}, Worker.run, .{index});
+            started += 1;
+        }
+    }
 
     try std.testing.expectEqual(@as(u32, 0), errors.load(.monotonic));
     const stats = lifetimeStats();
@@ -741,4 +829,27 @@ test "a gateway error message keeps its words on one line and cuts at a characte
     try std.testing.expect(std.unicode.utf8ValidateSlice(call.gatewayErrorMessage()));
     call.setGatewayErrorMessage("");
     try std.testing.expectEqualStrings("", call.gatewayErrorMessage());
+}
+
+test "a stored gateway error message keeps no part of a secret its cut splits" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const token = "ghp_" ++ text_utils.repeat("A", 36);
+    var value_buf: [max_gateway_error_message_len + token.len + 32]u8 = undefined;
+    var call: NetworkCall = .{};
+
+    var shift: usize = 0;
+    while (shift < token.len) : (shift += 1) {
+        const token_start = max_gateway_error_message_len - token.len + shift;
+        for (value_buf[0..token_start], 0..) |*byte, index| byte.* = if (index % 2 == 0) 'x' else ' ';
+        @memcpy(value_buf[token_start..][0..token.len], token);
+        @memcpy(value_buf[token_start + token.len ..][0.." done".len], " done");
+        const value = value_buf[0 .. token_start + token.len + " done".len];
+
+        call.setGatewayErrorMessage(value);
+        const masked = try text_utils.maskSecrets(arena, call.gatewayErrorMessage());
+        try std.testing.expect(std.mem.find(u8, masked, "AAAAAA") == null);
+    }
 }

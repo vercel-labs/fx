@@ -12,6 +12,7 @@
 //! folders it holds can vary between runs.
 
 const std = @import("std");
+
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const git_config = @import("git_config.zig");
@@ -37,6 +38,10 @@ pub const Options = struct {
     /// ignored root. Never applied inside a repository.
     skipped_names: []const []const u8 = &default_skipped_names,
     max_workers: usize = 8,
+    /// When `tree_mod.nowNs()` reaches this, the scan stops with
+    /// `error.Canceled`, as when its stop flag is raised. The workers check
+    /// it themselves, so it holds however busy the caller's threads are.
+    stop_at_ns: ?i64 = null,
 };
 
 pub const Result = struct {
@@ -122,6 +127,8 @@ const Listing = struct {
     ignore_file: ?[]const u8 = null,
     files: []const []const u8 = &.{},
     children: []const Child = &.{},
+    /// Entries left out by name, as root-relative paths.
+    skipped: []const []const u8 = &.{},
 };
 
 const Worker = struct {
@@ -135,7 +142,8 @@ const Shared = struct {
     root_dir: std.Io.Dir,
     root_abs: []const u8,
     rules: *const Rules,
-    stop: ?*std.atomic.Value(bool),
+    stop: ?*const std.atomic.Value(bool),
+    stop_at_ns: ?i64 = null,
     collect_limit: usize,
     scan_started_ns: i64,
 
@@ -150,9 +158,30 @@ const Shared = struct {
     incomplete: std.atomic.Value(bool) = .init(false),
     limit_reached: std.atomic.Value(bool) = .init(false),
     overlong: std.atomic.Value(usize) = .init(0),
+    /// `stop_at_ns` passed; sticky, so every later check agrees.
+    expired: std.atomic.Value(bool) = .init(false),
+    checks: std.atomic.Value(u32) = .init(0),
 
     fn canceled(self: *Shared) bool {
-        return if (self.stop) |flag| flag.load(.acquire) else false;
+        if (self.stop) |flag| if (flag.load(.acquire)) return true;
+        const at = self.stop_at_ns orelse return false;
+        if (self.expired.load(.acquire)) return true;
+        // A clock read on every entry would cost more than the entry.
+        if (self.checks.fetchAdd(1, .monotonic) % 64 != 0) return false;
+        if (tree_mod.nowNs() < at) return false;
+        self.expired.store(true, .release);
+        return true;
+    }
+
+    /// `canceled`, reading the clock every time: for checks made once per
+    /// phase or per folder rather than per entry.
+    fn canceledNow(self: *Shared) bool {
+        if (self.stop) |flag| if (flag.load(.acquire)) return true;
+        const at = self.stop_at_ns orelse return false;
+        if (self.expired.load(.acquire)) return true;
+        if (tree_mod.nowNs() < at) return false;
+        self.expired.store(true, .release);
+        return true;
     }
 
     fn fail(self: *Shared, err: Error) void {
@@ -195,7 +224,7 @@ const Shared = struct {
 
 /// Lists `root` (absolute). `alloc` must be safe to use from several threads;
 /// the result owns its memory.
-pub fn scan(alloc: Allocator, root: []const u8, options: Options, stop: ?*std.atomic.Value(bool)) Error!Result {
+pub fn scan(alloc: Allocator, root: []const u8, options: Options, stop: ?*const std.atomic.Value(bool)) Error!Result {
     // Taken before anything is read: a stamp is reusable only if its times
     // are older than this by the granularity margin.
     const scan_started_ns = tree_mod.nowNs();
@@ -231,6 +260,7 @@ pub fn scan(alloc: Allocator, root: []const u8, options: Options, stop: ?*std.at
         .root_abs = root,
         .rules = &rules,
         .stop = stop,
+        .stop_at_ns = options.stop_at_ns,
         .collect_limit = std.math.mul(usize, options.candidate_cap, collect_factor) catch std.math.maxInt(usize),
         .scan_started_ns = scan_started_ns,
     };
@@ -255,7 +285,7 @@ pub fn scan(alloc: Allocator, root: []const u8, options: Options, stop: ?*std.at
 
     runMain(&shared, workers);
     if (shared.failure) |err| return err;
-    if (shared.canceled()) return error.Canceled;
+    if (shared.canceledNow()) return error.Canceled;
 
     var listing_count: usize = 0;
     for (workers) |*worker| listing_count += worker.listings.items.len;
@@ -269,8 +299,12 @@ pub fn scan(alloc: Allocator, root: []const u8, options: Options, stop: ?*std.at
     }
 
     var entries: std.ArrayList(Entry) = .empty;
-    try assemble(arena, scratch, listings, rules.repository, &entries);
+    try assemble(arena, scratch, &shared, listings, rules.repository, &entries);
+    // Assembling and sorting a large tree can take longer than the walk, so
+    // a stop that comes due meanwhile still ends the scan.
+    if (shared.canceledNow()) return error.Canceled;
     std.mem.sortUnstable(Entry, entries.items, {}, entryLessThan);
+    if (shared.canceledNow()) return error.Canceled;
     var cap_reached = false;
     if (capCut(entries.items, options.candidate_cap)) |len| {
         entries.shrinkRetainingCapacity(len);
@@ -290,6 +324,19 @@ pub fn scan(alloc: Allocator, root: []const u8, options: Options, stop: ?*std.at
     for (rules.sources.items, stamps) |request, *stamp| stamp.* = tree_mod.sourceStamp(try arena.dupe(u8, request.path), request.identity_only, request.follow_symlinks, scan_started_ns);
     const skipped_names = try arena.alloc([]const u8, options.skipped_names.len);
     for (options.skipped_names, skipped_names) |name, *copy| copy.* = try arena.dupe(u8, name);
+    // Each worker kept the skips of the folders it read; sorting makes the
+    // list independent of which worker read which folder.
+    var skipped_count: usize = 0;
+    for (listings) |listing| skipped_count += listing.skipped.len;
+    const skipped = try arena.alloc([]const u8, skipped_count);
+    var skipped_at: usize = 0;
+    for (listings) |listing| {
+        for (listing.skipped) |path| {
+            skipped[skipped_at] = try arena.dupe(u8, path);
+            skipped_at += 1;
+        }
+    }
+    std.mem.sortUnstable([]const u8, skipped, {}, pathLessThan);
 
     // Every allocation comes before `result_arena` is copied into the result:
     // a block the arena adds after the copy would be missing from it and leak.
@@ -305,6 +352,7 @@ pub fn scan(alloc: Allocator, root: []const u8, options: Options, stop: ?*std.at
             .cap_reached = cap_reached,
             .skipped_overlong = shared.overlong.load(.acquire),
             .skipped_names = skipped_names,
+            .skipped = skipped,
             .entries = entries.items,
             .folders = folders.items,
             .sources = stamps,
@@ -341,7 +389,7 @@ fn repositoryRules(arena: Allocator, index_alloc: Allocator, root: []const u8, r
     if (wide.unavailable.len > 0) incomplete.* = true;
     for (loaded.paths) |read| try rules.sources.append(arena, .{ .path = read.path, .identity_only = false, .follow_symlinks = read.follow_symlinks });
     if (settings.excludes_file) |path| try rules.sources.append(arena, .{ .path = path, .identity_only = false, .follow_symlinks = settings.excludes_file_follows_symlinks });
-    for ([_][]const u8{"info/exclude"}) |name| try rules.sources.append(arena, .{ .path = try std.Io.Dir.path.join(arena, &.{ found.common_dir, name }), .identity_only = false });
+    try rules.sources.append(arena, .{ .path = try sources.infoExcludePath(arena, found.common_dir), .identity_only = false });
     for ([_][]const u8{ "index", "HEAD", "commondir" }) |name| try rules.sources.append(arena, .{ .path = try std.Io.Dir.path.join(arena, &.{ found.git_dir, name }), .identity_only = false });
 
     var lists: std.ArrayList(*const ignore.PatternList) = .empty;
@@ -482,6 +530,7 @@ fn listDirectory(shared: *Shared, worker: *Worker, job: Job, children: *std.Arra
     const shares_rule_path = !rules.repository or std.mem.eql(u8, job.rule_path, job.rel);
     var files: std.ArrayList([]const u8) = .empty;
     var child_entries: std.ArrayList(Child) = .empty;
+    var skipped: std.ArrayList([]const u8) = .empty;
     var saw_dot_git = false;
     var iterator = dir.iterate();
     while (true) {
@@ -496,7 +545,18 @@ fn listDirectory(shared: *Shared, worker: *Worker, job: Job, children: *std.Arra
             continue;
         }
         listing.has_entries = true;
-        if (!rules.repository and rules.skipped(entry.name)) continue;
+        if (!rules.repository and rules.skipped(entry.name)) {
+            // Kept so a listing can name what it left out
+            // (`tests/tla/indexer/SkipNote.tla` NoteHonest). A path over the
+            // limit can't be named, so it counts as overlong instead.
+            const skipped_rel = try joinPath(arena, job.rel, entry.name);
+            if (skipped_rel.len > rules.max_path_bytes) {
+                _ = shared.overlong.fetchAdd(1, .acq_rel);
+            } else {
+                try skipped.append(arena, skipped_rel);
+            }
+            continue;
+        }
 
         const rel = try joinPath(arena, job.rel, entry.name);
         const rule_path = if (shares_rule_path) rel else try joinPath(arena, job.rule_path, entry.name);
@@ -551,6 +611,7 @@ fn listDirectory(shared: *Shared, worker: *Worker, job: Job, children: *std.Arra
     }
     listing.files = files.items;
     listing.children = child_entries.items;
+    listing.skipped = skipped.items;
     const total = shared.collected.fetchAdd(files.items.len + child_entries.items.len, .acq_rel) + files.items.len + child_entries.items.len;
     if (total > shared.collect_limit) {
         if (!shared.limit_reached.swap(true, .acq_rel)) {
@@ -571,7 +632,7 @@ fn joinPath(arena: Allocator, parent: []const u8, name: []const u8) Allocator.Er
 
 /// Applies git's folder rules bottom-up and gathers the visible entries.
 /// `out` and its paths use `arena`; the bookkeeping uses `scratch`.
-fn assemble(arena: Allocator, scratch: Allocator, listings: []const *const Listing, repository: bool, out: *std.ArrayList(Entry)) Allocator.Error!void {
+fn assemble(arena: Allocator, scratch: Allocator, shared: *Shared, listings: []const *const Listing, repository: bool, out: *std.ArrayList(Entry)) (Allocator.Error || error{Canceled})!void {
     var by_path: std.StringHashMapUnmanaged(usize) = .empty;
     try by_path.ensureTotalCapacity(scratch, @intCast(listings.len));
     for (listings, 0..) |listing, index| by_path.putAssumeCapacity(listing.rel, index);
@@ -610,6 +671,7 @@ fn assemble(arena: Allocator, scratch: Allocator, listings: []const *const Listi
     }
     try out.ensureTotalCapacityPrecise(arena, out.items.len + count);
     for (listings, 0..) |listing, index| {
+        if (shared.canceledNow()) return error.Canceled;
         if (!visible[index]) continue;
         for (listing.files) |path| out.appendAssumeCapacity(.{ .path = try arena.dupe(u8, path), .kind = .file });
         for (listing.children) |child| {
@@ -623,6 +685,10 @@ fn childShown(child: Child, by_path: *const std.StringHashMapUnmanaged(usize), v
         .boundary => true,
         .entered => if (by_path.get(child.rel)) |child_index| visible[child_index] else true,
     };
+}
+
+fn pathLessThan(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
 }
 
 fn entryLessThan(_: void, a: Entry, b: Entry) bool {
@@ -800,9 +866,13 @@ test "plain scan applies .gitignore files and the skipped names, also below an i
         .{ .path = "sub", .kind = .directory },
         .{ .path = "tracked.txt", .kind = .file },
     });
+    // What the names left out, a file named like a skipped folder included,
+    // so a listing can say so.
+    try expectSkipped(result, &.{ "build", "node_modules", "sub/dist" });
 
     var custom = try scan(std.testing.allocator, try std.Io.Dir.path.join(arena, &.{ tree.root, "repo/plain" }), .{ .skipped_names = &.{"src"} }, null);
     defer custom.deinit();
+    try expectSkipped(custom, &.{"src"});
     try expectEntries(custom, &.{
         .{ .path = ".gitignore", .kind = .file },
         .{ .path = "build", .kind = .directory },
@@ -814,6 +884,58 @@ test "plain scan applies .gitignore files and the skipped names, also below an i
         .{ .path = "sub/dist", .kind = .file },
         .{ .path = "tracked.txt", .kind = .file },
     });
+}
+
+fn expectSkipped(result: Result, expected: []const []const u8) !void {
+    try std.testing.expectEqual(expected.len, result.tree.skipped.len);
+    for (expected, result.tree.skipped) |want, have| try std.testing.expectEqualStrings(want, have);
+}
+
+test "a plain scan records each entry it skipped by name, the same with one worker or many" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The temporary folder sits below an ignored path, so plain rules apply.
+    var tree = try TestTree.init(arena);
+    defer tree.tmp.cleanup();
+    for (0..200) |i| {
+        try tree.file(try arena.print("w/p{d:0>3}/src/a.js", .{i}), "x");
+        try tree.file(try arena.print("w/p{d:0>3}/dist/b.js", .{i}), "x");
+        // Inside a skipped folder, so never read.
+        try tree.file(try arena.print("w/p{d:0>3}/dist/build/c.js", .{i}), "x");
+        try tree.file(try arena.print("w/p{d:0>3}/node_modules/m/d.js", .{i}), "x");
+    }
+    const root = try std.Io.Dir.path.join(arena, &.{ tree.root, "w" });
+
+    var serial = try scan(std.testing.allocator, root, .{ .max_workers = 1 }, null);
+    defer serial.deinit();
+    try std.testing.expect(!serial.tree.repository);
+    try std.testing.expectEqual(@as(usize, 400), serial.tree.skipped.len);
+    try std.testing.expectEqualStrings("p000/dist", serial.tree.skipped[0]);
+    try std.testing.expectEqualStrings("p000/node_modules", serial.tree.skipped[1]);
+    try std.testing.expectEqualStrings("p199/node_modules", serial.tree.skipped[399]);
+    // Workers take the folders in any order; the list never changes.
+    for (0..20) |_| {
+        var parallel = try scan(std.testing.allocator, root, .{ .max_workers = 8 }, null);
+        defer parallel.deinit();
+        try std.testing.expectEqual(serial.tree.skipped.len, parallel.tree.skipped.len);
+        for (serial.tree.skipped, parallel.tree.skipped) |a, b| try std.testing.expectEqualStrings(a, b);
+    }
+
+    // A skipped entry whose path is over the limit can't be named, so it
+    // counts as overlong: `p000/node_modules` here, and each `src/a.js`.
+    var short = try scan(std.testing.allocator, root, .{ .max_path_bytes = 10 }, null);
+    defer short.deinit();
+    try std.testing.expectEqual(@as(usize, 200), short.tree.skipped.len);
+    for (short.tree.skipped) |path| try std.testing.expect(std.mem.endsWith(u8, path, "/dist"));
+    try std.testing.expectEqual(@as(usize, 400), short.tree.skipped_overlong);
+
+    // Inside a repository git's rules decide and nothing is skipped by name.
+    try tree.repo(arena, "w", &.{});
+    var repository = try scan(std.testing.allocator, root, .{}, null);
+    defer repository.deinit();
+    try std.testing.expect(repository.tree.repository);
+    try std.testing.expectEqual(@as(usize, 0), repository.tree.skipped.len);
 }
 
 test "scan caps, skips overlong paths, cancels and is the same with one worker or many" {
@@ -874,6 +996,8 @@ test "scan caps, skips overlong paths, cancels and is the same with one worker o
 
     var stop: std.atomic.Value(bool) = .init(true);
     try std.testing.expectError(error.Canceled, scan(std.testing.allocator, root, .{}, &stop));
+    // A stop time already past cancels the same way, with no flag.
+    try std.testing.expectError(error.Canceled, scan(std.testing.allocator, root, .{ .stop_at_ns = tree_mod.nowNs() - 1 }, null));
     try std.testing.expectError(error.RootUnavailable, scan(std.testing.allocator, try std.Io.Dir.path.join(arena, &.{ root, "missing" }), .{}, null));
 }
 

@@ -7,9 +7,11 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runFx } from "../evals/eval-helpers";
+import { RAW_ANSWER, RAW_KEYS, RAW_STATE, expectRawRetry, rawRequests } from "./mcp-raw-rounds";
 import { startIdleDropProxy, type IdleDrop } from "./fixtures/idle-drop-proxy";
 import {
   startContentLengthMcpHttpFixture,
@@ -19,6 +21,7 @@ import {
   MODERN_HTTP_TOOL_RESULT,
   MODERN_MCP_VERSION,
   startModernMcpHttpFixture,
+  structuredDuplicateResult,
   type ModernHttpMode,
 } from "./fixtures/mcp-modern-http";
 import {
@@ -32,6 +35,8 @@ import {
 
 const MODEL = "openai/gpt-5";
 const TOOL_NAME = "mcp_fixture_echo";
+// How the compact view names that tool: its server, then what the tool does.
+const TOOL_ROW = "Fixture to echo";
 
 let cleanupRoot: string | null = null;
 let fixture: ReturnType<typeof startModernMcpHttpFixture> | null = null;
@@ -160,6 +165,22 @@ function toolResultText(
     throw new Error(`Invalid tool result for ${toolCallId}`);
   }
   return output.value;
+}
+
+/** The most a tool result gives the model when the workspace sets no `max_tool_result_bytes`. */
+const DEFAULT_RESULT_CAP_BYTES = 64 * 1024;
+
+/**
+ * What the model gets for an MCP result over the cap (`src/core/mcp/tool_result.zig`
+ * `serialize_capped`): the longest start of the result's text that fits, then the cut marker.
+ */
+function cutModelEnvelope(text: string, originalBytes: number): string {
+  const marker = `\n... [mcp tool result truncated for fixture/${TOOL_NAME}: original ${originalBytes} bytes; cap is ${DEFAULT_RESULT_CAP_BYTES} bytes]\n`;
+  const envelope = (keptBytes: number) =>
+    `{"server":"fixture","tool":"${TOOL_NAME}","result":{"content":[{"type":"text","text":${JSON.stringify(text.slice(0, keptBytes) + marker)}}],"truncated":true,"original_bytes":${originalBytes},"cap_bytes":${DEFAULT_RESULT_CAP_BYTES}}}`;
+  let keptBytes = DEFAULT_RESULT_CAP_BYTES;
+  while (Buffer.byteLength(envelope(keptBytes)) > DEFAULT_RESULT_CAP_BYTES) keptBytes -= 1;
+  return envelope(keptBytes);
 }
 
 function preserveHttpFailure(
@@ -369,6 +390,40 @@ describe("modern MCP Streamable HTTP", () => {
       "server/discover",
       "initialize",
     ]);
+  }, 25_000);
+
+  test.each([
+    ["is missing", (dir: string) => join(dir, "missing.pem")],
+    ["holds no certificate", (dir: string) => { writeFileSync(join(dir, "notes.pem"), "not a certificate\n"); return join(dir, "notes.pem"); }],
+  ])("an SSL_CERT_FILE that %s is the reason an HTTPS server is down", async (_what, makeFile) => {
+    let connections = 0;
+    const listener = createServer((socket) => { connections += 1; socket.destroy(); });
+    await new Promise<void>((resolve) => listener.listen(0, "127.0.0.1", resolve));
+    const port = (listener.address() as AddressInfo).port;
+    const url = `https://127.0.0.1:${port}/mcp`;
+    const root = createRoot("bad-ssl-cert-file", { url });
+    // `fx mcp show` waits out the startup time of a server that is retrying.
+    writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify({
+      mcp: { fixture: { type: "http", url, startup_timeout_ms: 1_000 } },
+    }));
+    try {
+      const result = await runFx(["mcp", "show", "fixture"], {
+        cwd: root.workspace,
+        env: {
+          HOME: root.home,
+          AI_GATEWAY_API_KEY: undefined,
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_AUTO_UPGRADE: "0",
+          SSL_CERT_FILE: makeFile(root.root),
+        },
+        timeoutMs: 20_000,
+      });
+      expect(result.code).toBe(1);
+      expect(result.stdout).toContain("error      SSL_CERT_FILE is set but could not be read or has no certificate");
+      expect(connections).toBe(0);
+    } finally {
+      listener.close();
+    }
   }, 25_000);
 
   test("top-level mcp add persists HTTP and a later ask calls it", async () => {
@@ -929,6 +984,106 @@ describe("modern MCP Streamable HTTP", () => {
     assertModernWire(fixture);
   }, 30_000);
 
+  test("fresh fx ask sends a structured tool result once when its text repeats it", async () => {
+    fixture = startModernMcpHttpFixture("structured_duplicate");
+    const root = createRoot("structured-duplicate", fixture, 5_000, true);
+    gateway = startToolGateway("Structured duplicate complete.");
+
+    const result = await runFx(
+      ["ask", "--json", "--auto", "--no-save", "Call the duplicate fixture."],
+      {
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway),
+        timeoutMs: 20_000,
+      },
+    );
+
+    preserveHttpFailure("structured-duplicate", root, result, fixture, gateway);
+    expect(JSON.parse(result.stdout).output).toContain(
+      "Structured duplicate complete.",
+    );
+    const modelResult = toolResultText(gateway.requests[2]!.body, "call_mcp");
+    expect(modelResult).toBe(
+      `{"server":"fixture","tool":"${TOOL_NAME}","result":{"content":[],"structuredContent":{"echo":"${MODERN_HTTP_TOOL_RESULT}:hello","ok":true},"isError":false}}`,
+    );
+    expect(modelResult.split(`${MODERN_HTTP_TOOL_RESULT}:hello`)).toHaveLength(2);
+    assertModernWire(fixture);
+  }, 30_000);
+
+  test("fresh fx ask keeps a text copy that carries annotations or _meta as the server sent it", async () => {
+    fixture = startModernMcpHttpFixture("structured_duplicate_annotated");
+    const root = createRoot("structured-duplicate-annotated", fixture, 5_000, true);
+    gateway = startToolGateway("Structured annotated complete.");
+
+    const result = await runFx(
+      ["ask", "--json", "--auto", "--no-save", "Call the duplicate fixture."],
+      {
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway),
+        timeoutMs: 20_000,
+      },
+    );
+
+    preserveHttpFailure("structured-duplicate-annotated", root, result, fixture, gateway);
+    expect(JSON.parse(result.stdout).output).toContain("Structured annotated complete.");
+    const sent = structuredDuplicateResult("structured_duplicate_annotated", `${MODERN_HTTP_TOOL_RESULT}:hello`)!;
+    // `structuredContent` holds none of an item's `annotations` or `_meta`, so neither item is a copy.
+    expect(toolResultText(gateway.requests[2]!.body, "call_mcp")).toBe(
+      JSON.stringify({ server: "fixture", tool: TOOL_NAME, result: { ...sent, isError: false } }),
+    );
+    assertModernWire(fixture);
+  }, 30_000);
+
+  test("fresh fx ask gives the model an error result whole when its text repeats its structured content", async () => {
+    fixture = startModernMcpHttpFixture("structured_duplicate_error");
+    const root = createRoot("structured-duplicate-error", fixture, 5_000, true);
+    gateway = startToolGateway("Structured error complete.");
+
+    const result = await runFx(
+      ["ask", "--json", "--auto", "--no-save", "Call the duplicate fixture."],
+      {
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway),
+        timeoutMs: 20_000,
+      },
+    );
+
+    preserveHttpFailure("structured-duplicate-error", root, result, fixture, gateway);
+    expect(JSON.parse(result.stdout).output).toContain("Structured error complete.");
+    const sent = structuredDuplicateResult("structured_duplicate_error", `${MODERN_HTTP_TOOL_RESULT}:hello`)!;
+    // Nothing is dropped from an error result: the model gets its content as the server sent it.
+    expect(toolResultText(gateway.requests[2]!.body, "call_mcp", "error-text")).toBe(
+      JSON.stringify({ server: "fixture", tool: TOOL_NAME, result: sent }),
+    );
+    assertModernWire(fixture);
+  }, 30_000);
+
+  test("fresh fx ask keeps the text copy of a structured result too large to reach the model whole", async () => {
+    fixture = startModernMcpHttpFixture("structured_duplicate_large");
+    const root = createRoot("structured-duplicate-large", fixture, 5_000, true);
+    gateway = startToolGateway("Structured large complete.");
+
+    const result = await runFx(
+      ["ask", "--json", "--auto", "--no-save", "Call the duplicate fixture."],
+      {
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway),
+        timeoutMs: 20_000,
+      },
+    );
+
+    preserveHttpFailure("structured-duplicate-large", root, result, fixture, gateway);
+    expect(JSON.parse(result.stdout).output).toContain("Structured large complete.");
+    const sent = structuredDuplicateResult("structured_duplicate_large", `${MODERN_HTTP_TOOL_RESULT}:hello`)!;
+    const whole = JSON.stringify({ server: "fixture", tool: TOOL_NAME, result: { ...sent, isError: false } });
+    // A result over the cap keeps only the start of its text, and its structuredContent goes, so the
+    // text copy stays: the model gets the first part of the data, not just the cut marker.
+    expect(toolResultText(gateway.requests[2]!.body, "call_mcp")).toBe(
+      cutModelEnvelope(sent.content[0]!.text, Buffer.byteLength(whole)),
+    );
+    assertModernWire(fixture);
+  }, 30_000);
+
   test.skipIf(!tmuxAvailable())(
     "the TUI resumes a modern HTTP operation after validated form elicitation",
     async () => {
@@ -978,6 +1133,34 @@ describe("modern MCP Streamable HTTP", () => {
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     30_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "the TUI gives an HTTP round's keys and requestState back as the server wrote them",
+    async () => {
+      fixture = startModernMcpHttpFixture("mrtr_raw", undefined, 0, [{ requests: rawRequests(RAW_KEYS), state: RAW_STATE }]);
+      const root = createRoot("tui-mrtr-raw", fixture);
+      gateway = startToolGateway("HTTP raw round complete.");
+      tui = await TmuxSession.create({
+        isolated: true,
+        cwd: root.workspace,
+        width: 120,
+        height: 40,
+        env: fixtureEnv(root, gateway),
+      });
+      await tui.waitForComposer(15_000);
+      await tui.sendText("Call the HTTP MCP fixture.");
+      for (const field of ["f1", "f2", "f3"]) {
+        await tui.waitForText(`requests ${field}`, 20_000);
+        await tui.sendKeys("1");
+        await tui.waitForText(`- ${field}: true`, 20_000);
+        await tui.sendKeys("1");
+      }
+      await tui.waitForText("HTTP raw round complete.", 20_000);
+      expect(fixture.rawCalls).toHaveLength(2);
+      expectRawRetry(fixture.rawCalls[1], RAW_KEYS, ["f1", "f2", "f3"].map((field) => RAW_ANSWER.accept(field)), RAW_STATE);
+    },
+    60_000,
   );
 
   test("mixed SSE delimiters complete across chunks without waiting for EOF", async () => {
@@ -1143,6 +1326,76 @@ describe("modern MCP Streamable HTTP", () => {
     ]);
   }, 30_000);
 
+  test("an HTTP server that loses two calls in a row is started again, and the third call works", async () => {
+    const lostArgument = "lost-call-argument-text";
+    const bearerToken = "lost-restart-bearer-secret";
+    fixture = startModernMcpHttpFixture("json", undefined, 2);
+    const root = createRoot("lost-restart", fixture);
+    writeFileSync(
+      join(root.home, ".fx", "mcp.json"),
+      JSON.stringify({
+        mcp: {
+          fixture: {
+            type: "http",
+            url: fixture.url,
+            bearer_token_env: "MCP_LOST_RESTART_BEARER",
+          },
+        },
+      }),
+    );
+    gateway = startFakeGateway([
+      fakeGatewayToolCall("lost_select", "toolbox", { open: TOOL_NAME }),
+      fakeGatewayToolCall("lost_call_1", "toolbox", { run: TOOL_NAME, arguments: { text: lostArgument } }),
+      fakeGatewayToolCall("lost_call_2", "toolbox", { run: TOOL_NAME, arguments: { text: lostArgument } }),
+      fakeGatewayToolCall("lost_call_3", "toolbox", { run: TOOL_NAME, arguments: { text: "after-restart-argument" } }),
+      fakeGatewayFinalText("LOST_CALLS_RESTARTED"),
+    ], {
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+    });
+
+    const result = await runFx(
+      ["ask", "--json", "--auto", "--no-save", "Call the echo tool three times."],
+      {
+        cwd: root.workspace,
+        env: { ...fixtureEnv(root, gateway), MCP_LOST_RESTART_BEARER: bearerToken },
+        timeoutMs: 30_000,
+      },
+    );
+
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.stdout).output).toContain("LOST_CALLS_RESTARTED");
+    expect(toolResultText(gateway.requests[2]!.body, "lost_call_1", "error-text")).toContain("the server went away");
+    expect(toolResultText(gateway.requests[3]!.body, "lost_call_2", "error-text")).toContain("the server went away");
+    expect(toolResultText(gateway.requests[4]!.body, "lost_call_3")).toContain(MODERN_HTTP_TOOL_RESULT);
+    // The second detection comes after the second broken call, and call 3 goes out after it.
+    expect(
+      fixture.requests
+        .map((entry) => entry.message.method)
+        .filter((method) => method === "server/discover" || method === "tools/call"),
+    ).toEqual(["server/discover", "tools/call", "tools/call", "server/discover", "tools/call"]);
+    expect(fixture.brokenCalls).toBe(2);
+    for (const request of fixture.requests) {
+      expect(request.headers.authorization).toBe(`Bearer ${bearerToken}`);
+    }
+
+    const trace = readFileSync(root.traceLogPath, "utf8");
+    expect(
+      trace
+        .split("\n")
+        .filter((line) => line.includes("MCP call lost"))
+        .map((line) => line.slice(line.indexOf("MCP call lost"))),
+    ).toEqual([
+      "MCP call lost server=fixture transport=http why=stream_ended protocol=2026-07-28 status=200 restarted=false",
+      "MCP call lost server=fixture transport=http why=stream_ended protocol=2026-07-28 status=200 restarted=true",
+    ]);
+    expect(trace).not.toContain("why=unknown");
+    expect(trace).not.toContain(bearerToken);
+    expect(trace).not.toContain(lostArgument);
+    expect(trace).not.toContain("after-restart-argument");
+    expect(result.stdout).not.toContain(bearerToken);
+    expect(result.stderr).not.toContain(bearerToken);
+  }, 60_000);
+
   test("matching final SSE response closes a held-open response body", async () => {
     fixture = startModernMcpHttpFixture("held_open_final");
     const root = createRoot("held-open-final", fixture, 1_000);
@@ -1234,7 +1487,7 @@ describe("modern MCP Streamable HTTP", () => {
       ).toBe(true);
 
       await tui.sendInterruptEscapePair(10_000);
-      await tui.waitForText(`Cancelled ${TOOL_NAME}`, 10_000);
+      await tui.waitForText(`Cancelled using ${TOOL_ROW}`, 10_000);
       const cancelDeadline = Date.now() + 5_000;
       while (fixture.cancelledCalls === 0 && Date.now() < cancelDeadline) {
         await Bun.sleep(25);

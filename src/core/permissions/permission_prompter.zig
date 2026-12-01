@@ -12,6 +12,13 @@ const Allocator = std.mem.Allocator;
 pub const Prompter = struct {
     observer: ?*observation.Observer = null,
     cancel_flag: ?*const std.atomic.Value(bool) = null,
+    /// A person answers this prompter, as in the terminal or an ACP client.
+    /// False when a model answers, as a parent agent answers the subagent
+    /// it started, or when no one may be watching, as in `fx ask`. Only a
+    /// person may approve an action whose safety review gave no decision,
+    /// so the review's hold stands otherwise
+    /// (`tests/tla/auto_classifier/ReviewWait.tla` OnlyPersonAsked).
+    person_answers: bool = false,
     context: *anyopaque,
     request_fn: *const fn (
         *anyopaque,
@@ -21,7 +28,7 @@ pub const Prompter = struct {
         ?*const diff_mod.FileReview,
         ?[]const types.PermissionGrant,
     ) anyerror!permission_request.OwnedPermissionResponse,
-    retain_grant_fn: ?*const fn (*anyopaque, []const u8, []const u8) anyerror!void = null,
+    retain_grant_fn: ?*const fn (*anyopaque, []const u8, []const u8, u64) anyerror!void = null,
 
     pub fn request(
         self: Prompter,
@@ -47,9 +54,9 @@ pub const Prompter = struct {
         return response;
     }
 
-    pub fn retainGrant(self: Prompter, tool_name: []const u8, target_path: []const u8) anyerror!bool {
+    pub fn retainGrant(self: Prompter, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) anyerror!bool {
         const retain = self.retain_grant_fn orelse return false;
-        try retain(self.context, tool_name, target_path);
+        try retain(self.context, tool_name, target_path, shell_epoch);
         return true;
     }
 };

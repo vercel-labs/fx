@@ -9,8 +9,11 @@ const types = @import("../core/shared/types.zig");
 const gateway_client = @import("client.zig");
 const chat_completions_protocol = @import("chat_completions_protocol.zig");
 const responses_protocol = @import("responses_protocol.zig");
+const vercel_model_policy = @import("vercel_model_policy.zig");
+const tool_call_ids = @import("tool_call_ids.zig");
 const sse_stream = @import("sse.zig");
 const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
+const provider_set = @import("../core/gateway/provider_set.zig");
 
 const Allocator = std.mem.Allocator;
 const endpoint = "https://chatgpt.com/backend-api/codex/responses";
@@ -39,6 +42,9 @@ pub const agent_stream_provider = stream_provider.Provider{
     .stream_fn = streamCompletion,
     .build_request_fn = buildRequestForProvider,
     .project_replay_fn = responses_protocol.selectReplayParts,
+    // Codex sends its replies' encrypted reasoning back, and GPT-6 and later
+    // keep it only after the exact messages it was written after.
+    .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
 };
 
 fn validateModel(model: []const u8) !void {
@@ -47,6 +53,15 @@ fn validateModel(model: []const u8) !void {
         if (byte <= 0x20 or byte == 0x7f) return error.InvalidOpenAICodexModel;
     }
 }
+
+/// The capabilities every Codex provider bundle declares, in the CLI and in
+/// libfx. `buildRequest` never writes an output limit, so a resend that only
+/// raises the limit would repeat the request. The Codex models catalog lists
+/// every model the account can use, so it checks subagent overrides.
+pub const bundle_capabilities: provider_set.Bundle.Capabilities = .{
+    .sends_output_limit = false,
+    .authoritative_model_catalog = true,
+};
 
 pub fn buildRequest(
     alloc: Allocator,
@@ -78,10 +93,17 @@ pub fn buildRequest(
     const writer = &out.writer;
     try writer.writeAll("{\"model\":");
     try std.json.Stringify.value(request.model, .{}, writer);
-    try writer.writeAll(",\"store\":false,\"stream\":true,\"instructions\":");
+    try writer.writeAll(",\"store\":false,\"stream\":true,\"input\":[");
+    // The stable prompt leads `input`, so later requests share its bytes as a cached prefix.
+    try writer.writeAll("{\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":");
     try std.json.Stringify.value(instructions.written(), .{}, writer);
-    try writer.writeAll(",\"input\":[");
+    try writer.writeAll("}]}");
+    const developer_end = out.written().len;
+    try writer.writeByte(',');
+    const items_start = out.written().len;
     try writeResponsesInput(writer, std.heap.c_allocator, projected orelse request.messages, request.verified_images, budget);
+    // No message wrote an item, so drop the separator: JSON has no trailing comma.
+    if (out.written().len == items_start) out.shrinkRetainingCapacity(developer_end);
     try writer.writeByte(']');
 
     _ = try responses_protocol.writeTools(writer, alloc, request.tools);
@@ -370,6 +392,7 @@ pub fn completeFromStream(
         request.content_capture_limit,
         .{},
         progress,
+        .{ .messages = request.messages, .current_turn_messages = request.current_turn_messages },
     );
     errdefer {
         var owned = stream_provider.Result{ .completed = .{
@@ -396,8 +419,9 @@ fn consumeSse(
     content_capture_limit: ?usize,
     limits: CodexLimits,
     progress: ?sse_stream.Progress,
+    conversation: tool_call_ids.Conversation,
 ) !types.ModelCompletion {
-    var reducer = responses_protocol.Reducer.init(alloc);
+    var reducer = try responses_protocol.Reducer.init(alloc, conversation);
     defer reducer.deinit(alloc);
     var sse: sse_stream.Reader = .{ .max_event_bytes = max_sse_line_bytes, .progress = progress };
     defer sse.deinit(alloc);
@@ -444,6 +468,12 @@ fn mapReducerError(err: anyerror) anyerror {
     };
 }
 
+test "OpenAI Codex replies bind their reasoning from GPT-6 on, and Codex writes no compaction block" {
+    try std.testing.expect(agent_stream_provider.bindsReasoning("gpt-6.1-sol"));
+    try std.testing.expect(!agent_stream_provider.bindsReasoning("gpt-5.4-mini"));
+    try std.testing.expect(agent_stream_provider.providerCompaction("gpt-6.1-sol") == null);
+}
+
 test "OpenAI Codex request uses Responses input and converts AI SDK tool schemas" {
     const read_file_schema = model_tool_schema.FunctionSchema{
         .name = "read_file",
@@ -471,13 +501,128 @@ test "OpenAI Codex request uses Responses input and converts AI SDK tool schemas
     defer std.testing.allocator.free(body);
 
     try std.testing.expect(std.mem.find(u8, body, "\"model\":\"gpt-5.4\"") != null);
-    try std.testing.expect(std.mem.find(u8, body, "\"instructions\":\"Be concise.\"") != null);
+    try std.testing.expect(std.mem.find(u8, body, "\"input\":[{\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":\"Be concise.\"}]},") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"type\":\"function_call_output\"") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"encrypted_content\":\"opaque\"") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"parameters\":{\"type\":\"object\",\"properties\":{}}") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"reasoning\":{\"effort\":\"high\"") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"service_tier\":\"priority\"") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"max_output_tokens\"") == null);
+}
+
+test "OpenAI Codex sends the instructions as one developer item first in input" {
+    const instructions = [_]types.ChatMessage{
+        .{ .role = .system, .content = "Be concise." },
+        .{ .role = .system, .content = "Use tools." },
+    };
+    const messages = [_]types.ChatMessage{.{ .role = .user, .content = "Hello." }};
+    const body = try buildRequest(std.testing.allocator, .{
+        .model = "gpt-5.6-sol",
+        .instructions = &instructions,
+        .messages = &messages,
+        .tool_choice = .none,
+        .provider_options = .{},
+    });
+    defer std.testing.allocator.free(body);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{});
+    defer parsed.deinit();
+    const input = parsed.value.object.get("input").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), input.len);
+    try std.testing.expectEqualStrings("developer", input[0].object.get("role").?.string);
+    const part = input[0].object.get("content").?.array.items[0].object;
+    try std.testing.expectEqualStrings("input_text", part.get("type").?.string);
+    try std.testing.expectEqualStrings("Be concise.\n\nUse tools.", part.get("text").?.string);
+    try std.testing.expectEqualStrings("user", input[1].object.get("role").?.string);
+    try std.testing.expect(parsed.value.object.get("instructions") == null);
+}
+
+test "OpenAI Codex sends the default developer item when no instruction text is set" {
+    const messages = [_]types.ChatMessage{.{ .role = .user, .content = "Hello." }};
+    const body = try buildRequest(std.testing.allocator, .{
+        .model = "gpt-5.6-sol",
+        .messages = &messages,
+        .tool_choice = .none,
+        .provider_options = .{},
+    });
+    defer std.testing.allocator.free(body);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{});
+    defer parsed.deinit();
+    const input = parsed.value.object.get("input").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), input.len);
+    try std.testing.expectEqualStrings("developer", input[0].object.get("role").?.string);
+    const part = input[0].object.get("content").?.array.items[0].object;
+    try std.testing.expectEqualStrings("You are a helpful assistant.", part.get("text").?.string);
+    try std.testing.expect(parsed.value.object.get("instructions") == null);
+}
+
+test "OpenAI Codex sends only the developer item when a request has no messages" {
+    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "Be concise." }};
+    const body = try buildRequest(std.testing.allocator, .{
+        .model = "gpt-5.6-sol",
+        .instructions = &instructions,
+        .messages = &.{},
+        .tool_choice = .none,
+        .provider_options = .{},
+    });
+    defer std.testing.allocator.free(body);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{});
+    defer parsed.deinit();
+    const input = parsed.value.object.get("input").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), input.len);
+    try std.testing.expectEqualStrings("developer", input[0].object.get("role").?.string);
+    const part = input[0].object.get("content").?.array.items[0].object;
+    try std.testing.expectEqualStrings("Be concise.", part.get("text").?.string);
+    try std.testing.expect(parsed.value.object.get("instructions") == null);
+}
+
+test "OpenAI Codex keeps the body valid when no message writes an input item" {
+    const messages = [_]types.ChatMessage{.{ .role = .assistant }};
+    const body = try buildRequest(std.testing.allocator, .{
+        .model = "gpt-5.6-sol",
+        .messages = &messages,
+        .tool_choice = .none,
+        .provider_options = .{},
+    });
+    defer std.testing.allocator.free(body);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{});
+    defer parsed.deinit();
+    const input = parsed.value.object.get("input").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), input.len);
+    try std.testing.expectEqualStrings("developer", input[0].object.get("role").?.string);
+}
+
+test "OpenAI Codex keeps the developer item byte-identical across turns of a session" {
+    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "Be concise." }};
+    const first_turn = [_]types.ChatMessage{.{ .role = .user, .content = "Hello." }};
+    const later_turn = [_]types.ChatMessage{
+        .{ .role = .user, .content = "Hello." },
+        .{ .role = .assistant, .content = "Hi." },
+        .{ .role = .user, .content = "More." },
+    };
+    const first = try buildRequest(std.testing.allocator, .{
+        .model = "gpt-5.6-sol",
+        .instructions = &instructions,
+        .messages = &first_turn,
+        .tool_choice = .none,
+        .provider_options = .{},
+    });
+    defer std.testing.allocator.free(first);
+    const later = try buildRequest(std.testing.allocator, .{
+        .model = "gpt-5.6-sol",
+        .instructions = &instructions,
+        .messages = &later_turn,
+        .tool_choice = .none,
+        .provider_options = .{},
+    });
+    defer std.testing.allocator.free(later);
+
+    const developer_first = "\"input\":[{\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":\"Be concise.\"}]},";
+    try std.testing.expect(std.mem.find(u8, first, developer_first) != null);
+    try std.testing.expect(std.mem.find(u8, later, developer_first) != null);
 }
 
 fn makeSizedProviderState(alloc: Allocator, size: usize) ![]u8 {
@@ -712,6 +857,7 @@ test "OpenAI Codex SSE maps text reasoning tools and usage" {
         null,
         .{},
         null,
+        .{},
     );
     defer {
         if (completion.content) |value| std.testing.allocator.free(@constCast(value));
@@ -749,6 +895,7 @@ fn consumeOpenAICodexTestSse(sse_text: []const u8, limits: CodexLimits) !types.M
         null,
         limits,
         null,
+        .{},
     );
 }
 
@@ -799,12 +946,15 @@ test "OpenAI Codex rejects cumulative event and byte limits" {
     );
 }
 
-test "OpenAI Codex rejects oversized streamed tool identities" {
-    try expectOpenAICodexSseError(
-        error.OpenAICodexToolCallLimitExceeded,
-        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"call\",\"name\":\"ok\"}}\n\n",
+test "OpenAI Codex gives an oversized call id an fx id and rejects an oversized tool name" {
+    const completion = try consumeOpenAICodexTestSse(
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"call\",\"name\":\"ok\"}}\n\n" ++
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"call\",\"name\":\"ok\",\"arguments\":\"{}\"}}\n\n" ++
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
         .{ .tool_identity_bytes = 3 },
     );
+    defer freeOpenAICodexTestCompletion(completion);
+    try std.testing.expectEqualStrings("fx_call_1", completion.tool_calls[0].id);
     try expectOpenAICodexSseError(
         error.OpenAICodexToolCallLimitExceeded,
         "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"ok\",\"name\":\"read\"}}\n\n",
@@ -934,7 +1084,7 @@ fn fuzzResponsesChunkedStream(_: void, smith: *std.testing.Smith) !void {
     var source = fixed.limited(.unlimited, read_buffer);
     var deltas: stream_fuzz.Deltas = .{ .alloc = arena };
     var cancelled = std.atomic.Value(bool).init(false);
-    const completion = try consumeSse(std.testing.allocator, &source.interface, &deltas, stream_fuzz.Deltas.onContent, null, stream_fuzz.Deltas.onReasoning, null, &cancelled, null, .{}, null);
+    const completion = try consumeSse(std.testing.allocator, &source.interface, &deltas, stream_fuzz.Deltas.onContent, null, stream_fuzz.Deltas.onReasoning, null, &cancelled, null, .{}, null, .{});
     defer {
         if (completion.content) |value| std.testing.allocator.free(@constCast(value));
         types.freeToolCallSlice(std.testing.allocator, @constCast(completion.tool_calls));
@@ -958,4 +1108,35 @@ test "a Codex event that is not JSON resends, and a duplicate key still ends the
     try std.testing.expect(gateway_client.networkFailureEvidence(error.MalformedOpenAICodexSseEvent, .possibly_sent) != null);
     try expectOpenAICodexSseError(error.InvalidOpenAICodexSseEvent, partial ++ "data: {\"type\":\"a\",\"type\":\"b\"}\n\n", .{});
     try std.testing.expect(gateway_client.networkFailureEvidence(error.InvalidOpenAICodexSseEvent, .possibly_sent) == null);
+}
+
+test "eb03: ChatMessage.input_id leaves Codex request body byte-identical" {
+    const alloc = std.testing.allocator;
+    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "Be concise." }};
+    const without_id = [_]types.ChatMessage{
+        .{ .role = .user, .content = "initial prompt" },
+        .{ .role = .assistant, .content = "working" },
+        .{ .role = .user, .content = "follow up steer", .restored_steering = true },
+    };
+    var with_id = without_id;
+    with_id[0].input_id = 42;
+    with_id[2].input_id = 43;
+
+    const body_without = try buildRequest(alloc, .{
+        .model = "gpt-5",
+        .instructions = &instructions,
+        .messages = &without_id,
+        .tool_choice = .auto,
+        .provider_options = .{},
+    });
+    defer alloc.free(body_without);
+    const body_with = try buildRequest(alloc, .{
+        .model = "gpt-5",
+        .instructions = &instructions,
+        .messages = &with_id,
+        .tool_choice = .auto,
+        .provider_options = .{},
+    });
+    defer alloc.free(body_with);
+    try std.testing.expectEqualStrings(body_without, body_with);
 }

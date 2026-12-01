@@ -11,8 +11,13 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { FX_BIN, HAS_API_KEY } from "../evals/eval-helpers";
+import { dirname, join } from "node:path";
+import {
+  cleanupIsolatedTestHome,
+  createIsolatedTestHome,
+  FX_BIN,
+  HAS_API_KEY,
+} from "../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -20,29 +25,14 @@ import {
   startDynamicFakeGateway,
   TmuxSession,
   tmuxAvailable,
+  shellQuote,
 } from "./tmux-helpers";
+import { ignoresFileModes } from "./file-modes";
 
 const SKIP = !tmuxAvailable() || !HAS_API_KEY;
 const SKIP_TMUX = !tmuxAvailable();
 const TIMEOUT = 30_000;
-
-/// Whether this process can write into a folder whose mode forbids it, as root
-/// or a sandbox that holds every capability can.
-function ignoresFileModes(): boolean {
-  const probe = mkdtempSync(join(tmpdir(), "fx-e2e-mode-probe-"));
-  try {
-    chmodSync(probe, 0o500);
-    try {
-      writeFileSync(join(probe, "probe"), "");
-      return true;
-    } catch {
-      return false;
-    }
-  } finally {
-    chmodSync(probe, 0o700);
-    rmSync(probe, { recursive: true, force: true });
-  }
-}
+const MODERN_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
 
 /// Whether `chflags` can make a file immutable here, as macOS can and Linux
 /// cannot without root.
@@ -83,7 +73,8 @@ describe.skipIf(SKIP)("tui: startup and exit", () => {
       session = await TmuxSession.create();
       await session.waitForComposer(10_000);
       await session.sendText("/help");
-      const pane = await session.waitForText("Commands 41", 5_000);
+      const pane = await session.waitForText("Commands 45", 5_000);
+", 5_000);
       expect(pane).toContain("[All]");
       expect(pane).toContain("tab category");
       expect(pane).toContain("enter open");
@@ -222,7 +213,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
       writeFileSync(headPath, "ref: refs/heads/initial-branch\n");
       writeFileSync(
         join(home, ".fx", "settings.json"),
-        `${JSON.stringify({ statusLine: { workspace: true }, fast_mode: false })}\n`,
+        `${JSON.stringify({ status_line: { workspace: true }, fast_mode: false })}\n`,
       );
       writeFileSync(stderrPath, "");
 
@@ -432,7 +423,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
         });
         await session.waitForComposer(10_000);
         await session.sendText("first fixture prompt");
-        await session.waitForText("FIXTURE_REPLY_OK", 10_000);
+        await session.waitForReplyAndTurnEnd("FIXTURE_REPLY_OK", 10_000);
         await session.sendText("/new");
         await session.waitForPane((pane) => pane.includes(banner) && hasEmptyComposer(pane), 10_000);
         const history = await session.captureFullScrollback();
@@ -469,7 +460,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
 
       try {
         session = await TmuxSession.create({
-          cmd: `${FX_BIN} "fix the launch prompt fixture"`,
+          cmd: `${shellQuote(FX_BIN)} "fix the launch prompt fixture"`,
           cwd: root,
           env: {
             HOME: home,
@@ -533,7 +524,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
       try {
         writeFileSync(stderrPath, "");
         session = await TmuxSession.create({
-          cmd: `${FX_BIN} "first launch fixture prompt"`,
+          cmd: `${shellQuote(FX_BIN)} "first launch fixture prompt"`,
           cwd: root,
           env,
           stderrPath,
@@ -549,7 +540,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
         expect(readFileSync(stderrPath, "utf8")).toBe("");
 
         session = await TmuxSession.create({
-          cmd: `${FX_BIN} -c "second launch fixture prompt"`,
+          cmd: `${shellQuote(FX_BIN)} -c "second launch fixture prompt"`,
           cwd: root,
           env,
           stderrPath,
@@ -943,7 +934,7 @@ describe.skipIf(SKIP_TMUX)("tui: startup errors", () => {
       mkdirSync(join(home, ".fx", "sessions"), { recursive: true });
       writeFileSync(join(home, ".fx", "sessions", "v2"), "not a folder\n");
       writeFileSync(stderrPath, "");
-      const quotedFx = `'${FX_BIN.replaceAll("'", "'\\''")}'`;
+      const quotedFx = shellQuote(FX_BIN);
 
       try {
         session = await TmuxSession.create({
@@ -981,14 +972,18 @@ describe.skipIf(SKIP_TMUX)("tui: startup errors", () => {
     async () => {
       // A file-size limit of zero fails the tape's first write as a full disk
       // does. The limit also covers a stderr file, so the message is read from
-      // the pane.
+      // the pane. It also stops an instrumented build's profile writer, so the
+      // script points LLVM_PROFILE_FILE into this test's folder: the empty
+      // profile then stays out of the PGSO training profiles. Unsetting it is
+      // not enough, because the Linux instrumented build falls back to a
+      // profile path inside the training folder.
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-recording-fault-")));
       const home = join(root, "home");
       const limited = join(root, "limited.sh");
       mkdirSync(home, { recursive: true });
       writeFileSync(
         limited,
-        `#!/bin/sh\ntrap '' XFSZ\nulimit -f 0\nexec '${FX_BIN.replaceAll("'", "'\\''")}'\n`,
+        `#!/bin/sh\ntrap '' XFSZ\nLLVM_PROFILE_FILE=${shellQuote(join(root, "limited-%p.profraw"))}\nexport LLVM_PROFILE_FILE\nulimit -f 0\nexec ${shellQuote(FX_BIN)}\n`,
         { mode: 0o700 },
       );
 
@@ -1113,7 +1108,7 @@ describe.skipIf(SKIP_TMUX)("tui: startup errors", () => {
 
 describe.skipIf(SKIP_TMUX)("tui: credential onboarding", () => {
   test(
-    "/setup opens the inline provider picker columns",
+    "/provider opens the inline provider picker columns",
     async () => {
       const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-direct-setup-")));
       session = await TmuxSession.create({
@@ -1128,7 +1123,7 @@ describe.skipIf(SKIP_TMUX)("tui: credential onboarding", () => {
       });
 
       await session.waitForComposer(TIMEOUT);
-      await session.sendText("/setup");
+      await session.sendText("/provider");
       const picker = await session.waitForPane(
         (pane) =>
           pane.includes("/provider") &&
@@ -1139,10 +1134,6 @@ describe.skipIf(SKIP_TMUX)("tui: credential onboarding", () => {
       );
       expect(picker).not.toContain("Connections");
       expect(picker).not.toContain("Credential source");
-      // `/setup` is the deprecated alias of `/provider`. The full notice wraps,
-      // so check the part that names the release.
-      expect(await session.captureFullScrollback()).toContain("/setup is deprecated and stops working in fx 0.0.18; use /login");
-
       await session.sendKeys("Enter");
       await session.waitForPane(
         (pane) => pane.includes("oauth") && pane.includes("api-key"),
@@ -1482,10 +1473,6 @@ describe.skipIf(SKIP_TMUX)("tui: theme notifications", () => {
   const notificationsOff = "\x1b[?2031l";
   const notificationsOn = "\x1b[?2031h";
 
-  function shellQuote(value: string): string {
-    return `'${value.replace(/'/g, "'\\''")}'`;
-  }
-
   function notificationsOnAfterLastOff(bytes: string): boolean {
     const off = bytes.lastIndexOf(notificationsOff);
     return off >= 0 && bytes.indexOf(notificationsOn, off) > off;
@@ -1545,6 +1532,521 @@ describe.skipIf(SKIP_TMUX)("tui: theme notifications", () => {
           session = null;
         }
         rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+});
+
+describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the composer", () => {
+  let gatewayToStop: { stop: () => void } | null = null;
+
+  afterEach(() => {
+    gatewayToStop?.stop();
+    gatewayToStop = null;
+  });
+
+  test(
+    "a new repository sends the launch prompt and starts profile MCP servers at once, and holds an unapproved project server",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-new-folder-prompt-")));
+      const home = realpathSync(createIsolatedTestHome());
+      const repo = join(root, "repo");
+      const stderrPath = join(root, "stderr.log");
+      const profilePidPath = join(repo, "profile-mcp.pid");
+      const profileWireLogPath = join(repo, "profile-mcp-wire.jsonl");
+      const projectPidPath = join(repo, "project-mcp.pid");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(join(repo, ".fx", "skills", "hello"), { recursive: true });
+      execFileSync("git", ["init"], { cwd: repo, stdio: "pipe" });
+      writeFileSync(join(repo, "AGENTS.md"), "# Project instructions\n");
+      writeFileSync(
+        join(repo, ".fx", "skills", "hello", "SKILL.md"),
+        "---\nname: hello\ndescription: Says hello\n---\nSay hello.\n",
+      );
+      writeFileSync(
+        join(home, ".fx", "mcp.json"),
+        `${JSON.stringify({
+          mcp: {
+            profile: {
+              type: "local",
+              command: [process.execPath, MODERN_FIXTURE],
+              enabled: true,
+              environment: {
+                FX_MCP_WIRE_LOG: profileWireLogPath,
+                FX_MCP_PID_PATH: profilePidPath,
+                FX_MCP_MODE: "normal",
+              },
+            },
+          },
+        })}\n`,
+      );
+      writeFileSync(
+        join(repo, ".mcp.json"),
+        `${JSON.stringify({
+          mcpServers: {
+            project: {
+              command: process.execPath,
+              args: [MODERN_FIXTURE],
+              env: { FX_MCP_PID_PATH: projectPidPath, FX_MCP_MODE: "normal" },
+            },
+          },
+        })}\n`,
+      );
+      writeFileSync(stderrPath, "");
+      const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("NEW_FOLDER_OK"));
+      gatewayToStop = gateway;
+      const quotedFx = shellQuote(FX_BIN);
+
+      try {
+        session = await TmuxSession.create({
+          cmd: `${quotedFx} "say hi"`,
+          cwd: repo,
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: "new-folder-fixture-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_TEST_SKIP_ONBOARDING: "1",
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+          },
+          stderrPath,
+          width: 100,
+          height: 30,
+        });
+
+        await session.waitForText("NEW_FOLDER_OK", 15_000);
+        expect(gateway.requestCount()).toBe(1);
+        expect(gateway.requests[0]!.body).toContain("say hi");
+        const grid = await session.capturePaneGrid();
+        expect(grid.join("\n")).not.toContain("Folder access");
+
+        await session.waitForPane(
+          () =>
+            existsSync(profilePidPath) &&
+            existsSync(profileWireLogPath) &&
+            readFileSync(profileWireLogPath, "utf8").includes("\"tools/list\""),
+          10_000,
+        );
+        expect(existsSync(projectPidPath)).toBe(false);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        rmSync(root, { recursive: true, force: true });
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "the home folder opens straight to the composer",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-new-folder-home-")));
+      const home = realpathSync(createIsolatedTestHome());
+      const stderrPath = join(root, "stderr.log");
+      writeFileSync(stderrPath, "");
+
+      try {
+        session = await TmuxSession.create({
+          cwd: home,
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: undefined,
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_TEST_SKIP_ONBOARDING: "1",
+          },
+          stderrPath,
+          width: 100,
+          height: 30,
+        });
+
+        await session.waitForComposer(15_000);
+        const grid = await session.capturePaneGrid();
+        expect(grid.join("\n")).not.toContain("Folder access");
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        rmSync(root, { recursive: true, force: true });
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  const TRUST_LINE =
+    "This repo contains .mcp.json – it's ignored until you trust this folder. Run /trust.";
+
+  function writeTrustRepo(repo: string, pidPath: string, wireLogPath: string): void {
+    mkdirSync(repo);
+    execFileSync("git", ["init"], { cwd: repo, stdio: "pipe" });
+    writeTrustMcpJson(repo, pidPath, wireLogPath);
+  }
+
+  function writeTrustMcpJson(repo: string, pidPath: string, wireLogPath: string): void {
+    writeFileSync(
+      join(repo, ".mcp.json"),
+      `${JSON.stringify({
+        mcpServers: {
+          project: {
+            command: process.execPath,
+            args: [MODERN_FIXTURE],
+            env: {
+              FX_MCP_PID_PATH: pidPath,
+              FX_MCP_WIRE_LOG: wireLogPath,
+              FX_MCP_MODE: "normal",
+            },
+          },
+        },
+      })}\n`,
+    );
+  }
+
+  function startTrustSession(repo: string, home: string, stderrPath: string): Promise<TmuxSession> {
+    return TmuxSession.create({
+      cwd: repo,
+      env: {
+        HOME: home,
+        AI_GATEWAY_API_KEY: undefined,
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_TEST_SKIP_ONBOARDING: "1",
+      },
+      stderrPath,
+      width: 120,
+      height: 30,
+    });
+  }
+
+  function projectServerStarted(pidPath: string, wireLogPath: string): boolean {
+    return existsSync(pidPath) &&
+      existsSync(wireLogPath) &&
+      readFileSync(wireLogPath, "utf8").includes("\"tools/list\"");
+  }
+
+  function trustSaved(settingsPath: string, repoKey: string): boolean {
+    if (!existsSync(settingsPath)) return false;
+    const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
+    return settings.workspaces?.[repoKey]?.enableAllProjectMcpServers === true;
+  }
+
+  test(
+    "a repo's .mcp.json waits for /trust, which starts it and is remembered",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-trust-remember-")));
+      const home = realpathSync(createIsolatedTestHome());
+      const repo = join(root, "repo");
+      const stderrPath = join(root, "stderr.log");
+      const restartStderrPath = join(root, "restart-stderr.log");
+      const pidPath = join(repo, "project-mcp.pid");
+      const wireLogPath = join(repo, "project-mcp-wire.jsonl");
+      const settingsPath = join(home, ".fx", "settings.json");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      writeTrustRepo(repo, pidPath, wireLogPath);
+      const repoKey = realpathSync(repo);
+      writeFileSync(stderrPath, "");
+      writeFileSync(restartStderrPath, "");
+
+      try {
+        session = await startTrustSession(repo, home, stderrPath);
+        await session.waitForComposer(15_000);
+        const pane = await session.waitForText(TRUST_LINE, 15_000);
+        expect(hasEmptyComposer(pane)).toBe(true);
+        const grid = await session.capturePaneGrid();
+        expect(grid.filter((line) => line.includes(TRUST_LINE))).toHaveLength(1);
+        expect(existsSync(pidPath)).toBe(false);
+
+        await session.sendText("/trust");
+        await session.waitForPane(
+          () => trustSaved(settingsPath, repoKey) && projectServerStarted(pidPath, wireLogPath),
+          15_000,
+        );
+        const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
+        expect(settings.workspaces[repoKey].enableAllProjectMcpServers).toBe(true);
+        await session.kill();
+        session = null;
+        rmSync(pidPath, { force: true });
+        rmSync(wireLogPath, { force: true });
+
+        session = await startTrustSession(repo, home, restartStderrPath);
+        await session.waitForComposer(15_000);
+        await session.waitForPane(() => projectServerStarted(pidPath, wireLogPath), 15_000);
+        const restartGrid = await session.capturePaneGrid();
+        expect(restartGrid.join("\n")).not.toContain("This repo contains .mcp.json");
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+        expect(readFileSync(restartStderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        rmSync(root, { recursive: true, force: true });
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/trust in a folder without .mcp.json servers saves nothing",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-trust-no-servers-")));
+      const home = realpathSync(createIsolatedTestHome());
+      const repo = join(root, "repo");
+      const stderrPath = join(root, "stderr.log");
+      const settingsPath = join(home, ".fx", "settings.json");
+      mkdirSync(repo);
+      execFileSync("git", ["init"], { cwd: repo, stdio: "pipe" });
+      const repoKey = realpathSync(repo);
+      writeFileSync(stderrPath, "");
+
+      try {
+        session = await startTrustSession(repo, home, stderrPath);
+        await session.waitForComposer(15_000);
+        const grid = await session.capturePaneGrid();
+        expect(grid.join("\n")).not.toContain("This repo contains .mcp.json");
+
+        await session.sendText("/trust");
+        await session.waitForText("This folder's .mcp.json has no servers to trust.", 15_000);
+        expect(trustSaved(settingsPath, repoKey)).toBe(false);
+        if (existsSync(settingsPath)) {
+          const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
+          expect(settings.workspaces?.[repoKey]?.enableAllProjectMcpServers).toBeUndefined();
+        }
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        rmSync(root, { recursive: true, force: true });
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/trust reads a .mcp.json added after fx started",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-trust-added-")));
+      const home = realpathSync(createIsolatedTestHome());
+      const repo = join(root, "repo");
+      const stderrPath = join(root, "stderr.log");
+      const pidPath = join(repo, "project-mcp.pid");
+      const wireLogPath = join(repo, "project-mcp-wire.jsonl");
+      const settingsPath = join(home, ".fx", "settings.json");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(repo);
+      execFileSync("git", ["init"], { cwd: repo, stdio: "pipe" });
+      const repoKey = realpathSync(repo);
+      writeFileSync(stderrPath, "");
+
+      try {
+        session = await startTrustSession(repo, home, stderrPath);
+        await session.waitForComposer(15_000);
+        expect((await session.capturePaneGrid()).join("\n")).not.toContain(TRUST_LINE);
+
+        writeTrustMcpJson(repo, pidPath, wireLogPath);
+        await session.sendText("/trust");
+        await session.waitForPane(
+          () => trustSaved(settingsPath, repoKey) && projectServerStarted(pidPath, wireLogPath),
+          15_000,
+        );
+        expect((await session.capturePaneGrid()).join("\n")).not.toContain("has no servers to trust");
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        rmSync(root, { recursive: true, force: true });
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/trust refuses when .mcp.json was deleted after fx started",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-trust-deleted-")));
+      const home = realpathSync(createIsolatedTestHome());
+      const repo = join(root, "repo");
+      const stderrPath = join(root, "stderr.log");
+      const pidPath = join(repo, "project-mcp.pid");
+      const wireLogPath = join(repo, "project-mcp-wire.jsonl");
+      const settingsPath = join(home, ".fx", "settings.json");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      writeTrustRepo(repo, pidPath, wireLogPath);
+      const repoKey = realpathSync(repo);
+      writeFileSync(stderrPath, "");
+
+      try {
+        session = await startTrustSession(repo, home, stderrPath);
+        await session.waitForComposer(15_000);
+        await session.waitForText(TRUST_LINE, 15_000);
+
+        rmSync(join(repo, ".mcp.json"));
+        await session.sendText("/trust");
+        await session.waitForText("This folder's .mcp.json has no servers to trust.", 15_000);
+        expect(trustSaved(settingsPath, repoKey)).toBe(false);
+        expect(existsSync(pidPath)).toBe(false);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        rmSync(root, { recursive: true, force: true });
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/mcp reject keeps a server off after /trust",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-trust-reject-")));
+      const home = realpathSync(createIsolatedTestHome());
+      const repo = join(root, "repo");
+      const stderrPath = join(root, "stderr.log");
+      const keepPidPath = join(repo, "keep-mcp.pid");
+      const keepWireLogPath = join(repo, "keep-mcp-wire.jsonl");
+      const nopePidPath = join(repo, "nope-mcp.pid");
+      const nopeWireLogPath = join(repo, "nope-mcp-wire.jsonl");
+      const settingsPath = join(home, ".fx", "settings.json");
+      const projectServer = (pidPath: string, wireLogPath: string) => ({
+        command: process.execPath,
+        args: [MODERN_FIXTURE],
+        env: {
+          FX_MCP_PID_PATH: pidPath,
+          FX_MCP_WIRE_LOG: wireLogPath,
+          FX_MCP_MODE: "normal",
+        },
+      });
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(repo);
+      execFileSync("git", ["init"], { cwd: repo, stdio: "pipe" });
+      writeFileSync(
+        join(repo, ".mcp.json"),
+        `${JSON.stringify({
+          mcpServers: {
+            keep: projectServer(keepPidPath, keepWireLogPath),
+            nope: projectServer(nopePidPath, nopeWireLogPath),
+          },
+        })}\n`,
+      );
+      const repoKey = realpathSync(repo);
+      writeFileSync(stderrPath, "");
+
+      try {
+        session = await startTrustSession(repo, home, stderrPath);
+        await session.waitForComposer(15_000);
+        await session.waitForText(TRUST_LINE, 15_000);
+
+        await session.sendText("/mcp reject nope");
+        await session.waitForText("Rejected nope. fx won't start it in this project.", 15_000);
+
+        await session.sendText("/trust");
+        await session.waitForPane(
+          () => trustSaved(settingsPath, repoKey) && projectServerStarted(keepPidPath, keepWireLogPath),
+          15_000,
+        );
+        expect(existsSync(nopePidPath)).toBe(false);
+        const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
+        expect(settings.workspaces[repoKey].disabledMcpjsonServers).toContain("nope");
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        rmSync(root, { recursive: true, force: true });
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/trust refuses a parent of the home folder and the profile folder",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-trust-special-")));
+      const home = realpathSync(createIsolatedTestHome());
+      const stderrPath = join(root, "stderr.log");
+      const settingsPath = join(home, ".fx", "settings.json");
+      const refusal = "fx doesn't trust this folder as a whole. Approve one server with /mcp approve NAME.";
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      writeFileSync(stderrPath, "");
+
+      try {
+        for (const folder of [realpathSync(dirname(home)), realpathSync(join(home, ".fx"))]) {
+          session = await startTrustSession(folder, home, stderrPath);
+          await session.waitForComposer(15_000);
+          await session.sendText("/trust");
+          await session.waitForText(refusal, 15_000);
+          const workspaces = existsSync(settingsPath)
+            ? JSON.parse(readFileSync(settingsPath, "utf8")).workspaces ?? {}
+            : {};
+          expect(workspaces[folder]).toBeUndefined();
+          await session.kill();
+          session = null;
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+        }
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        rmSync(root, { recursive: true, force: true });
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "Ctrl+C exits at startup",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-trust-ctrl-c-")));
+      const home = realpathSync(createIsolatedTestHome());
+      const repo = join(root, "repo");
+      const stderrPath = join(root, "stderr.log");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      writeTrustRepo(repo, join(repo, "project-mcp.pid"), join(repo, "project-mcp-wire.jsonl"));
+      writeFileSync(stderrPath, "");
+
+      try {
+        session = await startTrustSession(repo, home, stderrPath);
+        await session.waitForComposer(15_000);
+        await session.sendKeys("C-c");
+        await session.waitForText("press ctrl+c again to exit", 5_000);
+        await session.sendKeys("C-c");
+        expect(await session.waitForSessionEnd(10_000)).toBe(true);
+        expect(session.recordedExitStatus()).toBe(0);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        rmSync(root, { recursive: true, force: true });
+        cleanupIsolatedTestHome(home);
       }
     },
     TIMEOUT,

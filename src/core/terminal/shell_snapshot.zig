@@ -20,6 +20,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const poll_once = @import("../shared/poll_once.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const shell_resolver = @import("shell_resolver.zig");
 const command_runner = @import("../execution/command_runner.zig");
 
@@ -34,6 +36,8 @@ const max_capture_bytes: usize = 8 * 1024 * 1024;
 const wait_poll_ns: u64 = 2 * std.time.ns_per_ms;
 const read_poll_ms: i64 = 100;
 pub const max_notice_bytes = 256;
+/// Starts the fallback warning every surface shows once when the startup files cannot be replayed.
+pub const fallback_notice_prefix = "shell snapshot unavailable ";
 const nonce_bytes = 16;
 
 /// zsh reads its user files from up to three directories: an inherited
@@ -258,7 +262,8 @@ pub const TraceView = struct {
 
 const AliasLine = struct {
     name: []const u8,
-    /// The first word of the value; empty when it starts with anything but
+    /// The first word of the value, cut to `max_alias_target_len` without part
+    /// of a secret the cut splits; empty when it starts with anything but
     /// plain text.
     target: []const u8,
 };
@@ -282,8 +287,12 @@ fn parseAliasLine(line: []const u8) ?AliasLine {
     var value = rest[equals + 1 ..];
     if (value.len > 0 and (value[0] == '\'' or value[0] == '"')) value = value[1..];
     var end: usize = 0;
-    while (end < value.len and end < max_alias_target_len and isAliasTargetByte(value[end])) end += 1;
-    return .{ .name = name, .target = value[0..end] };
+    while (end < value.len and isAliasTargetByte(value[end])) end += 1;
+    const word = value[0..end];
+    // The target is cut without part of a secret the cut splits
+    // (`text_utils.secretSafePrefixLen`), since `/trace` masks it.
+    const kept = word[0..text_utils.secretSafePrefixLen(word, max_alias_target_len)];
+    return .{ .name = name, .target = kept };
 }
 
 fn isAliasTargetByte(byte: u8) bool {
@@ -402,9 +411,6 @@ pub const Owner = struct {
     /// Why the last capture failed, while `state` is `.failed`.
     last_failure: ?CaptureFailure = null,
     notice: Notice = .{},
-    /// Epoch each remembered shell command grant was made under, keyed by
-    /// the grant target. Keys are owned by `std.heap.c_allocator`.
-    shell_grants: std.StringHashMapUnmanaged(u64) = .empty,
 
     /// Returns a lease on a ready snapshot, starts or waits for the single
     /// capture, or reports that the command must use full startup. Blocks
@@ -481,45 +487,6 @@ pub const Owner = struct {
         }
     }
 
-    /// Records that a shell command grant was made under the current epoch.
-    /// On allocation failure the grant stays unrecorded, which only makes it
-    /// stop matching after the next refresh.
-    pub fn recordShellGrant(self: *Owner, target: []const u8) void {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        const entry = self.shell_grants.getOrPut(std.heap.c_allocator, target) catch {
-            debug_trace.logf("core", "shell grant epoch not recorded err=OutOfMemory", .{});
-            return;
-        };
-        if (!entry.found_existing) {
-            entry.key_ptr.* = std.heap.c_allocator.dupe(u8, target) catch {
-                self.shell_grants.removeByPtr(entry.key_ptr);
-                debug_trace.logf("core", "shell grant epoch not recorded err=OutOfMemory", .{});
-                return;
-            };
-        }
-        entry.value_ptr.* = self.epoch;
-    }
-
-    /// Epoch a shell command grant was made under. Grants fx never recorded
-    /// count as made before the first refresh.
-    pub fn shellGrantEpoch(self: *Owner, target: []const u8) u64 {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        return self.shell_grants.get(target) orelse 0;
-    }
-
-    /// Reports whether a shell command grant was made under the current
-    /// epoch. A refresh makes every earlier grant stop matching.
-    pub fn shellGrantCurrent(self: *Owner, target: []const u8) bool {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        return (self.shell_grants.get(target) orelse 0) == self.epoch;
-    }
-
     /// Reports whether fx fell back to full startup after a failed capture,
     /// so it cannot tell which names the startup files redefine.
     pub fn startupNamesUnknown(self: *Owner) bool {
@@ -594,9 +561,6 @@ pub const Owner = struct {
     /// that are no longer shared, such as test owners.
     pub fn deinit(self: *Owner) void {
         if (self.capture_thread) |thread| thread.join();
-        var grant_keys = self.shell_grants.keyIterator();
-        while (grant_keys.next()) |key| std.heap.c_allocator.free(key.*);
-        self.shell_grants.deinit(std.heap.c_allocator);
         self.capture_thread = null;
         if (self.active) |generation| {
             std.debug.assert(generation.leases == 0);
@@ -735,7 +699,7 @@ pub const Owner = struct {
         self.failed_fingerprint = fingerprint.*;
         const text = std.mem.print(
             &self.notice.text,
-            "shell snapshot unavailable ({s}); startup files run for every command",
+            fallback_notice_prefix ++ "({s}); startup files run for every command",
             .{reason.description()},
         ) catch self.notice.text[0..0];
         self.notice.len = text.len;
@@ -993,11 +957,11 @@ fn readPayload(
         const now = io_mod.milliTimestamp();
         if (now >= deadline) return .timed_out;
         const wait_ms: i32 = @intCast(@min(deadline - now, read_poll_ms));
-        const ready = std.posix.poll(&fds, wait_ms) catch |err| {
+        const outcome = poll_once.pollOnce(&fds, wait_ms) catch |err| {
             debug_trace.logf("core", "shell snapshot capture poll failed err={s}", .{@errorName(err)});
             return .incomplete;
         };
-        if (ready == 0) continue;
+        if (outcome != .ready) continue;
         if (fds[1].revents != 0) {
             const drained = std.posix.read(stderr_fd, &chunk) catch 0;
             if (stderr_bytes == 0 and drained > 0) {
@@ -1185,22 +1149,16 @@ test "snapshot owner keeps a leased generation alive across a refresh" {
     second.release();
 }
 
-test "snapshot owner resets remembered shell grants on refresh" {
+test "snapshot owner moves the approval epoch on refresh, once per pending refresh" {
     FakeCapture.reset(0, false);
     var owner: Owner = .{ .capture_fn = FakeCapture.capture };
     defer owner.deinit();
 
-    // Grants fx never recorded count as made before the first refresh.
-    try testing.expect(owner.shellGrantCurrent("npm test"));
-    owner.recordShellGrant("npm test");
-    try testing.expectEqual(@as(u64, 0), owner.shellGrantEpoch("npm test"));
-
+    try testing.expectEqual(@as(u64, 0), owner.approvalEpoch());
     owner.markDirty(.user_reload);
-    try testing.expect(!owner.shellGrantCurrent("npm test"));
-    try testing.expect(!owner.shellGrantCurrent("never recorded"));
-    owner.recordShellGrant("npm test");
-    try testing.expect(owner.shellGrantCurrent("npm test"));
-    try testing.expectEqual(@as(u64, 1), owner.shellGrantEpoch("npm test"));
+    try testing.expectEqual(@as(u64, 1), owner.approvalEpoch());
+    owner.markDirty(.user_reload);
+    try testing.expectEqual(@as(u64, 1), owner.approvalEpoch());
 }
 
 test "snapshot owner reports aliases and functions named in a command" {
@@ -1260,6 +1218,50 @@ test "snapshot trace view names redefined common commands and what their aliases
     try testing.expect(redefined[1].aliasTarget() == null);
     try testing.expectEqualStrings("ls", redefined[2].name);
     try testing.expectEqualStrings("eza", redefined[2].aliasTarget().?);
+}
+
+const SecretAliasCapture = struct {
+    fn capture(request: CaptureRequest) CaptureOutcome {
+        const generation = Generation.create() catch return .{ .failed = .out_of_memory };
+        const alloc = generation.arena.allocator();
+        generation.shell_path = alloc.dupe(u8, request.shell_path) catch {
+            generation.destroy();
+            return .{ .failed = .out_of_memory };
+        };
+        // `ls` keeps its word; `cat`'s first word is one token longer than the
+        // trace view keeps.
+        generation.replay = "alias ls='eza --icons'\n" ++
+            "alias cat='ghp_" ++ text_utils.repeat("A", 36) ++ text_utils.repeat("B", 40) ++ "'\n";
+        for ([_][]const u8{ "cat", "ls" }) |name| {
+            generation.names.put(alloc, name, {}) catch {};
+        }
+        return .{ .ready = generation };
+    }
+};
+
+test "the trace view keeps no part of a secret its alias target cut splits" {
+    var owner: Owner = .{ .capture_fn = SecretAliasCapture.capture };
+    defer owner.deinit();
+
+    const lease = (try owner.acquire("/bin/zsh", "/tmp", .{})).snapshot;
+    lease.release();
+    const view = owner.traceView();
+    try testing.expectEqualStrings("ready", view.state);
+    const redefined = view.redefined();
+    try testing.expectEqual(@as(usize, 2), redefined.len);
+    // The token word is one run longer than `max_alias_target_len`, so the
+    // cut leaves it out whole and no target is named.
+    try testing.expectEqualStrings("cat", redefined[0].name);
+    try testing.expect(redefined[0].aliasTarget() == null);
+    try testing.expectEqualStrings("ls", redefined[1].name);
+    try testing.expectEqualStrings("eza", redefined[1].aliasTarget().?);
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    for (redefined) |entry| {
+        const masked = try text_utils.maskSecrets(arena_state.allocator(), entry.aliasTarget() orelse "");
+        try testing.expect(std.mem.find(u8, masked, "AAAAAA") == null);
+    }
 }
 
 test "snapshot trace view says why the capture failed" {

@@ -7,6 +7,7 @@
 //! positionally: no JSON parser runs on the hot path.
 
 const std = @import("std");
+const testing_allocator = @import("testing_allocator.zig");
 
 /// The format version this manager writes and fully understands. A line
 /// with a newer `v` makes the session read-only.
@@ -26,6 +27,9 @@ pub const Kind = enum {
     child_finished,
     snapshot,
     closed,
+    input_accepted,
+    input_delivered,
+    input_withdrawn,
 };
 
 pub const Header = struct {
@@ -101,8 +105,9 @@ pub const Reason = enum { cancel, failed, closed, crash };
 pub const Outcome = enum { ok, failed, cancelled, interrupted, lost };
 /// `language` is the conversation language fx keeps per session, a JSON
 /// string such as `"es"` or `"und-Latn"` (D18); the index lists it.
-/// `client_prompt` (a JSON string) and `tool_identities` are an ACP
-/// client's settings (D46). `moved_files` records a session moved off fx's
+/// `client_prompt` (a JSON string) is an ACP client's setting, and
+/// `tool_identities` the MCP tools a session called, which ACP and the
+/// terminal both write (D46). `moved_files` records a session moved off fx's
 /// side folder: its value names the blob that maps old handles to blobs,
 /// and its line lists every moved blob (D47). `compaction_records` names
 /// the blob that maps fx's compactor record names to blobs, and its line
@@ -126,6 +131,25 @@ pub const Body = union(Kind) {
     child_finished: Finished,
     snapshot: Snapshot,
     closed: void,
+    input_accepted: InputAccepted,
+    input_delivered: InputRef,
+    input_withdrawn: InputRef,
+
+    pub const InputAcceptedImage = struct {
+        id: u64,
+        path: []const u8,
+        media_type: []const u8,
+        snapshot_path: []const u8,
+        snapshot_sha256: []const u8,
+    };
+
+    pub const InputAccepted = struct {
+        id: u64,
+        text: []const u8,
+        blobs: []const []const u8 = &.{},
+        images: []const InputAcceptedImage = &.{},
+    };
+    pub const InputRef = struct { id: u64 };
 
     pub const Created = struct {
         id: []const u8,
@@ -155,11 +179,12 @@ pub const Body = union(Kind) {
         blobs: []const []const u8 = &.{},
     };
 
-    /// The blobs a line refers to: an item's or a setting's, else none.
+    /// The blobs a line refers to: an item's, a setting's, or a large accepted input's.
     pub fn blobRefs(body: Body) []const []const u8 {
         return switch (body) {
             .item => |piece| piece.blobs,
             .set => |s| s.blobs,
+            .input_accepted => |a| a.blobs,
             else => &.{},
         };
     }
@@ -224,10 +249,41 @@ pub fn appendBody(gpa: std.mem.Allocator, out: *std.ArrayList(u8), body: Body) e
             if (s.compaction_offset) |offset| try w.number("compaction_offset", offset);
         },
         .closed => {},
+        .input_accepted => |a| {
+            try w.number("id", a.id);
+            try w.string("text", a.text);
+            try w.blobList(a.blobs);
+            if (a.images.len > 0) {
+                try w.key("images");
+                try out.append(gpa, '[');
+                for (a.images, 0..) |img, i| {
+                    if (i > 0) try out.append(gpa, ',');
+                    try out.appendSlice(gpa, "{\"id\":");
+                    try out.print(gpa, "{d}", .{img.id});
+                    try out.appendSlice(gpa, ",\"path\":");
+                    try appendJsonString(gpa, out, img.path);
+                    try out.appendSlice(gpa, ",\"media_type\":");
+                    try appendJsonString(gpa, out, img.media_type);
+                    try out.appendSlice(gpa, ",\"snapshot_path\":");
+                    try appendJsonString(gpa, out, img.snapshot_path);
+                    try out.appendSlice(gpa, ",\"snapshot_sha256\":");
+                    try appendJsonString(gpa, out, img.snapshot_sha256);
+                    try out.append(gpa, '}');
+                }
+                try out.append(gpa, ']');
+            }
+        },
+        .input_delivered, .input_withdrawn => |r| try w.number("id", r.id),
     }
 }
 
 pub const BodyError = error{ BadBody, OutOfMemory };
+
+/// A JSON scanner or parser failure as a body error: running out of memory stays itself, anything else is a broken body.
+/// Kept out of line because each type's copy of `Fields.opt` calls it, and a call there is smaller than this check.
+noinline fn bodyError(err: anyerror) BodyError {
+    return if (err == error.OutOfMemory) error.OutOfMemory else error.BadBody;
+}
 
 /// Parses the fields of a line of `kind`. Unknown fields are ignored.
 /// Returned slices point into `fields` or into `arena`.
@@ -288,6 +344,14 @@ fn bodyOf(kind: Kind, f: Fields) BodyError!Body {
             .compaction_offset = try f.opt(u64, "compaction_offset"),
         } },
         .closed => .closed,
+        .input_accepted => .{ .input_accepted = .{
+            .id = try f.req(u64, "id"),
+            .text = try f.req([]const u8, "text"),
+            .blobs = try f.opt([]const []const u8, "blobs") orelse &.{},
+            .images = try f.opt([]const Body.InputAcceptedImage, "images") orelse &.{},
+        } },
+        .input_delivered => .{ .input_delivered = .{ .id = try f.req(u64, "id") } },
+        .input_withdrawn => .{ .input_withdrawn = .{ .id = try f.req(u64, "id") } },
     };
 }
 
@@ -345,6 +409,7 @@ pub const Fields = struct {
             values[n] = object[i..value_end];
             n += 1;
             i = value_end;
+            if (i >= object.len) return error.Unusual;
             if (i == object.len - 1) break;
             if (object[i] != ',') return error.Unusual;
             i += 1;
@@ -359,6 +424,9 @@ pub const Fields = struct {
         switch (bytes[i]) {
             '"' => return stringEnd(bytes, i),
             '{', '[' => {
+                // Bit `d` of `arrays` is 1 when the bracket open at depth `d` is `[`.
+                const max_nesting = @bitSizeOf(u64);
+                var arrays: u64 = 0;
                 var depth: usize = 0;
                 var j = i;
                 while (j < bytes.len) {
@@ -367,9 +435,16 @@ pub const Fields = struct {
                             j = stringEnd(bytes, j) orelse return null;
                             continue;
                         },
-                        '{', '[' => depth += 1,
+                        '{', '[' => {
+                            if (depth == max_nesting) return null;
+                            const bit = @as(u64, 1) << @intCast(depth);
+                            arrays = if (bytes[j] == '[') arrays | bit else arrays & ~bit;
+                            depth += 1;
+                        },
                         '}', ']' => {
                             depth -= 1;
+                            const opened_array = (arrays & (@as(u64, 1) << @intCast(depth))) != 0;
+                            if (opened_array != (bytes[j] == ']')) return null;
                             if (depth == 0) return j + 1;
                         },
                         else => {},
@@ -414,9 +489,9 @@ pub const Fields = struct {
         var names: std.ArrayList([]const u8) = .empty;
         var values: std.ArrayList([]const u8) = .empty;
         var scanner = std.json.Scanner.initCompleteInput(arena, object);
-        if ((scanner.next() catch return error.BadBody) != .object_begin) return error.BadBody;
+        if ((scanner.next() catch |err| return bodyError(err)) != .object_begin) return error.BadBody;
         while (true) {
-            const token = scanner.nextAlloc(arena, .alloc_if_needed) catch return error.BadBody;
+            const token = scanner.nextAlloc(arena, .alloc_if_needed) catch |err| return bodyError(err);
             const field_name = switch (token) {
                 .object_end => break,
                 .string => |s| s,
@@ -424,7 +499,7 @@ pub const Fields = struct {
                 else => return error.BadBody,
             };
             const start = scanner.cursor;
-            scanner.skipValue() catch return error.BadBody;
+            scanner.skipValue() catch |err| return bodyError(err);
             const value = std.mem.trimStart(u8, object[start..scanner.cursor], ": \t\r\n");
             try names.append(arena, field_name);
             try values.append(arena, value);
@@ -451,7 +526,7 @@ pub const Fields = struct {
         const value = f.raw(field_name) orelse return null;
         if (std.mem.eql(u8, value, "null")) return null;
         if (fastValue(T, value)) |fast| return fast;
-        return std.json.parseFromSliceLeaky(T, f.arena, value, .{}) catch error.BadBody;
+        return std.json.parseFromSliceLeaky(T, f.arena, value, .{}) catch |err| bodyError(err);
     }
 };
 
@@ -460,10 +535,16 @@ pub const Fields = struct {
 pub fn rawElements(arena: std.mem.Allocator, array: []const u8) BodyError![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     var scanner = std.json.Scanner.initCompleteInput(arena, array);
-    if ((scanner.next() catch return error.BadBody) != .array_begin) return error.BadBody;
-    while ((scanner.peekNextTokenType() catch return error.BadBody) != .array_end) {
+    if ((scanner.next() catch |err| return bodyError(err)) != .array_begin) return error.BadBody;
+    while (true) {
+        switch (scanner.peekNextTokenType() catch |err| return bodyError(err)) {
+            .array_end => break,
+            // skipValue is unreachable at a closer or the end, so refuse them here.
+            .object_end, .end_of_document => return error.BadBody,
+            else => {},
+        }
         const start = scanner.cursor;
-        scanner.skipValue() catch return error.BadBody;
+        scanner.skipValue() catch |err| return bodyError(err);
         try out.append(arena, std.mem.trimStart(u8, array[start..scanner.cursor], ", \t\r\n"));
     }
     return out.items;
@@ -611,11 +692,16 @@ pub fn blobHash(bytes: []const u8) [blob_hash_len]u8 {
     return std.fmt.bytesToHex(digest, .lower);
 }
 
-/// A fresh id: 9 random bytes as base64url, as v1 does.
+/// A fresh id: 9 random bytes as base64url, as v1 does. It never starts
+/// with `-`, so no command reads it as a flag, as `fx session` reads an id
+/// that starts with `--`.
 pub fn newId(io: std.Io, out: *[new_id_len]u8) void {
     var random_bytes: [9]u8 = undefined;
-    io.random(&random_bytes);
-    _ = std.base64.url_safe_no_pad.Encoder.encode(out, &random_bytes);
+    while (true) {
+        io.random(&random_bytes);
+        _ = std.base64.url_safe_no_pad.Encoder.encode(out, &random_bytes);
+        if (out[0] != '-') return;
+    }
 }
 
 const Cursor = struct {
@@ -776,6 +862,69 @@ test "every kind's fields round trip, raw values byte for byte" {
     try testing.expectEqual(@as(?u64, 400), snap.compaction_offset);
 
     try testing.expectEqual(Body.closed, try roundTrip(arena, .closed));
+
+    const accepted_escaped = (try roundTrip(arena, .{ .input_accepted = .{
+        .id = 42,
+        .text = "steer \"later\"\nline2 caf\u{e9}",
+    } })).input_accepted;
+    try testing.expectEqual(@as(u64, 42), accepted_escaped.id);
+    try testing.expectEqualStrings("steer \"later\"\nline2 caf\u{e9}", accepted_escaped.text);
+
+    const accepted_plain = (try roundTrip(arena, .{ .input_accepted = .{
+        .id = 43,
+        .text = "follow up",
+    } })).input_accepted;
+    try testing.expectEqual(@as(u64, 43), accepted_plain.id);
+    try testing.expectEqualStrings("follow up", accepted_plain.text);
+    try testing.expectEqual(@as(usize, 0), accepted_plain.images.len);
+
+    const img_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const img_refs = [_]Body.InputAcceptedImage{.{
+        .id = 2,
+        .path = "/Users/example/pic.png",
+        .media_type = "image/png",
+        .snapshot_path = "/tmp/fx-snap/img-2.bin",
+        .snapshot_sha256 = img_sha,
+    }};
+    const accepted_images = (try roundTrip(arena, .{ .input_accepted = .{
+        .id = 44,
+        .text = "look [Image #2]",
+        .images = &img_refs,
+    } })).input_accepted;
+    try testing.expectEqual(@as(u64, 44), accepted_images.id);
+    try testing.expectEqual(@as(usize, 1), accepted_images.images.len);
+    try testing.expectEqual(@as(u64, 2), accepted_images.images[0].id);
+    try testing.expectEqualStrings("/Users/example/pic.png", accepted_images.images[0].path);
+    try testing.expectEqualStrings("image/png", accepted_images.images[0].media_type);
+    try testing.expectEqualStrings("/tmp/fx-snap/img-2.bin", accepted_images.images[0].snapshot_path);
+    try testing.expectEqualStrings(img_sha, accepted_images.images[0].snapshot_sha256);
+
+    const delivered = (try roundTrip(arena, .{ .input_delivered = .{ .id = 42 } })).input_delivered;
+    try testing.expectEqual(@as(u64, 42), delivered.id);
+
+    const withdrawn = (try roundTrip(arena, .{ .input_withdrawn = .{ .id = 43 } })).input_withdrawn;
+    try testing.expectEqual(@as(u64, 43), withdrawn.id);
+}
+
+test "input record bodies validate required fields" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try testing.expectError(error.BadBody, parseBody(arena, .input_accepted, ",\"id\":1"));
+    try testing.expectError(error.BadBody, parseBody(arena, .input_accepted, ",\"text\":\"hi\""));
+    try testing.expectError(error.BadBody, parseBody(arena, .input_delivered, ""));
+    try testing.expectError(error.BadBody, parseBody(arena, .input_withdrawn, ""));
+
+    const line_accepted = try parseLineBody(arena, .input_accepted, "{\"v\":1,\"seq\":2,\"ts\":1,\"kind\":\"input_accepted\",\"id\":7,\"text\":\"ok\",\"crc\":\"00000000\"}\n");
+    try testing.expectEqual(@as(u64, 7), line_accepted.input_accepted.id);
+    try testing.expectEqualStrings("ok", line_accepted.input_accepted.text);
+
+    const line_delivered = try parseLineBody(arena, .input_delivered, "{\"v\":1,\"seq\":3,\"ts\":1,\"kind\":\"input_delivered\",\"id\":7,\"crc\":\"00000000\"}\n");
+    try testing.expectEqual(@as(u64, 7), line_delivered.input_delivered.id);
+
+    const line_withdrawn = try parseLineBody(arena, .input_withdrawn, "{\"v\":1,\"seq\":4,\"ts\":1,\"kind\":\"input_withdrawn\",\"id\":8,\"crc\":\"00000000\"}\n");
+    try testing.expectEqual(@as(u64, 8), line_withdrawn.input_withdrawn.id);
 }
 
 test "a body missing a required field is rejected" {
@@ -805,6 +954,15 @@ test "ids follow v1's alphabet and avoid the reserved names" {
     try testing.expect(validId(&id));
 }
 
+test "a fresh id never starts with a dash" {
+    // One random id in 64 would start with `-`.
+    var id: [new_id_len]u8 = undefined;
+    for (0..4096) |_| {
+        newId(testing.io, &id);
+        try testing.expect(id[0] != '-');
+    }
+}
+
 test "header parsing never panics on arbitrary bytes" {
     try testing.fuzz({}, fuzzHeader, .{ .corpus = &(.{""} ++ @import("build_options").fuzz_corpus_session_schema_header.*) });
 }
@@ -817,6 +975,27 @@ fn fuzzHeader(_: void, smith: *testing.Smith) anyerror!void {
         try testing.expect(h.len <= bytes.len);
         try testing.expect(h.seq >= 1 and h.v >= 1);
     } else |_| {}
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    if (rawElements(arena_state.allocator(), bytes)) |_| {} else |_| {}
+}
+
+test "rawElements refuses an array that closes with another bracket or ends early" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const broken = [_][]const u8{ "[\"S256\"}", "[1}", "[}", "[[1}]", "[\"a\"", "[", "[\"a\"," };
+    for (broken) |array| try testing.expectError(error.BadBody, rawElements(arena_state.allocator(), array));
+}
+
+test "rawElements returns each element's raw bytes from a valid array" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const elements = try rawElements(arena, "[[1,[2]],{\"k\":\"v\\u0041\"},\"e\\\"s\",true,null,-1.5e3]");
+    const expected = [_][]const u8{ "[1,[2]]", "{\"k\":\"v\\u0041\"}", "\"e\\\"s\"", "true", "null", "-1.5e3" };
+    try testing.expectEqual(expected.len, elements.len);
+    for (expected, elements) |want, got| try testing.expectEqualStrings(want, got);
+    try testing.expectEqual(@as(usize, 0), (try rawElements(arena, "[]")).len);
 }
 
 test "Fields fast paths decode exactly what the full parse decodes" {
@@ -844,6 +1023,170 @@ test "Fields fast paths decode exactly what the full parse decodes" {
     try std.testing.expect(fastValue([]const u8, "\"a\\nb\"") == null);
 }
 
+test "Fields fast path refuses damaged objects and never disagrees with the strict parse" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Same = struct {
+        fn check(a: std.mem.Allocator, object: []const u8) !void {
+            const want = Fields.parseObjectStrict(a, object);
+            const got = Fields.parseObject(a, object);
+            if (want) |w| {
+                const g = try got;
+                try std.testing.expectEqual(w.names.len, g.names.len);
+                for (w.names, g.names, w.values, g.values) |wn, gn, wv, gv| {
+                    try std.testing.expectEqualStrings(wn, gn);
+                    try std.testing.expectEqualStrings(wv, gv);
+                }
+            } else |want_err| {
+                try std.testing.expectError(want_err, got);
+            }
+        }
+    };
+    const damaged = [_][]const u8{
+        "{\"a\":[1}",
+        "{\"a\":[}",
+        "{\"a\":[\"x\"}",
+        "{\"b\":1,\"a\":[1,2}",
+        "{\"a\":{\"b\":[1}}",
+        "{\"a\":[{\"b\":1}}",
+        "{\"a\":{\"b\":1]}",
+        "{\"a\":{\"b\":1}",
+    };
+    for (damaged) |object| {
+        try std.testing.expectError(error.Unusual, Fields.splitObject(arena, object));
+        try Same.check(arena, object);
+    }
+    const nested = [_][]const u8{
+        "{\"a\":[{\"b\":[1,{\"c\":[]}]}],\"d\":{\"e\":[2]}}",
+        "{\"s\":\"x]}\",\"t\":[\"]\",\"}\"],\"u\":\"q\\\"]\"}",
+        "{\"n\":[\"a\\\"[\",\"b\"],\"m\":{\"k\":\"}\"}}",
+    };
+    for (nested) |object| {
+        _ = try Fields.splitObject(arena, object);
+        try Same.check(arena, object);
+    }
+    const first = try Fields.splitObject(arena, nested[0]);
+    try std.testing.expectEqualStrings("{\"e\":[2]}", first.raw("d").?);
+    const deep = comptime blk: {
+        var open: []const u8 = "";
+        var close: []const u8 = "";
+        for (0..65) |_| {
+            open = open ++ "[";
+            close = close ++ "]";
+        }
+        break :blk "{\"a\":" ++ open ++ "1" ++ close ++ "}";
+    };
+    try std.testing.expectError(error.Unusual, Fields.splitObject(arena, deep));
+    try Same.check(arena, deep);
+}
+
+/// Nesting deeper than the fast path's 64 levels and than the 1,032 that the
+/// JSON scanner's first stack block holds, so `skipValue` grows the stack.
+const deep_levels = 1200;
+
+/// `levels` nested arrays around `1`, owned by the caller.
+fn nestedArrays(gpa: std.mem.Allocator, levels: usize) ![]u8 {
+    const text = try gpa.alloc(u8, 2 * levels + 1);
+    @memset(text[0..levels], '[');
+    text[levels] = '1';
+    @memset(text[levels + 1 ..], ']');
+    return text;
+}
+
+test "the strict object parse reports running out of memory, not a broken body" {
+    const Case = struct {
+        fn run(gpa: std.mem.Allocator, object: []const u8) !void {
+            var arena_state = std.heap.ArenaAllocator.init(gpa);
+            defer arena_state.deinit();
+            _ = try Fields.parseObject(arena_state.allocator(), object);
+        }
+    };
+    // An escaped name makes the scanner copy it.
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Case.run, .{"{ \"\\u0061\" : [1, {\"b\": \"x\"}], \"c\": \"y\" }"});
+    const deep = try nestedArrays(testing.allocator, deep_levels);
+    defer testing.allocator.free(deep);
+    const deep_object = try std.mem.concat(testing.allocator, u8, &.{ "{\"a\":", deep, "}" });
+    defer testing.allocator.free(deep_object);
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Case.run, .{deep_object});
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expectError(error.BadBody, Fields.parseObject(arena_state.allocator(), "{ \"a\" : [1 }"));
+}
+
+test "a checked line's strict parse reports running out of memory, not a broken body" {
+    const Case = struct {
+        fn run(gpa: std.mem.Allocator, line: []const u8) !void {
+            var arena_state = std.heap.ArenaAllocator.init(gpa);
+            defer arena_state.deinit();
+            _ = try parseLineBody(arena_state.allocator(), .input_accepted, line);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Case.run, .{"{ \"v\": 1, \"seq\": 2, \"ts\": 1, \"kind\": \"input_accepted\", \"id\": 7, \"text\": \"ok\", \"crc\": \"00000000\" }\n"});
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expectError(error.BadBody, parseLineBody(arena_state.allocator(), .input_accepted, "{ \"v\": 1 ]\n"));
+}
+
+test "rawElements reports running out of memory, not a broken body" {
+    const Case = struct {
+        fn run(gpa: std.mem.Allocator, array: []const u8) !void {
+            var arena_state = std.heap.ArenaAllocator.init(gpa);
+            defer arena_state.deinit();
+            _ = try rawElements(arena_state.allocator(), array);
+        }
+    };
+    const deep = try nestedArrays(testing.allocator, deep_levels);
+    defer testing.allocator.free(deep);
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Case.run, .{deep});
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expectError(error.BadBody, rawElements(arena_state.allocator(), "[1,}"));
+}
+
+test "an optional field's full parse reports running out of memory, not a broken body" {
+    const Case = struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            var arena_state = std.heap.ArenaAllocator.init(gpa);
+            defer arena_state.deinit();
+            const fields: Fields = .{ .arena = arena_state.allocator(), .names = &.{"blobs"}, .values = &.{"[\"a\\nb\"]"} };
+            _ = try fields.opt([]const []const u8, "blobs");
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Case.run, .{});
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const damaged: Fields = .{ .arena = arena_state.allocator(), .names = &.{"blobs"}, .values = &.{"[\"a\""} };
+    try testing.expectError(error.BadBody, damaged.opt([]const []const u8, "blobs"));
+    const wrong_type: Fields = .{ .arena = arena_state.allocator(), .names = &.{"blobs"}, .values = &.{"[1]"} };
+    try testing.expectError(error.BadBody, wrong_type.opt([]const []const u8, "blobs"));
+}
+
+test "a checked line's escaped string and slice fields report running out of memory, not a broken body" {
+    const Case = struct {
+        fn run(gpa: std.mem.Allocator, line: []const u8) !void {
+            var arena_state = std.heap.ArenaAllocator.init(gpa);
+            defer arena_state.deinit();
+            const body = try parseLineBody(arena_state.allocator(), .item, line);
+            try testing.expectEqualStrings("text", body.item.type);
+            try testing.expectEqual(2 + long_blob.len, body.item.blobs[0].len);
+            try testing.expect(std.mem.startsWith(u8, body.item.blobs[0], "a\n"));
+        }
+        // Long enough that decoding it takes a new arena chunk, so a failure lands in the field's own parse.
+        const long_blob: [3000]u8 = @splat('b');
+    };
+    const line = try std.mem.concat(testing.allocator, u8, &.{
+        "{\"v\":1,\"seq\":2,\"ts\":1,\"kind\":\"item\",\"turn\":1,\"type\":\"te\\u0078t\",\"data\":{},\"blobs\":[\"a\\n",
+        &Case.long_blob,
+        "\"],\"crc\":\"00000000\"}\n",
+    });
+    defer testing.allocator.free(line);
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Case.run, .{line});
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expectError(error.BadBody, parseLineBody(arena_state.allocator(), .item, "{\"v\":1,\"seq\":2,\"ts\":1,\"kind\":\"item\",\"turn\":1,\"type\":\"text\",\"data\":{},\"blobs\":[1],\"crc\":\"00000000\"}\n"));
+}
+
 test "validItemType: short lowercase names only" {
     for ([_][]const u8{ "user", "assistant", "tool_call", "tool_result", "steering", "a", "v2", &@as([32]u8, @splat('x')) }) |name| {
         try testing.expect(validItemType(name));
@@ -857,4 +1200,19 @@ test "an item line without a type is refused" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     try testing.expectError(error.BadBody, parseBody(arena_state.allocator(), .item, ",\"turn\":1,\"data\":{}"));
+}
+
+test "input_accepted, input_delivered, and input_withdrawn headers parse as known kinds" {
+    const cases = [_][]const u8{
+        "input_accepted",
+        "input_delivered",
+        "input_withdrawn",
+    };
+    for (cases) |name| {
+        var buf: [128]u8 = undefined;
+        const line = std.mem.print(&buf, "{{\"v\":1,\"seq\":2,\"ts\":100,\"kind\":\"{s}\"", .{name}) catch unreachable;
+        const h = try parseHeader(line);
+        try testing.expect(h.kind != null);
+        try testing.expectEqualStrings(name, @tagName(h.kind.?));
+    }
 }

@@ -2,6 +2,7 @@ const std = @import("std");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const io_mod = @import("../core/shared/io.zig");
 const host_target = @import("../core/hosts/target.zig");
+const json_depth = @import("../core/shared/json_depth.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -83,7 +84,42 @@ pub const RpcError = struct {
     } = null,
 };
 
+/// What parseFrame makes of one line: a message to dispatch, or a frame that the
+/// nesting limit refused, with what its answer needs.
+pub const Frame = union(enum) {
+    message: Message,
+    too_deep: TooDeep,
+};
+
+/// A frame refused for nesting past max_value_depth. A notification gets no
+/// answer. Any other frame gets an invalid request answer with this id, or with
+/// a null id. A notification's method and a string id are allocated; free them
+/// with freeTooDeep.
+pub const TooDeep = union(enum) {
+    notification: []u8,
+    answer: ?RequestId,
+};
+
+pub fn freeTooDeep(alloc: Allocator, too_deep: TooDeep) void {
+    switch (too_deep) {
+        .notification => |method| alloc.free(method),
+        .answer => |id| if (id) |value| freeRequestId(alloc, value),
+    }
+}
+
 pub fn parseMessage(alloc: Allocator, line: []const u8) !Message {
+    return switch (try parseFrame(alloc, line)) {
+        .message => |msg| msg,
+        .too_deep => |too_deep| {
+            freeTooDeep(alloc, too_deep);
+            return error.NestingTooDeep;
+        },
+    };
+}
+
+/// Parses one line once. A frame that nests too deep is classified from the
+/// object it already parsed, so its answer needs no second parse.
+pub fn parseFrame(alloc: Allocator, line: []const u8) !Frame {
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, line, .{}) catch
         return error.ParseError;
     defer parsed.deinit();
@@ -91,6 +127,14 @@ pub fn parseMessage(alloc: Allocator, line: []const u8) !Message {
     const root = parsed.value;
     if (root != .object) return error.InvalidRequest;
 
+    const msg = buildMessage(alloc, root) catch |err| switch (err) {
+        error.NestingTooDeep => return .{ .too_deep = try classifyTooDeep(alloc, root.object) },
+        else => return err,
+    };
+    return .{ .message = msg };
+}
+
+fn buildMessage(alloc: Allocator, root: std.json.Value) !Message {
     var msg = Message{};
     errdefer freeMessage(alloc, &msg);
 
@@ -127,11 +171,70 @@ pub fn parseMessage(alloc: Allocator, line: []const u8) !Message {
     return msg;
 }
 
+/// Classifies a frame that buildMessage refused for nesting. It is a
+/// notification only when it names a method, has no id, and has neither a
+/// result nor an error: a frame that carries a result is never dropped as a
+/// notification. Any other frame keeps its id only when it names a method.
+fn classifyTooDeep(alloc: Allocator, object: std.json.ObjectMap) !TooDeep {
+    const method = object.get("method") orelse return .{ .answer = null };
+    if (method != .string or method.string.len == 0) return .{ .answer = null };
+    if (object.get("id") == null and object.get("result") == null and object.get("error") == null) {
+        return .{ .notification = try alloc.dupe(u8, method.string) };
+    }
+    const id = object.get("id") orelse return .{ .answer = null };
+    const answer_id: ?RequestId = switch (id) {
+        .integer => |n| RequestId{ .integer = n },
+        .string => |s| RequestId{ .string = try alloc.dupe(u8, s) },
+        else => null,
+    };
+    return .{ .answer = answer_id };
+}
+
+/// The most arrays and objects one value may nest. std.json.Stringify aborts
+/// past this depth, so every value that came from outside is checked with
+/// `exceedsValueDepth` before it is stringified.
+pub const max_value_depth: usize = json_depth.stringify_max_depth;
+
+/// Whether `value` nests more than `max_value_depth` arrays or objects. The walk
+/// stops at the limit, so a deeper value is never followed past it.
+pub fn exceedsValueDepth(value: std.json.Value) bool {
+    return nestsBeyond(value, max_value_depth);
+}
+
+/// Whether `value` nests more than `levels` further arrays or objects.
+fn nestsBeyond(value: std.json.Value, levels: usize) bool {
+    switch (value) {
+        .array => |array| {
+            if (levels == 0) return true;
+            for (array.items) |item| {
+                if (nestsBeyond(item, levels - 1)) return true;
+            }
+            return false;
+        },
+        .object => |object| {
+            if (levels == 0) return true;
+            for (object.values()) |item| {
+                if (nestsBeyond(item, levels - 1)) return true;
+            }
+            return false;
+        },
+        else => return false,
+    }
+}
+
 fn stringifyValueAlloc(alloc: Allocator, value: std.json.Value) ![]u8 {
+    if (exceedsValueDepth(value)) return error.NestingTooDeep;
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     try std.json.Stringify.value(value, .{}, &out.writer);
     return try out.toOwnedSlice();
+}
+
+pub fn freeRequestId(alloc: Allocator, id: RequestId) void {
+    switch (id) {
+        .string => |s| alloc.free(s),
+        else => {},
+    }
 }
 
 pub fn freeMessage(alloc: Allocator, msg: *Message) void {
@@ -139,12 +242,7 @@ pub fn freeMessage(alloc: Allocator, msg: *Message) void {
     if (msg.params_raw) |p| alloc.free(p);
     if (msg.result_raw) |p| alloc.free(p);
     if (msg.error_raw) |p| alloc.free(p);
-    if (msg.id) |id| {
-        switch (id) {
-            .string => |s| alloc.free(s),
-            else => {},
-        }
-    }
+    if (msg.id) |id| freeRequestId(alloc, id);
     msg.* = .{};
 }
 
@@ -179,7 +277,7 @@ pub const Writer = struct {
             params_json: []const u8,
         },
 
-        fn write(self: Frame, w: *std.Io.Writer) !void {
+        fn write(self: Writer.Frame, w: *std.Io.Writer) !void {
             switch (self) {
                 .response => |response| {
                     try w.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
@@ -269,7 +367,7 @@ pub const Writer = struct {
         } });
     }
 
-    fn writeFrame(self: *Writer, alloc: Allocator, frame: Frame) !void {
+    fn writeFrame(self: *Writer, alloc: Allocator, frame: Writer.Frame) !void {
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
 
@@ -663,6 +761,193 @@ test "parseMessage extracts params as raw json" {
     try std.testing.expect(std.mem.find(u8, msg.params_raw.?, "version") != null);
 }
 
+fn nestedArraysText(alloc: Allocator, levels: usize) ![]u8 {
+    const text = try alloc.alloc(u8, 2 * levels);
+    @memset(text[0..levels], '[');
+    @memset(text[levels..], ']');
+    return text;
+}
+
+fn nestedObjectsText(alloc: Allocator, levels: usize) ![]u8 {
+    var text: std.ArrayList(u8) = .empty;
+    errdefer text.deinit(alloc);
+    for (0..levels) |_| try text.appendSlice(alloc, "{\"a\":");
+    try text.append(alloc, '1');
+    for (0..levels) |_| try text.append(alloc, '}');
+    return text.toOwnedSlice(alloc);
+}
+
+test "parseMessage keeps params nested 256 levels deep, as arrays and as objects" {
+    const alloc = std.testing.allocator;
+    const arrays = try nestedArraysText(alloc, 256);
+    defer alloc.free(arrays);
+    const frame = try alloc.print("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{s}}}", .{arrays});
+    defer alloc.free(frame);
+    var msg = try parseMessage(alloc, frame);
+    defer freeMessage(alloc, &msg);
+    try std.testing.expectEqualStrings(arrays, msg.params_raw.?);
+
+    const objects = try nestedObjectsText(alloc, 256);
+    defer alloc.free(objects);
+    const object_frame = try alloc.print("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{s}}}", .{objects});
+    defer alloc.free(object_frame);
+    var object_msg = try parseMessage(alloc, object_frame);
+    defer freeMessage(alloc, &object_msg);
+    try std.testing.expectEqualStrings(objects, object_msg.params_raw.?);
+}
+
+test "parseMessage refuses params nested 257 levels deep, as arrays and as objects" {
+    const alloc = std.testing.allocator;
+    const arrays = try nestedArraysText(alloc, 257);
+    defer alloc.free(arrays);
+    const frame = try alloc.print("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{s}}}", .{arrays});
+    defer alloc.free(frame);
+    try std.testing.expectError(error.NestingTooDeep, parseMessage(alloc, frame));
+
+    const objects = try nestedObjectsText(alloc, 257);
+    defer alloc.free(objects);
+    const object_frame = try alloc.print("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{s}}}", .{objects});
+    defer alloc.free(object_frame);
+    try std.testing.expectError(error.NestingTooDeep, parseMessage(alloc, object_frame));
+}
+
+test "parseMessage refuses a result nested 257 levels deep" {
+    const alloc = std.testing.allocator;
+    const arrays = try nestedArraysText(alloc, 257);
+    defer alloc.free(arrays);
+    const frame = try alloc.print("{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{s}}}", .{arrays});
+    defer alloc.free(frame);
+    try std.testing.expectError(error.NestingTooDeep, parseMessage(alloc, frame));
+}
+
+test "parseMessage counts an error object as one level, so its data nests 255 levels deep at most" {
+    const alloc = std.testing.allocator;
+    const at_limit = try nestedArraysText(alloc, 255);
+    defer alloc.free(at_limit);
+    const kept = try alloc.print("{{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{{\"code\":-1,\"message\":\"x\",\"data\":{s}}}}}", .{at_limit});
+    defer alloc.free(kept);
+    var msg = try parseMessage(alloc, kept);
+    defer freeMessage(alloc, &msg);
+    try std.testing.expect(msg.error_raw != null);
+
+    const above = try nestedArraysText(alloc, 256);
+    defer alloc.free(above);
+    const refused = try alloc.print("{{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{{\"code\":-1,\"message\":\"x\",\"data\":{s}}}}}", .{above});
+    defer alloc.free(refused);
+    try std.testing.expectError(error.NestingTooDeep, parseMessage(alloc, refused));
+}
+
+fn parseTooDeepFrame(alloc: Allocator, line: []const u8) !TooDeep {
+    return switch (try parseFrame(alloc, line)) {
+        .too_deep => |too_deep| too_deep,
+        .message => |message| {
+            var copy = message;
+            freeMessage(alloc, &copy);
+            return error.TestExpectedTooDeep;
+        },
+    };
+}
+
+fn expectAnswerId(too_deep: TooDeep, expected: ?RequestId) !void {
+    const actual = switch (too_deep) {
+        .answer => |id| id,
+        .notification => return error.TestUnexpectedResult,
+    };
+    const want = expected orelse return std.testing.expect(actual == null);
+    const got = actual orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(std.meta.activeTag(want), std.meta.activeTag(got));
+    switch (want) {
+        .integer => |n| try std.testing.expectEqual(n, got.integer),
+        .string => |s| try std.testing.expectEqualStrings(s, got.string),
+        .null => {},
+    }
+}
+
+test "parseFrame reads a too-deep notification as a notification and no other frame" {
+    const alloc = std.testing.allocator;
+    const params = try nestedArraysText(alloc, 300);
+    defer alloc.free(params);
+    const notification = try alloc.print("{{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{s}}}", .{params});
+    defer alloc.free(notification);
+    const too_deep = try parseTooDeepFrame(alloc, notification);
+    defer freeTooDeep(alloc, too_deep);
+    switch (too_deep) {
+        .notification => |method| try std.testing.expectEqualStrings("session/cancel", method),
+        .answer => return error.TestUnexpectedResult,
+    }
+
+    const request = try alloc.print("{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/cancel\",\"params\":{s}}}", .{params});
+    defer alloc.free(request);
+    const answer = try parseTooDeepFrame(alloc, request);
+    defer freeTooDeep(alloc, answer);
+    try expectAnswerId(answer, RequestId{ .integer = 3 });
+
+    const null_id = try alloc.print("{{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"x\",\"params\":{s}}}", .{params});
+    defer alloc.free(null_id);
+    const null_answer = try parseTooDeepFrame(alloc, null_id);
+    defer freeTooDeep(alloc, null_answer);
+    try expectAnswerId(null_answer, null);
+    try std.testing.expectError(error.ParseError, parseFrame(alloc, "not json"));
+}
+
+test "parseFrame answers a too-deep request with its string or integer id" {
+    const alloc = std.testing.allocator;
+    const params = try nestedArraysText(alloc, 300);
+    defer alloc.free(params);
+    const string_id = try alloc.print("{{\"jsonrpc\":\"2.0\",\"id\":\"req-7\",\"method\":\"initialize\",\"params\":{s}}}", .{params});
+    defer alloc.free(string_id);
+    const answer = try parseTooDeepFrame(alloc, string_id);
+    defer freeTooDeep(alloc, answer);
+    try expectAnswerId(answer, RequestId{ .string = "req-7" });
+}
+
+test "parseFrame gives a too-deep frame with no method a null answer id" {
+    const alloc = std.testing.allocator;
+    const result = try nestedArraysText(alloc, 300);
+    defer alloc.free(result);
+    const response = try alloc.print("{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{s}}}", .{result});
+    defer alloc.free(response);
+    const answer = try parseTooDeepFrame(alloc, response);
+    defer freeTooDeep(alloc, answer);
+    try expectAnswerId(answer, null);
+}
+
+test "parseFrame refuses a too-deep mixed frame with a method as an answer, never a notification" {
+    const alloc = std.testing.allocator;
+    const result = try nestedArraysText(alloc, 300);
+    defer alloc.free(result);
+    const no_id = try alloc.print("{{\"jsonrpc\":\"2.0\",\"method\":\"foo\",\"result\":{s}}}", .{result});
+    defer alloc.free(no_id);
+    const no_id_answer = try parseTooDeepFrame(alloc, no_id);
+    defer freeTooDeep(alloc, no_id_answer);
+    try expectAnswerId(no_id_answer, null);
+
+    const with_id = try alloc.print("{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"foo\",\"result\":{s}}}", .{result});
+    defer alloc.free(with_id);
+    const with_id_answer = try parseTooDeepFrame(alloc, with_id);
+    defer freeTooDeep(alloc, with_id_answer);
+    try expectAnswerId(with_id_answer, RequestId{ .integer = 4 });
+
+    const error_member = try alloc.print("{{\"jsonrpc\":\"2.0\",\"method\":\"foo\",\"error\":{s}}}", .{result});
+    defer alloc.free(error_member);
+    const error_answer = try parseTooDeepFrame(alloc, error_member);
+    defer freeTooDeep(alloc, error_answer);
+    try expectAnswerId(error_answer, null);
+}
+
+test "parseFrame returns a frame that fits as a message" {
+    const alloc = std.testing.allocator;
+    const frame = try parseFrame(alloc, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}");
+    switch (frame) {
+        .message => |message| {
+            var copy = message;
+            defer freeMessage(alloc, &copy);
+            try std.testing.expectEqualStrings("initialize", copy.method);
+        },
+        .too_deep => return error.TestUnexpectedResult,
+    }
+}
+
 test "parseMessage handles null id" {
     const alloc = std.testing.allocator;
     var msg = try parseMessage(alloc, "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"test\"}");
@@ -802,6 +1087,7 @@ fn appendFuzzJson(alloc: Allocator, smith: *std.testing.Smith, w: *std.Io.Writer
 fn fuzzAcpFrames(_: void, smith: *std.testing.Smith) !void {
     const alloc = std.testing.allocator;
     try expectFuzzFrame(alloc, smith);
+    try expectFuzzTooDeepFrame(alloc, smith);
     try expectFuzzLines(alloc, smith);
 }
 
@@ -856,12 +1142,88 @@ fn expectFuzzFrame(alloc: Allocator, smith: *std.testing.Smith) !void {
         try std.testing.expectEqualStrings(expected_text, actual_text);
     }
 
-    // The server's own parser reads it back.
+    // The server's own parser reads it back, and parseFrame reads the same frame.
     if (kind >= 2 or text.written().len > 0) {
         var message = try parseMessage(alloc, frame[0 .. frame.len - 1]);
         defer freeMessage(alloc, &message);
         if (kind <= 1) try std.testing.expectEqualStrings(text.written(), message.method);
         if (kind >= 2) try std.testing.expect(message.isResponse());
+        switch (try parseFrame(alloc, frame[0 .. frame.len - 1])) {
+            .message => |read| {
+                var copy = read;
+                defer freeMessage(alloc, &copy);
+                try std.testing.expectEqualStrings(message.method, copy.method);
+                try std.testing.expectEqual(message.isResponse(), copy.isResponse());
+            },
+            .too_deep => return error.TestUnexpectedResult,
+        }
+    }
+}
+
+/// A frame too deep to stringify, built from fuzzed bytes: its params, or its
+/// result, sit inside more arrays than max_value_depth allows. parseFrame must
+/// refuse it. A notification needs a method, no id, and no result or error;
+/// any other refused frame is answered with its integer or string id when it
+/// has a method, and with a null id when it has none.
+fn expectFuzzTooDeepFrame(alloc: Allocator, smith: *std.testing.Smith) !void {
+    var text: std.Io.Writer.Allocating = .init(alloc);
+    defer text.deinit();
+    try appendFuzzText(smith, &text.writer);
+    var json: std.Io.Writer.Allocating = .init(alloc);
+    defer json.deinit();
+    try appendFuzzJson(alloc, smith, &json.writer, 0);
+    var id_text: std.Io.Writer.Allocating = .init(alloc);
+    defer id_text.deinit();
+    try appendFuzzText(smith, &id_text.writer);
+    const id: RequestId = switch (smith.valueRangeAtMost(u8, 0, 2)) {
+        0 => .{ .integer = smith.value(i64) },
+        1 => .{ .string = id_text.written() },
+        else => .null,
+    };
+    const with_id = smith.value(bool);
+    // 0: a method with params, a request or a notification by its id.
+    // 1: a response, with no method. 2: a method with a result, a mixed frame.
+    const kind = smith.valueRangeAtMost(u8, 0, 2);
+
+    var line: std.Io.Writer.Allocating = .init(alloc);
+    defer line.deinit();
+    const w = &line.writer;
+    try w.writeAll("{\"jsonrpc\":\"2.0\"");
+    if (with_id) {
+        try w.writeAll(",\"id\":");
+        try Writer.writeId(w, id);
+    }
+    if (kind != 1) {
+        try w.writeAll(",\"method\":");
+        try writeJsonStr(text.written(), w);
+    }
+    try w.writeAll(if (kind == 0) ",\"params\":" else ",\"result\":");
+    for (0..max_value_depth + 1) |_| try w.writeByte('[');
+    try writeOneLine(w, json.written());
+    for (0..max_value_depth + 1) |_| try w.writeByte(']');
+    try w.writeByte('}');
+
+    const method_ok = kind != 1 and text.written().len > 0;
+    const is_notification = kind == 0 and method_ok and !with_id;
+    const expected_id: ?RequestId = if (method_ok and with_id) switch (id) {
+        .integer, .string => id,
+        .null => null,
+    } else null;
+
+    const frame = line.written();
+    try std.testing.expect(std.mem.findScalar(u8, frame, '\n') == null);
+    const too_deep = switch (try parseFrame(alloc, frame)) {
+        .too_deep => |value| value,
+        .message => return error.TestExpectedTooDeep,
+    };
+    defer freeTooDeep(alloc, too_deep);
+    if (is_notification) {
+        switch (too_deep) {
+            .notification => |method| try std.testing.expectEqualStrings(text.written(), method),
+            .answer => return error.TestUnexpectedResult,
+        }
+    } else {
+        try expectAnswerId(too_deep, expected_id);
     }
 }
 

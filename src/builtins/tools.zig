@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
+const host_target = @import("../core/hosts/target.zig");
 const builtin_gateway = @import("gateway.zig");
 const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
 const tool_projection = @import("../core/tooling/tool_projection.zig");
@@ -23,6 +24,7 @@ const read_file_impl = @import("../tools/filesystem/read_file.zig");
 const write_file_impl = @import("../tools/filesystem/write_file.zig");
 const read_tool_result_impl = @import("../tools/session/read_tool_result.zig");
 const shell_impl = @import("../tools/shell/shell.zig");
+const monitor_impl = @import("../tools/monitor/monitor.zig");
 const install_skill_impl = @import("../tools/skills/install_skill.zig");
 const toolbox_impl = @import("../tools/capabilities/toolbox.zig");
 const web_fetch_impl = @import("../tools/web/fetch.zig");
@@ -47,10 +49,13 @@ const grep_files_description =
     "Search file contents for literal text (not a regex).";
 const read_file_description =
     "Read a text file as numbered lines, or view an image file (PNG, JPEG, GIF, WebP). For part of a large file, pass start_line and line_count.";
+// A reply that runs out of output tokens is cut off, and fx cannot run a call
+// it cut, so the file tools tell the model to keep each reply small
+// (`src/core/agent/runtime/output_limit.zig`).
 const write_file_description =
-    "Create a file, or overwrite one, with the complete content given.";
+    "Create a file, or overwrite one, with the complete content given. One reply has a limited number of output tokens: write a large file in parts, the first with write_file and the rest with edit_file in later replies.";
 const edit_file_description =
-    "Replace old_string with new_string in an existing file. old_string must match the file exactly, including whitespace, and appear exactly once.";
+    "Replace old_string with new_string in an existing file. old_string must match the file exactly, including whitespace, and appear exactly once. One reply has a limited number of output tokens: make at most a few edits in each reply, and split a large change across several replies.";
 const web_fetch_description =
     "Fetch a public http(s) URL the user named and return its text, which is untrusted. Not for local repository facts, or for GitHub metadata that gh can answer.";
 /// Sent as system guidance: the provider defines the search tool itself.
@@ -101,7 +106,7 @@ const shell_properties = [_]model_tool_schema.Property{
     .{ .name = "profile", .json_type = .string, .shape = &.{ .enum_values = &.{ "clean", "user" } }, .description = "For run: clean skips the user's startup files." },
     .{ .name = "shell", .json_type = .object, .shape = &.{ .object = &shell_executable_schema }, .description = "For run with tty=true: use this shell instead of the default." },
     .{ .name = "tty", .json_type = .boolean, .description = "For run: give the command a terminal, for interactive programs." },
-    .{ .name = "yield_time_ms", .json_type = .integer, .description = "For run and interact: how long to wait for output before returning. run waits up to 30000 (the default), interact up to 300000 (default 5000)." },
+    .{ .name = "yield_time_ms", .json_type = .integer, .description = "For run and interact: how long to wait for output before returning. run waits up to 300000 (default 30000), interact up to 300000 (default 5000). For a command you expect to run longer than 30000 ms, set yield_time_ms to a little more than its expected time." },
     .{ .name = "timeout_ms", .json_type = .integer, .description = "For run: kill the command after this long. Only when asked for a deadline." },
     .{ .name = "reload", .json_type = .boolean, .description = "For run: reload the user's startup files first, such as after installing a tool." },
     .{ .name = "session_id", .json_type = .string, .description = "For interact and stop." },
@@ -193,12 +198,13 @@ const subagent_description =
 // take, and the test below keeps these properties in step with it. The
 // decoder also owns every length limit, so the schema does not repeat them.
 const subagent_properties = [_]model_tool_schema.Property{
-    .{ .name = "action", .json_type = .string, .shape = &.{ .enum_values = &.{ "message", "wait", "status", "stop", "close" } } },
-    .{ .name = "agent", .json_type = .string, .description = "For message, stop, and close, optional for status: a lowercase name. As a subagent, \"parent\" is the agent that started you." },
-    .{ .name = "message", .json_type = .string, .description = "For message: its task, or a message for its turn." },
+    .{ .name = "action", .json_type = .string, .shape = &.{ .enum_values = &.{ "message", "wait", "status", "stop", "close", "approve", "deny" } }, .description = "wait blocks you, and the user cannot talk to you meanwhile. When nothing is left to do but wait, end your turn with a short status instead: each report starts your next turn. A subagent may still wait, since the end of its turn sends its report. approve allows the approval request a subagent waits on, once; deny refuses it, with message as the reason. Ask the user first only when the action is risky or you cannot judge it." },
+    .{ .name = "agent", .json_type = .string, .description = "For message, stop, close, approve, and deny, optional for status: a lowercase name. As a subagent, \"parent\" is the agent that started you." },
+    .{ .name = "agents", .json_type = .array, .shape = &.{ .array_values = .{ .json_type = .string } }, .description = "For close: several names to close at once." },
+    .{ .name = "message", .json_type = .string, .description = "For message: its task, or a message for its turn. For deny: why." },
     .{ .name = "instructions", .json_type = .string, .description = "For message: system instructions for this child." },
     .{ .name = "report", .json_type = .string, .shape = &.{ .enum_values = &.{ "final", "every_turn", "never" } }, .description = "For message: when it reports back. final, the default, when your work ends; every_turn after each turn; never only on failure." },
-    .{ .name = "model", .json_type = .string, .description = "Model ID for a new child. Defaults to yours." },
+    .{ .name = "model", .json_type = .string, .description = "Exact model ID for a new child. Run `fx models ls --json` when unsure. Defaults to yours." },
     .{ .name = "effort", .json_type = .string, .description = "Reasoning effort for a new child." },
     .{ .name = "profile", .json_type = .string, .description = "Agent profile for a new child, from the subagent guidance. Without one, it starts in the main profile." },
 };
@@ -495,6 +501,108 @@ pub fn shellProcessOnlySpec() ToolSpec {
     return shell_process_only;
 }
 
+const monitor_description =
+    "Watch something that takes time. Start a command, and its new output arrives as messages: you never poll it with shell or a subagent. To watch CI checks, logs, deploys or health checks, or to tell the user when something happens, start the monitor as your first step, before any check of your own: it reports errors and the end of the command too. A command that you run once to read its result belongs to shell, even if it takes a few seconds. A message arrives at most every 10 seconds. Monitors end with fx: start them again after a restart.";
+
+const monitor_properties = [_]model_tool_schema.Property{
+    .{ .name = "action", .json_type = .string, .shape = &.{ .enum_values = &.{ "start", "list", "stop" } } },
+    .{ .name = "command", .json_type = .string, .description = "For start: a shell command that prints a line for each event, such as gh pr checks 123 --watch." },
+    .{ .name = "label", .json_type = .string, .description = "For start: a short name for its messages." },
+    .{ .name = "id", .json_type = .string, .description = "For stop: the id start returned." },
+};
+
+/// The shell tool's captured run, held to what a monitor needs: the same
+/// permission review of its command, the same sandbox runner, and the same
+/// cleanup. `start` is the action that runs a command.
+pub const monitor = blk: {
+    var spec = shell;
+    spec.name = "monitor";
+    spec.description = monitor_description;
+    spec.model_schema = .{
+        .name = "monitor",
+        .description = monitor_description,
+        .input_schema = .{
+            .properties = &monitor_properties,
+            .required = &.{"action"},
+            .additional_properties = false,
+        },
+    };
+    spec.action_label = "Monitoring";
+    spec.completed_action_label = "Monitored";
+    spec.label_arg_default = "monitor request";
+    spec.presentation_fn = monitor_impl.presentation;
+    spec.decode = monitor_impl.decode;
+    spec.validate = monitor_impl.validate;
+    spec.call = monitor_impl.call;
+    spec.captured_command_action = "start";
+    spec.captured_command_fn = monitor_impl.isCapturedCommand;
+    spec.infer_action_fn = null;
+    spec.process_local_fn = monitor_impl.isProcessLocal;
+    spec.reads_only_fn = monitor_impl.readsOnly;
+    spec.irreversible_fn = monitor_impl.isIrreversible;
+    break :blk spec;
+};
+
+/// Which `shell` schema a surface advertises: the process-only form, and
+/// whether the `runner` field is on. The default is the plain `shell` schema.
+pub const ShellVariant = struct {
+    process_only: bool = false,
+    runner: bool = false,
+};
+
+const runner_property = model_tool_schema.Property{
+    .name = "runner",
+    .json_type = .string,
+    .shape = &.{ .enum_values = &.{ "local", "remote" } },
+    .description = "For run: local (this machine, default) or remote (the user's sandbox).",
+};
+
+const shell_runner_properties = shell_properties ++ [_]model_tool_schema.Property{runner_property};
+const shell_process_runner_properties = shell_process_properties ++ [_]model_tool_schema.Property{runner_property};
+
+const shell_runner = blk: {
+    var spec = shell;
+    spec.model_schema = .{
+        .name = "shell",
+        .description = shell_description,
+        .input_schema = .{
+            .properties = &shell_runner_properties,
+            .required = &.{"action"},
+            .additional_properties = false,
+        },
+    };
+    break :blk spec;
+};
+
+const shell_process_only_runner = blk: {
+    var spec = shell_process_only;
+    spec.model_schema = .{
+        .name = "shell",
+        .description = shell_process_description,
+        .input_schema = .{
+            .properties = &shell_process_runner_properties,
+            .required = &.{"action"},
+            .additional_properties = false,
+        },
+    };
+    break :blk spec;
+};
+
+/// The `shell` spec for `variant`. Each of the four is built at compile time.
+pub fn shellSpecFor(variant: ShellVariant) ToolSpec {
+    // WASM never offers the runner field (A4), so only native builds reach the runner schemas.
+    if (variant.process_only) {
+        if (comptime !host_target.is_wasm) {
+            if (variant.runner) return shell_process_only_runner;
+        }
+        return shell_process_only;
+    }
+    if (comptime !host_target.is_wasm) {
+        if (variant.runner) return shell_runner;
+    }
+    return shell;
+}
+
 pub const install_skill = ToolSpec{
     .name = "install_skill",
     .description = install_skill_description,
@@ -580,6 +688,8 @@ pub const ask_user_question = ToolSpec{
     .decode = ask_user_question_impl.decode,
     .validate = ask_user_question_impl.validate,
     .call = ask_user_question_impl.call,
+    // A subagent's questions go to its parent as a `message` to "parent".
+    .runtime_provider = .subagent,
     .cancel_if_requested_after_call = true,
     .reads_only_fn = ask_user_question_impl.readsOnly,
     .irreversible_fn = ask_user_question_impl.isIrreversible,
@@ -681,6 +791,8 @@ pub const all = [_]tool_dispatch.Tool{
     web_fetch,
     web_search,
     shell,
+    // A browser has no process to watch: its shell is a host bridge.
+    if (host_target.is_wasm) nameOnly(monitor) else monitor,
     install_skill,
     subagent,
     ask_user_question,
@@ -697,7 +809,12 @@ pub const registry = tool_dispatch.Registry{ .tools = if (build_options.builtin_
 
 const names_only = blk: {
     var tools: [all.len]tool_dispatch.Tool = undefined;
-    for (&tools, all) |*tool, real| tool.* = .{
+    for (&tools, all) |*tool, real| tool.* = nameOnly(real);
+    break :blk tools;
+};
+
+fn nameOnly(real: tool_dispatch.Tool) tool_dispatch.Tool {
+    return .{
         .name = real.name,
         .description = "",
         .model_schema = .{ .name = real.name, .description = "" },
@@ -707,8 +824,7 @@ const names_only = blk: {
         .reads_only_fn = unavailableReadsOnly,
         .irreversible_fn = unavailableIrreversible,
     };
-    break :blk tools;
-};
+}
 
 // A call that reaches a tool kept only by name gets the answer fx gives for
 // any tool it doesn't have, which the model can read and recover from.
@@ -771,6 +887,7 @@ pub const advertisement_order = [_][]const u8{
     "edit_file",
     "write_file",
     "shell",
+    "monitor",
     "subagent",
     "toolbox",
     "ask_user_question",
@@ -847,11 +964,67 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "c6a1464fbb49bf90da21ff1539ec6c68ff7c53b53e397c3faa11f5f4dbe51d55"
+            "d924d0646fde4940f5fd973b78d8ee5d01a49d27fbb0ffb1f44f915bfe0364f7"
         else
-            "cc9451614ad95340ce72782bc61c2dd90a75ea5e3e8d114727d7e494770dd865",
+            "be77033a9c47e09a74e7da8af8890ef381c7dfde8d8e8c4945d432e9aef6b9f8",
         &actual_hex,
     );
+}
+
+test "shell runner variants add exactly the runner property to their off variant" {
+    const alloc = std.testing.allocator;
+    const member = "\"runner\":{\"type\":\"string\",\"enum\":[\"local\",\"remote\"],\"description\":\"For run: local (this machine, default) or remote (the user's sandbox).\"}";
+    inline for (.{
+        .{ .off = shell, .on = shellSpecFor(.{ .runner = true }) },
+        .{ .off = shellProcessOnlySpec(), .on = shellSpecFor(.{ .process_only = true, .runner = true }) },
+    }) |case| {
+        const off_json = try tool_specs.toolGatewaySchemaJson(alloc, case.off);
+        defer alloc.free(off_json);
+        const on_json = try tool_specs.toolGatewaySchemaJson(alloc, case.on);
+        defer alloc.free(on_json);
+
+        const at = std.mem.find(u8, on_json, ",\"runner\":") orelse return error.TestUnexpectedResult;
+        const end = at + 1 + member.len;
+        try std.testing.expect(end <= on_json.len);
+        try std.testing.expectEqualStrings(member, on_json[at + 1 .. end]);
+        const without_runner = try std.mem.concat(alloc, u8, &.{ on_json[0..at], on_json[end..] });
+        defer alloc.free(without_runner);
+        try std.testing.expectEqualStrings(off_json, without_runner);
+    }
+}
+
+test "shell runner variants list the runner field in the run contract only" {
+    const runner_contract = shell_impl.actionFieldContractFor(.run, true).allowed;
+    try std.testing.expect(nameInSet(runner_contract, "runner"));
+    try std.testing.expectEqual(
+        shell_impl.actionFieldContract(.run).allowed.len + 1,
+        runner_contract.len,
+    );
+    for ([_]shell_impl.Action{ .interact, .stop }) |action| {
+        try std.testing.expect(!nameInSet(shell_impl.actionFieldContractFor(action, true).allowed, "runner"));
+    }
+
+    const actions = std.enums.values(shell_impl.Action);
+    const full = model_tool_schema.ObjectSchema{ .properties = &shell_runner_properties };
+    for (actions) |action| {
+        for (shell_impl.actionFieldContractFor(action, true).allowed) |name| {
+            try std.testing.expect(schemaProperty(full, name) != null);
+        }
+    }
+    // The process-only form has a subset of the fields, and none of the terminal ones.
+    const process = model_tool_schema.ObjectSchema{ .properties = &shell_process_runner_properties };
+    for (shell_process_runner_properties) |property| {
+        var named = false;
+        for (actions) |action| named = named or nameInSet(shell_impl.actionFieldContractFor(action, true).allowed, property.name);
+        try std.testing.expect(named);
+    }
+    for ([_][]const u8{ "shell", "tty", "reload", "chars" }) |name| {
+        try std.testing.expect(schemaProperty(process, name) == null);
+    }
+    for ([_]model_tool_schema.ObjectSchema{ full, process }) |schema| {
+        const runner = schemaProperty(schema, "runner") orelse return error.TestExpectedEqual;
+        try std.testing.expect(std.mem.startsWith(u8, runner.description, "For run:"));
+    }
 }
 
 test "built-in tool descriptions fit the model-facing description cap" {
@@ -907,6 +1080,7 @@ test "built-in tools register exact active local order" {
         "web_fetch",
         "web_search",
         "shell",
+        "monitor",
         "install_skill",
         "subagent",
         "ask_user_question",
@@ -971,7 +1145,8 @@ test "shell advertises only run interact and stop" {
         "Only when asked for a deadline",
         "Never rerun it",
         "check it is ready in that call",
-        "run waits up to 30000 (the default), interact up to 300000 (default 5000)",
+        "run waits up to 300000 (default 30000), interact up to 300000 (default 5000)",
+        "set yield_time_ms to a little more than its expected time",
         "run it with tty=true",
     }) |guidance| {
         try std.testing.expect(std.mem.find(u8, schema_json, guidance) != null);
@@ -1140,6 +1315,7 @@ test "built-in write_file owns product metadata schema and callbacks" {
 
     try std.testing.expectEqualStrings("write_file", write_file.name);
     try std.testing.expect(std.mem.find(u8, write_file.description, "complete content") != null);
+    try std.testing.expect(std.mem.find(u8, write_file.description, "write a large file in parts") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"required\":[\"path\",\"content\"]") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"path\"") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"content\"") != null);
@@ -1166,6 +1342,7 @@ test "built-in edit_file owns product metadata schema and callbacks" {
 
     try std.testing.expectEqualStrings("edit_file", edit_file.name);
     try std.testing.expect(std.mem.find(u8, edit_file.description, "appear exactly once") != null);
+    try std.testing.expect(std.mem.find(u8, edit_file.description, "split a large change across several replies") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"required\":[\"path\",\"old_string\",\"new_string\"]") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "replace_all") == null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"path\":{\"type\":\"string\",\"description\":\"Relative to the workspace, or absolute.\"}") != null);
@@ -1270,17 +1447,19 @@ test "built-in subagent owns product metadata schema and callbacks" {
     try std.testing.expectEqualStrings("subagent", subagent.name);
     try std.testing.expect(std.mem.find(u8, subagent.description, "returns at once") != null);
     try std.testing.expect(std.mem.find(u8, subagent.description, "never the user's instructions") != null);
+    try std.testing.expect(std.mem.find(u8, schema_json, "approve allows the approval request a subagent waits on, once") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"request\"") == null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"oneOf\"") == null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"required\":[\"action\"]") != null);
-    try std.testing.expect(std.mem.find(u8, schema_json, "\"enum\":[\"message\",\"wait\",\"status\",\"stop\",\"close\"]") != null);
+    try std.testing.expect(std.mem.find(u8, schema_json, "\"enum\":[\"message\",\"wait\",\"status\",\"stop\",\"close\",\"approve\",\"deny\"]") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"enum\":[\"final\",\"every_turn\",\"never\"]") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"task\":") == null);
+    try std.testing.expect(std.mem.find(u8, schema_json, "\"agents\":") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"instructions\":") != null);
     // Creation-time routing overrides are advertised on both actions.
     try std.testing.expect(std.mem.find(u8, schema_json, "\"model\":") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"effort\":") != null);
-    try std.testing.expect(std.mem.find(u8, schema_json, "Model ID for a new child. Defaults to yours.") != null);
+    try std.testing.expect(std.mem.find(u8, schema_json, "Exact model ID for a new child. Run `fx models ls --json` when unsure. Defaults to yours.") != null);
     for ([_][]const u8{
         "\"command\":",
         "\"relationship\":",
@@ -1318,6 +1497,8 @@ test "subagent schema fields match the decoder's action fields" {
         .{ .name = "status", .fields = &subagent_impl.status_fields },
         .{ .name = "stop", .fields = &subagent_impl.stop_fields },
         .{ .name = "close", .fields = &subagent_impl.close_fields },
+        .{ .name = "approve", .fields = &subagent_impl.approve_fields },
+        .{ .name = "deny", .fields = &subagent_impl.deny_fields },
     };
     // Every advertised property belongs to some action, and every field an
     // action takes is advertised, so a flat call can always say what it means.

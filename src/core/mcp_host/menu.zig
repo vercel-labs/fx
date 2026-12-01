@@ -9,6 +9,7 @@ const std = @import("std");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const runtime = @import("runtime.zig");
+const login_words = @import("login_words.zig");
 
 pub const Screen = enum { list, server, confirm };
 
@@ -78,8 +79,10 @@ pub fn choices(row: Row, out: *[max_choices]Choice) []const Choice {
         out[n] = .reject;
         n += 1;
     }
-    out[n] = .remove;
-    n += 1;
+    if (s.source != .mod) {
+        out[n] = .remove;
+        n += 1;
+    }
     return out[0..n];
 }
 
@@ -190,7 +193,7 @@ pub fn serverLayout(row: Row, tools: Tools, filter: []const u8, window: usize) L
     return .{
         // http or runs, file, status, protocol when known, and error when
         // there is one; then a blank.
-        .lead = 3 + @as(usize, @intFromBool(row.status.version != null)) + @intFromBool(showsError(row)) + 1,
+        .lead = 3 + @as(usize, @intFromBool(row.status.version != null)) + @intFromBool(row.status.dropped.total() > 0) + @intFromBool(showsError(row)) + 1,
         .choices = choices(row, &buf).len,
         // A blank, then the heading or the reason there are no tools.
         .gap = 2,
@@ -556,7 +559,7 @@ pub fn needsAttention(s: runtime.Status) bool {
 
 /// What a server needs from the user, if anything.
 fn attention(s: runtime.Status) ?[]const u8 {
-    if (s.needs_login) return "needs login";
+    if (s.needs_login) return login_words.attention(s.reason);
     return switch (s.state) {
         .waiting_for_approval => "is waiting for approval",
         .failed => "failed",
@@ -648,6 +651,7 @@ test "the status line keeps names inert and never ends inside a character" {
 
 fn testRow(name: []const u8, state: runtime.State, extra: struct {
     source: @FieldType(runtime.Status, "source") = .profile,
+    mod_name: ?[]const u8 = null,
     transport: @FieldType(runtime.Status, "transport") = .http,
     needs_login: bool = false,
     signed_in: bool = false,
@@ -655,6 +659,7 @@ fn testRow(name: []const u8, state: runtime.State, extra: struct {
     return .{ .status = .{
         .name = name,
         .source = extra.source,
+        .mod_name = extra.mod_name,
         .transport = extra.transport,
         .state = state,
         .needs_login = extra.needs_login,
@@ -675,6 +680,9 @@ test "a server's choices start with its next step and end with Remove" {
     try testing.expectEqualSlices(Choice, &.{ .approve, .remove }, choiceList(testRow("a", .rejected, .{ .source = .workspace }), &b));
     try testing.expectEqualSlices(Choice, &.{ .reject, .remove }, choiceList(testRow("a", .idle, .{ .source = .workspace, .transport = .stdio }), &b));
     try testing.expectEqualSlices(Choice, &.{ .login, .logout, .reject, .remove }, choiceList(testRow("a", .retrying, .{ .source = .workspace, .needs_login = true, .signed_in = true }), &b));
+    try testing.expectEqualSlices(Choice, &.{}, choiceList(testRow("a", .idle, .{ .source = .mod, .mod_name = "alpha", .transport = .stdio }), &b));
+    try testing.expectEqualSlices(Choice, &.{.login}, choiceList(testRow("a", .failed, .{ .source = .mod, .mod_name = "alpha", .needs_login = true }), &b));
+    try testing.expectEqualSlices(Choice, &.{.logout}, choiceList(testRow("a", .ready, .{ .source = .mod, .mod_name = "alpha", .signed_in = true }), &b));
     try testing.expect(Choice.remove.asks() and Choice.approve.asks() and Choice.reject.asks());
     try testing.expect(!Choice.login.asks() and !Choice.logout.asks());
 }

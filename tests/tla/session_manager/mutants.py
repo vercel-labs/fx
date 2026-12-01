@@ -111,6 +111,10 @@ MUTANTS = [
      "    /\\ lastEnd[cur] = \"interrupt\"\n",
      "",
      "ContinueLinksInterrupted"),
+    ("Subagents", "a failed start leaves the work unfinished",
+     "    /\\ plog' = Append(plog, [k |-> \"finished\", c |-> c, w |-> Works(c), o |-> \"failed\"])\n    /\\ thread' = [thread EXCEPT ![c] = \"none\"]\n    /\\ UNCHANGED <<childLog, up, repairing>>\n\n\\* 3. The child finishes",
+     "    /\\ plog' = plog\n    /\\ thread' = [thread EXCEPT ![c] = \"none\"]\n    /\\ UNCHANGED <<childLog, up, repairing>>\n\n\\* 3. The child finishes",
+     "NoIndeterminate"),
     ("Subagents", "reopen skips child repair",
      "    /\\ repairing' = TRUE\n    /\\ UNCHANGED <<plog, childLog, thread>>",
      "    /\\ repairing' = FALSE\n    /\\ UNCHANGED <<plog, childLog, thread>>",
@@ -133,6 +137,17 @@ MUTANTS = [
     ("Catalog", "an index refresh for a session never published",
      'Refresh(s) ==\n    /\\ dir[s] = "live"', "Refresh(s) ==\n    /\\ TRUE",
      "IndexNamesPublished"),
+    ("Catalog", "a turn's end is not written to the index",
+     '    /\\ pending\' = [pending EXCEPT ![s] = "put"]\n'
+     '    /\\ UNCHANGED <<dir, index, everDeleted, dropped>>',
+     '    /\\ pending\' = pending\n'
+     '    /\\ UNCHANGED <<dir, index, everDeleted, dropped>>',
+     "FreshListing"),
+    ("Catalog", "a crash forgets which index writes it dropped",
+     '    /\\ dropped\' = IF MaxTurns = 0 THEN dropped\n'
+     '                   ELSE dropped \\cup {s \\in Ids : pending[s] = "put"}',
+     "    /\\ dropped' = dropped",
+     "FreshListing"),
     ("Lifecycle", "rename before fsync of line 1",
      'Advance(s, "synced", "renamed")', 'Advance(s, "written", "renamed")',
      "VisibleHasLine1"),

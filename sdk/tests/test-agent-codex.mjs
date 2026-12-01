@@ -16,6 +16,8 @@ if (backend === "wasm" && !supportsJspi()) {
 }
 
 const scriptDir = fileURLToPath(new URL(".", import.meta.url));
+const pins = await readFile(resolve(scriptDir, "../../src/core/gateway/provider_versions.zig"), "utf8");
+const codexClientVersion = pins.match(/pub const codex_client_version = "(\d+\.\d+\.\d+)";/)[1];
 const backendOptions = {
   backend,
   nativeAddon: resolve(scriptDir, "../../zig-out/lib/libfx.node"),
@@ -44,8 +46,8 @@ const replySse =
   'data: {"type":"response.output_text.delta","output_index":0,"delta":"libfx ok"}\n\n' +
   'data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":23,"output_tokens":7}}}\n\n';
 
-/** A host fetch that plays npm, Codex and OpenAI's token endpoint. */
-function codexWorld({ rejectFirstReply = false, refreshedToken }) {
+/** A host fetch that plays Codex and OpenAI's token endpoint. */
+function codexWorld({ rejectFirstReply = false, refreshedToken, reply = replySse }) {
   const log = [];
   let replies = 0;
   const fetch = async (input, init = {}) => {
@@ -54,15 +56,14 @@ function codexWorld({ rejectFirstReply = false, refreshedToken }) {
     const headers = new Headers(init.headers);
     const body = init.body === undefined ? undefined : typeof init.body === "string" ? init.body : new TextDecoder().decode(init.body);
     log.push({ method, url, headers, body });
-    if (url === "https://registry.npmjs.org/@openai/codex/latest") return Response.json({ version: "0.162.1", name: "@openai/codex" });
-    if (url === "https://chatgpt.com/backend-api/codex/models?client_version=0.162.1") return Response.json(models);
+    if (url === `https://chatgpt.com/backend-api/codex/models?client_version=${codexClientVersion}`) return Response.json(models);
     if (url === "https://auth.openai.com/oauth/token" && method === "POST") {
       return Response.json({ access_token: refreshedToken, refresh_token: "rt-2", expires_in: tenDays });
     }
     if (url === "https://chatgpt.com/backend-api/codex/responses" && method === "POST") {
       replies += 1;
       if (rejectFirstReply && replies === 1) return Response.json({ detail: "token expired" }, { status: 401 });
-      return new Response(replySse, { status: 200, headers: { "content-type": "text/event-stream" } });
+      return new Response(reply, { status: 200, headers: { "content-type": "text/event-stream" } });
     }
     return new Response(`unexpected ${method} ${url}`, { status: 599 });
   };
@@ -100,6 +101,7 @@ const assertNoSecrets = (value, secrets) => {
   assert.equal(result.stopReason, "end_turn");
   assert.equal(text, "libfx ok");
   assert.equal(world.log.some((entry) => entry.url.includes("ai-gateway.vercel.sh")), false, "a Codex agent must not call AI Gateway");
+  assert.equal(world.log.some((entry) => entry.url.startsWith("https://registry.npmjs.org/")), false, "the Codex client version is pinned, not looked up");
   assert.equal(world.log.some((entry) => entry.url.startsWith("https://auth.openai.com/")), false, "fresh credentials need no refresh");
   const [reply] = replyRequests(world.log);
   assert.ok(reply, "the turn must reach Codex");
@@ -198,7 +200,7 @@ const assertNoSecrets = (value, secrets) => {
 
 // 4. Options are checked before anything starts.
 await assert.rejects(createFxEngine({ ...backendOptions, provider: "codex", model: "gpt-6.1-sol" }), /needs a credentials\(\) function/);
-await assert.rejects(createFxEngine({ ...backendOptions, provider: "custom", apiKey: "key" }), /provider must be "gateway", "codex", "grok" or a custom provider/);
+await assert.rejects(createFxEngine({ ...backendOptions, provider: "custom", apiKey: "key" }), /provider must be "gateway", "codex", "grok", "google" or a custom provider/);
 await assert.rejects(createFxEngine({ ...backendOptions, apiKey: "key", credentials: () => ({}) }), /credentials needs provider "codex"/);
 await assert.rejects(createFxEngine({ ...backendOptions, apiKey: "key", onCredentials: () => {} }), /onCredentials needs provider "codex"/);
 await assert.rejects(createFxEngine({ ...backendOptions }), /apiKey is required/);
@@ -212,6 +214,54 @@ await assert.rejects(createFxEngine({ ...backendOptions }), /apiKey is required/
     /provider "codex" needs a model; fx's default model is an AI Gateway id/,
   );
   assert.deepEqual(world.log, []);
+}
+
+// 6. A reply that spends its whole output limit with nothing to show is asked
+// again only when the request can change. Codex picks its own output limit and
+// the request never carries one, so a larger limit is no change: at low
+// effort the turn ends after one request, and with no effort set the one
+// resend asks for low effort.
+{
+  const cutOff =
+    'data: {"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning"}}\n\n' +
+    'data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":23,"output_tokens":4096}}}\n\n';
+  const cutOffTurn = async (model) => {
+    const access = jwt("limit", tenDays);
+    const world = codexWorld({ refreshedToken: jwt("unused", tenDays), reply: cutOff });
+    const seen = [];
+    const engine = await createFxEngine({
+      ...backendOptions,
+      provider: "codex",
+      model,
+      fetch: world.fetch,
+      onEvent: (event) => seen.push(event),
+      credentials: () => ({ accessToken: access, refreshToken: "rt-1" }),
+    });
+    try {
+      const turn = engine.prompt("say ok");
+      for await (const event of turn) seen.push(event);
+      assert.equal((await turn.result).stopReason, "max_output_tokens");
+    } finally {
+      await engine.close();
+    }
+    return { requests: replyRequests(world.log).map((entry) => JSON.parse(entry.body)), shown: JSON.stringify(seen) };
+  };
+
+  // Each reply cut before any text gets a note to take a smaller step, and
+  // the third in a row ends the turn.
+  const atLow = await cutOffTurn({ id: "gpt-5.6-luna", effort: "low" });
+  assert.equal(atLow.requests.length, 3, "two notes, then the third cut reply ends the turn");
+  assert.ok(JSON.stringify(atLow.requests[1]).includes("before any text or tool call"), "the request after a cut carries the note");
+  assert.ok(atLow.shown.includes("Asking the model to take a smaller step."), "the notice says what fx asks");
+  assert.equal(atLow.shown.includes("at low effort"), false, "an effort already at low is not lowered");
+
+  const unset = await cutOffTurn("gpt-5.6-luna");
+  assert.equal(unset.requests.length, 3, "two notes, then the third cut reply ends the turn");
+  assert.equal(unset.requests[0].reasoning?.effort, undefined);
+  assert.equal(unset.requests[1].reasoning?.effort, "low", "the step after the first note reasons at low effort");
+  assert.equal(unset.requests[2].reasoning?.effort, undefined, "only that step reasons less");
+  assert.ok(unset.shown.includes("Asking the model to take a smaller step, at low effort."), "the notice names the lower effort");
+  assert.equal(unset.shown.includes("The next requests allow"), false, "the notice does not claim a limit Codex never gets");
 }
 
 console.log(`${process.versions.bun ? "Bun" : "Node"} ${backend} Codex agent passed`);

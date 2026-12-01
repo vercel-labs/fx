@@ -1,0 +1,26 @@
+name: macOS label trigger
+
+# Dispatches the macOS workflow when ci:macos is added to a pull request, so
+# other label events (including gh pr create --label) never create a skipped
+# macOS run that blocks merge checks.
+
+on:
+  pull_request:
+    types: [labeled]
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  dispatch:
+    name: Dispatch macOS for ci:macos label
+    if: ${{ github.event.label.name == 'ci:macos' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.state == 'open' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Dispatch macOS workflow for the pull request branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: gh workflow run macos.yml -R "$GITHUB_REPOSITORY" --ref "$HEAD_REF"

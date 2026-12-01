@@ -4,40 +4,229 @@
 //! whatever credential the request uses. See
 //! https://vercel.com/docs/ai-gateway/token-pass.
 //!
-//! The model catalog does not mark the featured models, so fx keeps their
-//! list here. fx learns that a team has Token Pass when a response names
-//! `token-pass` as the provider that served it, or when the credits endpoint
-//! reports the team's Token Pass credit. This file imports only the standard
-//! library.
+//! AI Gateway marks each model a team's Token Pass pays for with
+//! `token_pass: true` in the coding-agent model catalog, and only for a team
+//! with an active pass, so fx keeps no list of its own. fx learns that a team
+//! has Token Pass from those marks, from the credits endpoint, which it asks
+//! when a session starts, and from a response that names `token-pass` as the
+//! provider that served it. Until then, and for a team without Token Pass, fx
+//! shows nothing about Token Pass. This file imports only the standard
+//! library; `token_pass_team.zig` holds what the process knows of its team.
 const std = @import("std");
 
-/// The featured models Token Pass credit pays for. Vercel can change this
-/// set; it matches the Token Pass documentation.
-pub const featured_models = [_][]const u8{
-    "moonshotai/kimi-k3",
-    "zai/glm-5.3",
-    "zai/glm-5.3-flash",
-    "deepseek/deepseek-v4.1-flash",
+/// The model an AI Gateway session starts on when the team has Token Pass
+/// and nothing else chose the model.
+pub const default_model = "deepseek/deepseek-v4.1-flash";
+
+/// What fx says when it starts a session on `default_model`.
+pub const default_model_notice = "Token Pass is active, so fx uses " ++ default_model ++ ". Change it with /model.";
+
+/// The most Token Pass models fx keeps for a team, and the longest model ID.
+/// A team's pass pays for a handful of models; a mark past either limit is
+/// dropped, and the trace says so.
+pub const max_team_models = 64;
+pub const max_model_id_len = 128;
+
+/// The models AI Gateway marks as paid by a team's Token Pass, in a fixed
+/// buffer so any thread can take a copy without allocating.
+pub const TeamModels = struct {
+    ids: [max_team_models][max_model_id_len]u8 = undefined,
+    lens: [max_team_models]u8 = @splat(0),
+    count: u8 = 0,
+
+    /// Adds `id`. Returns false when the set is full or `id` is too long.
+    pub fn add(self: *TeamModels, id: []const u8) bool {
+        if (self.contains(id)) return true;
+        if (self.count == max_team_models or id.len == 0 or id.len > max_model_id_len) return false;
+        @memcpy(self.ids[self.count][0..id.len], id);
+        self.lens[self.count] = @intCast(id.len);
+        self.count += 1;
+        return true;
+    }
+
+    pub fn contains(self: *const TeamModels, id: []const u8) bool {
+        for (0..self.count) |index| {
+            if (std.ascii.eqlIgnoreCase(self.ids[index][0..self.lens[index]], id)) return true;
+        }
+        return false;
+    }
 };
+
+/// What fx knows of a team's Token Pass: whether the team has one, and the
+/// models AI Gateway marks as paid by it.
+pub const Team = struct {
+    has_pass: bool = false,
+    models: TeamModels = .{},
+
+    /// Whether Token Pass credit pays for `model` for this team.
+    pub fn paysFor(self: *const Team, model: []const u8) bool {
+        return self.has_pass and self.models.contains(model);
+    }
+};
+
+/// What AI Gateway last said about a team's Token Pass.
+pub const Answer = enum { has_pass, no_pass };
+
+/// The model a session starts on when nothing chose it: the Token Pass
+/// default for a team with Token Pass, and `builtin_default` otherwise.
+fn startModel(builtin_default: []const u8, has_pass: bool) []const u8 {
+    return if (has_pass) default_model else builtin_default;
+}
+
+/// The start model for a session still on one of the two start models, or
+/// null when it runs another model, which keeps its place. The caller
+/// decides that nothing else chose the session's model.
+pub fn startModelFor(current: []const u8, builtin_default: []const u8, has_pass: bool) ?[]const u8 {
+    if (!std.mem.eql(u8, current, builtin_default) and !std.mem.eql(u8, current, default_model)) return null;
+    return startModel(builtin_default, has_pass);
+}
+
+/// Whether fx offers Fast mode for a model that `supports_fast_mode`, where
+/// `paid_by_pass` says the team's Token Pass pays for it. Token Pass credit
+/// does not pay for Fast mode, so such a model offers none.
+pub fn offersFastMode(paid_by_pass: bool, supports_fast_mode: bool) bool {
+    return supports_fast_mode and !paid_by_pass;
+}
+
+/// How a credential names its team, for the saved answer.
+pub const IdentityKind = enum {
+    /// fx login: the account and the team it chose. Its token changes as it
+    /// renews, so the token is not part of the identity.
+    login,
+    /// An AI Gateway API key, which belongs to one team.
+    api_key,
+    /// A Vercel OIDC token: the team and project its claims name. The token
+    /// renews often, and its claims stay the same.
+    oidc,
+    /// A token fx cannot name across renewals, such as an OIDC token without
+    /// those claims: named by its team alone, for one run, and fx saves no
+    /// answer for it.
+    session_token,
+};
+
+/// The length of an `identity`: hex of the first 16 bytes of a SHA-256.
+pub const identity_len = 32;
+
+/// A name for the credential's team that holds no secret: a hash of `kind`,
+/// `subject` (the account ID for a login, the key for an API key, the team
+/// and project for an OIDC token), and the team fx sends with requests.
+/// Writes into `buf` and returns it.
+pub fn identity(buf: *[identity_len]u8, kind: IdentityKind, subject: []const u8, team: ?[]const u8) []const u8 {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update(@tagName(kind));
+    hash.update(&.{0});
+    hash.update(subject);
+    hash.update(&.{0});
+    hash.update(team orelse "");
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    hash.final(&digest);
+    buf.* = std.fmt.bytesToHex(digest[0 .. identity_len / 2].*, .lower);
+    return buf;
+}
 
 /// The provider AI Gateway reports for a request Token Pass served.
 const provider_slug = "token-pass";
 
-pub const docs_url = "https://vercel.com/docs/ai-gateway/token-pass";
+/// Where a team buys Token Pass.
+pub const purchase_url = "https://vercel.com/get/token-pass";
+
+/// The dim line under the Vercel team notice for a team that AI Gateway says
+/// has no active Token Pass.
+/// "Vercel Token Pass" is an OSC 8 link to `purchase_url`, so the terminal
+/// shows the name and not the address.
+pub const offer_line = "Get $150 of tokens for $30 with \x1b]8;;" ++ purchase_url ++ "\x1b\\Vercel Token Pass\x1b]8;;\x1b\\.";
+
+/// Plain-text form of `offer_line` for CLI output where OSC 8 escapes are not
+/// rendered.
+pub const plain_offer_line = "Get $150 of tokens for $30 with Vercel Token Pass (" ++ purchase_url ++ ").";
+
+/// Confirmation line when a team has an active Token Pass and no balance was
+/// returned.
+pub const active_line = "Vercel Token Pass is active.";
+
+/// How a Token Pass login or team notice formats links.
+pub const LinkStyle = enum { osc8, plain };
+
+/// What fx shows under a Vercel login or team selection notice.
+pub const TeamNotice = union(enum) {
+    /// The team has an active Token Pass, with its raw remaining credit when
+    /// AI Gateway returned one.
+    active: ?[]const u8,
+    /// AI Gateway explicitly said the team has no active Token Pass.
+    offer,
+    /// Neither `/credits` nor the model catalog proved Token Pass status.
+    none,
+};
+
+/// Decides what Token Pass notice to show at login or team selection.
+/// A credits reply from this run wins over catalog marks; a catalog without
+/// marks proves nothing when `/credits` did not answer.
+pub fn resolveTeamNotice(
+    credits_answer: ?Answer,
+    remaining: ?[]const u8,
+    catalog_has_marks: bool,
+) TeamNotice {
+    if (credits_answer) |answer| return switch (answer) {
+        .has_pass => .{ .active = remaining },
+        .no_pass => .offer,
+    };
+    if (catalog_has_marks) return .{ .active = null };
+    return .none;
+}
+
+/// Formats a non-negative decimal credit string as `$X.XX` into `buf`, or
+/// returns null when `raw` is not a plain finite dollar amount.
+pub fn formatCreditAmount(buf: []u8, raw: []const u8) ?[]const u8 {
+    if (raw.len == 0 or raw.len > 32) return null;
+    var dots: usize = 0;
+    var digits: usize = 0;
+    for (raw) |byte| {
+        if (std.ascii.isDigit(byte)) {
+            digits += 1;
+        } else if (byte == '.' and dots == 0) {
+            dots += 1;
+        } else {
+            return null;
+        }
+    }
+    if (digits == 0) return null;
+    const amount = std.fmt.parseFloat(f64, raw) catch return null;
+    if (!std.math.isFinite(amount) or amount < 0 or amount >= 1e12) return null;
+    return std.mem.print(buf, "${d:.2}", .{amount}) catch null;
+}
+
+/// Formats `notice` for display, or returns null when nothing should be shown.
+/// Caller owns the returned slice when non-null.
+pub fn formatTeamNotice(
+    alloc: std.mem.Allocator,
+    notice: TeamNotice,
+    link_style: LinkStyle,
+) std.mem.Allocator.Error!?[]u8 {
+    return switch (notice) {
+        .active => |remaining| blk: {
+            if (remaining) |raw| {
+                var amount_buf: [32]u8 = undefined;
+                if (formatCreditAmount(&amount_buf, raw)) |formatted| {
+                    break :blk try alloc.print("Vercel Token Pass is active ({s} remaining).", .{formatted});
+                }
+            }
+            break :blk try alloc.dupe(u8, active_line);
+        },
+        .offer => try alloc.dupe(u8, switch (link_style) {
+            .osc8 => offer_line,
+            .plain => plain_offer_line,
+        }),
+        .none => null,
+    };
+}
 
 /// The dashboard's Token Pass tab, which shows the remaining credit and the
 /// reset date. Vercel fills in the signed-in team for `[team]`.
 pub const dashboard_url = "https://vercel.com/d?to=%2F%5Bteam%5D%2F%7E%2Fai-gateway%2Ftoken-pass";
 
-/// Whether Token Pass credit pays for `model` at standard speed.
-pub fn isFeaturedModel(model: []const u8) bool {
-    for (featured_models) |featured| {
-        if (std.ascii.eqlIgnoreCase(model, featured)) return true;
-    }
-    return false;
-}
-
-fn isTokenPassProvider(provider: []const u8) bool {
+/// Whether `provider` is the one AI Gateway names for a request Token Pass
+/// served.
+pub fn isTokenPassProvider(provider: []const u8) bool {
     return std.ascii.eqlIgnoreCase(provider, provider_slug);
 }
 
@@ -64,43 +253,49 @@ fn sideCallModel(call: SideCall) []const u8 {
     };
 }
 
-/// The model for an AI Gateway side call: a Token Pass model when the
-/// session runs a Token Pass model, so the whole session stays on Token Pass
-/// credit, and `default_model` otherwise.
-pub fn modelForSideCall(call: SideCall, session_model: []const u8, default_model: []const u8) []const u8 {
-    return if (isFeaturedModel(session_model)) sideCallModel(call) else default_model;
+/// The model for an AI Gateway side call: fx's Token Pass model for the call
+/// when the team's Token Pass pays for both it and the session's model, so
+/// the whole session stays on Token Pass credit, and `fallback_model`
+/// otherwise.
+pub fn modelForSideCall(call: SideCall, session_model: []const u8, fallback_model: []const u8, team: *const Team) []const u8 {
+    const chosen = sideCallModel(call);
+    return if (team.paysFor(session_model) and team.paysFor(chosen)) chosen else fallback_model;
 }
 
 /// The Token Pass model of another family that retries a summary a Token
-/// Pass model could not write. Null when `primary` is not a Token Pass
-/// model, which leaves the choice to the compactor.
-pub fn compactionFallback(primary: []const u8) ?[]const u8 {
-    if (!isFeaturedModel(primary)) return null;
-    return if (std.ascii.startsWithIgnoreCase(primary, "zai/")) "deepseek/deepseek-v4.1-flash" else "zai/glm-5.3";
+/// Pass model could not write. Null when the team's Token Pass does not pay
+/// for `primary` or for that model, which leaves the choice to the
+/// compactor.
+pub fn compactionFallback(primary: []const u8, team: *const Team) ?[]const u8 {
+    if (!team.paysFor(primary)) return null;
+    const fallback = if (std.ascii.startsWithIgnoreCase(primary, "zai/")) "deepseek/deepseek-v4.1-flash" else "zai/glm-5.3";
+    return if (team.paysFor(fallback)) fallback else null;
 }
 
-/// What fx has seen of the current team's Token Pass. `unknown` covers a
-/// team without one and a team that has not yet sent a featured request.
+/// What fx knows of the current team's Token Pass. `unknown` covers a team
+/// without one and a team fx has not heard about yet.
 pub const Status = enum { unknown, active };
 
-/// The current credential's Token Pass status. It turns active when a
-/// response names `token-pass` as the provider that served it or the credits
-/// endpoint reports Token Pass credit, and back to unknown when AI Gateway
-/// says the team has no active Token Pass. Its owner resets it when the
-/// credential or the team changes. It is read and written on the main thread
-/// only.
+/// The current credential's Token Pass status. It starts from the answer fx
+/// saved for the team, turns active when AI Gateway says the team has Token
+/// Pass, and back to unknown when it says the team has no active Token Pass.
+/// Its owner resets it when the credential or the team changes. It is read
+/// and written on the main thread only.
 pub const Tracker = struct {
     status: Status = .unknown,
 
-    /// Records the provider that served a request. Returns true when the
-    /// status changed.
-    pub fn observeServedBy(self: *Tracker, served_by: []const u8) bool {
-        if (!isTokenPassProvider(served_by)) return false;
-        return self.markActive();
+    /// A tracker that starts from the answer fx saved for the team.
+    pub fn fromSaved(saved: ?Answer) Tracker {
+        return .{ .status = if (saved == .has_pass) .active else .unknown };
     }
 
-    /// Records that the credits endpoint reported the team's Token Pass
-    /// credit. Returns true when the status changed.
+    pub fn hasPass(self: Tracker) bool {
+        return self.status == .active;
+    }
+
+    /// Records that AI Gateway said the team has Token Pass: a credits reply
+    /// with Token Pass credit, or a response Token Pass served. Returns true
+    /// when the status changed.
     pub fn observeCredit(self: *Tracker) bool {
         return self.markActive();
     }
@@ -154,62 +349,142 @@ pub fn deniedHint(cause: DeniedCause) []const u8 {
     return switch (cause) {
         .credit_used_up => "This API key spends only Token Pass credit, so it does not fall back to AI Gateway credits. " ++
             "Wait for the next billing period, or use a standard API key or fx login.",
-        .scoped_key_model => "This API key works only with Token Pass models at standard speed: " ++
-            featured_list ++ ". Choose one, or use a standard API key.",
+        .scoped_key_model => "This API key works only with Token Pass models at standard speed. " ++
+            "Choose one under Token Pass in /models, or use a standard API key.",
         .no_active_pass => "Subscribe in the Token Pass tab at " ++ dashboard_url ++
             ", or switch to the team that has Token Pass with fx teams or /login.",
     };
 }
 
-const featured_list = blk: {
-    var text: []const u8 = "";
-    for (featured_models, 0..) |model, index| {
-        text = text ++ (if (index == 0) "" else ", ") ++ model;
-    }
-    break :blk text;
-};
+/// What the user can do about `cause`, as notice tree rows; the TUI notice shows these, the CLI keeps `deniedHint`.
+pub fn deniedActionRows(cause: DeniedCause) []const u8 {
+    return switch (cause) {
+        .credit_used_up => "└ This API key spends only Token Pass credit. Wait for the next billing period, or use a standard API key or /login.",
+        .scoped_key_model => "└ This API key works only with Token Pass models at standard speed. Choose one under Token Pass in /models, or use a standard API key.",
+        .no_active_pass => "├ \x1b]8;;" ++ dashboard_url ++ "\x1b\\Subscribe to Token Pass\x1b]8;;\x1b\\\n└ Or switch to the team that has Token Pass: /login",
+    };
+}
 
-test "token pass: featured models match exactly and ignore case" {
-    for (featured_models) |model| try std.testing.expect(isFeaturedModel(model));
-    try std.testing.expect(isFeaturedModel("ZAI/GLM-5.3"));
-    try std.testing.expect(!isFeaturedModel("zai/glm-5.3-fast"));
-    try std.testing.expect(!isFeaturedModel("glm-5.3"));
-    try std.testing.expect(!isFeaturedModel("openai/gpt-5.6-luna"));
-    try std.testing.expect(!isFeaturedModel(""));
+/// A team with Token Pass whose catalog marks `ids`, for tests.
+fn testTeam(ids: []const []const u8) Team {
+    var team: Team = .{ .has_pass = true };
+    for (ids) |id| std.debug.assert(team.models.add(id));
+    return team;
+}
+
+const test_pass_models = [_][]const u8{ "moonshotai/kimi-k3", "zai/glm-5.3", "zai/glm-5.3-flash", "deepseek/deepseek-v4.1-flash" };
+
+test "token pass: a team's models match exactly, ignore case, and need the pass" {
+    var team = testTeam(&test_pass_models);
+    try std.testing.expect(team.paysFor("ZAI/GLM-5.3"));
+    try std.testing.expect(!team.paysFor("zai/glm-5.3-fast"));
+    try std.testing.expect(!team.paysFor("glm-5.3"));
+    try std.testing.expect(!team.paysFor("openai/gpt-5.6-luna"));
+    try std.testing.expect(!team.paysFor(""));
+    team.has_pass = false;
+    try std.testing.expect(!team.paysFor("zai/glm-5.3"));
+
+    // The set refuses what it cannot hold and keeps each ID once.
+    var models: TeamModels = .{};
+    try std.testing.expect(models.add("zai/glm-5.3"));
+    try std.testing.expect(models.add("ZAI/GLM-5.3"));
+    try std.testing.expectEqual(@as(u8, 1), models.count);
+    try std.testing.expect(!models.add(""));
+    const too_long: [max_model_id_len + 1]u8 = @splat('x');
+    try std.testing.expect(!models.add(&too_long));
+    var index: usize = 1;
+    while (index < max_team_models) : (index += 1) {
+        var buf: [16]u8 = undefined;
+        try std.testing.expect(models.add(try std.mem.print(&buf, "acme/m{d}", .{index})));
+    }
+    try std.testing.expect(!models.add("acme/one-too-many"));
 }
 
 test "token pass: side calls stay on Token Pass models in a Token Pass session" {
-    const default_model = "openai/gpt-5.6-luna";
-    for (featured_models) |session_model| {
+    const fallback_model = "openai/gpt-5.6-luna";
+    const team = testTeam(&test_pass_models);
+    const no_pass: Team = .{ .models = team.models };
+    for (test_pass_models) |session_model| {
         inline for (.{ SideCall.review, SideCall.title, SideCall.vision }) |call| {
-            const chosen = modelForSideCall(call, session_model, default_model);
-            try std.testing.expect(isFeaturedModel(chosen));
+            const chosen = modelForSideCall(call, session_model, fallback_model, &team);
+            try std.testing.expect(team.paysFor(chosen));
+            // A team without Token Pass keeps the usual side-call model.
+            try std.testing.expectEqualStrings(fallback_model, modelForSideCall(call, session_model, fallback_model, &no_pass));
         }
     }
-    try std.testing.expectEqualStrings(default_model, modelForSideCall(.review, "anthropic/claude-opus-4.8", default_model));
-    try std.testing.expectEqualStrings(default_model, modelForSideCall(.title, "zai/glm-5.3-fast", default_model));
+    try std.testing.expectEqualStrings(fallback_model, modelForSideCall(.review, "anthropic/claude-opus-4.8", fallback_model, &team));
+    try std.testing.expectEqualStrings(fallback_model, modelForSideCall(.title, "zai/glm-5.3-fast", fallback_model, &team));
+
+    // A side-call model the team's pass does not pay for is not used.
+    const without_reviewer = testTeam(&.{ "zai/glm-5.3", "zai/glm-5.3-flash" });
+    try std.testing.expectEqualStrings(fallback_model, modelForSideCall(.review, "zai/glm-5.3", fallback_model, &without_reviewer));
+    try std.testing.expectEqualStrings("zai/glm-5.3-flash", modelForSideCall(.title, "zai/glm-5.3", fallback_model, &without_reviewer));
 }
 
 test "token pass: a compaction retry uses another Token Pass family" {
-    for (featured_models) |primary| {
-        const fallback = compactionFallback(primary).?;
-        try std.testing.expect(isFeaturedModel(fallback));
+    const team = testTeam(&test_pass_models);
+    const no_pass: Team = .{ .models = team.models };
+    for (test_pass_models) |primary| {
+        const fallback = compactionFallback(primary, &team).?;
+        try std.testing.expect(team.paysFor(fallback));
         const family = primary[0 .. std.mem.findScalar(u8, primary, '/').? + 1];
         try std.testing.expect(!std.mem.startsWith(u8, fallback, family));
+        try std.testing.expect(compactionFallback(primary, &no_pass) == null);
     }
-    try std.testing.expect(compactionFallback("anthropic/claude-opus-4.8") == null);
+    try std.testing.expect(compactionFallback("anthropic/claude-opus-4.8", &team) == null);
+    // Without a Token Pass model of another family, the compactor chooses.
+    try std.testing.expect(compactionFallback("zai/glm-5.3", &testTeam(&.{ "zai/glm-5.3", "zai/glm-5.3-flash" })) == null);
 }
 
-test "token pass: the tracker turns active once on a token-pass response" {
-    var tracker: Tracker = .{};
-    try std.testing.expect(!tracker.observeServedBy("baseten"));
-    try std.testing.expectEqual(Status.unknown, tracker.status);
-    try std.testing.expect(tracker.observeServedBy("token-pass"));
-    try std.testing.expectEqual(Status.active, tracker.status);
-    try std.testing.expect(!tracker.observeServedBy("Token-Pass"));
-    // A later fallback to another provider does not end the subscription.
-    try std.testing.expect(!tracker.observeServedBy("baseten"));
-    try std.testing.expectEqual(Status.active, tracker.status);
+test "token pass: a team with Token Pass starts on the Token Pass default" {
+    const builtin_default = "spacexai/grok-4.7";
+    try std.testing.expectEqualStrings(default_model, startModel(builtin_default, true));
+    try std.testing.expectEqualStrings(builtin_default, startModel(builtin_default, false));
+
+    // A session on either start model takes the one for its team.
+    for ([_][]const u8{ builtin_default, default_model }) |current| {
+        try std.testing.expectEqualStrings(default_model, startModelFor(current, builtin_default, true).?);
+        try std.testing.expectEqualStrings(builtin_default, startModelFor(current, builtin_default, false).?);
+    }
+    // Any other model keeps its place.
+    try std.testing.expect(startModelFor("zai/glm-5.3", builtin_default, false) == null);
+    try std.testing.expect(startModelFor("openai/gpt-5.6-luna", builtin_default, true) == null);
+}
+
+test "token pass: a model the pass pays for offers no Fast mode" {
+    try std.testing.expect(!offersFastMode(true, true));
+    try std.testing.expect(offersFastMode(false, true));
+    try std.testing.expect(!offersFastMode(false, false));
+}
+
+test "token pass: an identity names the team without the secret" {
+    var first: [identity_len]u8 = undefined;
+    var again: [identity_len]u8 = undefined;
+    const key = "vck_example_secret_key";
+    const named = identity(&first, .api_key, key, null);
+    try std.testing.expectEqual(identity_len, named.len);
+    try std.testing.expect(std.mem.find(u8, named, key) == null);
+    for (named) |c| try std.testing.expect(std.ascii.isDigit(c) or (c >= 'a' and c <= 'f'));
+    try std.testing.expectEqualStrings(named, identity(&again, .api_key, key, null));
+
+    // Another team, another kind, or another subject is another identity.
+    var other: [identity_len]u8 = undefined;
+    try std.testing.expect(!std.mem.eql(u8, named, identity(&other, .api_key, key, "example-team")));
+    try std.testing.expect(!std.mem.eql(u8, named, identity(&other, .login, key, null)));
+    try std.testing.expect(!std.mem.eql(u8, named, identity(&other, .oidc, key, null)));
+    try std.testing.expect(!std.mem.eql(u8, named, identity(&other, .api_key, "vck_other_key", null)));
+}
+
+test "token pass: a tracker starts from the saved answer" {
+    try std.testing.expect(Tracker.fromSaved(.has_pass).hasPass());
+    try std.testing.expect(!Tracker.fromSaved(.no_pass).hasPass());
+    try std.testing.expect(!Tracker.fromSaved(null).hasPass());
+}
+
+test "token pass: the tracker follows what AI Gateway says about the team" {
+    try std.testing.expect(isTokenPassProvider("token-pass"));
+    try std.testing.expect(isTokenPassProvider("Token-Pass"));
+    try std.testing.expect(!isTokenPassProvider("baseten"));
 
     var from_credits: Tracker = .{};
     try std.testing.expect(from_credits.observeCredit());
@@ -221,7 +496,7 @@ test "token pass: the tracker turns active once on a token-pass response" {
     try std.testing.expect(from_credits.observeNoPass());
     try std.testing.expectEqual(Status.unknown, from_credits.status);
     try std.testing.expect(!from_credits.observeNoPass());
-    try std.testing.expect(from_credits.observeServedBy("token-pass"));
+    try std.testing.expect(from_credits.observeCredit());
 }
 
 test "token pass: denied causes come from the documented messages" {
@@ -241,8 +516,58 @@ test "token pass: denied causes come from the documented messages" {
     try std.testing.expect(deniedCause("") == null);
 }
 
-test "token pass: the scoped-key hint names every featured model" {
-    const hint = deniedHint(.scoped_key_model);
-    for (featured_models) |model| try std.testing.expect(std.mem.find(u8, hint, model) != null);
+test "token pass: the hints point at the picker and the dashboard" {
+    try std.testing.expect(std.mem.find(u8, deniedHint(.scoped_key_model), "Token Pass in /models") != null);
     try std.testing.expect(std.mem.find(u8, deniedHint(.no_active_pass), dashboard_url) != null);
+}
+
+test "denied action rows never read as a denial" {
+    const causes = [_]DeniedCause{ .credit_used_up, .scoped_key_model, .no_active_pass };
+    for (causes) |cause| {
+        try std.testing.expect(deniedCause(deniedActionRows(cause)) == null);
+    }
+}
+
+test "token pass: team notice resolves credits, catalog marks, and unknown safely" {
+    const active_with_credit = resolveTeamNotice(.has_pass, "79.92906", false);
+    try std.testing.expectEqualStrings("79.92906", active_with_credit.active.?);
+
+    const active_from_marks = resolveTeamNotice(null, null, true);
+    try std.testing.expect(active_from_marks == .active);
+    try std.testing.expect(active_from_marks.active == null);
+
+    // Explicit no_pass from credits outranks stale catalog marks.
+    try std.testing.expectEqual(TeamNotice.offer, resolveTeamNotice(.no_pass, null, true));
+    // Failed credits with no marks must not falsely offer to buy Token Pass.
+    try std.testing.expectEqual(TeamNotice.none, resolveTeamNotice(null, null, false));
+}
+
+test "token pass: team notice formats active credit, active fallback, and offers" {
+    const alloc = std.testing.allocator;
+
+    const with_credit = (try formatTeamNotice(alloc, .{ .active = "79.92906" }, .osc8)).?;
+    defer alloc.free(with_credit);
+    try std.testing.expectEqualStrings("Vercel Token Pass is active ($79.93 remaining).", with_credit);
+
+    const zero_credit = (try formatTeamNotice(alloc, .{ .active = "0" }, .plain)).?;
+    defer alloc.free(zero_credit);
+    try std.testing.expectEqualStrings("Vercel Token Pass is active ($0.00 remaining).", zero_credit);
+
+    const no_balance = (try formatTeamNotice(alloc, .{ .active = null }, .osc8)).?;
+    defer alloc.free(no_balance);
+    try std.testing.expectEqualStrings(active_line, no_balance);
+
+    const bad_balance = (try formatTeamNotice(alloc, .{ .active = "\x1b[31m99" }, .osc8)).?;
+    defer alloc.free(bad_balance);
+    try std.testing.expectEqualStrings(active_line, bad_balance);
+
+    const osc8_offer = (try formatTeamNotice(alloc, .offer, .osc8)).?;
+    defer alloc.free(osc8_offer);
+    try std.testing.expectEqualStrings(offer_line, osc8_offer);
+
+    const plain_offer = (try formatTeamNotice(alloc, .offer, .plain)).?;
+    defer alloc.free(plain_offer);
+    try std.testing.expectEqualStrings(plain_offer_line, plain_offer);
+
+    try std.testing.expect((try formatTeamNotice(alloc, .none, .osc8)) == null);
 }

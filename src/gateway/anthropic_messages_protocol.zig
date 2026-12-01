@@ -16,6 +16,7 @@ const sse = @import("sse.zig");
 const function_tools = @import("function_tools.zig");
 const json_depth = @import("../core/shared/json_depth.zig");
 const configured_provider = @import("../core/config/configured_provider.zig");
+const served_model = @import("../core/config/served_model.zig");
 const request_fragment = @import("../core/config/request_fragment.zig");
 const model_provider = @import("../core/config/model_provider.zig");
 const io_mod = @import("../core/shared/io.zig");
@@ -488,7 +489,10 @@ const Block = struct {
 };
 
 const Tool = struct {
+    /// The id the call keeps in fx (`tool_call_ids.ReplyIds`).
     id: ?[]u8 = null,
+    /// The id the server sent, when it sent one fx could read.
+    source_id: ?[]u8 = null,
     name: ?[]u8 = null,
     arguments: std.ArrayList(u8) = .empty,
     /// The block's starting `input` as JSON, when it was not empty.
@@ -498,6 +502,7 @@ const Tool = struct {
 
     fn deinit(self: *Tool, alloc: Allocator) void {
         if (self.id) |id| alloc.free(id);
+        if (self.source_id) |id| alloc.free(id);
         if (self.name) |name| alloc.free(name);
         self.arguments.deinit(alloc);
         if (self.start_input) |input| alloc.free(input);
@@ -543,19 +548,22 @@ const Counts = struct {
 
 /// Single-owner, request-local state machine. No I/O, callbacks, tool
 /// execution, or hidden cancellation reads. Owns all retained input until
-/// deinit, and borrows the request's structured format name. Any accept or
-/// finish failure poisons the reducer; deinit remains mandatory. A
+/// deinit, and borrows the request's model and structured format name. Any
+/// accept or finish failure poisons the reducer; deinit remains mandatory. A
 /// successful finish transfers independent owned results.
 const Reducer = struct {
     alloc: Allocator,
     limits: Limits,
     choice: types.ToolChoice,
+    requested_model: []const u8,
     structured_name: ?[]const u8,
+    call_ids: tool_call_ids.ReplyIds,
     blocks: std.ArrayList(Block) = .empty,
     tools: std.ArrayList(Tool) = .empty,
     thinking: std.ArrayList(Thinking) = .empty,
     content: std.ArrayList(u8) = .empty,
     generation_id: ?[]u8 = null,
+    response_model: ?[]u8 = null,
     counts: Counts = .{},
     stop: ?Stop = null,
     failure: ?Failure = null,
@@ -572,11 +580,14 @@ const Reducer = struct {
             .alloc = alloc,
             .limits = limits,
             .choice = request.tool_choice,
+            .requested_model = request.model,
             .structured_name = if (request.response_format) |format| format.name else null,
+            .call_ids = try tool_call_ids.ReplyIds.init(alloc, .{ .messages = request.messages, .current_turn_messages = request.current_turn_messages }),
         };
     }
 
     fn deinit(self: *Reducer) void {
+        self.call_ids.deinit();
         self.blocks.deinit(self.alloc);
         for (self.tools.items) |*tool| tool.deinit(self.alloc);
         self.tools.deinit(self.alloc);
@@ -587,6 +598,7 @@ const Reducer = struct {
         self.thinking.deinit(self.alloc);
         self.content.deinit(self.alloc);
         if (self.generation_id) |id| self.alloc.free(id);
+        if (self.response_model) |model| self.alloc.free(model);
         if (self.failure) |failure| self.alloc.free(failure.detail);
         self.* = undefined;
     }
@@ -649,6 +661,10 @@ const Reducer = struct {
             if (id.len > self.limits.identity_bytes) return error.IdentityTooLarge;
             self.generation_id = try self.alloc.dupe(u8, id);
         }
+        if (non_null(message, "model")) |value| {
+            const model = try string(value);
+            if (model.len != 0) self.response_model = try self.alloc.dupe(u8, model);
+        }
         if (non_null(message, "usage")) |usage| try self.accept_usage(usage);
         self.phase = .streaming;
     }
@@ -687,20 +703,19 @@ const Reducer = struct {
     }
 
     fn start_tool(self: *Reducer, block: std.json.ObjectMap) Error!Deltas {
-        const id = try string(block.get("id") orelse return error.InvalidEvent);
+        const source_id = try self.tool_source_id(non_null(block, "id"));
         const name = try string(block.get("name") orelse return error.InvalidEvent);
-        if (id.len == 0) return error.InvalidEvent;
-        if (id.len > self.limits.identity_bytes or name.len > @min(max_name_bytes, self.limits.identity_bytes)) return error.IdentityTooLarge;
+        if (name.len > @min(max_name_bytes, self.limits.identity_bytes)) return error.IdentityTooLarge;
         const structured = if (self.structured_name) |expected| std.mem.eql(u8, expected, name) else false;
         // A structured request sends only its own tool, once; a request that
         // allows no tools sends none.
         if (self.structured_name != null and (!structured or self.tools.items.len != 0)) return error.UnexpectedToolCall;
         if (self.choice == .none and !structured) return error.UnexpectedToolCall;
         if (self.tools.items.len == self.limits.tool_calls) return error.TooManyTools;
-        for (self.tools.items) |prior| if (std.mem.eql(u8, prior.id.?, id)) return error.ConflictingIdentity;
         var tool: Tool = .{ .structured = structured };
         errdefer tool.deinit(self.alloc);
-        tool.id = try self.alloc.dupe(u8, id);
+        tool.id = try self.alloc.dupe(u8, try self.call_ids.assign(source_id));
+        if (source_id) |id| tool.source_id = try self.alloc.dupe(u8, id);
         tool.name = try self.alloc.dupe(u8, name);
         if (block.get("input")) |input| {
             if (input != .object) return error.InvalidEvent;
@@ -719,6 +734,28 @@ const Reducer = struct {
         if (structured) return .{};
         const stored = &self.tools.items[self.tools.items.len - 1];
         return .{ .tool_started = .{ .id = stored.id.?, .name = stored.name.? } };
+    }
+
+    /// The id the server gave a call, or null when it gave none fx can keep:
+    /// then the call gets an fx id (`tool_call_ids.ReplyIds`).
+    fn tool_source_id(self: *const Reducer, value: ?std.json.Value) Error!?[]const u8 {
+        const text = try string(value orelse return null);
+        if (text.len == 0 or text.len > self.limits.identity_bytes) return null;
+        return text;
+    }
+
+    /// Gives a call that repeats a call from an earlier reply, the same id,
+    /// tool, and arguments, that id back (`tool_call_ids.ReplyIds.sameCallAgain`).
+    /// Returns the id fx gave it at its start, which its live start named,
+    /// as its provisional id; the caller owns it.
+    fn restore_sent_again(self: *Reducer, tool: *Tool, arguments: []const u8) Error!?[]u8 {
+        const source = tool.source_id orelse return null;
+        const started = tool.id.?;
+        if (std.mem.eql(u8, source, started)) return null;
+        if (!try self.call_ids.sameCallAgain(source, tool.name.?, arguments)) return null;
+        tool.id = source;
+        tool.source_id = null;
+        return started;
     }
 
     fn accept_block_delta(self: *Reducer, root: std.json.ObjectMap) Error!Deltas {
@@ -895,11 +932,7 @@ const Reducer = struct {
         errdefer if (content) |text| self.alloc.free(text);
         var calls: std.ArrayList(types.ToolCall) = .empty;
         errdefer {
-            for (calls.items) |call| {
-                self.alloc.free(call.id);
-                self.alloc.free(call.name);
-                self.alloc.free(call.arguments_json);
-            }
+            for (calls.items) |call| types.freeToolCall(self.alloc, call);
             calls.deinit(self.alloc);
         }
         try calls.ensureTotalCapacityPrecise(self.alloc, self.tools.items.len);
@@ -911,11 +944,16 @@ const Reducer = struct {
                 content = arguments;
                 continue;
             }
-            calls.appendAssumeCapacity(.{ .id = tool.id.?, .name = tool.name.?, .arguments_json = arguments });
+            errdefer self.alloc.free(arguments);
+            const provisional_id = try self.restore_sent_again(tool, arguments);
+            calls.appendAssumeCapacity(.{ .id = tool.id.?, .name = tool.name.?, .arguments_json = arguments, .provisional_id = provisional_id });
             tool.id = null;
             tool.name = null;
         }
         if (content == null and self.content.items.len != 0) content = try self.content.toOwnedSlice(self.alloc);
+        const served = try served_model.fromReply(self.alloc, self.requested_model, self.response_model);
+        errdefer if (served) |model| self.alloc.free(model);
+        // Last: emptying `calls` disarms its errdefer.
         const owned_calls = try calls.toOwnedSlice(self.alloc);
         const generation_id = self.generation_id;
         self.generation_id = null;
@@ -925,6 +963,7 @@ const Reducer = struct {
                 .content = content,
                 .tool_calls = owned_calls,
                 .generation_id = generation_id,
+                .served_model = served,
                 .finish_reason = reason,
                 .finish_reason_raw = stop.raw,
                 .usage = self.final_usage(),
@@ -1302,6 +1341,7 @@ test "anthropic messages reads the recorded text stream in any read size" {
         try std.testing.expectEqual(types.ProviderFinishReason.stop, completion.finish_reason.?);
         try std.testing.expectEqualStrings("end_turn", completion.finish_reason_raw.slice());
         try std.testing.expectEqualStrings("msg_a4216e0d39afa02d74232fc3", completion.generation_id.?);
+        try std.testing.expectEqualStrings("qwen2.5:0.5b", completion.served_model.?);
         try std.testing.expectEqual(@as(usize, 0), completion.tool_calls.len);
         try std.testing.expect(completion.provider_state_json == null);
         // The final event's counts win: 1 new prompt token and 35 cached.
@@ -1821,6 +1861,84 @@ test "anthropic messages returns malformed tool arguments as sent" {
     try std.testing.expectEqualStrings("{\"path\":\"y\"}", whole.completed.completion.tool_calls[0].arguments_json);
 }
 
+fn test_tool_block(comptime index: []const u8, comptime id_field: []const u8) []const u8 {
+    return "{\"type\":\"content_block_start\",\"index\":" ++ index ++ ",\"content_block\":{\"type\":\"tool_use\"" ++ id_field ++ ",\"name\":\"read_file\",\"input\":{\"path\":\"x\"}}}";
+}
+
+fn test_block_stop(comptime index: []const u8) []const u8 {
+    return "{\"type\":\"content_block_stop\",\"index\":" ++ index ++ "}";
+}
+
+test "anthropic messages gives a call the id an earlier step used an fx id" {
+    const alloc = std.testing.allocator;
+    var request = test_tool_request();
+    const earlier = [_]types.ToolCall{.{ .id = "toolu_1", .name = "read_file", .arguments_json = "{}" }};
+    request.messages = &.{
+        .{ .role = .user, .content = "hi" },
+        .{ .role = .assistant, .tool_calls = &earlier },
+        .{ .role = .tool, .tool_call_id = "toolu_1", .tool_name = "read_file", .content = "read" },
+    };
+    var recorder: Recorder = .{ .alloc = alloc };
+    defer recorder.deinit();
+    var result = try test_consume(alloc, test_tool_wire, request, recorder.sink());
+    defer result.deinit(alloc);
+    const completion = result.completed.completion;
+    try std.testing.expectEqualStrings("fx_call_1", completion.tool_calls[0].id);
+    try std.testing.expectEqualStrings("fx_call_1:read_file;", recorder.started.items);
+    try std.testing.expectEqual(types.AuthoritativeToolAdmission.admitted, types.authoritativeToolAdmission(completion));
+}
+
+test "anthropic messages keeps the id of a call sent again with an earlier call's id, tool, and arguments" {
+    const alloc = std.testing.allocator;
+    var request = test_tool_request();
+    const earlier = [_]types.ToolCall{.{ .id = "toolu_1", .name = "read_file", .arguments_json = "{\"path\":\"x\"}" }};
+    request.messages = &.{
+        .{ .role = .user, .content = "hi" },
+        .{ .role = .assistant, .tool_calls = &earlier },
+        .{ .role = .tool, .tool_call_id = "toolu_1", .tool_name = "read_file", .content = "read" },
+    };
+    var recorder: Recorder = .{ .alloc = alloc };
+    defer recorder.deinit();
+    var result = try test_consume(alloc, test_tool_wire, request, recorder.sink());
+    defer result.deinit(alloc);
+    const call = result.completed.completion.tool_calls[0];
+    try std.testing.expectEqualStrings("toolu_1", call.id);
+    // The live start named the id fx gave it when the block began.
+    try std.testing.expectEqualStrings("fx_call_1:read_file;", recorder.started.items);
+    try std.testing.expectEqualStrings("fx_call_1", call.provisional_id.?);
+    try std.testing.expectEqual(types.AuthoritativeToolAdmission.admitted, types.authoritativeToolAdmission(result.completed.completion));
+}
+
+test "anthropic messages gives repeated, missing, empty, and oversized call ids fx ids" {
+    const alloc = std.testing.allocator;
+    const wire = comptime sse_wire(&.{
+        test_start,
+        test_tool_block("0", ",\"id\":\"toolu_1\""),
+        test_block_stop("0"),
+        test_tool_block("1", ",\"id\":\"toolu_1\""),
+        test_block_stop("1"),
+        test_tool_block("2", ""),
+        test_block_stop("2"),
+        test_tool_block("3", ",\"id\":\"\""),
+        test_block_stop("3"),
+        test_tool_block("4", ",\"id\":\"" ++ text_utils.repeat("i", 257) ++ "\""),
+        test_block_stop("4"),
+        test_tool_use_stop,
+        test_message_stop,
+    });
+    var recorder: Recorder = .{ .alloc = alloc };
+    defer recorder.deinit();
+    var result = try test_consume(alloc, wire, test_tool_request(), recorder.sink());
+    defer result.deinit(alloc);
+    const completion = result.completed.completion;
+    var ids: std.ArrayList(u8) = .empty;
+    defer ids.deinit(alloc);
+    for (completion.tool_calls) |call| try ids.print(alloc, "{s}:{s};", .{ call.id, call.name });
+    try std.testing.expectEqualStrings("toolu_1:read_file;fx_call_1:read_file;fx_call_2:read_file;fx_call_3:read_file;fx_call_4:read_file;", ids.items);
+    try std.testing.expectEqualStrings(ids.items, recorder.started.items);
+    try std.testing.expectEqual(types.AuthoritativeToolAdmission.admitted, types.authoritativeToolAdmission(completion));
+}
+
 test "anthropic messages ignores unknown events blocks and deltas but not misplaced ones" {
     const alloc = std.testing.allocator;
     const wire = sse_wire(&.{
@@ -1862,7 +1980,6 @@ test "anthropic messages ignores unknown events blocks and deltas but not mispla
         .{ .events = &.{ test_start, test_tool_start, test_text_delta }, .failure = error.InvalidEvent },
         .{ .events = &.{ test_start, "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}" }, .failure = error.InvalidEvent },
         .{ .events = &.{ test_start, test_end_turn, "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}" }, .failure = error.InconsistentFinishReason },
-        .{ .events = &.{ test_start, test_tool_start, "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"shell\",\"input\":{}}}" }, .failure = error.ConflictingIdentity },
     }) |case| {
         const bad = try test_wire(alloc, case.events);
         defer alloc.free(bad);
@@ -1999,4 +2116,31 @@ fn test_consume_allocations(alloc: Allocator) !void {
 test "anthropic messages allocation failures release every partial reply" {
     try test_consume_allocations(std.testing.allocator);
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, test_consume_allocations, .{});
+}
+
+test "anthropic messages finish frees the reply's tool calls when an allocation fails" {
+    const start_with_model =
+        \\{"type":"message_start","message":{"id":"msg-1","type":"message","role":"assistant","model":"served-model","content":[],"usage":{"input_tokens":4,"output_tokens":0}}}
+    ;
+    var finish_allocations: usize = 0;
+    while (true) : (finish_allocations += 1) {
+        var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
+        const alloc = failing.allocator();
+        var reducer = try Reducer.init(alloc, test_tool_request(), .{});
+        defer reducer.deinit();
+        for ([_][]const u8{ start_with_model, test_tool_start, test_tool_delta, test_stop_0, test_tool_use_stop, test_message_stop }) |event| try test_accept(&reducer, event);
+        // Only the allocations finish() makes fail, one at a time.
+        failing.fail_index = failing.alloc_index + finish_allocations;
+        var result = reducer.finish(false) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        defer result.deinit(alloc);
+        const completion = result.completed.completion;
+        try std.testing.expectEqual(@as(usize, 1), completion.tool_calls.len);
+        try std.testing.expectEqualStrings("served-model", completion.served_model.?);
+        break;
+    }
+    // The calls and the served name each take an allocation.
+    try std.testing.expect(finish_allocations >= 2);
 }

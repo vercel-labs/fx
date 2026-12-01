@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdtempSync,
   mkdirSync,
+  readdirSync,
   realpathSync,
   readFileSync,
   rmSync,
@@ -16,37 +17,55 @@ import {
   buildEvalProcessEnv,
   cleanupIsolatedTestHome,
   createIsolatedTestHome,
-  envWithoutFxHome,
+  DEFAULT_UNSET_ENV_KEYS,
   FX_BIN,
+  fxChildEnv,
   needsProcessSnapshot,
+  REPO_ROOT,
   runFx,
 } from "../evals/eval-helpers";
+import { liveVercelChildEnv } from "../evals/live-vercel-runner";
+import { completion, createConfiguredProviderFixture, neverAnswers } from "./fixtures/chat-completions";
+import { parseCompleteJsonlLines } from "./saved-sessions";
+import { rootSessionIds, savedSessionIds, storeRoot } from "./saved-sessions";
 import {
   buildObservedCommand,
+  FAKE_GATEWAY_MODEL,
+  fakeGatewayFinalText,
+  fakeGatewayToolCall,
   heldFakeGatewayFinalText,
   isVolatileTokenStatusRow,
+  lastComposerLine,
+  localCreditsEnv,
   paneExitMatches,
+  paneStatusFromTmux,
   parseSingleChildPid,
+  shellQuote,
+  startDynamicFakeGateway,
+  TMUX_NO_CONFIG,
   TmuxSession,
   tmuxAvailable,
+  tmuxReportsServerGone,
+  turnSettled,
 } from "./tmux-helpers";
 
 const tmuxTest = test.skipIf(!tmuxAvailable());
-const ISOLATED_KEYS = [
-  "AI_GATEWAY_API_KEY",
-  "VERCEL_OIDC_TOKEN",
-  "FX_TEST_GATEWAY_CHAT_URL",
-  "FX_TEST_GATEWAY_MODELS_URL",
-  "FX_TEST_GATEWAY_CREDITS_URL",
-  // A developer's terminal recording and the bridge of the fx session that
-  // started their tmux server must not reach a test's fx.
-  "FX_DEBUG_RECORD",
-  "FX_DEBUG_RECORD_SILENT_BANNER",
-  "FX_RECORD",
-  "FX_RECORD_INPUT",
-  "FX_MCP_CALL_SOCKET",
-  "FX_MCP_CALL_TOKEN",
-] as const;
+const TMUX_DEFAULT_TEST_SWITCHES = new Set<string>([
+  "FX_TEST_SKIP_ONBOARDING",
+  "FX_TEST_INPUT_LOOP_NETWORK_GUARD",
+]);
+const UNIT_ONLY_TEST_ENV_KEYS = new Set<string>([
+  "FX_TEST_AI_GATEWAY_API_KEY",
+  "FX_TEST_MCP_OAUTH_CREDENTIALS_V1",
+  "FX_TEST_SETTINGS_TEAM",
+  "FX_TEST_SHELL_PARITY_ALL_SHELLS",
+  "FX_TEST_SNAPSHOT_MARKER",
+  "FX_TEST_TERM",
+]);
+const tmuxFxTest = test.skipIf(!tmuxAvailable() || !existsSync(FX_BIN));
+const HELD_ENV_REPLY = "NO_HOLD_REACHED_FX";
+const HELD_ENV_WAIT_MS = 15_000;
+const HELD_ENV_TEST_TIMEOUT_MS = 60_000;
 
 test("pane exit matching requires the expected observed status", () => {
   expect(paneExitMatches({ dead: false, status: null }, 0)).toBe(false);
@@ -54,6 +73,111 @@ test("pane exit matching requires the expected observed status", () => {
   expect(paneExitMatches({ dead: true, status: 0 }, 0)).toBe(true);
   expect(paneExitMatches({ dead: true, status: 1 }, 0)).toBe(false);
   expect(paneExitMatches({ dead: true, status: 37 }, 37)).toBe(true);
+});
+
+test("only tmux's errors for a server that does not run count as a gone pane", () => {
+  // The messages tmux prints when the server was killed and when its socket
+  // was never made.
+  expect(tmuxReportsServerGone("no server running on /tmp/tmux-1000/fx-e2e")).toBe(true);
+  expect(tmuxReportsServerGone("error connecting to /tmp/tmux-1000/fx-e2e (No such file or directory)")).toBe(true);
+  expect(tmuxReportsServerGone("error connecting to /tmp/tmux-1000/fx-e2e (Connection refused)")).toBe(true);
+  expect(tmuxReportsServerGone("error connecting to /tmp/tmux-1000/fx-e2e (Permission denied)")).toBe(false);
+  expect(tmuxReportsServerGone("directory /tmp/fx-e2e/tmux-1000 has unsafe permissions")).toBe(false);
+  expect(tmuxReportsServerGone("protocol version mismatch (client 8, server 7)")).toBe(false);
+  expect(tmuxReportsServerGone("")).toBe(false);
+});
+
+test("a pane's status reads tmux's answer, and a tmux error that is not a gone server throws", () => {
+  const target = "fx-test-1:0.0";
+  const recorded = () => 7;
+  expect(paneStatusFromTmux(target, { output: "%3:0:\n" }, recorded)).toEqual({ dead: false, status: null });
+  expect(paneStatusFromTmux(target, { output: "%3:1:0\n" }, recorded)).toEqual({ dead: true, status: 0 });
+  // tmux marks the pane dead before it has the exit status.
+  expect(paneStatusFromTmux(target, { output: "%3:1:\n" }, recorded)).toEqual({ dead: true, status: 7 });
+  // The session is gone and the server still runs.
+  expect(paneStatusFromTmux(target, { output: "::\n" }, recorded)).toEqual({ dead: true, status: 7 });
+  expect(paneStatusFromTmux(target, { error: "no server running on /tmp/tmux-1000/fx" }, recorded))
+    .toEqual({ dead: true, status: 7 });
+  expect(() => paneStatusFromTmux(target, { error: "directory /tmp/fx/tmux-1000 has unsafe permissions" }, recorded))
+    .toThrow(`tmux could not report pane ${target}: directory /tmp/fx/tmux-1000 has unsafe permissions`);
+  expect(() => paneStatusFromTmux(target, { error: "spawnSync tmux ENOENT" }, recorded)).toThrow("spawnSync tmux ENOENT");
+});
+
+tmuxTest("a session that ended while its server still runs reads as dead with its exit status", async () => {
+  const socketName = `fx-pane-gone-${process.pid}-${Date.now().toString(36)}`;
+  const keeper = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+  const ended = await TmuxSession.create({ cmd: "sh -c 'exit 3'", startupWaitMs: 0, socketName });
+  try {
+    expect(await ended.waitForSessionEnd()).toBe(true);
+    expect(keeper.isAlive()).toBe(true);
+    expect(ended.paneStatus()).toEqual({ dead: true, status: 3 });
+  } finally {
+    await ended.kill();
+    await keeper.kill();
+    try {
+      execFileSync("tmux", ["-L", socketName, "kill-server"], { stdio: "pipe" });
+    } catch {}
+  }
+});
+
+// A wait that times out on an ended session says why its screen is empty: the
+// program's exit status and the last 2000 bytes of its stderr, cut by bytes.
+tmuxTest("every wait on an ended session names its exit status and the last 2000 bytes of its stderr", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-ended-note-"));
+  const stderrPath = join(dir, "stderr.log");
+  const payload = join(dir, "payload");
+  // 3000 bytes of three-byte characters and an 11-byte end, so the last 2000
+  // bytes start on a character: 663 of them, then the end. A cut by
+  // characters would keep 1989 of them.
+  writeFileSync(payload, "€".repeat(1000) + "X_TAIL_END\n");
+  const expectedTail = "€".repeat(663) + "X_TAIL_END\n";
+  const waits: Record<string, (session: TmuxSession) => Promise<unknown>> = {
+    waitForPane: (session) => session.waitForPane(() => false, 200),
+    waitForStableGrid: (session) => session.waitForStableGrid(["never"], (grid) => grid, 200),
+    waitForStableComposer: (session) => session.waitForStableComposer(200, 50),
+    waitForStableScrollback: (session) => session.waitForStableScrollback(() => false, 200),
+    waitForCursor: (session) => session.waitForCursor(() => false, 200),
+  };
+  try {
+    for (const [name, wait] of Object.entries(waits)) {
+      writeFileSync(stderrPath, "");
+      const session = await TmuxSession.create({
+        cmd: `sh -c 'cat "$0" >&2; exit 134' ${shellQuote(payload)}`,
+        stderrPath,
+        startupWaitMs: 0,
+      });
+      try {
+        expect(await session.waitForSessionEnd()).toBe(true);
+        const message = await wait(session).then(() => "", (err: Error) => err.message);
+        expect(message, name).toContain("The tmux session has ended; its program's exit status: 134.");
+        expect(message.split("Its stderr (last 2000 bytes):\n")[1], name).toBe(expectedTail);
+      } finally {
+        await session.kill();
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// A live session, and a session whose dead pane tmux keeps, show their pane,
+// so their timeouts add no ended-session note.
+tmuxTest("a wait on a live session or a kept dead pane adds no ended-session note", async () => {
+  const live = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0 });
+  const kept = await TmuxSession.create({ cmd: "sh -c 'exit 5'", startupWaitMs: 0, remainOnExit: true });
+  try {
+    const deadline = Date.now() + 5_000;
+    while (kept.isPaneAlive() && Date.now() < deadline) await Bun.sleep(25);
+    expect(kept.isPaneAlive()).toBe(false);
+    for (const session of [live, kept]) {
+      const message = await session.waitForPane(() => false, 200).then(() => "", (err: Error) => err.message);
+      expect(message).toContain("Timed out waiting for pane predicate");
+      expect(message).not.toContain("has ended");
+    }
+  } finally {
+    await kept.kill();
+    await live.kill();
+  }
 });
 
 test("launched process PID parsing requires one direct child", () => {
@@ -107,6 +231,65 @@ tmuxTest("the launched process PID skips a shell that runs the pane command as a
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+tmuxTest("reading the remain-on-exit format throws when tmux has no such pane or no server", async () => {
+  const socketName = `fx-roe-format-${process.pid}-${Date.now().toString(36)}`;
+  const first = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+  const second = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+  try {
+    expect(first.remainOnExitFormat().length).toBeGreaterThan(0);
+    // The server still runs, and tmux exits 0 for a target it cannot find.
+    await first.kill();
+    expect(() => first.remainOnExitFormat()).toThrow(`tmux found no pane ${first.name}:0.0`);
+    await second.kill();
+    expect(() => second.remainOnExitFormat()).toThrow(/no server running|error connecting/);
+  } finally {
+    await second.kill();
+    await first.kill();
+    try {
+      execFileSync("tmux", ["-L", socketName, "kill-server"], { stdio: "pipe" });
+    } catch {}
+  }
+});
+
+tmuxTest("a test that times out does not leave its tmux server or pane process after Bun exits", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-tmux-timeout-"));
+  const socketName = `fx-timeout-${process.pid}-${Date.now().toString(36)}`;
+  const report = join(dir, "report.json");
+  const helperUrl = pathToFileURL(join(import.meta.dir, "tmux-helpers.ts")).href;
+  writeFileSync(
+    join(dir, "timed-out.test.ts"),
+    [
+      `import { writeFileSync } from "node:fs";`,
+      `import { test } from "bun:test";`,
+      `import { TmuxSession } from ${JSON.stringify(helperUrl)};`,
+      `test("body keeps waiting after its timeout", async () => {`,
+      `  const session = await TmuxSession.create({ cmd: "sleep 60", startupWaitMs: 300, socketName: ${JSON.stringify(socketName)} });`,
+      `  writeFileSync(${JSON.stringify(report)}, JSON.stringify({ name: session.name, pane: session.processPid() }));`,
+      `  await session.waitForPane(() => false, 30_000);`,
+      `}, 3_000);`,
+      `test("a later test ends the file", () => {});`,
+    ].join("\n"),
+  );
+  try {
+    // The child fails by design: its first test times out. Only its leftovers matter.
+    spawnSync(process.execPath, ["test", join(dir, "timed-out.test.ts")], {
+      cwd: import.meta.dir,
+      encoding: "utf8",
+      timeout: 60_000,
+    });
+    const { name, pane } = JSON.parse(readFileSync(report, "utf8")) as { name: string; pane: number };
+    const hasSession = spawnSync("tmux", ["-L", socketName, "has-session", "-t", name], { stdio: "pipe" });
+    expect(hasSession.status).not.toBe(0);
+    const paneState = spawnSync("ps", ["-o", "stat=", "-p", String(pane)], { encoding: "utf8" }).stdout.trim();
+    expect(paneState === "" || paneState.startsWith("Z")).toBe(true);
+  } finally {
+    try {
+      execFileSync("tmux", ["-L", socketName, "kill-server"], { stdio: "pipe" });
+    } catch {}
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 60_000);
 
 test("held gateway response disposes before it is requested", async () => {
   const held = heldFakeGatewayFinalText();
@@ -236,10 +419,10 @@ tmuxTest("tmux launch scrubs stale overrides without storing explicit credential
   const probePath = join(root, "probe.mjs");
   const resultPath = join(root, "result.json");
   const originalValues = new Map(
-    ISOLATED_KEYS.map((key) => [key, process.env[key]] as const),
+    DEFAULT_UNSET_ENV_KEYS.map((key) => [key, process.env[key]] as const),
   );
   const staleValues = Object.fromEntries(
-    ISOLATED_KEYS.map((key) => [key, `stale-${key.toLowerCase()}`]),
+    DEFAULT_UNSET_ENV_KEYS.map((key) => [key, `stale-${key.toLowerCase()}`]),
   );
   const seedEnv = {
     ...process.env,
@@ -250,18 +433,18 @@ tmuxTest("tmux launch scrubs stale overrides without storing explicit credential
   try {
     execFileSync(
       "tmux",
-      ["-L", socketName, "new-session", "-d", "-s", "fx-stale-env-seed", "sleep 60"],
+      ["-L", socketName, ...TMUX_NO_CONFIG, "new-session", "-d", "-s", "fx-stale-env-seed", "sleep 60"],
       { env: seedEnv, stdio: "pipe" },
     );
 
-    for (const key of ISOLATED_KEYS) delete process.env[key];
+    for (const key of DEFAULT_UNSET_ENV_KEYS) delete process.env[key];
 
     const explicitCredential = "explicit-auth-sentinel";
     const explicitRecordInput = "explicit-record-input-sentinel";
     writeFileSync(
       probePath,
       `await Bun.write(${JSON.stringify(resultPath)}, JSON.stringify({\n` +
-        ISOLATED_KEYS.map((key) =>
+        DEFAULT_UNSET_ENV_KEYS.map((key) =>
           `  ${JSON.stringify(key)}: process.env[${JSON.stringify(key)}] ?? null,\n`
         ).join("") +
         "}));\nawait Bun.sleep(5_000);\n",
@@ -283,11 +466,18 @@ tmuxTest("tmux launch scrubs stale overrides without storing explicit credential
     expect(existsSync(resultPath)).toBe(true);
     const observed = JSON.parse(readFileSync(resultPath, "utf8"));
     expect(observed.AI_GATEWAY_API_KEY).toBe(explicitCredential);
-    // A key the test sets itself is kept; every other stale one is gone.
+    // A key the test sets itself is kept; every other stale one is gone. The
+    // Token Pass check's credits URL is the harness's closed loopback port,
+    // never a stale one.
     expect(observed.FX_RECORD_INPUT).toBe(explicitRecordInput);
-    for (const key of ISOLATED_KEYS) {
-      if (key === "AI_GATEWAY_API_KEY" || key === "FX_RECORD_INPUT") continue;
-      expect(observed[key], `${key} reached the pane`).toBeNull();
+    expect(observed.FX_TEST_GATEWAY_CREDITS_URL).toBe(localCreditsEnv({}).FX_TEST_GATEWAY_CREDITS_URL);
+    for (const key of DEFAULT_UNSET_ENV_KEYS) {
+      if (key === "AI_GATEWAY_API_KEY" || key === "FX_RECORD_INPUT" || key === "FX_TEST_GATEWAY_CREDITS_URL") continue;
+      if (TMUX_DEFAULT_TEST_SWITCHES.has(key)) {
+        expect(observed[key], `${key} should use tmux default`).toBe("1");
+      } else {
+        expect(observed[key], `${key} reached the pane`).toBeNull();
+      }
     }
 
     const startCommand = execFileSync(
@@ -328,6 +518,120 @@ tmuxTest("tmux launch scrubs stale overrides without storing explicit credential
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("every runtime FX_TEST_* switch fx reads is in DEFAULT_UNSET_ENV_KEYS", () => {
+  const src = join(REPO_ROOT, "src");
+  const switches = new Set<string>();
+  for (const file of readdirSync(src, { recursive: true, encoding: "utf8" })) {
+    if (!file.endsWith(".zig")) continue;
+    const text = readFileSync(join(src, file), "utf8");
+    for (const match of text.matchAll(/\b(FX_TEST_[A-Z0-9_]+)\b/g)) {
+      if (!UNIT_ONLY_TEST_ENV_KEYS.has(match[1]!)) switches.add(match[1]!);
+    }
+  }
+  expect(switches).toContain("FX_TEST_REPORT_DELIVERY_HELD");
+  expect(switches).toContain("FX_TEST_SHELL_QUIET_NOTICE_MS");
+  expect(switches).toContain("FX_TEST_MCP_IDLE_MS");
+  const unset = new Set<string>(DEFAULT_UNSET_ENV_KEYS);
+  expect(DEFAULT_UNSET_ENV_KEYS.filter((name, idx) => DEFAULT_UNSET_ENV_KEYS.indexOf(name) !== idx)).toEqual([]);
+  expect([...switches].filter((name) => !unset.has(name)).sort()).toEqual([]);
+});
+
+/// The phases of the `workspace_capture` items that the profile's sessions
+/// saved, from whole log lines only, so it can read a log fx still writes.
+function savedCapturePhases(home: string): string[] {
+  if (!existsSync(storeRoot(home))) return [];
+  return savedSessionIds(home).flatMap((id) => {
+    const log = join(storeRoot(home), id, "log.jsonl");
+    if (!existsSync(log)) return [];
+    return readFileSync(log, "utf8")
+      .split("\n")
+      .slice(0, -1)
+      .map((line) => JSON.parse(line))
+      .filter((line) => line.kind === "item" && line.type === "workspace_capture")
+      .map((line) => (typeof line.data === "string" ? JSON.parse(line.data) : line.data).phase);
+  });
+}
+
+// fx reads its holds in release builds. A start capture that sees its hold
+// writes the marker, and a search that sees FX_TEST_GREP_RELEASE waits for a
+// file that never comes, so the reply after it never shows.
+tmuxFxTest("test holds in the tmux server's environment never reach fx", async () => {
+  const socketName = `fx-held-env-${process.pid}-${Date.now().toString(36)}`;
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tmux-held-env-")));
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  const stderrPath = join(root, "fx.stderr");
+  const captureHeld = join(root, "capture-held");
+  // A start capture that saw its hold goes on at once after its marker.
+  const captureRelease = join(root, "capture-release");
+  const grepRelease = join(root, "grep-release");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace);
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { workspace_capture: true } }));
+  writeFileSync(join(workspace, "notes.txt"), "needle\n");
+  writeFileSync(captureRelease, "");
+  for (const args of [["init", "-q", "-b", "main"], ["add", "notes.txt"], ["commit", "-q", "-m", "first"]]) {
+    execFileSync("git", ["-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", ...args], {
+      cwd: workspace,
+      env: { HOME: home, GIT_CONFIG_NOSYSTEM: "1", PATH: process.env.PATH ?? "/usr/bin:/bin" },
+      stdio: "pipe",
+    });
+  }
+  const gateway = startDynamicFakeGateway((body) =>
+    body.includes("held-env-grep")
+      ? fakeGatewayFinalText(HELD_ENV_REPLY)
+      : fakeGatewayToolCall("held-env-grep", "grep_files", { pattern: "needle" })
+  );
+
+  let session: TmuxSession | undefined;
+  try {
+    execFileSync(
+      "tmux",
+      ["-L", socketName, ...TMUX_NO_CONFIG, "new-session", "-d", "-s", "fx-held-env-seed", "sleep 60"],
+      {
+        env: {
+          ...process.env,
+          FX_TEST_WORKSPACE_CAPTURE_START_HELD: captureHeld,
+          FX_TEST_WORKSPACE_CAPTURE_START_RELEASE: captureRelease,
+          FX_TEST_GREP_RELEASE: grepRelease,
+        },
+        stdio: "pipe",
+      },
+    );
+    session = await TmuxSession.create({
+      cwd: workspace,
+      socketName,
+      stderrPath,
+      env: {
+        HOME: home,
+        AI_GATEWAY_API_KEY: "fake-held-env-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+      },
+    });
+    await session.waitForComposer();
+    await session.sendText("Find the needle.");
+    const replied = await session.waitForText(HELD_ENV_REPLY, HELD_ENV_WAIT_MS).then(() => true, () => false);
+    // The saved start capture shows that the capture passed its hold point.
+    await session.waitForPane(() => savedCapturePhases(home).includes("start"), HELD_ENV_WAIT_MS);
+    expect(savedCapturePhases(home)).toContain("start");
+
+    expect({ replied, captureHeld: existsSync(captureHeld) }).toEqual({ replied: true, captureHeld: false });
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  } finally {
+    await session?.kill();
+    gateway.stop();
+    try {
+      execFileSync("tmux", ["-L", socketName, "kill-server"], { stdio: "pipe" });
+    } catch {}
+    rmSync(root, { recursive: true, force: true });
+  }
+}, HELD_ENV_TEST_TIMEOUT_MS);
 
 tmuxTest("pane environment does not poison a shared tmux server", async () => {
   const socketName = `fx-pe-${process.pid}-${Date.now().toString(36)}`;
@@ -396,6 +700,67 @@ tmuxTest("pane environment does not poison a shared tmux server", async () => {
   }
 });
 
+test("waitForReplyAndTurnEnd without a timeout waits as long as waitForText does", async () => {
+  const timeouts: Array<number | undefined> = [];
+  const stub = { waitForPane: async (_predicate: (pane: string) => boolean, timeoutMs?: number) => {
+    timeouts.push(timeoutMs);
+    return "";
+  } };
+  await TmuxSession.prototype.waitForReplyAndTurnEnd.call(stub as unknown as TmuxSession, "REPLY");
+  await TmuxSession.prototype.waitForText.call(stub as unknown as TmuxSession, "REPLY");
+  expect(timeouts[0]).toBeDefined();
+  expect(timeouts[0]).toBe(timeouts[1]);
+});
+
+tmuxTest("waitForReplyAndTurnEnd waits for the turn's end, not only the reply's text", async () => {
+  const root = mkdtempSync(join(tmpdir(), "fx-tmux-reply-turn-end-"));
+  const releasePath = join(root, "release");
+  const scriptPath = join(root, "pane.sh");
+  writeFileSync(scriptPath, [
+    "printf 'REPLY_TEXT_DONE\\nGenerating (1s)\\n'",
+    `while [ ! -e '${releasePath}' ]; do sleep 0.05; done`,
+    "clear",
+    "printf 'REPLY_TEXT_DONE\\n'",
+    "sleep 60",
+    "",
+  ].join("\n"));
+  let session: TmuxSession | undefined;
+  try {
+    session = await TmuxSession.create({ cmd: `/bin/sh ${scriptPath}`, startupWaitMs: 0 });
+    await session.waitForPane(
+      (pane) => pane.includes("REPLY_TEXT_DONE") && pane.includes("Generating ("),
+      10_000,
+    );
+    // The pane now shows the text and a live turn until the release file exists. A second
+    // capture means the helper's first check of that pane did not return, while a helper that
+    // checked only the text would return at the first one.
+    const capture = session.capturePane.bind(session);
+    let captures = 0;
+    let secondCapture!: () => void;
+    const sawSecondCapture = new Promise<void>((resolve) => { secondCapture = resolve; });
+    session.capturePane = async (...args: Parameters<TmuxSession["capturePane"]>) => {
+      const pane = await capture(...args);
+      captures += 1;
+      if (captures === 2) secondCapture();
+      return pane;
+    };
+    let settledPane: string | undefined;
+    const settled = session.waitForReplyAndTurnEnd("REPLY_TEXT_DONE", 10_000).then((pane) => {
+      settledPane = pane;
+    });
+    await Promise.race([sawSecondCapture, settled]);
+    expect(settledPane).toBeUndefined();
+
+    writeFileSync(releasePath, "");
+    await settled;
+    expect(settledPane).toContain("REPLY_TEXT_DONE");
+    expect(settledPane).not.toContain("Generating (");
+  } finally {
+    await session?.kill();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 tmuxTest("minimum history lines survive a fresh tmux server restart", async () => {
   const socketName = `fx-history-limit-${process.pid}-${Date.now()}`;
   let first: TmuxSession | undefined;
@@ -426,6 +791,49 @@ tmuxTest("minimum history lines survive a fresh tmux server restart", async () =
         stdio: "pipe",
       });
     } catch {}
+  }
+});
+
+tmuxTest("a tmux server the harness starts ignores the developer's tmux config", async () => {
+  const socketName = `fx-no-config-${process.pid}-${Date.now().toString(36)}`;
+  const referenceSocket = `${socketName}-ref`;
+  const home = mkdtempSync(join(tmpdir(), "fx-tmux-hostile-home-"));
+  const hostileConfig = "set -g base-index 1\nset -g pane-base-index 1\nset -g remain-on-exit-format 'HOSTILE'\n";
+  writeFileSync(join(home, ".tmux.conf"), hostileConfig);
+  mkdirSync(join(home, ".config", "tmux"), { recursive: true });
+  writeFileSync(join(home, ".config", "tmux", "tmux.conf"), hostileConfig);
+  const savedHome = process.env.HOME;
+  const savedConfigHome = process.env.XDG_CONFIG_HOME;
+  const serverState = (socket: string, sessionName: string) => {
+    const tmux = (...args: string[]) => execFileSync("tmux", ["-L", socket, ...args], { encoding: "utf8" }).trim();
+    return {
+      indexes: tmux("display-message", "-p", "-t", sessionName, "#{window_index}.#{pane_index}"),
+      deadPaneFormat: tmux("show-options", "-gv", "remain-on-exit-format"),
+    };
+  };
+  let session: TmuxSession | undefined;
+  try {
+    process.env.HOME = home;
+    process.env.XDG_CONFIG_HOME = join(home, ".config");
+    try {
+      session = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+    } finally {
+      if (savedHome === undefined) delete process.env.HOME;
+      else process.env.HOME = savedHome;
+      if (savedConfigHome === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = savedConfigHome;
+    }
+    // tmux's defaults, from a server that loads no config at all.
+    execFileSync("tmux", ["-L", referenceSocket, "-f", "/dev/null", "new-session", "-d", "-s", "reference", "sleep 30"]);
+    expect(serverState(socketName, session.name)).toEqual(serverState(referenceSocket, "reference"));
+  } finally {
+    await session?.kill();
+    for (const socket of [socketName, referenceSocket]) {
+      try {
+        execFileSync("tmux", ["-L", socket, "kill-server"], { stdio: "pipe" });
+      } catch {}
+    }
+    rmSync(home, { recursive: true, force: true });
   }
 });
 
@@ -475,25 +883,97 @@ tmuxTest("tmux launch drops an inherited FX_HOME unless the test passes one", as
   }
 });
 
-test("envWithoutFxHome drops FX_HOME and keeps the rest", () => {
-  const env = { FX_HOME: "/Users/example/profile", HOME: "/Users/example", PATH: "/usr/bin" };
+test("fxChildEnv drops every name on the unset list and keeps the caller's own", () => {
+  const inherited: Record<string, string> = { PATH: "/usr/bin" };
+  for (const key of DEFAULT_UNSET_ENV_KEYS) inherited[key] = `stale-${key.toLowerCase()}`;
 
-  expect(envWithoutFxHome(env)).toEqual({ HOME: "/Users/example", PATH: "/usr/bin" });
-  expect(env.FX_HOME).toBe("/Users/example/profile");
+  expect(fxChildEnv({}, { inherited })).toEqual({ PATH: "/usr/bin" });
+  expect(fxChildEnv({ HOME: "/Users/example", FX_HOME: "/Users/example/profile", NO_COLOR: undefined }, { inherited })).toEqual({
+    PATH: "/usr/bin",
+    HOME: "/Users/example",
+    FX_HOME: "/Users/example/profile",
+    NO_COLOR: undefined,
+  });
+  expect(fxChildEnv({}, { inherited, keepCredentials: true })).toEqual({
+    PATH: "/usr/bin",
+    AI_GATEWAY_API_KEY: "stale-ai_gateway_api_key",
+    VERCEL_OIDC_TOKEN: "stale-vercel_oidc_token",
+    VERCEL_TOKEN: "stale-vercel_token",
+  });
+  expect(DEFAULT_UNSET_ENV_KEYS).toContain("FX_TEST_RECOVERY_RETRY_BUDGET_MS");
+  expect(fxChildEnv({ FX_TEST_RECOVERY_RETRY_BUDGET_MS: "1500" }, { inherited }).FX_TEST_RECOVERY_RETRY_BUDGET_MS).toBe("1500");
+  expect(inherited.FX_TEST_SHELL_YIELD_HELD).toBe("stale-fx_test_shell_yield_held");
 });
 
-test("buildEvalProcessEnv drops the inherited FX_HOME", () => {
-  const previous = process.env.FX_HOME;
+test("buildEvalProcessEnv drops inherited test switches while keeping credentials and explicit overrides", () => {
+  const prevFxHome = process.env.FX_HOME;
+  const prevBudget = process.env.FX_TEST_RECOVERY_RETRY_BUDGET_MS;
+  const prevQuiet = process.env.FX_TEST_SHELL_QUIET_NOTICE_MS;
+  const prevKey = process.env.AI_GATEWAY_API_KEY;
   process.env.FX_HOME = "/Users/example/profile";
+  process.env.FX_TEST_RECOVERY_RETRY_BUDGET_MS = "100";
+  process.env.FX_TEST_SHELL_QUIET_NOTICE_MS = "250";
+  process.env.AI_GATEWAY_API_KEY = "eval-credential-sentinel";
 
   try {
     const env = buildEvalProcessEnv("/tmp/fx-eval-home-test", "selected/model");
 
     expect(env).not.toHaveProperty("FX_HOME");
+    expect(env).not.toHaveProperty("FX_TEST_RECOVERY_RETRY_BUDGET_MS");
+    expect(env).not.toHaveProperty("FX_TEST_SHELL_QUIET_NOTICE_MS");
+    expect(env.AI_GATEWAY_API_KEY).toBe("eval-credential-sentinel");
     expect(env.HOME).toBe("/tmp/fx-eval-home-test");
+    expect(env.FX_MODEL).toBe("selected/model");
+
+    const explicit = buildEvalProcessEnv("/tmp/fx-eval-home-test", "selected/model", {
+      FX_TEST_RECOVERY_RETRY_BUDGET_MS: "1500",
+    });
+    expect(explicit.FX_TEST_RECOVERY_RETRY_BUDGET_MS).toBe("1500");
   } finally {
-    if (previous === undefined) delete process.env.FX_HOME;
-    else process.env.FX_HOME = previous;
+    if (prevFxHome === undefined) delete process.env.FX_HOME;
+    else process.env.FX_HOME = prevFxHome;
+    if (prevBudget === undefined) delete process.env.FX_TEST_RECOVERY_RETRY_BUDGET_MS;
+    else process.env.FX_TEST_RECOVERY_RETRY_BUDGET_MS = prevBudget;
+    if (prevQuiet === undefined) delete process.env.FX_TEST_SHELL_QUIET_NOTICE_MS;
+    else process.env.FX_TEST_SHELL_QUIET_NOTICE_MS = prevQuiet;
+    if (prevKey === undefined) delete process.env.AI_GATEWAY_API_KEY;
+    else process.env.AI_GATEWAY_API_KEY = prevKey;
+  }
+});
+
+test("liveVercelChildEnv strips ambient fx test switches while keeping VERCEL_TOKEN and FX_SOUND=0", () => {
+  const previous = {
+    FX_HOME: process.env.FX_HOME,
+    FX_RECORD: process.env.FX_RECORD,
+    FX_DEBUG_RECORD: process.env.FX_DEBUG_RECORD,
+    FX_TEST_FAIL_ON_DURABLE_MUTATION: process.env.FX_TEST_FAIL_ON_DURABLE_MUTATION,
+    FX_TEST_VERCEL_API_URL: process.env.FX_TEST_VERCEL_API_URL,
+  };
+  process.env.FX_HOME = "/Users/example/profile";
+  process.env.FX_RECORD = "/tmp/ambient.fxtape";
+  process.env.FX_DEBUG_RECORD = "1";
+  process.env.FX_TEST_FAIL_ON_DURABLE_MUTATION = "1";
+  process.env.FX_TEST_VERCEL_API_URL = "http://127.0.0.1:9999";
+
+  try {
+    const childEnv = liveVercelChildEnv("vca_test_token");
+    expect(childEnv).not.toHaveProperty("FX_HOME");
+    expect(childEnv).not.toHaveProperty("FX_RECORD");
+    expect(childEnv).not.toHaveProperty("FX_DEBUG_RECORD");
+    expect(childEnv).not.toHaveProperty("FX_TEST_FAIL_ON_DURABLE_MUTATION");
+    expect(childEnv).not.toHaveProperty("FX_TEST_VERCEL_API_URL");
+    expect(childEnv.VERCEL_TOKEN).toBe("vca_test_token");
+    expect(childEnv.FX_SOUND).toBe("0");
+
+    const probeEnv = { ...childEnv, VERCEL_TOKEN: "vca_probe" };
+    expect(probeEnv.VERCEL_TOKEN).toBe("vca_probe");
+    expect(probeEnv.FX_SOUND).toBe("0");
+    expect(probeEnv).not.toHaveProperty("FX_HOME");
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   }
 });
 
@@ -541,3 +1021,625 @@ test.skipIf(!existsSync(FX_BIN))(
     }
   },
 );
+
+test("FXC-1250: turnSettled is false for every live turn row and true once settled or on post-turn rows", () => {
+  const unsettledPanes = [
+    "• Running (0s) (↑6 ↓5)\n\n┃",
+    "  Running (0s) (↑6 ↓5)\n\n┃",
+    "• Generating (12s) (↑50k ↓1.2k)\n\n┃",
+    "  Generating (0s)\n\n┃",
+    "Generating (1s)\n\n┃",
+    "• Thinking\n\n┃",
+    "  Thinking\n\n┃",
+    "• Thinking (3s)\n\n┃",
+    "  Thinking (10m15s) (↑10 ↓20)\n\n┃",
+    "• Compacting 66% (12s)\n\n┃",
+    "  Compacting 0% (0s)\n\n┃",
+    "• Stopping compaction (2s)\n\n┃",
+    "  Stopping compaction (2s)\n\n┃",
+    "• Gateway error · retrying (try 2) · 3s\n\n┃",
+    "  Gateway error · retrying (try 2) · 3s\n\n┃",
+    "• Gateway error · retrying (try 4) · 1m 20s\n\n┃",
+    "⚠ Connection lost · next try in 4s · attempt 1 · 3s\n\n┃",
+  ];
+  for (const pane of unsettledPanes) {
+    expect({ pane, settled: turnSettled(pane) }).toEqual({ pane, settled: false });
+  }
+
+  const settledPanes = [
+    "● Ran ./command-output-controls.sh ✓\n\n  CONTROL_OUTPUT_DONE\n\n  Ran 1 command · 0s (↑6 ↓5)\n\n┃",
+    "  Ran 1 command · 0s (↑6 ↓5)\n\n┃",
+    "  ANSWER\n\n  (↑6 ↓5)\n\n┃",
+    "• waiting on 2 subagents (5s) · ctrl+x to view\n\n┃",
+    "• waiting on 3 subagents (12s) · ↓ to view\n\n┃",
+    "  waiting on 1 subagent (2s) · ↓ to view\n\n┃",
+    "● Running sleep 5\n\n  STARTED\n\n┃",
+    "⚠ Provider unavailable · stopped after 3 attempts\n\n┃",
+    "  Thinking about Running a test.\n\n┃",
+  ];
+  for (const pane of settledPanes) {
+    expect(turnSettled(pane)).toBe(true);
+  }
+});
+
+// Exact JS replica of `wrappedStaticActivityLabel` (`src/ui/transcript/shimmer_runtime.zig`)
+// + `fitStatusLabel` (`src/ui/footer/render_input.zig`) so narrow-pane wrap tests match real panes.
+function wrapCut(text: string, maxWidth: number): string {
+  if (text.length <= maxWidth) return text;
+  const prefix = text.slice(0, maxWidth);
+  const lastSpace = Math.max(prefix.lastIndexOf(" "), prefix.lastIndexOf("\t"));
+  if (lastSpace > 0) return text.slice(0, lastSpace);
+  return prefix;
+}
+
+function wrapStaticActivityRow(
+  label: string,
+  cols: number,
+  options: { shortLabel?: string; preserveTrailingContext?: boolean; blinkOff?: boolean } = {},
+): string {
+  const chosen = options.shortLabel && cols > 0 && label.length > cols ? options.shortLabel : label;
+  const maxRows = 3;
+  let rendered = chosen;
+  if (chosen.length > cols) {
+    const prefix = chosen.slice(0, 2); // "• " or "⚠ " (2 columns)
+    const indent = "  ";
+    let remaining = chosen.slice(2);
+    const lines: string[] = [];
+    for (let row = 0; remaining.length > 0 && row < maxRows; row += 1) {
+      const available = Math.max(cols - 2, 1);
+      const lastRow = row + 1 === maxRows;
+      if (lastRow && remaining.length > available) {
+        const marker = cols >= 3 ? "..." : ".".repeat(cols);
+        const contentWidth = Math.max(available - marker.length, 0);
+        if (options.preserveTrailingContext) {
+          lines.push((row === 0 ? prefix : indent) + marker + remaining.slice(remaining.length - contentWidth));
+        } else {
+          const chunk = wrapCut(remaining, contentWidth) || remaining.slice(0, 1);
+          lines.push((row === 0 ? prefix : indent) + chunk + marker);
+        }
+        remaining = "";
+      } else {
+        const chunk = wrapCut(remaining, available) || remaining.slice(0, 1);
+        lines.push((row === 0 ? prefix : indent) + chunk);
+        remaining = remaining.slice(chunk.length).replace(/^[ \t]+/, "");
+      }
+    }
+    rendered = lines.join("\n");
+  }
+  if (options.blinkOff && rendered.startsWith("•")) {
+    return ` ${rendered.slice(1)}`;
+  }
+  return rendered;
+}
+
+test("FXC-2117: turnSettled is false for every recovery.zig live row across blink forms and narrow wraps", () => {
+  const reasons = [
+    "Offline",
+    "Connection lost",
+    "Unreadable reply",
+    "Gateway error",
+    "Gateway refused the login",
+    "Rate limited",
+    "Conversation too long",
+    "Retrying",
+  ];
+  const clocks = ["1s", "1m 12s", "1h 02m"];
+
+  const warningRows: Array<{ name: string; label: string; shortLabel?: string }> = [
+    { name: "waiting Offline (no attempt)", label: "⚠ Offline · next try in 12s" },
+    ...reasons.flatMap((reason) =>
+      clocks.map((clock) => ({
+        name: `waiting ${reason} (${clock})`,
+        label: `⚠ ${reason} · next try in ${clock} · attempt 2`,
+      }))
+    ),
+    {
+      name: "signInStatus polling",
+      label: "⚠ Sign-in expired · waiting 12s · trying again",
+      shortLabel: "⚠ Sign-in expired · waiting 12s",
+    },
+    {
+      name: "signInStatus waiting",
+      label: "⚠ Sign-in expired · waiting 1m 12s · next try in 4s",
+      shortLabel: "⚠ Sign-in expired · waiting 1m 12s",
+    },
+  ];
+
+  const retryingRows: Array<{ name: string; label: string }> = [
+    { name: "retrying compacting", label: "• Conversation too long · compacting, then retrying" },
+    { name: "retrying resuming", label: "• Resuming the interrupted request · attempt 2" },
+    { name: "retrying after_sign_in", label: "• Signed in · retrying (try 2)" },
+    { name: "retrying after_user", label: "• Retrying (try 2)" },
+    { name: "retrying after_content_filter", label: "• Blocked by the content filter · retrying (1/3)" },
+    { name: "retrying server no_fast", label: "• Gateway error · retrying without Fast (try 2)" },
+    ...reasons.map((reason) => ({
+      name: `retrying ${reason}`,
+      label: `• ${reason} · retrying (try 2)`,
+    })),
+  ];
+
+  const failures: Array<{ name: string; cols: number; blinkOff: boolean; rendered: string }> = [];
+
+  for (const row of warningRows) {
+    for (const cols of [80, 40, 32]) {
+      const rendered = wrapStaticActivityRow(row.label, cols, {
+        shortLabel: row.shortLabel,
+        preserveTrailingContext: true,
+      });
+      if (turnSettled(`${rendered}\n\n┃`)) {
+        failures.push({ name: row.name, cols, blinkOff: false, rendered });
+      }
+    }
+  }
+
+  for (const row of retryingRows) {
+    for (const cols of [80, 40, 32]) {
+      for (const blinkOff of [false, true]) {
+        const rendered = wrapStaticActivityRow(row.label, cols, {
+          preserveTrailingContext: false,
+          blinkOff,
+        });
+        if (turnSettled(`${rendered}\n\n┃`)) {
+          failures.push({ name: row.name, cols, blinkOff, rendered });
+        }
+      }
+    }
+  }
+
+  expect(failures).toEqual([]);
+});
+
+test("FXC-2117: turnSettled is true for recovery.zig stopped need-user and daily-limit rows across narrow wraps", () => {
+  const stoppedRows: Array<{ name: string; label: string; shortLabel?: string }> = [
+    { name: "dailyLimitStatus <60s", label: "⚠ Daily limit reached · resets in under a minute" },
+    { name: "dailyLimitStatus h+min", label: "⚠ Daily limit reached · resets in 2 h 15 min", shortLabel: "⚠ Daily limit reached" },
+    { name: "dailyLimitStatus h", label: "⚠ Daily limit reached · resets in 2 h" },
+    { name: "dailyLimitStatus min", label: "⚠ Daily limit reached · resets in 15 min" },
+    { name: "dailyLimitStatus bare", label: "⚠ Daily limit reached" },
+    { name: "needStatus sign_in", label: "⚠ Sign-in expired" },
+    { name: "needStatus quota", label: "⚠ Out of credits" },
+    {
+      name: "needStatus content_filter",
+      label: "⚠ Blocked by the content filter · press Esc and rephrase",
+      shortLabel: "⚠ Blocked by content filter · Esc, then rephrase",
+    },
+    { name: "needStatus rejected", label: "⚠ The provider rejected this request · press Esc" },
+    {
+      name: "needStatus too_long",
+      label: "⚠ Still too long after compacting · press Esc and shorten your message",
+      shortLabel: "⚠ Still too long · Esc, then shorten it",
+    },
+    {
+      name: "needStatus crash_loop",
+      label: "⚠ This request crashed fx twice · Enter to retry, Esc to cancel",
+      shortLabel: "⚠ Crashed fx twice · Enter retries, Esc cancels",
+    },
+    {
+      name: "needStatus stale",
+      label: "⚠ Interrupted more than a day ago · Enter to resume, Esc to cancel",
+      shortLabel: "⚠ Over a day old · Enter resumes, Esc cancels",
+    },
+  ];
+
+  const unexpectedUnsettled: Array<{ name: string; cols: number; rendered: string }> = [];
+  for (const row of stoppedRows) {
+    for (const cols of [80, 40, 32]) {
+      const rendered = wrapStaticActivityRow(row.label, cols, {
+        shortLabel: row.shortLabel,
+        preserveTrailingContext: true,
+      });
+      if (!turnSettled(`${rendered}\n\n┃`)) {
+        unexpectedUnsettled.push({ name: row.name, cols, rendered });
+      }
+    }
+  }
+  expect(unexpectedUnsettled).toEqual([]);
+});
+
+test("FXC-2117: turnSettled still settles on non-live terminal failure and finished recovery notices", () => {
+  const nonLiveTexts = [
+    "⚠ Network interrupted · stopped after 1 attempt\n\n┃",
+    "⚠ Network interrupted · OS error, see /trace · stopped after 3 attempts\n\n┃",
+    "⚠ Connection lost · stopped after 3 attempts\n\n┃",
+    "⚠ Connection lost · stream closed · stopped after 2 attempts\n\n┃",
+    "⚠ Response ended early · stopped after 3 attempts\n\n┃",
+    "⚠ Response ended early · stream interrupted · stopped after 1 attempt\n\n┃",
+    "⚠ Gateway stream timed out · stopped after 2 attempts\n\n┃",
+    "⚠ Provider unavailable · stopped after 3 attempts\n\n┃",
+    "⚠ Provider unavailable · HTTP 503 · no_available_providers: No providers are currently available · stopped after 4 attempts\n\n┃",
+    "⚠ Rate limited · stopped after 2 attempts\n\n┃",
+    "⚠ Rate limited · HTTP 429 · stopped after 3 attempts\n\n┃",
+    "⚠ Authentication expired · stopped after 1 attempt\n\n┃",
+    "⚠ Provider request limit reached · stopped after 1 attempt\n\n┃",
+    "⚠ Saved compaction · stopped after 1 attempt\n\n┃",
+    "⚠ blocked · content filter\n\n┃",
+    "⚠ blocked · content_filter: filtered · content filter\n\n┃",
+    "⚠ Response interrupted · partial output preserved\n\n┃",
+    "⚠ Tool state needs review · context preserved\n\n┃",
+    "⚠ Model response failed\n\n┃",
+    "⚠ Model response recovery ended\n\n┃",
+    "⚠ API access denied · HTTP 403 · Provider: wafer\n\n┃",
+    "⚠ Gateway error · HTTP 502\n\n┃",
+    "⚠ Your team has restricted access to this provider. Contact the owner of the account.\n\n┃",
+    "✓ Recovered · resumed after provider retry\n\n┃",
+    "  Blocked by the content filter. Change your request and send it again.\n\n┃",
+    "  Connection lost while inspecting the logs.\n\n┃",
+  ];
+  const unexpectedUnsettled = nonLiveTexts.filter((pane) => !turnSettled(pane));
+  expect(unexpectedUnsettled).toEqual([]);
+});
+
+test("FXC-2117: parseCompleteJsonlLines ignores a half-written trailing JSONL line", () => {
+  expect(parseCompleteJsonlLines("")).toEqual([]);
+  expect(parseCompleteJsonlLines('{"seq":1,"kind":"meta"}\n{"seq":2,"kind":"it')).toEqual([
+    { seq: 1, kind: "meta" },
+  ]);
+  expect(parseCompleteJsonlLines('{"seq":1,"kind":"meta"}\r\n{"seq":2,"kind":"item"}\r\n')).toEqual([
+    { seq: 1, kind: "meta" },
+    { seq: 2, kind: "item" },
+  ]);
+  expect(parseCompleteJsonlLines('{"seq":1,"kind":"meta"}\r\n{"seq":2,"kind":"it')).toEqual([
+    { seq: 1, kind: "meta" },
+  ]);
+  expect(parseCompleteJsonlLines('{"seq":1')).toEqual([]);
+  expect(parseCompleteJsonlLines('\n{"seq":1,"kind":"meta"}\n\n{"seq":2,"kind":"item"}\n')).toEqual([
+    { seq: 1, kind: "meta" },
+    { seq: 2, kind: "item" },
+  ]);
+});
+
+test("rootSessionIds lists only root sessions whose first complete line is in their log", () => {
+  const home = mkdtempSync(join(tmpdir(), "fx-root-session-ids-"));
+  try {
+    const logs: Record<string, string> = {
+      "s-root": '{"seq":1,"kind":"session_created","role":"root"}\n',
+      "s-child": '{"seq":1,"kind":"session_created","role":"child"}\n',
+      "s-empty": "",
+      "s-half-written": '{"seq":1,"kind":"session_c',
+      "s-leading-blank": '\n{"seq":1,"kind":"session_created","role":"root"}\n',
+      "s-root-torn-tail": '{"seq":1,"kind":"session_created","role":"root"}\n{"seq":2,"kind":"it',
+    };
+    for (const [id, text] of Object.entries(logs)) {
+      mkdirSync(join(storeRoot(home), id), { recursive: true });
+      writeFileSync(join(storeRoot(home), id, "log.jsonl"), text);
+    }
+    expect(rootSessionIds(home).sort()).toEqual(["s-leading-blank", "s-root", "s-root-torn-tail"]);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("FXC-2279: turnSettled keeps without_effort_updates and cause_text live rows unsettled across 200/80/60/40/32 cols and blink forms while settling terminal rows", () => {
+  const widths = [200, 80, 60, 40, 32] as const;
+  const clocks = ["1s", "1m 12s", "1h 02m"] as const;
+  const causeText = "local did not send a first response within 500 ms; raise timeouts.first_response_ms";
+
+  const liveFailures: Array<{ name: string; cols: number; blinkOff: boolean; rendered: string }> = [];
+  for (const cols of widths) {
+    for (const blinkOff of [false, true]) {
+      const noEffort = wrapStaticActivityRow("• Retrying without the effort change", cols, {
+        preserveTrailingContext: false,
+        blinkOff,
+      });
+      if (turnSettled(`${noEffort}\n\n┃`)) {
+        liveFailures.push({ name: "without_effort_updates", cols, blinkOff, rendered: noEffort });
+      }
+
+      const causeRetry = wrapStaticActivityRow(`• ${causeText} · retrying (try 1)`, cols, {
+        preserveTrailingContext: false,
+        blinkOff,
+      });
+      if (turnSettled(`${causeRetry}\n\n┃`)) {
+        liveFailures.push({ name: "retrying cause_text", cols, blinkOff, rendered: causeRetry });
+      }
+    }
+
+    for (const clock of clocks) {
+      const causeWait = wrapStaticActivityRow(`⚠ ${causeText} · next try in ${clock} · attempt 1`, cols, {
+        preserveTrailingContext: true,
+      });
+      if (turnSettled(`${causeWait}\n\n┃`)) {
+        liveFailures.push({ name: `waiting cause_text (${clock})`, cols, blinkOff: false, rendered: causeWait });
+      }
+    }
+  }
+  expect(liveFailures).toEqual([]);
+
+  const terminalRows = [
+    `⚠ ${causeText} for this connection in settings`,
+    `⚠ Gateway stream timed out · ${causeText} for this connection in settings · stopped after 2 attempts`,
+    `✗ Request failed: ${causeText} for this connection in settings`,
+    "⚠ Provider unavailable · stopped after 3 attempts",
+  ];
+  const unexpectedUnsettled: Array<{ row: string; cols: number; rendered: string }> = [];
+  for (const row of terminalRows) {
+    for (const cols of widths) {
+      const rendered = wrapStaticActivityRow(row, cols, { preserveTrailingContext: true });
+      if (!turnSettled(`${rendered}\n\n┃`)) {
+        unexpectedUnsettled.push({ row, cols, rendered });
+      }
+    }
+  }
+  expect(unexpectedUnsettled).toEqual([]);
+});
+
+test.skipIf(!tmuxAvailable())(
+  "FXC-2279: turnSettled stays false on a live first-response timeout row at 200 and 60 columns and settles once the turn ends",
+  async () => {
+    let calls = 0;
+    const f = createConfiguredProviderFixture((body) => {
+      calls += 1;
+      return calls <= 3 ? neverAnswers() : completion(body.model, "FIRST_RESPONSE_RECOVERED");
+    });
+    let tui: TmuxSession | null = null;
+    try {
+      f.settings.providers.local.timeouts = { first_response_ms: 500 };
+      f.save();
+      tui = await TmuxSession.create({ cwd: f.workspace, env: f.env, width: 200, height: 30 });
+      await tui.waitForComposer(15_000);
+      await tui.sendText("hello");
+      await tui.sendKeys("Enter");
+
+      const widePane = await tui.waitForPane(
+        (pane) => /⚠ local did not send a first response within 500 ms; raise timeouts\.first_response_ms · next try in \d+s · attempt \d+/.test(pane),
+        20_000,
+      );
+      expect(turnSettled(widePane)).toBe(false);
+
+      await tui.resizeWindow(60, 30);
+      const narrowPane = await tui.waitForPane(
+        (pane) => /⚠ local did not send a first response within 500 ms; raise\s*\n\s*timeouts\.first_response_ms · next try in \d+s · attempt \d+/.test(pane),
+        20_000,
+      );
+      expect(turnSettled(narrowPane)).toBe(false);
+
+      await tui.waitForReplyAndTurnEnd("FIRST_RESPONSE_RECOVERED", 30_000);
+      const settledPane = await tui.capturePane();
+      expect(turnSettled(settledPane)).toBe(true);
+      expect(calls).toBe(4);
+    } finally {
+      await tui?.kill();
+      f.close();
+    }
+  },
+  60_000,
+);
+
+test("FXC-2279: turnSettled stays true when a finished reply quotes live waiting or retrying suffix text", () => {
+  const c2Pane200 = [
+    "𝒇x v0.0.18 · Run /help for commands",
+    "",
+    "┃ explain the status line",
+    "",
+    "  The status line said: local did not send a first response within 500 ms; raise timeouts.first_response_ms · retrying (try 2).",
+    "",
+    "  • local did not send a first response within 500 ms; raise timeouts.first_response_ms",
+    "  • ollama did not send a first response within 120 s; raise timeouts.first_response_ms for this connection in settings",
+    "",
+    "  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+    "  local did not send a first response within 500 ms; raise timeouts.first_response_ms · next try in 1s · attempt 1",
+    "",
+    "  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+    "",
+    "  QUOTE_DONE",
+    "",
+    "  0s (↑6 ↓3)",
+    "",
+    "┃",
+    "",
+    "ask · local-model",
+    "",
+  ].join("\n");
+
+  const c2Pane32 = [
+    "  retrying (try 2).",
+    "",
+    "  • local did not send a first",
+    "    response within 500 ms; raise",
+    "    timeouts.first_response_ms",
+    "  • ollama did not send a first",
+    "    response within 120 s; raise",
+    "    timeouts.first_response_ms",
+    "    for this connection",
+    "    in settings",
+    "",
+    "  ──────────────────────────────",
+    "  local did not send a first res",
+    "  ponse within 500 ms; raise tim",
+    "  eouts.first_response_ms · next",
+    "   try in 1s · attempt 1",
+    "",
+    "  ──────────────────────────────",
+    "",
+    "  QUOTE_DONE",
+    "",
+    "  0s (↑6 ↓3)",
+    "",
+    "┃",
+    "",
+    "ask · local-model",
+    "",
+  ].join("\n");
+
+  expect({
+    wide: turnSettled(c2Pane200),
+    narrow: turnSettled(c2Pane32),
+  }).toEqual({
+    wide: true,
+    narrow: true,
+  });
+});
+
+// Connection names are `[A-Za-z][A-Za-z0-9_-]*`, 1 to 64 bytes (src/core/config/configured_provider.zig).
+const CAUSE_ROW_CONNECTION_NAMES = [1, 5, 9, 16, 17, 48, 57, 64].map((length) =>
+  ("local-ollama_node" + "abcdefghij".repeat(5)).slice(0, length)
+);
+const CAUSE_ROW_BOUNDS = ["500 ms", "1234 ms", "120 s"] as const;
+const CAUSE_ROW_WIDTHS = [200, 120, 80, 60, 40, 32] as const;
+const STEERING_BANNERS = [
+  "",
+  "\n\n┋ follow-up steer",
+  "\n\n┋ follow-up steer that wraps\n┋ onto a second line…",
+  // No blank line before the banner, and a bare rail line.
+  "\n┋ follow-up steer",
+  "\n\n┋",
+] as const;
+
+function expiredWaitCause(name: string, bound: string): string {
+  return `${name} did not send a first response within ${bound}; raise timeouts.first_response_ms`;
+}
+
+test("FXC-2321: turnSettled stays false on live cause_text rows for every connection name length, bound, width, blink form, and steering banner", () => {
+  const settled: Array<{ pane: string }> = [];
+  let checked = 0;
+  for (const name of CAUSE_ROW_CONNECTION_NAMES) {
+    for (const bound of CAUSE_ROW_BOUNDS) {
+      const cause = expiredWaitCause(name, bound);
+      for (const cols of CAUSE_ROW_WIDTHS) {
+        const rows = [
+          ...["1s", "1m 12s", "1h 02m"].map((clock) =>
+            wrapStaticActivityRow(`⚠ ${cause} · next try in ${clock} · attempt 1`, cols, { preserveTrailingContext: true })
+          ),
+          ...[false, true].map((blinkOff) =>
+            wrapStaticActivityRow(`• ${cause} · retrying (try 2)`, cols, { preserveTrailingContext: false, blinkOff })
+          ),
+        ];
+        for (const row of rows) {
+          for (const banner of STEERING_BANNERS) {
+            const pane = `┃ hello\n\n${row}${banner}\n\n┃`;
+            checked += 1;
+            if (turnSettled(pane)) settled.push({ pane });
+          }
+        }
+      }
+    }
+  }
+  expect(checked).toBe(CAUSE_ROW_CONNECTION_NAMES.length * CAUSE_ROW_BOUNDS.length * CAUSE_ROW_WIDTHS.length * 5 * STEERING_BANNERS.length);
+  expect(settled).toEqual([]);
+});
+
+test("FXC-2321: turnSettled stays true on terminal cause_text rows and on a finished turn under a steering banner", () => {
+  const unsettled: Array<{ pane: string }> = [];
+  for (const name of CAUSE_ROW_CONNECTION_NAMES) {
+    for (const bound of CAUSE_ROW_BOUNDS) {
+      const cause = expiredWaitCause(name, bound);
+      const terminalRows = [
+        `⚠ ${cause} for this connection in settings`,
+        `⚠ Gateway stream timed out · ${cause} for this connection in settings · stopped after 2 attempts`,
+        `✗ Request failed: ${cause} for this connection in settings`,
+      ];
+      for (const cols of CAUSE_ROW_WIDTHS) {
+        for (const terminalRow of terminalRows) {
+          const row = wrapStaticActivityRow(terminalRow, cols, { preserveTrailingContext: true });
+          for (const banner of STEERING_BANNERS) {
+            const pane = `┃ hello\n\n${row}${banner}\n\n┃`;
+            if (!turnSettled(pane)) unsettled.push({ pane });
+          }
+        }
+      }
+    }
+  }
+  for (const banner of STEERING_BANNERS) {
+    const pane = `┃ hello\n\n  local did not send a first response within 500 ms; raise timeouts.first_response_ms · retrying (try 2)\n\n  QUOTE_DONE\n\n  0s (↑6 ↓3)${banner}\n\n┃`;
+    if (!turnSettled(pane)) unsettled.push({ pane });
+  }
+  expect(unsettled).toEqual([]);
+});
+
+test.skipIf(!tmuxAvailable())(
+  "FXC-2321: turnSettled stays false on live wrapped cause_text rows from the built fx and settles once the turn ends",
+  async () => {
+    const cases = [
+      { name: "local-test-proxy", firstResponseMs: 1234, width: 60, row: /⚠ local-test-proxy did not send a first response within[\s\S]*· next try in\s+\d+s · attempt \d+/ },
+      { name: "localhost", firstResponseMs: 2000, width: 32, row: /^(?:• |  )localhost did not send a\s*$/m },
+      { name: "local-ollama-node", firstResponseMs: 2000, width: 40, row: /^(?:• |  )local-ollama-node did not send a\s*$/m },
+    ];
+    const results: Array<{ name: string; liveSettled: boolean; doneSettled: boolean }> = [];
+    for (const c of cases) {
+      let released = false;
+      const f = createConfiguredProviderFixture((body) => (released ? completion(body.model, "CAUSE_ROW_RECOVERED") : neverAnswers()));
+      let tui: TmuxSession | null = null;
+      try {
+        const providers = f.settings.providers as Record<string, unknown>;
+        providers[c.name] = { ...f.settings.providers.local, timeouts: { first_response_ms: c.firstResponseMs } };
+        (f.settings.models as Record<string, string>)[c.name] = "local-model";
+        f.settings.provider = c.name;
+        f.save();
+        tui = await TmuxSession.create({ cwd: f.workspace, env: f.env, width: c.width, height: 30 });
+        await tui.waitForComposer(15_000);
+        await tui.sendText("hello");
+        await tui.sendKeys("Enter");
+        const livePane = await tui.waitForPane((pane) => c.row.test(pane), 30_000);
+        const liveSettled = turnSettled(livePane);
+        released = true;
+        await tui.waitForReplyAndTurnEnd("CAUSE_ROW_RECOVERED", 60_000);
+        results.push({ name: c.name, liveSettled, doneSettled: turnSettled(await tui.capturePane()) });
+      } finally {
+        released = true;
+        await tui?.kill();
+        f.close();
+      }
+    }
+    expect(results).toEqual(cases.map((c) => ({ name: c.name, liveSettled: false, doneSettled: true })));
+  },
+  180_000,
+);
+
+test("lastComposerLine returns the final unindented composer line or undefined", () => {
+  expect(lastComposerLine("")).toBeUndefined();
+  expect(lastComposerLine("• Ready\n  status\n❯ prompt\n")).toBeUndefined();
+  expect(lastComposerLine("┃ SWITCH_USER HIDDEN_FAIL_PROMPT\n\n  reply\n\n┃   ")).toBe("┃");
+  expect(lastComposerLine("┃ first   \r\n  body\r\n┃ second   \r\n")).toBe("┃ second");
+  expect(lastComposerLine("  ┃ item\n  ┃ second")).toBeUndefined();
+  expect(lastComposerLine("┃ search\n  ┃ item")).toBe("┃ search");
+});
+
+test("shellQuote wraps a plain path in single quotes", () => {
+  expect(shellQuote("/Users/example/fx")).toBe("'/Users/example/fx'");
+});
+
+test("shellQuote keeps a path with spaces as one shell word", () => {
+  expect(shellQuote("/tmp/fx space/bin/fx")).toBe("'/tmp/fx space/bin/fx'");
+});
+
+test("shellQuote closes, escapes, and reopens the quotes around a single quote", () => {
+  expect(shellQuote("/tmp/it's/fx")).toBe("'/tmp/it'\\''s/fx'");
+});
+
+test("shellQuote of an empty string is an empty quoted word", () => {
+  expect(shellQuote("")).toBe("''");
+});
+
+test("shellQuote reaches /bin/sh unchanged for spaces, quotes, and expansions", () => {
+  const hostile = "/tmp/fx space 'quote' (1) [a] $HOME `id` $(id) *";
+  const printed = execFileSync("/bin/sh", ["-c", `printf %s ${shellQuote(hostile)}`], { encoding: "utf8" });
+  expect(printed).toBe(hostile);
+});
+
+tmuxTest("TmuxSession.create launches its default cmd exactly as shellQuote(FX_BIN)", async () => {
+  const socketName = `fx-default-cmd-${process.pid}-${Date.now().toString(36)}`;
+  const home = mkdtempSync(join(tmpdir(), "fx-default-cmd-home-"));
+  const env = { FX_HOME: join(home, "profile") };
+  const sessions: TmuxSession[] = [];
+  // The start command names its own session in the exit-status path, so the
+  // name is masked before the default launch and the explicit launch compare.
+  const startCommand = (session: TmuxSession) =>
+    execFileSync(
+      "tmux",
+      ["-L", socketName, ...TMUX_NO_CONFIG, "display-message", "-p", "-t", session.name, "#{pane_start_command}"],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    ).trim().replaceAll(session.name, "SESSION");
+  try {
+    const defaulted = await TmuxSession.create({ startupWaitMs: 0, socketName, env });
+    sessions.push(defaulted);
+    const explicit = await TmuxSession.create({ cmd: shellQuote(FX_BIN), startupWaitMs: 0, socketName, env });
+    sessions.push(explicit);
+    expect(startCommand(defaulted)).toBe(startCommand(explicit));
+  } finally {
+    for (const session of sessions) await session.kill();
+    try {
+      execFileSync("tmux", ["-L", socketName, "kill-server"], { stdio: "pipe" });
+    } catch {}
+    rmSync(home, { recursive: true, force: true });
+  }
+});

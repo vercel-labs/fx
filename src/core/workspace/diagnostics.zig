@@ -8,9 +8,13 @@ const network_metrics = @import("network_metrics.zig");
 const tool_call_metrics = @import("tool_call_metrics.zig");
 const subagent_turn_metrics = @import("subagent_turn_metrics.zig");
 const render_metrics = @import("render_metrics.zig");
+const auto_review_metrics = @import("auto_review_metrics.zig");
 const compactor = @import("../compactor/compactor.zig");
 const model_catalog_metrics = @import("model_catalog_metrics.zig");
+const output_limit_metrics = @import("output_limit_metrics.zig");
+const sign_in_trace = @import("../auth/sign_in_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const os_errors = @import("../shared/os_errors.zig");
 
 pub const NetworkCall = network_metrics.NetworkCall;
 pub const NetworkCallKind = network_metrics.NetworkCallKind;
@@ -34,7 +38,35 @@ pub const subagent_turn_capacity = subagent_turn_metrics.ring_capacity;
 pub const CompactionEvent = compactor.TraceEvent;
 pub const compaction_ring_capacity = compactor.trace_ring_capacity;
 pub const ModelCatalogEvent = model_catalog_metrics.Event;
+pub const SignInEvent = sign_in_trace.Event;
+pub const sign_in_ring_capacity = sign_in_trace.ring_capacity;
+pub const failed_sign_in_event_capacity = sign_in_trace.failure_ring_capacity;
 pub const model_catalog_ring_capacity = model_catalog_metrics.ring_capacity;
+pub const AutoReview = auto_review_metrics.Review;
+pub const AutoReviewRecord = auto_review_metrics.Record;
+pub const AutoReviewCounts = auto_review_metrics.Counts;
+pub const AutoReviewOutcome = auto_review_metrics.Outcome;
+pub const AutoReviewRisk = auto_review_metrics.Risk;
+pub const AutoReviewOrigin = auto_review_metrics.Origin;
+pub const AutoReviewAttempt = auto_review_metrics.Attempt;
+pub const AutoReviewAttemptResult = auto_review_metrics.AttemptResult;
+pub const auto_review_recent_capacity = auto_review_metrics.recent_capacity;
+pub const auto_review_held_capacity = auto_review_metrics.held_capacity;
+pub const OutputLimitStop = output_limit_metrics.Stop;
+pub const OutputLimitRecord = output_limit_metrics.Record;
+pub const OutputLimitAction = output_limit_metrics.Action;
+pub const output_limit_stop_capacity = output_limit_metrics.ring_capacity;
+
+/// Records a reply cut off at its output limit, and what fx did next, so
+/// `/trace` lists it as a problem without FX_TRACE.
+pub fn recordOutputLimitStop(stop: OutputLimitRecord) void {
+    output_limit_metrics.record(stop);
+}
+
+/// Copies the newest kept output-limit stops, oldest first.
+pub fn snapshotOutputLimitStops(out: []OutputLimitStop) usize {
+    return output_limit_metrics.snapshot(out);
+}
 
 pub fn snapshotCompactionEvents(out: []CompactionEvent) usize {
     return compactor.snapshotTrace(out);
@@ -81,8 +113,45 @@ pub fn networkLifetimeStats() NetworkLifetimeStats {
     return network_metrics.lifetimeStats();
 }
 
+pub const OsError = os_errors.Note;
+pub const os_error_capacity = os_errors.capacity;
+/// False where no OS error is ever kept, such as the wasm builds.
+pub const os_errors_kept = os_errors.supported;
+
+/// Copies the kept OS errors behind network `error.Unexpected` results,
+/// oldest first.
+pub fn snapshotOsErrors(out: []OsError) usize {
+    return os_errors.snapshot(io_mod.getIo(), out);
+}
+
+/// OS errors noted this session, including any no longer kept.
+pub fn osErrorCount() u64 {
+    return os_errors.count(io_mod.getIo());
+}
+
 pub fn snapshotNetworkTurnRollups(out: []NetworkTurnRollup) usize {
     return network_metrics.snapshotTurnRollups(out);
+}
+
+/// Records an auto-mode safety review, or a hold reused from one, so
+/// `/trace` can say what the reviewer decided without FX_TRACE.
+pub fn recordAutoReview(review: AutoReviewRecord) void {
+    auto_review_metrics.record(review);
+}
+
+/// Copies the newest reviews, oldest first.
+pub fn snapshotAutoReviews(out: []AutoReview) usize {
+    return auto_review_metrics.snapshotRecent(out);
+}
+
+/// Copies the newest reviews that did not clear, oldest first. Cleared
+/// reviews never push them out.
+pub fn snapshotHeldAutoReviews(out: []AutoReview) usize {
+    return auto_review_metrics.snapshotHeld(out);
+}
+
+pub fn autoReviewCounts() AutoReviewCounts {
+    return auto_review_metrics.totals();
 }
 
 pub fn recordToolCall(call: ToolCallMetric) void {
@@ -110,6 +179,28 @@ pub fn snapshotFailedModelCatalogEvents(out: []ModelCatalogEvent) usize {
 /// Failed model catalog events this session, including any no longer kept.
 pub fn modelCatalogFailureCount() u64 {
     return model_catalog_metrics.failureCount();
+}
+
+/// Copies the newest sign-in events, oldest first: `auth.lock` waits, login
+/// refreshes, issuer requests, and prompts that stopped for a credential.
+pub fn snapshotSignInEvents(out: []SignInEvent) usize {
+    return sign_in_trace.snapshot(out);
+}
+
+/// Copies the kept failed sign-in events, oldest first. Later events never
+/// remove them; only newer failures and a session reset do.
+pub fn snapshotFailedSignInEvents(out: []SignInEvent) usize {
+    return sign_in_trace.snapshotFailures(out);
+}
+
+/// Sign-in events this session, including any no longer kept.
+pub fn signInEventCount() u64 {
+    return sign_in_trace.total();
+}
+
+/// Failed sign-in events this session, including any no longer kept.
+pub fn signInFailureCount() u64 {
+    return sign_in_trace.failureCount();
 }
 
 pub fn recordToolCallResult(input: ToolCallRecord) void {
@@ -158,6 +249,10 @@ pub fn resetSession() void {
     render_metrics.reset();
     compactor.resetTrace();
     model_catalog_metrics.reset();
+    sign_in_trace.reset();
+    auto_review_metrics.reset();
+    os_errors.reset(io_mod.getIo());
+    output_limit_metrics.reset();
 }
 
 pub fn resetForTest() void {

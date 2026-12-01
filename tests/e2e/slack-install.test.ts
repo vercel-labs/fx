@@ -3,7 +3,8 @@ import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { FX_BIN } from '../evals/eval-helpers';
+import { FX_BIN, fxChildEnv } from '../evals/eval-helpers';
+import { runUntilTerminalHangsUp } from './fixtures/pty-hangup';
 
 const cleanup: (() => void)[] = [];
 afterEach(() => { for (const close of cleanup.splice(0).reverse()) close(); });
@@ -47,7 +48,7 @@ function fixture() {
   } });
   cleanup.push(() => server.stop(true));
   const origin = `http://127.0.0.1:${server.port}`;
-  const env = { ...process.env, HOME: home, FX_NO_OPEN_BROWSER: '1', FX_TEST_SLACK_ORIGIN: origin, FX_DISABLE_KEYCHAIN: '1', FX_AUTO_UPGRADE: '0', FX_TEST_SKIP_ONBOARDING: '1', FX_SOUND: '0', AI_GATEWAY_API_KEY: undefined, VERCEL_OIDC_TOKEN: undefined };
+  const env = fxChildEnv({ HOME: home, FX_NO_OPEN_BROWSER: '1', FX_TEST_SLACK_ORIGIN: origin, FX_DISABLE_KEYCHAIN: '1', FX_AUTO_UPGRADE: '0', FX_TEST_SKIP_ONBOARDING: '1', FX_SOUND: '0' });
   const file = join(home, '.fx/slack/installation.json');
   function spawn(action: string) {
     const proc = Bun.spawn([FX_BIN, 'slack', action, '--json'], { env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });
@@ -195,3 +196,39 @@ test('status reports missing installation without contacting Slack', async () =>
   expect(JSON.parse(result.stdout).installed).toBe(false);
   expect(f.calls).toHaveLength(0);
 });
+
+// Only the config endpoint answers: install reads it before it waits for the browser.
+function slackConfigOrigin(): string {
+  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(request) {
+    if (new URL(request.url).pathname === '/api/slack/install/config') return Response.json({ client_id: '123.456', app_id: 'AFX', team_id: 'TVERCEL', scope: 'app_mentions:read', redirect_uri: 'https://fx.sh/api/slack/oauth/callback' });
+    return new Response('Not found', { status: 404 });
+  } });
+  cleanup.push(() => server.stop(true));
+  return `http://127.0.0.1:${server.port}`;
+}
+
+// The two progress lines are written before the wait, so a quiet exit leaves only them on stderr.
+const progressLines = /^Authorize the workspace installation in your browser\. Keep fx running\.\nOpen on this computer: \S+\n$/;
+
+function slackHangupEnv(home: string, origin: string) {
+  return fxChildEnv({ HOME: home, FX_NO_OPEN_BROWSER: '1', FX_TEST_SLACK_ORIGIN: origin, FX_DISABLE_KEYCHAIN: '1', FX_AUTO_UPGRADE: '0', FX_TEST_SKIP_ONBOARDING: '1', FX_SOUND: '0' });
+}
+
+test('FXC-2568: fx slack install exits 129 quietly when its terminal hangs up while it waits for the browser', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'fx-slack-hangup-'));
+  cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+  const run = await runUntilTerminalHangsUp({ fxBin: FX_BIN, argv: ['slack', 'install'], cwd: home, env: slackHangupEnv(home, slackConfigOrigin()), needle: 'Open on this computer', stdin: 'pty', holdMs: 1_500 });
+  expect(run).toMatchObject({ needleSeen: true, exitedWhileLive: false, killed: false, status: 129 });
+  expect(run.stderr).toMatch(progressLines);
+  expect(existsSync(join(home, '.fx/slack/installation.json'))).toBe(false);
+}, 30_000);
+
+for (const stdin of ['devnull', 'pipe'] as const) {
+  test(`FXC-2568: fx slack install keeps waiting on a live terminal with ${stdin} on stdin, then exits 129 when it hangs up`, async () => {
+    const home = mkdtempSync(join(tmpdir(), 'fx-slack-live-'));
+    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const run = await runUntilTerminalHangsUp({ fxBin: FX_BIN, argv: ['slack', 'install'], cwd: home, env: slackHangupEnv(home, slackConfigOrigin()), needle: 'Open on this computer', stdin, holdMs: 1_500 });
+    expect(run).toMatchObject({ needleSeen: true, exitedWhileLive: false, killed: false, status: 129 });
+    expect(run.stderr).toMatch(progressLines);
+  }, 30_000);
+}

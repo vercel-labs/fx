@@ -1,5 +1,6 @@
 const std = @import("std");
 const question_prompt = @import("../../core/agent/question_prompt.zig");
+const wait_card = @import("../../core/agent/wait_card.zig");
 const approval_prompt = @import("../../core/permissions/approval_prompt.zig");
 const auth_runtime = @import("../../core/auth/auth_runtime.zig");
 const activity_status = @import("../../core/output/activity_status.zig");
@@ -83,21 +84,29 @@ pub const ModelMenuProjection = struct {
     load_state: model_cache_runtime.ModelMenuLoadState = .loading,
     catalog_state: model_cache_runtime.ModelMenuCatalogState = .{},
     items: []const model_cache_runtime.ModelMenuItem = &.{},
+    shows_display_names: bool = false,
     provider_index: usize = 0,
     selected_index: usize = 0,
     window_start: usize = 0,
     query: []const u8 = "",
+    /// Whether the team has Token Pass. Only then does the menu name Token
+    /// Pass and lead with its models.
+    token_pass: bool = false,
 
     pub fn providerFilter(self: ModelMenuProjection) model_cache_runtime.ModelProviderFilter {
         return @fromBackingInt(@intCast(@min(self.provider_index, model_cache_runtime.model_provider_filter_count - 1)));
     }
 
     pub fn filteredItemCount(self: ModelMenuProjection) usize {
-        return model_cache_runtime.modelMenuFilteredItemCount(self.items, self.providerFilter(), self.query);
+        return model_cache_runtime.modelMenuFilteredItemCount(self.items, self.providerFilter(), self.query, self.shows_display_names);
     }
 
     pub fn itemAt(self: ModelMenuProjection, display_index: usize) ?*const model_cache_runtime.ModelMenuItem {
-        return model_cache_runtime.modelMenuItemAt(self.items, self.providerFilter(), self.query, display_index);
+        return model_cache_runtime.modelMenuItemAt(self.items, self.providerFilter(), self.query, self.shows_display_names, display_index);
+    }
+
+    pub fn itemLabel(self: ModelMenuProjection, item: model_cache_runtime.ModelMenuItem) []const u8 {
+        return item.displayName(self.shows_display_names);
     }
 };
 
@@ -113,6 +122,12 @@ pub const SessionMenuProjection = struct {
     query: []const u8 = "",
     now_ms: i64 = 0,
     selection_failure: ?session_catalog.ResumeFailure = null,
+    /// The rows are a listing's first part; the rest still loads.
+    rest_loading: bool = false,
+    /// The session the picker opens, whose row shows it opening.
+    opening_id: ?[]const u8 = null,
+    /// Animation phase of the opening row's loading marker.
+    marker_phase: i16 = 0,
 
     pub fn filteredItemCount(self: SessionMenuProjection) usize {
         return session_catalog.filteredCount(self.summaries, self.query);
@@ -128,6 +143,22 @@ pub const SessionMenuProjection = struct {
 
     pub fn itemAt(self: SessionMenuProjection, display_index: usize) ?*const session_store.SessionSummary {
         return session_catalog.summaryAt(self.summaries, self.query, display_index);
+    }
+
+    pub fn isOpening(self: SessionMenuProjection, summary: session_store.SessionSummary) bool {
+        const id = self.opening_id orelse return false;
+        return std.mem.eql(u8, id, summary.id);
+    }
+
+    /// Whether a listed row shows its session opening, so the frame keeps
+    /// its loading marker blinking.
+    pub fn showsOpening(self: SessionMenuProjection) bool {
+        if (self.opening_id == null or self.load_state != .ready) return false;
+        var index: usize = 0;
+        while (self.itemAt(index)) |summary| : (index += 1) {
+            if (self.isOpening(summary.*)) return true;
+        }
+        return false;
     }
 };
 
@@ -150,9 +181,10 @@ pub const ForkMenuProjection = struct {
 pub const EffortMenuProjection = struct {
     active: bool = false,
     model: []const u8 = "",
-    /// `default`, then the model's levels.
+    /// The levels that match the query: `default`, then the model's levels.
     levels: []const types.ReasoningEffort = &.{},
-    current: usize = 0,
+    /// The level in use, or null when the query leaves it out.
+    current: ?usize = null,
     selected: usize = 0,
     window_start: usize = 0,
 };
@@ -193,15 +225,16 @@ pub const AgentsMenuRow = struct {
     nested: bool = false,
     /// Its session's title, or empty before it has one.
     title: []const u8,
+    /// What a subagent is for, the one line its parent started it with, which
+    /// the row shows while it has no title; empty for an instance and for a
+    /// subagent with none.
+    purpose: []const u8 = "",
     /// The agent profile it runs in, or empty for the main one, which the
     /// list leaves unnamed.
     profile: []const u8 = "",
     /// What it is doing, such as "needs approval", or "working 12s" while a
     /// subagent is in a tool call, for as long as that call has run.
     state: []const u8,
-    /// A working subagent's current tool call, such as "Waiting for npm
-    /// test", which the row shows in place of its title; else empty.
-    activity: []const u8 = "",
     state_tone: AgentStateTone = .idle,
     /// The model its turns use, as the agent's settings name it, such as
     /// "anthropic/claude-opus-4-7"; empty when unknown.
@@ -293,6 +326,7 @@ pub const usageCodexHasPeriods = usage_presentation.codexHasPeriods;
 
 pub fn usageMenuProjection(
     menu: *const usage_menu.State,
+    query: []const u8,
 ) UsageMenuProjection {
     return .{
         .active = menu.active,
@@ -300,6 +334,7 @@ pub fn usageMenuProjection(
         .selected_model = menu.selected_model,
         .model_window_start = menu.model_window_start,
         .detail = menu.detail,
+        .query = query,
         .snapshot = if (menu.snapshot) |*snapshot| snapshot else null,
     };
 }
@@ -350,7 +385,6 @@ pub fn infoPanelProjection(panel: *const info_panel.State, cols: u16, terminal_r
 pub const CompactCommandMenuProjection = union(enum) {
     statusline: StatuslineMenuProjection,
     info_panel: InfoPanelProjection,
-    usage: UsageMenuProjection,
     workspace: WorkspaceMenuProjection,
 };
 
@@ -403,10 +437,12 @@ pub fn modelMenuProjection(cache: *const model_cache_runtime.Runtime) ModelMenuP
         .load_state = cache.menu.load_state,
         .catalog_state = cache.menu.catalog_state,
         .items = cache.menu.items.items,
+        .shows_display_names = cache.menu.shows_display_names,
         .provider_index = cache.menu.provider_index,
         .selected_index = cache.menu.selected_index,
         .window_start = cache.menu.window_start,
         .query = cache.menu.query(),
+        .token_pass = cache.tokenPassStatus() == .active,
     };
 }
 
@@ -446,6 +482,7 @@ pub const RenderContext = struct {
     provider_picker_completions: []const []const u8 = &.{},
     /// Parallel to `provider_picker_completions`; an empty entry renders no annotation.
     provider_picker_annotations: []const []const u8 = &.{},
+    provider_picker_detail_lines: []const []const u8 = &.{},
     provider_picker_completion_index: usize = 0,
     provider_picker_completion_window_start: usize = 0,
     provider_picker_completion_anchor: usize = 0,
@@ -491,8 +528,12 @@ pub const RenderContext = struct {
     waiting_note: []const u8 = "",
     /// What MCP has to say, after the notes above on the right.
     mcp_status: []const u8 = "",
+    /// The `/hook` command that runs, such as "Running /hook test… Esc twice stops it", shown with the other statuses.
+    hook_status: []const u8 = "",
+    /// A setting change that waits for its hooks, such as "Checking hooks for the permission mode… Esc twice stops it".
+    gate_status: []const u8 = "",
     /// Hidden subagents working, such as "1 subagent working", shown on the
-    /// right only when nothing else is.
+    /// right after the status above it; it gives way first when the row is short.
     working_note: []const u8 = "",
     /// The activity row while the agent on screen is idle and its own
     /// subagents still work, such as "• waiting on 3 subagents · ↓ to view".
@@ -505,6 +546,10 @@ pub const RenderContext = struct {
     esc_clear_armed: bool = false,
     esc_interrupt_armed: bool = false,
     question: ?question_prompt.Projection = null,
+    /// The wait a view shows as a card for a subagent's item that only the
+    /// person can continue. It takes the block the question panel takes, and
+    /// never shows beside one.
+    wait_card: ?*const wait_card.WaitCardPrompt = null,
     statusline: ui_render.StatuslineItems = .{},
     activity: ActivityProjection = .none,
     transcript_depth: transcript_presentation.Depth = .inline_mode,
@@ -514,7 +559,6 @@ pub const RenderContext = struct {
 pub fn activeCompactCommandMenu(ctx: RenderContext) ?CompactCommandMenuProjection {
     if (ctx.statusline_menu.active) return .{ .statusline = ctx.statusline_menu };
     if (ctx.info_panel.active) return .{ .info_panel = ctx.info_panel };
-    if (ctx.usage_menu.active) return .{ .usage = ctx.usage_menu };
     if (ctx.workspace_menu.active) return .{ .workspace = ctx.workspace_menu };
     return null;
 }
@@ -549,7 +593,25 @@ fn steering_unit_width(raw: []const u8) usize {
     return width + display_width.visibleWidth(raw[safe_start..]);
 }
 
-/// Borrows at most two visible row slices; measurement and painting share this layout.
+/// The offset past the lines of only spaces and tabs that begin at `start`.
+fn skipBlankLines(message: []const u8, start: usize) usize {
+    var offset = start;
+    while (true) {
+        var end = offset;
+        while (end < message.len and (message[end] == ' ' or message[end] == '\t')) end += 1;
+        if (end == message.len) return end;
+        if (message[end] != '\n' and message[end] != '\r') return offset;
+        const cr = message[end] == '\r';
+        end += 1;
+        if (cr and end < message.len and message[end] == '\n') end += 1;
+        offset = end;
+    }
+}
+
+/// Borrows at most `max_message_layout_rows` visible row slices; measurement and
+/// painting share this layout. Blank lines around text take no row, so a preview
+/// never shows an empty row or a lone `…` for them. A message with no text, such
+/// as a queued image-only one, keeps its single row so its marker still shows.
 pub fn steering_message_layout(
     message: []const u8,
     width: u16,
@@ -560,7 +622,8 @@ pub fn steering_message_layout(
         .content_width = if (waits_for_boundary) width -| 2 else width,
     };
     const limit = @min(row_limit, max_message_layout_rows);
-    var offset: usize = 0;
+    const first_text = skipBlankLines(message, 0);
+    var offset: usize = if (first_text == message.len) 0 else first_text;
     while (layout.row_count < limit) {
         const start = offset;
         var cells: usize = 0;
@@ -591,6 +654,7 @@ pub fn steering_message_layout(
             const cr = message[offset] == '\r';
             offset += 1;
             if (cr and offset < message.len and message[offset] == '\n') offset += 1;
+            offset = skipBlankLines(message, offset);
         } else if (!soft_separator and offset < message.len) {
             if (last_space) |space| {
                 if (space > start) {
@@ -658,7 +722,8 @@ test "steering preview layout retains prefix slices at row boundaries" {
         .{ .text = "one two three", .width = 7, .first = "one two", .second = "three", .truncated = false },
         .{ .text = "abc \ndef", .width = 3, .first = "abc", .second = "def", .truncated = false },
         .{ .text = "界海語", .width = 3, .first = "界", .second = "海", .truncated = true },
-        .{ .text = "first\n\nthird", .width = 20, .first = "first", .second = "", .truncated = true },
+        .{ .text = "first\n\nthird", .width = 20, .first = "first", .second = "third", .truncated = false },
+        .{ .text = "\n \t\nfirst\r\n\r\n  \nsecond\nthird", .width = 20, .first = "first", .second = "second", .truncated = true },
     };
     for (cases) |case| {
         const layout = steering_message_layout(case.text, case.width, false, 2);
@@ -667,6 +732,24 @@ test "steering preview layout retains prefix slices at row boundaries" {
         try std.testing.expectEqualStrings(case.second, layout.rows[1]);
         try std.testing.expectEqual(case.truncated, layout.truncated);
     }
+}
+
+test "steering preview layout skips blank lines, so they draw no empty row or lone ellipsis" {
+    const trailing = steering_message_layout("only line\n  \n\n", 20, false, 2);
+    try std.testing.expectEqual(@as(u16, 1), trailing.row_count);
+    try std.testing.expectEqualStrings("only line", trailing.rows[0]);
+    try std.testing.expect(!trailing.truncated);
+
+    // A message with no text keeps one row, as a queued image-only message needs.
+    for ([_][]const u8{ "", " \n\t\n" }) |no_text| {
+        const blank = steering_message_layout(no_text, 20, false, 2);
+        try std.testing.expectEqual(@as(u16, 1), blank.row_count);
+        try std.testing.expect(!blank.truncated);
+    }
+    try std.testing.expectEqual(@as(u16, 2), steeringBannerRowsForMessages(&.{" \n "}, true, 80));
+
+    // A queued steering message with a blank line reserves its two real rows.
+    try std.testing.expectEqual(@as(u16, 3), steeringBannerRowsForMessages(&.{"first\n\nthird"}, true, 80));
 }
 
 pub fn transientActivityGapRows(shell: *const TranscriptRuntime, tool_before_activity: bool) u16 {
@@ -738,7 +821,7 @@ pub fn frameOwnedActivityProjection(
     approval: ?approval_prompt.Projection,
 ) ActivityProjection {
     if (approval != null or ctx.question != null) return .none;
-    const compaction = activity_status.compactionProjection(buf, ctx.compaction, ctx.stream, ctx.now_ms);
+    const compaction = activity_status.compactionProjection(buf, ctx.compaction, ctx.now_ms);
     if (compaction == .none and !ctx.stream.active and ctx.pending_prompt_activity) {
         return .{ .turn_thinking = .{ .label = "• Thinking" } };
     }
@@ -790,7 +873,7 @@ test "a status shows its short form only when the row is narrower than its text"
 pub fn frameActivityBlink(ctx: RenderContext) ?bool {
     if (ctx.compaction.operation) |op| {
         if (op.active() and op.visible(ctx.now_ms)) {
-            return activity_status.activityBlinkVisible(activity_status.compactionClock(ctx.stream, op), ctx.now_ms);
+            return activity_status.activityBlinkVisible(activity_status.compactionClock(op), ctx.now_ms);
         }
     }
     if (subagentWaitShown(ctx)) {
@@ -815,7 +898,16 @@ fn turnActivityProjection(
 ) ActivityProjection {
     _ = shell;
     if (!ctx.stream.active) {
-        if (!ctx.writing_response and !ctx.completed_assistant_presentation_tail) return .none;
+        if (ctx.completed_assistant_presentation_tail) {
+            var deferred_stream = ctx.stream;
+            deferred_stream.phase = .generating;
+            deferred_stream.last_activity_kind = null;
+            if (activity_status.buildTurnLabel(buf, deferred_stream, ctx.now_ms)) |label| {
+                return .{ .turn_thinking = .{ .label = label } };
+            }
+            return .{ .turn_thinking = .{ .label = "• Generating" } };
+        }
+        if (!ctx.writing_response) return .none;
         return .{ .turn_thinking = .{
             .label = activity_status.buildCompletedTurnLabel(buf, ctx.stream),
             .tone = .neutral,
@@ -1046,11 +1138,11 @@ test "frame compaction overrides idle and tool activity but not blocking feedbac
         .input = &input,
     };
     var buf: [256]u8 = undefined;
-    try std.testing.expectEqualStrings("• Compacting (1s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
+    try std.testing.expectEqualStrings("• Compacting 0% (1s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
     try std.testing.expectEqual(@as(?bool, false), frameActivityBlink(ctx));
     try std.testing.expect(!ctx.stream.active);
     ctx.activity = .{ .tool_slot = .{ .entry_id = 1, .fallback_label = "reading", .active = true, .kind = .read } };
-    try std.testing.expectEqualStrings("• Compacting (1s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
+    try std.testing.expectEqualStrings("• Compacting 0% (1s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
     ctx.activity = .{ .turn_thinking = .{ .label = "Blocking status", .tone = .danger } };
     try std.testing.expectEqualStrings("Blocking status", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
     ctx.question = .{ .current_entry = null, .current_index = 0, .entry_count = 0 };
@@ -1276,7 +1368,7 @@ test "frame-owned activity keeps a live retrying status in place of the thinking
         .has_api_key = true,
         .model = "gpt-5.1",
         .activity = .{ .turn_thinking = .{
-            .label = "• Gateway error · retrying · attempt 4 · 1m 20s",
+            .label = "• Gateway error · retrying (try 4) · 1m 20s",
             .tone = .live,
         } },
         .input = &input,
@@ -1286,7 +1378,7 @@ test "frame-owned activity keeps a live retrying status in place of the thinking
     switch (frameOwnedActivityProjection(&active_buf, &shell, ctx, null)) {
         .turn_thinking => |thinking| {
             try std.testing.expectEqual(ActivityProjection.Tone.live, thinking.tone);
-            try std.testing.expectEqualStrings("• Gateway error · retrying · attempt 4 · 1m 20s", thinking.label);
+            try std.testing.expectEqualStrings("• Gateway error · retrying (try 4) · 1m 20s", thinking.label);
         },
         .none, .tool_slot => return error.TestUnexpectedResult,
     }
@@ -1394,11 +1486,17 @@ test "frame-owned activity shows live streaming token progress" {
     var tail_buf: [256]u8 = undefined;
     switch (frameOwnedActivityProjection(&tail_buf, &shell, tail_ctx, null)) {
         .turn_thinking => |thinking| {
-            try std.testing.expectEqualStrings("  (↑50k ↓1.2k)", thinking.label);
-            try std.testing.expectEqual(ActivityProjection.Tone.neutral, thinking.tone);
+            try std.testing.expectEqualStrings("• Generating (12s) (↑50k ↓1.2k)", thinking.label);
+            try std.testing.expectEqual(ActivityProjection.Tone.thinking, thinking.tone);
         },
         .none, .tool_slot => return error.TestUnexpectedResult,
     }
+
+    var done_ctx = tail_ctx;
+    done_ctx.writing_response = false;
+    done_ctx.completed_assistant_presentation_tail = false;
+    var done_buf: [256]u8 = undefined;
+    try std.testing.expect(frameOwnedActivityProjection(&done_buf, &shell, done_ctx, null) == .none);
 }
 
 test "static turn status reserves wrapped activity rows" {
