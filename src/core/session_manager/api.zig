@@ -1917,13 +1917,48 @@ const api_tests = struct {
         var snapshot = try s.inner.indexSnapshot(arena.allocator());
         defer snapshot.state.deinit(arena.allocator());
         try testing.expectEqual(@as(u64, 40), snapshot.state.committed);
-        var dir = try f.dir();
-        defer dir.close(io);
         const log_path = try std.Io.Dir.path.join(gpa, &.{ "sessions", "v2", s.id(), "log.jsonl" });
         defer gpa.free(log_path);
         const st = try f.tmp.dir.statFile(io, log_path, .{ .follow_symlinks = false });
         try testing.expectEqual(st.size, snapshot.log.len);
         try testing.expectEqual(@as(u64, @intCast(st.mtime.toMilliseconds())), snapshot.log.mtime_ms);
+
+        // Every entry the race wrote is a moment of the log, so neither the
+        // count nor the stamp ever goes backwards (D107).
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        var dir = try f.dir();
+        defer dir.close(io);
+        const index_bytes = try dir.readFileAlloc(io, "index.jsonl", gpa, .limited(1 << 20));
+        defer gpa.free(index_bytes);
+        var lines: usize = 0;
+        var last_turns: u64 = 0;
+        var last_len: u64 = 0;
+        // Each record is parsed with its newline, as the fold reads it.
+        var at: usize = 0;
+        while (std.mem.findScalarPos(u8, index_bytes, at, '\n')) |nl| : (at = nl + 1) {
+            const record = (try catalog_mod.decodeRecord(arena.allocator(), index_bytes[at .. nl + 1])) orelse continue;
+            const put = switch (record) {
+                .put => |summary| summary,
+                else => continue,
+            };
+            if (!std.mem.eql(u8, put.id, id)) continue;
+            if (put.turns < last_turns or put.log.len < last_len) {
+                std.debug.print("entry went backwards: turns {d}->{d} len {d}->{d}\n", .{ last_turns, put.turns, last_len, put.log.len });
+                return error.TestUnexpectedResult;
+            }
+            last_turns = put.turns;
+            last_len = put.log.len;
+            lines += 1;
+        }
+        try testing.expect(lines > 1);
+        try testing.expectEqual(@as(u64, 40), last_turns);
+
+        // And the listing agrees with the log without repairing anything.
+        var listed = try m.list(gpa, .all, null, 10);
+        defer listed.deinit();
+        try testing.expectEqual(@as(usize, 1), listed.items.len);
+        try testing.expectEqual(@as(u64, 40), listed.items[0].turns);
     }
 
     test "a converted session with no turn lists at its created time and stamps no host (D104)" {

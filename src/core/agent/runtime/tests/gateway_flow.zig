@@ -5367,18 +5367,23 @@ fn runCutAttemptCancel(
 }
 
 /// With steering, it joins the turn after the cut attempt's text, which a
-/// newline ends on screen; with none, the turn is saved as interrupted, from
-/// `origin`, with that text.
+/// newline ends on screen: request `joined` shows the turn that way, and
+/// the turn's last request, number `steered_requests`, sends the steering.
+/// With none, the turn ends after `requests` requests, saved as
+/// interrupted, from `origin`, with that text.
 fn expectCutAttemptKept(
     hooks: *const FakeAgentRuntimeDeps,
     gateway: *const FakeGateway,
     steered: bool,
     requests: usize,
+    joined: usize,
+    steered_requests: usize,
     origin: types.CancellationOrigin,
 ) !void {
     if (steered) {
-        try std.testing.expectEqual(requests + 1, gateway.request_bodies.items.len);
-        try expectBodyContainsInOrder(gateway, requests, &.{ "PARTIAL_BEFORE_DROP", "STEER_AFTER_CUT" });
+        try std.testing.expectEqual(steered_requests, gateway.request_bodies.items.len);
+        try expectBodyContainsInOrder(gateway, joined, &.{ "PARTIAL_BEFORE_DROP", "STEER_AFTER_CUT" });
+        try expectBodyContains(gateway, steered_requests - 1, "STEER_AFTER_CUT");
         try expectNewlineBeforeText(hooks, "STEERED_DONE");
         try std.testing.expectEqualStrings("STEERED_DONE", hooks.finish_assistant_text.?);
         return;
@@ -5402,11 +5407,16 @@ test "a cancelled compaction keeps the reply text an attempt wrote before it was
     const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(result_dir);
     // The resend is refused for its size, and the cancel stops the summary
-    // of the compaction after it.
+    // of the compaction after it. Steering joins in the same step, whose
+    // next pass compacts again: the earlier turns, then the turn in
+    // progress, which now holds the cut text and the steering, before it
+    // sends the steered request.
     const completions = [_]FakeCompletion{
         cut_attempt,
         size_refusal,
         .{ .cancel_before_output = true },
+        .{ .content = "Turn 1\nIn between: Ran make.\nT1: make ran\n\nFacts:\nF1 (T1): the build ran" },
+        .{ .content = "Turn in progress\nIn between: Wrote part of a reply before its connection dropped." },
         steered_reply,
     };
     for ([_]bool{ false, true }) |steered| {
@@ -5418,7 +5428,7 @@ test "a cancelled compaction keeps the reply text an attempt wrote before it was
 
         try runCutAttemptCancel(result_dir, &hooks, &gateway, &fixture, steered);
 
-        try expectCutAttemptKept(&hooks, &gateway, steered, 3, .compaction);
+        try expectCutAttemptKept(&hooks, &gateway, steered, 3, 4, 6, .compaction);
     }
 }
 
@@ -5440,7 +5450,7 @@ test "a cancel that a resend's build sees keeps the reply text an attempt wrote 
 
         try runCutAttemptCancel(result_dir, &hooks, &gateway, &fixture, steered);
 
-        try expectCutAttemptKept(&hooks, &gateway, steered, 1, .turn);
+        try expectCutAttemptKept(&hooks, &gateway, steered, 1, 1, 2, .turn);
     }
 }
 

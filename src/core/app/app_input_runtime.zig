@@ -3118,7 +3118,7 @@ pub fn Runtime(comptime App: type) type {
                 agent,
                 selected,
                 agent.effort,
-                app.fast_mode,
+                session_commands.Commands(App).fastModeOf(app, agent),
                 false,
             );
             app.model_cache.closeMenu();
@@ -14103,6 +14103,8 @@ test "app_input_runtime control-only composer paste drops its bytes without a cl
     const trace = try readTraceFileForTest(alloc, trace_path);
     defer alloc.free(trace);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "composer paste dropped bytes=2 reason=unsupported_bytes"));
+    // One dropped paste writes one drop trace.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "paste dropped"));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "action=clipboard_image"));
 }
 
@@ -14164,6 +14166,8 @@ test "app_input_runtime ctrl+v paste of only control bytes traces the dropped by
     const trace = try readTraceFileForTest(alloc, trace_path);
     defer alloc.free(trace);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "composer paste dropped bytes=2 reason=unsupported_bytes"));
+    // One dropped paste writes one drop trace.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "paste dropped"));
 }
 
 test "app_input_runtime question freeform paste of only dropped bytes shows the unsupported notice" {
@@ -14206,6 +14210,8 @@ test "app_input_runtime question freeform paste of only dropped bytes shows the 
     const trace = try readTraceFileForTest(alloc, trace_path);
     defer alloc.free(trace);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "question freeform paste dropped bytes=2 reason=unsupported_bytes"));
+    // One dropped paste writes one drop trace.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "paste dropped"));
 }
 
 test "app_input_runtime question freeform empty paste adds nothing and shows no notice" {
@@ -14280,6 +14286,8 @@ test "app_input_runtime approval amendment paste of only dropped bytes shows the
     const trace = try readTraceFileForTest(alloc, trace_path);
     defer alloc.free(trace);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "approval amendment paste dropped bytes=2 reason=unsupported_bytes"));
+    // One dropped paste writes one drop trace.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "paste dropped"));
 }
 
 test "app_input_runtime approval amendment empty paste adds nothing and shows no notice" {
@@ -14344,6 +14352,8 @@ test "app_input_runtime control-only paste under the model picker traces its dro
     const trace = try readTraceFileForTest(alloc, trace_path);
     defer alloc.free(trace);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "composer paste dropped bytes=2 reason=unsupported_bytes"));
+    // One dropped paste writes one drop trace.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "paste dropped"));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "action=clipboard_image"));
 }
 
@@ -14376,6 +14386,8 @@ test "app_input_runtime lone escape paste traces its one dropped byte" {
     const trace = try readTraceFileForTest(alloc, trace_path);
     defer alloc.free(trace);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "composer paste dropped bytes=1 reason=unsupported_bytes"));
+    // One dropped paste writes one drop trace.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "paste dropped"));
 }
 
 test "app_input_runtime text composer paste does not read the clipboard" {
@@ -14563,7 +14575,9 @@ test "app_input_runtime clipboard text traces an allocation failure while copyin
 
     const trace = try readTraceFileForTest(alloc, trace_path);
     defer alloc.free(trace);
-    try std.testing.expect(std.mem.find(u8, trace, "composer paste dropped bytes=5 reason=alloc_failed") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "composer paste dropped bytes=5 reason=finalize_failed error=OutOfMemory"));
+    // One dropped paste writes one drop trace.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "paste dropped"));
 }
 
 test "app_input_runtime decision paste start clears pending ctrl-c and esc gestures" {
@@ -15561,8 +15575,11 @@ test "app_input_runtime new paste traces and clears stale inactive state" {
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
     try std.testing.expect(try app.agent().approval_prompt.syncRequest(alloc, .{ .label = "shell.run npm test" }));
+    // A composer capture whose owner was cleared, left beside decision bytes.
+    app.input_runtime.paste.begin(.composer, std.math.maxInt(usize));
+    try app.input_runtime.paste.ingestDecodedSlice(alloc, "old");
+    app.input_runtime.paste.owner = .none;
     app.input_runtime.paste.decision_bytes = 7;
-    try app.input_runtime.paste.buffer.appendSlice(alloc, "old");
 
     try feedRoutingBytes(&app, "\x1b[200~");
 
@@ -20587,8 +20604,8 @@ test "app_input_runtime finishPaste leaves no orphan placeholder after late fina
 
         var app = FakeSubmitApp{ .alloc = base };
         defer app.deinit();
-        app.input_runtime.paste.owner = .composer;
-        try app.input_runtime.paste.buffer.appendSlice(base, large_paste);
+        app.input_runtime.paste.begin(.composer, std.math.maxInt(usize));
+        try app.input_runtime.paste.ingestDecodedSlice(base, large_paste);
 
         var failing = std.testing.FailingAllocator.init(base, .{ .fail_index = fail_index });
         app.alloc = failing.allocator();
@@ -20636,8 +20653,8 @@ test "app_input_runtime composer paste finalization failure clears inactive stat
 
     var app = FakeSubmitApp{ .alloc = base };
     defer app.deinit();
-    app.input_runtime.paste.owner = .composer;
-    try app.input_runtime.paste.buffer.appendSlice(base, "pending");
+    app.input_runtime.paste.begin(.composer, std.math.maxInt(usize));
+    try app.input_runtime.paste.ingestDecodedSlice(base, "pending");
 
     var failing = std.testing.FailingAllocator.init(base, .{ .fail_index = 0 });
     app.alloc = failing.allocator();
@@ -21051,6 +21068,10 @@ test "app_input_runtime bracketed control-only paste into auth code entry traces
     const trace = try readTraceFileForTest(alloc, trace_path);
     defer alloc.free(trace);
     try std.testing.expect(std.mem.find(u8, trace, "authorization code paste dropped bytes=2 reason=unsupported_bytes") != null);
+    // Two dropped pastes, the bad code and the control bytes, write one drop
+    // trace each.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "authorization code paste dropped bytes=8 reason=session_reset"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "paste dropped"));
 }
 
 test "app_input_runtime mouse and paste ingress update the idle upgrade quiet timestamp" {

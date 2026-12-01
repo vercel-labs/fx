@@ -341,14 +341,14 @@ pub const Catalog = struct {
     /// or is replaced whole by a rename, so a reader always sees a prefix
     /// of whole lines plus at most one torn line, which the fold ignores.
     /// Damaged lines are dropped by rewriting the index, reported once.
-    pub fn load(cat: Catalog, gpa: std.mem.Allocator) Error!Index {
+    pub fn load(cat: Catalog, gpa: std.mem.Allocator, write_allowed: *bool) Error!Index {
         const bytes = try cat.readIndex(gpa);
         defer gpa.free(bytes);
         var index = try Index.fold(gpa, bytes);
         errdefer index.deinit();
         cat.lock.baseline_bytes.store(index.liveBytes(bytes.len), .monotonic);
         if (index.damaged_lines > 0) {
-            cat.rewriteDamaged(&index) catch |err| switch (err) {
+            cat.rewriteDamaged(&index, write_allowed) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 // The fold already dropped the damaged lines, so the listing
                 // is right without the rewrite; a store that will not take it
@@ -360,10 +360,17 @@ pub const Catalog = struct {
     }
 
     /// Drops the folded index's damaged lines from the file, under its lock.
-    fn rewriteDamaged(cat: Catalog, index: *Index) Error!void {
+    fn rewriteDamaged(cat: Catalog, index: *Index, write_allowed: *bool) Error!void {
+        if (!write_allowed.*) return error.Busy;
         const lock = try cat.acquireIndexLock();
         defer cat.releaseIndexLock(lock);
-        try cat.writeFresh(index);
+        cat.writeFresh(index) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                write_allowed.* = false;
+                return err;
+            },
+        };
         diag.report(cat.env.diagnostics, .{ .kind = .index_healed, .session_id = "", .count = index.damaged_lines });
         index.damaged_lines = 0;
     }
@@ -374,17 +381,22 @@ pub const Catalog = struct {
     /// listing never shows a time or a turn count the log does not hold
     /// (D107).
     pub fn list(cat: Catalog, gpa: std.mem.Allocator, filter: Filter, cursor: ?Cursor, limit: usize) Error!Page {
-        var index = try cat.load(gpa);
+        // One refusal to write means the store will not take writes now, such
+        // as when another fx holds the index lock or the profile is read-only.
+        // Each attempt can wait out the lock's deadline, so this pass tries
+        // once and keeps the rest of its repairs in memory (R2.3, D107).
+        var write_allowed = true;
+        var index = try cat.load(gpa, &write_allowed);
         defer index.deinit();
         var page: Page = .{ .arena = .init(gpa), .items = &.{}, .next = null };
         errdefer page.deinit();
         const arena = page.arena.allocator();
-        try cat.refreshStale(arena, &index);
+        try cat.refreshStale(arena, &index, &write_allowed);
         const candidates = try sorted(arena, &index, filter, cursor);
         var items: std.ArrayList(Summary) = .empty;
         var i: usize = 0;
         while (i < candidates.len and items.items.len < limit) : (i += 1) {
-            if (!try cat.healIfGone(candidates[i].id)) continue;
+            if (!try cat.healIfGone(candidates[i].id, &write_allowed)) continue;
             try items.append(arena, try copySummary(arena, candidates[i].*));
         }
         if (i < candidates.len and items.items.len == limit) {
@@ -399,11 +411,12 @@ pub const Catalog = struct {
 
     /// Resolves `.last` or `.last_opened{host}` to an id the caller owns.
     pub fn resolve(cat: Catalog, gpa: std.mem.Allocator, workspace: []const u8, target: Target) Error!?[]u8 {
-        var index = try cat.load(gpa);
+        var write_allowed = true;
+        var index = try cat.load(gpa, &write_allowed);
         defer index.deinit();
         var arena_state = std.heap.ArenaAllocator.init(gpa);
         defer arena_state.deinit();
-        try cat.refreshStale(arena_state.allocator(), &index);
+        try cat.refreshStale(arena_state.allocator(), &index, &write_allowed);
         while (true) {
             var best: ?*const Summary = null;
             var best_key: u64 = 0;
@@ -426,14 +439,15 @@ pub const Catalog = struct {
                 }
             }
             const found = best orelse return null;
-            if (try cat.healIfGone(found.id)) return try gpa.dupe(u8, found.id);
+            if (try cat.healIfGone(found.id, &write_allowed)) return try gpa.dupe(u8, found.id);
             // Gone: its tombstone is in the file now; forget it here too.
             index.entries.getPtr(found.id).?.deleted = true;
         }
     }
 
     pub fn isDeleted(cat: Catalog, gpa: std.mem.Allocator, id: []const u8) Error!bool {
-        var index = try cat.load(gpa);
+        var write_allowed = true;
+        var index = try cat.load(gpa, &write_allowed);
         defer index.deinit();
         return index.isDeleted(id);
     }
@@ -634,7 +648,7 @@ pub const Catalog = struct {
     /// cheap while no entry can keep a time or a turn count the log dropped
     /// (D107). An entry an older fx wrote carries no stamp, so it is re-read
     /// once and then matches.
-    fn refreshStale(cat: Catalog, arena: std.mem.Allocator, index: *Index) error{OutOfMemory}!void {
+    fn refreshStale(cat: Catalog, arena: std.mem.Allocator, index: *Index, write_allowed: *bool) error{OutOfMemory}!void {
         var stale: std.ArrayList([]const u8) = .empty;
         var it = index.entries.iterator();
         while (it.next()) |kv| {
@@ -644,12 +658,6 @@ pub const Catalog = struct {
             if (stamp.same(entry.summary.log)) continue;
             try stale.append(arena, kv.key_ptr.*);
         }
-        // A store that refused one write, such as one whose index lock
-        // another fx holds or one that is read-only, refuses the next for the
-        // same reason. Each attempt can wait out the lock's deadline, so the
-        // pass tries once and keeps the rest of its repairs in memory
-        // (R2.3, D107).
-        var write_allowed = true;
         for (stale.items) |id| {
             const before = index.entries.getPtr(id) orelse continue;
             var summary = session_mod.readSummary(cat.env, id) catch |err| switch (err) {
@@ -670,14 +678,14 @@ pub const Catalog = struct {
             // will not take the write, such as one whose index lock another
             // fx holds or one that is read-only, records a stale index and
             // returns the right answer anyway (R2.1, D107).
-            if (!write_allowed) {
+            if (!write_allowed.*) {
                 diag.report(cat.env.diagnostics, .{ .kind = .index_stale, .session_id = id });
                 continue;
             }
             cat.put(fixed) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
-                    write_allowed = false;
+                    write_allowed.* = false;
                     diag.report(cat.env.diagnostics, .{ .kind = .index_stale, .session_id = id });
                 },
             };
@@ -712,19 +720,24 @@ pub const Catalog = struct {
         return .{ .len = st.size, .mtime_ms = std.math.cast(u64, st.mtime_ms) orelse 0 };
     }
 
-    fn healIfGone(cat: Catalog, id: []const u8) Error!bool {
+    fn healIfGone(cat: Catalog, id: []const u8, write_allowed: *bool) Error!bool {
         const s = cat.env.s;
         const present = if (s.stat(cat.env.root, id)) |st| st.kind == .directory else |err| switch (err) {
             error.NotFound => false,
             else => |io_err| return storage.ioFault(io_err),
         };
         if (present) return true;
+        if (!write_allowed.*) {
+            diag.report(cat.env.diagnostics, .{ .kind = .index_stale, .session_id = id });
+            return false;
+        }
         cat.del(id, nowMs(cat.env)) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             // Its folder is gone, so the listing leaves it out either way; a
             // store that will not take the tombstone is a stale index, not a
             // failed command (R3.1, D107).
             else => {
+                write_allowed.* = false;
                 diag.report(cat.env.diagnostics, .{ .kind = .index_stale, .session_id = id });
                 return false;
             },
@@ -938,10 +951,18 @@ fn fuzzRecord(_: void, smith: *testing.Smith) anyerror!void {
     // Every index line is framed, so the parser only ever sees a payload
     // behind a checksum: fuzz that shape too, or a mutation of the bytes never
     // reaches the parser at all (R3.2).
-    if (raw.len > 0 and raw[0] == '{') {
+    // A seed or a mutation often carries its own closing brace and newline,
+    // which the framing adds again; take them off so the payload is what a
+    // real line holds.
+    const payload = std.mem.trimEnd(u8, raw, " \t\r\n");
+    const body = if (payload.len > 0 and payload[payload.len - 1] == '}')
+        payload[0 .. payload.len - 1]
+    else
+        payload;
+    if (body.len > 0 and body[0] == '{') {
         var framed: std.ArrayList(u8) = .empty;
         defer framed.deinit(a);
-        try log_mod.appendFramed(a, &framed, raw);
+        try log_mod.appendFramed(a, &framed, body);
         try checkRecord(a, framed.items);
     }
 }
@@ -1294,8 +1315,8 @@ const catalog_model_tests = struct {
         try testing.expectEqualStrings(stale.items, after);
     }
 
-    /// Writes `ids` into the index as unstamped entries, each behind its log,
-    /// and answers the bytes it wrote.
+    /// Writes `ids` into the index as entries whose stamp names a log that no
+    /// longer exists, so each sits behind its log, and answers the bytes.
     fn writeStaleEntries(tmp: *testing.TmpDir, ids: []const []const u8, updated: u64) !std.ArrayList(u8) {
         var out: std.ArrayList(u8) = .empty;
         for (ids) |id| {
@@ -1346,6 +1367,43 @@ const catalog_model_tests = struct {
         for (ids) |id| gpa.free(id);
     }
 
+    test "a listing with several gone folders waits out the store once (D107, R2.3)" {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(base);
+        const root_path = try std.Io.Dir.path.join(gpa, &.{ base, "sessions", "v2" });
+        defer gpa.free(root_path);
+        try tmp.dir.createDirPath(io, "sessions/v2");
+        var fault = Fault.init(gpa, io, 1);
+        defer fault.deinit();
+        const m = try api.Manager.init(gpa, io, .{ .root = root_path, .lock_wait_ms = 50 });
+        defer m.deinit();
+        m.setFault(&fault);
+        var ids: [3][]u8 = undefined;
+        for (&ids) |*id| id.* = try publish(m);
+        defer for (ids) |id| gpa.free(id);
+        const index_path = "sessions/v2/index.jsonl";
+        const before = try tmp.dir.readFileAlloc(io, index_path, gpa, .limited(1 << 20));
+        defer gpa.free(before);
+        for (ids) |id| {
+            const path = try std.Io.Dir.path.join(gpa, &.{ "sessions", "v2", id });
+            defer gpa.free(path);
+            try tmp.dir.deleteTree(io, path);
+        }
+
+        // Three missing folders, and a store that refuses one write: each
+        // tombstone would wait out the lock's deadline, so the pass tries
+        // once and leaves the rest to a later listing.
+        fault.next_write = .{ .keep = 0, .then = .fail };
+        var page = try m.list(gpa, .all, null, 10);
+        defer page.deinit();
+        try testing.expectEqual(@as(usize, 0), page.items.len);
+        const after = try tmp.dir.readFileAlloc(io, index_path, gpa, .limited(1 << 20));
+        defer gpa.free(after);
+        try testing.expectEqualStrings(before, after);
+    }
+
     test "a listing reads a damaged index it cannot rewrite (D107, R3.1)" {
         var tmp = testing.tmpDir(.{ .iterate = true });
         defer tmp.cleanup();
@@ -1366,6 +1424,9 @@ const catalog_model_tests = struct {
         var damaged: std.ArrayList(u8) = .empty;
         defer damaged.deinit(gpa);
         try log_mod.appendFramed(gpa, &damaged, "{\"op\":\"put\",\"id\":\"abc\",\"role\":\"root\",\"host\":\"app\",\"workspace\":\"/w\",\"created\":1,\"updated\":2,\"turns\":1,\"opened\":[0,0,0,0,0]");
+        // One flipped byte in the checksum: the fold drops this line and the
+        // index is rewritten to be rid of it.
+        damaged.items[damaged.items.len - 3] ^= 1;
         const index_path = "sessions/v2/index.jsonl";
         const good = try tmp.dir.readFileAlloc(io, index_path, gpa, .limited(1 << 20));
         defer gpa.free(good);
@@ -1380,6 +1441,18 @@ const catalog_model_tests = struct {
         var page = try m.list(gpa, .all, null, 10);
         defer page.deinit();
         try testing.expectEqual(@as(usize, 1), page.items.len);
+        // The damaged line is still there: the rewrite did not land.
+        const after = try tmp.dir.readFileAlloc(io, index_path, gpa, .limited(1 << 20));
+        defer gpa.free(after);
+        try testing.expectEqualStrings(mixed.items, after);
+
+        // With the store willing again, the same listing drops the line.
+        var healed = try m.list(gpa, .all, null, 10);
+        defer healed.deinit();
+        try testing.expectEqual(@as(usize, 1), healed.items.len);
+        const rewritten = try tmp.dir.readFileAlloc(io, index_path, gpa, .limited(1 << 20));
+        defer gpa.free(rewritten);
+        try testing.expect(std.mem.find(u8, rewritten, "\"id\":\"abc\"") == null);
     }
 
     test "a listing drops a session whose folder is gone without its tombstone (D107, R3.1)" {

@@ -469,7 +469,7 @@ Options:
   --auto                         Automatically review unresolved permission requests
   --full-access                  Disable fx permission checks
   --yolo                         Alias for --full-access
-  --provider <name>              Override the model provider for this request (gateway, codex, grok, google, or a configured name)
+  --provider <name>              Override the model provider for this request (gateway, google, codex, grok, or a configured name)
   --model <id>                   Override the model for this request
   --effort <level>               Override the reasoning effort for this request
   --fast                         Enable Fast mode for this request when the model supports it
@@ -2174,6 +2174,27 @@ describe("cli: status", () => {
       expect((await config("unset", key)).code).toBe(0);
       expect((await config("unset", "shortcuts.F8")).code).toBe(0);
       expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ theme: "light" });
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
+  test("a hand-written refused shortcut is named at load and keeps the rest of the profile", async () => {
+    const home = mkdtempSync(join(tmpdir(), "fx-shortcut-refused-load-"));
+    try {
+      const profile = join(home, ".fx");
+      mkdirSync(profile);
+      const file = join(profile, "settings.json");
+      writeFileSync(file, JSON.stringify({ theme: "light", shortcuts: { "ctrl+u": "/permissions ask", "alt+m": "/model" } }));
+      const config = (...args: string[]) => runFx(["config", ...args], {
+        cwd: home, env: { ...NO_GATEWAY_AUTH, ...NO_SETTING_ENV, HOME: home, FX_HOME: profile },
+      });
+      const theme = await config("get", "theme");
+      expect([theme.code, theme.stdout.trim()]).toEqual([0, "light"]);
+      expect(theme.stderr).toContain("shortcuts.ctrl+u; /permissions ask is not available from shortcuts");
+      expect((await config("get", "shortcuts.alt+m")).code).toBe(1);
+      expect((await config("unset", "shortcuts.ctrl+u")).code).toBe(0);
+      expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ theme: "light", shortcuts: { "alt+m": "/model" } });
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
@@ -4329,7 +4350,7 @@ describe("cli: setup", () => {
       expect(noTerminal.code).toBe(1);
       expect(noTerminal.stderr).toBe("fx login: an interactive terminal is required to paste an API key\n");
 
-      const usage = "usage: fx login [vercel|codex|grok|google] [--api-key]\n";
+      const usage = "usage: fx login [vercel|google|codex|grok] [--api-key]\n";
       const cases: [string[], string][] = [
         [["login", "codex", "--api-key"], "fx login: --api-key works only with vercel or google\n"],
         [["login", "--bogus"], "fx login: unknown flag --bogus\n" + usage],
@@ -9139,7 +9160,7 @@ describe("cli: completion", () => {
     [["fx", "sessions", ""], "ls convert"],
     [["fx", "mcp", "add", "--g"], "--global"],
     [["fx", "usage", "--period", ""], "today 7d month"],
-    [["fx", "login", ""], "vercel codex grok google"],
+    [["fx", "login", ""], "vercel google codex grok"],
     [["fx", "completion", ""], "bash zsh fish"],
     [["fx", "-r", ""], "last"],
   ];

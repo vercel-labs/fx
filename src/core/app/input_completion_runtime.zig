@@ -14,6 +14,7 @@ const model_capabilities = @import("../config/model_capabilities.zig");
 const token_pass = @import("../gateway/token_pass.zig");
 const token_pass_team = @import("../gateway/token_pass_team.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
+const session_codec = @import("../session/session_codec.zig");
 const session_commands = @import("../session/session_commands.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
 const file_index = @import("../workspace/file_index.zig");
@@ -1138,7 +1139,7 @@ pub fn CompletionRuntime(comptime App: type) type {
             if (comptime !provider_runtime.supported(App)) return count;
             if (!app.input_runtime.picker.model_completion_anchor_current or query.len != 0) return count;
 
-            const selected_model = provider_runtime.model(app);
+            const selected_model = pickerTargetModel(app);
             if (modelCompletionIndex(out[0..count], selected_model) == null) {
                 if (catalogModelCompletion(app, selected_model)) |current| {
                     if (count < out.len) {
@@ -1164,7 +1165,7 @@ pub fn CompletionRuntime(comptime App: type) type {
             if (completions.len == 0) return 0;
             if (comptime !provider_runtime.supported(App)) return app.input_runtime.picker.model_completion_index % completions.len;
             if (app.input_runtime.picker.model_completion_anchor_current) {
-                if (modelCompletionIndex(completions, provider_runtime.model(app))) |index| return index;
+                if (modelCompletionIndex(completions, pickerTargetModel(app))) |index| return index;
             }
             return app.input_runtime.picker.model_completion_index % completions.len;
         }
@@ -1502,6 +1503,12 @@ pub fn CompletionRuntime(comptime App: type) type {
             return session_commands.Commands(App).modelChoiceTarget(app) orelse agent;
         }
 
+        /// The model a `/model` pick anchors on: the choice target's, else the screen agent's.
+        fn pickerTargetModel(app: *App) []const u8 {
+            if (session_commands.Commands(App).modelChoiceTarget(app)) |target| return provider_runtime.modelOf(app, target);
+            return provider_runtime.model(app);
+        }
+
         /// The Fast mode a pick without a speed stage keeps: the target agent's
         /// own setting, but normal speed for a Token Pass model of a team with
         /// Token Pass.
@@ -1635,7 +1642,7 @@ pub fn CompletionRuntime(comptime App: type) type {
             ultrafast_mode: bool,
         };
 
-        pub fn speedPickerLabels(app: *App, query: []const u8, out: *[3][]const u8) usize {
+        fn speedPickerLabels(app: *App, query: []const u8, out: *[3][]const u8) usize {
             const capabilities = model_capabilities.resolveForApp(
                 App,
                 app,
@@ -1908,19 +1915,27 @@ const ModelPickerTestAgent = struct {
             ultrafast_mode: bool = false,
         } = .{},
     } = .{},
+    session_persistence: struct {
+        session_preferences: ?session_codec.DurableSessionPreferences = null,
+    } = .{},
 };
 
 /// `main_agent` is the screen's agent and `hidden_agent` a subagent the picker
 /// may change through `model_choice_target`. Each keeps its own fast mode, as
-/// the app does: `fastModeOf` reads the agent's own flag.
+/// the app does: `fastModeOf` reads the agent's own flag. A subagent with
+/// `session_preferences` has its own model; the screen's is `selected_model`.
 const ModelPickerCompletionTestApp = struct {
     alloc: std.mem.Allocator,
     input_runtime: core_input_runtime.Runtime = .{},
     main_agent: ModelPickerTestAgent = .{},
     hidden_agent: ModelPickerTestAgent = .{},
+    screen_owner: ?*ModelPickerTestAgent = null,
     model_choice_target: ?*ModelPickerTestAgent = null,
+    selected_model: std.ArrayList(u8) = .empty,
 
     fn deinit(self: *ModelPickerCompletionTestApp) void {
+        if (self.hidden_agent.session_persistence.session_preferences) |*preferences| preferences.deinit(self.alloc);
+        self.selected_model.deinit(self.alloc);
         self.input_runtime.deinit(self.alloc);
     }
 
@@ -1941,6 +1956,11 @@ const ModelPickerCompletionTestApp = struct {
     /// model without levels, and its test model has levels.
     pub fn modelCompletions(_: *const ModelPickerCompletionTestApp, _: []const u8, _: *[32][]const u8) usize {
         return 0;
+    }
+
+    /// The catalog knows every model, so a model the list lacks still gets a row.
+    pub fn catalogModelCompletion(_: *const ModelPickerCompletionTestApp, model: []const u8) ?[]const u8 {
+        return model;
     }
 };
 
@@ -2037,6 +2057,61 @@ test "model picker pick without a speed stage keeps the choice target's fast mod
 
     app.model_choice_target = null;
     try std.testing.expect(rt.pickerFastMode(&app, &app.main_agent, "test/model"));
+}
+
+/// The screen's agent runs "main/model" and the choice target, a subagent,
+/// runs "hidden/model". The model list is empty, so only the anchor decides.
+fn setChoiceTargetModelsForTest(alloc: std.mem.Allocator, app: *ModelPickerCompletionTestApp) !void {
+    try app.selected_model.appendSlice(alloc, "main/model");
+    app.hidden_agent.session_persistence.session_preferences = .{
+        .model = try alloc.dupe(u8, "hidden/model"),
+        .effort = .auto,
+        .fast_mode = false,
+    };
+    app.model_choice_target = &app.hidden_agent;
+    app.input_runtime.picker.model_completion_anchor_current = true;
+}
+
+test "model picker index anchors on the choice target's model, not the screen's" {
+    const alloc = std.testing.allocator;
+    const rt = CompletionRuntime(ModelPickerCompletionTestApp);
+    var app = ModelPickerCompletionTestApp{ .alloc = alloc };
+    defer app.deinit();
+    try setChoiceTargetModelsForTest(alloc, &app);
+
+    const completions = [_][]const u8{ "main/model", "hidden/model" };
+    try std.testing.expectEqual(@as(usize, 1), rt.modelPickerIndex(&app, &completions));
+}
+
+test "model picker completions add the choice target's model when the list lacks it" {
+    const alloc = std.testing.allocator;
+    const rt = CompletionRuntime(ModelPickerCompletionTestApp);
+    var app = ModelPickerCompletionTestApp{ .alloc = alloc };
+    defer app.deinit();
+    try setChoiceTargetModelsForTest(alloc, &app);
+
+    var out: [32][]const u8 = undefined;
+    const count = rt.modelPickerCompletions(&app, "", &out);
+    try std.testing.expectEqual(@as(usize, 1), count);
+    try std.testing.expectEqualStrings("hidden/model", out[0]);
+}
+
+test "model picker step back from speed starts on the choice target's ultrafast speed" {
+    const alloc = std.testing.allocator;
+    const rt = CompletionRuntime(ModelPickerCompletionTestApp);
+    var app = ModelPickerCompletionTestApp{ .alloc = alloc };
+    defer app.deinit();
+    app.model_choice_target = &app.hidden_agent;
+    app.hidden_agent.worker.agent_turn_settings.ultrafast_mode = true;
+    try openModelPickerSpeedStageForTest(rt, alloc, &app);
+    try std.testing.expect(try rt.stepBackModelPicker(&app, &app.main_agent));
+    try std.testing.expectEqual(@as(usize, 2), app.input_runtime.picker.model_picker_fast_index);
+
+    app.main_agent.worker.agent_turn_settings.ultrafast_mode = true;
+    app.hidden_agent.worker.agent_turn_settings.ultrafast_mode = false;
+    try openModelPickerSpeedStageForTest(rt, alloc, &app);
+    try std.testing.expect(try rt.stepBackModelPicker(&app, &app.main_agent));
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.model_picker_fast_index);
 }
 
 test "inline slash completion uses the shared visible suffix and acceptance path" {

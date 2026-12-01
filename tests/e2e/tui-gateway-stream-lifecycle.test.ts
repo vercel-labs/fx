@@ -9067,7 +9067,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         `exec ${shellQuote(FX_BIN)}`,
       ].join("; ");
       session = await TmuxSession.create({
-        cmd: `/bin/sh -c '${launchScript}'`,
+        cmd: `/bin/sh -c ${shellQuote(launchScript)}`,
         cwd: workspace,
         width: 210,
         height: 60,

@@ -837,19 +837,47 @@ const StepCancel = struct {
 
     /// Ends the step once its request stopped and its calls settled.
     /// `partial_assistant` is the text the request wrote. Steering that set
-    /// the flag joins the turn after that text, which a newline ends on
-    /// screen, and the step it starts is the person's new request, so the
-    /// planned resend is dropped. With no steering, the turn is saved as
-    /// interrupted with that text, as a cancel of what `origin` names.
+    /// the flag joins the turn after that text, and the caller starts the
+    /// next step with it. With no steering, the turn is saved as interrupted
+    /// with that text, as a cancel of what `origin` names.
     fn end(self: *const StepCancel, partial_assistant: []const u8, origin: types.CancellationOrigin) !CancelledStepEnd {
         runtime_telemetry.traceCancelObserved(self.step_ctx, false);
-        if (try append_immediate_steering_after_cancel(self.deps, self.arena, self.within_turn_suffix, self.turn_id, partial_assistant)) {
-            self.resend.drop();
-            if (partial_assistant.len > 0) {
-                try self.deps.push_text(self.deps.ctx, .{ .assistant_rendered = "\n" });
-            }
-            return .steered;
+        if (try self.joinSteering(partial_assistant)) return .steered;
+        try self.interrupt(partial_assistant, origin);
+        return .interrupted;
+    }
+
+    /// Joins steering that set the flag into this step during its
+    /// compaction, so the request goes on with it, the step's overflow
+    /// retry and scheduled compaction kept: the request built next decides
+    /// on compaction again. The calls a cut-off attempt started end as
+    /// cancelled, and the text it wrote joins the turn before the steering,
+    /// so the stream holds it no longer. Returns false, with nothing
+    /// changed but those calls, when no steering waits.
+    fn steerInStep(self: *const StepCancel, stream_ctx: *runtime_assistant_stream.StreamChunkContext) !bool {
+        runtime_telemetry.traceCancelObserved(self.step_ctx, false);
+        try stream_ctx.provisional_statuses.finishTrackedCancelled(self.deps, stream_ctx.alloc, self.arena, self.turn_id);
+        try runtime_assistant_stream.flushAssistantStream(stream_ctx);
+        if (!try self.joinSteering(stream_ctx.interruption_source_or(""))) return false;
+        stream_ctx.forgetInterruptedSource();
+        return true;
+    }
+
+    /// Steering that set the flag joins the turn after `partial_assistant`,
+    /// which a newline ends on screen. It is the person's new request, so
+    /// the resend the step planned is dropped. Returns false when none waits.
+    fn joinSteering(self: *const StepCancel, partial_assistant: []const u8) !bool {
+        if (!try append_immediate_steering_after_cancel(self.deps, self.arena, self.within_turn_suffix, self.turn_id, partial_assistant)) return false;
+        self.resend.drop();
+        if (partial_assistant.len > 0) {
+            try self.deps.push_text(self.deps.ctx, .{ .assistant_rendered = "\n" });
         }
+        return true;
+    }
+
+    /// Saves the turn as interrupted with `partial_assistant`, as a cancel
+    /// of what `origin` names.
+    fn interrupt(self: *const StepCancel, partial_assistant: []const u8, origin: types.CancellationOrigin) !void {
         try persistCancelledTurn(
             self.deps,
             self.finalization,
@@ -864,7 +892,6 @@ const StepCancel = struct {
             &self.stop_state.terminal_materializing,
         );
         self.finish_trace.finish("interrupted");
-        return .interrupted;
     }
 };
 
@@ -10313,6 +10340,7 @@ fn processQueuedPromptLoop(
                         return error.ContextCapacityExceeded;
                     };
                 } else {
+                    const compaction_was_requested = agent.compaction_requested;
                     agent.compaction_requested = false;
                     // The pending user is source too, even before the first tool.
                     const active_prefix: types.AssistantHistoryTurn = .{
@@ -10365,7 +10393,7 @@ fn processQueuedPromptLoop(
                     defer summary_model.deinit();
                     var compaction_failure: ?compaction_activity.ErrorProvenance = null;
                     const pre_compact = user_hooks.preCompact(arena, "auto");
-                    // A cancel stops the PreCompact hooks early, so their answer is not a check: the compaction takes the cancelled path below, with no block notice and no summary, as manual /compact does. Steering sets the same flag, and joins the turn there.
+                    // A cancel stops the PreCompact hooks early, so their answer is not a check: the compaction takes the cancelled path below, with no block notice and no summary, as manual /compact does. Steering sets the same flag, and joins the step there.
                     const cancelled_in_hooks = config.cancel_flag.load(.seq_cst);
                     if (!cancelled_in_hooks) if (pre_compact.blocked_notice) |notice| {
                         deps.pushHookNotice(.warning, notice) catch |err| {
@@ -10431,10 +10459,17 @@ fn processQueuedPromptLoop(
                     );
                     const compacted = compaction_result catch |err| {
                         if (compaction_activity.failure(err, .summary, config.cancel_flag.load(.seq_cst)).outcome == .cancelled) {
-                            switch (try step_cancel.end(try step_cancel.stopRequest(&request_recovery, &stream_ctx), .compaction)) {
-                                .steered => continue :agent_steps_loop,
-                                .interrupted => return,
+                            // Steering joins this request in the same step, so
+                            // the next pass compacts again and runs the hooks
+                            // again. A person's cancel, and an image or `$skill`
+                            // steer that the boundary reports as `.interrupt`,
+                            // ends the turn as a cancelled compaction.
+                            if (try step_cancel.steerInStep(&stream_ctx)) {
+                                if (compaction_was_requested) agent.compaction_requested = true;
+                                continue;
                             }
+                            try step_cancel.interrupt(try step_cancel.stopRequest(&request_recovery, &stream_ctx), .compaction);
+                            return;
                         }
                         if (deps.compaction_failure) |out| out.* = compaction_failure;
                         return err;

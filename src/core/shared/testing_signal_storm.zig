@@ -13,6 +13,13 @@ pub const Storm = struct {
     old_action: std.posix.Sigaction = undefined,
     stop_flag: std.atomic.Value(bool) = .init(false),
     thread: std.Thread = undefined,
+    /// How long to wait between signals. A wait whose slice is longer than
+    /// this cannot finish a slice between two signals, so a storm faster than
+    /// the slice shows a wait that restarts it.
+    interval: u32 = interval_ms,
+    /// How many signals to send. A wait that restarts its slice on each one is
+    /// held until they stop, so a storm must outlast the wait's deadline.
+    signals: u32 = max_signals,
 
     /// Installs a no-op SIGUSR1 handler without SA_RESTART and starts
     /// signalling the calling thread every `interval_ms`, at most
@@ -39,8 +46,8 @@ pub const Storm = struct {
     }
 
     fn run(storm: *Storm, target: std.c.pthread_t) void {
-        for (0..max_signals) |_| {
-            io_mod.sleep(interval_ms * std.time.ns_per_ms);
+        for (0..storm.signals) |_| {
+            io_mod.sleep(storm.interval * std.time.ns_per_ms);
             if (storm.stop_flag.load(.seq_cst)) return;
             _ = std.c.pthread_kill(target, std.posix.SIG.USR1);
         }

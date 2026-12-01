@@ -1854,10 +1854,12 @@ const App = struct {
 
     /// As the picker's open installs its session: whether this is the
     /// startup picker, which resumes a whole host, where an in-app
-    /// `/resume` brings back only the session chosen. Asked once.
+    /// `/resume` brings back only the session chosen. Asked once. A
+    /// conversation that saves no session also has none, so only one
+    /// before any conversation began is the startup picker's.
     pub fn takeStartupPickerGroupRestore(self: *App, agent: *agents.Agent) bool {
         const startup_pick = self.instances.restore_on_pick and agent == &self.main_agent and
-            SessionAppRuntime.activeSessionId(agent) == null;
+            SessionAppRuntime.activeSessionId(agent) == null and agent.session_persistence.conversation == 0;
         if (agent == &self.main_agent) self.instances.restore_on_pick = false;
         return startup_pick;
     }
@@ -13178,7 +13180,7 @@ const HelpShortcutDraft = enum { typed, browsed };
 /// set aside by history browsing behind an empty composer.
 fn seedHelpShortcutDraft(app: *App, parsed: *const std.json.Parsed(std.json.Value), draft: HelpShortcutDraft) !void {
     const shortcut_rules = @import("core/shortcuts/shortcuts.zig");
-    app.personal_shortcuts.map = try shortcut_rules.parseJsonObject(parsed.value);
+    app.personal_shortcuts.map = try shortcut_rules.parseJsonObject(parsed.value, builtin_commands.shortcutMayBind);
     try app.input_runtime.composer_history.installTextEntries(app.alloc, &.{"history entry"});
     try app.input_runtime.textReplacementState().replace(app.alloc, "keep my draft");
     if (draft == .browsed) {

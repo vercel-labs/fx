@@ -1418,17 +1418,24 @@ test "a cancel during PreCompact hooks keeps the reply text an attempt wrote bef
     const steering = [_][]const u8{"STEER_DURING_HOOKS"};
     // The first attempt writes part of its reply and loses its connection,
     // and the resend overflows, so a compaction starts and runs its hook.
+    // Steering joins in the same step, whose next pass runs the hook again,
+    // compacts, and sends the steered request.
     const completions = [_]FakeCompletion{
         .{ .chunks = &partial, .stream_error_after_chunks = error.ReadFailed },
         .{ .status = .bad_request, .err_body = overflow_error_body },
+        .{ .content = "Retain the completed prior turn and continue from it." },
         .{ .chunks = &.{"STEERED_DONE"}, .content = "STEERED_DONE" },
     };
     for ([_]bool{ false, true }) |steered| {
         var user_fixture = try UserStopFixture.init(alloc);
         defer user_fixture.deinit(alloc);
         // The hook waits until the cancel stops it; it runs at once if the
-        // turn compacts again.
-        const hooks_json = try startEventHooksJson(alloc, "PreCompact", "[ -e started ] && exit 0; touch started; sleep 20");
+        // turn compacts again. Its marker's path comes from the environment,
+        // so the command names no file that changes after it was trusted.
+        const marker = try std.Io.Dir.path.join(alloc, &.{ user_fixture.workspace, "started" });
+        defer alloc.free(marker);
+        try user_fixture.env.put("FX_TEST_HOOK_MARKER", marker);
+        const hooks_json = try startEventHooksJson(alloc, "PreCompact", "[ -e \"$FX_TEST_HOOK_MARKER\" ] && exit 0; touch \"$FX_TEST_HOOK_MARKER\"; sleep 20");
         defer alloc.free(hooks_json);
         var runtime = try user_fixture.startRuntime(alloc, hooks_json);
         defer runtime.deinit();
@@ -1453,8 +1460,8 @@ test "a cancel during PreCompact hooks keeps the reply text an attempt wrote bef
 
         if (steered) {
             // The steering joins the turn after the cut attempt's text.
-            try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
-            try expectBodyContainsInOrder(&gateway, 2, &.{ "PARTIAL_BEFORE_HOOKS", "STEER_DURING_HOOKS" });
+            try std.testing.expectEqual(@as(usize, 4), gateway.request_bodies.items.len);
+            try expectBodyContainsInOrder(&gateway, 3, &.{ "PARTIAL_BEFORE_HOOKS", "STEER_DURING_HOOKS" });
             try test_support.expectNewlineBeforeText(&deps, "STEERED_DONE");
             try std.testing.expectEqualStrings("STEERED_DONE", deps.finish_assistant_text.?);
         } else {
