@@ -2052,16 +2052,6 @@ pub fn Runtime(comptime App: type) type {
         /// Ctrl+C, and Ctrl+D on an empty filter, close the MCP menu from any
         /// screen instead of arming or starting the exit; its filter lives in
         /// the composer, so that goes too, as when Esc closes the list.
-        fn exitMcpHostMenuIfActive(app: *App) bool {
-            if (comptime !@hasField(App, "mcp") or !@hasDecl(@TypeOf(app.mcp), "closeHostMenu")) return false;
-            if (!mcpHostMenuActive(app)) return false;
-            app.mcp.closeHostMenu();
-            app.input_runtime.inputResetState().clearCurrent(app.alloc);
-            paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
-            app.shell.render_requests.request(.footer);
-            return true;
-        }
-
         /// Like the model picker, the open `/effort` menu borrows the
         /// composer; Ctrl+C and Ctrl+D back out of it and give the draft
         /// back instead of clearing that draft's images or exiting.
@@ -2075,22 +2065,14 @@ pub fn Runtime(comptime App: type) type {
         /// box is the composer and clear that query, as Esc does, instead of
         /// arming or starting the exit. `/usage` keeps its own handling.
         fn exitComposerMenuIfActive(app: *App, agent: *AppAgent, reason: []const u8) bool {
-            const query_bytes = app.input_runtime.edit_state.input.items.len;
-            const menu: []const u8 = if (exitMcpHostMenuIfActive(app))
-                "mcp"
-            else if (cancelHelpMenu(app))
-                "help"
-            else if (cancelSettingsMenu(app))
-                "settings"
-            else if (cancelModelMenu(app))
-                "model"
-            else if (commandSkillsMenuActive(app) and cancelSkillsMenu(app))
-                "skills"
-            else if (!sessionPickerOpening(agent) and cancelSessionMenu(app, agent))
-                "sessions"
-            else
-                return false;
-            debug_trace.logf("input", "menu closed and its query cleared reason={s} menu={s} query_bytes={d}", .{ reason, menu, query_bytes });
+            // Each close traces once, with this key's reason.
+            if (!app.input_runtime.closeHelpMenu(app.alloc, reason)) {
+                // A row that opens keeps its picker; Ctrl+C or Ctrl+D then
+                // goes on to the exit rules.
+                if (sessionPickerOpening(agent)) return false;
+                if (!app_commands.Handlers(App).closeQueryMenus(app, agent, reason)) return false;
+                restoreModelPickerDraft(app);
+            }
             app.shell.render_requests.request(.footer);
             return true;
         }
@@ -21029,7 +21011,10 @@ test "FXC-2205: app.mcp-only probes work without mcpHostMenuKey" {
     try std.testing.expectEqual(@as(usize, 1), app.mcp.filter_calls);
     try std.testing.expectEqualStrings("gh", app.mcp.last_filter[0..app.mcp.last_filter_len]);
 
-    try std.testing.expect(Runtime(McpOnlyFakeApp).exitMcpHostMenuIfActive(&app));
+    // This app has no agents, so its agent type is empty.
+    const exit_fn = Runtime(McpOnlyFakeApp).exitComposerMenuIfActive;
+    var no_agent: @typeInfo(@typeInfo(@TypeOf(exit_fn)).@"fn".params[1].type.?).pointer.child = .{};
+    try std.testing.expect(exit_fn(&app, &no_agent, "ctrl_c"));
     try std.testing.expectEqual(@as(usize, 1), app.mcp.close_calls);
     try std.testing.expect(!app.mcp.active);
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.input.items.len);

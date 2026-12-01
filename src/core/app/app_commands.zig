@@ -26,7 +26,7 @@ const config_runtime = @import("../config/config_runtime.zig");
 const runner = @import("../runner/runner.zig");
 const host_target = @import("../hosts/target.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
-const editor_state = @import("../input/editor_state.zig");
+const core_input_runtime = @import("../input/runtime.zig");
 const settings_catalog = @import("../config/settings_catalog.zig");
 const setting_change = @import("../config/setting_change.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -640,8 +640,7 @@ pub fn Handlers(comptime App: type) type {
 
         fn commandShowHelp(ctx: *anyopaque) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
-            if (comptime @hasField(App, "skills")) app.skills.closeMenu();
-            if (comptime @hasField(App, "model_cache")) app.model_cache.closeMenu();
+            closeFooterMenus(app);
             // A shortcut bound to `/help` runs it over the draft; the menu
             // sets that draft aside and gives it back when it closes.
             if (comptime @hasDecl(@TypeOf(app.input_runtime), "openHelpMenu")) {
@@ -1326,8 +1325,7 @@ pub fn Handlers(comptime App: type) type {
                 },
                 .show => |name| switch (skill_runtime.resolveSkill(app.skills.items, name, null)) {
                     .ambiguous_name => {
-                        closeModelMenuIfPresent(app);
-                        closeHelpMenuIfPresent(app);
+                        closeFooterMenus(app);
                         try app.input_runtime.textReplacementState().replace(app.alloc, name);
                         app.skills.openMenuWithQuery(.command, null, name);
                         app.shell.render_requests.request(.footer);
@@ -1395,14 +1393,12 @@ pub fn Handlers(comptime App: type) type {
         fn applySkillsCommandResult(app: *App, result: *const skill_commands.CommandResult) !void {
             switch (result.*) {
                 .open_menu => {
-                    closeModelMenuIfPresent(app);
-                    closeHelpMenuIfPresent(app);
+                    closeFooterMenus(app);
                     app.skills.openMenu();
                     app.shell.render_requests.request(.footer);
                 },
                 .focus_menu => |name| {
-                    closeModelMenuIfPresent(app);
-                    closeHelpMenuIfPresent(app);
+                    closeFooterMenus(app);
                     if (app.skills.openMenuFocusedByName(name)) {
                         app.shell.render_requests.request(.footer);
                     }
@@ -1453,10 +1449,6 @@ pub fn Handlers(comptime App: type) type {
             );
         }
 
-        fn closeModelMenuIfPresent(app: *App) void {
-            if (comptime @hasField(App, "model_cache")) app.model_cache.closeMenu();
-        }
-
         noinline fn closeHelpMenuIfPresent(app: *App) void {
             if (comptime @hasField(App, "input_runtime")) {
                 if (comptime @hasDecl(@TypeOf(app.input_runtime), "closeHelpMenu")) {
@@ -1479,14 +1471,6 @@ pub fn Handlers(comptime App: type) type {
             closeInlineCommandMenusIfPresent(app);
         }
 
-        /// Closes the menu that searches with the composer, if one is open,
-        /// and clears its query once (`clearClosedMenuQuery`), so the surface
-        /// that replaces it never keeps the query as the draft: `/settings`,
-        /// `/model` and the Ctrl+P catalog, `/mcp`, a typed `/skills`, and
-        /// `agent`'s session picker, whose row's open is dropped too
-        /// (`tests/tla/session_picker/SessionOpen.tla` SwitchAway). A `$`
-        /// skill list is not one: its query is part of the draft. Every path
-        /// that replaces such a menu closes it here. True when one closed.
         /// Gives back the draft that a Ctrl+P model picker flow set aside,
         /// because another surface takes the composer. What the composer
         /// still holds is the flow's query, or its effort or fast stage once
@@ -1503,6 +1487,14 @@ pub fn Handlers(comptime App: type) type {
             return app.input_runtime.restoreShortcutModelPickerDraft(app.alloc);
         }
 
+        /// Closes the menu that searches with the composer, if one is open,
+        /// and clears its query once (`clearClosedMenuQuery`), so the surface
+        /// that replaces it never keeps the query as the draft: `/settings`,
+        /// `/model` and the Ctrl+P catalog, `/mcp`, a typed `/skills`, and
+        /// `agent`'s session picker, whose row's open is dropped too
+        /// (`tests/tla/session_picker/SessionOpen.tla` SwitchAway). A `$`
+        /// skill list is not one: its query is part of the draft. Every path
+        /// that replaces such a menu closes it here. True when one closed.
         /// `agent` is the agent whose session picker counts, of any runtime's
         /// agent type; an app without session pickers passes `{}`.
         pub fn closeQueryMenus(app: *App, agent: anytype, reason: []const u8) bool {
@@ -1549,7 +1541,7 @@ pub fn Handlers(comptime App: type) type {
         /// is never kept as the draft. Only for menus that a typed command
         /// opens over an empty composer and that set no draft aside: no
         /// shortcut opens them over a draft (`command_router.chordCommandRoute`).
-        pub fn clearClosedMenuQuery(app: *App, reason: []const u8, menu: []const u8) void {
+        fn clearClosedMenuQuery(app: *App, reason: []const u8, menu: []const u8) void {
             debug_trace.logf("input", "menu closed and its query cleared reason={s} menu={s} query_bytes={d}", .{ reason, menu, app.input_runtime.edit_state.input.items.len });
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
             pasted_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
@@ -2752,30 +2744,9 @@ const ClipboardCommandFakeApp = struct {
 };
 
 const SkillsInstallReplayApp = struct {
-    const FakeInputRuntime = struct {
-        const TextReplacementState = struct {
-            edit: *editor_state.State,
-
-            fn replace(self: TextReplacementState, alloc: std.mem.Allocator, text: []const u8) !void {
-                try self.edit.setText(alloc, text);
-            }
-        };
-
-        edit_state: editor_state.State = .{},
-        help_menu: command_specs.HelpMenu = .{},
-
-        fn deinit(self: *FakeInputRuntime, alloc: std.mem.Allocator) void {
-            self.edit_state.deinit(alloc);
-        }
-
-        fn textReplacementState(self: *FakeInputRuntime) TextReplacementState {
-            return .{ .edit = &self.edit_state };
-        }
-    };
-
     main_agent: struct {} = .{},
     alloc: std.mem.Allocator,
-    input_runtime: FakeInputRuntime = .{},
+    input_runtime: core_input_runtime.Runtime = .{},
     skills: skill_runtime.Runtime = .{},
     shell: transcript_runtime.TranscriptRuntime = .{},
     write_count: usize = 0,
