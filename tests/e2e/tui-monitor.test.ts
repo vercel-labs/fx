@@ -62,6 +62,24 @@ function toolboxMenu(profile: Profile): string {
   return "";
 }
 
+/// The result the model got for tool call `id`, as JSON text, from the last
+/// request that carried it.
+function toolResult(profile: Profile, id: string): string {
+  for (const body of profile.gateway.requests.map((request) => request.body).reverse()) {
+    let prompt: Array<{ role?: string; content?: unknown }> = [];
+    try {
+      prompt = JSON.parse(body).prompt ?? [];
+    } catch {}
+    for (const message of prompt) {
+      if (message.role !== "tool" || !Array.isArray(message.content)) continue;
+      for (const part of message.content as Array<Record<string, unknown>>) {
+        if (part.toolCallId === id) return JSON.stringify(part.output ?? part.result ?? part);
+      }
+    }
+  }
+  return "";
+}
+
 /// The monitor trace lines fx wrote that say `what`, such as `event=event`.
 function monitorTrace(profile: Profile, what: string): string[] {
   if (!existsSync(profile.wiring)) return [];
@@ -310,7 +328,13 @@ for (const [name, settings, listed] of [
     let passed = false;
     try {
       profile.settings(settings);
-      profile.answer("Say hello.", "HELLO_TOOLBOX");
+      // The model opens and runs the monitor tool through toolbox, as a
+      // model that guessed its name would.
+      profile.script("Say hello.", [
+        () => fakeGatewayToolCall("open_monitor", "toolbox", { open: "monitor" }),
+        () => fakeGatewayToolCall("run_monitor", "toolbox", { run: "monitor", arguments: { action: "list" } }),
+        () => fakeGatewayFinalText("HELLO_TOOLBOX"),
+      ]);
       // Deny rules apply in auto mode; full access, the profile's default,
       // ignores them by design.
       const shell = await profile.launch({ env: { ...TRACED, FX_PERMISSION_MODE: "auto" } });
@@ -323,12 +347,38 @@ for (const [name, settings, listed] of [
       expect(menu).toContain("- install_skill:");
       expect(menu.includes("- monitor:")).toBe(listed);
       expect(offeredTools(profile)).not.toContain("monitor");
+      // Open gives its definition and run lists the monitors only where the
+      // tool is offered.
+      expect(toolResult(profile, "open_monitor").includes("Watch something that takes time")).toBe(listed);
+      // A run is judged by the bash and terminal keys; a rule keyed shell
+      // does not reach it yet (FXC-2496), so that case checks no run.
+      if (!("permission" in settings)) expect(toolResult(profile, "run_monitor").includes("No monitors")).toBe(listed);
       passed = true;
     } finally {
       await profile.close(!passed);
     }
   }, TIMEOUT);
 }
+
+test.skipIf(!tmuxAvailable())("a monitor start through toolbox is refused by a bash deny rule, as a shell run is", async () => {
+  const profile = new Profile("toolbox-bash-deny", FX_BIN);
+  let passed = false;
+  try {
+    profile.settings({ ...ON, tool_placement: { monitor: "toolbox" }, permission: { bash: "deny" } });
+    profile.script("Start it.", [
+      () => fakeGatewayToolCall("run_start", "toolbox", { run: "monitor", arguments: { action: "start", command: POLLER, label: "poller" } }),
+      () => fakeGatewayFinalText("START_TRIED"),
+    ]);
+    const shell = await profile.launch({ env: { ...TRACED, FX_PERMISSION_MODE: "auto" } });
+    await shell.session.sendText("Start it.");
+    await shell.session.waitForText("START_TRIED", 30_000);
+    expect(existsSync(join(profile.workspace, "pid.txt"))).toBe(false);
+    expect(monitorTrace(profile, "event=start")).toHaveLength(0);
+    passed = true;
+  } finally {
+    await profile.close(!passed);
+  }
+}, TIMEOUT);
 
 scenario("a monitor start asks like a shell run, and a refused start runs nothing", async (profile) => {
   profile.script("Watch the job.", [
