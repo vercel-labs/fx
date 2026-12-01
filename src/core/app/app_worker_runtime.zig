@@ -1650,7 +1650,7 @@ pub fn Runtime(comptime App: type) type {
             // hidden agent's prompt goes back to the draft that agent keeps
             // until it is on screen again.
             if (offScreen(app, agent)) return restoreHiddenFailedPrompt(app, agent, prompt);
-            if (giveBackBorrowedComposer(app)) app.shell.render_requests.request(.footer);
+            if (giveBackBorrowedComposer(app, "failed_prompt_restored")) app.shell.render_requests.request(.footer);
             if (app.input_runtime.composerHoldsInput()) {
                 debug_trace.logf("worker", "event=restore_failed_prompt_skipped reason=composer_occupied prompt_bytes={d}", .{prompt.len});
                 return;
@@ -1678,17 +1678,18 @@ pub fn Runtime(comptime App: type) type {
 
         /// Closes every menu that holds the composer as its query, as Esc
         /// would, and gives back the draft that `/effort`, help, or the model
-        /// picker set aside, so a failed prompt meets the person's real draft
-        /// and never lands in a menu's query. True when one closed.
-        pub fn giveBackBorrowedComposer(app: *App) bool {
+        /// picker set aside, so a failed or restored prompt meets the person's
+        /// real draft and never lands in a menu's query. `reason` names the
+        /// prompt in the trace. True when one closed.
+        pub fn giveBackBorrowedComposer(app: *App, reason: []const u8) bool {
             if (comptime !@hasDecl(@TypeOf(app.input_runtime), "cancelEffortMenu")) return false;
-            var closed = app.input_runtime.cancelEffortMenu(app.alloc, "failed_prompt_restored");
+            var closed = app.input_runtime.cancelEffortMenu(app.alloc, reason);
             if (comptime @hasField(@TypeOf(app.input_runtime), "usage_menu")) {
                 if (app.input_runtime.usage_menu.active) closed = true;
-                app_commands.Handlers(App).closeUsageMenu(app, "failed_prompt_restored");
+                app_commands.Handlers(App).closeUsageMenu(app, reason);
             }
             // Help clears its own query and gives back the draft it set aside.
-            if (app.input_runtime.closeHelpMenu(app.alloc, "failed_prompt_restored", true)) closed = true;
+            if (app.input_runtime.closeHelpMenu(app.alloc, reason)) closed = true;
             var query_menu: ?[]const u8 = null;
             if (app.input_runtime.settings_menu.active) {
                 app.input_runtime.settings_menu.close();
@@ -1723,7 +1724,7 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
             if (query_menu) |menu| {
-                debug_trace.logf("input", "menu closed and its query cleared reason=failed_prompt_restored menu={s} query_bytes={d}", .{ menu, app.input_runtime.edit_state.input.items.len });
+                debug_trace.logf("input", "menu closed and its query cleared reason={s} menu={s} query_bytes={d}", .{ reason, menu, app.input_runtime.edit_state.input.items.len });
                 app.input_runtime.inputResetState().clearCurrent(app.alloc);
                 pasted_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
                 closed = true;
@@ -1733,7 +1734,7 @@ pub fn Runtime(comptime App: type) type {
                 if (app_agents_runtime.Runtime(App).closeMenu(app)) closed = true;
             }
             if (app.input_runtime.card_model_picker_draft != null) {
-                debug_trace.logf("input", "card model picker closed and its query cleared reason=failed_prompt_restored query_bytes={d}", .{app.input_runtime.edit_state.input.items.len});
+                debug_trace.logf("input", "card model picker closed and its query cleared reason={s} query_bytes={d}", .{ reason, app.input_runtime.edit_state.input.items.len });
                 if (comptime @hasField(App, "model_choice_target")) app.model_choice_target = null;
                 app.input_runtime.inputResetState().clearCurrent(app.alloc);
                 pasted_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
@@ -1741,7 +1742,7 @@ pub fn Runtime(comptime App: type) type {
                 closed = true;
             }
             if (app.input_runtime.model_picker_draft != null) {
-                debug_trace.logf("input", "model picker closed and its query cleared reason=failed_prompt_restored query_bytes={d}", .{app.input_runtime.edit_state.input.items.len});
+                debug_trace.logf("input", "model picker closed and its query cleared reason={s} query_bytes={d}", .{ reason, app.input_runtime.edit_state.input.items.len });
             }
             if (app.input_runtime.restoreShortcutModelPickerDraft(app.alloc)) closed = true;
             return closed;

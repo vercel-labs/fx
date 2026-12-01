@@ -1481,7 +1481,7 @@ pub fn Handlers(comptime App: type) type {
         noinline fn closeHelpMenuIfPresent(app: *App) void {
             if (comptime @hasField(App, "input_runtime")) {
                 if (comptime @hasDecl(@TypeOf(app.input_runtime), "closeHelpMenu")) {
-                    _ = app.input_runtime.closeHelpMenu(app.alloc, "menu_replaced", false);
+                    _ = app.input_runtime.closeHelpMenu(app.alloc, "menu_replaced");
                 } else if (comptime @hasField(@TypeOf(app.input_runtime), "help_menu")) {
                     app.input_runtime.help_menu.close();
                 }

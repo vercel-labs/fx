@@ -37,8 +37,9 @@ const supported = switch (builtin.target.os.tag) {
     else => false,
 };
 
-/// How long one poll(2) waits before the connect checks for cancelation.
-const cancel_check_ms = 20;
+/// How long one poll(2) waits before the connect, or `net_proxy`'s wait for
+/// a CONNECT reply, checks for cancelation.
+pub const cancel_check_ms = 20;
 
 // Installed before threads start, like the Darwin process adapter.
 var wrapped_vtable: std.Io.VTable = undefined;
