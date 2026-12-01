@@ -753,8 +753,8 @@ pub const FakeAgentRuntimeDeps = struct {
     /// prompt image before the request, which opens an image turn on disk.
     enable_prompt_image_save: bool = false,
     prompt_image_saves: usize = 0,
-    /// Returned by `save_prompt_images` after it counts the save, as a write
-    /// that does not land; null saves.
+    /// Returned by `save_prompt_images` after it counts the save, as a host
+    /// whose save fails returns it; null saves.
     prompt_image_save_error: ?anyerror = null,
     /// How many times the turn was marked as yielded (`mark_turn_yielded`).
     turn_yielded_marks: usize = 0,

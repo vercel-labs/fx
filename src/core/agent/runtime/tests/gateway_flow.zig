@@ -10726,11 +10726,12 @@ test "processQueuedPrompt saves the turn as failed when an image the model canno
 test "processQueuedPrompt saves no failed turn when the image save fails before any request" {
     var hooks = FakeAgentRuntimeDeps.init(std.testing.allocator);
     defer hooks.deinit();
-    // A read of the source image fails, so the save's error returns before the
-    // turn's loop starts: no request goes out and no failed turn is saved.
+    // The app host passes up only OutOfMemory from its image save; the save's
+    // error returns before the turn's loop starts, so no request goes out and
+    // no failed turn is saved.
     hooks.enable_session_log = true;
     hooks.enable_prompt_image_save = true;
-    hooks.prompt_image_save_error = error.AccessDenied;
+    hooks.prompt_image_save_error = error.OutOfMemory;
     var gateway = FakeGateway.init(hooks.alloc, &.{.{ .content = "MUST_NOT_RUN" }});
     defer gateway.deinit();
     var fixture = PromptFixture{};
@@ -10738,7 +10739,7 @@ test "processQueuedPrompt saves no failed turn when the image save fails before 
     var job = fixture.job();
     job.images = &images;
 
-    try std.testing.expectError(error.AccessDenied, runFakePrompt(&gateway, &hooks, fixture.config(), job));
+    try std.testing.expectError(error.OutOfMemory, runFakePrompt(&gateway, &hooks, fixture.config(), job));
     try std.testing.expectEqual(@as(usize, 1), hooks.prompt_image_saves);
     try std.testing.expectEqual(@as(usize, 0), gateway.request_models.items.len);
     try std.testing.expectEqual(@as(usize, 0), hooks.history_turns.items.len);
@@ -10747,8 +10748,9 @@ test "processQueuedPrompt saves no failed turn when the image save fails before 
 test "processQueuedPrompt saves no failed turn for an image turn on a host without a session log" {
     var hooks = FakeAgentRuntimeDeps.init(std.testing.allocator);
     defer hooks.deinit();
-    // An ACP or libfx host keeps no session log, so the save does not open a
-    // turn on disk, and the turn that ends before any request saves nothing.
+    // An ACP or libfx host keeps no session log turns, so the orchestrator saves
+    // no failed turn when the turn ends before any request. A host that opened
+    // a turn for the image ends it itself, as native fx acp does.
     hooks.enable_session_log = false;
     hooks.enable_prompt_image_save = true;
     hooks.default_model_capabilities.image_input_support = .unknown;
