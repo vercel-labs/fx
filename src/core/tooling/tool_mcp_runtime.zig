@@ -63,7 +63,9 @@ pub const Binding = types.McpToolBinding;
 
 /// Who reads a call's result.
 pub const ResultView = enum {
-    /// A command, through `fx mcp call`: every content item the server sent.
+    /// A command, through `fx mcp call`: not an envelope but the data itself,
+    /// from every content item the server sent (`src/core/mcp/tool_result.zig`
+    /// `commandData`).
     as_sent,
     /// The model: a text item that only repeats `structuredContent` goes when the
     /// structured copy reaches the model whole (`src/core/mcp/tool_result.zig`).

@@ -36,20 +36,7 @@ pub fn extract(alloc: Allocator, options: ExtractOptions) !tool_mcp_runtime.Call
         .{},
     ) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        const raw = if (err == error.NestingTooDeep)
-            try alloc.print("MCP protocol failure: the server's reply is nested deeper than fx accepts ({d} levels)", .{server_json_depth.max_server_json_depth})
-        else
-            try alloc.print("MCP protocol failure: {s}", .{@errorName(err)});
-        defer alloc.free(raw);
-        return .{
-            .model_output = try tool_result_limits.prepareModelOutput(
-                alloc,
-                options.tool_name,
-                raw,
-                options.max_tool_result_bytes,
-            ),
-            .status = .protocol_failure,
-        };
+        return protocolFailure(alloc, options.tool_name, err, options.max_tool_result_bytes);
     };
     defer outcome.deinit(alloc);
     return switch (outcome) {
@@ -88,6 +75,139 @@ pub fn extract(alloc: Allocator, options: ExtractOptions) !tool_mcp_runtime.Call
             .status = .protocol_failure,
         },
     };
+}
+
+/// Why fx refused a server's answer, as the model and a command read it.
+/// The caller owns `model_output`.
+fn protocolFailure(alloc: Allocator, tool_name: []const u8, err: anyerror, max_tool_result_bytes: usize) !tool_mcp_runtime.CallResult {
+    const raw = if (err == error.NestingTooDeep)
+        try alloc.print("MCP protocol failure: the server's reply is nested deeper than fx accepts ({d} levels)", .{server_json_depth.max_server_json_depth})
+    else
+        try alloc.print("MCP protocol failure: {s}", .{@errorName(err)});
+    defer alloc.free(raw);
+    return .{
+        .model_output = try tool_result_limits.prepareModelOutput(alloc, tool_name, raw, max_tool_result_bytes),
+        .status = .protocol_failure,
+    };
+}
+
+/// A call's answer, as `commandData` reads it.
+pub const CommandDataOptions = struct {
+    server_name: []const u8,
+    tool_name: []const u8,
+    /// The answer's `content` array, as the server wrote it.
+    content_json: []const u8,
+    /// The answer's `structuredContent`, as the server wrote it.
+    structured_json: ?[]const u8,
+    is_error: bool,
+    max_bytes: usize,
+};
+
+/// What a command gets through `fx mcp call` from a call's answer: the
+/// structured content as JSON, else each text item on its own line, else the
+/// whole result. Each is what the model's envelope holds (sanitized text,
+/// media without its data), with numbers as the server wrote them. An answer
+/// whose envelope is over `max_bytes` gives its text, cut to fit as the
+/// model's is. The answer is parsed once and only the data is written, so a
+/// call costs a small multiple of its answer (`src/core/mcp_host/model.zig`
+/// test "a command's data costs a small multiple of its answer, not a copy
+/// for each step"). The caller owns `model_output`.
+pub fn commandData(alloc: Allocator, options: CommandDataOptions) !tool_mcp_runtime.CallResult {
+    var scratch_state = std.heap.ArenaAllocator.init(alloc);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+    const result = commandResult(scratch, options) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return protocolFailure(alloc, options.tool_name, err, options.max_bytes);
+    };
+    const is_error = tools_feature.checkCallResult(scratch, result, .{}) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return protocolFailure(alloc, options.tool_name, err, options.max_bytes);
+    };
+    try tool_content.projectMediaForText(scratch, result.object.getPtr("content").?);
+    return .{
+        .model_output = try writeCommandData(alloc, scratch, options, result),
+        .status = if (is_error) .tool_failure else .success,
+    };
+}
+
+/// The answer as the `result` object the model's envelope holds: its
+/// content, its structured content when it has one, and its error flag.
+fn commandResult(scratch: Allocator, options: CommandDataOptions) error{ OutOfMemory, InvalidEnvelope }!std.json.Value {
+    var result: std.json.ObjectMap = .empty;
+    try result.put(scratch, "content", try parseAnswerJson(scratch, options.content_json));
+    if (options.structured_json) |structured| try result.put(scratch, "structuredContent", try parseAnswerJson(scratch, structured));
+    try result.put(scratch, "isError", .{ .bool = options.is_error });
+    return .{ .object = result };
+}
+
+/// Numbers stay as the server wrote them, and a string that needs no
+/// unescaping stays in `json`.
+fn parseAnswerJson(scratch: Allocator, json: []const u8) error{ OutOfMemory, InvalidEnvelope }!std.json.Value {
+    return std.json.parseFromSliceLeaky(std.json.Value, scratch, json, .{ .parse_numbers = false }) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidEnvelope,
+    };
+}
+
+/// The data `commandData` gives, in memory the caller owns.
+fn writeCommandData(alloc: Allocator, scratch: Allocator, options: CommandDataOptions, result: std.json.Value) ![]u8 {
+    const envelope_bytes = try envelopeLength(scratch, options.server_name, options.tool_name, result);
+    var out: std.Io.Writer.Allocating = try .initCapacity(alloc, @min(envelope_bytes, options.max_bytes));
+    errdefer out.deinit();
+    if (fits_whole(envelope_bytes, options.max_bytes)) {
+        try writeChosenData(scratch, &out.writer, result);
+    } else {
+        const text = try collect_result_text(scratch, result);
+        try writeTextLine(&out.writer, try fitted_text(scratch, options.server_name, options.tool_name, text, envelope_bytes, options.max_bytes));
+    }
+    return out.toOwnedSlice();
+}
+
+/// The structured content as JSON, else each text item on its own line, else
+/// the whole result.
+fn writeChosenData(scratch: Allocator, writer: *std.Io.Writer, result: std.json.Value) !void {
+    if (result.object.get("structuredContent")) |structured| {
+        if (wrappedResultText(structured)) |text| return writeTextLine(writer, try text_utils.sanitizeModelText(scratch, text));
+        if (structured != .null) {
+            try writeJsonProjection(scratch, writer, structured, false);
+            return writer.writeByte('\n');
+        }
+    }
+    var wrote_text = false;
+    for (result.object.get("content").?.array.items) |item| {
+        if (item != .object) continue;
+        const text = item.object.get("text") orelse continue;
+        if (text != .string) continue;
+        try writeTextLine(writer, try text_utils.sanitizeModelText(scratch, text.string));
+        wrote_text = true;
+    }
+    if (wrote_text) return;
+    try writeJsonProjection(scratch, writer, result, false);
+    try writer.writeByte('\n');
+}
+
+/// The text of a structured result that holds nothing else,
+/// `{"result": "..."}`: how some servers, FastMCP's among them, wrap a tool
+/// that returns text. A command saving it wants the text, not the wrapper.
+fn wrappedResultText(structured: std.json.Value) ?[]const u8 {
+    if (structured != .object or structured.object.count() != 1) return null;
+    const value = structured.object.get("result") orelse return null;
+    return if (value == .string) value.string else null;
+}
+
+fn writeTextLine(writer: *std.Io.Writer, text: []const u8) !void {
+    try writer.writeAll(text);
+    if (!std.mem.endsWith(u8, text, "\n")) try writer.writeByte('\n');
+}
+
+/// The length of the model's envelope of `result` (`write_envelope`),
+/// counted without keeping it.
+fn envelopeLength(scratch: Allocator, server_name: []const u8, tool_name: []const u8, result: std.json.Value) !usize {
+    var buffer: [256]u8 = undefined;
+    var counter: std.Io.Writer.Discarding = .init(&buffer);
+    try write_envelope(scratch, &counter.writer, server_name, tool_name, result);
+    return @intCast(counter.fullCount());
 }
 
 /// The model's envelope. A server that sends `structuredContent` should also
@@ -137,7 +257,7 @@ fn envelope_without_copies(
     var single = std.Io.Writer.Allocating.init(arena);
     try write_envelope(arena, &single.writer, server_name, tool_name, without.result);
     const single_output = single.writer.buffered();
-    if (fits_whole(single_output, max_tool_result_bytes)) return .{ .whole = try alloc.dupe(u8, single_output) };
+    if (fits_whole(single_output.len, max_tool_result_bytes)) return .{ .whole = try alloc.dupe(u8, single_output) };
     return .{ .over_cap = single_output.len + try dropped_items_bytes(arena, without) };
 }
 
@@ -598,7 +718,7 @@ fn serialize_capped(
     var full = std.Io.Writer.Allocating.init(arena);
     try write_envelope(arena, &full.writer, server_name, tool_name, result);
     const full_output = full.writer.buffered();
-    if (fits_whole(full_output, max_tool_result_bytes)) {
+    if (fits_whole(full_output.len, max_tool_result_bytes)) {
         return try alloc.dupe(u8, full_output);
     }
     return serialize_cut(alloc, server_name, tool_name, result, full_output.len, max_tool_result_bytes);
@@ -620,60 +740,61 @@ fn serialize_cut(
     const arena = arena_impl.allocator();
 
     const combined = try collect_result_text(arena, result);
+    const inner = try fitted_text(arena, server_name, tool_name, combined, original_bytes, max_tool_result_bytes);
+    return try build_truncated_envelope(alloc, server_name, tool_name, inner, original_bytes, max_tool_result_bytes);
+}
+
+/// The longest start of `text`, ending in the cut marker, whose truncated
+/// envelope fits `max_tool_result_bytes`, or the marker alone when none does.
+/// Each try is measured and dropped, so the search holds one try at a time.
+/// The text lives in `arena`.
+fn fitted_text(
+    arena: Allocator,
+    server_name: []const u8,
+    tool_name: []const u8,
+    text: []const u8,
+    original_bytes: usize,
+    max_tool_result_bytes: usize,
+) ![]const u8 {
     const marker = try arena.print(
         "\n... [mcp tool result truncated for {s}/{s}: original {d} bytes; cap is {d} bytes]\n",
         .{ server_name, tool_name, original_bytes, max_tool_result_bytes },
     );
-
-    const truncation_source = if (combined.len == 0) marker else combined;
+    const truncation_source = if (text.len == 0) marker else text;
+    var tries = std.heap.ArenaAllocator.init(arena);
+    defer tries.deinit();
     var low: usize = 0;
-    var high: usize = @min(
-        truncation_source.len + marker.len,
-        max_tool_result_bytes,
-    );
-    var best: []const u8 = "";
+    var high: usize = @min(truncation_source.len + marker.len, max_tool_result_bytes);
+    var best_bytes: ?usize = null;
     while (low <= high) {
+        _ = tries.reset(.retain_capacity);
         const mid = low + (high - low) / 2;
-        const inner = try tool_result_limits.truncateText(arena, .{
-            .text = truncation_source,
-            .max_bytes = mid,
-            .marker = marker,
-            .trace_scope = "mcp",
-            .trace_label = tool_name,
-        });
-        const candidate = try build_truncated_envelope(
-            arena,
-            server_name,
-            tool_name,
-            inner,
-            original_bytes,
-            max_tool_result_bytes,
-        );
-        if (candidate.len <= max_tool_result_bytes) {
-            best = candidate;
+        const inner = try truncated_text(tries.allocator(), truncation_source, mid, marker, tool_name);
+        if (truncated_envelope_length(server_name, tool_name, inner, original_bytes, max_tool_result_bytes) <= max_tool_result_bytes) {
+            best_bytes = mid;
             low = mid + 1;
         } else {
             if (mid == 0) break;
             high = mid - 1;
         }
     }
+    const fitting_bytes = best_bytes orelse return marker;
+    return truncated_text(arena, truncation_source, fitting_bytes, marker, tool_name);
+}
 
-    if (best.len == 0) {
-        best = try build_truncated_envelope(
-            arena,
-            server_name,
-            tool_name,
-            marker,
-            original_bytes,
-            max_tool_result_bytes,
-        );
-    }
-    return try alloc.dupe(u8, best);
+fn truncated_text(arena: Allocator, text: []const u8, max_bytes: usize, marker: []const u8, tool_name: []const u8) ![]const u8 {
+    return tool_result_limits.truncateText(arena, .{
+        .text = text,
+        .max_bytes = max_bytes,
+        .marker = marker,
+        .trace_scope = "mcp",
+        .trace_label = tool_name,
+    });
 }
 
 /// Whether an envelope reaches the model as it is. A longer one is cut to its text.
-fn fits_whole(envelope: []const u8, max_tool_result_bytes: usize) bool {
-    return envelope.len <= max_tool_result_bytes;
+fn fits_whole(envelope_bytes: usize, max_tool_result_bytes: usize) bool {
+    return envelope_bytes <= max_tool_result_bytes;
 }
 
 fn write_envelope(
@@ -785,20 +906,41 @@ fn build_truncated_envelope(
     text: []const u8,
     original_bytes: usize,
     cap_bytes: usize,
-) ![]const u8 {
+) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
-    try out.writer.writeAll("{\"server\":");
-    try std.json.Stringify.value(server_name, .{}, &out.writer);
-    try out.writer.writeAll(",\"tool\":");
-    try std.json.Stringify.value(tool_name, .{}, &out.writer);
-    try out.writer.writeAll(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":");
-    try std.json.Stringify.value(text, .{}, &out.writer);
-    try out.writer.writeAll("}],\"truncated\":true,\"original_bytes\":");
-    try out.writer.print("{d}", .{original_bytes});
-    try out.writer.writeAll(",\"cap_bytes\":");
-    try out.writer.print("{d}", .{cap_bytes});
-    try out.writer.writeAll("}}");
+    errdefer out.deinit();
+    try write_truncated_envelope(&out.writer, server_name, tool_name, text, original_bytes, cap_bytes);
     return try out.toOwnedSlice();
+}
+
+/// The length of `build_truncated_envelope`'s envelope, counted without keeping it.
+fn truncated_envelope_length(server_name: []const u8, tool_name: []const u8, text: []const u8, original_bytes: usize, cap_bytes: usize) usize {
+    var buffer: [256]u8 = undefined;
+    var counter: std.Io.Writer.Discarding = .init(&buffer);
+    // A discarding writer never fails.
+    write_truncated_envelope(&counter.writer, server_name, tool_name, text, original_bytes, cap_bytes) catch unreachable;
+    return @intCast(counter.fullCount());
+}
+
+fn write_truncated_envelope(
+    writer: *std.Io.Writer,
+    server_name: []const u8,
+    tool_name: []const u8,
+    text: []const u8,
+    original_bytes: usize,
+    cap_bytes: usize,
+) std.Io.Writer.Error!void {
+    try writer.writeAll("{\"server\":");
+    try std.json.Stringify.value(server_name, .{}, writer);
+    try writer.writeAll(",\"tool\":");
+    try std.json.Stringify.value(tool_name, .{}, writer);
+    try writer.writeAll(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":");
+    try std.json.Stringify.value(text, .{}, writer);
+    try writer.writeAll("}],\"truncated\":true,\"original_bytes\":");
+    try writer.print("{d}", .{original_bytes});
+    try writer.writeAll(",\"cap_bytes\":");
+    try writer.print("{d}", .{cap_bytes});
+    try writer.writeAll("}}");
 }
 
 fn extract_legacy(alloc: Allocator, response: []const u8) !tool_mcp_runtime.CallResult {
