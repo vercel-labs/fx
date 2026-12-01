@@ -388,7 +388,7 @@ test "FXC-2597: gemini key presence reads each chunk edge exactly" {
     const env = try TestEnv.install(alloc, home);
     defer env.deinit();
 
-    const rel = try std.fmt.allocPrint(alloc, ".fx/{s}", .{profile_paths.gemini_api_key_file_name});
+    const rel = try alloc.print(".fx/{s}", .{profile_paths.gemini_api_key_file_name});
     defer alloc.free(rel);
     const key = try alloc.alloc(u8, 257);
     defer alloc.free(key);

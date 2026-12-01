@@ -2941,7 +2941,7 @@ test "FXC-2597: streamSourceToFile and verifySnapshotFileErr read each transfer 
         try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "source.png", .data = bytes[0..size] });
         var source = try tmp.dir.openFile(io_mod.getIo(), "source.png", .{});
         defer source.close(io_mod.getIo());
-        const dest_name = try std.fmt.allocPrint(alloc, "snapshot-{d}.tmp", .{size});
+        const dest_name = try alloc.print("snapshot-{d}.tmp", .{size});
         defer alloc.free(dest_name);
         const metadata = try streamSourceToFile(&source, tmp.dir, dest_name, transfer_buffer_bytes * 3, .{});
         try std.testing.expectEqual(size, metadata.size_bytes);

@@ -1059,7 +1059,7 @@ test "FXC-2597: upgrade text, download, and checksum reads stop at each chunk ed
             defer alloc.free(base);
             const url = try alloc.print("{s}/fx.tar.gz", .{base});
             defer alloc.free(url);
-            const dest_name = try std.fmt.allocPrint(alloc, "download-{d}.bin", .{size});
+            const dest_name = try alloc.print("download-{d}.bin", .{size});
             defer alloc.free(dest_name);
             const dest = try std.Io.Dir.path.join(alloc, &.{ root, dest_name });
             defer alloc.free(dest);
