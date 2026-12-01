@@ -1946,6 +1946,8 @@ const api_tests = struct {
         var lines: usize = 0;
         var max_turns: u64 = 0;
         // Each record is parsed with its newline, as the fold reads it.
+        const log_bytes = try f.tmp.dir.readFileAlloc(io, log_path, gpa, .limited(1 << 20));
+        defer gpa.free(log_bytes);
         var at: usize = 0;
         while (std.mem.findScalarPos(u8, index_bytes, at, '\n')) |nl| : (at = nl + 1) {
             const record = (try catalog_mod.decodeRecord(arena.allocator(), index_bytes[at .. nl + 1])) orelse continue;
@@ -1957,10 +1959,8 @@ const api_tests = struct {
             // Folding the log's first `log.len` bytes must give this entry's
             // own count; a stale count with a newer stamp is the poisoning
             // the single snapshot exists to prevent.
-            const log_bytes = try f.tmp.dir.readFileAlloc(io, log_path, gpa, .limited(1 << 20));
-            defer gpa.free(log_bytes);
-            const prefix = log_bytes[0..@min(log_bytes.len, put.log.len)];
-            const committed = std.mem.count(u8, prefix, "\"kind\":\"turn_committed\"");
+            try testing.expect(put.log.len <= log_bytes.len);
+            const committed = std.mem.count(u8, log_bytes[0..put.log.len], "\"kind\":\"turn_committed\"");
             if (committed != put.turns) {
                 std.debug.print("entry disagrees with its log: turns={d} log={d} len={d}\n", .{ put.turns, committed, put.log.len });
                 return error.TestUnexpectedResult;
@@ -1972,7 +1972,8 @@ const api_tests = struct {
         // The race reached the last turn: some entry holds all forty.
         try testing.expectEqual(@as(u64, 40), max_turns);
 
-        // And the listing agrees with the log without repairing anything.
+        // And the listing agrees with the log, repairing any entry the log
+        // has moved past.
         var listed = try m.list(gpa, .all, null, 10);
         defer listed.deinit();
         try testing.expectEqual(@as(usize, 1), listed.items.len);
@@ -2032,27 +2033,38 @@ const api_tests = struct {
 
         // One refusal for the damaged line, then the same listing again with
         // three more sessions whose folders are gone. The pass pays the wait
-        // once, so the second costs about what the first did, not one wait
-        // per entry that wanted a write.
-        const one = try timeList(m);
+        // once, so the second costs one wait, not one wait per entry that
+        // wanted a write. A bound tied to the wait itself, not to what the
+        // first listing happened to cost, so a slow machine cannot pass it
+        // for the wrong reason.
+        const one = try timeList(m, kept, &.{});
         for (gone) |id| {
             const path = try std.Io.Dir.path.join(gpa, &.{ "sessions", "v2", id });
             defer gpa.free(path);
             try f.tmp.dir.deleteTree(io, path);
         }
-        const many = try timeList(m);
+        const many = try timeList(m, kept, &.{ gone[0], gone[1], gone[2] });
         releaseIndexLockOfTest(m, lock);
         held = false;
 
         try testing.expect(one >= m.env.options.lock_wait_ms / 2);
-        try testing.expect(many <= one * 2);
+        try testing.expect(many < one + m.env.options.lock_wait_ms / 2);
     }
 
-    fn timeList(m: *api.Manager) !u64 {
+    /// Times one listing and holds it to what it must answer: the session
+    /// that is still there, and none of the folders that are gone.
+    fn timeList(m: *api.Manager, kept: []const u8, gone: []const []const u8) !u64 {
         const started = std.Io.Timestamp.now(io, .awake);
         var page = try m.list(gpa, .all, null, 10);
         defer page.deinit();
-        return lock_wait.elapsedMs(started, std.Io.Timestamp.now(io, .awake));
+        const elapsed = lock_wait.elapsedMs(started, std.Io.Timestamp.now(io, .awake));
+        var found = false;
+        for (page.items) |item| {
+            if (std.mem.eql(u8, item.id, kept)) found = true;
+            for (gone) |id| try testing.expect(!std.mem.eql(u8, item.id, id));
+        }
+        try testing.expect(found);
+        return elapsed;
     }
 
     test "a converted session with no turn lists at its created time and stamps no host (D104)" {
