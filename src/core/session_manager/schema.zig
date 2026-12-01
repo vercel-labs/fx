@@ -384,10 +384,15 @@ pub const Fields = struct {
 
     /// The fast path of `parseObject`, for objects as this module writes
     /// them: no whitespace, unescaped names, at most `max_split_fields`.
-    /// It finds each value's end without tokenizing it, which holds because
-    /// every raw value was validated when appended and every line is
-    /// checked by its CRC before it is parsed. Anything else is `Unusual`
-    /// and goes to the strict path, so results and errors do not change.
+    /// It checks the object's own shape and each value's brackets and string
+    /// ends, and anything else is `Unusual` and goes to the strict path. For
+    /// every object the strict path accepts, both give the same fields.
+    ///
+    /// It does not tokenize inside a value, so for damage there, such as a
+    /// bad literal, number or escape, it can return fields where the strict
+    /// path returns `BadBody`. A line fx wrote holds no such value: each raw
+    /// value passed `checkJson` in `api.zig` when it was appended, and each
+    /// line's CRC is checked before it is parsed.
     fn splitObject(arena: std.mem.Allocator, object: []const u8) (error{ OutOfMemory, Unusual })!Fields {
         var names: [max_split_fields][]const u8 = undefined;
         var values: [max_split_fields][]const u8 = undefined;
@@ -550,10 +555,12 @@ pub fn rawElements(arena: std.mem.Allocator, array: []const u8) BodyError![]cons
     return out.items;
 }
 
-/// Pure: `value` decoded without a second JSON parse, for the common shapes
-/// the parser already validated: a plain unsigned integer, a boolean, or a
-/// string with no escapes (its bytes are its content). Null means "take
-/// the full parse", which then decides, so results never differ.
+/// Pure: `value` decoded without a second JSON parse, for the common shapes:
+/// a plain unsigned integer, a boolean, or a string with no escapes (its
+/// bytes are its content). Null means "take the full parse", which then
+/// decides. For every value the full parse accepts, both give the same
+/// result. A string's bytes are not checked, which holds for lines fx wrote,
+/// as `Fields.splitObject` says.
 fn fastValue(comptime T: type, value: []const u8) ?T {
     switch (@typeInfo(T)) {
         .int => |int| {
@@ -1023,7 +1030,7 @@ test "Fields fast paths decode exactly what the full parse decodes" {
     try std.testing.expect(fastValue([]const u8, "\"a\\nb\"") == null);
 }
 
-test "Fields fast path refuses damaged objects and never disagrees with the strict parse" {
+test "Fields fast path refuses damaged brackets, and agrees with the strict parse on every object that parse accepts" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1079,6 +1086,29 @@ test "Fields fast path refuses damaged objects and never disagrees with the stri
     };
     try std.testing.expectError(error.Unusual, Fields.splitObject(arena, deep));
     try Same.check(arena, deep);
+    const deepest = comptime blk: {
+        var open: []const u8 = "";
+        var close: []const u8 = "";
+        for (0..64) |_| {
+            open = open ++ "[";
+            close = close ++ "]";
+        }
+        break :blk "{\"a\":" ++ open ++ "1" ++ close ++ "}";
+    };
+    // Exactly 64 levels still takes the fast path.
+    _ = try Fields.splitObject(arena, deepest);
+    try Same.check(arena, deepest);
+    // A sibling of the other kind at the same depth: its `{` clears the bit
+    // that the `[` before it set, so the `]` that follows cannot close it.
+    const sibling = "{\"a\":[[1],{\"b\":2]]}";
+    try std.testing.expectError(error.Unusual, Fields.splitObject(arena, sibling));
+    try Same.check(arena, sibling);
+    // The stated limit: damage inside a value, which a line fx wrote never
+    // holds, reaches the caller as fields that the strict parse refuses.
+    for ([_][]const u8{ "{\"a\":tue}", "{\"a\":-400806[.022}", "{\"a\":\"\\u0}001\"}", "{\"a\":{\"b\" 1}}", "{\"a\":{b:1}}" }) |object| {
+        try std.testing.expectError(error.BadBody, Fields.parseObjectStrict(arena, object));
+        _ = try Fields.splitObject(arena, object);
+    }
 }
 
 /// Nesting deeper than the fast path's 64 levels and than the 1,032 that the
