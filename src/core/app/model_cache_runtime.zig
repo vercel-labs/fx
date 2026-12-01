@@ -2940,6 +2940,25 @@ test "model menu keeps sanitized display name while selecting raw model id" {
     try std.testing.expectEqualStrings("gemini-4-hydrogen", selected);
 }
 
+test "model menu shows no Ultrafast badge for a catalog entry adopted under a non-Gateway provider" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
+    errdefer model_catalog.freeModelCatalog(alloc, &entries);
+    try entries.append(alloc, .{
+        .id = try alloc.dupe(u8, "openai/gpt-6-astra"),
+        .model_type = try alloc.dupe(u8, "language"),
+        .supports_ultrafast_mode = true,
+    });
+
+    var runtime = Runtime.init(alloc, "/v1/models");
+    defer runtime.deinit();
+    runtime.adoptOwnedCatalog(credentials.catalogAccessForCredential(.gemini_api_key, "AIza-key", null), &entries, false, .google);
+    try runtime.openMenu();
+
+    try std.testing.expectEqual(@as(usize, 1), runtime.menu.filteredItemCount());
+    try std.testing.expect(!runtime.menu.itemAt(0).?.capabilities.supports_ultrafast_mode);
+}
+
 test "model menu hides catalog display names and searches only ids when shows_display_names is false" {
     const alloc = std.testing.allocator;
     var entries: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
