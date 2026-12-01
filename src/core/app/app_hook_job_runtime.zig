@@ -292,6 +292,27 @@ test "a second /hook job is refused while one runs, and Esc twice stops only a t
     state.finish();
 }
 
+test "a cancelled /hook test prints no result, even for a hook set to block on failure" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    // The hook sleeps, so only the cancel can end it, and its stop would read as a block-on-failure deny.
+    try writeProfileHook(alloc, tmp.dir, home, "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"id\":\"slow-block\",\"command\":\"exec sleep 30\",\"on_failure\":\"block\"}]}]}}");
+
+    var state: State = .{};
+    defer state.deinit();
+    const test_words = [_][:0]const u8{ "test", "PreToolUse", "--match", "shell" };
+    try state.start(home, home, false, &test_words);
+    try testing.expect(state.cancel());
+    const output = try waitFinished(&state);
+    try testing.expect(output.cancelled);
+    try testing.expectEqualStrings("", output.out);
+    try testing.expect(std.mem.find(u8, output.err, "set to block on failure") == null);
+    state.finish();
+}
+
 test "a /hook job inside fx's own agent runs trust and refuses disable, and both run outside it" {
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});

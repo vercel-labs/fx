@@ -515,6 +515,11 @@ fn runHookTest(
     const skipped_waiting = if (trust_required) try runtime.countWaiting(name, test_opts.match) else 0;
     var outcome = (try runtime.dispatch(alloc, event, trust_required, ctx.cancel)) orelse hook_engine.Outcome{};
     defer outcome.deinit(alloc);
+    // A cancelled run has no result: its hooks were stopped, and a hook set to block on failure would only report
+    // that stop as a deny. The caller says the run was cancelled.
+    if (ctx.cancel) |flag| {
+        if (flag.load(.acquire)) return exit_failure;
+    }
 
     const notices = try arena.alloc(output_contracts.HookNoticeRow, outcome.notices.len);
     for (notices, outcome.notices) |*row, notice| {
