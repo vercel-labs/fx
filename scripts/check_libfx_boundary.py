@@ -6,13 +6,19 @@ screen, or src/core/app/, which runs the terminal app, even through other
 files: libfx has no terminal, and a host draws its own screen.
 
 The check follows every @import of a .zig path from those two files, the way
-Zig reads the source: it splits each file into Zig's tokens, so an @import in
-a comment, a string, or a multiline string never counts, and space or
-comments may sit between @import, its bracket, and its path. An import inside
-a test block or a comptime branch counts too, as does one whose path uses
-string escapes. It prints each import that crosses into a banned folder, with
-the chain of imports that reaches it from an entry point, and fails on an
-import whose path leaves the repository, which it cannot follow.
+Zig reads the source. It reads each file from start to end as Zig's tokenizer
+does, so a comment, a string, a char literal, or a multiline string is read
+whole wherever it starts and an @import inside one never counts, while space
+or comments may sit between @import, its bracket, and its path. An import
+inside a test block or a comptime branch counts too, as does one whose path
+uses string escapes. Like Zig, it follows a path from the folder of the file
+as it was imported, even when that file is a link, and a file counts as
+banned when that path or the file it really is lies in a banned folder.
+
+It prints each import that crosses into a banned folder, with the chain of
+imports that reaches it from an entry point. A file it cannot follow, such as
+one outside the repository or one that is not UTF-8, fails the check with the
+reason.
 
 Run from the repository root: python3 -m scripts.check_libfx_boundary
 """
@@ -20,6 +26,7 @@ Run from the repository root: python3 -m scripts.check_libfx_boundary
 from __future__ import annotations
 
 import argparse
+import posixpath
 import re
 import sys
 from collections import deque
@@ -29,25 +36,30 @@ from pathlib import Path
 ROOTS = ("src/wasm_core_main.zig", "src/napi_core_main.zig")
 BANNED = ("src/ui/", "src/core/app/")
 
-# Zig's tokens, in the order its tokenizer tries them at one position. Only
-# builtins, strings, and brackets matter here; the rest only has to be
-# skipped whole, so that an @import inside it is never read.
-TOKEN = re.compile(
-    r"""
-    (?P<space>\s+)
-    | (?P<comment>//[^\n]*)
-    | (?P<multiline>\\\\[^\n]*)
-    | (?P<string>"(?:[^"\\\n]|\\.)*")
-    | (?P<char>'(?:[^'\\\n]|\\.)*')
-    | (?P<quoted>@"(?:[^"\\\n]|\\.)*")
-    | (?P<builtin>@[A-Za-z_][A-Za-z0-9_]*)
-    | (?P<word>[A-Za-z0-9_]+)
-    | (?P<other>.)
+# What Zig allows between two tokens: space and line comments. A comment runs
+# to the end of its line, so the import below can't end one early and match
+# text inside it.
+GAP = r"(?:\s|//[^\n]*(?![^\n]))*"
+STRING = r'"(?:[^"\\\n]|\\.)*"'
+# One step of reading Zig source, tried in this order at each position: an
+# import call, or one whole token that may hold the text of one (a comment, a
+# multiline string line, a string, a char literal, a quoted name, any other
+# builtin), or a run of text that can't start any of them.
+SOURCE = re.compile(
+    rf"""
+    (?P<import>@import(?![A-Za-z0-9_]){GAP}\({GAP}(?P<path>{STRING}){GAP},?{GAP}\))
+    | //[^\n]*
+    | \\\\[^\n]*
+    | {STRING}
+    | '(?:[^'\\\n]|\\.)*'
+    | @{STRING}
+    | @[A-Za-z_][A-Za-z0-9_]*
+    | [^"'/\\@]+
+    | .
     """,
     re.VERBOSE | re.DOTALL,
 )
-SKIPPED = ("space", "comment", "multiline")
-ESCAPE = re.compile(r'\\(x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.)')
+ESCAPE = re.compile(r"\\(x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.)")
 SIMPLE_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"', "'": "'"}
 
 
@@ -59,43 +71,12 @@ class Crossing:
     line: int
     target: str
     chain: tuple[str, ...]
+    # The file `target` really is, when it is a link to a banned file.
+    links_to: str | None = None
 
 
-@dataclass(frozen=True)
-class Token:
-    """One Zig token, named by its TOKEN group, and the line it starts on."""
-
-    kind: str
-    text: str
-    line: int
-
-
-class OutsideRepository(Exception):
-    """An import whose path leaves the repository."""
-
-
-def tokens_of(text: str) -> list[Token]:
-    """The tokens of Zig source `text`, without space, comments, and multiline strings."""
-    found = []
-    line = 1
-    for match in TOKEN.finditer(text):
-        if match.lastgroup not in SKIPPED:
-            found.append(Token(match.lastgroup, match.group(), line))
-        line += match.group().count("\n")
-    return found
-
-
-def import_paths(text: str) -> list[tuple[int, str]]:
-    """Each (line, path) of an @import("path") in Zig source `text`, path decoded."""
-    tokens = tokens_of(text)
-    found = []
-    for index, token in enumerate(tokens):
-        if token.kind != "builtin" or token.text != "@import":
-            continue
-        call = [t.text if t.kind == "other" else t.kind for t in tokens[index + 1 : index + 5]]
-        if call[:3] == ["(", "string", ")"] or call[:4] == ["(", "string", ",", ")"]:
-            found.append((token.line, string_value(tokens[index + 2].text[1:-1])))
-    return found
+class CheckError(Exception):
+    """A file the check cannot follow, with the reason."""
 
 
 def string_value(literal: str) -> str:
@@ -112,20 +93,49 @@ def string_value(literal: str) -> str:
     return ESCAPE.sub(decode, literal)
 
 
-def imports_of(repo: Path, source: str) -> list[tuple[int, str]]:
-    """Each (line, repo-relative path) that `source` imports and that exists."""
+def import_paths(text: str) -> list[tuple[int, str]]:
+    """Each (line, path) of an @import("path") in Zig source `text`, path decoded."""
     found = []
-    text = (repo / source).read_text(encoding="utf-8")
-    for line, name in import_paths(text):
+    line = 1
+    counted = 0
+    for match in SOURCE.finditer(text):
+        if match.group("import") is None:
+            continue
+        line += text.count("\n", counted, match.start())
+        counted = match.start()
+        found.append((line, string_value(match.group("path")[1:-1])))
+    return found
+
+
+def read_source(repo: Path, source: str) -> str:
+    """The text of `source`, with its line breaks as written."""
+    try:
+        with open(repo / source, encoding="utf-8", newline="") as file:
+            return file.read()
+    except UnicodeDecodeError:
+        raise CheckError(f"{source} is not UTF-8") from None
+    except OSError as error:
+        raise CheckError(f"{source} cannot be read: {error.strerror}") from None
+
+
+def real_path(repo: Path, path: str) -> str | None:
+    """The repository path of the file `path` really is, or None outside it."""
+    real = (repo / path).resolve()
+    root = repo.resolve()
+    return real.relative_to(root).as_posix() if real.is_relative_to(root) else None
+
+
+def imports_of(repo: Path, source: str) -> list[tuple[int, str]]:
+    """Each (line, repository path as written) that `source` imports and that exists."""
+    found = []
+    for line, name in import_paths(read_source(repo, source)):
         if not name.endswith(".zig"):
             continue
-        target = (repo / source).parent / name
-        if not target.is_file():
-            continue
-        resolved = target.resolve()
-        if not resolved.is_relative_to(repo.resolve()):
-            raise OutsideRepository(f"{source}:{line} imports {name}, which is outside the repository")
-        found.append((line, resolved.relative_to(repo.resolve()).as_posix()))
+        target = posixpath.normpath(posixpath.join(posixpath.dirname(source), name))
+        if posixpath.isabs(target) or target == ".." or target.startswith("../"):
+            raise CheckError(f"{source}:{line} imports {name}, which is outside the repository")
+        if (repo / target).is_file():
+            found.append((line, target))
     return found
 
 
@@ -137,8 +147,10 @@ def crossings(repo: Path, roots: tuple[str, ...] = ROOTS, banned: tuple[str, ...
     while queue:
         source = queue.popleft()
         for line, target in imports_of(repo, source):
-            if target.startswith(banned):
-                found.append(Crossing(source, line, target, chain_to(parent, source)))
+            real = real_path(repo, target)
+            if target.startswith(banned) or (real is not None and real.startswith(banned)):
+                links_to = real if real != target else None
+                found.append(Crossing(source, line, target, chain_to(parent, source), links_to))
             elif target not in parent:
                 parent[target] = source
                 queue.append(target)
@@ -161,7 +173,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         found = crossings(args.repo)
-    except OutsideRepository as error:
+    except CheckError as error:
         print(f"libfx boundary check: {error}", file=sys.stderr)
         return 1
     if not found:
@@ -171,7 +183,8 @@ def main(argv: list[str] | None = None) -> int:
         file=sys.stderr,
     )
     for crossing in found:
-        print(f"  {crossing.source}:{crossing.line} imports {crossing.target}", file=sys.stderr)
+        link = f", a link to {crossing.links_to}" if crossing.links_to else ""
+        print(f"  {crossing.source}:{crossing.line} imports {crossing.target}{link}", file=sys.stderr)
         print(f"    reached by {' -> '.join(crossing.chain)}", file=sys.stderr)
     return 1
 
