@@ -11,6 +11,7 @@ const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
 const image_data = @import("image_data.zig");
 const image_route = @import("image_route.zig");
 const io_mod = @import("../shared/io.zig");
+const testing_fifo = @import("../shared/testing_fifo.zig");
 const png_downscale = @import("png_downscale.zig");
 const terminal_env = @import("../shared/terminal_env.zig");
 const types = @import("../shared/types.zig");
@@ -393,7 +394,10 @@ pub fn captureImageSnapshotWithBudget(
     if (attachment.id == 0) return error.InvalidImageId;
     try budget.check();
 
-    var source = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), attachment.path, .{});
+    var source = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), attachment.path, .follow) catch |err| return switch (err) {
+        error.DurablePathUnsafe => error.NotRegularFile,
+        else => err,
+    };
     defer source.close(io_mod.getIo());
     const source_stat = try source.stat(io_mod.getIo());
     return captureImageSnapshotFromOpenFileWithBudget(
@@ -4040,6 +4044,39 @@ fn testCaptureFile(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir, name: []c
     const path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, name);
     errdefer alloc.free(path);
     return .{ .id = 1, .path = path, .media_type = try alloc.dupe(u8, media_type) };
+}
+
+test "FXC-2591: capture refuses an image path that is a FIFO, or a link to one, without waiting for a writer" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |through_link| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(root);
+        const fifo = try std.Io.Dir.path.joinZ(alloc, &.{ root, "image.fifo" });
+        defer alloc.free(fifo);
+        try testing_fifo.makeFifo(fifo.ptr);
+        const image_name = if (through_link) "link.png" else "image.fifo";
+        if (through_link) try tmp.dir.symLink(io_mod.getIo(), "image.fifo", "link.png", .{ .is_directory = false });
+        const image_path = try std.Io.Dir.path.join(alloc, &.{ root, image_name });
+        var attachment: types.ImageAttachment = .{
+            .id = 1,
+            .path = image_path,
+            .media_type = try alloc.dupe(u8, "image/png"),
+        };
+        defer types.freeImageAttachment(alloc, attachment);
+        const snapshot_dir = try testSnapshotDir(alloc, &tmp);
+        defer alloc.free(snapshot_dir);
+
+        var guard: testing_fifo.WriterGuard = .{};
+        try guard.start(fifo.ptr);
+        defer guard.finish();
+
+        const captured = captureImageSnapshot(alloc, &attachment, snapshot_dir);
+        if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+        try std.testing.expectError(error.NotRegularFile, captured);
+    }
 }
 
 test "capture keeps the original PNG even above the absolute pixel limit" {
