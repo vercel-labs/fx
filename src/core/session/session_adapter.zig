@@ -3969,12 +3969,22 @@ pub const Session = struct {
 
     /// Drops the open turn, if one is open, as a superseded turn: readers drop
     /// it whole and nothing resumes it. A host calls this when it leaves a
-    /// turn out of its history, so the turn never closes as interrupted.
+    /// turn out of its history, so the turn never closes as interrupted. Its
+    /// held workspace captures go with it, and a continuation it was does not
+    /// mark the next turn as one (D98).
     pub fn dropOpenTurn(self: *Session, reason: []const u8) !void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         if (!self.turn_open) return;
+        const token = self.turn_token;
         try self.supersedeOpenTurn(reason);
+        if (token != 0) {
+            self.traceDroppedCapturesOf(token, "dropped_turn");
+            self.clearCapturesOf(token);
+            if (self.capture_turn == token) self.capture_turn = 0;
+            if (self.ended_turn == token) self.ended_turn = 0;
+        }
+        self.continues_yielded = false;
     }
 
     /// Closes the open turn as superseded, which readers drop whole; the
@@ -12353,6 +12363,94 @@ test "a dropped open turn leaves no history entry and nothing to resume" {
     try testing.expectEqual(@as(usize, 1), restored.history.len);
     try testing.expectEqualStrings("kept", restored.history[0].assistant.user.text);
     try testing.expectEqual(@as(?Session.InterruptedRequest, null), try r.interruptedRequest());
+}
+
+test "a dropped open turn discards its held workspace captures, so the next turn writes none of them" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model = "m".*;
+    const user: types.UserTurn = .{ .text = @constCast("work") };
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    errdefer s.close();
+    // The turn opens with its start capture written, and its end capture is held.
+    const dropped = s.beginCaptureTurn();
+    try testing.expect(!try s.saveWorkspaceCapture(dropped, capture_start_a, .start));
+    try s.beginTurn();
+    try s.appendProgress(user, .{}, .{});
+    try testing.expect(!try s.saveWorkspaceCapture(dropped, capture_end_a, .end));
+    try s.dropOpenTurn("dropped_failure");
+    try testing.expectEqual(@as(usize, 0), s.captures.items.len);
+
+    // ACP opens the next turn with beginTurn, before it begins that turn's captures.
+    try s.beginTurn();
+    try s.appendProgress(.{ .text = @constCast("next") }, .{}, .{});
+    try commitCaptured(s, assistantTurn("next", "2"), types.ConversationLanguage.default());
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    const lines = try turnLines(a, t.store.manager, id);
+    try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, superseded_type));
+    try expectLines(&.{
+        "turn_started",
+        "item user",
+        "item assistant",
+        "item turn_end",
+        "turn_committed",
+    }, newestTurn(lines));
+}
+
+/// The restored history of session `s` as JSON, in `a`.
+fn historyJsonOf(s: *Session, a: Allocator) ![]u8 {
+    var restored = try s.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    return historyJson(a, restored.history);
+}
+
+/// `historyJsonOf` for session `id`, as a fresh resume reads it.
+fn resumedHistoryJson(t: *TestHome, a: Allocator, id: []const u8) ![]u8 {
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    defer r.close();
+    return historyJsonOf(r, a);
+}
+
+test "a dropped open continuation keeps the restored history, leaves no interrupted request, and the next turn writes no continuation marker" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const user: types.UserTurn = .{ .text = @constCast("work") };
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 1) }, .{});
+    try testing.expect(try s.markYielded());
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+    const before = try resumedHistoryJson(&t, a, id);
+
+    // The continuation begins with the yielded turn's base, and the drop closes it.
+    const c = try resumeContinuing(&t, id);
+    errdefer c.close();
+    try c.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 2) }, .{});
+    try c.dropOpenTurn("dropped_failure");
+    try testing.expect(!c.continues_yielded);
+    try testing.expectEqual(@as(?Session.InterruptedRequest, null), try c.interruptedRequest());
+    try testing.expectEqualStrings(before, try historyJsonOf(c, a));
+    const markers = try countItems(t.store.manager, id, continued_type);
+
+    // The next turn in the same session writes no continuation marker.
+    try c.beginTurn();
+    try c.appendProgress(.{ .text = @constCast("next") }, .{}, .{});
+    try c.commitTurn(assistantTurn("next", "2"), types.ConversationLanguage.default());
+    c.close();
+    try testing.expectEqual(markers, try countItems(t.store.manager, id, continued_type));
 }
 
 test "a crash while a tool runs keeps the text of the message that issued it (D51)" {
