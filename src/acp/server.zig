@@ -2,7 +2,6 @@ const std = @import("std");
 const build_options = @import("build_options");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const managed_execution = @import("../core/execution/managed_execution.zig");
-const acp_runner = @import("../core/cli/acp_runner.zig");
 const config_runtime = @import("../core/config/config_runtime.zig");
 const io_mod = @import("../core/shared/io.zig");
 const host_target = @import("../core/hosts/target.zig");
@@ -193,7 +192,7 @@ fn decideSessionTarget(active_session_id: ?[]const u8, supplied: ?std.json.Value
     return if (std.mem.eql(u8, active, value.string)) .exact else .mismatch;
 }
 
-pub const Config = acp_runner.Config;
+pub const Config = @import("config.zig").Config;
 
 pub const OutboundKind = enum {
     permission,
