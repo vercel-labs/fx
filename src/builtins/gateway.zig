@@ -3316,6 +3316,7 @@ fn parseSortedModelCatalog(alloc: std.mem.Allocator, json_text: []const u8) !std
     }
 
     sort_utils.sort(ModelCatalogEntry, candidates.items, {}, model_catalog.compareModelCatalogEntries);
+    try model_catalog.markFastVariantFolds(alloc, candidates.items);
 
     return candidates;
 }

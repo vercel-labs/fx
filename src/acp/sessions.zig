@@ -2311,7 +2311,7 @@ pub fn writeModelConfigOption(
     var wrote_any = false;
     var wrote_current = false;
     for (entries) |entry| {
-        if (!model_catalog.isModelChoice(entry, entries)) continue;
+        if (!model_catalog.isModelChoice(entry)) continue;
         const id = entry.id;
         if (wrote_any) try w.writeAll(",");
         wrote_any = true;
@@ -2695,11 +2695,13 @@ test "writeModelConfigOption appends current model when not in cached list" {
 
 test "writeModelConfigOption leaves out a fast variant that Fast mode on a listed model runs" {
     const alloc = std.testing.allocator;
-    const entries = [_]model_catalog.ModelCatalogEntry{
+    var entries = [_]model_catalog.ModelCatalogEntry{
         .{ .id = @constCast("anthropic/claude-opus-5"), .model_type = @constCast("language"), .supports_fast_mode = true },
         .{ .id = @constCast("anthropic/claude-opus-5-fast"), .model_type = @constCast("language"), .fast_variant_of = @constCast("anthropic/claude-opus-5") },
         .{ .id = @constCast("provider/plain-fast"), .model_type = @constCast("language"), .fast_variant_of = @constCast("provider/plain") },
     };
+    // The Gateway parser marks every catalog this way.
+    try model_catalog.markFastVariantFolds(alloc, &entries);
     const options_prefix = "{\"id\":\"model\",\"name\":\"Model\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":";
 
     var out: std.Io.Writer.Allocating = .init(alloc);

@@ -659,11 +659,12 @@ export async function listModels(options = {}) {
   return [...entries.values()].filter((entry) => isModelChoice(entry, entries)).map((entry) => entry.id).sort();
 }
 
-// The rule of `isModelChoice` in src/core/gateway/model_catalog.zig: a fast
-// variant whose base model is listed and offers Fast mode gets no id, because
-// the base with `fast: true` runs it. `supportsFastMode` copies the test in
-// src/builtins/gateway.zig. Both read src/core/gateway/testdata/fast-variant-catalog.json
-// in their tests, so the two copies cannot drift.
+// The rule of `markFastVariantFolds` in src/core/gateway/model_catalog.zig: a
+// fast variant whose base model is listed and offers Fast mode gets no id,
+// because the base with `fast: true` runs it. `supportsFastMode` copies the
+// test in src/builtins/gateway.zig. Both read
+// src/core/gateway/testdata/fast-variant-catalog.json in their tests, so the
+// two copies cannot drift.
 function isModelChoice(entry, entries) {
   const baseId = entry.fast_variant_of;
   if (typeof baseId !== "string" || baseId.length === 0 || baseId === entry.id) return true;

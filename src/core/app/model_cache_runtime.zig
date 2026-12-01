@@ -468,9 +468,8 @@ const CatalogIdMatches = struct {
 
     pub fn matchAt(self: CatalogIdMatches, position: usize) ?fuzzy_match.Match {
         const entry = self.entries[position];
-        const found = modelIdMatch(self.query, entry.id) orelse return null;
-        if (!model_catalog.isModelChoice(entry, self.entries)) return null;
-        return found;
+        if (!model_catalog.isModelChoice(entry)) return null;
+        return modelIdMatch(self.query, entry.id);
     }
 };
 
@@ -1302,12 +1301,12 @@ fn hydrateMenuSnapshot(
 
     if (token_pass_first) {
         for (catalog) |entry| {
-            if (entry.token_pass and model_catalog.isModelChoice(entry, catalog)) try appendMenuItem(alloc, &items, entry, provider);
+            if (entry.token_pass and model_catalog.isModelChoice(entry)) try appendMenuItem(alloc, &items, entry, provider);
         }
     }
     for (catalog) |entry| {
         if (token_pass_first and entry.token_pass) continue;
-        if (!model_catalog.isModelChoice(entry, catalog)) continue;
+        if (!model_catalog.isModelChoice(entry)) continue;
         try appendMenuItem(alloc, &items, entry, provider);
     }
 
@@ -2481,7 +2480,7 @@ test "model menu leaves out a fast variant that Fast mode on a listed model runs
     var runtime = Runtime.init(alloc, "/v1/models");
     defer runtime.deinit();
 
-    const entries = [_]model_catalog.ModelCatalogEntry{
+    var entries = [_]model_catalog.ModelCatalogEntry{
         .{ .id = @constCast("anthropic/claude-opus-5"), .model_type = @constCast("language"), .supports_fast_mode = true },
         .{
             .id = @constCast("anthropic/claude-opus-5-fast"),
@@ -2495,6 +2494,8 @@ test "model menu leaves out a fast variant that Fast mode on a listed model runs
             .fast_variant_of = @constCast("provider/plain"),
         },
     };
+    // The Gateway parser marks every catalog this way.
+    try model_catalog.markFastVariantFolds(alloc, &entries);
     runtime.state = .ready;
     try hydrateMenuSnapshot(alloc, &runtime.menu, &entries, false, false, .gateway);
     runtime.menu.active = true;
@@ -2539,6 +2540,8 @@ test "model completions leave out a fast variant that Fast mode on a listed mode
         },
     };
     runtime.catalog = try model_catalog.cloneModelCatalog(alloc, &entries);
+    // The Gateway parser marks every catalog this way.
+    try model_catalog.markFastVariantFolds(alloc, runtime.catalog.items);
     runtime.state = .ready;
 
     var completions: [4][]const u8 = undefined;
