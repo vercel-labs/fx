@@ -160,7 +160,7 @@ STORE_BYTES = 8
 # sparse-constants: a constant too large for leaf stores alone, such as a
 # struct's default value, is copied as a zero fill plus stores of its nonzero
 # leaves, at most this many and this many bytes.
-ZERO_FILL_COPY_MAX_LEAVES = 64
+ZERO_FILL_COPY_MAX_LEAVES = 128
 ZERO_FILL_COPY_MAX_BYTES = 512
 MEMSET_SITE_BYTES = 16
 # overlay-constants: at most this share of a member's bytes may be defined
@@ -379,6 +379,8 @@ class Llvm:
         self.BlockName = f("LLVMGetBasicBlockName", C.c_char_p, P)
         self.IsAArgument = f("LLVMIsAArgument", P, P)
         self.IsAStoreInst = f("LLVMIsAStoreInst", P, P)
+        self.IsASelectInst = f("LLVMIsASelectInst", P, P)
+        self.BuildSelect = f("LLVMBuildSelect", P, P, P, P, P, C.c_char_p)
 
     def _fn(self, name, res, *args):
         fn = getattr(self.lib, name)
@@ -471,7 +473,7 @@ def _leaves(llvm: Llvm, td, value, base: int, out: list) -> None:
         raise _Skip("too many defined bytes")
 
 
-def _copy_leaves(llvm: Llvm, td, init) -> tuple[list, bool]:
+def _copy_leaves(llvm: Llvm, td, init, *, ctx=None, byteorder: str | None = None) -> tuple[list, bool]:
     """The leaves a rewritten copy of `init` stores, and whether it zero-fills
     the copied bytes first. A constant within the leaf limits stores every
     defined leaf, zeros included; a larger one stores only its nonzero leaves
@@ -484,13 +486,35 @@ def _copy_leaves(llvm: Llvm, td, init) -> tuple[list, bool]:
         if str(skip) not in ("too many defined bytes", "too many defined leaves", "large defined array"):
             raise
     leaves = []
-    _nonzero_leaves(llvm, td, init, 0, leaves, ZERO_FILL_COPY_MAX_LEAVES, ZERO_FILL_COPY_MAX_BYTES)
+    _nonzero_leaves(
+        llvm,
+        td,
+        init,
+        0,
+        leaves,
+        ZERO_FILL_COPY_MAX_LEAVES,
+        ZERO_FILL_COPY_MAX_BYTES,
+        ctx=ctx,
+        byteorder=byteorder,
+    )
     return leaves, True
+
+
+def _datalayout_byteorder(llvm: Llvm, mod) -> str | None:
+    dl = llvm.GetDL(mod)
+    if not dl:
+        return None
+    if dl.startswith(b"e"):
+        return "little"
+    if dl.startswith(b"E"):
+        return "big"
+    return None
 
 
 def sparse_constants(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> dict:
     ctx, mod = llvm.load(source)
     td = llvm.CreateTD(llvm.GetDL(mod))
+    byteorder = _datalayout_byteorder(llvm, mod)
     i8, i64 = llvm.Int8Ty(ctx), llvm.Int64Ty(ctx)
     builder = llvm.CreateBuilder(ctx)
     align_kind = llvm.kind("align")
@@ -532,7 +556,7 @@ def sparse_constants(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> 
                     raise _Skip("volatile copy")
                 copies.append((user, llvm.ConstZExt(length)))
                 use = llvm.NextUse(use)
-            leaves, zero_fill = _copy_leaves(llvm, td, init)
+            leaves, zero_fill = _copy_leaves(llvm, td, init, ctx=ctx, byteorder=byteorder)
             extra = 0
             for _, length in copies:
                 if any(offset < length < offset + width for offset, _, width, _ in leaves):
@@ -789,6 +813,9 @@ def _nonzero_leaves(
     out: list,
     max_leaves: int = ZERO_FILL_MAX_STORES,
     max_bytes: int = ZERO_FILL_MAX_STORED_BYTES,
+    *,
+    ctx=None,
+    byteorder: str | None = None,
 ) -> None:
     """Collects (offset, constant, size, alignment) for each defined nonzero
     scalar in `value`; undefined and zero parts hold nothing to restore."""
@@ -799,17 +826,70 @@ def _nonzero_leaves(
     if kind == STRUCT:
         for i in range(llvm.CountStructElems(ty)):
             _nonzero_leaves(
-                llvm, td, llvm.AggElem(value, i), base + llvm.OffsetOfElement(td, ty, i), out, max_leaves, max_bytes
+                llvm,
+                td,
+                llvm.AggElem(value, i),
+                base + llvm.OffsetOfElement(td, ty, i),
+                out,
+                max_leaves,
+                max_bytes,
+                ctx=ctx,
+                byteorder=byteorder,
             )
         return
     if kind == ARRAY:
         element = llvm.ElementType(ty)
+        if (
+            ctx is not None
+            and byteorder is not None
+            and llvm.IsAConstantDataSequential(value)
+            and llvm.TypeKind(element) == INTEGER
+            and llvm.IntWidth(element) == 8
+        ):
+            length = C.c_size_t()
+            raw = C.string_at(llvm.GetAsString(value, C.byref(length)), length.value)
+            n = len(raw)
+            i = 0
+            while i < n:
+                while i < n and raw[i] == 0:
+                    i += 1
+                if i >= n:
+                    break
+                end = i + 1
+                while end < n and raw[end] != 0:
+                    end += 1
+                while i < end:
+                    rem = end - i
+                    if rem >= 8:
+                        w, width_ty = 8, llvm.Int64Ty(ctx)
+                    elif rem >= 4:
+                        w, width_ty = 4, llvm.Int32Ty(ctx)
+                    elif rem >= 2:
+                        w, width_ty = 2, llvm.Int16Ty(ctx)
+                    else:
+                        w, width_ty = 1, llvm.Int8Ty(ctx)
+                    word = int.from_bytes(raw[i:i + w], byteorder)
+                    out.append((base + i, llvm.ConstInt(width_ty, word, 0), w, 1))
+                    if len(out) > max_leaves or sum(leaf[2] for leaf in out) > max_bytes:
+                        raise _Skip("too many nonzero bytes")
+                    i += w
+            return
         stride = llvm.ABISize(td, element)
         for i in range(llvm.ArrayLen(ty)):
             item = llvm.AggElem(value, i)
             if not item:
                 raise _Skip("unreadable array element")
-            _nonzero_leaves(llvm, td, item, base + i * stride, out, max_leaves, max_bytes)
+            _nonzero_leaves(
+                llvm,
+                td,
+                item,
+                base + i * stride,
+                out,
+                max_leaves,
+                max_bytes,
+                ctx=ctx,
+                byteorder=byteorder,
+            )
         return
     scalar = (
         (kind == INTEGER and llvm.IsAConstantInt(value))
@@ -949,7 +1029,24 @@ def _error_names(llvm: Llvm, td, table) -> list[bytes]:
         if count >= len(raw) or raw[count] != 0:
             raise _Skip("error name is not NUL-terminated")
         names.append(raw[:count])
+    if not names:
+        raise _Skip("unexpected error name table")
     return names
+
+
+def _select_arm(llvm: Llvm, inst, value) -> tuple | None:
+    """When `inst` is a scalar `select` with `value` as exactly one arm,
+    returns `(condition, picks_value_on_true)`, else None."""
+    if not llvm.IsASelectInst(inst) or llvm.NumOperands(inst) != 3:
+        return None
+    cond = llvm.GetOperand(inst, 0)
+    cond_type = llvm.TypeOf(cond)
+    if llvm.TypeKind(cond_type) != INTEGER or llvm.IntWidth(cond_type) != 1:
+        return None
+    true_arm, false_arm = llvm.GetOperand(inst, 1), llvm.GetOperand(inst, 2)
+    if true_arm == false_arm or value not in (true_arm, false_arm):
+        return None
+    return cond, true_arm == value
 
 
 def _passes_to_reader(llvm: Llvm, call, entry) -> bool:
@@ -974,11 +1071,19 @@ def _passes_to_reader(llvm: Llvm, call, entry) -> bool:
     return passed
 
 
-def _entry_reads(llvm: Llvm, entry, allow_phi: bool, allow_calls: bool = True) -> tuple[list, list, list, list, list]:
+def _entry_reads(
+    llvm: Llvm,
+    entry,
+    allow_phi: bool,
+    allow_calls: bool = True,
+    allow_select: bool = False,
+) -> tuple[list, list, list, list, list, list, list]:
     """The loads of an entry's name pointer and length, the length-field
-    addresses, the PHIs that merge entries, and the calls that pass the entry
-    to a function that only reads it. Anything else stops the pass."""
-    name_loads, length_loads, length_fields, phis, calls = [], [], [], [], []
+    addresses, the PHIs that merge entries, the calls that pass the entry to a
+    function that only reads it, and the scalar selects that choose between the
+    entry (or its length field) and another pointer before reading. Anything
+    else stops the pass."""
+    name_loads, length_loads, length_fields, phis, calls, entry_selects, length_selects = [], [], [], [], [], [], []
     for user in _users(llvm, entry):
         if llvm.IsALoadInst(user) and llvm.TypeKind(llvm.TypeOf(user)) == POINTER:
             name_loads.append(user)
@@ -993,18 +1098,53 @@ def _entry_reads(llvm: Llvm, entry, allow_phi: bool, allow_calls: bool = True) -
                 raise _Skip("error name entry read at an unexpected offset")
             for load in _users(llvm, user):
                 ty = llvm.TypeOf(load)
-                if not llvm.IsALoadInst(load) or llvm.TypeKind(ty) != INTEGER or llvm.IntWidth(ty) != 64:
+                if llvm.IsALoadInst(load) and llvm.TypeKind(ty) == INTEGER and llvm.IntWidth(ty) == 64:
+                    length_loads.append(load)
+                elif allow_select and _select_arm(llvm, load, user) is not None:
+                    for sel_use in _users(llvm, load):
+                        sel_ty = llvm.TypeOf(sel_use)
+                        if not llvm.IsALoadInst(sel_use) or llvm.TypeKind(sel_ty) != INTEGER or llvm.IntWidth(sel_ty) != 64:
+                            raise _Skip("error name length used other than by a load")
+                    length_selects.append((load, user))
+                else:
                     raise _Skip("error name length used other than by a load")
-                length_loads.append(load)
             length_fields.append(user)
         elif allow_phi and llvm.IsAPHINode(user):
             phis.append(user)
         elif allow_calls and llvm.IsACallInst(user) and _passes_to_reader(llvm, user, entry):
             if user not in calls:
                 calls.append(user)
+        elif allow_select and _select_arm(llvm, user, entry) is not None:
+            _entry_reads(llvm, user, allow_phi=False, allow_calls=False, allow_select=False)
+            entry_selects.append(user)
         else:
             raise _Skip("error name entry used other than by reading it")
-    return name_loads, length_loads, length_fields, phis, calls
+    return name_loads, length_loads, length_fields, phis, calls, entry_selects, length_selects
+
+
+def _select_plan(llvm: Llvm, gep, entry_selects: list, length_selects: list):
+    """For selects reading an error-name entry (and/or its +8 length field),
+    verifies they all sit in one block under one (condition, polarity) and
+    returns `(earliest_select, condition, picks_table_on_true)`."""
+    if not entry_selects and not length_selects:
+        return None
+    arms = [(_select_arm(llvm, sel, gep), sel) for sel in entry_selects]
+    arms.extend((_select_arm(llvm, sel, lf), sel) for sel, lf in length_selects)
+    if any(arm is None for arm, _ in arms):
+        raise _Skip("error name entry used other than by reading it")
+    cond, picks_true = arms[0][0]
+    block = llvm.InstParent(arms[0][1])
+    select_set = set()
+    for (c, pt), sel in arms:
+        if c != cond or pt != picks_true or llvm.InstParent(sel) != block:
+            raise _Skip("error name entry used other than by reading it")
+        select_set.add(sel)
+    inst = llvm.FirstInstruction(block)
+    while inst:
+        if inst in select_set:
+            return inst, cond, picks_true
+        inst = llvm.NextInstruction(inst)
+    raise _Skip("error name entry used other than by reading it")
 
 
 def _error_name_function(llvm: Llvm, ctx, mod, names: list[bytes]):
@@ -1077,13 +1217,24 @@ def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) 
             index_type = llvm.TypeOf(index)
             if llvm.ABISize(td, llvm.GEPSourceType(user)) != 16 or llvm.TypeKind(index_type) != INTEGER or llvm.IntWidth(index_type) != 64:
                 raise _Skip("unexpected error name index")
-            reads = _entry_reads(llvm, user, allow_phi=True)
-            plans.append((user, index, reads))
+            try:
+                reads = _entry_reads(llvm, user, allow_phi=True, allow_select=True)
+                sel_plan = _select_plan(llvm, user, reads[5], reads[6])
+                if sel_plan is not None and any(reads[i] for i in (0, 1, 3, 4)):
+                    raise _Skip("error name entry used other than by reading it")
+            except _Skip as reason:
+                summary["function"] = llvm.name(llvm.BlockParent(llvm.InstParent(user)))
+                raise reason
+            plans.append((user, index, reads, sel_plan))
             for phi in reads[3]:
                 phis[phi] = None
         for phi in phis:
             # The merged pointer must itself be read only as an entry.
-            _entry_reads(llvm, phi, allow_phi=False)
+            try:
+                _entry_reads(llvm, phi, allow_phi=False)
+            except _Skip as reason:
+                summary["function"] = llvm.name(llvm.BlockParent(llvm.InstParent(phi)))
+                raise reason
     except _Skip as reason:
         llvm.save(mod, output)
         summary["skipped"] = str(reason)
@@ -1105,9 +1256,36 @@ def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) 
         llvm.SetAlignment(llvm.BuildStore(builder, name, slot), 8)
         length_at = llvm.BuildGEP2(builder, i8, slot, (P * 1)(llvm.ConstInt(i64, 8, 0)), 1, b"")
         llvm.SetAlignment(llvm.BuildStore(builder, length, length_at), 8)
+        return length_at
 
     slots = {phi: new_slot(phi) for phi in phis}
-    for gep, index, (name_loads, length_loads, length_fields, gep_phis, gep_calls) in plans:
+    for gep, index, (name_loads, length_loads, length_fields, gep_phis, gep_calls, entry_selects, length_selects), sel_plan in plans:
+        if sel_plan is not None:
+            first_sel, cond, picks_true = sel_plan
+            slot = new_slot(first_sel)
+            llvm.PositionBefore(builder, first_sel)
+            zero = llvm.ConstInt(i64, 0, 0)
+            # When the select takes the other pointer, `index` may not be read
+            # in the original program; index 0 is always in bounds in the offset table.
+            safe_index = (
+                llvm.BuildSelect(builder, cond, index, zero, b"")
+                if picks_true
+                else llvm.BuildSelect(builder, cond, zero, index, b"")
+            )
+            call = llvm.BuildCall2(builder, fn_type, fn, (P * 1)(safe_index), 1, b"")
+            name = llvm.BuildExtractValue(builder, call, 0, b"")
+            length = llvm.BuildExtractValue(builder, call, 1, b"")
+            length_at = store_pair(slot, name, length)
+            arm = 1 if picks_true else 2
+            for sel in entry_selects:
+                llvm.SetOperand(sel, arm, slot)
+            for sel, _ in length_selects:
+                llvm.SetOperand(sel, arm, length_at)
+            for field in length_fields:
+                llvm.Erase(field)
+            summary["spilled_reads"] += 1
+            llvm.Erase(gep)
+            continue
         call_slot = new_slot(gep) if gep_calls else None
         llvm.PositionBefore(builder, gep)
         call = llvm.BuildCall2(builder, fn_type, fn, (P * 1)(index), 1, b"")

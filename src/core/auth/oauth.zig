@@ -151,18 +151,18 @@ pub fn expiryTimestampMs(now_ms: i64, expires_in_seconds: i64) OAuthError!i64 {
 pub fn randomUrlSafeSecret(alloc: Allocator) ![]u8 {
     var entropy: [32]u8 = undefined;
     try io_mod.getIo().randomSecure(&entropy);
-    const encoded_len = std.base64.url_safe_no_pad.Encoder.calcSize(entropy.len);
+    const encoded_len = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).calcSize(entropy.len);
     const encoded = try alloc.alloc(u8, encoded_len);
-    _ = std.base64.url_safe_no_pad.Encoder.encode(encoded, &entropy);
+    _ = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).encode(encoded, &entropy);
     return encoded;
 }
 
 pub fn pkceChallengeAlloc(alloc: Allocator, verifier: []const u8) ![]u8 {
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(verifier, &digest, .{});
-    const encoded_len = std.base64.url_safe_no_pad.Encoder.calcSize(digest.len);
+    const encoded_len = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).calcSize(digest.len);
     const encoded = try alloc.alloc(u8, encoded_len);
-    _ = std.base64.url_safe_no_pad.Encoder.encode(encoded, &digest);
+    _ = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).encode(encoded, &digest);
     return encoded;
 }
 

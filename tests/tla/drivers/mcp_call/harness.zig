@@ -154,8 +154,7 @@ pub fn main(init: std.process.Init) !void {
         if (text.len == 0) continue;
         const parsed = try std.json.parseFromSlice(Input, alloc, text, .{});
         defer parsed.deinit();
-        const out = mcp_call.step(state, try event(parsed.value));
-        state = out.state;
+        const out = mcp_call.step(&state, try event(parsed.value));
         try writeLine(&stdout.interface, &state, out.effects());
     }
 }

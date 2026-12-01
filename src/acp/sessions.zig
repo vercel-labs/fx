@@ -3816,7 +3816,7 @@ fn listOnePage(
     var params_raw: ?[]const u8 = null;
     if (cursor) |value| {
         var params_out: std.Io.Writer.Allocating = .init(arena);
-        try std.json.Stringify.value(.{ .cursor = value }, .{}, &params_out.writer);
+        try text_utils.writeJsonCompact(.{ .cursor = value }, &params_out.writer);
         params_raw = params_out.written();
     }
     var msg = jsonrpc.Message{ .id = .{ .integer = request_id }, .method = "session/list", .params_raw = params_raw };

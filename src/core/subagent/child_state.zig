@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const domain = @import("domain.zig");
 const profiles = @import("../profiles/profiles.zig");
 const started_with_mod = @import("../profiles/started_with.zig");
@@ -628,7 +629,7 @@ pub const V2Children = struct {
     registry: ?Registry = null,
     /// Settings for children with no log yet, from their admission; taken
     /// when their work first opens them (D34). Keys and models owned.
-    seeds: std.array_hash_map.String(ChildSeed) = .empty,
+    seeds: collections.StringArrayMap(ChildSeed) = .empty,
 
     pub const ChildSeed = struct {
         preferences: session_codec.DurableSessionPreferences,
@@ -1884,7 +1885,7 @@ fn activeId(child: Child) ?[]const u8 {
 fn stringifyAlloc(arena: Allocator, value: anytype) Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     // An allocating writer fails only when it cannot grow.
-    std.json.Stringify.value(value, .{}, &out.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(value, &out.writer) catch return error.OutOfMemory;
     return out.written();
 }
 

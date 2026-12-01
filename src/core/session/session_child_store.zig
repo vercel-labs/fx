@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const io_mod = @import("../shared/io.zig");
 const artifact_digest = @import("artifact_digest.zig");
@@ -600,8 +601,8 @@ pub const MemoryBlobsForTesting = struct {
     alloc: Allocator,
     dir: ?[]const u8 = null,
     mutex: std.Io.Mutex = .init,
-    bodies: std.StringHashMapUnmanaged([]u8) = .empty,
-    records: std.array_hash_map.String(Blobs.Hash) = .empty,
+    bodies: collections.StringArrayMap([]u8) = .empty,
+    records: collections.StringArrayMap(Blobs.Hash) = .empty,
     refs: usize = 0,
     closed: bool = false,
     puts: usize = 0,

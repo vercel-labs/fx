@@ -169,7 +169,8 @@ pub fn collectRegularFileRoot(
 
     const file = try io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), absolute_path, .follow);
     defer file.close(io_mod.getIo());
-    var buffers: ScanBuffers = .{};
+    var buffers: ScanBuffers = undefined;
+    buffers.init();
     defer buffers.deinit(arena);
     const truncated_reason = try scanFileAt(arena, absolute_path, file, pattern, case_insensitive, &buffers, &matches);
 
@@ -194,7 +195,8 @@ pub fn countRegularFileRoot(
 
     const file = try io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), absolute_path, .follow);
     defer file.close(io_mod.getIo());
-    var buffers: ScanBuffers = .{};
+    var buffers: ScanBuffers = undefined;
+    buffers.init();
     defer buffers.deinit(arena);
     const file_count = try countFileAt(arena, absolute_path, file, pattern, case_insensitive, &buffers);
     return finishCount(.{
@@ -392,7 +394,8 @@ const ParallelScan = struct {
 
     fn run(self: *ParallelScan, worker: usize) void {
         const work = self.worker_arenas[worker].allocator();
-        var buffers: ScanBuffers = .{};
+        var buffers: ScanBuffers = undefined;
+        buffers.init();
         defer buffers.deinit(work);
         while (!self.stop.load(.acquire)) {
             const batch = self.next_batch.fetchAdd(1, .monotonic);
@@ -727,8 +730,9 @@ const LongLine = struct {
     /// Bytes seen so far.
     len: usize = 0,
     matched: bool = false,
-    /// The first `chunk_bytes` bytes plus one, kept for a match.
-    head: [chunk_bytes + 1]u8 = undefined,
+    /// The first `chunk_bytes` bytes plus one, allocated lazily only when a
+    /// line actually exceeds `chunk_bytes`. Owned by `scratch`.
+    head: []u8 = &.{},
     head_len: usize = 0,
     /// The last `pattern.len - 1` bytes seen, followed by room for as many
     /// from the next piece, so a match across two pieces is found.
@@ -736,6 +740,7 @@ const LongLine = struct {
     carry_len: usize = 0,
 
     fn deinit(self: *LongLine, scratch: Allocator) void {
+        scratch.free(self.head);
         scratch.free(self.window);
     }
 
@@ -751,6 +756,7 @@ const LongLine = struct {
     }
 
     fn add(self: *LongLine, scratch: Allocator, piece: []const u8, pattern: []const u8, case_insensitive: bool) Allocator.Error!void {
+        if (self.head.len == 0) self.head = try scratch.alloc(u8, chunk_bytes + 1);
         const take = @min(piece.len, self.head.len - self.head_len);
         @memcpy(self.head[self.head_len..][0..take], piece[0..take]);
         self.head_len += take;
@@ -783,14 +789,17 @@ const LongLine = struct {
     }
 };
 
-/// One worker's scan buffers, reused for every file it scans. ReleaseSafe fills
-/// each `undefined` buffer with 0xAA when it is created, so one set per file
-/// would cost a fill of 128 KiB per file.
+/// One worker's scan buffers, reused for every file it scans. Initialized via
+/// `init` so Zig does not materialize or copy a 64 KiB struct literal on start.
 const ScanBuffers = struct {
-    read: [chunk_bytes]u8 = undefined,
-    long: LongLine = .{},
+    read: [chunk_bytes]u8,
+    long: LongLine,
 
-    /// Frees the window that `long` allocated from `scratch`, the allocator the scans used.
+    fn init(self: *ScanBuffers) void {
+        self.long = .{};
+    }
+
+    /// Frees the buffers that `long` allocated from `scratch`, the allocator the scans used.
     fn deinit(self: *ScanBuffers, scratch: Allocator) void {
         self.long.deinit(scratch);
     }

@@ -4,6 +4,7 @@
 //! the top-level CLI dispatch.
 
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const builtin_commands = @import("../../builtins/commands.zig");
 const cli_flags = @import("cli_flags.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -115,7 +116,7 @@ fn runWithOutput(alloc: Allocator, args: []const [:0]const u8, output: anytype) 
             "{{\"cols\":{d},\"rows\":{d},\"epoch_ms\":{d},\"version\":",
             .{ parser.header.cols, parser.header.rows, parser.header.epoch_ms },
         );
-        try std.json.Stringify.value(parser.header.version, .{}, &summary.writer);
+        try text_utils.writeJsonCompact(parser.header.version, &summary.writer);
         try summary.writer.writeAll(",\"frames\":[");
     }
 
@@ -167,7 +168,7 @@ fn runWithOutput(alloc: Allocator, args: []const [:0]const u8, output: anytype) 
             if (!first_json_frame) try summary.writer.writeAll(",");
             first_json_frame = false;
             try summary.writer.print("{{\"delta_ms\":{d},\"kind\":", .{frame.delta_ms});
-            try std.json.Stringify.value(frameKindName(frame.kind), .{}, &summary.writer);
+            try text_utils.writeJsonCompact(frameKindName(frame.kind), &summary.writer);
             try summary.writer.print(",\"len\":{d}}}", .{frame.payload.len});
         }
 
@@ -275,7 +276,7 @@ fn writeFrameArtifacts(
         "{{\"index\":{d},\"delta_ms\":{d},\"elapsed_ms\":{d},\"kind\":",
         .{ index, frame.delta_ms, elapsed_ms },
     );
-    try std.json.Stringify.value(frameKindName(frame.kind), .{}, &out.writer);
+    try text_utils.writeJsonCompact(frameKindName(frame.kind), &out.writer);
     try out.writer.print(
         ",\"payload_len\":{d},\"size\":{{\"cols\":{d},\"rows\":{d}}},\"cursor\":{{\"row\":{d},\"col\":{d},\"visible\":{s}}},\"footer_candidates\":",
         .{
@@ -310,7 +311,7 @@ fn writeFramesManifest(
         "{{\"cols\":{d},\"rows\":{d},\"epoch_ms\":{d},\"version\":",
         .{ header.cols, header.rows, header.epoch_ms },
     );
-    try std.json.Stringify.value(header.version, .{}, &out.writer);
+    try text_utils.writeJsonCompact(header.version, &out.writer);
     try out.writer.print(
         ",\"frame_count\":{d},\"resize_count\":{d},\"stdout_bytes\":{d},\"frames_dir\":\"frames\"}}\n",
         .{ frame_count, resize_count, stdout_bytes },
@@ -355,7 +356,7 @@ fn writeVisibleMarkers(writer: anytype, snapshot: []const u8, markers: []const [
         if (std.mem.find(u8, snapshot, marker) == null) continue;
         if (!first) try writer.writeByte(',');
         first = false;
-        try std.json.Stringify.value(marker, .{}, writer);
+        try text_utils.writeJsonCompact(marker, writer);
     }
     try writer.writeByte(']');
 }

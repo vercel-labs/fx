@@ -456,7 +456,7 @@ pub const shell = ToolSpec{
         .name = "shell",
         .description = shell_description,
         .input_schema = .{
-            .properties = &shell_properties,
+            .properties = shell_runner_properties[0..shell_properties.len],
             .required = &.{"action"},
             .additional_properties = false,
         },
@@ -489,7 +489,7 @@ const shell_process_only = blk: {
         .name = "shell",
         .description = shell_process_description,
         .input_schema = .{
-            .properties = &shell_process_properties,
+            .properties = shell_process_runner_properties[0..shell_process_properties.len],
             .required = &.{"action"},
             .additional_properties = false,
         },

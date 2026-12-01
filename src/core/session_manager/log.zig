@@ -32,6 +32,26 @@ const crc_suffix_len = crc_field.len + 8 + "\"}\n".len;
 /// tables instead of one byte per step ("slicing by 8"). Every line of a
 /// resume and every page read is checked, so this is on the hot path.
 pub fn crc32c(bytes: []const u8) u32 {
+    if (comptime builtin.target.cpu.arch == .aarch64 and std.Target.aarch64.featureSetHas(builtin.target.cpu.features, .crc)) {
+        var c: u32 = 0xFFFF_FFFF;
+        var i: usize = 0;
+        while (i + 8 <= bytes.len) : (i += 8) {
+            const word = std.mem.readInt(u64, bytes[i..][0..8], .little);
+            c = asm ("crc32cx %[out:w], %[in:w], %[w]"
+                : [out] "=r" (-> u32),
+                : [in] "r" (c),
+                  [w] "r" (word),
+            );
+        }
+        for (bytes[i..]) |byte| {
+            c = asm ("crc32cb %[out:w], %[in:w], %[b:w]"
+                : [out] "=r" (-> u32),
+                : [in] "r" (c),
+                  [b] "r" (@as(u32, byte)),
+            );
+        }
+        return ~c;
+    }
     const t = &crc_tables;
     var c: u32 = 0xFFFF_FFFF;
     var i: usize = 0;

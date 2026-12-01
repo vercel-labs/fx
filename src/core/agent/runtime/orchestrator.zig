@@ -879,7 +879,7 @@ fn projected_read_tool_result_arguments(
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    std.json.Stringify.value(std.json.Value{ .object = request }, .{}, &out.writer) catch
+    text_utils.writeJsonCompact(std.json.Value{ .object = request }, &out.writer) catch
         return error.OutOfMemory;
     return try out.toOwnedSlice();
 }
@@ -979,7 +979,7 @@ fn projectLegacyTerminalExecArguments(
     }
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    std.json.Stringify.value(run, .{}, &out.writer) catch
+    text_utils.writeJsonCompact(run, &out.writer) catch
         return error.OutOfMemory;
     return try out.toOwnedSlice();
 }
@@ -1335,7 +1335,7 @@ fn project_subagent_result_content(
     }
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    std.json.Stringify.value(compact, .{}, &out.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(compact, &out.writer) catch return error.OutOfMemory;
     return try out.toOwnedSlice();
 }
 
@@ -1771,7 +1771,7 @@ fn normalized_terminal_request_arguments(
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    std.json.Stringify.value(args, .{}, &out.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(args, &out.writer) catch return error.OutOfMemory;
     return try out.toOwnedSlice();
 }
 
@@ -1808,7 +1808,7 @@ fn normalized_subagent_request_arguments(
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    std.json.Stringify.value(std.json.Value{ .object = request }, .{}, &out.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(std.json.Value{ .object = request }, &out.writer) catch return error.OutOfMemory;
     return try out.toOwnedSlice();
 }
 
@@ -7155,6 +7155,7 @@ fn prepareSkillCatalog(
 /// advertised. The result lives in `agent`; what the turn keeps or notes
 /// goes in `finalization`, so every save of the turn records it (D103).
 fn toolboxMenu(
+    alloc: Allocator,
     arena: Allocator,
     deps: *const AgentRuntimeDeps,
     config: Config,
@@ -7174,7 +7175,7 @@ fn toolboxMenu(
     // The toolbox tool is one of fx's own tools, so a build without them,
     // such as libfx, never advertises it and lists no menu.
     if (!builtin_tools_built or !toolbox.isAdvertised(config.advertised_tool_names)) return null;
-    try agent.restoreToolboxMenu(arena, job.history, attempt);
+    try agent.restoreToolboxMenu(alloc, arena, job.history, attempt);
     // Once the conversation keeps its menu, each entry's kind and name are
     // all a request needs: the change hash and the change note read only
     // those, so the descriptions and the shared-name scan are skipped.
@@ -7196,7 +7197,7 @@ fn toolboxMenu(
     }
     // A skipped skill is told where the skills are listed, as the catalog did.
     const lead = if (kept) "" else (try skill_runtime.discoveryWarningMarker(arena, config.skill_catalog.diagnostics)) orelse "";
-    const decided = try keptToolboxMenu(arena, &agent.toolbox_menu, entries.items, lead, .{
+    const decided = try keptToolboxMenu(alloc, arena, &agent.toolbox_menu, entries.items, lead, .{
         .max_bytes = skill_runtime.skillListBudget(config.context_limits, context_window),
     });
     if (decided.shortened) {
@@ -7258,6 +7259,7 @@ fn appendSkillEntries(
 /// when it has one, so its bytes never change (`Toolbox.tla` MenuFixed),
 /// otherwise a new one rendered from `entries` and kept in `kept`.
 fn keptToolboxMenu(
+    alloc: Allocator,
     arena: Allocator,
     kept: *runtime_agent.ToolboxMenu,
     entries: []const toolbox.Entry,
@@ -7271,63 +7273,66 @@ fn keptToolboxMenu(
         return .{ .menu = menu, .note = try toolbox.renderChangeNote(arena, entries) };
     }
     const bounded = try toolbox.renderBounded(arena, entries, limits);
-    kept.keep(lead, bounded.menu, hash);
+    try kept.keep(alloc, lead, bounded.menu, hash);
     debug_trace.logf("toolbox", "menu kept bytes={d} entries={d} shortened={}", .{ bounded.menu.len, entries.len, bounded.shortened });
     // Only a new menu is news: a kept one shortens nothing again.
     return .{ .menu = kept.get().?, .note = null, .shortened = bounded.shortened };
 }
 
 test "a toolbox change noted before a compaction is noted again after it, and the menu stays" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var agent: runtime_agent.Agent = .{};
-    defer agent.deinit(std.testing.allocator);
+    defer agent.deinit(alloc);
     const first = [_]toolbox.Entry{ .{ .kind = .mcp_server, .name = "fixture" }, .{ .kind = .mcp_server, .name = "outside" } };
     const now = first[0..1];
 
-    const sent = try keptToolboxMenu(arena, &agent.toolbox_menu, &first, "", .{});
+    const sent = try keptToolboxMenu(alloc, arena, &agent.toolbox_menu, &first, "", .{});
     const menu = try arena.dupe(u8, sent.menu);
-    try std.testing.expect((try keptToolboxMenu(arena, &agent.toolbox_menu, now, "", .{})).note != null);
-    try std.testing.expectEqual(@as(?[]const u8, null), (try keptToolboxMenu(arena, &agent.toolbox_menu, now, "", .{})).note);
+    try std.testing.expect((try keptToolboxMenu(alloc, arena, &agent.toolbox_menu, now, "", .{})).note != null);
+    try std.testing.expectEqual(@as(?[]const u8, null), (try keptToolboxMenu(alloc, arena, &agent.toolbox_menu, now, "", .{})).note);
 
     // The compaction drops the turn that held the note.
-    agent.dropHistory(std.testing.allocator);
-    const after = try keptToolboxMenu(arena, &agent.toolbox_menu, now, "", .{});
+    agent.dropHistory(alloc);
+    const after = try keptToolboxMenu(alloc, arena, &agent.toolbox_menu, now, "", .{});
     try std.testing.expectEqualStrings(menu, after.menu);
     try std.testing.expect(std.mem.find(u8, after.note.?, "MCP servers: fixture") != null);
-    try std.testing.expectEqual(@as(?[]const u8, null), (try keptToolboxMenu(arena, &agent.toolbox_menu, now, "", .{})).note);
+    try std.testing.expectEqual(@as(?[]const u8, null), (try keptToolboxMenu(alloc, arena, &agent.toolbox_menu, now, "", .{})).note);
 
     // Nothing changed since the menu: a compaction adds no note.
-    agent.dropHistory(std.testing.allocator);
-    try std.testing.expectEqual(@as(?[]const u8, null), (try keptToolboxMenu(arena, &agent.toolbox_menu, &first, "", .{})).note);
+    agent.dropHistory(alloc);
+    try std.testing.expectEqual(@as(?[]const u8, null), (try keptToolboxMenu(alloc, arena, &agent.toolbox_menu, &first, "", .{})).note);
 }
 
 test "the toolbox menu stays as first sent, and each change is noted once" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var kept: runtime_agent.ToolboxMenu = .{};
+    defer kept.clear(alloc);
     const first = [_]toolbox.Entry{.{ .kind = .skill, .name = "review", .description = "Review a change." }};
     const added = first ++ [_]toolbox.Entry{.{ .kind = .mcp_server, .name = "linear" }};
 
-    const sent = try keptToolboxMenu(arena, &kept, &first, "", .{});
+    const sent = try keptToolboxMenu(alloc, arena, &kept, &first, "", .{});
     try std.testing.expectEqual(@as(?[]const u8, null), sent.note);
     try std.testing.expect(std.mem.find(u8, sent.menu, "- review") != null);
     const menu = try arena.dupe(u8, sent.menu);
 
     // A server added later leaves the menu's bytes alone and is noted.
-    const changed = try keptToolboxMenu(arena, &kept, &added, "", .{});
+    const changed = try keptToolboxMenu(alloc, arena, &kept, &added, "", .{});
     try std.testing.expectEqualStrings(menu, changed.menu);
     try std.testing.expect(std.mem.find(u8, changed.note.?, "MCP servers: linear") != null);
 
     // The same change isn't noted twice.
-    const again = try keptToolboxMenu(arena, &kept, &added, "", .{});
+    const again = try keptToolboxMenu(alloc, arena, &kept, &added, "", .{});
     try std.testing.expectEqualStrings(menu, again.menu);
     try std.testing.expectEqual(@as(?[]const u8, null), again.note);
 
     // Going back is a change too, and the menu still doesn't move.
-    const back = try keptToolboxMenu(arena, &kept, &first, "", .{});
+    const back = try keptToolboxMenu(alloc, arena, &kept, &first, "", .{});
     try std.testing.expectEqualStrings(menu, back.menu);
     try std.testing.expect(back.note != null);
 }
@@ -7643,7 +7648,7 @@ fn processQueuedPromptInner(
         }
     }
     agent.restoreRequestTokenCalibration(job.history, job.model);
-    const toolbox_menu = try toolboxMenu(arena, deps, config, agent, job, finalization, if (skill_section) |*section| section else null, request_capabilities.context_window, &within_turn_suffix);
+    const toolbox_menu = try toolboxMenu(lifecycle.outcome_allocator, arena, deps, config, agent, job, finalization, if (skill_section) |*section| section else null, request_capabilities.context_window, &within_turn_suffix);
     try appendStablePromptContext(arena, deps, config, toolbox_menu orelse if (skill_section) |section| section.text else null, &stable_prefix);
     // The session's start context, from SessionStart or SubagentStart, is the same in every request of the
     // session, so each turn of the session puts it in its stable instructions.
@@ -8973,6 +8978,51 @@ const LoopResultScope = struct {
     }
 };
 
+/// Per-step resources owned by one iteration of `processQueuedPromptLoop`.
+/// Keeping cleanup in two out-of-line helpers avoids repeating 10 defer
+/// chains at every `try`, `return`, `continue`, and `break` inside the loop.
+const StepExitScope = struct {
+    deps: *const AgentRuntimeDeps,
+    finalization: *TurnFinalizationGuard,
+    arena: Allocator,
+    turn_id: u64,
+    cancel_flag: *std.atomic.Value(bool),
+    stream_ctx: ?*runtime_assistant_stream.StreamChunkContext = null,
+    held_live_call: ?*?types.ModelCallRecord = null,
+    recovery_has_unexecuted_tool_start: ?*bool = null,
+    request_recovery: ?*runtime_request_recovery.RequestRecovery = null,
+    stream_result: ?*runtime_gateway_step.StreamResult = null,
+    stream_result_set: ?*bool = null,
+    preparation_batch: ?*tool_preparation.ReadyCallBatch = null,
+    settled_vision_ids: ?*std.ArrayList(usize) = null,
+
+    noinline fn releaseOnError(self: *const StepExitScope) void {
+        if (self.request_recovery) |rr| {
+            self.finalization.request_closed = rr.isClosed();
+            rr.endWithError();
+        }
+    }
+
+    noinline fn release(self: *const StepExitScope) void {
+        if (self.settled_vision_ids) |list| mem_utils.deinitList(self.arena, list);
+        if (self.preparation_batch) |batch| batch.deinit(self.arena, self.arena);
+        if (self.stream_result_set) |set| {
+            if (set.*) self.stream_result.?.deinit(self.arena);
+        }
+        if (self.request_recovery) |rr| rr.deinit();
+        if (self.recovery_has_unexecuted_tool_start) |has_start| {
+            if (has_start.* and self.finalization.outcome != .paused) {
+                settle_deferred_tool_starts(self.deps, self.stream_ctx.?, self.arena, self.turn_id, self.cancel_flag);
+            }
+        }
+        if (self.held_live_call) |held_ptr| {
+            if (held_ptr.*) |held| publishHeldModelCall(self.deps, held);
+        }
+        if (self.stream_ctx) |ctx| ctx.deinit();
+        if (self.deps.observer) |observer| observer.endStep();
+    }
+};
+
 fn processQueuedPromptLoop(
     deps: *const AgentRuntimeDeps,
     semantic_presentation: ?runtime_assistant_stream.SemanticPresentationSink,
@@ -9276,7 +9326,15 @@ fn processQueuedPromptLoop(
         length_resend_effort = null;
         const step_effort = resend_effort orelse config.effort;
         if (deps.observer) |observer| observer.beginStep(current_step_index);
-        defer if (deps.observer) |observer| observer.endStep();
+        var step_scope: StepExitScope = .{
+            .deps = deps,
+            .finalization = finalization,
+            .arena = arena,
+            .turn_id = turn_id,
+            .cancel_flag = config.cancel_flag,
+        };
+        defer step_scope.release();
+        errdefer step_scope.releaseOnError();
         const step_ctx: TraceContext = .{ .turn_id = turn_id, .step_id = debug_trace.nextStepId(), .subagent_id = config.subagent_id };
         const presentation_group_id = runtime_tool_presentation.presentationGroupForStep(
             active_presentation_group_id,
@@ -9373,7 +9431,7 @@ fn processQueuedPromptLoop(
                 .presentation_group_id = presentation_group_id,
             },
         };
-        defer stream_ctx.deinit();
+        step_scope.stream_ctx = &stream_ctx;
 
         if (restore_recovery_source) {
             const checkpoint = job.recovery_checkpoint.?;
@@ -9435,7 +9493,7 @@ fn processQueuedPromptLoop(
         // A call whose attempt showed text, shown once the step accepts the
         // attempt or a retry has given that text back (`noteSettledCall`).
         var held_live_call: ?types.ModelCallRecord = null;
-        defer if (held_live_call) |held| publishHeldModelCall(deps, held);
+        step_scope.held_live_call = &held_live_call;
         // The current failure's HTTP error notice is already on screen.
         var http_failure_notice_shown = false;
         // The next send reads the stored credential again, after a sign-in.
@@ -9455,11 +9513,7 @@ fn processQueuedPromptLoop(
         var request_images_last_refused: ?usize = null;
         var recovery_has_unexecuted_tool_start = false;
         var successful_recovery_strategy: ?resend_strategy.Strategy = null;
-        defer {
-            if (recovery_has_unexecuted_tool_start and finalization.outcome != .paused) {
-                settle_deferred_tool_starts(deps, &stream_ctx, arena, turn_id, config.cancel_flag);
-            }
-        }
+        step_scope.recovery_has_unexecuted_tool_start = &recovery_has_unexecuted_tool_start;
         // This step's model request, recovered by `src/core/recovery/`: it
         // decides when to resend after a transient failure, and the status
         // line says so. Prefill, language, image-size, and overflow retries
@@ -9469,13 +9523,7 @@ fn processQueuedPromptLoop(
         request_recovery.sign_in_closed_flag = config.recovery_sign_in_closed_flag;
         request_recovery.retry_budget_ms = config.recovery_retry_budget_ms;
         if (config.recovery_retry_budget_exhausted) |out| out.* = false;
-        // `deinit` clears a status still shown on every exit; an error exit
-        // reports `failed` first.
-        defer request_recovery.deinit();
-        errdefer request_recovery.endWithError();
-        // The caller ends a turn this step's error leaves; it reads here
-        // whether fx closed the request for a closed window.
-        errdefer finalization.request_closed = request_recovery.isClosed();
+        step_scope.request_recovery = &request_recovery;
         const resumed = recovery_resume;
         recovery_resume = null;
         if (try request_recovery.start(route_fast_mode, resumed) == null) {
@@ -10036,7 +10084,7 @@ fn processQueuedPromptLoop(
                                 try runtimeContextTexts(arena, current_runtime_context.items)
                             else
                                 &.{},
-                            .toolbox_menu = try agent.compactionToolboxMenu(arena, compaction_history),
+                            .toolbox_menu = try agent.compactionToolboxMenu(lifecycle.outcome_allocator, arena, compaction_history),
                             // The effort this compaction's request named.
                             .reasoning_anchor = if (!takes_effort_updates) null else if (effort_anchor) |*anchor| anchor.label() else null,
                             .fold_every_turn = refold_kept != null,
@@ -11235,7 +11283,7 @@ fn processQueuedPromptLoop(
                         malformed_tool_call_feedbacks += 1;
                         const feedback = malformed_tool_call_feedbacks <= malformed_tool_call_max_feedbacks;
                         const tool_name = malformedCallToolName(deps.tool_registry, attempt_completion);
-                        debug_trace.eventf("agent", if (feedback) "malformed_tool_call_feedback" else "malformed_tool_call_failed", step_ctx, "count={d} tool={s} tool_call_count={d}", .{
+                        debug_trace.eventfDynamic("agent", if (feedback) "malformed_tool_call_feedback" else "malformed_tool_call_failed", step_ctx, "count={d} tool={s} tool_call_count={d}", .{
                             malformed_tool_call_feedbacks,
                             tool_name orelse "",
                             attempt_completion.tool_calls.len,
@@ -11428,7 +11476,8 @@ fn processQueuedPromptLoop(
             if (vision_mode != .required) configured_first_tool_choice_pending = false;
             break;
         }
-        defer if (stream_result_set) stream_result.deinit(arena);
+        step_scope.stream_result = &stream_result;
+        step_scope.stream_result_set = &stream_result_set;
         // The accepted call's line, after its text and before its tools.
         if (held_live_call) |held| publishHeldModelCall(deps, held);
         held_live_call = null;
@@ -12086,7 +12135,7 @@ fn processQueuedPromptLoop(
                 // One nudge per stall, and never past the step limit
                 // (`tests/tla/agent_runtime/EmptyReply.tla` NoDoubleNudge, StepsBounded).
                 const nudge = !empty_reply_nudged and agent_steps.allowsStep(config.agent_step_limit, step + 1);
-                debug_trace.eventf("agent", if (nudge) "empty_reply_nudge" else "empty_reply_failed", step_ctx, "provider_finish_reason={s} after_nudge={s}", .{
+                debug_trace.eventfDynamic("agent", if (nudge) "empty_reply_nudge" else "empty_reply_failed", step_ctx, "provider_finish_reason={s} after_nudge={s}", .{
                     provider_reason,
                     if (empty_reply_nudged) "true" else "false",
                 });
@@ -12443,7 +12492,7 @@ fn processQueuedPromptLoop(
                 err,
             );
         };
-        defer preparation_batch.deinit(arena, arena);
+        step_scope.preparation_batch = &preparation_batch;
         var classifier_ctx: PreparationClassifierContext = .{
             .deps = deps,
         };
@@ -12686,7 +12735,7 @@ fn processQueuedPromptLoop(
             malformed_arguments_retry.observe(tool_call);
         }
         var settled_vision_ids: std.ArrayList(usize) = .empty;
-        defer mem_utils.deinitList(arena, &settled_vision_ids);
+        step_scope.settled_vision_ids = &settled_vision_ids;
         var parallel_skip_until: usize = 0;
         for (prepared_tool_calls, 0..) |prepared_tool_call, tool_call_index| {
             if (tool_call_index < parallel_skip_until) continue;

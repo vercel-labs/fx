@@ -2531,13 +2531,16 @@ const max_reserved_reason_bytes = 256;
 /// records the field that failed; the rest of the profile still loads.
 fn parseShortcutsSetting(alloc: Allocator, settings: *Settings, value: std.json.Value) !void {
     var problem: shortcut_rules.Problem = .{};
-    const map = shortcut_rules.parseJsonObjectChecked(value, &problem) catch {
+    shortcut_rules.validateJsonObject(value, &problem) catch {
         settings.shortcut_problem = try shortcutProblemKey(alloc, problem);
         return;
     };
     const stored = try alloc.create(shortcut_rules.Map);
     errdefer alloc.destroy(stored);
-    stored.* = map;
+    shortcut_rules.parseJsonObjectCheckedInto(value, &problem, stored) catch {
+        settings.shortcut_problem = try shortcutProblemKey(alloc, problem);
+        return;
+    };
     settings.shortcuts = stored;
 }
 
@@ -2784,7 +2787,7 @@ fn writeJsonValue(writer: anytype, value: std.json.Value) !void {
         .bool => |b| try writer.writeAll(if (b) "true" else "false"),
         .integer => |i| try writer.print("{d}", .{i}),
         .float => |f| try writer.print("{d}", .{f}),
-        .string => |s| try std.json.Stringify.value(s, .{}, writer),
+        .string => |s| try text_utils.writeJsonCompact(s, writer),
         .array => |arr| {
             try writer.writeByte('[');
             for (arr.items, 0..) |item, idx| {
@@ -2800,7 +2803,7 @@ fn writeJsonValue(writer: anytype, value: std.json.Value) !void {
             while (it.next()) |entry| {
                 if (!first) try writer.writeByte(',');
                 first = false;
-                try std.json.Stringify.value(entry.key_ptr.*, .{}, writer);
+                try text_utils.writeJsonCompact(entry.key_ptr.*, writer);
                 try writer.writeByte(':');
                 try writeJsonValue(writer, entry.value_ptr.*);
             }
@@ -5776,7 +5779,7 @@ test "the settings list gives the types, values, and bounds the settings parser 
         const layer: SettingsLayer = if (key.where == .project_safe) .project else .profile;
         const wrong = switch (key.kind) {
             .string, .string_or_null => try alloc.dupe(u8, "5"),
-            .switches => try alloc.print("{{\"{s}\": \"wrong\"}}", .{key.children[0]}),
+            .switches => try alloc.print("{{\"{s}\": \"wrong\"}}", .{key.children()[0]}),
             .refused => try alloc.dupe(u8, "true"),
             else => try alloc.dupe(u8, "\"wrong\""),
         };
@@ -5787,11 +5790,11 @@ test "the settings list gives the types, values, and bounds the settings parser 
         if (key.kind != .refused) {
             const right = switch (key.kind) {
                 .boolean => try alloc.dupe(u8, "true"),
-                .integer => try alloc.print("{d}", .{key.minimum orelse 0}),
-                .string => try alloc.print("\"{s}\"", .{if (key.values.len > 0) key.values[0] else "dark"}),
+                .integer => try alloc.print("{d}", .{key.minimum() orelse 0}),
+                .string => try alloc.print("\"{s}\"", .{if (key.values().len > 0) key.values()[0] else "dark"}),
                 .string_or_null => try alloc.dupe(u8, "\"auto\""),
                 .strings => try alloc.dupe(u8, "[]"),
-                .switches => try alloc.print("{{\"{s}\": true}}", .{key.children[0]}),
+                .switches => try alloc.print("{{\"{s}\": true}}", .{key.children()[0]}),
                 else => try alloc.dupe(u8, "{}"),
             };
             defer alloc.free(right);
@@ -5802,12 +5805,12 @@ test "the settings list gives the types, values, and bounds the settings parser 
 
         // A map's values are checked by its own tests; a plain string key
         // takes each listed value as its whole value.
-        if (key.kind == .string) for (key.values) |value| {
+        if (key.kind == .string) for (key.values()) |value| {
             const json = try alloc.print("\"{s}\"", .{value});
             defer alloc.free(json);
             try expectSettingForTest(layer, key.name, json, true);
         };
-        if (key.minimum) |minimum| {
+        if (key.minimum()) |minimum| {
             const at = try alloc.print("{d}", .{minimum});
             defer alloc.free(at);
             const below = try alloc.print("{d}", .{minimum - 1});
@@ -5815,7 +5818,7 @@ test "the settings list gives the types, values, and bounds the settings parser 
             try expectSettingForTest(layer, key.name, at, true);
             try expectSettingForTest(layer, key.name, below, false);
         }
-        if (key.maximum) |maximum| {
+        if (key.maximum()) |maximum| {
             const at = try alloc.print("{d}", .{maximum});
             defer alloc.free(at);
             const above = try alloc.print("{d}", .{maximum + 1});
@@ -5823,7 +5826,7 @@ test "the settings list gives the types, values, and bounds the settings parser 
             try expectSettingForTest(layer, key.name, at, true);
             try expectSettingForTest(layer, key.name, above, false);
         }
-        if (key.max_items) |max_items| {
+        if (key.maxItems()) |max_items| {
             var items: std.Io.Writer.Allocating = .init(alloc);
             defer items.deinit();
             try items.writer.writeAll("[\"slug-0\"");
@@ -5842,7 +5845,7 @@ test "the settings list gives the types, values, and bounds the settings parser 
 test "the settings list names every value the settings enums accept" {
     const listed = struct {
         fn has(name: []const u8, value: []const u8) bool {
-            for (settings_keys.find(name).?.values) |listed_value| {
+            for (settings_keys.find(name).?.values()) |listed_value| {
                 if (std.mem.eql(u8, listed_value, value)) return true;
             }
             return false;
@@ -5857,7 +5860,7 @@ test "the settings list names every value the settings enums accept" {
         if (types.parseCredentialSource(@tagName(source)) != null) try std.testing.expect(listed.has("credential_source", @tagName(source)));
     }
     for (std.meta.tags(tool_placement.Placement)) |placement| try std.testing.expect(listed.has("tool_placement", @tagName(placement)));
-    try std.testing.expectEqual(std.meta.tags(tool_placement.Placement).len, settings_keys.find("tool_placement").?.values.len);
+    try std.testing.expectEqual(std.meta.tags(tool_placement.Placement).len, settings_keys.find("tool_placement").?.values().len);
 }
 
 test "experimental.monitor is read from the profile only and stays off by default" {

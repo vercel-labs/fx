@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../../shared/text_utils.zig");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
 const json_depth = @import("../../shared/json_depth.zig");
 const json_number = @import("../json_number.zig");
@@ -244,7 +245,7 @@ pub fn repairArgumentTypes(arena: Allocator, input_schema_json: []const u8, argu
     var remaining: usize = 4096;
     checkValueBounds(arguments, 0, &remaining) catch return null;
     var out: std.Io.Writer.Allocating = .init(arena);
-    std.json.Stringify.value(arguments, .{}, &out.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(arguments, &out.writer) catch return error.OutOfMemory;
     if (out.written().len > limits.max_argument_bytes) return null;
     return .{ .arguments_json = out.written(), .fields = fields.items };
 }
@@ -541,7 +542,7 @@ fn optionalBoundedString(object: std.json.ObjectMap, name: []const u8, max_bytes
 
 fn boundedJsonLength(value: std.json.Value, max_bytes: usize) Error!usize {
     var counter: std.Io.Writer.Discarding = .init(&.{});
-    std.json.Stringify.value(value, .{}, &counter.writer) catch return error.MetadataLimitExceeded;
+    text_utils.writeJsonCompact(value, &counter.writer) catch return error.MetadataLimitExceeded;
     if (counter.fullCount() > max_bytes) return error.MetadataLimitExceeded;
     return @intCast(counter.fullCount());
 }
@@ -549,7 +550,7 @@ fn boundedJsonLength(value: std.json.Value, max_bytes: usize) Error!usize {
 fn stringifyValueAlloc(alloc: Allocator, value: std.json.Value, max_bytes: usize) Error![]u8 {
     var output: std.Io.Writer.Allocating = .init(alloc);
     defer output.deinit();
-    std.json.Stringify.value(value, .{}, &output.writer) catch |err| switch (err) {
+    text_utils.writeJsonCompact(value, &output.writer) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
     };
     if (output.writer.buffered().len > max_bytes) return error.MetadataLimitExceeded;
@@ -557,10 +558,11 @@ fn stringifyValueAlloc(alloc: Allocator, value: std.json.Value, max_bytes: usize
 }
 
 fn validBase64(alloc: Allocator, value: []const u8) Error!bool {
-    const decoded_len = std.base64.standard.Decoder.calcSizeForSlice(value) catch return false;
+    const decoder = @import("../../shared/base64_decode.zig").standard;
+    const decoded_len = decoder.calcSizeForSlice(value) catch return false;
     const decoded = try alloc.alloc(u8, decoded_len);
     defer alloc.free(decoded);
-    std.base64.standard.Decoder.decode(decoded, value) catch return false;
+    decoder.decode(decoded, value) catch return false;
     return true;
 }
 
@@ -1069,8 +1071,8 @@ fn expectRepairLaws(arena: Allocator, schema_json: []const u8, arguments_json: [
         } else {
             var old_text: std.Io.Writer.Allocating = .init(arena);
             var new_text: std.Io.Writer.Allocating = .init(arena);
-            try std.json.Stringify.value(old, .{}, &old_text.writer);
-            try std.json.Stringify.value(new, .{}, &new_text.writer);
+            try text_utils.writeJsonCompact(old, &old_text.writer);
+            try text_utils.writeJsonCompact(new, &new_text.writer);
             try std.testing.expectEqualStrings(old_text.written(), new_text.written());
         }
     }

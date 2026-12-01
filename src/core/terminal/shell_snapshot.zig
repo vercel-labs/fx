@@ -17,6 +17,7 @@
 //! TLA+ model: `tests/tla/terminal/ShellSnapshot.tla`.
 
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
@@ -160,7 +161,7 @@ pub const Generation = struct {
     shell_path: []const u8 = "",
     environ: Environ.Map,
     replay: []const u8 = "",
-    names: std.StringHashMapUnmanaged(void) = .empty,
+    names: collections.StringArrayMap(void) = .empty,
     zdotdir: ?[]const u8 = null,
     fingerprint: Fingerprint = .{},
     // Guarded by the owning Owner's mutex.
@@ -401,9 +402,9 @@ pub const Owner = struct {
     retired: ?*Generation = null,
     dirty: bool = false,
     epoch: u64 = 0,
-    next_id: u64 = 1,
+    next_id: u64 = 0,
     capture_thread: ?std.Thread = null,
-    capture_fn: CaptureFn = captureWithShell,
+    capture_fn: ?CaptureFn = null,
     capture_environ: ?*const Environ.Map = null,
     failed_shell: [std.Io.Dir.max_path_bytes]u8 = undefined,
     failed_shell_len: usize = 0,
@@ -656,8 +657,8 @@ pub const Owner = struct {
     fn finishCaptureLocked(self: *Owner, pending: *const PendingCapture, outcome: CaptureOutcome) void {
         switch (outcome) {
             .ready => |generation| {
-                generation.id = self.next_id;
                 self.next_id += 1;
+                generation.id = self.next_id;
                 generation.epoch = pending.epoch;
                 generation.fingerprint = pending.fingerprint;
                 if (generation.zdotdir) |zdotdir| {
@@ -739,7 +740,8 @@ pub const Owner = struct {
 
 fn runPendingCapture(pending: *PendingCapture) void {
     const owner = pending.owner;
-    const outcome = owner.capture_fn(.{
+    const capture_fn = owner.capture_fn orelse captureWithShell;
+    const outcome = capture_fn(.{
         .shell_path = pending.shell_path,
         .cwd = pending.cwd,
         .environ = owner.capture_environ,

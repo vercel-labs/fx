@@ -4,6 +4,7 @@
 //! the push succeeds. Outside code imports `vercel.zig`, not this file.
 
 const std = @import("std");
+const collections = @import("../../shared/collections.zig");
 const io_mod = @import("../../shared/io.zig");
 const indexer = @import("../../indexer/indexer.zig");
 const config_write = @import("../config_write.zig");
@@ -248,7 +249,7 @@ const Node = struct {
     mode: u32,
 };
 
-const NodeMap = std.array_hash_map.String(Node);
+const NodeMap = collections.StringArrayMap(Node);
 
 const Listing = struct {
     nodes: NodeMap,

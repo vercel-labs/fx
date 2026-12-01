@@ -297,10 +297,26 @@ class LinuxPlatformTests(unittest.TestCase):
         self.assertEqual({"main": 0x10FE670, "fx.foo bar": 0x10FE680}, found)
 
         self.assertEqual(["dead"], linux.check_applied_order(["main", "dead", "fx.foo bar"], found, removed))
+        folded = {**found, "fx.folded": 0x10FE670}
+        self.assertEqual(
+            ["dead"],
+            linux.check_applied_order(["main", "dead", "fx.foo bar", "fx.folded"], folded, removed),
+        )
+        with self.assertRaisesRegex(PgsoError, "did not apply the profile function order"):
+            linux.check_applied_order(["fx.foo bar", "main", "fx.folded"], folded, removed)
         with self.assertRaisesRegex(PgsoError, "not removed"):
             linux.check_applied_order(["main", "gone"], found, removed)
         with self.assertRaisesRegex(PgsoError, "did not apply the profile function order"):
             linux.check_applied_order(["fx.foo bar", "main"], found, removed)
+
+    def test_candidate_link_stderr_allows_only_crt1_addrsig_warning(self) -> None:
+        linux.check_candidate_link_stderr("")
+        linux.check_candidate_link_stderr(
+            "ld.lld: warning: /cache/crt1.o: --icf=safe conservatively ignores "
+            "SHT_LLVM_ADDRSIG [index 6] with sh_link=0 (likely created using objcopy or ld -r)\n"
+        )
+        with self.assertRaisesRegex(PgsoError, "unexpected candidate linker stderr"):
+            linux.check_candidate_link_stderr("ld.lld: warning: other.o: something else\n")
 
     def test_public_api_keeps_every_symbol_the_seed_defines(self) -> None:
         with mock.patch.object(
@@ -373,6 +389,7 @@ class LinuxPlatformTests(unittest.TestCase):
                 elif "--symbols" in argv:
                     stdout = "     1: 0000000000000000    16 FUNC    LOCAL  DEFAULT    3 fx.main\n"
                 else:
+                    self.assertIn("--icf=safe", argv)
                     map_path = next(item for item in argv if item.startswith("-Map="))
                     pathlib.Path(map_path.removeprefix("-Map=")).write_text(link_map)
                     pathlib.Path(argv[argv.index("-o") + 1]).write_bytes(b"candidate")
@@ -388,19 +405,20 @@ class LinuxPlatformTests(unittest.TestCase):
             link(unnamed)
 
     def test_only_fx_objects_get_function_sections(self) -> None:
-        self.assertEqual(("-function-sections",), linux.candidate_object_flags(self.paths))
+        self.assertEqual(("-function-sections", "-data-sections", "--addrsig"), linux.candidate_object_flags(self.paths))
         benchmark = PipelinePaths.create(self.root / "bench", selector="ui_activity")
         self.assertEqual((), linux.candidate_object_flags(benchmark))
 
     def test_only_x86_64_asks_for_the_cold_code_machine_outliner(self) -> None:
         # AArch64 runs the machine outliner by default; x86_64 has to ask.
         outliner = "-enable-machine-outliner=conservative-pgo"
+        fx_flags = ("-function-sections", "-data-sections", "--addrsig")
         benchmark = PipelinePaths.create(self.root / "bench", selector="ui_activity")
         self.assertEqual(
-            (outliner, "-function-sections"), linux.X86_64.candidate_object_flags(self.paths)
+            (outliner, *fx_flags), linux.X86_64.candidate_object_flags(self.paths)
         )
         self.assertEqual((outliner,), linux.X86_64.candidate_object_flags(benchmark))
-        self.assertEqual(("-function-sections",), linux.ARM64.candidate_object_flags(self.paths))
+        self.assertEqual(fx_flags, linux.ARM64.candidate_object_flags(self.paths))
         self.assertEqual((), linux.ARM64.candidate_object_flags(benchmark))
 
     def test_discover_tools_reads_lld_readelf_and_the_profile_runtime_from_one_root(self) -> None:

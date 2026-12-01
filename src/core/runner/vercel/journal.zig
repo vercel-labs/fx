@@ -3,6 +3,7 @@
 //! records, and the journal is removed. A journal that a crash left is folded into the manifest
 //! at the next run's start, under the lock (sandbox.foldJournal).
 const std = @import("std");
+const text_utils = @import("../../shared/text_utils.zig");
 const io_mod = @import("../../shared/io.zig");
 
 const Allocator = std.mem.Allocator;
@@ -57,7 +58,7 @@ pub fn encodeLine(alloc: Allocator, record: Record) Allocator.Error![]u8 {
         .m = record.mtime_ns,
         .h = record.sha256,
     };
-    std.json.Stringify.value(wire, .{}, &out.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(wire, &out.writer) catch return error.OutOfMemory;
     out.writer.writeByte('\n') catch return error.OutOfMemory;
     return out.written();
 }

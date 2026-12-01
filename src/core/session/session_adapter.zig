@@ -35,6 +35,7 @@
 //! - `tests/tla/session_manager/rollout/pr-1116/PR1116Terminal.tla`: hosted terminal state
 
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
 const sm = @import("session_manager");
@@ -1712,7 +1713,7 @@ const BlobHost = struct {
     moved: std.StringHashMapUnmanaged(Hash) = .empty,
     /// The compactor's records by name (D50), loaded on open and kept
     /// since; `mutex` guards them.
-    records: std.array_hash_map.String(Hash) = .empty,
+    records: collections.StringArrayMap(Hash) = .empty,
     /// Records kept since the last `compaction_records` line, which the
     /// next one lists.
     records_added: std.ArrayList(Hash) = .empty,
@@ -1847,11 +1848,11 @@ const BlobHost = struct {
         host.mutex.lockUncancelable(io);
         defer host.mutex.unlock(io);
         if (host.records_generation == host.records_written) return null;
-        var map: std.array_hash_map.String([]const u8) = .empty;
+        var map: collections.StringArrayMap([]const u8) = .empty;
         try map.ensureTotalCapacity(a, host.records.count());
         for (host.records.keys(), host.records.values()) |name, *hash| map.putAssumeCapacity(name, try a.dupe(u8, hash));
         var json: std.Io.Writer.Allocating = .init(a);
-        std.json.Stringify.value(std.json.ArrayHashMap([]const u8){ .map = map }, .{}, &json.writer) catch return error.OutOfMemory;
+        text_utils.writeJsonCompact(map, &json.writer) catch return error.OutOfMemory;
         return .{ .map_json = json.written(), .added = try a.dupe(Hash, host.records_added.items), .generation = host.records_generation };
     }
 
@@ -2035,7 +2036,7 @@ pub const Session = struct {
     /// Prompt images saved as blobs (D89), digest to blob path, both owned.
     /// The store deletes no blob of a live session, so an entry stays true,
     /// and every copy of a turn the host passes encodes its images alike.
-    prompt_blobs: std.array_hash_map.String([]u8) = .empty,
+    prompt_blobs: collections.StringArrayMap([]u8) = .empty,
     /// The workspace captures of the current capture turn and of the ended
     /// one waiting for its commit, each with its token, in the order saved
     /// (D98). Each turn's stay until its `commitTurnWithCaptures` lands or
@@ -3141,6 +3142,7 @@ pub const Session = struct {
     /// `traceDroppedCaptures` for token `turn`'s captures only, or every
     /// token's when null.
     fn traceDroppedCapturesOf(self: *const Session, turn: ?u64, reason: []const u8) void {
+        if (!debug_trace.isScopeEnabled("session")) return;
         var held: usize = 0;
         var written: usize = 0;
         for (self.captures.items) |capture| {
@@ -4791,12 +4793,12 @@ fn sideFileLines(a: Allocator, handle: sm.Session, side: *io_mod.VerifiedDir, fo
     }
     bodies.shrinkRetainingCapacity(kept);
     try putBodies(handle, bodies.items);
-    var moved: std.array_hash_map.String([]const u8) = .empty;
+    var moved: collections.StringArrayMap([]const u8) = .empty;
     try moved.ensureTotalCapacity(a, bodies.items.len + stored.len);
     for (bodies.items) |body| moved.putAssumeCapacity(body.key, try a.dupe(u8, &body.hash));
     for (stored) |body| moved.putAssumeCapacity(body.key, try a.dupe(u8, &(try handle.putBlob(body.bytes))));
     var map_json: std.Io.Writer.Allocating = .init(a);
-    try std.json.Stringify.value(std.json.ArrayHashMap([]const u8){ .map = moved }, .{}, &map_json.writer);
+    try text_utils.writeJsonCompact(moved, &map_json.writer);
     const map_hash = try a.dupe(u8, &(try handle.putBlob(map_json.written())));
 
     var events: std.ArrayList(sm.Event) = .empty;
@@ -7593,7 +7595,7 @@ fn takenReportData(a: Allocator, event: Event, author: types.MessageAuthor) !?[]
 /// The `author` item's data: `{"by":"child"}`.
 fn encodeAuthor(a: Allocator, author: types.MessageAuthor) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(a);
-    try std.json.Stringify.value(.{ .by = author }, .{}, &out.writer);
+    try text_utils.writeJsonCompact(.{ .by = author }, &out.writer);
     return out.written();
 }
 
@@ -7699,7 +7701,7 @@ fn encodeBridgeCall(a: Allocator, record: types.BridgeCallRecord) ![]u8 {
     if (!types.validBridgeCallRecord(record)) return error.InvalidBridgeCall;
     var out: std.Io.Writer.Allocating = .init(a);
     errdefer out.deinit();
-    try std.json.Stringify.value(record, .{}, &out.writer);
+    try text_utils.writeJsonCompact(record, &out.writer);
     return try out.toOwnedSlice();
 }
 
@@ -7755,7 +7757,7 @@ fn encodeCancelledCommand(a: Allocator, event: Event) !?[]u8 {
     if (call_id.len == 0 or call_id.len > session_event.max_conversation_identity_bytes) return error.InvalidConversationFrame;
     var out: std.Io.Writer.Allocating = .init(a);
     errdefer out.deinit();
-    try std.json.Stringify.value(CancelledCommandData{ .call_id = call_id }, .{}, &out.writer);
+    try text_utils.writeJsonCompact(CancelledCommandData{ .call_id = call_id }, &out.writer);
     return try out.toOwnedSlice();
 }
 
@@ -7880,7 +7882,7 @@ fn encodeSubagentStarted(a: Allocator, event: Event) !?[]u8 {
     if (result.call_id.len == 0 or result.call_id.len > session_event.max_conversation_identity_bytes) return error.InvalidConversationFrame;
     var out: std.Io.Writer.Allocating = .init(a);
     errdefer out.deinit();
-    try std.json.Stringify.value(SubagentStartedData{ .call_id = result.call_id }, .{}, &out.writer);
+    try text_utils.writeJsonCompact(SubagentStartedData{ .call_id = result.call_id }, &out.writer);
     return try out.toOwnedSlice();
 }
 
@@ -8174,8 +8176,8 @@ fn encodePiece(alloc: Allocator, event: Event) ![]u8 {
             defer scratch.deinit();
             try std.json.Stringify.value(try WireUser.of(scratch.allocator(), user), .{}, &out.writer);
         },
-        .steering => |steering| try std.json.Stringify.value(session_event.ConversationText{ .text = steering.text }, .{}, &out.writer),
-        inline else => |payload| try std.json.Stringify.value(payload, .{}, &out.writer),
+        .steering => |steering| try text_utils.writeJsonCompact(session_event.ConversationText{ .text = steering.text }, &out.writer),
+        inline else => |payload| try text_utils.writeJsonCompact(payload, &out.writer),
     }
     return out.toOwnedSlice();
 }
@@ -8317,7 +8319,10 @@ const WireUser = struct {
         }
     };
 
-    const codec = std.base64.standard;
+    const codec = struct {
+        const Encoder = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=');
+        const Decoder = @import("../shared/base64_decode.zig").standard;
+    };
 
     fn of(a: Allocator, user: session_event.ConversationUser) !WireUser {
         const images = try a.alloc(WireImage, user.images.len);
@@ -8396,7 +8401,7 @@ const WireUser = struct {
 fn jsonValue(alloc: Allocator, value: anytype) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    try std.json.Stringify.value(value, .{}, &out.writer);
+    try text_utils.writeJsonCompact(value, &out.writer);
     return out.toOwnedSlice();
 }
 
@@ -13948,7 +13953,7 @@ test "a model call record keeps its request estimate through the session log" {
         .request_estimate = .{ .serialized_bytes = 4000, .text_tokens = 900, .estimated_input_tokens = 950, .image_identity = identity },
     };
     var out: std.Io.Writer.Allocating = .init(a);
-    try std.json.Stringify.value(record, .{}, &out.writer);
+    try text_utils.writeJsonCompact(record, &out.writer);
     const decoded = (try decodeModelCall(a, out.written())) orelse return error.TestUnexpectedResult;
     const estimate = decoded.request_estimate orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(u64, 4000), estimate.serialized_bytes);
@@ -15992,12 +15997,12 @@ const V1Home = struct {
 
     /// Every file under `folder` of v1's `id`, by its path there, with its
     /// bytes. The arena's.
-    fn tree(v1: *V1Home, id: []const u8, folder: []const u8) !std.array_hash_map.String([]const u8) {
+    fn tree(v1: *V1Home, id: []const u8, folder: []const u8) !collections.StringArrayMap([]const u8) {
         const io = io_mod.getIo();
         const a = v1.arena.allocator();
         var dir = try v1.t.tmp.dir.openDir(io, try std.Io.Dir.path.join(a, &.{ ".fx", "sessions", id, folder }), .{ .iterate = true });
         defer dir.close(io);
-        var files: std.array_hash_map.String([]const u8) = .empty;
+        var files: collections.StringArrayMap([]const u8) = .empty;
         var walker = try dir.walk(a);
         defer walker.deinit();
         while (try walker.next(io)) |entry| if (entry.kind == .file) {

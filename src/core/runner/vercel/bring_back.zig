@@ -9,6 +9,7 @@ const config_write = @import("../config_write.zig");
 const display_width = @import("../../shared/display_width.zig");
 const exec = @import("exec.zig");
 const io_mod = @import("../../shared/io.zig");
+const collections = @import("../../shared/collections.zig");
 const credentials = @import("credentials.zig");
 const journal = @import("journal.zig");
 const sandbox = @import("sandbox.zig");
@@ -20,7 +21,35 @@ const transport = @import("transport.zig");
 const Allocator = std.mem.Allocator;
 const flate = std.compress.flate;
 const Sha256 = std.crypto.hash.sha2.Sha256;
-const BaselineMap = std.array_hash_map.String(sandbox.BringBackFile);
+const BaselineMap = collections.StringArrayMap(sandbox.BringBackFile);
+
+const StampBaseline = struct {
+    stamp: []const u8,
+    files: BaselineMap,
+};
+
+const Baselines = struct {
+    items: std.ArrayList(StampBaseline) = .empty,
+
+    const empty: Baselines = .{};
+
+    fn put(self: *Baselines, arena: Allocator, stamp: []const u8, files: BaselineMap) Allocator.Error!void {
+        for (self.items.items) |*entry| {
+            if (std.mem.eql(u8, entry.stamp, stamp)) {
+                entry.files = files;
+                return;
+            }
+        }
+        try self.items.append(arena, .{ .stamp = stamp, .files = files });
+    }
+
+    fn getPtr(self: *Baselines, stamp: []const u8) ?*BaselineMap {
+        for (self.items.items) |*entry| {
+            if (std.mem.eql(u8, entry.stamp, stamp)) return &entry.files;
+        }
+        return null;
+    }
+};
 
 /// The most files one run writes. The script applies the same limit before it streams (V9).
 pub const max_files_per_run: usize = sandbox.max_back_files;
@@ -322,7 +351,7 @@ pub fn run(arena: Allocator, ctx: *sandbox.Context, session_id: []const u8, inpu
     sortOldestFirst(ordered);
     const own_stamp = sandbox.stampName(arena, input.run_id) catch return .{ .failed = "out of memory" };
 
-    var baselines: std.array_hash_map.String(BaselineMap) = .empty;
+    var baselines: Baselines = .empty;
     var args: std.ArrayList([]const u8) = .empty;
     buildArgs(arena, &baselines, &args, own_stamp, input, ordered, manifest.spent_stamps) catch return .{ .failed = "out of memory" };
     const request = encodeRequest(arena, ctx.repo_root, args.items) catch return .{ .failed = "out of memory" };
@@ -412,7 +441,7 @@ fn addSpent(arena: Allocator, names: *std.ArrayList([]const u8), name: []const u
 /// script reports back.
 fn buildArgs(
     arena: Allocator,
-    baselines: *std.array_hash_map.String(BaselineMap),
+    baselines: *Baselines,
     args: *std.ArrayList([]const u8),
     own_stamp: []const u8,
     input: Input,
@@ -480,7 +509,7 @@ fn fuzzBackArchive(_: void, smith: *std.testing.Smith) !void {
     var manifest = sandbox.emptyManifest();
     var counts: Counts = .{};
     var overflow: std.ArrayList([]const u8) = .empty;
-    var baselines: std.array_hash_map.String(BaselineMap) = .empty;
+    var baselines: Baselines = .empty;
     var notes: Notes = .{ .alloc = arena };
     var apply = testApply(arena, tmp.dir, &manifest, &counts, &overflow, &baselines, &notes, &.{}, max_files_per_run);
     applyArchive(&feed.reader, &apply) catch |err| {
@@ -670,7 +699,7 @@ pub fn notePending(context: *sandbox.Context, run_id: []const u8, started_ms: i6
 /// new. The V9 path and name rules and the caps still apply.
 pub fn runIsolated(arena: Allocator, ctx: *sandbox.Context, session_id: []const u8, input: Input, destination: std.Io.Dir) Result {
     var manifest = sandbox.emptyManifest();
-    var baselines: std.array_hash_map.String(BaselineMap) = .empty;
+    var baselines: Baselines = .empty;
     var args: std.ArrayList([]const u8) = .empty;
     const own_stamp = sandbox.stampName(arena, input.run_id) catch return .{ .failed = "out of memory" };
     buildArgs(arena, &baselines, &args, own_stamp, input, &.{}, &.{}) catch return .{ .failed = "out of memory" };
@@ -1016,7 +1045,7 @@ const Feed = struct {
             }
             self.chunk = next.?;
         }
-        const decoder = &std.base64.standard.Decoder;
+        const decoder = @import("../../shared/base64_decode.zig").standard;
         var count: usize = 0;
         while (self.chunk.len > 0 and count + 3 <= decode_bytes) {
             const byte = self.chunk[0];
@@ -1090,7 +1119,7 @@ const Apply = struct {
     ctx: ?*sandbox.Context,
     roots: []const []const u8,
     /// Each stamp's baseline, keyed by the stamp name the script reports as its root.
-    baselines: *std.array_hash_map.String(BaselineMap),
+    baselines: *Baselines,
     notes: *const Notes,
     /// Each name the archive has listed, so a repeated path is dropped (V9).
     seen: std.array_hash_map.String(void) = .empty,
@@ -1628,7 +1657,7 @@ fn testManifest(arena: Allocator, files: []const struct { path: []const u8, sha:
 }
 
 /// An `Apply` for a test: no roots, no baseline, no manifest on disk.
-fn testApply(arena: Allocator, root: std.Io.Dir, manifest: *sandbox.Manifest, counts: *Counts, overflow: *std.ArrayList([]const u8), baselines: *std.array_hash_map.String(BaselineMap), notes: *const Notes, roots: []const []const u8, max_files: usize) Apply {
+fn testApply(arena: Allocator, root: std.Io.Dir, manifest: *sandbox.Manifest, counts: *Counts, overflow: *std.ArrayList([]const u8), baselines: *Baselines, notes: *const Notes, roots: []const []const u8, max_files: usize) Apply {
     return .{
         .arena = arena,
         .root = root,
@@ -1686,7 +1715,7 @@ test "the write rules write, keep, drop and refuse each file (V9)" {
     });
     var counts: Counts = .{};
     var overflow: std.ArrayList([]const u8) = .empty;
-    var baselines: std.array_hash_map.String(BaselineMap) = .empty;
+    var baselines: Baselines = .empty;
     var notes: Notes = .{ .alloc = arena };
     var apply = testApply(arena, tmp.dir, &manifest, &counts, &overflow, &baselines, &notes, &.{}, max_files_per_run);
     var input: std.Io.Reader = .fixed(archive);
@@ -1719,7 +1748,7 @@ test "fifty files written by one bring-back rewrite the manifest once, at its en
     var manifest = try testManifest(arena, &.{});
     var counts: Counts = .{};
     var overflow: std.ArrayList([]const u8) = .empty;
-    var baselines: std.array_hash_map.String(BaselineMap) = .empty;
+    var baselines: Baselines = .empty;
     var notes: Notes = .{ .alloc = arena };
     var apply = testApply(arena, tmp.dir, &manifest, &counts, &overflow, &baselines, &notes, &.{}, max_files_per_run);
     var input: std.Io.Reader = .fixed(archive);
@@ -1745,7 +1774,7 @@ test "a file written but never journaled counts as changed on this machine when 
     const archive = try buildArchive(arena, &.{.{ .name = "unjournaled.txt", .data = "written" }});
     var counts: Counts = .{};
     var overflow: std.ArrayList([]const u8) = .empty;
-    var baselines: std.array_hash_map.String(BaselineMap) = .empty;
+    var baselines: Baselines = .empty;
     var notes: Notes = .{ .alloc = arena };
     var apply = testApply(arena, tmp.dir, &manifest, &counts, &overflow, &baselines, &notes, &.{}, max_files_per_run);
     var input: std.Io.Reader = .fixed(archive);
@@ -1783,7 +1812,7 @@ test "a journal that cannot be removed after the manifest is written is reported
     manifest.generation = "generation-1";
     var counts: Counts = .{};
     var overflow: std.ArrayList([]const u8) = .empty;
-    var baselines: std.array_hash_map.String(BaselineMap) = .empty;
+    var baselines: Baselines = .empty;
     var notes: Notes = .{ .alloc = arena };
     var apply = testApply(arena, tmp.dir, &manifest, &counts, &overflow, &baselines, &notes, &.{}, max_files_per_run);
     apply.ctx = &context;
@@ -1824,7 +1853,7 @@ test "a failed manifest write keeps every covered pending record for the next ru
     var manifest = try testManifest(arena, &.{});
     var counts: Counts = .{};
     var overflow: std.ArrayList([]const u8) = .empty;
-    var baselines: std.array_hash_map.String(BaselineMap) = .empty;
+    var baselines: Baselines = .empty;
     var notes: Notes = .{ .alloc = arena };
     try notes.covered.append(arena, ordered[0].stamp);
     var apply = testApply(arena, tmp.dir, &manifest, &counts, &overflow, &baselines, &notes, &.{}, max_files_per_run);
@@ -1871,7 +1900,7 @@ test "a path the sandbox no longer has leaves the manifest, so the next push sen
     var manifest = try testManifest(arena, &.{.{ .path = "a.txt", .sha = "sha-a" }});
     var counts: Counts = .{};
     var overflow: std.ArrayList([]const u8) = .empty;
-    var baselines: std.array_hash_map.String(BaselineMap) = .empty;
+    var baselines: Baselines = .empty;
     var notes: Notes = .{ .alloc = arena };
     try notes.gone.append(arena, "a.txt");
     var apply = testApply(arena, tmp.dir, &manifest, &counts, &overflow, &baselines, &notes, &.{}, max_files_per_run);
@@ -1910,7 +1939,7 @@ test "a pending run whose stamp is gone from the sandbox is dropped, and the tra
     var manifest = try testManifest(arena, &.{});
     var counts: Counts = .{};
     var overflow: std.ArrayList([]const u8) = .empty;
-    var baselines: std.array_hash_map.String(BaselineMap) = .empty;
+    var baselines: Baselines = .empty;
     var notes: Notes = .{ .alloc = arena };
     try notes.missing.append(arena, ordered[0].stamp);
     var apply = testApply(arena, tmp.dir, &manifest, &counts, &overflow, &baselines, &notes, &.{}, max_files_per_run);
@@ -1967,7 +1996,7 @@ test "a pending record that outlives a committed bring-back is walked again, and
     var manifest = try testManifest(arena, &.{});
     var counts: Counts = .{};
     var overflow: std.ArrayList([]const u8) = .empty;
-    var baselines: std.array_hash_map.String(BaselineMap) = .empty;
+    var baselines: Baselines = .empty;
     var notes: Notes = .{ .alloc = arena };
     var apply = testApply(arena, tmp.dir, &manifest, &counts, &overflow, &baselines, &notes, &.{}, 1);
     apply.ctx = &context;
@@ -1981,7 +2010,7 @@ test "a pending record that outlives a committed bring-back is walked again, and
     var next_manifest = try sandbox.readManifest(&context);
     var next_counts: Counts = .{};
     var next_overflow: std.ArrayList([]const u8) = .empty;
-    var next_baselines: std.array_hash_map.String(BaselineMap) = .empty;
+    var next_baselines: Baselines = .empty;
     var next_notes: Notes = .{ .alloc = arena };
     var next = testApply(arena, tmp.dir, &next_manifest, &next_counts, &next_overflow, &next_baselines, &next_notes, &.{}, 1);
     next.ctx = &context;
@@ -2025,7 +2054,7 @@ test "a committed bring-back records its own and covered stamps as spent, replac
     manifest.spent_stamps = &.{"fx-stamp-00000000000000aa"};
     var counts: Counts = .{};
     var overflow: std.ArrayList([]const u8) = .empty;
-    var baselines: std.array_hash_map.String(BaselineMap) = .empty;
+    var baselines: Baselines = .empty;
     var notes: Notes = .{ .alloc = arena };
     var apply = testApply(arena, tmp.dir, &manifest, &counts, &overflow, &baselines, &notes, &.{}, max_files_per_run);
     apply.ctx = &context;
@@ -2042,7 +2071,7 @@ test "the bring-back script takes the spent stamps after the entry count, so it 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var baselines: std.array_hash_map.String(BaselineMap) = .empty;
+    var baselines: Baselines = .empty;
     var args: std.ArrayList([]const u8) = .empty;
     const input: Input = .{ .run_id = "0123456789abcdef", .roots = &.{}, .own_baseline = &.{} };
     const spent = [_][]const u8{"fx-stamp-00000000000000aa"};
@@ -2076,7 +2105,7 @@ test "an untracked file the bring-back wrote is written again only while the Mac
     });
     var counts: Counts = .{};
     var overflow: std.ArrayList([]const u8) = .empty;
-    var baselines: std.array_hash_map.String(BaselineMap) = .empty;
+    var baselines: Baselines = .empty;
     var notes: Notes = .{ .alloc = arena };
     var apply = testApply(arena, tmp.dir, &manifest, &counts, &overflow, &baselines, &notes, &.{}, max_files_per_run);
     var input: std.Io.Reader = .fixed(archive);
@@ -2105,7 +2134,7 @@ test "a root file is written when the Mac file is unchanged since run start, and
         .{ .rel = "out/same", .size = same_stat.size, .mtime_ns = same_mtime },
         .{ .rel = "out/changed", .size = 3, .mtime_ns = 1 },
     };
-    var baselines: std.array_hash_map.String(BaselineMap) = .empty;
+    var baselines: Baselines = .empty;
     try baselines.put(arena, "fx-stamp-0123456789abcdef", try baselineMapOf(arena, &baseline_files));
     var notes: Notes = .{ .alloc = arena, .root = "fx-stamp-0123456789abcdef" };
 
@@ -2142,7 +2171,7 @@ test "the caps leave the rest pending for the next run (V9)" {
     var manifest = try testManifest(arena, &.{});
     var counts: Counts = .{};
     var overflow: std.ArrayList([]const u8) = .empty;
-    var baselines: std.array_hash_map.String(BaselineMap) = .empty;
+    var baselines: Baselines = .empty;
     var notes: Notes = .{ .alloc = arena };
     var apply = testApply(arena, tmp.dir, &manifest, &counts, &overflow, &baselines, &notes, &.{}, 1);
     var input: std.Io.Reader = .fixed(archive);
@@ -2168,7 +2197,7 @@ test "a written file the manifest tracks updates its record and gets no brought 
     const archive = try buildArchive(arena, &.{.{ .name = "tracked.txt", .data = "new" }});
     var counts: Counts = .{};
     var overflow: std.ArrayList([]const u8) = .empty;
-    var baselines: std.array_hash_map.String(BaselineMap) = .empty;
+    var baselines: Baselines = .empty;
     var notes: Notes = .{ .alloc = arena };
     var apply = testApply(arena, tmp.dir, &manifest, &counts, &overflow, &baselines, &notes, &.{}, max_files_per_run);
     var input: std.Io.Reader = .fixed(archive);

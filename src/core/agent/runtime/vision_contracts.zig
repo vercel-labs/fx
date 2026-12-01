@@ -210,7 +210,7 @@ pub fn build_provider_response_schema(
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    std.json.Stringify.value(schema, .{}, &out.writer) catch |err| switch (err) {
+    text_utils.writeJsonCompact(schema, &out.writer) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
     };
     return out.toOwnedSlice();
@@ -417,11 +417,11 @@ fn write_vision_result_json(
         switch (image.outcome) {
             .ok => |evidence| {
                 try writer.writeAll("\"status\":\"ok\",\"summary\":");
-                try std.json.Stringify.value(evidence.summary, .{}, writer);
+                try text_utils.writeJsonCompact(evidence.summary, writer);
                 try writer.writeAll(",\"visible_text\":");
-                try std.json.Stringify.value(evidence.visible_text, .{}, writer);
+                try text_utils.writeJsonCompact(evidence.visible_text, writer);
                 try writer.writeAll(",\"details\":");
-                try std.json.Stringify.value(evidence.details, .{}, writer);
+                try text_utils.writeJsonCompact(evidence.details, writer);
             },
             .failed => |failure| {
                 try writer.writeAll("\"status\":\"failed\",\"error\":");
@@ -469,7 +469,7 @@ fn write_failure_diagnostic(
     try writer.writeAll(",\"retryable\":");
     try writer.writeAll(if (failure.retryable()) "true" else "false");
     try writer.writeAll(",\"suggestion\":");
-    try std.json.Stringify.value(failure.suggestion(), .{}, writer);
+    try text_utils.writeJsonCompact(failure.suggestion(), writer);
     try writer.writeByte('}');
 }
 

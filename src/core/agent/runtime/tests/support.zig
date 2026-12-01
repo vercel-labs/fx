@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../../../shared/text_utils.zig");
 const builtin = @import("builtin");
 const agent_stream_provider = @import("../../stream_provider.zig");
 const command_admission = @import("../../../permissions/command_admission.zig");
@@ -2510,10 +2511,10 @@ pub fn expectPromptExtends(previous_body: []const u8, next_body: []const u8) !vo
     for (previous_prompt, next_prompt[0..previous_prompt.len]) |earlier, later| {
         var earlier_bytes: std.Io.Writer.Allocating = .init(alloc);
         defer earlier_bytes.deinit();
-        try std.json.Stringify.value(earlier, .{}, &earlier_bytes.writer);
+        try text_utils.writeJsonCompact(earlier, &earlier_bytes.writer);
         var later_bytes: std.Io.Writer.Allocating = .init(alloc);
         defer later_bytes.deinit();
-        try std.json.Stringify.value(later, .{}, &later_bytes.writer);
+        try text_utils.writeJsonCompact(later, &later_bytes.writer);
         try std.testing.expectEqualStrings(earlier_bytes.written(), later_bytes.written());
     }
 }

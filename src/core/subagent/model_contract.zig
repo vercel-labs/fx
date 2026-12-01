@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const domain = @import("domain.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const types = @import("../shared/types.zig");
@@ -549,7 +550,7 @@ fn encodeResultWriter(writer: *std.Io.Writer, result: Result) std.Io.Writer.Erro
         try writer.writeAll(",\"subagents\":[");
         for (names, 0..) |name, index| {
             if (index > 0) try writer.writeByte(',');
-            try std.json.Stringify.value(name, .{}, writer);
+            try text_utils.writeJsonCompact(name, writer);
         }
         try writer.writeByte(']');
     };
@@ -558,7 +559,7 @@ fn encodeResultWriter(writer: *std.Io.Writer, result: Result) std.Io.Writer.Erro
 
 fn writeOptionalString(writer: *std.Io.Writer, value: ?[]const u8) !void {
     if (value) |text| {
-        try std.json.Stringify.value(text, .{}, writer);
+        try text_utils.writeJsonCompact(text, writer);
     } else {
         try writer.writeAll("null");
     }

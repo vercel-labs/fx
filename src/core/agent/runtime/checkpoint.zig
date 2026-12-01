@@ -75,11 +75,11 @@ pub const Meta = struct {
     /// Writes it as the JSON object `fromJson` reads.
     pub fn writeJson(self: Meta, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         try writer.writeAll("{\"libfxVersion\":");
-        try std.json.Stringify.value(self.libfx_version, .{}, writer);
+        try text_utils.writeJsonCompact(self.libfx_version, writer);
         try writer.writeAll(",\"toolSchemaHash\":");
-        try std.json.Stringify.value(self.tool_schema_hash, .{}, writer);
+        try text_utils.writeJsonCompact(self.tool_schema_hash, writer);
         try writer.writeAll(",\"model\":");
-        try std.json.Stringify.value(self.model, .{}, writer);
+        try text_utils.writeJsonCompact(self.model, writer);
         try writer.writeByte('}');
     }
 };
@@ -161,7 +161,7 @@ fn encodeWith(
         }
     }
     json.writer.writeAll("],\"usage\":") catch return error.OutOfMemory;
-    std.json.Stringify.value(usage, .{}, &json.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(usage, &json.writer) catch return error.OutOfMemory;
     if (!meta.isEmpty()) {
         json.writer.writeAll(",\"meta\":") catch return error.OutOfMemory;
         meta.writeJson(&json.writer) catch return error.OutOfMemory;
@@ -544,7 +544,7 @@ test "kernel checkpoint decodes version 1 checkpoints with base64 images" {
     try payload.writer.writeAll("{\"history\":[");
     try session_codec.writeHistoryTurn(&payload.writer, fixture.history[0]);
     try payload.writer.writeAll("],\"usage\":");
-    try std.json.Stringify.value(types.Usage{}, .{}, &payload.writer);
+    try text_utils.writeJsonCompact(types.Usage{}, &payload.writer);
     try payload.writer.writeByte('}');
 
     const legacy = try alloc.alloc(u8, header_bytes + payload.written().len);
@@ -732,7 +732,7 @@ const TestToolImageHistory = struct {
         var digest: [Sha256.digest_length]u8 = undefined;
         Sha256.hash(png, &digest, .{});
         self.digest_hex = std.fmt.bytesToHex(digest, .lower);
-        const data = std.base64.standard.Encoder.encode(&self.encoded, png);
+        const data = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(&self.encoded, png);
         self.images = .{.{ .data = @constCast(data), .mime_type = @constCast("image/png"), .name = self.digest_hex }};
         self.calls = .{.{ .id = "call-1", .name = "screenshot", .arguments_json = "{}" }};
         self.results = .{.{

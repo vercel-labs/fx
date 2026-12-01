@@ -8,8 +8,8 @@ const builtin = @import("builtin");
 const io_mod = @import("io.zig");
 
 const Bundle = std.crypto.Certificate.Bundle;
+const base64_decode = @import("base64_decode.zig");
 const cert_der_check = @import("cert_der_check.zig");
-const base64 = std.base64.standard.decoderWithIgnore(" \t\r\n");
 
 /// Names a PEM file of extra trusted certificates.
 pub const cert_file_env = "SSL_CERT_FILE";
@@ -156,7 +156,7 @@ fn addPemCertificates(gpa: std.mem.Allocator, bundle: *Bundle, file_reader: *std
         const encoded_cert = std.mem.trim(u8, encoded_bytes[cert_start..cert_end], " \t\r\n");
         const decoded_start: u32 = @intCast(bundle.bytes.items.len);
         const dest_buf = bundle.bytes.allocatedSlice()[decoded_start..];
-        bundle.bytes.items.len += try base64.decode(dest_buf, encoded_cert);
+        bundle.bytes.items.len += try base64_decode.decodeIgnoringWs(dest_buf, encoded_cert);
         if (!cert_der_check.certificateFits(bundle.bytes.items[decoded_start..])) return error.SslCertFileUnusable;
         try bundle.parseCert(gpa, decoded_start, now_sec);
     }

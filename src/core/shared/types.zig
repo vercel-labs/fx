@@ -682,19 +682,19 @@ pub const RouteRecoveryStatus = struct {
 
         pub fn writeJson(self: Report, writer: *std.Io.Writer) !void {
             try writer.writeAll("{\"state\":");
-            try std.json.Stringify.value(@tagName(self.state), .{}, writer);
+            try text_utils.writeJsonCompact(@tagName(self.state), writer);
             try writer.print(",\"attempt\":{d}", .{self.attempt});
             if (self.cause) |cause| {
                 try writer.writeAll(",\"cause\":");
-                try std.json.Stringify.value(@tagName(cause), .{}, writer);
+                try text_utils.writeJsonCompact(@tagName(cause), writer);
             }
             if (self.need) |need| {
                 try writer.writeAll(",\"need\":");
-                try std.json.Stringify.value(@tagName(need), .{}, writer);
+                try text_utils.writeJsonCompact(@tagName(need), writer);
             }
             if (self.message) |message| {
                 try writer.writeAll(",\"message\":");
-                try std.json.Stringify.value(message, .{}, writer);
+                try text_utils.writeJsonCompact(message, writer);
             }
             try writer.writeByte('}');
         }

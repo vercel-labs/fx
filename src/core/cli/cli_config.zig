@@ -2,6 +2,7 @@
 //! `key=value` format, and set or unset the plain preferences in the profile.
 
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const builtin_commands = @import("../../builtins/commands.zig");
 const cli_flags = @import("cli_flags.zig");
 const command_router = @import("../slash_commands/command_router.zig");
@@ -372,13 +373,14 @@ fn validatePresetText(raw: []const u8, problem: *WriteProblem) error{InvalidConf
     var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
     const value = std.json.parseFromSliceLeaky(std.json.Value, fixed.allocator(), raw, .{}) catch
         return invalid(problem, shortcut_value_expected);
-    _ = shortcut_rules.parseAction(value) catch return invalid(problem, shortcut_value_expected);
+    shortcut_rules.validateAction(value) catch return invalid(problem, shortcut_value_expected);
 }
 
 /// The check the settings store runs on the whole `shortcuts` object after a
-/// write: the same grammar `parseJsonObject` applies at load time.
+/// write: the same grammar `parseJsonObjectInto` applies at load time.
 fn checkShortcutMap(shortcuts: std.json.Value) bool {
-    _ = shortcut_rules.parseJsonObject(shortcuts) catch return false;
+    var ignored: shortcut_rules.Problem = .{};
+    shortcut_rules.validateJsonObject(shortcuts, &ignored) catch return false;
     return true;
 }
 
@@ -694,7 +696,7 @@ pub fn effectiveValue(
         // The file's lines show only for a chord a run uses; an entry fx ignores
         // shows nothing, and `fx doctor` names it.
         const split = splitShortcutEntry(entry) orelse return .none;
-        return if (state.personal_shortcuts.find(split.chord) != null) .unresolved else .none;
+        return if (state.personal_shortcuts) |map| (if (map.find(split.chord) != null) .unresolved else .none) else .none;
     }
     return .unresolved;
 }
@@ -786,7 +788,7 @@ pub fn effectiveEntries(
     set: []const settings_entries.Entry,
 ) ![]settings_entries.Entry {
     var out: std.ArrayList(settings_entries.Entry) = .empty;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: collections.StringArrayMap(void) = .empty;
     for (set) |entry| {
         if (seen.contains(entry.key)) continue;
         try seen.put(arena, entry.key, {});
@@ -1244,8 +1246,8 @@ test "fx config set writes each key with the type the settings list gives it" {
         var buffer: [32]u8 = undefined;
         const sample: []const u8 = switch (kind) {
             .boolean => "true",
-            .integer => try std.mem.print(&buffer, "{d}", .{key.minimum orelse 0}),
-            .string => if (key.values.len > 0) key.values[0] else "dark",
+            .integer => try std.mem.print(&buffer, "{d}", .{key.minimum() orelse 0}),
+            .string => if (key.values().len > 0) key.values()[0] else "dark",
             .string_or_null => "auto",
             else => return error.TestUnexpectedResult,
         };
@@ -1375,7 +1377,7 @@ test "every plain setting is resolved or deliberately shown from the files" {
         }
         if (key.kind == .refused) continue;
         if (key.kind == .switches) {
-            for (key.children) |child| {
+            for (key.children()) |child| {
                 var buf: [96]u8 = undefined;
                 const path = try std.mem.print(&buf, "{s}.{s}", .{ key.name, child });
                 try std.testing.expect(inList(&resolved_keys, path) or inList(&files_only_keys, key.name));

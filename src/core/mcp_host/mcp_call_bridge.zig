@@ -77,7 +77,6 @@ const Bridge = struct {
     changed: std.Io.Condition = .init,
     /// One permission prompt at a time: an agent's worker shows one.
     prompt: std.Io.Mutex = .init,
-    state: mcp_call.State = .init(mcp_call.default_capacity),
     phase: Phase = .idle,
     dir_path: ?[]u8 = null,
     socket_path: ?[]u8 = null,
@@ -90,7 +89,7 @@ const Bridge = struct {
     stop: std.atomic.Value(bool) = .init(false),
     registrations: std.ArrayList(*Registration) = .empty,
     live: std.ArrayList(*Live) = .empty,
-    next_owner: u32 = 1,
+    next_owner: u32 = 0,
     connections: u32 = 0,
     /// The pipe that ends the accept loop's wait: read end, then write end.
     /// It lives as long as the listener, and `closeListenerLocked` closes it.
@@ -102,6 +101,9 @@ const Bridge = struct {
 };
 
 var bridge: Bridge = .{};
+// Stored separately with all-zero initial value so the 10 KiB owner/slot table
+// lives in .bss instead of .data; `startLocked` sets `capacity` on first start.
+var bridge_state: mcp_call.State = .{ .capacity = 0 };
 
 /// Registers a running shell call, starting the bridge if this is the
 /// first. The caller must `unregister` before `capability` goes away.
@@ -123,7 +125,7 @@ pub fn register(capability: capability_mod.Capability) !*Registration {
         .{ .name = wire.token_env, .value = &registration.token_hex },
     };
     bridge.registrations.appendAssumeCapacity(registration);
-    applyLocked(mcp_call.step(bridge.state, .{ .owner_added = .{ .owner = registration.owner, .token = token } }));
+    applyLocked(mcp_call.step(&bridge_state, .{ .owner_added = .{ .owner = registration.owner, .token = token } }));
     return registration;
 }
 
@@ -133,7 +135,7 @@ pub fn register(capability: capability_mod.Capability) !*Registration {
 pub fn unregister(registration: *Registration) void {
     const io = io_mod.getIo();
     bridge.mutex.lockUncancelable(io);
-    applyLocked(mcp_call.step(bridge.state, .{ .owner_removed = registration.owner }));
+    applyLocked(mcp_call.step(&bridge_state, .{ .owner_removed = registration.owner }));
     while (registration.in_use > 0) bridge.changed.waitUncancelable(io, &bridge.mutex);
     for (bridge.registrations.items, 0..) |item, index| {
         if (item == registration) {
@@ -144,7 +146,7 @@ pub fn unregister(registration: *Registration) void {
     const last = bridge.registrations.items.len == 0;
     var accept_task: ?std.Io.Future(void) = null;
     if (last) {
-        applyLocked(mcp_call.step(bridge.state, .stopped));
+        applyLocked(mcp_call.step(&bridge_state, .stopped));
         bridge.phase = .stopping;
         bridge.stop.store(true, .release);
         if (bridge.wake) |wake| writeWakeByte(wake[1]);
@@ -225,7 +227,8 @@ fn startLocked(io: std.Io) !void {
     var main_token: mcp_call.Token = undefined;
     io.random(&main_token);
     // The bridge's own registration: no command ever receives this token.
-    applyLocked(mcp_call.step(bridge.state, .{ .started = main_token }));
+    if (bridge_state.capacity == 0) bridge_state.capacity = mcp_call.default_capacity;
+    applyLocked(mcp_call.step(&bridge_state, .{ .started = main_token }));
     bridge.phase = .running;
     debug_trace.logf("mcp-call", "bridge listening socket={s}", .{socket_path});
 }
@@ -264,10 +267,9 @@ fn closeListenerLocked(io: std.Io) void {
     debug_trace.logf("mcp-call", "bridge closed", .{});
 }
 
-/// Takes the core's new state and runs the effects that are not the
-/// serving task's own: cancels, withdrawals, and logs.
+/// Runs the effects that are not the serving task's own: cancels,
+/// withdrawals, and logs.
 fn applyLocked(out: mcp_call.Output) void {
-    bridge.state = out.state;
     for (out.effects()) |effect| switch (effect) {
         .cancel => |id| {
             for (bridge.live.items) |live| {
@@ -281,7 +283,7 @@ fn applyLocked(out: mcp_call.Output) void {
 }
 
 fn step(event: mcp_call.Event) mcp_call.Output {
-    const out = mcp_call.step(bridge.state, event);
+    const out = mcp_call.step(&bridge_state, event);
     applyLocked(out);
     return out;
 }

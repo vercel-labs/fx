@@ -1584,7 +1584,7 @@ pub fn Runtime(comptime App: type) type {
                     .records = if (app_session_runtime.Runtime(App).childCapability(agent)) |capability| result_store.compactorStore(capability) else null,
                     .cancel_flag = &agent.worker.worker_cancel_requested,
                     .trace_ctx = .{ .turn_id = job.turn_id },
-                    .toolbox_menu = try agent.session.agent.compactionToolboxMenu(arena, job.history),
+                    .toolbox_menu = try agent.session.agent.compactionToolboxMenu(app.alloc, arena, job.history),
                     .fold_every_turn = refold != null,
                 },
             }) catch |err| {

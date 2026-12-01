@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const builtin = @import("builtin");
 const chatgpt_oauth = @import("chatgpt_oauth.zig");
 const chatgpt_session = @import("chatgpt_session.zig");
@@ -1896,7 +1897,7 @@ const SavedLoginFixture = struct {
 
         var body: std.Io.Writer.Allocating = .init(alloc);
         defer body.deinit();
-        try std.json.Stringify.value(login, .{}, &body.writer);
+        try text_utils.writeJsonCompact(login, &body.writer);
         var file = try std.Io.Dir.createFileAbsolute(io_mod.getIo(), auth_path, .{
             .truncate = true,
             .permissions = std.Io.File.Permissions.fromMode(0o600),

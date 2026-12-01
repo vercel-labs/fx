@@ -70,7 +70,7 @@ IR_OUTLINER_ROUNDS = 4
 
 # The platform adds the symbols that stay external (`public_api_flags`).
 OUTLINE_CLEANUP_FLAGS = (
-    "-passes=internalize,constmerge,globaldce,mergefunc,verify",
+    "-passes=internalize,function(gvn-sink),globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc,verify",
 )
 
 # Zig writes raw bitcode. LLVM's own writer, which the IR size passes use,
@@ -94,6 +94,7 @@ BENCHMARK_USE_FLAGS = (
 FX_CODEGEN_FLAGS = (
     "-machine-outliner-reruns=1",
     "-homogeneous-prolog-epilog",
+    "-tail-merge-size=1",
 )
 
 
@@ -633,6 +634,28 @@ def _require_bitcode_header(path: pathlib.Path) -> None:
             raise PgsoError(f"invalid LLVM bitcode header: {path}")
 
 
+def _check_size_pass_not_skipped(
+    pass_name: str,
+    stdout: str,
+    *,
+    allowed_reasons: Sequence[str] = (),
+) -> None:
+    """Fail loudly when a whole-module size pass skips for an unexpected reason
+    instead of silently shipping the uncompacted data."""
+    try:
+        summary = json.loads(stdout)
+    except json.JSONDecodeError as error:
+        raise PgsoError(f"{pass_name} printed no JSON: {stdout!r}") from error
+    if not isinstance(summary, dict):
+        return
+    skipped = summary.get("skipped")
+    if skipped is None or skipped in allowed_reasons:
+        return
+    location = summary.get("function")
+    suffix = f" (in {location})" if location else ""
+    raise PgsoError(f"{pass_name} skipped: {skipped}{suffix}")
+
+
 def rewrite_sparse_constants(toolchain: Toolchain, paths: PipelinePaths) -> None:
     """Replace copies of mostly undefined constants with their defined stores,
     pack the constants that are still referenced into one blob, move
@@ -674,7 +697,7 @@ def rewrite_sparse_constants(toolchain: Toolchain, paths: PipelinePaths) -> None
     )
     _require_nonempty_file(overlaid, "overlaid-constant bitcode")
     rewritten.unlink()
-    run_checked(
+    zero_fill_result = run_checked(
         ir_size_argv(toolchain, "zero-fill-globals", overlaid, zero_filled),
         cwd=paths.root,
         env=os.environ.copy(),
@@ -683,8 +706,13 @@ def rewrite_sparse_constants(toolchain: Toolchain, paths: PipelinePaths) -> None
         require_empty_stderr=True,
     )
     _require_nonempty_file(zero_filled, "zero-filled bitcode")
+    _check_size_pass_not_skipped(
+        "zero-fill-globals",
+        zero_fill_result.stdout,
+        allowed_reasons=() if paths.selector == "fx" else ("no main",),
+    )
     overlaid.unlink()
-    run_checked(
+    compact_result = run_checked(
         ir_size_argv(toolchain, "compact-error-names", zero_filled, compacted),
         cwd=paths.root,
         env=os.environ.copy(),
@@ -693,6 +721,11 @@ def rewrite_sparse_constants(toolchain: Toolchain, paths: PipelinePaths) -> None
         require_empty_stderr=True,
     )
     _require_nonempty_file(compacted, "compacted-error-name bitcode")
+    _check_size_pass_not_skipped(
+        "compact-error-names",
+        compact_result.stdout,
+        allowed_reasons=("no error name table",),
+    )
     zero_filled.unlink()
     run_checked(
         (

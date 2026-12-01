@@ -777,7 +777,7 @@ print('{{}}')""",
         self.assertEqual(("-passes=iroutliner",), IR_OUTLINER_FLAGS)
         self.assertEqual(
             (
-                "-passes=internalize,constmerge,globaldce,mergefunc,verify",
+                "-passes=internalize,function(gvn-sink),globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc,verify",
             ),
             OUTLINE_CLEANUP_FLAGS,
         )
@@ -799,6 +799,7 @@ print('{{}}')""",
             (
                 "-machine-outliner-reruns=1",
                 "-homogeneous-prolog-epilog",
+                "-tail-merge-size=1",
             ),
             FX_CODEGEN_FLAGS,
         )
@@ -877,7 +878,7 @@ print('{{}}')""",
         self.assertEqual(
             (
                 str(self.toolchain.opt),
-                "-passes=internalize,constmerge,globaldce,mergefunc,verify",
+                "-passes=internalize,function(gvn-sink),globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc,verify",
                 "-internalize-public-api-list=main,_mh_execute_header",
                 str(self.paths.outlined_bitcode),
                 "-o",
@@ -1115,7 +1116,7 @@ pathlib.Path(sys.argv[sys.argv.index('-map') + 1]).write_bytes({link_map!r}.enco
                 f"{self.paths.profile_use_bitcode} -o "
                 f"{self.paths.profile_use_ir}",
                 "artifact -filetype=obj -O=2 "
-                "-machine-outliner-reruns=1 -homogeneous-prolog-epilog "
+                "-machine-outliner-reruns=1 -homogeneous-prolog-epilog -tail-merge-size=1 "
                 f"{self.paths.profile_use_bitcode} -o "
                 f"{self.paths.profile_use_object}",
                 "probe cc -### -target aarch64-macos -O2 -Wl,-dead_strip -s "
@@ -1616,7 +1617,10 @@ print('_main T ---------------- 0')""",
         self.assertTrue((self.paths.logs / "check-outlined-profile-use.json").is_file())
         rounds = json.loads((self.paths.logs / "outline-rounds-profile-use.json").read_text())
         self.assertEqual({"excluded": [], "rounds": [{"dropped_outputs": [], "excluded": [], "outlined_functions": 0, "round": 1}]}, rounds)
-        self.assertIn("-passes=internalize,constmerge,globaldce,mergefunc,verify", lines[8])
+        self.assertIn(
+            "-passes=internalize,function(gvn-sink),globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc,verify",
+            lines[8],
+        )
         self.assertIn(f"{outlined} -o {self.paths.profile_use_bitcode}", lines[8])
         self.assertTrue(lines[9].startswith("ir_size --libllvm "))
         self.assertIn(f"sparse-constants {self.paths.profile_use_bitcode} ", lines[9])
@@ -1653,6 +1657,64 @@ sys.stderr.write('optimizer warning')""",
                 self.paths,
                 sha256_file(self.paths.bitcode),
             )
+
+    def test_profile_use_fails_when_compact_error_names_skips_unexpectedly(self) -> None:
+        actions = self.root / "skip-actions"
+        ir_size = self.write_executable(
+            "skip-ir-size",
+            """import json,pathlib,sys
+if 'dropped-outputs' in sys.argv:
+    print('{"callers": [], "instances": [], "outlined_functions": 0}')
+    sys.exit(0)
+if 'check-outlined' in sys.argv:
+    print('{}')
+    sys.exit(0)
+pathlib.Path(sys.argv[-1]).write_bytes(b'BC\\xc0\\xdestaged')
+if 'compact-error-names' in sys.argv:
+    print(json.dumps({"pass": "compact-error-names", "skipped": "error name entry used other than by reading it", "function": "demo.fn"}))
+else:
+    print('{}')""",
+        )
+        toolchain = dataclasses.replace(self.profile_use_toolchain(actions), ir_size=ir_size)
+        self.paths.bitcode.write_bytes(b"same bitcode")
+        self.paths.merged_profile.write_bytes(b"profile")
+
+        with self.assertRaisesRegex(
+            PgsoError,
+            r"compact-error-names skipped: error name entry used other than by reading it \(in demo\.fn\)",
+        ):
+            apply_profile(
+                toolchain,
+                self.paths,
+                sha256_file(self.paths.bitcode),
+            )
+
+    def test_profile_use_allows_compact_error_names_skip_when_no_table(self) -> None:
+        actions = self.root / "notable-actions"
+        ir_size = self.write_executable(
+            "notable-ir-size",
+            """import json,pathlib,sys
+if 'dropped-outputs' in sys.argv:
+    print('{"callers": [], "instances": [], "outlined_functions": 0}')
+    sys.exit(0)
+if 'check-outlined' in sys.argv:
+    print('{}')
+    sys.exit(0)
+pathlib.Path(sys.argv[-1]).write_bytes(b'BC\\xc0\\xdestaged')
+if 'compact-error-names' in sys.argv:
+    print(json.dumps({"pass": "compact-error-names", "skipped": "no error name table"}))
+else:
+    print('{}')""",
+        )
+        toolchain = dataclasses.replace(self.profile_use_toolchain(actions), ir_size=ir_size)
+        self.paths.bitcode.write_bytes(b"same bitcode")
+        self.paths.merged_profile.write_bytes(b"profile")
+
+        apply_profile(
+            toolchain,
+            self.paths,
+            sha256_file(self.paths.bitcode),
+        )
 
     def test_compiler_runtime_probe_requires_one_absolute_archive(self) -> None:
         archive = self.root / "libcompiler_rt.a"

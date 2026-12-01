@@ -109,7 +109,7 @@ pub const Runtime = struct {
             const description = try alloc.dupe(u8, description_value.string);
             var schema_out: std.Io.Writer.Allocating = .init(alloc);
             defer schema_out.deinit();
-            std.json.Stringify.value(schema_value, .{}, &schema_out.writer) catch
+            text_utils.writeJsonCompact(schema_value, &schema_out.writer) catch
                 return error.OutOfMemory;
             if (schema_out.written().len > max_schema_bytes) {
                 return error.HostToolSchemaTooLarge;

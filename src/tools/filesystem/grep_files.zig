@@ -451,14 +451,14 @@ fn formatFilesWithMatches(
     offset: usize,
     max_list_entries: usize,
 ) tool_dispatch.DispatchError![]u8 {
-    var seen = std.StringHashMap(void).init(arena);
-    defer seen.deinit();
+    var seen: std.array_hash_map.String(void) = .empty;
+    defer seen.deinit(arena);
     var files: std.ArrayList([]const u8) = .empty;
     defer files.deinit(arena);
 
     for (result.matches) |match| {
         if (seen.contains(match.absolute_path)) continue;
-        try seen.put(match.absolute_path, {});
+        try seen.put(arena, match.absolute_path, {});
         const display_path = displayPath(arena, workspace_root, match.absolute_path) catch |err| fallback: {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             break :fallback match.absolute_path;
@@ -632,14 +632,14 @@ fn grepArgsJson(
     defer out.deinit();
 
     try out.writer.writeAll("{\"pattern\":");
-    try std.json.Stringify.value(pattern, .{}, &out.writer);
+    try text_utils.writeJsonCompact(pattern, &out.writer);
     if (maybe_path) |path| {
         try out.writer.writeAll(",\"path\":");
-        try std.json.Stringify.value(path, .{}, &out.writer);
+        try text_utils.writeJsonCompact(path, &out.writer);
     }
     if (maybe_include) |include| {
         try out.writer.writeAll(",\"include\":");
-        try std.json.Stringify.value(include, .{}, &out.writer);
+        try text_utils.writeJsonCompact(include, &out.writer);
     }
     if (case_insensitive) |value| {
         try out.writer.print(",\"case_insensitive\":{}", .{value});

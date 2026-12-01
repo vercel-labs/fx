@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("text_utils.zig");
 
 /// Encodes untrusted dynamic metadata once at its final model-markup boundary; source-owned instruction bodies remain raw within their own limits.
 pub fn writeScalar(writer: *std.Io.Writer, value: []const u8) std.Io.Writer.Error!void {
@@ -132,7 +133,7 @@ pub fn scalarAlloc(alloc: std.mem.Allocator, value: []const u8) ![]u8 {
 pub fn writeJsonScalar(alloc: std.mem.Allocator, writer: *std.Io.Writer, value: []const u8) !void {
     const encoded = try scalarAlloc(alloc, value);
     defer alloc.free(encoded);
-    try std.json.Stringify.value(encoded, .{}, writer);
+    try text_utils.writeJsonCompact(encoded, writer);
 }
 
 /// `value` as it was before `writeScalar` encoded it, for text that leaves

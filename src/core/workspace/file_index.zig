@@ -9,6 +9,7 @@
 //! same placement.
 
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const file_picker_path = @import("../input/file_picker_path.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -752,7 +753,7 @@ const CandidateIterator = union(enum) {
 fn candidateIndicesAlloc(alloc: Allocator, candidates: []const Candidate) ![]usize {
     var indices: std.ArrayList(usize) = .empty;
     errdefer indices.deinit(alloc);
-    var seen: std.StringHashMapUnmanaged(u2) = .empty;
+    var seen: collections.StringArrayMap(u2) = .empty;
     defer seen.deinit(alloc);
 
     for (candidates, 0..) |candidate, index| {
@@ -970,7 +971,7 @@ fn candidatesFromTrees(
         return primaryTreeCandidates(arena, &trees[0], stop_requested);
     }
     var candidates: std.ArrayList(Candidate) = .empty;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: collections.StringArrayMap(void) = .empty;
     for (trees) |*tree| {
         const root_index: usize = if (roots.len > 0 and std.mem.eql(u8, tree.root, roots[0])) 0 else 1;
         for (tree.entries) |entry| {
@@ -1089,7 +1090,7 @@ fn rootsEqual(a: []const []const u8, b: []const []const u8) bool {
 fn appendDiscoveredCandidate(
     alloc: Allocator,
     candidates: *std.ArrayList(Candidate),
-    seen: *std.StringHashMapUnmanaged(void),
+    seen: *collections.StringArrayMap(void),
     root_path: []const u8,
     root_index: usize,
     relative: []const u8,

@@ -2999,7 +2999,9 @@ fn renderEntries(
     styles: Styles,
     options: RenderEntriesOptions,
 ) !RenderedEntries {
-    return renderEntriesInterruptible(alloc, entries, cols, styles, options, null) catch |err| switch (err) {
+    // Keep this wrapper out of line so constant `checkpoint = null` does not
+    // specialize and inline the full entry renderer into a second ~67 KiB copy.
+    return @call(.never_inline, renderEntriesInterruptible, .{ alloc, entries, cols, styles, options, null }) catch |err| switch (err) {
         error.InputPending => unreachable,
         else => |other| return other,
     };
