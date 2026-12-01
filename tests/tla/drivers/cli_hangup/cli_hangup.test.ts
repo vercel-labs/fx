@@ -78,6 +78,8 @@ const PTY_DRIVER = [
   "    os.dup2(slave, 1)",
   "    if err_slave is not None:",
   "        os.dup2(err_slave, 2)",
+  "    elif mode == 'immediate_tty_err':",
+  "        os.dup2(slave, 2)",
   "    else:",
   "        err_fd = os.open(stderr_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)",
   "        os.dup2(err_fd, 2)",
@@ -88,6 +90,7 @@ const PTY_DRIVER = [
   "    if err_master is not None: os.close(err_master)",
   "if mode.startswith('immediate'):",
   "    os.close(master)",
+  "open(stderr_path, 'w').close()",
   "proc = subprocess.Popen([fx_bin] + argv, cwd=cwd, preexec_fn=preexec, close_fds=False)",
   "os.close(slave)",
   "if err_slave is not None: os.close(err_slave)",
@@ -198,7 +201,7 @@ async function loadGraphKeys(): Promise<Set<string>> {
 }
 
 async function runPty(opts: {
-  mode: "immediate" | "immediate_null_in" | "open" | "ask_stream" | "wait_needle" | "separate_err";
+  mode: "immediate" | "immediate_null_in" | "immediate_tty_err" | "open" | "ask_stream" | "wait_needle" | "separate_err";
   argv: string[];
   cwd: string;
   env: Record<string, string>;
@@ -519,6 +522,10 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
 
         const closedAdd = await runPty({ mode: "immediate", argv: ["mod", "add", newSource], cwd: root, env: { HOME: home } });
         expect(closedAdd).toEqual({ status: 129, stderr: "" });
+        // With stderr on the same hung-up terminal, a `--yes` install must end before it installs anything.
+        const closedYesAdd = await runPty({ mode: "immediate_tty_err", argv: ["mod", "add", "--yes", newSource], cwd: root, env: { HOME: home } });
+        expect(closedYesAdd).toEqual({ status: 129, stderr: "" });
+        expect(existsSync(join(home, ".fx", "mods", "plain"))).toBe(false);
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
