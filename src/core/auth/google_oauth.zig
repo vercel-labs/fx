@@ -626,7 +626,10 @@ pub fn runLoginWithOptions(
         switch (runtime.pollTransition(alloc)) {
             // The callback listener and the pasted URL have no event to wait on
             // together, so the wait polls both; 50 ms is fast enough to feel instant.
-            .none => try io_mod.getIo().sleep(.fromMilliseconds(50), .awake),
+            .none => {
+                try login_flow.failIfTerminalHungUp(if (stdin_url.closed) std.posix.STDIN_FILENO else null, std.posix.STDOUT_FILENO);
+                try io_mod.getIo().sleep(.fromMilliseconds(50), .awake);
+            },
             .succeeded => |completion| {
                 var owned = completion;
                 defer owned.deinit(alloc);
