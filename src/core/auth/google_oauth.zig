@@ -625,7 +625,10 @@ pub fn runLoginWithOptions(
         switch (runtime.pollTransition(alloc)) {
             // The callback listener and the pasted URL have no event to wait on
             // together, so the wait polls both; 50 ms is fast enough to feel instant.
-            .none => try io_mod.getIo().sleep(.fromMilliseconds(50), .awake),
+            .none => {
+                try login_flow.failIfTerminalHungUp(if (stdin_url.closed) std.posix.STDIN_FILENO else null, std.posix.STDOUT_FILENO);
+                try io_mod.getIo().sleep(.fromMilliseconds(50), .awake);
+            },
             .succeeded => |completion| {
                 var owned = completion;
                 defer owned.deinit(alloc);
@@ -2593,6 +2596,10 @@ test "HTTP-date parser handles fuzzed bytes and round-trips formatted dates" {
     });
 }
 
+test "every saved input of the google_http_date fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").google_http_date);
+}
+
 fn fuzzCallback(_: void, smith: *testing.Smith) !void {
     var buffer: [512]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
@@ -2623,6 +2630,10 @@ test "Google OAuth callback parsers handle fuzzed URLs and targets cleanly" {
             "",
         }) ++ @import("fuzz_corpus").google_oauth_callback.*),
     });
+}
+
+test "every saved input of the google_oauth_callback fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").google_oauth_callback);
 }
 
 test "Google signOutOnDevice removes local login without revoking, and failed disconnect queues retry" {

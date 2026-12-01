@@ -17,6 +17,7 @@ const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const capability_mod = @import("../tooling/mcp_call_capability.zig");
 const mcp_call = @import("mcp_call.zig");
 const wire = @import("mcp_call_wire.zig");
@@ -122,7 +123,7 @@ fn readArguments(arena: Allocator, err: *Writer, arguments: ?[]const u8) !?[]con
             else => return e,
         };
     };
-    if (!isJsonObject(arena, arguments_json)) {
+    if (!(try isJsonObject(arena, arguments_json))) {
         try err.writeAll("fx mcp call: the arguments must be one JSON object, such as '{\"team\":\"ENG\"}'.\n");
         return null;
     }
@@ -137,6 +138,29 @@ fn readArgumentsFromPipeText(arena: Allocator, text: []const u8) ![]const u8 {
     try writer_end.writeStreamingAll(io_mod.getIo(), text);
     writer_end.close(io_mod.getIo());
     return readStdinArguments(arena, reader_end);
+}
+
+test "FXC-2539: readArguments returns OutOfMemory when the JSON object check runs out of memory" {
+    const alloc = testing_allocator.no_resize;
+    const arguments = "{\"team\":\"ENG\",\"labels\":[\"a\",\"b\"]}";
+
+    var saw_non_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 256) : (fail_index += 1) {
+        var arena: std.heap.ArenaAllocator = .init(alloc);
+        defer arena.deinit();
+        var err: std.Io.Writer.Allocating = .init(arena.allocator());
+        var failing = std.testing.FailingAllocator.init(arena.allocator(), .{ .fail_index = fail_index });
+        const result = readArguments(failing.allocator(), &err.writer, arguments);
+        if (!failing.has_induced_failure) {
+            try std.testing.expectEqualStrings(arguments, (try result).?);
+            try std.testing.expectEqualStrings("", err.written());
+            saw_non_oom = true;
+            break;
+        }
+        try std.testing.expectError(error.OutOfMemory, result);
+    }
+    try std.testing.expect(saw_non_oom);
 }
 
 test "fx mcp call reads stdin from a pipe as the arguments, and an empty pipe as empty text" {
@@ -415,8 +439,11 @@ fn writeTerminalSafeLine(arena: Allocator, w: *Writer, text: []const u8) !void {
     try writeLine(w, safe.items);
 }
 
-fn isJsonObject(arena: Allocator, text: []const u8) bool {
-    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch return false;
+fn isJsonObject(arena: Allocator, text: []const u8) Allocator.Error!bool {
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
     return value == .object;
 }
 

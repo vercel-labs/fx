@@ -546,17 +546,14 @@ fn builtinOffered(tool: tool_dispatch.Tool, kind: BuildKind, tool_set: tool_set_
     if (!tool.model_visible) return false;
     if (!includeBuiltinForKind(tool.name, kind, tool_set)) return false;
     if (std.mem.eql(u8, tool.name, "subagent") and !options.subagent_available) return false;
-    if (std.mem.eql(u8, tool.name, "monitor")) {
-        if (!options.monitor_available) return false;
-        // A monitor runs a command as the shell tool does, so a rule that
-        // takes the shell tool away takes it too.
-        if (options.permission_mode != .yolo and permissions.rulesDenyAllTargetsForTool(options.permission_rules, "shell")) return false;
-    }
+    if (std.mem.eql(u8, tool.name, "monitor") and !options.monitor_available) return false;
     // fx calls vision by name while attached images wait; it is never offered.
     if (std.mem.eql(u8, tool.name, "vision")) return false;
     if (options.permission_mode != .yolo) {
         if (tool.provider_executed and !providerExecutionIsAllowed(tool.name, options.permission_rules)) return false;
-        if (permissions.rulesDenyAllTargetsForTool(options.permission_rules, tool.name)) return false;
+        // A deny keyed by the tool's name, and for monitor one keyed by
+        // shell, takes it away; admission refuses its calls by the same rule.
+        if (permissions.rulesHideTool(options.permission_rules, tool.name)) return false;
     }
     return true;
 }

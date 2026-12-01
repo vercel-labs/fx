@@ -7,7 +7,7 @@ import { loadsPreloadedLibraries } from "./preloaded-libraries";
 import { completion, createConfiguredProviderFixture as fixture, toolCompletion } from "./fixtures/chat-completions";
 import { collectFiles, runGit, waitForCondition } from "./fixtures/shared-helpers";
 import { PtySession } from "./pty-session";
-import { TmuxSession, tmuxAvailable } from "./tmux-helpers";
+import { shellQuote, TmuxSession, tmuxAvailable } from "./tmux-helpers";
 
 const TIMEOUT_MS = 30_000;
 const MODEL = "glm-model";
@@ -122,10 +122,6 @@ function isModLink(f: Fixture, name: string): boolean {
   }
 }
 
-function shellQuote(text: string): string {
-  return `'${text.replaceAll("'", `'\\''`)}'`;
-}
-
 /** The fx command in a shell that prints an exit marker, so a tmux test can wait for the outcome. */
 function terminalCommand(args: string[]): string {
   const fx = [FX_BIN, ...args].map(shellQuote).join(" ");
@@ -191,13 +187,14 @@ function definedEnv(env: Record<string, string | undefined>): Record<string, str
   return Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined));
 }
 
-/** Runs `fx` with `args` on a PTY that the test hangs up before fx starts. A /bin/sh wrapper waits on a FIFO that the test writes after the hang-up, so fx's first use of the terminal finds it gone. With `stdoutPath`, fx's stdout goes to that file instead of the terminal. */
-async function runFxAfterHangUp(f: Fixture, name: string, args: string[], stdoutPath: string | null = null): Promise<{ exited: boolean; code: number | null; stderr: string; stdout: string }> {
+/** Runs `fx` with `args` on a PTY that the test hangs up before fx starts. A /bin/sh wrapper waits on a FIFO that the test writes after the hang-up, so fx's first use of the terminal finds it gone. With `stdoutPath`, fx's stdout goes to that file instead of the terminal. With `stderrOnTerminal`, fx's stderr is that same terminal rather than the file `stderr` reads. */
+async function runFxAfterHangUp(f: Fixture, name: string, args: string[], stdoutPath: string | null = null, stderrOnTerminal = false): Promise<{ exited: boolean; code: number | null; stderr: string; stdout: string }> {
   const dir = join(f.home, "hung-up", name);
   mkdirSync(dir, { recursive: true });
   const gate = join(dir, "gate");
   expect(spawnSync("mkfifo", [gate]).status).toBe(0);
-  const script = stdoutPath === null ? 'read _ <"$1"; shift; exec "$@"' : 'read _ <"$1"; out="$2"; shift 2; exec "$@" >"$out"';
+  const toTerminal = stderrOnTerminal ? "2>&0 " : "";
+  const script = stdoutPath === null ? `read _ <"$1"; shift; exec ${toTerminal}"$@"` : `read _ <"$1"; out="$2"; shift 2; exec ${toTerminal}"$@" >"$out"`;
   const session = await PtySession.launch({
     bin: "/bin/sh",
     args: ["-c", script, "sh", gate, ...(stdoutPath === null ? [] : [stdoutPath]), FX_BIN, ...args],
@@ -221,7 +218,18 @@ async function runFxAfterHangUp(f: Fixture, name: string, args: string[], stdout
   }
 }
 
-describe.skipIf(process.platform !== "linux")("fx mod on a terminal that hung up before the command, Linux", () => {
+/** A parent folder for a mod whose install preview runs past 512 bytes through its source line, the folder path. A description cannot do it (it is limited to 512 bytes), and the skill list shows only 8 names. */
+const LONG_SOURCE_PARENT = `${"a".repeat(200)}/${"b".repeat(200)}/${"c".repeat(200)}/`;
+
+/** Asserts the preview `--yes` writes before it runs is `size`, so each test covers both sides of the 512-byte stderr buffer. Measured without a terminal, where the same bytes come before the "Cannot confirm" line. */
+async function expectPreviewSize(f: Fixture, args: string[], size: "small" | "large"): Promise<void> {
+  const result = await fxMod(f, args);
+  const preview = result.stderr.indexOf("\nCannot confirm");
+  expect(preview).toBeGreaterThan(0);
+  expect(preview <= 512).toBe(size === "small");
+}
+
+describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")("fx mod on a terminal that hung up before the command", () => {
   test("fx mod list with stdout on a hung-up terminal ends quietly with 129", async () => {
     const f = fixture(() => completion("glm-model", "unused"));
     try {
@@ -265,7 +273,7 @@ describe.skipIf(process.platform !== "linux")("fx mod on a terminal that hung up
       const result = await runFxAfterHangUp(f, "add", ["mod", "add", folder], stdoutPath);
       expect(result.exited).toBe(true);
       expect(result.code).toBe(129);
-      expect(result.stderr).not.toContain("Cannot confirm");
+      expect(result.stderr).toBe("");
       expect(result.stdout).toBe("");
       expect(isModLink(f, "glm")).toBe(false);
     } finally {
@@ -289,9 +297,76 @@ describe.skipIf(process.platform !== "linux")("fx mod on a terminal that hung up
       const result = await runFxAfterHangUp(f, "update", args, stdoutPath);
       expect(result.exited).toBe(true);
       expect(result.code).toBe(129);
-      expect(result.stderr).not.toContain("Cannot confirm");
+      expect(result.stderr).toBe("");
       expect(result.stdout).toBe("");
       expect((await listJson(f)).mods[0]).toMatchObject({ version: "1.0.0" });
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+
+  // With stderr on the hung-up terminal, a `--yes` run that reaches its install must end before it, whatever the preview's size.
+  test.each([
+    ["small", ""],
+    ["large", LONG_SOURCE_PARENT],
+  ])("fx mod add --yes with a %s preview and stderr on a hung-up terminal ends with 129 and installs nothing", async (size, parent) => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, `${parent}plain`, { name: "plain", version: "1.0.0", description: "Plain" });
+      await expectPreviewSize(f, ["add", folder], size);
+      const stdoutPath = join(f.home, "add-yes.stdout");
+      writeFileSync(stdoutPath, "");
+      const result = await runFxAfterHangUp(f, `add-yes-${size}`, ["mod", "add", "--yes", folder], stdoutPath, true);
+      expect(result.exited).toBe(true);
+      expect(result.code).toBe(129);
+      expect(result.stdout).toBe("");
+      expect(isModLink(f, "plain")).toBe(false);
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+
+  test.each([
+    ["small", ""],
+    ["large", LONG_SOURCE_PARENT],
+  ])("fx mod update glm --yes with a %s preview and stderr on a hung-up terminal ends with 129 and keeps the version", async (size, parent) => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const base = "http://127.0.0.1:1/v1";
+      const folder = makeModFolder(f, `${parent}glm`, glmManifest(base, ["bin/auth-v1"], "1.0.0"), { "bin/auth-v1": "#!/bin/sh\necho tok-1\n", "bin/auth-v2": "#!/bin/sh\necho tok-2\n" }, ["bin/auth-v1", "bin/auth-v2"]);
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+      // A changed sign-in command asks before it updates, so `--yes` shows the preview and runs the update.
+      writeFile(folder, "mod.json", JSON.stringify(glmManifest(base, ["bin/auth-v2"], "2.0.0")));
+      await expectPreviewSize(f, ["update", "glm"], size);
+      const stdoutPath = join(f.home, "update-yes.stdout");
+      writeFileSync(stdoutPath, "");
+      const result = await runFxAfterHangUp(f, `update-yes-${size}`, ["mod", "update", "glm", "--yes"], stdoutPath, true);
+      expect(result.exited).toBe(true);
+      expect(result.code).toBe(129);
+      expect(result.stdout).toBe("");
+      expect((await listJson(f)).mods[0]).toMatchObject({ version: "1.0.0" });
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+});
+
+// `/dev/full` is a stderr that fails with no space left, which is not a hang-up. Its `--yes` install still runs and reports itself.
+describe.skipIf(process.platform !== "linux")("fx mod add --yes with a stderr that fails without a hang-up, Linux", () => {
+  test("the install still runs and reports itself when stderr is /dev/full", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "plain", { name: "plain", version: "1.0.0", description: "Plain" });
+      const env = Object.fromEntries(
+        Object.entries(fxChildEnv({ ...f.env, FX_SOUND: "0" })).filter((entry): entry is [string, string] => entry[1] !== undefined),
+      );
+      const child = Bun.spawn(["/bin/sh", "-c", 'exec "$0" "$@" 2>/dev/full', FX_BIN, "mod", "add", "--yes", folder], {
+        cwd: f.workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe",
+      });
+      const [stdout, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+      expect(code).toBe(0);
+      expect(stdout).toContain("Installed plain");
+      expect(isModLink(f, "plain")).toBe(true);
     } finally {
       f.close();
     }

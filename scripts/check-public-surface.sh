@@ -5,17 +5,19 @@ set -euo pipefail
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
 
+# -a reads binary files, such as saved fuzz inputs, as text, so the
+# allowed paths in them are filtered like any other line.
 personal_paths="$({
-  git grep -n -E '/Users/[^/[:space:]]+/' -- . ':(exclude)scripts/check-public-surface.sh' || true
-} | grep -Ev '/Users/(example|tester|private|me|<you>)/' || true)"
+  git grep -a -n -E '/Users/[^/[:space:]]+/' -- . ':(exclude)scripts/check-public-surface.sh' || true
+} | grep -a -Ev '/Users/(example|tester|private|me|<you>)/' || true)"
 if [[ -n "$personal_paths" ]]; then
   printf 'Tracked personal paths found:\n%s\n' "$personal_paths" >&2
   exit 1
 fi
 
 real_team_ids="$({
-  git grep -n -E 'team_[A-Za-z0-9]{24}' -- . ':(exclude)scripts/check-public-surface.sh' || true
-} | grep -Fv 'team_000000000000000000000000' || true)"
+  git grep -a -n -E 'team_[A-Za-z0-9]{24}' -- . ':(exclude)scripts/check-public-surface.sh' || true
+} | grep -a -Fv 'team_000000000000000000000000' || true)"
 if [[ -n "$real_team_ids" ]]; then
   printf 'Tracked real-looking team identifiers found:\n%s\n' "$real_team_ids" >&2
   exit 1

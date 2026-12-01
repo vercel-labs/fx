@@ -2,7 +2,6 @@
 //! and format output through this module (`RULES.md` R1.4, R4.6).
 
 const std = @import("std");
-const builtin = @import("builtin");
 const builtin_commands = @import("../../builtins/commands.zig");
 const cli_flags = @import("../cli/cli_flags.zig");
 const settings_messages = @import("../cli/settings_messages.zig");
@@ -74,6 +73,13 @@ pub const PromptOps = struct {
     confirm: *const fn (?*anyopaque, *Writer, PromptVerb, []const u8) anyerror!bool = defaultConfirm,
 };
 
+/// Asks whether the stream that `Context.err` writes to hung up. Only the CLI
+/// sets it, so a `--yes` run ends before it installs or updates.
+pub const HangUpProbe = struct {
+    ctx: *const anyopaque,
+    check: *const fn (*const anyopaque) bool,
+};
+
 pub const Context = struct {
     gpa: Allocator,
     out: *Writer,
@@ -83,19 +89,28 @@ pub const Context = struct {
     cancel: ?*const std.atomic.Value(bool) = null,
     prompt: PromptOps = .{},
     changed: ?*bool = null,
+    err_hung_up: ?HangUpProbe = null,
 
     fn markChanged(self: Context) void {
         if (self.changed) |flag| flag.* = true;
     }
+
+    fn errHungUp(self: Context) bool {
+        const probe = self.err_hung_up orelse return false;
+        return probe.check(probe.ctx);
+    }
 };
 
+/// Whether stdin `fd` is a terminal to answer on. A terminal that hung up is
+/// `TerminalHungUp`, checked first, because macOS still calls its pty a terminal
+/// (`terminal_hangup.terminalHungUp`).
+fn stdinTtyOrHungUp(fd: std.posix.fd_t) error{TerminalHungUp}!bool {
+    if (terminal_hangup.terminalHungUp(fd)) return error.TerminalHungUp;
+    return (std.Io.File{ .handle = fd, .flags = .{ .nonblocking = false } }).isTty(io_mod.getIo()) catch false;
+}
+
 fn defaultIsTty(_: ?*anyopaque) error{TerminalHungUp}!bool {
-    if (std.Io.File.stdin().isTty(io_mod.getIo()) catch false) return true;
-    // Linux reports a pty whose other side closed as not a terminal, the same as `terminal_hangup.requireTerminals`.
-    if (comptime builtin.target.os.tag == .linux) {
-        if (terminal_hangup.terminalInputGone(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
-    }
-    return false;
+    return stdinTtyOrHungUp(std.posix.STDIN_FILENO);
 }
 
 fn defaultConfirm(_: ?*anyopaque, err_writer: *Writer, verb: PromptVerb, mod_name: []const u8) anyerror!bool {
@@ -176,10 +191,76 @@ test "a terminal that hung up before the install question ends the verb with 129
     defer err.deinit(alloc);
     var prompt: TestPrompt = .{ .hung_up = true };
 
-    try std.testing.expectEqual(@as(u8, 129), try runTestVerbs(alloc, .cli, home, &.{ "add", src }, &prompt, &out, &err));
+    try std.testing.expectEqual(output_contracts.terminal_hung_up_exit_code, try runTestVerbs(alloc, .cli, home, &.{ "add", src }, &prompt, &out, &err));
     try std.testing.expect(!prompt.asked);
     try std.testing.expect(std.mem.find(u8, err.items, "Cannot confirm") == null);
     try std.testing.expect(std.mem.find(u8, err.items, "[y/N]") == null);
+}
+
+test "stdin is a terminal while its pty is open, and a hang-up once the pty's master closed" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+
+    const pty = try test_pty.TestPty.open();
+    var master: ?std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
+    defer if (master) |file| file.close(io_mod.getIo());
+    const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
+    defer slave.close(io_mod.getIo());
+    try std.testing.expect(try stdinTtyOrHungUp(pty.slave));
+    master.?.close(io_mod.getIo());
+    master = null;
+    try std.testing.expectError(error.TerminalHungUp, stdinTtyOrHungUp(pty.slave));
+
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    const reader_end: std.Io.File = .{ .handle = pipe[0], .flags = .{ .nonblocking = false } };
+    defer reader_end.close(io_mod.getIo());
+    const writer_end: std.Io.File = .{ .handle = pipe[1], .flags = .{ .nonblocking = false } };
+    defer writer_end.close(io_mod.getIo());
+    try std.testing.expect(!try stdinTtyOrHungUp(pipe[0]));
+
+    const null_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/null", .{ .mode = .read_write });
+    defer null_file.close(io_mod.getIo());
+    try std.testing.expect(!try stdinTtyOrHungUp(null_file.handle));
+}
+
+fn hungUpAlways(_: *const anyopaque) bool {
+    return true;
+}
+
+test "add --yes ends with 129 and installs nothing when stderr reports its terminal hung up" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "src");
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "src/mod.json",
+        .data = "{\"name\":\"plain\",\"version\":\"1.0.0\",\"description\":\"Plain\"}",
+    });
+    const src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src");
+    defer alloc.free(src);
+
+    var out_w: Writer.Allocating = .init(alloc);
+    defer out_w.deinit();
+    var err_w: Writer.Allocating = .init(alloc);
+    defer err_w.deinit();
+    const probe_ctx: u8 = 0;
+    const code = run(.{
+        .gpa = alloc,
+        .out = &out_w.writer,
+        .err = &err_w.writer,
+        .surface = .cli,
+        .home = home,
+        .err_hung_up = .{ .ctx = &probe_ctx, .check = hungUpAlways },
+    }, &.{ "add", "--yes", src });
+
+    try std.testing.expectEqual(output_contracts.terminal_hung_up_exit_code, code);
+    try std.testing.expect(std.mem.find(u8, out_w.written(), "Installed") == null);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io_mod.getIo(), "home/.fx/mods/plain", .{}));
 }
 
 fn parseVerbToken(token: []const u8) ?Verb {
@@ -601,8 +682,10 @@ noinline fn runAdd(c: Context, arena: Allocator, root: []const u8, arg: []const 
         // preview when a branch moved, so the screen shows what goes in.
         try (if (c.surface == .shell) c.out else c.err).writeAll(preview_text);
         // Flush now, so a terminal shows the preview before the buffered result line.
-        // A closed stderr loses only the preview; the install still runs.
+        // A closed stderr loses only the preview, and the install still runs, unless the
+        // terminal hung up: then nothing installs (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
         if (c.surface != .shell) c.err.flush() catch {};
+        if (c.errHungUp()) return error.TerminalHungUp;
     } else {
         if (c.surface == .shell) {
             try c.out.writeAll(preview_text);
@@ -724,8 +807,10 @@ noinline fn runSingleUpdate(
                     try target_w.writeByte('\n');
                     try writeUpdateChanges(target_w, diff);
                     // Flush now, so a terminal shows the preview before the buffered result line.
-                    // A closed stderr loses only the preview; the update still runs.
+                    // A closed stderr loses only the preview, and the update still runs, unless the
+                    // terminal hung up: then nothing updates (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
                     if (c.surface != .shell) c.err.flush() catch {};
+                    if (c.errHungUp()) return error.TerminalHungUp;
                 } else if (c.surface == .shell) {
                     try c.out.writeAll(preview_text);
                     try c.out.writeByte('\n');
