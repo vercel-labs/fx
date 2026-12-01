@@ -13029,7 +13029,7 @@ const HelpShortcutDraft = enum { typed, browsed };
 /// set aside by history browsing behind an empty composer.
 fn seedHelpShortcutDraft(app: *App, parsed: *const std.json.Parsed(std.json.Value), draft: HelpShortcutDraft) !void {
     const shortcut_rules = @import("core/shortcuts/shortcuts.zig");
-    app.personal_shortcuts.map = try shortcut_rules.parseJsonObject(parsed.value);
+    app.personal_shortcuts.map = try shortcut_rules.parseJsonObject(parsed.value, builtin_commands.shortcutMayBind);
     try app.input_runtime.composer_history.installTextEntries(app.alloc, &.{"history entry"});
     try app.input_runtime.textReplacementState().replace(app.alloc, "keep my draft");
     if (draft == .browsed) {
