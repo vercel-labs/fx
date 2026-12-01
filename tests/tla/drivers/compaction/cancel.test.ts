@@ -31,6 +31,7 @@ import { parseBehavior, type State } from "./behavior";
 
 const helpers = await targetHelpers();
 const chat = await targetModule("fixtures/chat-completions.ts");
+const { parseCompleteJsonlLines } = await targetModule("saved-sessions.ts");
 const SPECS = join(TLA_ROOT, "compaction");
 const PROMPT = "CANCEL_DRIVER_PROMPT continue";
 const LONG_REPLY = "alpha beta gamma ".repeat(14_000);
@@ -152,7 +153,7 @@ async function until(check: () => boolean, ms: number): Promise<boolean> {
 function observe(home: string, id: string, reached: boolean, before: number, copy: string): End {
   const text = readFileSync(join(home, ".fx", "sessions", "v2", id, "log.jsonl"), "utf8");
   writeFileSync(copy, text);
-  const lines = text.split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const lines: any[] = parseCompleteJsonlLines(text);
   const promptAt = lines.findIndex((line) => line.kind === "item" && JSON.stringify(line).includes(PROMPT));
   const after = promptAt < 0 ? [] : lines.slice(promptAt);
   const turnCalls = after.filter((line) => line.kind === "item" && line.type === "model_call" && line.data?.purpose === "turn").length;

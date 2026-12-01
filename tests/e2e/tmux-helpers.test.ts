@@ -26,7 +26,7 @@ import {
 } from "../evals/eval-helpers";
 import { liveVercelChildEnv } from "../evals/live-vercel-runner";
 import { completion, createConfiguredProviderFixture, neverAnswers } from "./fixtures/chat-completions";
-import { parseCompleteJsonlLines } from "./saved-sessions";
+import { firstCompleteJsonlLine, parseCompleteJsonlLines } from "./saved-sessions";
 import { rootSessionIds, savedSessionIds, storeRoot } from "./saved-sessions";
 import {
   buildObservedCommand,
@@ -1311,6 +1311,17 @@ test("FXC-2117: parseCompleteJsonlLines ignores a half-written trailing JSONL li
     { seq: 1, kind: "meta" },
     { seq: 2, kind: "item" },
   ]);
+});
+
+test("firstCompleteJsonlLine reads line 1 only once it is complete", () => {
+  expect(firstCompleteJsonlLine("")).toBeNull();
+  expect(firstCompleteJsonlLine('{"seq":1')).toBeNull();
+  // A blank CRLF line 1 yields null even when a record follows: the helper reads
+  // only line 1, and parseCompleteJsonlLines skips blank lines (today's rule).
+  expect(firstCompleteJsonlLine<{ seq: number }>("\r\n{\"seq\":2}\n")).toBeNull();
+  expect(firstCompleteJsonlLine<{ seq: number }>('{"seq":1}\n{"seq":2}\n')).toEqual({ seq: 1 });
+  expect(firstCompleteJsonlLine<{ seq: number }>('{"seq":1}\n{"seq')).toEqual({ seq: 1 });
+  expect(() => firstCompleteJsonlLine('{"seq":\n')).toThrow();
 });
 
 test("rootSessionIds lists only root sessions whose first complete line is in their log", () => {
