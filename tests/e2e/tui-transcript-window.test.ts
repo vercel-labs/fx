@@ -6,7 +6,7 @@ import { onlySessionId, sessionDir } from "./saved-sessions";
 
 // The shared tmux helper imports eval helpers; do not load repository dotenv files.
 process.env.FX_E2E_DISABLE_DOTENV = "1";
-const { FAKE_GATEWAY_MODEL, TmuxSession, fakeGatewayFinalText, fakeGatewaySse, startDynamicFakeGateway, startFakeGateway, tmuxAvailable,
+const { FAKE_GATEWAY_MODEL, TmuxSession, shellQuote, fakeGatewayFinalText, fakeGatewaySse, startDynamicFakeGateway, startFakeGateway, tmuxAvailable,
   turnSettled,
   hasEmptyComposer,
 } = await import("./tmux-helpers");
@@ -83,7 +83,7 @@ async function buildSession(cycles: number, replyBytes: number) {
     FX_PERMISSION_MODE: "full-access",
     FX_SOUND: "0",
   };
-  const session = await TmuxSession.create({ cmd: binary, cwd: workspace, env, width: 200, height: 60, isolated: true });
+  const session = await TmuxSession.create({ cmd: shellQuote(binary), cwd: workspace, env, width: 200, height: 60, isolated: true });
   await session.waitForComposer(TIMEOUT);
   let log = "";
   for (let n = 0; n < cycles; n += 1) {
@@ -161,7 +161,7 @@ describe.skipIf(!tmuxAvailable())("tui: transcript window", () => {
         expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
         await session.kill();
         session = await TmuxSession.create({
-          cmd: `${binary} --resume ${id}`, cwd: built.workspace, env: built.env, width: 200, height: 60, isolated: true,
+          cmd: `${shellQuote(binary)} --resume ${id}`, cwd: built.workspace, env: built.env, width: 200, height: 60, isolated: true,
         });
         await session.waitForComposer(TIMEOUT);
         // The newest cycle's first prompt is far above the screen: read the
@@ -203,7 +203,7 @@ describe.skipIf(!tmuxAvailable())("tui: transcript window", () => {
         damaged[at] ^= 0x01;
         writeFileSync(log, damaged);
         session = await TmuxSession.create({
-          cmd: `${binary} --resume ${id}`,
+          cmd: `${shellQuote(binary)} --resume ${id}`,
           cwd: built.workspace,
           env: built.env,
           width: 200,
@@ -311,7 +311,7 @@ describe.skipIf(!tmuxAvailable())("tui: transcript window", () => {
       };
 
       const session = await TmuxSession.create({
-        cmd: binary,
+        cmd: shellQuote(binary),
         cwd: workspace,
         env,
         width: 120,
@@ -435,7 +435,7 @@ describe.skipIf(!tmuxAvailable())("tui: transcript window", () => {
       );
 
       const session = await TmuxSession.create({
-        cmd: binary,
+        cmd: shellQuote(binary),
         cwd: workspace,
         env: {
           HOME: home,
@@ -593,7 +593,7 @@ describe.skipIf(!tmuxAvailable())("tui: transcript window", () => {
         );
 
         const session = await TmuxSession.create({
-          cmd: binary,
+          cmd: shellQuote(binary),
           cwd: workspace,
           env: {
             HOME: home,

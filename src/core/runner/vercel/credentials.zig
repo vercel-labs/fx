@@ -731,6 +731,10 @@ test "auth.json parses to one of three results, and a token equals its JSON stri
     });
 }
 
+test "every saved input of the vercel_auth_json fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vercel_auth_json);
+}
+
 /// The fuzz oracle for config.json: the same rules, written again from the standard parser.
 fn oracleCliTeam(arena: std.mem.Allocator, bytes: []const u8) ?[]const u8 {
     if (bytes.len > max_cli_config_bytes) return null;
@@ -778,4 +782,8 @@ test "config.json gives a team id or none, and a team id is non-empty, bounded, 
             "",
         }) ++ @import("fuzz_corpus").vercel_cli_config.*),
     });
+}
+
+test "every saved input of the vercel_cli_config fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vercel_cli_config);
 }

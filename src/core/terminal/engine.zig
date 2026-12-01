@@ -3536,6 +3536,90 @@ fn emitSgrTransition(out: *std.Io.Writer, next: Style) !void {
 /// colorless cells.
 pub var colors_enabled: bool = true;
 
+/// Writes `bytes` with the color parameters of each SGR sequence left out.
+/// Raw transcript bytes reach the terminal without passing a grid when a frame
+/// appends or replays the document, so with `colors_enabled` off they go
+/// through here and carry no color either. Text and other sequences pass
+/// unchanged, and an SGR left with no parameter is dropped.
+pub fn writeWithoutColors(out: *std.Io.Writer, bytes: []const u8) !void {
+    var index: usize = 0;
+    while (std.mem.findScalarPos(u8, bytes, index, 0x1b)) |escape| {
+        try out.writeAll(bytes[index..escape]);
+        const params_end = sgrParamsEnd(bytes, escape) orelse {
+            try out.writeByte(0x1b);
+            index = escape + 1;
+            continue;
+        };
+        try writeSgrWithoutColors(out, bytes[escape + 2 .. params_end]);
+        index = params_end + 1;
+    }
+    try out.writeAll(bytes[index..]);
+}
+
+/// Where the `m` of an SGR sequence starting at `start` is, or null when the
+/// bytes there are not one.
+fn sgrParamsEnd(bytes: []const u8, start: usize) ?usize {
+    if (start + 1 >= bytes.len or bytes[start + 1] != '[') return null;
+    var index = start + 2;
+    while (index < bytes.len) : (index += 1) {
+        switch (bytes[index]) {
+            '0'...'9', ';', ':' => {},
+            'm' => return index,
+            else => return null,
+        }
+    }
+    return null;
+}
+
+fn writeSgrWithoutColors(out: *std.Io.Writer, params: []const u8) !void {
+    if (params.len == 0) return out.writeAll("\x1b[m");
+    var kept: usize = 0;
+    // Parameters that belong to the 38, 48, or 58 before them.
+    var color_operands: usize = 0;
+    var groups = std.mem.splitScalar(u8, params, ';');
+    while (groups.next()) |group| {
+        if (color_operands > 0) {
+            color_operands -= 1;
+            continue;
+        }
+        const head = group[0 .. std.mem.findScalar(u8, group, ':') orelse group.len];
+        const value = std.fmt.parseUnsigned(u16, head, 10) catch 0;
+        switch (value) {
+            30...37, 39, 40...47, 49, 59, 90...97, 100...107 => continue,
+            38, 48, 58 => {
+                // `38;5;N` and `38;2;R;G;B`; the colon form holds its own operands.
+                if (head.len == group.len) {
+                    const mode = groups.peek() orelse "";
+                    color_operands = if (std.mem.eql(u8, mode, "5")) 2 else if (std.mem.eql(u8, mode, "2")) 4 else 0;
+                }
+                continue;
+            },
+            else => {},
+        }
+        try out.writeAll(if (kept == 0) "\x1b[" else ";");
+        try out.writeAll(group);
+        kept += 1;
+    }
+    if (kept > 0) try out.writeByte('m');
+}
+
+test "with colors off, raw bytes keep their text and emphasis and lose every color" {
+    const cases = [_]struct { in: []const u8, out: []const u8 }{
+        .{ .in = "\x1b[38;5;255m┃\x1b[0m\x1b[48;5;236m \x1b[1mhi\x1b[K\x1b[0m\r\n", .out = "┃\x1b[0m \x1b[1mhi\x1b[K\x1b[0m\r\n" },
+        .{ .in = "\x1b[1;38;2;1;2;3;4mX", .out = "\x1b[1;4mX" },
+        .{ .in = "\x1b[48:2::9:9:9;3mY\x1b[m", .out = "\x1b[3mY\x1b[m" },
+        .{ .in = "\x1b[39;49;22m", .out = "\x1b[22m" },
+        .{ .in = "\x1b]8;;file:///x\x1b\\a\x1b[2J\x1b[?25l", .out = "\x1b]8;;file:///x\x1b\\a\x1b[2J\x1b[?25l" },
+        .{ .in = "tail\x1b[38;5", .out = "tail\x1b[38;5" },
+    };
+    for (cases) |case| {
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try writeWithoutColors(&out.writer, case.in);
+        try testing.expectEqualStrings(case.out, out.written());
+    }
+}
+
 const ColorChannel = enum { fg, bg };
 
 fn emitColor(out: *std.Io.Writer, color: Color, channel: ColorChannel) !void {

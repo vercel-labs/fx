@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
 import { infoPanel, panelReports, showsPanel, type InfoPanel, type PanelReport, type PanelTitle } from "./info-panel";
 import { parseCompleteJsonlLines } from "./saved-sessions";
-import { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, heldFakeGatewayFinalText, startDynamicFakeGateway, TmuxSession } from "./tmux-helpers";
+import { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, heldFakeGatewayFinalText, shellQuote, startDynamicFakeGateway, TmuxSession } from "./tmux-helpers";
 
 const TIMEOUT = 30_000;
 
@@ -394,8 +394,4 @@ async function settled(session: TmuxSession): Promise<string> {
     await Bun.sleep(25);
   }
   throw new Error(`pane never settled:\n${previous}`);
-}
-
-function shellQuote(value: string): string {
-  return `'${value.replaceAll("'", "'\\''")}'`;
 }

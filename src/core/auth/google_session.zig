@@ -1299,3 +1299,7 @@ test "a Google session record parses or is refused on fuzzed bytes, and what par
         }) ++ @import("fuzz_corpus").google_session_parse.*),
     });
 }
+
+test "every saved input of the google_session_parse fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").google_session_parse);
+}

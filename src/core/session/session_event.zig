@@ -223,11 +223,14 @@ pub const ConversationToolResult = struct {
     /// Never in the piece either: a v2 session saves it as an
     /// `opened_record` item right after it (D105).
     opened_record: ?types.OpenedRecord = null,
+    /// Never in the piece either: a v2 session saves it as a
+    /// `tool_display_output` item right after it when it differs from output.
+    display_output: ?[]const u8 = null,
 
     /// The fields only their own items carry. The piece never holds one, and
     /// a piece that does is refused as any unknown field, so a name in it
     /// cannot skip its item's checks (`OpenedRecord.validTarget`).
-    const item_fields = [_][]const u8{ "subagent_started", "opened_record" };
+    const item_fields = [_][]const u8{ "subagent_started", "opened_record", "display_output" };
 
     fn isItemField(comptime name: []const u8) bool {
         return isNamed(&item_fields, name);
@@ -933,6 +936,10 @@ pub fn appendExecutionConversationEvents(
                 .terminal_action_presentation = result.terminal_action_presentation,
                 .subagent_started = result.subagent_started,
                 .opened_record = result.opened_record,
+                .display_output = if (result.display_output) |d|
+                    if (!std.mem.eql(u8, d, result.output)) d else null
+                else
+                    null,
             } });
         }
         const completed_steps = step_index + 1;
@@ -3506,6 +3513,7 @@ test "a tool result piece refuses the fields a v2 session saves as items of thei
     inline for ([_][]const u8{
         ",\"opened_record\":{\"kind\":\"read\",\"target\":\"secret.rs\"}",
         ",\"subagent_started\":true",
+        ",\"display_output\":\"plain\"",
         ",\"future_field\":true",
     }) |extra| {
         errdefer std.debug.print("extra: {s}\n", .{extra});
@@ -3516,11 +3524,13 @@ test "a tool result piece refuses the fields a v2 session saves as items of thei
     var written = read;
     written.subagent_started = true;
     written.opened_record = .{ .kind = .read, .target = "src/client.rs" };
+    written.display_output = "plain";
     var out: std.Io.Writer.Allocating = .init(arena);
     try std.json.Stringify.value(written, .{}, &out.writer);
     const again = try json_decode.parseFromSliceLeaky(ConversationToolResult, arena, out.written(), .{});
     try std.testing.expectEqualStrings("c", again.call_id);
-    try std.testing.expect(again.opened_record == null and !again.subagent_started);
+    try std.testing.expect(again.opened_record == null and !again.subagent_started and again.display_output == null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"display_output\":") == null);
 }
 
 test "journal cancellation provenance survives reduction and durable checkpoint reload" {

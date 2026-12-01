@@ -8,6 +8,7 @@ import { FX_BIN, fxChildEnv, REPO_ROOT, runFx } from "../evals/eval-helpers";
 import { completion, neverAnswers, stallsAfterFirstChunk, toolCompletion, createConfiguredProviderFixture as fixture } from "./fixtures/chat-completions";
 import * as messagesFake from "./fixtures/anthropic-messages";
 import * as responsesFake from "./fixtures/responses";
+import { makePrivateCa } from "./fixtures/private-ca";
 import { holdChildAnswer, logLines, rootSessionIds, savedText } from "./saved-sessions";
 import { TmuxSession, reviewedActionEvidence, tmuxAvailable, shellQuote } from "./tmux-helpers";
 import { collectFiles, installCommandHelper, ipv6LoopbackAvailable, waitForCondition } from "./fixtures/shared-helpers";
@@ -1869,18 +1870,6 @@ describe("custom connection errors name the setting", () => {
   }, 30000);
 });
 
-/** A private CA and a server certificate for `san` it signs, made with openssl. */
-function makePrivateCa(dir: string, san = "IP:127.0.0.1") {
-  const run = (args: string[]) => {
-    const result = Bun.spawnSync(["openssl", ...args], { cwd: dir, stderr: "pipe" });
-    if (result.exitCode !== 0) throw new Error(`openssl ${args[0]} failed: ${result.stderr.toString()}`);
-  };
-  writeFileSync(join(dir, "san.cnf"), `subjectAltName=${san}\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\n`);
-  run(["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", "ca.key", "-days", "2", "-subj", "/CN=fx e2e private CA", "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-out", "ca.pem"]);
-  run(["req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", "server.key", "-subj", "/CN=127.0.0.1", "-out", "server.csr"]);
-  run(["x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-days", "2", "-extfile", "san.cnf", "-out", "server.pem"]);
-  return { caPath: join(dir, "ca.pem"), cert: readFileSync(join(dir, "server.pem"), "utf8"), key: readFileSync(join(dir, "server.key"), "utf8") };
-}
 
 /** Like makePrivateCa, but the CA key is RSA, so the root's public key is RSA. */
 function makeRsaPrivateCa(dir: string) {
@@ -1927,7 +1916,7 @@ function writeBadPem(dir: string, text: string): string {
 describe("custom connection behind a private CA", () => {
   test("reaches an HTTPS server only through the CA in SSL_CERT_FILE", async () => {
     const dir = mkdtempSync(join(tmpdir(), "fx-private-ca-"));
-    const pki = makePrivateCa(dir);
+    const pki = makePrivateCa(dir, "IP:127.0.0.1");
     const served: string[] = [];
     const tls = Bun.serve({
       hostname: "127.0.0.1",
@@ -1971,7 +1960,7 @@ describe("custom connection behind a private CA", () => {
     ["holds a certificate whose outer length is too short", (dir: string) => shortenCaOuterLength(join(dir, "ca.pem"), join(dir, "short-outer.pem"))],
   ])("an SSL_CERT_FILE that %s fails the request once with its message", async (_what, makeFile) => {
     const dir = mkdtempSync(join(tmpdir(), "fx-bad-ca-"));
-    const pki = makePrivateCa(dir);
+    const pki = makePrivateCa(dir, "IP:127.0.0.1");
     const served: string[] = [];
     const tls = Bun.serve({
       hostname: "127.0.0.1",
@@ -2603,6 +2592,23 @@ describe("outbound proxy", () => {
 
   const firstLine = (head: string) => head.split("\r\n")[0];
 
+  // Records the first line of each connection, then refuses the tunnel with
+  // 407, so a request that reaches the proxy fails at once instead of retrying.
+  function refusingProxy() {
+    const heads: string[] = [];
+    const server = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: {
+        data(socket, data) {
+          heads.push(Buffer.from(data).toString("latin1").split("\r\n")[0]);
+          socket.end("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"fx\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        },
+      },
+    });
+    return { port: server.port, url: `http://127.0.0.1:${server.port}`, heads, close: () => server.stop(true) };
+  }
+
   async function ask(f: ReturnType<typeof fixture>, env: Record<string, string | undefined>) {
     return runFx(["ask", "--json", "--no-save", "hello"], { cwd: f.workspace, env: { ...f.env, ...noProxy, ...env }, timeoutMs: 30000 });
   }
@@ -2688,6 +2694,47 @@ describe("outbound proxy", () => {
       expect(proxy.heads).toEqual([]);
     } finally { releases.close(); target.stop(true); proxy.close(); f.close(); }
   }, 60000);
+
+  test("a proxy URL of exactly 2048 bytes is used, and one byte more is ignored", async () => {
+    const proxy = refusingProxy();
+    const f = fixture(body => completion(body.model, "never reached"));
+    try {
+      const base = `http://127.0.0.1:${proxy.port}/`;
+      const at = base + "a".repeat(2048 - base.length);
+      const over = base + "a".repeat(2049 - base.length);
+      expect(at).toHaveLength(2048);
+      expect(over).toHaveLength(2049);
+      const tracePath = join(f.home, "trace.log");
+      f.settings.providers.local.base_url = "https://model.invalid/v1";
+      f.save();
+      await ask(f, { HTTPS_PROXY: at, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "proxy" });
+      expect(proxy.heads.map(firstLine)).toContain("CONNECT model.invalid:443 HTTP/1.1");
+      // The one byte past the limit makes the whole value invalid: fx connects
+      // directly and says why, without the URL.
+      proxy.heads.length = 0;
+      const result = await ask(f, { HTTPS_PROXY: over, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "proxy" });
+      expect(proxy.heads).toEqual([]);
+      expect(readFileSync(tracePath, "utf8")).toContain("variable=HTTPS_PROXY reason=invalid_url");
+      expect(result.stderr).toContain("HTTPS_PROXY is not a valid proxy URL, so fx connects directly.");
+    } finally { proxy.close(); f.close(); }
+  }, 90000);
+
+  test("a NO_PROXY value over 4096 bytes keeps only whole entries, so a cut entry never bypasses", async () => {
+    const proxy = refusingProxy();
+    const f = fixture(body => completion(body.model, "never reached"));
+    try {
+      // The cut falls inside `model.invalid.example`, which would read as
+      // `model.invalid` and send the model's own host direct.
+      const value = "a".repeat(4082) + ",model.invalid.example";
+      expect(value.length > 4096).toBe(true);
+      const tracePath = join(f.home, "trace.log");
+      f.settings.providers.local.base_url = "https://model.invalid/v1";
+      f.save();
+      await ask(f, { HTTPS_PROXY: proxy.url, NO_PROXY: value, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "proxy" });
+      expect(proxy.heads.map(firstLine)).toContain("CONNECT model.invalid:443 HTTP/1.1");
+      expect(readFileSync(tracePath, "utf8")).toContain("variable=NO_PROXY kept_bytes=4082");
+    } finally { proxy.close(); f.close(); }
+  }, 90000);
 
   test("a proxy password reaches no stdout, stderr, or trace line", async () => {
     const proxy = recordingProxy();

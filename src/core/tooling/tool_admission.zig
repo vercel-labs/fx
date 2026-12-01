@@ -1687,7 +1687,16 @@ fn requestPermissionOutcomeResolved(
     const command_call = if (builtin_tools_built) try isRunCommandCall(input, arena, call) else false;
     // A refusal comes before any permission step, so nothing is asked and nothing runs.
     if (command_call) {
-        if (try commandCallRefusal(input, arena, call)) |text| return .{ .tool_failure = text };
+        if (try commandCallRefusal(input, arena, call)) |refusal| {
+            return .{ .tool_failure = refusal.model, .display_output = refusal.display };
+        }
+    }
+    // A rule that takes the tool away from the tools fx sends refuses its
+    // call too, by name or through toolbox: a shell or monitor call is
+    // otherwise judged only as `bash` or `terminal`, which a rule keyed
+    // `shell` never names (FXC-2496).
+    if (permission_mode != .yolo and permissions.rulesHideTool(input.permission_rules, call.name)) {
+        return .{ .decision = .policy_denied };
     }
     if (!toolHasPermissionContract(input, call.name) and
         !is_mcp_tool and
@@ -1698,8 +1707,8 @@ fn requestPermissionOutcomeResolved(
     const permission_name = try permissionNameForCall(input, arena, call);
     const target_kind = try permissionTargetKindForCall(input, arena, call);
     var targets = permissionTargetsForCall(input, arena, call) catch |err| {
-        if (try permissionTargetResolutionFailureMessage(arena, call, err)) |failure| {
-            return .{ .tool_failure = failure };
+        if (try permissionTargetResolutionFailureMessageTexts(arena, call, err)) |failure| {
+            return .{ .tool_failure = failure.model, .display_output = failure.display };
         }
         return err;
     };
@@ -2416,6 +2425,11 @@ fn requestFileMutationPermissionOutcomeFromAdmission(
                         .denial_reason = .user_denied,
                         .feedback = try arena.print("A hook denied this request: {s}", .{reason}),
                     },
+                    .stopped => |reason| .{
+                        .decision = .deny,
+                        .denial_reason = .user_denied,
+                        .feedback = try arena.print("Request stopped: {s}", .{reason}),
+                    },
                 };
                 break :blk hooked;
             }
@@ -2717,6 +2731,14 @@ fn promptPermissionOutcome(
                 );
                 break :blk try permissionOutcomeForResponse(input, arena, call, &hook_response, .interactive_once, shell_epoch);
             },
+            .stopped => |reason| blk: {
+                const hook_response = permission_request.OwnedPermissionResponse.init(
+                    arena,
+                    .deny,
+                    try arena.print("Request stopped: {s}", .{reason}),
+                );
+                break :blk try permissionOutcomeForResponse(input, arena, call, &hook_response, .interactive_once, shell_epoch);
+            },
         };
         // A reload call starts its own startup files, so no earlier epoch binds it.
         if (!shellCallRequestsReload(arena, call)) hooked = withShellGrantEpoch(hooked, shell_epoch);
@@ -2933,21 +2955,9 @@ pub fn shellRunRefusal(
     fields: RunFields,
     native: bool,
 ) Allocator.Error!?[]const u8 {
-    if (comptime host_target.is_wasm) return null;
-    const active = sandbox orelse return null;
-    var refusal: sandbox_policy.Refusal = .{};
-    const placed = placeShellCommand(sandbox, arena, workspace_root, command, native, fields.runner, &refusal) catch |err| {
-        return try placeErrorText(arena, active, err, refusal, fields.tty);
-    };
-    if (placed.placement == .local) return null;
-    if (fields.shell) return "shell applies only to local runs";
-    if (fields.reload) return "reload applies only to local runs";
-    if (fields.profile_user) return "profile applies only to local runs";
-    if (fields.tty) return refusal_prefix ++ tty_sandbox_reason;
-    if (!try cwdInsideRoot(arena, workspace_root, fields.cwd)) {
-        return try arena.print("{s}a remote run needs a cwd inside the workspace {f}.", .{ refusal_prefix, model_context_encoding.scalar(workspace_root) });
-    }
-    return null;
+    const texts = (try shellRunRefusalTexts(arena, sandbox, workspace_root, command, fields, native)) orelse return null;
+    if (texts.display) |d| arena.free(d);
+    return texts.model;
 }
 
 fn cwdInsideRoot(arena: Allocator, workspace_root: []const u8, cwd_arg: ?[]const u8) Allocator.Error!bool {
@@ -2956,6 +2966,35 @@ fn cwdInsideRoot(arena: Allocator, workspace_root: []const u8, cwd_arg: ?[]const
         else => return false,
     };
     return pathing.pathInside(workspace_root, resolved);
+}
+
+pub fn shellRunRefusalTexts(
+    arena: Allocator,
+    sandbox: ?*const sandbox_policy.Policy,
+    workspace_root: []const u8,
+    command: []const u8,
+    fields: RunFields,
+    native: bool,
+) Allocator.Error!?model_context_encoding.ModelAndDisplay {
+    if (comptime host_target.is_wasm) return null;
+    const active = sandbox orelse return null;
+    var refusal: sandbox_policy.Refusal = .{};
+    const placed = placeShellCommand(sandbox, arena, workspace_root, command, native, fields.runner, &refusal) catch |err| {
+        return .{ .model = try arena.dupe(u8, try placeErrorText(arena, active, err, refusal, fields.tty)) };
+    };
+    if (placed.placement == .local) return null;
+    if (fields.shell) return .{ .model = try arena.dupe(u8, "shell applies only to local runs") };
+    if (fields.reload) return .{ .model = try arena.dupe(u8, "reload applies only to local runs") };
+    if (fields.profile_user) return .{ .model = try arena.dupe(u8, "profile applies only to local runs") };
+    if (fields.tty) return .{ .model = try arena.dupe(u8, refusal_prefix ++ tty_sandbox_reason) };
+    if (!try cwdInsideRoot(arena, workspace_root, fields.cwd)) {
+        return try model_context_encoding.formatModelAndDisplay(
+            arena,
+            "{s}a remote run needs a cwd inside the workspace {f}.",
+            .{ refusal_prefix, model_context_encoding.scalar(workspace_root) },
+        );
+    }
+    return null;
 }
 
 /// The refusal text for a placement error from `sandbox`. A terminal cannot
@@ -3051,7 +3090,7 @@ pub fn traceRefusal(site: []const u8, text: []const u8) void {
 /// Refuses a shell run that fx must not start, before any prompt: a run the
 /// fields make impossible away from this machine, or any run while the sandbox
 /// config is invalid or its provider cannot run.
-fn commandCallRefusal(input: Input, arena: Allocator, call: ToolCall) !?[]const u8 {
+fn commandCallRefusal(input: Input, arena: Allocator, call: ToolCall) !?model_context_encoding.ModelAndDisplay {
     if (comptime host_target.is_wasm) return null;
     const active = input.sandbox_policy orelse return null;
     const tool = registeredTool(input, call.name) orelse return null;
@@ -3065,8 +3104,8 @@ fn commandCallRefusal(input: Input, arena: Allocator, call: ToolCall) !?[]const 
         .runner = runnerRequest(args),
         .cwd = tool_args.nullablePlaceholderStringArg(args, "cwd"),
     };
-    const refusal = try shellRunRefusal(arena, active, input.workspace_root, command, fields, tool.captured_command_host == .native);
-    if (refusal) |text| traceRefusal("admission", text);
+    const refusal = try shellRunRefusalTexts(arena, active, input.workspace_root, command, fields, tool.captured_command_host == .native);
+    if (refusal) |texts| traceRefusal("admission", texts.display orelse texts.model);
     return refusal;
 }
 
@@ -3441,30 +3480,31 @@ const supported_shells_text = blk: {
     break :blk text;
 };
 
-fn shellResolutionFailureMessage(
+fn shellResolutionFailureMessageTexts(
     arena: Allocator,
     call: ToolCall,
     err: anyerror,
-) !?[]const u8 {
+) !?model_context_encoding.ModelAndDisplay {
     const headline = switch (err) {
         error.UnsupportedShell => "Unsupported shell",
         error.RelativeShellPath => "Shell path must be absolute",
-        error.MissingLoginShell => return try arena.print(
+        error.MissingLoginShell => return .{ .model = try arena.print(
             "Missing login shell; supported shells: {s}",
             .{supported_shells_text},
-        ),
+        ) },
         else => return null,
     };
     if (try shellPathForFailureMessage(arena, call)) |shell_path| {
-        return try arena.print(
+        return try model_context_encoding.formatModelAndDisplay(
+            arena,
             "{s} \"{f}\"; supported shells: {s}",
             .{ headline, model_context_encoding.scalar(shell_path), supported_shells_text },
         );
     }
-    return try arena.print(
+    return .{ .model = try arena.print(
         "{s}; supported shells: {s}",
         .{ headline, supported_shells_text },
-    );
+    ) };
 }
 
 pub fn permissionTargetResolutionFailureMessage(
@@ -3472,7 +3512,17 @@ pub fn permissionTargetResolutionFailureMessage(
     call: ToolCall,
     err: anyerror,
 ) !?[]const u8 {
-    if (try shellResolutionFailureMessage(arena, call, err)) |msg| return msg;
+    const texts = (try permissionTargetResolutionFailureMessageTexts(arena, call, err)) orelse return null;
+    if (texts.display) |d| arena.free(d);
+    return texts.model;
+}
+
+pub fn permissionTargetResolutionFailureMessageTexts(
+    arena: Allocator,
+    call: ToolCall,
+    err: anyerror,
+) !?model_context_encoding.ModelAndDisplay {
+    if (try shellResolutionFailureMessageTexts(arena, call, err)) |msg| return msg;
     const reason: ?[]const u8 = switch (err) {
         error.FileNotFound => "Path not found",
         error.NotDir => "Path is not a directory",
@@ -3491,14 +3541,14 @@ pub fn permissionTargetResolutionFailureMessage(
     const path_arg = try targetPathForFailureMessage(arena, call);
     if (reason) |text| {
         return if (path_arg) |path|
-            try arena.print("{s}: {f}", .{ text, model_context_encoding.scalar(path) })
+            try model_context_encoding.formatModelAndDisplay(arena, "{s}: {f}", .{ text, model_context_encoding.scalar(path) })
         else
-            try arena.dupe(u8, text);
+            .{ .model = try arena.dupe(u8, text) };
     }
     return if (path_arg) |path|
-        try arena.print("Cannot resolve path \"{f}\": {s}", .{ model_context_encoding.scalar(path), @errorName(err) })
+        try model_context_encoding.formatModelAndDisplay(arena, "Cannot resolve path \"{f}\": {s}", .{ model_context_encoding.scalar(path), @errorName(err) })
     else
-        try arena.print("Cannot resolve tool target path: {s}", .{@errorName(err)});
+        .{ .model = try arena.print("Cannot resolve tool target path: {s}", .{@errorName(err)}) };
 }
 
 fn shellPathForFailureMessage(arena: Allocator, call: ToolCall) !?[]const u8 {
@@ -8980,6 +9030,33 @@ test "a permission request hook denies a shell prompt with its reason" {
     try std.testing.expect(std.mem.find(u8, outcome.feedback.?, "A hook denied this request: no") != null);
 }
 
+test "a permission request hook that changed since trust stops a shell prompt, and says the request was stopped" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var recording = RecordingPrompter{};
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.disabled(),
+    );
+    input.permission_prompter = recording.prompter();
+    var hook = FakePermissionRequestHook{ .verdict = .{ .stopped = "no" } };
+    input.permission_review_turn.?.permission_request_hook = hook.asHook();
+    const call = ToolCall{
+        .id = "prompt-hook-stopped",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"touch prompted.txt\"}",
+    };
+
+    const outcome = try requestPermissionOutcome(input, arena_state.allocator(), call, .ask, &.{});
+    try std.testing.expectEqual(@as(usize, 1), hook.calls);
+    try std.testing.expectEqual(@as(usize, 0), recording.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.deny, outcome.decision);
+    try std.testing.expectEqual(types.ToolPermissionDenialReason.user_denied, outcome.denial_reason.?);
+    try std.testing.expectEqualStrings("Request stopped: no", outcome.feedback.?);
+}
+
 test "a permission request hook with no answer shows the prompt" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -9564,9 +9641,10 @@ fn runnerRunCall(arena: Allocator, command: []const u8, extra: []const u8) !Tool
 fn expectRunRefusal(input: Input, arena: Allocator, extra: []const u8, expected: ?[]const u8) !void {
     const refusal = try commandCallRefusal(input, arena, try runnerRunCall(arena, "ls", extra));
     if (expected) |text| {
-        try std.testing.expectEqualStrings(text, refusal orelse return error.TestExpectedEqual);
+        const pair = refusal orelse return error.TestExpectedEqual;
+        try std.testing.expectEqualStrings(text, pair.model);
     } else {
-        try std.testing.expectEqual(@as(?[]const u8, null), refusal);
+        try std.testing.expect(refusal == null);
     }
 }
 
@@ -9625,7 +9703,8 @@ test "a refused shell run leaves one trace line that names the reason, and never
     try debug_trace.configureForTestWithScopes(std.testing.allocator, trace_path, "permission");
 
     const refusal = try commandCallRefusal(input, arena, try runnerRunCall(arena, "secret-marker-command", ",\"runner\":\"remote\",\"tty\":true"));
-    try std.testing.expectEqualStrings(refusal_prefix ++ tty_sandbox_reason, refusal orelse return error.TestExpectedEqual);
+    const pair = refusal orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings(refusal_prefix ++ tty_sandbox_reason, pair.model);
 
     var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
     defer file.close(io_mod.getIo());
@@ -9716,9 +9795,10 @@ test "a remote runner on a host without native tools is refused with E11 before 
     input.tool_registry = .{ .tools = &clean_tools };
 
     const refusal = try commandCallRefusal(input, arena, try runnerRunCall(arena, "ls", ",\"runner\":\"remote\""));
+    const pair = refusal orelse return error.TestExpectedEqual;
     try std.testing.expectEqualStrings(
         "fx did not run this command: remote runners are not available in this host.",
-        refusal orelse return error.TestExpectedEqual,
+        pair.model,
     );
 }
 
@@ -11144,4 +11224,55 @@ test "FXC-2158_U1: second non-reprompting reveal-once recheck after disk change 
     );
     try std.testing.expectEqual(@as(usize, 2), ask_seq.calls);
     try std.testing.expectEqual(ToolPermissionDecision.deny, ask_second.decision);
+}
+
+test "FXC-2245: remote runner cwd refusal traces plain workspace_root while keeping scalar-encoded model text" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx_home = try sandboxTestHome(arena, tmp.dir, true);
+    const config = try arena.print("{{\"provider\":[\"{s}/fake-cli\"]}}", .{fx_home});
+    const policy = try loadSandboxTestPolicy(std.testing.allocator, tmp.dir, fx_home, config);
+    defer policy.destroy();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "bad\"ws");
+    try tmp.dir.createDirPath(io_mod.getIo(), "outside");
+    const bad_repo = try io_mod.dirRealpathAlloc(arena, tmp.dir, "bad\"ws");
+    const outside = try io_mod.dirRealpathAlloc(arena, tmp.dir, "outside");
+
+    const trace_dir = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(trace_dir);
+    const trace_path = try std.Io.Dir.path.join(std.testing.allocator, &.{ trace_dir, "fxc2245-refusal.log" });
+    defer std.testing.allocator.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(std.testing.allocator, trace_path, "permission");
+
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    const shell_tools = [_]tool_dispatch.Tool{test_builtin_tools.shell};
+    input.tool_registry = .{ .tools = &shell_tools };
+    input.sandbox_policy = policy;
+    input.workspace_root = bad_repo;
+
+    const call: ToolCall = .{
+        .id = "fxc2245-cwd",
+        .name = "shell",
+        .arguments_json = try arena.print("{{\"action\":\"run\",\"command\":\"ls\",\"runner\":\"remote\",\"cwd\":\"{s}\"}}", .{outside}),
+    };
+    const outcome = try requestPermissionOutcome(input, arena, call, .ask, &.{});
+    const failure = outcome.tool_failure orelse return error.TestExpectedRefusal;
+    try std.testing.expect(std.mem.find(u8, failure, "bad&quot;ws.") != null);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, failure, "bad\"ws."));
+
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer file.close(io_mod.getIo());
+    const trace_text = try io_mod.readFileToEnd(std.testing.allocator, &file, 8192);
+    defer std.testing.allocator.free(trace_text);
+    try std.testing.expect(std.mem.find(u8, trace_text, "event=shell_refused site=admission") != null);
+    try std.testing.expect(std.mem.find(u8, trace_text, "bad\"ws.") != null);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, trace_text, "bad&quot;ws."));
 }

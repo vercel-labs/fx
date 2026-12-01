@@ -40,6 +40,7 @@ import {
   paneExitMatches,
   paneStatusFromTmux,
   parseSingleChildPid,
+  shellQuote,
   startDynamicFakeGateway,
   TMUX_NO_CONFIG,
   TmuxSession,
@@ -976,9 +977,9 @@ test("FXC-1250: turnSettled is false for every live turn row and true once settl
     "  Compacting 0% (0s)\n\n┃",
     "• Stopping compaction (2s)\n\n┃",
     "  Stopping compaction (2s)\n\n┃",
-    "• Gateway error · retrying · attempt 2 · 3s\n\n┃",
-    "  Gateway error · retrying · attempt 2 · 3s\n\n┃",
-    "• Gateway error · retrying · attempt 4 · 1m 20s\n\n┃",
+    "• Gateway error · retrying (try 2) · 3s\n\n┃",
+    "  Gateway error · retrying (try 2) · 3s\n\n┃",
+    "• Gateway error · retrying (try 4) · 1m 20s\n\n┃",
     "⚠ Connection lost · next try in 4s · attempt 1 · 3s\n\n┃",
   ];
   for (const pane of unsettledPanes) {
@@ -1087,13 +1088,13 @@ test("FXC-2117: turnSettled is false for every recovery.zig live row across blin
   const retryingRows: Array<{ name: string; label: string }> = [
     { name: "retrying compacting", label: "• Conversation too long · compacting, then retrying" },
     { name: "retrying resuming", label: "• Resuming the interrupted request · attempt 2" },
-    { name: "retrying after_sign_in", label: "• Signed in · retrying · attempt 2" },
-    { name: "retrying after_user", label: "• Retrying · attempt 2" },
+    { name: "retrying after_sign_in", label: "• Signed in · retrying (try 2)" },
+    { name: "retrying after_user", label: "• Retrying (try 2)" },
     { name: "retrying after_content_filter", label: "• Blocked by the content filter · retrying (1/3)" },
-    { name: "retrying server no_fast", label: "• Gateway error · retrying without Fast · attempt 2" },
+    { name: "retrying server no_fast", label: "• Gateway error · retrying without Fast (try 2)" },
     ...reasons.map((reason) => ({
       name: `retrying ${reason}`,
-      label: `• ${reason} · retrying · attempt 2`,
+      label: `• ${reason} · retrying (try 2)`,
     })),
   ];
 
@@ -1264,7 +1265,7 @@ test("FXC-2279: turnSettled keeps without_effort_updates and cause_text live row
         liveFailures.push({ name: "without_effort_updates", cols, blinkOff, rendered: noEffort });
       }
 
-      const causeRetry = wrapStaticActivityRow(`• ${causeText} · retrying · attempt 1`, cols, {
+      const causeRetry = wrapStaticActivityRow(`• ${causeText} · retrying (try 1)`, cols, {
         preserveTrailingContext: false,
         blinkOff,
       });
@@ -1350,7 +1351,7 @@ test("FXC-2279: turnSettled stays true when a finished reply quotes live waiting
     "",
     "┃ explain the status line",
     "",
-    "  The status line said: local did not send a first response within 500 ms; raise timeouts.first_response_ms · retrying · attempt 2.",
+    "  The status line said: local did not send a first response within 500 ms; raise timeouts.first_response_ms · retrying (try 2).",
     "",
     "  • local did not send a first response within 500 ms; raise timeouts.first_response_ms",
     "  • ollama did not send a first response within 120 s; raise timeouts.first_response_ms for this connection in settings",
@@ -1371,7 +1372,7 @@ test("FXC-2279: turnSettled stays true when a finished reply quotes live waiting
   ].join("\n");
 
   const c2Pane32 = [
-    "  retrying · attempt 2.",
+    "  retrying (try 2).",
     "",
     "  • local did not send a first",
     "    response within 500 ms; raise",
@@ -1415,7 +1416,14 @@ const CAUSE_ROW_CONNECTION_NAMES = [1, 5, 9, 16, 17, 48, 57, 64].map((length) =>
 );
 const CAUSE_ROW_BOUNDS = ["500 ms", "1234 ms", "120 s"] as const;
 const CAUSE_ROW_WIDTHS = [200, 120, 80, 60, 40, 32] as const;
-const STEERING_BANNERS = ["", "\n\n┋ follow-up steer", "\n\n┋ follow-up steer that wraps\n┋ onto a second line…"] as const;
+const STEERING_BANNERS = [
+  "",
+  "\n\n┋ follow-up steer",
+  "\n\n┋ follow-up steer that wraps\n┋ onto a second line…",
+  // No blank line before the banner, and a bare rail line.
+  "\n┋ follow-up steer",
+  "\n\n┋",
+] as const;
 
 function expiredWaitCause(name: string, bound: string): string {
   return `${name} did not send a first response within ${bound}; raise timeouts.first_response_ms`;
@@ -1433,7 +1441,7 @@ test("FXC-2321: turnSettled stays false on live cause_text rows for every connec
             wrapStaticActivityRow(`⚠ ${cause} · next try in ${clock} · attempt 1`, cols, { preserveTrailingContext: true })
           ),
           ...[false, true].map((blinkOff) =>
-            wrapStaticActivityRow(`• ${cause} · retrying · attempt 2`, cols, { preserveTrailingContext: false, blinkOff })
+            wrapStaticActivityRow(`• ${cause} · retrying (try 2)`, cols, { preserveTrailingContext: false, blinkOff })
           ),
         ];
         for (const row of rows) {
@@ -1472,7 +1480,7 @@ test("FXC-2321: turnSettled stays true on terminal cause_text rows and on a fini
     }
   }
   for (const banner of STEERING_BANNERS) {
-    const pane = `┃ hello\n\n  local did not send a first response within 500 ms; raise timeouts.first_response_ms · retrying · attempt 2\n\n  QUOTE_DONE\n\n  0s (↑6 ↓3)${banner}\n\n┃`;
+    const pane = `┃ hello\n\n  local did not send a first response within 500 ms; raise timeouts.first_response_ms · retrying (try 2)\n\n  QUOTE_DONE\n\n  0s (↑6 ↓3)${banner}\n\n┃`;
     if (!turnSettled(pane)) unsettled.push({ pane });
   }
   expect(unsettled).toEqual([]);
@@ -1524,4 +1532,54 @@ test("lastComposerLine returns the final unindented composer line or undefined",
   expect(lastComposerLine("┃ first   \r\n  body\r\n┃ second   \r\n")).toBe("┃ second");
   expect(lastComposerLine("  ┃ item\n  ┃ second")).toBeUndefined();
   expect(lastComposerLine("┃ search\n  ┃ item")).toBe("┃ search");
+});
+
+test("shellQuote wraps a plain path in single quotes", () => {
+  expect(shellQuote("/Users/example/fx")).toBe("'/Users/example/fx'");
+});
+
+test("shellQuote keeps a path with spaces as one shell word", () => {
+  expect(shellQuote("/tmp/fx space/bin/fx")).toBe("'/tmp/fx space/bin/fx'");
+});
+
+test("shellQuote closes, escapes, and reopens the quotes around a single quote", () => {
+  expect(shellQuote("/tmp/it's/fx")).toBe("'/tmp/it'\\''s/fx'");
+});
+
+test("shellQuote of an empty string is an empty quoted word", () => {
+  expect(shellQuote("")).toBe("''");
+});
+
+test("shellQuote reaches /bin/sh unchanged for spaces, quotes, and expansions", () => {
+  const hostile = "/tmp/fx space 'quote' (1) [a] $HOME `id` $(id) *";
+  const printed = execFileSync("/bin/sh", ["-c", `printf %s ${shellQuote(hostile)}`], { encoding: "utf8" });
+  expect(printed).toBe(hostile);
+});
+
+tmuxTest("TmuxSession.create launches its default cmd exactly as shellQuote(FX_BIN)", async () => {
+  const socketName = `fx-default-cmd-${process.pid}-${Date.now().toString(36)}`;
+  const home = mkdtempSync(join(tmpdir(), "fx-default-cmd-home-"));
+  const env = { FX_HOME: join(home, "profile") };
+  const sessions: TmuxSession[] = [];
+  // The start command names its own session in the exit-status path, so the
+  // name is masked before the default launch and the explicit launch compare.
+  const startCommand = (session: TmuxSession) =>
+    execFileSync(
+      "tmux",
+      ["-L", socketName, ...TMUX_NO_CONFIG, "display-message", "-p", "-t", session.name, "#{pane_start_command}"],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    ).trim().replaceAll(session.name, "SESSION");
+  try {
+    const defaulted = await TmuxSession.create({ startupWaitMs: 0, socketName, env });
+    sessions.push(defaulted);
+    const explicit = await TmuxSession.create({ cmd: shellQuote(FX_BIN), startupWaitMs: 0, socketName, env });
+    sessions.push(explicit);
+    expect(startCommand(defaulted)).toBe(startCommand(explicit));
+  } finally {
+    for (const session of sessions) await session.kill();
+    try {
+      execFileSync("tmux", ["-L", socketName, "kill-server"], { stdio: "pipe" });
+    } catch {}
+    rmSync(home, { recursive: true, force: true });
+  }
 });

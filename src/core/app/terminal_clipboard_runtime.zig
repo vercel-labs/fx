@@ -6,7 +6,6 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
-const app_auth_runtime = @import("app_auth_runtime.zig");
 const app_input_runtime = @import("app_input_runtime.zig");
 const clipboard_protocol = @import("../../ui/terminal/clipboard_protocol.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -646,14 +645,15 @@ fn showTestPromptThatTakesText(app: *ClipboardTestFakeApp, prompt: TestPromptOve
 
 test "terminal clipboard paste event reaches a prompt that takes text over a hidden sign-in or key field" {
     const alloc = TestStd.testing.allocator;
-    const Hidden = enum { device_sign_in, api_key_entry };
+    const Hidden = enum { device_sign_in, code_sign_in, api_key_entry };
     for ([_]TestPromptOverPicker{ .freeform_question, .amending_approval }) |prompt| {
-        for ([_]Hidden{ .device_sign_in, .api_key_entry }) |hidden| {
+        for ([_]Hidden{ .device_sign_in, .code_sign_in, .api_key_entry }) |hidden| {
             var app = ClipboardTestFakeApp{ .alloc = alloc };
             defer app.deinit();
             app.attachWriteSink();
             switch (hidden) {
                 .device_sign_in => try enterTestSignIn(&app, false),
+                .code_sign_in => try enterTestSignIn(&app, true),
                 .api_key_entry => {
                     app.auth.picker_active = true;
                     app.auth.picker_stage = .api_key;
@@ -672,6 +672,7 @@ test "terminal clipboard paste event reaches a prompt that takes text over a hid
             );
             try TestStd.testing.expectEqual(@as(usize, 0), app.notice_count);
             try TestStd.testing.expect(app.auth.signInEntryActive() or app.auth.apiKeyEntryActive());
+            try TestStd.testing.expect(!app.auth.signInCodeEntryActive());
         }
     }
 }
@@ -863,51 +864,10 @@ test "terminal clipboard paste event fills an open API key field, and a non-code
 
 test "terminal clipboard listing on sign-in toggles code entry and syncs catalog menus after paste" {
     const alloc = TestStd.testing.allocator;
-    const login_flow = @import("../auth/login_flow.zig");
-    const oauth_transport = @import("../auth/oauth_transport.zig");
-    const oauth = @import("../auth/oauth.zig");
-    const hooks = struct {
-        fn poll(
-            _: ?*anyopaque,
-            _: TestStd.mem.Allocator,
-            _: oauth_transport.Provider,
-            _: oauth.Metadata,
-            _: []const u8,
-            _: []const u8,
-            _: *TestStd.atomic.Value(bool),
-            _: TestStd.Io.Clock.Timestamp,
-        ) !oauth.PollResult {
-            return .pending;
-        }
-        fn accept(_: ?*anyopaque, _: TestStd.mem.Allocator, _: []const u8) !void {}
-    };
-
     var app = ClipboardTestFakeApp{ .alloc = alloc };
     defer app.deinit();
     app.attachWriteSink();
-
-    const prepared: login_flow.PreparedLogin = .{
-        .metadata = .{
-            .issuer = try alloc.dupe(u8, "https://issuer.test"),
-            .device_authorization_endpoint = try alloc.dupe(u8, "https://issuer.test/authorize"),
-            .token_endpoint = try alloc.dupe(u8, "https://issuer.test/token"),
-        },
-        .device = .{
-            .device_code = try alloc.dupe(u8, "device-code"),
-            .user_code = try alloc.dupe(u8, ""),
-            .verification_uri = try alloc.dupe(u8, "https://issuer.test/authorize"),
-            .expires_in = 300,
-            .interval = 1,
-        },
-        .client_id = try alloc.dupe(u8, "client-id"),
-    };
-    try TestStd.testing.expect(try app.auth.sign_in_flow.startPrepared(alloc, prepared, .{
-        .poll = .{ .poll_device_token = hooks.poll },
-        .submit_manual_code = hooks.accept,
-    }));
-    app.auth.picker_active = true;
-    app.auth.picker_stage = .sign_in;
-    app.auth.sign_in_source = .grok_subscription;
+    try enterTestSignIn(&app, true);
 
     try deliverTestListing(&app, ":pw=c2VjcmV0MTIz", "text/plain");
     try Runtime(ClipboardTestFakeApp).collectFacts(&app);
