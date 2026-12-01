@@ -1305,7 +1305,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                         try app.input_runtime.picker.beginModelPickerFlow(app.alloc, model, model_capabilities.reasoningEffortIndex(capabilities, effort), true, false, .fast);
                     } else {
                         app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                        try session_commands.Commands(App).selectModelFromPicker(app, agent, model, effort, pickerFastMode(app, model), false);
+                        try session_commands.Commands(App).selectModelFromPicker(app, agent, model, effort, pickerFastMode(app, agent, model), false);
                     }
                     app.shell.render_requests.request(.footer);
                     return true;
@@ -1499,7 +1499,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                 // The query text leaves the composer first, so the choice can
                 // give the person's draft back in its place.
                 app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                try session_commands.Commands(App).selectModelFromPicker(app, agent, model, agent.effort, pickerFastMode(app, model), false);
+                try session_commands.Commands(App).selectModelFromPicker(app, agent, model, agent.effort, pickerFastMode(app, agent, model), false);
                 app.shell.render_requests.request(.footer);
                 return;
             }
@@ -1531,11 +1531,12 @@ pub fn CompletionRuntime(comptime App: type) type {
             return capabilities;
         }
 
-        /// The Fast mode a pick without a speed stage keeps: the current
-        /// setting, but normal speed for a Token Pass model of a team with
+        /// The Fast mode a pick without a speed stage keeps: the target agent's
+        /// own setting, but normal speed for a Token Pass model of a team with
         /// Token Pass.
-        fn pickerFastMode(app: *App, model: []const u8) bool {
-            return if (token_pass_team.paysFor(model)) false else app.fast_mode;
+        fn pickerFastMode(app: *App, agent: *AppAgent, model: []const u8) bool {
+            if (token_pass_team.paysFor(model)) return false;
+            return session_commands.Commands(App).fastModeOf(app, agent);
         }
 
         pub fn beginExactModelSelection(app: *App, agent: *AppAgent, model: []const u8) !void {
@@ -1560,7 +1561,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                     if (capabilities.reasoning_efforts.len > 0) {
                         const effort_index = model_capabilities.reasoningEffortIndex(capabilities, model_capabilities.reasoningEffortAtIndex(capabilities, app.input_runtime.picker.model_picker_effort_index));
                         try setModelComposerText(app, "/model {s} ", .{model});
-                        try app.input_runtime.picker.beginModelPickerFlow(app.alloc, model, effort_index, app.fast_mode, agent.worker.agent_turn_settings.ultrafast_mode, .effort);
+                        try app.input_runtime.picker.beginModelPickerFlow(app.alloc, model, effort_index, session_commands.Commands(App).fastModeOf(app, agent), agent.worker.agent_turn_settings.ultrafast_mode, .effort);
                     } else {
                         try restoreModelPickerModelStage(app, model);
                     }
@@ -1668,6 +1669,11 @@ pub fn CompletionRuntime(comptime App: type) type {
                 app,
                 app.input_runtime.picker.model_picker_pending_model.items,
             );
+            return speedPickerLabelsFrom(capabilities, query, out);
+        }
+
+        /// The speed labels the picked model offers, from `capabilities`, the model's read by the caller.
+        pub fn speedPickerLabelsFrom(capabilities: model_capabilities.Capabilities, query: []const u8, out: *[3][]const u8) usize {
             var options: [3][]const u8 = .{ picker_state.model_picker_speed_options[0], undefined, undefined };
             var option_count: usize = 1;
             if (capabilities.supports_fast_mode) {
