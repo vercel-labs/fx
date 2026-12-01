@@ -1593,8 +1593,7 @@ fn expectGrantOfferFallbackTrace(
     try std.testing.expectEqualStrings("/workspace/**", grants.items[0].target_path);
 
     const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", arena, .limited(1 << 16));
-    const line = try std.fmt.allocPrint(
-        arena,
+    const line = try arena.print(
         "event=file_once_grants_fallback tool_name={s} exact_grants=0 offer_grants=1 reason=no_exact_grants_recorded",
         .{tool_name},
     );
