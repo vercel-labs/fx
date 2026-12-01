@@ -9,6 +9,7 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 // libfx's kernel loads no skills; its hosts send skills as instructions and host tools.
 const skills_built = !build_options.libfx_kernel;
+const builtin_tools_built = build_options.builtin_tools;
 const agent_steps = @import("../../config/agent_steps.zig");
 const context_limits = @import("../../config/context_limits.zig");
 const model_capabilities = @import("../../config/model_capabilities.zig");
@@ -7142,7 +7143,9 @@ fn toolboxMenu(
         if (execution.toolbox_menu) |menu| finalization.saved_toolbox_menu = .{ .text = try arena.dupe(u8, menu.text), .entries_hash = menu.entries_hash };
         finalization.toolbox_noted = execution.toolbox_noted;
     }
-    if (!toolbox.isAdvertised(config.advertised_tool_names)) return null;
+    // The toolbox tool is one of fx's own tools, so a build without them,
+    // such as libfx, never advertises it and lists no menu.
+    if (!builtin_tools_built or !toolbox.isAdvertised(config.advertised_tool_names)) return null;
     try agent.restoreToolboxMenu(arena, job.history, attempt);
     // Once the conversation keeps its menu, each entry's kind and name are
     // all a request needs: the change hash and the change note read only

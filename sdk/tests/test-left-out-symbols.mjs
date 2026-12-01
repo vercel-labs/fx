@@ -20,6 +20,20 @@ const leftOut = [
   "acp.mcp_servers.Preparation.takeHost",
   "core.mcp_host.host.Host.destroy",
   "core.mcp_host.runtime.retiring",
+  // libfx never starts fx's subagent host (`allowsNativeTools()` in
+  // src/acp/server.zig and src/acp/sessions.zig).
+  "core.subagent.tool_host.Runtime.closeTree",
+  "core.subagent.tool_host.Runtime.interruptApprovalWaits",
+  "core.subagent.tool_host.Runtime.quiet",
+  "core.subagent.managed_owner.Owner.closeTree",
+  "core.subagent.managed_owner.Owner.interruptApprovalWaits",
+  // The toolbox tool is one of fx's own tools, so libfx lists no toolbox
+  // menu and none of the skills it would hold (toolboxMenu in
+  // src/core/agent/runtime/orchestrator.zig).
+  "core.skills.skill_runtime.writeDescriptionsShortened",
+  "core.skills.skill_runtime.discoveryWarningMarker",
+  "core.skills.skill_runtime.skillListBudget",
+  "core.skills.skill_runtime.writeListShortened",
 ];
 
 const paths = process.argv.slice(2);
