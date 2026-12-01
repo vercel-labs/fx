@@ -2063,12 +2063,7 @@ fn maskPayloadForTest(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
 
 /// Checks that `masked` holds none of `leaks` and still holds `kept`.
 fn expectMaskedForTest(masked: []const u8, leaks: []const []const u8, kept: []const u8) !void {
-    for (leaks) |leak| {
-        if (std.mem.find(u8, masked, leak) != null) {
-            std.debug.print("leaked {s} in {s}\n", .{ leak, masked });
-            return error.TestUnexpectedResult;
-        }
-    }
+    for (leaks) |leak| try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, masked, leak));
     try std.testing.expect(std.mem.find(u8, masked, kept) != null);
 }
 
