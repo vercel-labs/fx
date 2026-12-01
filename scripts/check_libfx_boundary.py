@@ -6,11 +6,13 @@ screen, or src/core/app/, which runs the terminal app, even through other
 files: libfx has no terminal, and a host draws its own screen.
 
 The check follows every @import of a .zig path from those two files, the way
-the source reads: an import inside a test block or a comptime branch counts
-too, as does one that zig fmt splits over several lines or whose path uses
-string escapes, and an import in a comment does not. It prints each import
-that crosses into a banned folder, with the chain of imports that reaches it
-from an entry point.
+Zig reads the source: it splits each file into Zig's tokens, so an @import in
+a comment, a string, or a multiline string never counts, and space or
+comments may sit between @import, its bracket, and its path. An import inside
+a test block or a comptime branch counts too, as does one whose path uses
+string escapes. It prints each import that crosses into a banned folder, with
+the chain of imports that reaches it from an entry point, and fails on an
+import whose path leaves the repository, which it cannot follow.
 
 Run from the repository root: python3 -m scripts.check_libfx_boundary
 """
@@ -27,8 +29,24 @@ from pathlib import Path
 ROOTS = ("src/wasm_core_main.zig", "src/napi_core_main.zig")
 BANNED = ("src/ui/", "src/core/app/")
 
-# zig fmt may split the call over lines, with a comma after the path.
-IMPORT = re.compile(r'@import\(\s*"((?:[^"\\]|\\.)*)"\s*,?\s*\)')
+# Zig's tokens, in the order its tokenizer tries them at one position. Only
+# builtins, strings, and brackets matter here; the rest only has to be
+# skipped whole, so that an @import inside it is never read.
+TOKEN = re.compile(
+    r"""
+    (?P<space>\s+)
+    | (?P<comment>//[^\n]*)
+    | (?P<multiline>\\\\[^\n]*)
+    | (?P<string>"(?:[^"\\\n]|\\.)*")
+    | (?P<char>'(?:[^'\\\n]|\\.)*')
+    | (?P<quoted>@"(?:[^"\\\n]|\\.)*")
+    | (?P<builtin>@[A-Za-z_][A-Za-z0-9_]*)
+    | (?P<word>[A-Za-z0-9_]+)
+    | (?P<other>.)
+    """,
+    re.VERBOSE | re.DOTALL,
+)
+SKIPPED = ("space", "comment", "multiline")
 ESCAPE = re.compile(r'\\(x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.)')
 SIMPLE_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"', "'": "'"}
 
@@ -43,26 +61,41 @@ class Crossing:
     chain: tuple[str, ...]
 
 
-def code_of(line: str) -> str:
-    """The part of a Zig source line that is code: no comment, no multiline string."""
-    if line.lstrip().startswith("\\\\"):
-        return ""
-    quote = None
-    index = 0
-    while index < len(line):
-        char = line[index]
-        if quote is not None:
-            if char == "\\":
-                index += 2
-                continue
-            if char == quote:
-                quote = None
-        elif char in "\"'":
-            quote = char
-        elif line.startswith("//", index):
-            return line[:index]
-        index += 1
-    return line
+@dataclass(frozen=True)
+class Token:
+    """One Zig token, named by its TOKEN group, and the line it starts on."""
+
+    kind: str
+    text: str
+    line: int
+
+
+class OutsideRepository(Exception):
+    """An import whose path leaves the repository."""
+
+
+def tokens_of(text: str) -> list[Token]:
+    """The tokens of Zig source `text`, without space, comments, and multiline strings."""
+    found = []
+    line = 1
+    for match in TOKEN.finditer(text):
+        if match.lastgroup not in SKIPPED:
+            found.append(Token(match.lastgroup, match.group(), line))
+        line += match.group().count("\n")
+    return found
+
+
+def import_paths(text: str) -> list[tuple[int, str]]:
+    """Each (line, path) of an @import("path") in Zig source `text`, path decoded."""
+    tokens = tokens_of(text)
+    found = []
+    for index, token in enumerate(tokens):
+        if token.kind != "builtin" or token.text != "@import":
+            continue
+        call = [t.text if t.kind == "other" else t.kind for t in tokens[index + 1 : index + 5]]
+        if call[:3] == ["(", "string", ")"] or call[:4] == ["(", "string", ",", ")"]:
+            found.append((token.line, string_value(tokens[index + 2].text[1:-1])))
+    return found
 
 
 def string_value(literal: str) -> str:
@@ -83,16 +116,16 @@ def imports_of(repo: Path, source: str) -> list[tuple[int, str]]:
     """Each (line, repo-relative path) that `source` imports and that exists."""
     found = []
     text = (repo / source).read_text(encoding="utf-8")
-    code = "\n".join(code_of(line) for line in text.splitlines())
-    for match in IMPORT.finditer(code):
-        name = string_value(match.group(1))
+    for line, name in import_paths(text):
         if not name.endswith(".zig"):
             continue
         target = (repo / source).parent / name
         if not target.is_file():
             continue
-        line = code.count("\n", 0, match.start()) + 1
-        found.append((line, target.resolve().relative_to(repo.resolve()).as_posix()))
+        resolved = target.resolve()
+        if not resolved.is_relative_to(repo.resolve()):
+            raise OutsideRepository(f"{source}:{line} imports {name}, which is outside the repository")
+        found.append((line, resolved.relative_to(repo.resolve()).as_posix()))
     return found
 
 
@@ -126,7 +159,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--repo", type=Path, default=Path("."), help="repository root (default: .)")
     args = parser.parse_args(argv)
-    found = crossings(args.repo)
+    try:
+        found = crossings(args.repo)
+    except OutsideRepository as error:
+        print(f"libfx boundary check: {error}", file=sys.stderr)
+        return 1
     if not found:
         return 0
     print(

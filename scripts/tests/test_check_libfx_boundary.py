@@ -113,6 +113,78 @@ class CheckLibfxBoundaryTests(unittest.TestCase):
         )
         self.assertEqual([], found)
 
+    def test_an_import_with_a_comment_or_line_break_before_its_bracket_counts(self) -> None:
+        found = self.crossings(
+            {
+                "src/acp/server.zig": (
+                    'const ui = @import // zig fmt keeps this comment\n    ("../ui/render.zig");\n'
+                    "const app = @import(\n"
+                    "    // the app's entry\n"
+                    '    "../core/app/app.zig", // a trailing comma too\n'
+                    ");\n"
+                ),
+                "src/ui/render.zig": "",
+                "src/core/app/app.zig": "",
+            }
+        )
+        self.assertEqual(
+            [(1, "src/ui/render.zig"), (3, "src/core/app/app.zig")],
+            [(c.line, c.target) for c in found],
+        )
+
+    def test_a_multiline_string_after_code_on_its_line_does_not_count(self) -> None:
+        found = self.crossings(
+            {
+                "src/acp/server.zig": 'const text = \\\\@import("../ui/render.zig")\n;\n',
+                "src/ui/render.zig": "",
+            }
+        )
+        self.assertEqual([], found)
+
+    def test_an_import_in_a_string_does_not_count(self) -> None:
+        found = self.crossings(
+            {
+                "src/acp/server.zig": 'const text = "@import(\\"../ui/render.zig\\")";\n',
+                "src/ui/render.zig": "",
+            }
+        )
+        self.assertEqual([], found)
+
+    def test_a_string_or_char_that_holds_a_comment_or_quote_hides_no_later_import(self) -> None:
+        found = self.crossings(
+            {
+                "src/acp/server.zig": (
+                    'const url = "https://example.com"; const ui = @import("../ui/render.zig");\n'
+                    'const quote = \'"\'; const app = @import("../core/app/app.zig");\n'
+                ),
+                "src/ui/render.zig": "",
+                "src/core/app/app.zig": "",
+            }
+        )
+        self.assertEqual([(1, "src/ui/render.zig"), (2, "src/core/app/app.zig")], [(c.line, c.target) for c in found])
+
+    def test_an_import_path_with_a_unicode_escape_counts(self) -> None:
+        found = self.crossings(
+            {
+                "src/acp/server.zig": 'const ui = @import("..\\u{2f}ui/render.zig");\n',
+                "src/ui/render.zig": "",
+            }
+        )
+        self.assertEqual(["src/ui/render.zig"], [c.target for c in found])
+
+    def test_an_import_that_leaves_the_repository_fails_with_its_line(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp) / "repo"
+            write_tree(root, {**ROOTS, "src/acp/server.zig": 'const std = @import("std");\nconst x = @import("../../../outside.zig");\n'})
+            (pathlib.Path(tmp) / "outside.zig").write_text("", encoding="utf-8")
+            with self.assertRaises(check_libfx_boundary.OutsideRepository):
+                check_libfx_boundary.crossings(root)
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                status = check_libfx_boundary.main(["--repo", str(root)])
+        self.assertEqual(1, status)
+        self.assertIn("src/acp/server.zig:2 imports ../../../outside.zig, which is outside the repository", stderr.getvalue())
+
     def test_a_banned_file_is_not_followed_further(self) -> None:
         found = self.crossings(
             {
