@@ -4706,6 +4706,21 @@ fn checkpointToolState(
     };
 }
 
+/// Hands one piece of the turn to the session through `append`, and marks
+/// the turn as one that reached a session log on a host that keeps it open
+/// until its end is written, so a failure ends it on disk as failed
+/// (`tests/tla/recovery/Resume.tla` `EndFail`). Every write of a turn's
+/// pieces goes through here.
+fn appendTurnPiece(
+    deps: *const AgentRuntimeDeps,
+    finalization: *TurnFinalizationGuard,
+    piece: runtime_deps.TurnProgress,
+) !void {
+    const append = deps.append_turn_piece orelse return;
+    try append(deps.ctx, piece);
+    if (deps.session_log_turns) finalization.turn_saved = true;
+}
+
 /// Saves the turn's user message through `append_turn_piece` before its
 /// start capture (D98). A resumed turn is already on disk, so callers skip
 /// it. A failed write is traced and left to the turn's later writes, which
@@ -4716,14 +4731,14 @@ fn persistPromptBeforeCapture(
     job: QueuedPrompt,
     current_turn_messages: []const ChatMessage,
 ) void {
-    const append = deps.append_turn_piece orelse return;
+    if (deps.append_turn_piece == null) return;
     var scratch = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer mem_utils.deinit_arena(scratch);
     const arena = scratch.allocator();
     const saved = saved: {
         const execution = runtime_execution_memory.buildExecutionMemory(arena, current_turn_messages) catch |err| break :saved err;
         const projected = finalization.persistedExecution(arena, execution) catch |err| break :saved err;
-        append(deps.ctx, .{
+        appendTurnPiece(deps, finalization, .{
             .user = .{ .text = @constCast(job.prompt), .images = job.images, .work_id = job.work_id, .author = job.author, .input_id = job.input_id },
             .execution = projected,
             .saved_execution = finalization.savedExecution(execution),
@@ -4744,7 +4759,7 @@ fn appendRunningToolCalls(
     current_turn_messages: []const ChatMessage,
     calls: []const types.ToolCall,
 ) !void {
-    const append = deps.append_turn_piece orelse return;
+    if (deps.append_turn_piece == null) return;
     if (calls.len == 0) return;
     var scratch = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer mem_utils.deinit_arena(scratch);
@@ -4754,7 +4769,7 @@ fn appendRunningToolCalls(
     for (calls, running) |call, *saved| saved.* = try execution_memory_helpers.dupePersistedToolCall(arena, call);
     const issuing = current_turn_messages[current_turn_messages.len - 1];
     std.debug.assert(issuing.role == .assistant and issuing.tool_calls.len == calls.len);
-    try append(deps.ctx, .{
+    try appendTurnPiece(deps, finalization, .{
         .user = .{ .text = @constCast(job.prompt), .images = job.images, .work_id = job.work_id, .author = job.author, .input_id = job.input_id },
         .execution = try finalization.persistedExecution(arena, execution),
         .saved_execution = finalization.savedExecution(execution),
@@ -4945,9 +4960,8 @@ fn persistRecoveryCheckpointWithAction(
     const projected = try finalization.persistedExecution(arena, execution);
     const user: types.UserTurn = .{ .text = @constCast(job.prompt), .images = job.images, .work_id = job.work_id, .author = job.author, .input_id = job.input_id };
     // Every completed piece reaches the session before the next request.
-    if (deps.append_turn_piece) |append| {
-        try append(deps.ctx, .{ .user = user, .execution = projected, .saved_execution = finalization.savedExecution(execution), .recovery_record = record });
-        if (deps.session_log_turns) finalization.turn_saved = true;
+    if (deps.append_turn_piece != null) {
+        try appendTurnPiece(deps, finalization, .{ .user = user, .execution = projected, .saved_execution = finalization.savedExecution(execution), .recovery_record = record });
     }
     const effect = deps.recovery_checkpoint orelse return;
     try effect.set(deps.ctx, .{
@@ -5285,6 +5299,41 @@ test "running tool calls reach append_turn_piece before they run" {
     // A step with no calls sends nothing.
     try appendRunningToolCalls(&deps, &finalization, fixture.job(), &messages, &.{});
     try std.testing.expectEqual(@as(usize, 1), sink.appends);
+}
+
+test "each write of a turn's pieces to a session log marks the turn saved" {
+    const support = @import("tests/support.zig");
+    const Sink = struct {
+        fn append(_: *anyopaque, _: runtime_deps.TurnProgress) !void {}
+    };
+    var sink: u8 = 0;
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    var deps = fake.deps();
+    deps.ctx = &sink;
+    deps.append_turn_piece = Sink.append;
+    var fixture: support.PromptFixture = .{};
+    var running = [_]ToolCall{.{ .id = "run_1", .name = "read_file", .arguments_json = "{\"path\":\"a\"}" }};
+    const messages = [_]ChatMessage{.{ .role = .assistant, .content = "Reading a.", .tool_calls = &running }};
+    const Writer = enum { prompt_before_capture, running_tool_calls };
+
+    for ([_]Writer{ .prompt_before_capture, .running_tool_calls }) |writer| {
+        for ([_]bool{ false, true }) |session_log_turns| {
+            deps.session_log_turns = session_log_turns;
+            var finalization = TurnFinalizationGuard.init(&deps, 1, support.testLifecycleContext(
+                hooks.RuntimeView.empty(),
+                std.testing.allocator,
+                fixture.workspace_root,
+            ));
+            defer finalization.deinit();
+            switch (writer) {
+                .prompt_before_capture => persistPromptBeforeCapture(&deps, &finalization, fixture.job(), &.{}),
+                .running_tool_calls => try appendRunningToolCalls(&deps, &finalization, fixture.job(), &messages, &running),
+            }
+            // A host whose journal ends a failed turn itself (libfx) never counts the turn as saved.
+            try std.testing.expectEqual(session_log_turns, finalization.turn_saved);
+        }
+    }
 }
 
 /// Shows a settled call in Ctrl+O as it happens and keeps it with the turn,
