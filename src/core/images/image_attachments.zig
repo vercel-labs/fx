@@ -2364,7 +2364,12 @@ fn runBoundedChild(argv: []const []const u8, budget: CaptureBudget) !bool {
 
 fn readImageHeaderBytes(path: []const u8, out: []u8) ![]const u8 {
     const zio = io_mod.getIo();
-    var file = try std.Io.Dir.openFileAbsolute(zio, path, .{});
+    // A FIFO, or a link to one, is refused before it opens, so loading an
+    // image path cannot wait for a writer.
+    var file = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), path, .follow) catch |err| return switch (err) {
+        error.DurablePathUnsafe => error.NotRegularFile,
+        else => err,
+    };
     defer file.close(zio);
 
     const stat = try file.stat(zio);
@@ -4076,6 +4081,34 @@ test "FXC-2591: capture refuses an image path that is a FIFO, or a link to one, 
         const captured = captureImageSnapshot(alloc, &attachment, snapshot_dir);
         if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
         try std.testing.expectError(error.NotRegularFile, captured);
+    }
+}
+
+test "FXC-2591: loading an image path that is a FIFO, or a link to one, refuses at once instead of waiting for a writer" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |through_link| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(root);
+        const fifo = try std.Io.Dir.path.joinZ(alloc, &.{ root, "image.fifo" });
+        defer alloc.free(fifo);
+        try testing_fifo.makeFifo(fifo.ptr);
+        if (through_link) try tmp.dir.symLink(io_mod.getIo(), "image.fifo", "link.png", .{ .is_directory = false });
+        const image_path = try std.Io.Dir.path.join(alloc, &.{ root, if (through_link) "link.png" else "image.fifo" });
+        defer alloc.free(image_path);
+
+        var guard: testing_fifo.WriterGuard = .{};
+        try guard.start(fifo.ptr);
+        defer guard.finish();
+
+        const loaded = loadUserImageAttachment(alloc, root, image_path);
+        if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+        if (loaded) |attachment| {
+            types.freeImageAttachment(alloc, attachment);
+            return error.TestUnexpectedResult;
+        } else |_| {}
     }
 }
 
