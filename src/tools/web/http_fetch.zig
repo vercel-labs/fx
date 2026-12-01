@@ -229,7 +229,6 @@ pub fn fetch(alloc: Allocator, initial: url_policy.ValidatedUrl, options: FetchO
         const body = try alloc.dupe(u8, response.body);
         errdefer alloc.free(body);
         const content_type = if (response.content_type) |mime| try alloc.dupe(u8, mime) else null;
-        errdefer if (content_type) |mime| alloc.free(mime);
         return .{ .success = .{
             .final_url = final_url,
             .status = response.status,

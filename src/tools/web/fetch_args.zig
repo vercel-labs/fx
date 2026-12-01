@@ -65,8 +65,7 @@ pub fn validate(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolIn
     }
 
     var normalized = url_policy.normalize(ctx.allocator, input.url) catch |err| switch (err) {
-        // `url_policy.normalize` uses `std.Io.Writer.Allocating`, which reports OOM as `WriteFailed`.
-        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+        error.OutOfMemory => return error.OutOfMemory,
         else => return try ctx.allocator.dupe(u8, urlValidationMessage(err)),
     };
     defer normalized.deinit(ctx.allocator);
@@ -116,9 +115,7 @@ fn urlValidationMessage(err: url_policy.Error) []const u8 {
         error.ProtocolChanged,
         error.RequestTargetWhitespace,
         => "web_fetch url is malformed",
-        error.OutOfMemory,
-        error.WriteFailed,
-        => unreachable,
+        error.OutOfMemory => unreachable,
     };
 }
 

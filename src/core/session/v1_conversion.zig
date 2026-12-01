@@ -570,7 +570,7 @@ fn readRegistry(alloc: Allocator, a: Allocator, root: *io_mod.VerifiedDir, root_
     const bytes = (try readFileIfPresent(a, &subagent, "children.json", child_state.max_state_bytes + 1)) orelse return null;
     return child_state.parseRegistry(alloc, bytes, root_id) catch |err| switch (err) {
         error.OutOfMemory => return err,
-        else => return problem.set("subagent/children.json {s}", .{describe(a, bytes, err)}),
+        else => return problem.set("subagent/children.json {s}", .{try describe(a, bytes, err)}),
     };
 }
 
@@ -851,7 +851,7 @@ fn isConversationMetadata(a: Allocator, bytes: []const u8) Allocator.Error!bool 
 fn readConversation(a: Allocator, locked: *Locked, metadata_bytes: []const u8, member: *Member, problem: *Problem, rules: Rules) !void {
     const metadata = session_codec.decodeSessionMetadata(a, metadata_bytes) catch |err| switch (err) {
         error.OutOfMemory => return err,
-        else => return problem.set("session.json {s}", .{describe(a, metadata_bytes, err)}),
+        else => return problem.set("session.json {s}", .{try describe(a, metadata_bytes, err)}),
     };
     const value = metadata.value;
     if (!std.mem.eql(u8, value.id, locked.id)) return problem.set("session.json names another session", .{});
@@ -1471,8 +1471,8 @@ fn readFileIfPresent(a: Allocator, dir: *io_mod.VerifiedDir, name: []const u8, m
 }
 
 /// The reason a file failed to decode, for `Problem`.
-fn describe(a: Allocator, bytes: []const u8, err: anyerror) []const u8 {
-    if (!(std.json.validate(a, bytes) catch false)) return "is not valid JSON";
+fn describe(a: Allocator, bytes: []const u8, err: anyerror) Allocator.Error![]const u8 {
+    if (!try std.json.validate(a, bytes)) return "is not valid JSON";
     return @errorName(err);
 }
 
@@ -1699,6 +1699,7 @@ test "FXC-2450: FrameReader.frame names valid JSON that is not an event, and run
     @memset(line[8 + depth .. 8 + 2 * depth], ']');
     line[8 + 2 * depth] = '}';
 
+    var saw_oom = false;
     var saw_non_oom = false;
     var fail_index: usize = 0;
     while (fail_index < 512) : (fail_index += 1) {
@@ -1719,7 +1720,40 @@ test "FXC-2450: FrameReader.frame names valid JSON that is not an event, and run
             break;
         }
         try std.testing.expectError(error.OutOfMemory, res);
+        saw_oom = true;
     }
+    try std.testing.expect(saw_oom);
+    try std.testing.expect(saw_non_oom);
+}
+
+test "FXC-2575: describe returns OutOfMemory when the JSON check runs out of memory" {
+    const alloc = testing_allocator.no_resize;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    // Closed nesting of 64 arrays: valid JSON, and std.json.validate allocates its bitstack.
+    const depth = 64;
+    var bytes: [9 + 2 * depth]u8 = undefined;
+    @memcpy(bytes[0..7], "{\"pad\":");
+    @memset(bytes[7 .. 7 + depth], '[');
+    bytes[7 + depth] = '1';
+    @memset(bytes[8 + depth .. 8 + 2 * depth], ']');
+    bytes[8 + 2 * depth] = '}';
+
+    var saw_oom = false;
+    var saw_non_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 512) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(arena.allocator(), .{ .fail_index = fail_index });
+        const res: anyerror![]const u8 = describe(failing.allocator(), &bytes, error.InvalidSessionFormat);
+        if (!failing.has_induced_failure) {
+            try std.testing.expectEqualStrings("InvalidSessionFormat", try res);
+            saw_non_oom = true;
+            break;
+        }
+        try std.testing.expectError(error.OutOfMemory, res);
+        saw_oom = true;
+    }
+    try std.testing.expect(saw_oom);
     try std.testing.expect(saw_non_oom);
 }
 
