@@ -1446,15 +1446,22 @@ pub fn formatPermissionLabel(alloc: Allocator, registry: tool_dispatch.Registry,
 }
 
 /// The caller owns the returned allocation and must free it with `alloc`.
-pub fn formatWebSearchActionDetail(alloc: Allocator, args: std.json.ObjectMap) ![]const u8 {
+/// A writer that cannot grow is out of memory, not a write failure.
+pub fn formatWebSearchActionDetail(alloc: Allocator, args: std.json.ObjectMap) Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
+    writeWebSearchActionDetail(&out.writer, args) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    return try out.toOwnedSlice();
+}
+
+fn writeWebSearchActionDetail(writer: *std.Io.Writer, args: std.json.ObjectMap) std.Io.Writer.Error!void {
     var label_buf: [160]u8 = undefined;
     const query = tool_args.optionalStringArg(args, "query") orelse "web";
-    try out.writer.writeAll(text_utils.clippedLabel(&label_buf, query, 120));
-    try appendWebSearchDomains(&out.writer, "allowed", args.get("allowed_domains"));
-    try appendWebSearchDomains(&out.writer, "blocked", args.get("blocked_domains"));
-    return try out.toOwnedSlice();
+    try writer.writeAll(text_utils.clippedLabel(&label_buf, query, 120));
+    try appendWebSearchDomains(writer, "allowed", args.get("allowed_domains"));
+    try appendWebSearchDomains(writer, "blocked", args.get("blocked_domains"));
 }
 
 /// The caller owns the returned allocation and must free it with `alloc`.
@@ -2241,6 +2248,15 @@ test "tool presentation frees all formatted output with a normal allocator" {
     const detail = try formatWebSearchActionDetail(alloc, parsed.value.object);
     defer alloc.free(detail);
     try std.testing.expectEqualStrings("current Zig release | blocked: spam.example", detail);
+}
+
+test "FXC-2427: formatWebSearchActionDetail reports OutOfMemory when its writer cannot allocate" {
+    var backing = std.heap.ArenaAllocator.init(testing_allocator.no_resize);
+    defer backing.deinit();
+    var failing = std.testing.FailingAllocator.init(backing.allocator(), .{ .fail_index = 0 });
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"query\":\"current Zig release\",\"blocked_domains\":[\"spam.example\"]}", .{});
+    defer parsed.deinit();
+    try std.testing.expectError(error.OutOfMemory, formatWebSearchActionDetail(failing.allocator(), parsed.value.object));
 }
 
 fn expectContains(text: []const u8, needle: []const u8) !void {
