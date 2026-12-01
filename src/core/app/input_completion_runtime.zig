@@ -1409,21 +1409,36 @@ pub fn CompletionRuntime(comptime App: type) type {
             if (comptime @hasDecl(InputRuntime, "closeHelpMenu")) {
                 _ = app.input_runtime.closeHelpMenu(app.alloc, reason);
             } else if (comptime @hasField(InputRuntime, "help_menu")) app.input_runtime.help_menu.close();
-            if (comptime @hasField(InputRuntime, "settings_menu")) app.input_runtime.settings_menu.close();
+            // A typed command's menu searches with the composer: its query is
+            // cleared, so the picker never sets it aside as the draft.
+            var query_menu: ?[]const u8 = null;
+            if (comptime @hasField(InputRuntime, "settings_menu")) {
+                if (app.input_runtime.settings_menu.active) query_menu = "settings";
+                app.input_runtime.settings_menu.close();
+            }
             if (comptime @hasField(InputRuntime, "statusline_menu")) app.input_runtime.statusline_menu.close();
             if (comptime @hasField(InputRuntime, "info_panel")) app.input_runtime.info_panel.close();
             if (comptime @hasField(InputRuntime, "workspace_menu")) app.input_runtime.workspace_menu.close();
             if (comptime @hasField(App, "model_cache")) {
-                if (app.model_cache.menu.active) app.model_cache.closeMenu();
+                if (app.model_cache.menu.active) {
+                    app.model_cache.closeMenu();
+                    query_menu = "model";
+                }
             }
             if (comptime @hasField(App, "mcp") and
                 @hasDecl(@TypeOf(app.mcp), "hostMenuActive") and
                 @hasDecl(@TypeOf(app.mcp), "closeHostMenu"))
             {
-                if (app.mcp.hostMenuActive()) app.mcp.closeHostMenu();
+                if (app.mcp.hostMenuActive()) {
+                    app.mcp.closeHostMenu();
+                    query_menu = "mcp";
+                }
             }
             if (comptime @hasField(App, "skills")) {
-                if (app.skills.menu.active) app.skills.closeMenu();
+                if (app.skills.menu.active) {
+                    if (app.skills.menu.origin == .command) query_menu = "skills";
+                    app.skills.closeMenu();
+                }
             }
             if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "pickerView")) {
                 const auth_picker = app.auth.pickerView();
@@ -1445,11 +1460,14 @@ pub fn CompletionRuntime(comptime App: type) type {
                 const composer_agent = composerAgentOf(app);
                 if (composer_agent.session_persistence.session_picker.active) {
                     app_session_runtime.Runtime(App).cancelSessionPickerToComposer(app, composer_agent);
+                    query_menu = "sessions";
                 }
                 if (composer_agent.session_persistence.fork_menu.active()) {
                     composer_agent.session_persistence.fork_menu.close(app.alloc);
                 }
             }
+            // Before the agent list closes: it gives back the draft it set aside.
+            if (query_menu) |menu| app_commands.Handlers(App).clearClosedMenuQuery(app, reason, menu);
             if (comptime @hasDecl(App, "openAgentsMenu")) _ = app_agents_runtime.Runtime(App).closeMenu(app);
         }
 
@@ -2538,9 +2556,12 @@ test "FXC-2235: closeComposerMenusForPicker closes app.mcp host menu without mcp
 
     var app: McpOnlyFakeApp = .{ .alloc = alloc };
     defer app.input_runtime.deinit(alloc);
+    // The typed `/mcp` filter is the menu's query, never the draft.
+    try app.input_runtime.textReplacementState().replace(alloc, "github");
 
     CompletionRuntime(McpOnlyFakeApp).closeComposerMenusForPicker(&app, "worker_model_picker");
     try std.testing.expectEqual(@as(usize, 1), app.mcp.active_calls);
     try std.testing.expectEqual(@as(usize, 1), app.mcp.close_calls);
     try std.testing.expect(!app.mcp.active);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 }
