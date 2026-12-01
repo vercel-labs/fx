@@ -41,6 +41,7 @@ else
 const runtime_config = @import("../config.zig");
 const runtime_deps = @import("../deps.zig");
 const runtime_lifecycle = @import("../lifecycle.zig");
+const runtime_observation = @import("../observation.zig");
 const runtime_agent = @import("../agent.zig");
 const runtime_orchestrator = @import("../orchestrator.zig");
 const runtime_request_recovery = @import("../request_recovery.zig");
@@ -274,6 +275,9 @@ pub const FakeGateway = struct {
     /// routes do, without looking at the cancel; the Gateway's own build
     /// returns `error.Cancelled` once the cancel is set.
     build_sees_cancel: bool = true,
+    /// The person cancels once, while the first request after this many
+    /// requests is built; the Gateway's build then sees the cancel.
+    cancel_build_after_requests: ?usize = null,
 
     pub fn init(alloc: Allocator, completions: []const FakeCompletion) FakeGateway {
         return .{ .alloc = alloc, .completions = completions };
@@ -299,7 +303,17 @@ pub const FakeGateway = struct {
         result.context = self;
         result.stream_fn = fakeGatewayStream;
         if (!self.build_sees_cancel) result.build_request_fn = buildIgnoringCancel;
+        if (self.cancel_build_after_requests != null) result.build_request_fn = buildCancelling;
         return result;
+    }
+
+    fn buildCancelling(raw: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.RequestData) anyerror![]u8 {
+        const self: *FakeGateway = @ptrCast(@alignCast(raw.?));
+        if (self.cancel_build_after_requests) |after| if (self.request_bodies.items.len >= after) {
+            self.cancel_build_after_requests = null;
+            request.budget.?.cancel_flag.?.store(true, .seq_cst);
+        };
+        return builtin_gateway.buildAgentRequest(alloc, request);
     }
 
     fn buildIgnoringCancel(_: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.RequestData) anyerror![]u8 {
@@ -323,12 +337,18 @@ pub const FakeGateway = struct {
         try self.request_bodies.append(self.alloc, try self.alloc.dupe(u8, payload));
         try self.request_models.append(self.alloc, try self.alloc.dupe(u8, request.model));
         try self.request_api_keys.append(self.alloc, try self.alloc.dupe(u8, request.credential.secret() orelse ""));
-        const team = if (request.credential.tenant()) |value| try self.alloc.dupe(u8, value) else null;
-        errdefer if (team) |value| self.alloc.free(value);
-        try self.request_teams.append(self.alloc, team);
-        const session_id = if (request.session_id) |id| try self.alloc.dupe(u8, id) else null;
-        errdefer if (session_id) |id| self.alloc.free(id);
-        try self.request_session_ids.append(self.alloc, session_id);
+        // Each copy is the list's once it is in it, so a request that then
+        // fails frees it only at `deinit`.
+        {
+            const team = if (request.credential.tenant()) |value| try self.alloc.dupe(u8, value) else null;
+            errdefer if (team) |value| self.alloc.free(value);
+            try self.request_teams.append(self.alloc, team);
+        }
+        {
+            const session_id = if (request.session_id) |id| try self.alloc.dupe(u8, id) else null;
+            errdefer if (session_id) |id| self.alloc.free(id);
+            try self.request_session_ids.append(self.alloc, session_id);
+        }
         if (self.index >= self.completions.len) return error.TestUnexpectedGatewayRequest;
         const completion = self.completions[self.index];
         self.index += 1;
@@ -658,6 +678,8 @@ pub const FakeAgentRuntimeDeps = struct {
     continue_on_need_user: ?*std.atomic.Value(bool) = null,
     /// Presses Esc (sets the flag) when a request waits for the user.
     cancel_on_need_user: ?*std.atomic.Value(bool) = null,
+    /// The host's instrumentation, which sees each step start.
+    observer: ?*runtime_observation.Observer = null,
     /// Asks for a compaction when a request is sent again, as a `/compact`
     /// the person sends while it retries does: `runFakePrompt` points
     /// `pending_compaction` at the running agent's `compaction_requested`.
@@ -2388,6 +2410,7 @@ pub fn runFakePromptWithLifecycle(
     hooks.workspace_root = config.workspace_root;
     var deps = hooks.deps();
     deps.agent_stream_provider = gateway.provider();
+    if (hooks.observer) |observer| deps.observer = observer;
     if (hooks.execute_delegate) |delegate| {
         if (delegate.set_agent_stream_provider) |set_provider| {
             set_provider(delegate.ctx, deps.agent_stream_provider);
@@ -2478,6 +2501,34 @@ pub fn expectBodyContainsInOrder(gateway: *const FakeGateway, index: usize, need
         const found = std.mem.findPos(u8, body, cursor, needle) orelse return error.TestExpectedBodyNeedleMissing;
         cursor = found + needle.len;
     }
+}
+
+pub fn expectSingleTerminalOutcome(
+    events: []const types.ToolLifecycleEvent,
+    call_id: []const u8,
+    expected_kind: types.ToolOutcomeKind,
+) !void {
+    var matches: usize = 0;
+    for (events) |event| {
+        if (event != .terminal) continue;
+        const terminal = event.terminal;
+        if (!std.mem.eql(u8, terminal.id.call_id, call_id)) continue;
+        matches += 1;
+        try std.testing.expectEqual(expected_kind, terminal.outcome.kind);
+    }
+    try std.testing.expectEqual(@as(usize, 1), matches);
+}
+
+/// The text shown just before the first text that holds `needle` is a
+/// newline, which ends the text shown before it.
+pub fn expectNewlineBeforeText(hooks: *const FakeAgentRuntimeDeps, needle: []const u8) !void {
+    for (hooks.texts.items, 0..) |text, index| {
+        if (std.mem.find(u8, text, needle) == null) continue;
+        try std.testing.expect(index > 0);
+        try std.testing.expectEqualStrings("\n", hooks.texts.items[index - 1]);
+        return;
+    }
+    return error.TestExpectedTextMissing;
 }
 
 fn countPromptContentText(value: std.json.Value, needle: []const u8) usize {

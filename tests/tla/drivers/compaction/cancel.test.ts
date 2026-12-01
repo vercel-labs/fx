@@ -243,9 +243,9 @@ async function drive(file: string, out: string): Promise<{ status: "pass" | "fai
     const turn = ask(steps.retried ? 80 : 10, ["--resume", id], PROMPT);
     if (steps.stop) {
       const at = steps.stop.at;
+      // The server holds the whole request it received, so fx waits for its
+      // reply, and the stop comes during that wait.
       if (!(await until(() => seen[at] > 0, 20_000))) reasons.push(`fx never sent the ${at} request`);
-      // fx reads the held request's stream by now.
-      await Bun.sleep(200);
       turn.kill(steps.stop.signal);
     }
     await turn.exited;
@@ -259,7 +259,7 @@ async function drive(file: string, out: string): Promise<{ status: "pass" | "fai
     const tla = (value: boolean) => (value ? "TRUE" : "FALSE");
     const recoveries = observed.recovery === "shown" ? `{"shown", "cancelled"}` : `{"${observed.recovery}"}`;
     writeFileSync(join(dir, "CompactionCancelObserved.tla"), `---- MODULE CompactionCancelObserved ----\nEXTENDS CompactionCancel\nUnseen == ~(phase \\in {"ended", "crashed"} /\\ logPrompt = ${tla(observed.logPrompt)} /\\ logSummary = ${tla(observed.logSummary)} /\\ ending = "${observed.ending}" /\\ provider = "${steps.provider}" /\\ recovery \\in ${recoveries})\n====\n`);
-    writeFileSync(join(dir, "observed.cfg"), "SPECIFICATION Spec\nCONSTANTS\n  SavesAtStart = TRUE\n  KeepsFinished = TRUE\n  CancelsEndInterrupted = TRUE\n  ChecksEachAttempt = TRUE\n  CancelEndsRecovery = TRUE\nINVARIANTS\n  Unseen\n");
+    writeFileSync(join(dir, "observed.cfg"), "SPECIFICATION Spec\nCONSTANTS\n  SavesAtStart = TRUE\n  KeepsFinished = TRUE\n  ChecksEachAttempt = TRUE\nINVARIANTS\n  Unseen\n");
     const run = await runTlc(dir, "CompactionCancelObserved", "observed.cfg", ["CompactionCancel.tla"], SPECS, ["-deadlock"]);
     if (run.violated !== "Unseen") reasons.push(`TLC: the model never ends as fx did (see ${join(dir, "tlc.log")})`);
   } finally {

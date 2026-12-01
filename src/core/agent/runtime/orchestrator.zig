@@ -777,18 +777,21 @@ fn continue_steering_after_stop(
     return true;
 }
 
-fn reset_recovery_after_immediate_steering(
+/// The resend a step's request planned after a failed attempt.
+const PlannedResend = struct {
     strategy: *?resend_strategy.Strategy,
     cause: *types.ModelRecoveryCause,
     tool_evidence: *resend_strategy.ToolEvidence,
-) void {
-    strategy.* = null;
-    cause.* = .network_interrupted;
-    tool_evidence.* = .none;
-}
+
+    fn drop(self: PlannedResend) void {
+        self.strategy.* = null;
+        self.cause.* = .network_interrupted;
+        self.tool_evidence.* = .none;
+    }
+};
 
 /// How a step that saw the cancel ended.
-const CancelledStep = enum {
+const CancelledStepEnd = enum {
     /// Steering that set the flag joined the turn; the caller starts the
     /// next step.
     steered,
@@ -796,47 +799,74 @@ const CancelledStep = enum {
     interrupted,
 };
 
-/// The resend a step's request planned after a failed attempt.
-const PlannedResend = struct {
-    strategy: *?resend_strategy.Strategy,
-    cause: *types.ModelRecoveryCause,
-    tool_evidence: *resend_strategy.ToolEvidence,
-};
-
-/// Ends a step that saw the cancel, once it stopped its request and settled
-/// its calls. `partial_assistant` is the text the step's request wrote,
-/// in this attempt or an earlier one cut off before it. Steering that set
-/// the flag joins the turn after that text, and the step it starts is the
-/// person's new request, so the planned resend is dropped; with no steering,
-/// the turn is saved as interrupted with that text. Every cancel inside a
-/// step's request ends here, so none of them drops the text or keeps the
-/// resend.
-fn endCancelledStep(
+/// Ends a step that sees the cancel, made once as the step starts. Every
+/// cancel from the step's start to its reply ends through it: before the
+/// request, while it waits, builds, compacts, or holds for a restart, after
+/// an attempt failed, and after the reply. So none of them sends more, leaves
+/// a call or the request's status running, drops the text the request
+/// wrote, or keeps the resend it planned.
+const StepCancel = struct {
     deps: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
-    job: QueuedPrompt,
+    job: *const QueuedPrompt,
     arena: Allocator,
     turn_id: u64,
-    partial_assistant: []const u8,
     resend: PlannedResend,
     within_turn_suffix: *std.ArrayList(ChatMessage),
-    completed_tool_names: [][]u8,
+    completed_tool_names: *const std.ArrayList([]u8),
     interrupted_persisted: *bool,
     step_ctx: TraceContext,
     stop_state: *CommonStopState,
     finish_trace: *PromptFinishTrace,
-) !CancelledStep {
-    if (try append_immediate_steering_after_cancel(deps, arena, within_turn_suffix, turn_id, partial_assistant)) {
-        reset_recovery_after_immediate_steering(resend.strategy, resend.cause, resend.tool_evidence);
-        if (partial_assistant.len > 0) {
-            try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
-        }
-        return .steered;
+
+    /// Ends the step's request as cancelled before its reply came, and each
+    /// call it shows as waiting to start, and returns the text it wrote, in
+    /// this attempt or an earlier one cut off before it
+    /// (`beginRecoveryAttempt`), or before fx last closed.
+    fn stopRequest(
+        self: *const StepCancel,
+        request_recovery: *runtime_request_recovery.RequestRecovery,
+        stream_ctx: *runtime_assistant_stream.StreamChunkContext,
+    ) ![]const u8 {
+        try request_recovery.cancel();
+        try stream_ctx.provisional_statuses.finishTrackedCancelled(self.deps, stream_ctx.alloc, self.arena, self.turn_id);
+        const partial_assistant = stream_ctx.interruption_source_or("");
+        try runtime_assistant_stream.flushAssistantStream(stream_ctx);
+        return partial_assistant;
     }
-    try persistCancelledTurn(deps, finalization, job, partial_assistant, completed_tool_names, interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
-    finish_trace.finish("interrupted");
-    return .interrupted;
-}
+
+    /// Ends the step once its request stopped and its calls settled.
+    /// `partial_assistant` is the text the request wrote. Steering that set
+    /// the flag joins the turn after that text, which a newline ends on
+    /// screen, and the step it starts is the person's new request, so the
+    /// planned resend is dropped. With no steering, the turn is saved as
+    /// interrupted with that text, as a cancel of what `origin` names.
+    fn end(self: *const StepCancel, partial_assistant: []const u8, origin: types.CancellationOrigin) !CancelledStepEnd {
+        runtime_telemetry.traceCancelObserved(self.step_ctx, false);
+        if (try append_immediate_steering_after_cancel(self.deps, self.arena, self.within_turn_suffix, self.turn_id, partial_assistant)) {
+            self.resend.drop();
+            if (partial_assistant.len > 0) {
+                try self.deps.push_text(self.deps.ctx, .{ .assistant_rendered = "\n" });
+            }
+            return .steered;
+        }
+        try persistCancelledTurn(
+            self.deps,
+            self.finalization,
+            self.job.*,
+            partial_assistant,
+            origin,
+            self.completed_tool_names.items,
+            self.interrupted_persisted,
+            self.step_ctx,
+            self.within_turn_suffix.items,
+            self.stop_state.retained_candidate,
+            &self.stop_state.terminal_materializing,
+        );
+        self.finish_trace.finish("interrupted");
+        return .interrupted;
+    }
+};
 
 /// shell, subagent, and read_tool_result are advertised with top-level
 /// arguments. Every step except a required vision call, which offers no other
@@ -7007,7 +7037,8 @@ fn persistCancelledTurn(
     deps: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
     job: QueuedPrompt,
-    partial_assistant: ?[]const u8,
+    partial_assistant: []const u8,
+    origin: types.CancellationOrigin,
     completed_tool_names: [][]u8,
     persisted: *bool,
     trace_ctx: TraceContext,
@@ -7019,12 +7050,12 @@ fn persistCancelledTurn(
         clearRecoveryCheckpoint(deps, "cancel");
         return;
     }
-    runtime_interruption.persistInterruptedTurnOnce(
+    runtime_interruption.persistCancelledTurnOnce(
         deps,
         finalization,
         job,
         partial_assistant,
-        null,
+        origin,
         completed_tool_names,
         persisted,
         trace_ctx,
@@ -8081,14 +8112,14 @@ fn processQueuedPromptInner(
             finish_trace.finish("yielded");
             return err;
         }
-        // A cancel that reached the loop as an error, such as one seen while
-        // a request is built, ends the turn as every cancel does
+        // A cancel that left the loop as an error, outside a step's request,
+        // which `StepCancel` ends, ends the turn as every cancel does
         // (`tests/tla/compaction/CompactionCancel.tla` CancelEndsInterrupted).
         if (err == error.Cancelled and config.cancel_flag.load(.seq_cst) and
             finalization.state == .open and !stop_state.terminal_materializing)
         {
             runtime_telemetry.traceCancelObserved(finish_trace.ctx, false);
-            try persistCancelledTurn(deps, finalization, job, "", completed_tool_names.items, &interrupted_persisted, finish_trace.ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
+            try persistCancelledTurn(deps, finalization, job, "", .turn, completed_tool_names.items, &interrupted_persisted, finish_trace.ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
             finish_trace.finish("interrupted");
             return;
         }
@@ -9588,19 +9619,25 @@ fn processQueuedPromptLoop(
             step_ctx.step_id,
         );
         last_step_ctx = step_ctx;
-        if (config.cancel_flag.load(.seq_cst)) {
-            if (try append_immediate_steering_after_cancel(
-                deps,
-                arena,
-                &within_turn_suffix,
-                turn_id,
-                "",
-            )) continue :agent_steps_loop;
-            runtime_telemetry.traceCancelObserved(step_ctx, false);
-            try persistCancelledTurn(deps, finalization, job, null, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
-            finish_trace.finish("interrupted");
-            return;
-        }
+        const step_cancel: StepCancel = .{
+            .deps = deps,
+            .finalization = finalization,
+            .job = &job,
+            .arena = arena,
+            .turn_id = turn_id,
+            .resend = .{ .strategy = &recovery_strategy, .cause = &recovery_cause, .tool_evidence = &preserved_tool_evidence },
+            .within_turn_suffix = &within_turn_suffix,
+            .completed_tool_names = &completed_tool_names,
+            .interrupted_persisted = &interrupted_persisted,
+            .step_ctx = step_ctx,
+            .stop_state = stop_state,
+            .finish_trace = &finish_trace,
+        };
+        // The step has no request yet, so it wrote nothing.
+        if (config.cancel_flag.load(.seq_cst)) switch (try step_cancel.end("", .turn)) {
+            .steered => continue :agent_steps_loop,
+            .interrupted => return,
+        };
         _ = overlay_arena_state.reset(.retain_capacity);
         const overlay_arena = overlay_arena_state.allocator();
         // A changed runtime context joins this boundary before its steering,
@@ -9776,9 +9813,8 @@ fn processQueuedPromptLoop(
         request_recovery.failure_noted = failed_call.hook();
         if (config.recovery_retry_budget_exhausted) |out| out.* = false;
         // `deinit` clears a status still shown on every exit; an error exit
-        // reports `failed` first, unless the person cancelled: a cancel that
-        // leaves the step as an error, such as one a request's build sees,
-        // ends the request as cancelled
+        // reports `failed` first, unless the person cancelled: an error that
+        // leaves the step after the cancel ends the request as cancelled
         // (`tests/tla/compaction/CompactionCancel.tla` RecoveryNeverFailsOnCancel).
         defer request_recovery.deinit();
         errdefer {
@@ -9815,13 +9851,10 @@ fn processQueuedPromptLoop(
                 step_ctx,
                 request_recovery.sendRecord(),
             );
-            if (try request_recovery.waitForSend() == null) {
-                runtime_telemetry.traceCancelObserved(step_ctx, false);
-                try request_recovery.cancel();
-                try persistCancelledTurn(deps, finalization, job, "", completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
-                finish_trace.finish("interrupted");
-                return;
-            }
+            if (try request_recovery.waitForSend() == null) switch (try step_cancel.end(try step_cancel.stopRequest(&request_recovery, &stream_ctx), .turn)) {
+                .steered => continue :agent_steps_loop,
+                .interrupted => return,
+            };
         }
 
         while (true) {
@@ -9831,39 +9864,12 @@ fn processQueuedPromptLoop(
             // nothing, on every provider, whether or not its build looks at
             // the cancel, and ends the turn and its request as cancelled
             // (`tests/tla/compaction/CompactionCancel.tla`
-            // NothingSentAfterCancel and RecoveryNeverFailsOnCancel).
-            if (config.cancel_flag.load(.seq_cst)) {
-                runtime_telemetry.traceCancelObserved(step_ctx, false);
-                try request_recovery.cancel();
-                try stream_ctx.provisional_statuses.finishTrackedCancelled(
-                    deps,
-                    stream_ctx.alloc,
-                    arena,
-                    turn_id,
-                );
-                // An earlier attempt of this request can have written part of
-                // a reply before it was cut off (`beginRecoveryAttempt`).
-                const partial_assistant = stream_ctx.interruption_source_or("");
-                try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
-                switch (try endCancelledStep(
-                    deps,
-                    finalization,
-                    job,
-                    arena,
-                    turn_id,
-                    partial_assistant,
-                    .{ .strategy = &recovery_strategy, .cause = &recovery_cause, .tool_evidence = &preserved_tool_evidence },
-                    &within_turn_suffix,
-                    completed_tool_names.items,
-                    &interrupted_persisted,
-                    step_ctx,
-                    stop_state,
-                    &finish_trace,
-                )) {
-                    .steered => continue :agent_steps_loop,
-                    .interrupted => return,
-                }
-            }
+            // NothingSentAfterCancel and RecoveryNeverFailsOnCancel). A build
+            // that sees the cancel comes back here too.
+            if (config.cancel_flag.load(.seq_cst)) switch (try step_cancel.end(try step_cancel.stopRequest(&request_recovery, &stream_ctx), .turn)) {
+                .steered => continue :agent_steps_loop,
+                .interrupted => return,
+            };
             google_sign_in_required = false;
             if (reset_stream_for_next_attempt) {
                 try stream_ctx.beginRecoveryAttempt();
@@ -10212,10 +10218,12 @@ fn processQueuedPromptLoop(
             var prepared_request_body: ?[]const u8 = null;
             var request_cost_for_attempt: ?runtime_prompt_context.RequestCost = null;
             var request_images_for_attempt: usize = 0;
-            if (try deps.agent_stream_provider.buildRequest(
-                overlay_arena,
-                request_data,
-            )) |built_request_body| {
+            // A build that sees the cancel ends the step at the attempt's
+            // start, as a cancel seen before the build does.
+            if (deps.agent_stream_provider.buildRequest(overlay_arena, request_data) catch |err| {
+                if (err == error.Cancelled and config.cancel_flag.load(.seq_cst)) continue;
+                return err;
+            }) |built_request_body| {
                 const image_limits: request_image_budget.Limits = .{ .max_request_bytes = request_image_budget.maxRequestBytes(
                     agent.requestByteLimit(gateway_model),
                     deps.agent_stream_provider.max_request_bytes,
@@ -10260,7 +10268,10 @@ fn processQueuedPromptLoop(
                 // way: the part compaction cannot shrink.
                 var fixed_request = request_data;
                 fixed_request.messages = &.{};
-                agent.request_fixed_tokens = if (try deps.agent_stream_provider.buildRequest(overlay_arena, fixed_request)) |fixed_body| fixed: {
+                agent.request_fixed_tokens = if (deps.agent_stream_provider.buildRequest(overlay_arena, fixed_request) catch |err| {
+                    if (err == error.Cancelled and config.cancel_flag.load(.seq_cst)) continue;
+                    return err;
+                }) |fixed_body| fixed: {
                     const measured = try runtime_prompt_context.measureProviderRequest(std.heap.c_allocator, fixed_body, fixed_request);
                     const fixed = if (applicable_calibration) |calibration| runtime_prompt_context.calibrateProviderRequest(measured, calibration) else measured;
                     break :fixed fixed.estimated_input_tokens;
@@ -10354,31 +10365,8 @@ fn processQueuedPromptLoop(
                     defer summary_model.deinit();
                     var compaction_failure: ?compaction_activity.ErrorProvenance = null;
                     const pre_compact = user_hooks.preCompact(arena, "auto");
-                    // A cancel stops the PreCompact hooks early, so their answer is not a check: the compaction takes the cancelled path below, with no block notice and no summary, as manual /compact does.
+                    // A cancel stops the PreCompact hooks early, so their answer is not a check: the compaction takes the cancelled path below, with no block notice and no summary, as manual /compact does. Steering sets the same flag, and joins the turn there.
                     const cancelled_in_hooks = config.cancel_flag.load(.seq_cst);
-                    // Steering sets the same flag so its turn can take it at once. It joins or hands off as at every cancel point; only a person's cancel ends the turn as a cancelled compaction.
-                    if (cancelled_in_hooks) switch (try take_steering_boundary(deps, arena, turn_id, .cancelled)) {
-                        .continue_turn => |guidance| {
-                            try append_steering_guidance(arena, &within_turn_suffix, guidance);
-                            reset_recovery_after_immediate_steering(&recovery_strategy, &recovery_cause, &preserved_tool_evidence);
-                            continue :agent_steps_loop;
-                        },
-                        .handoff => {
-                            try finish_steering_handoff(
-                                deps,
-                                finalization,
-                                job,
-                                completed_tool_names.items,
-                                &interrupted_persisted,
-                                step_ctx,
-                                within_turn_suffix.items,
-                                stop_state,
-                                &finish_trace,
-                            );
-                            return;
-                        },
-                        .none, .interrupt => {},
-                    };
                     if (!cancelled_in_hooks) if (pre_compact.blocked_notice) |notice| {
                         deps.pushHookNotice(.warning, notice) catch |err| {
                             debug_trace.logf("hooks", "compaction block notice dropped: {s}", .{@errorName(err)});
@@ -10443,20 +10431,10 @@ fn processQueuedPromptLoop(
                     );
                     const compacted = compaction_result catch |err| {
                         if (compaction_activity.failure(err, .summary, config.cancel_flag.load(.seq_cst)).outcome == .cancelled) {
-                            runtime_telemetry.traceCancelObserved(step_ctx, false);
-                            try runtime_interruption.persistCompactionInterruptedTurnOnce(
-                                deps,
-                                finalization,
-                                job,
-                                completed_tool_names.items,
-                                &interrupted_persisted,
-                                step_ctx,
-                                within_turn_suffix.items,
-                                stop_state.retained_candidate,
-                                &stop_state.terminal_materializing,
-                            );
-                            finish_trace.finish("interrupted");
-                            return;
+                            switch (try step_cancel.end(try step_cancel.stopRequest(&request_recovery, &stream_ctx), .compaction)) {
+                                .steered => continue :agent_steps_loop,
+                                .interrupted => return,
+                            }
                         }
                         if (deps.compaction_failure) |out| out.* = compaction_failure;
                         return err;
@@ -10610,16 +10588,10 @@ fn processQueuedPromptLoop(
                         // ends here; the step that the steering starts
                         // opens its own.
                         _ = summary_accumulator.finishTokenRequestWithoutUsage(false);
-                        // As at every cancel, steering that waits goes on
-                        // in place of the request that never went out.
-                        if (try append_immediate_steering_after_cancel(deps, arena, &within_turn_suffix, turn_id, "")) {
-                            reset_recovery_after_immediate_steering(&recovery_strategy, &recovery_cause, &preserved_tool_evidence);
-                            continue :agent_steps_loop;
+                        switch (try step_cancel.end(try step_cancel.stopRequest(&request_recovery, &stream_ctx), .turn)) {
+                            .steered => continue :agent_steps_loop,
+                            .interrupted => return,
                         }
-                        runtime_telemetry.traceCancelObserved(step_ctx, false);
-                        try persistCancelledTurn(deps, finalization, job, null, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
-                        finish_trace.finish("interrupted");
-                        return;
                     },
                 };
             }
@@ -10799,33 +10771,10 @@ fn processQueuedPromptLoop(
                 }
                 const cancelled_now = cancel_requested or config.cancel_flag.load(.seq_cst);
                 if (cancelled_now or (!request_recovery.budgetExhausted() and !delay_completed)) {
-                    runtime_telemetry.traceCancelObserved(step_ctx, false);
-                    try request_recovery.cancel();
-                    try stream_ctx.provisional_statuses.finishTrackedCancelled(
-                        deps,
-                        stream_ctx.alloc,
-                        arena,
-                        turn_id,
-                    );
-                    const interruption_source = stream_ctx.interruption_source_or("");
-                    try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
+                    const interruption_source = try step_cancel.stopRequest(&request_recovery, &stream_ctx);
                     // The stopped call's line goes after what text it wrote.
                     if (cancel_requested) noteModelCall(deps, finalization, model_call_record.ofError(job.provider.label(), gateway_model, .turn, gateway_wait_started_ms, thrown_at_ms, true, err));
-                    switch (try endCancelledStep(
-                        deps,
-                        finalization,
-                        job,
-                        arena,
-                        turn_id,
-                        interruption_source,
-                        .{ .strategy = &recovery_strategy, .cause = &recovery_cause, .tool_evidence = &preserved_tool_evidence },
-                        &within_turn_suffix,
-                        completed_tool_names.items,
-                        &interrupted_persisted,
-                        step_ctx,
-                        stop_state,
-                        &finish_trace,
-                    )) {
+                    switch (try step_cancel.end(interruption_source, .turn)) {
                         .steered => continue :agent_steps_loop,
                         .interrupted => return,
                     }
@@ -11387,7 +11336,7 @@ fn processQueuedPromptLoop(
             );
 
             if (config.cancel_flag.load(.seq_cst)) {
-                runtime_telemetry.traceCancelObserved(step_ctx, false);
+                // The reply came, so its own calls are the ones to settle.
                 try request_recovery.cancel();
                 try finishPendingCancelledCalls(
                     deps,
@@ -11399,24 +11348,7 @@ fn processQueuedPromptLoop(
                     attempt_completion.tool_calls,
                     advertised_dynamic_tool_names,
                 );
-                const interruption_source = stream_ctx.interruption_source_or(
-                    attempt_completion.content orelse "",
-                );
-                switch (try endCancelledStep(
-                    deps,
-                    finalization,
-                    job,
-                    arena,
-                    turn_id,
-                    interruption_source,
-                    .{ .strategy = &recovery_strategy, .cause = &recovery_cause, .tool_evidence = &preserved_tool_evidence },
-                    &within_turn_suffix,
-                    completed_tool_names.items,
-                    &interrupted_persisted,
-                    step_ctx,
-                    stop_state,
-                    &finish_trace,
-                )) {
+                switch (try step_cancel.end(stream_ctx.interruption_source_or(attempt_completion.content orelse ""), .turn)) {
                     .steered => continue :agent_steps_loop,
                     .interrupted => return,
                 }
@@ -11703,7 +11635,6 @@ fn processQueuedPromptLoop(
                         if (config.recovery_retry_budget_exhausted) |out| out.* = true;
                         break :retry;
                     }
-                    runtime_telemetry.traceCancelObserved(step_ctx, false);
                     try request_recovery.cancel();
                     try finishPendingCancelledCalls(
                         deps,
@@ -11715,21 +11646,7 @@ fn processQueuedPromptLoop(
                         attempt_completion.tool_calls,
                         advertised_dynamic_tool_names,
                     );
-                    switch (try endCancelledStep(
-                        deps,
-                        finalization,
-                        job,
-                        arena,
-                        turn_id,
-                        partial_assistant,
-                        .{ .strategy = &recovery_strategy, .cause = &recovery_cause, .tool_evidence = &preserved_tool_evidence },
-                        &within_turn_suffix,
-                        completed_tool_names.items,
-                        &interrupted_persisted,
-                        step_ctx,
-                        stop_state,
-                        &finish_trace,
-                    )) {
+                    switch (try step_cancel.end(partial_assistant, .turn)) {
                         .steered => continue :agent_steps_loop,
                         .interrupted => return,
                     }
