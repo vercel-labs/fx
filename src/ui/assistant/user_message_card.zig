@@ -201,16 +201,36 @@ fn emitRow(writer: *std.Io.Writer, content: []const u8, cols: u16, styles: *cons
     try writer.writeByte('\n');
 }
 
+fn isBreakSpace(byte: u8) bool {
+    return byte == ' ' or byte == '\t';
+}
+
 fn lastSpaceIn(slice: []const u8) ?usize {
     var i: usize = slice.len;
     while (i > 0) {
         i -= 1;
-        if (slice[i] == ' ' or slice[i] == '\t') return i;
+        if (isBreakSpace(slice[i])) return i;
     }
     return null;
 }
 
-// Returns display-safe keep and skip boundaries, preferring whitespace.
+/// Whether `slice` draws anything but spaces and tabs.
+fn hasVisibleText(slice: []const u8) bool {
+    var i: usize = 0;
+    while (i < slice.len) {
+        if (slice[i] == 0x1b) {
+            i = display_width.ansiSequenceEnd(slice, i);
+            continue;
+        }
+        if (!isBreakSpace(slice[i])) return true;
+        i += 1;
+    }
+    return false;
+}
+
+// Returns display-safe keep and skip boundaries, preferring whitespace. A
+// zero `keep_bytes` with a nonzero `skip_bytes` is whitespace at a wrap
+// point, which draws no row.
 const WrapCut = struct { keep_bytes: usize, skip_bytes: usize };
 
 fn wrapCut(text: []const u8, row_budget: usize) WrapCut {
@@ -218,8 +238,13 @@ fn wrapCut(text: []const u8, row_budget: usize) WrapCut {
     const prefix = display_width.prefixByWidthIgnoringAnsi(text, row_budget);
     if (prefix.len == text.len) return .{ .keep_bytes = prefix.len, .skip_bytes = prefix.len };
 
-    if (lastSpaceIn(prefix)) |sp| {
-        return .{ .keep_bytes = sp, .skip_bytes = sp + 1 };
+    // The space right after the row's last column is a break too, so a word
+    // that ends in that column stays on the row. A break with only spaces
+    // before it, inside a line's indentation, would leave them alone on a
+    // row, so the row is cut instead.
+    const space = if (isBreakSpace(text[prefix.len])) prefix.len else lastSpaceIn(prefix);
+    if (space) |sp| {
+        if (hasVisibleText(text[0..sp])) return .{ .keep_bytes = sp, .skip_bytes = sp + 1 };
     }
 
     // Force one display unit when no break point fits so the loop advances.
@@ -232,6 +257,8 @@ fn wrapCut(text: []const u8, row_budget: usize) WrapCut {
         if (unit.byte_len == 0) return .{ .keep_bytes = 0, .skip_bytes = text.len };
         return .{ .keep_bytes = end + unit.byte_len, .skip_bytes = end + unit.byte_len };
     }
+    // An indentation wider than the row is a wrap point itself.
+    if (!hasVisibleText(prefix)) return .{ .keep_bytes = 0, .skip_bytes = prefix.len };
     return .{ .keep_bytes = prefix.len, .skip_bytes = prefix.len };
 }
 
@@ -665,19 +692,22 @@ fn collectLogicalLinesWithFirstPrefix(
         try build_checkpoint.tick(checkpoint);
         var active_hyperlink: ?[]const u8 = null;
         var remaining = line;
-        if (remaining.len == 0) {
-            row_buf.clearRetainingCapacity();
-            try writeRowPrefix(&row_buf.writer, styles);
-            try appendVisibleRow(alloc, rows, row_buf.written(), max_rows);
-            continue;
-        }
+        var line_rows: usize = 0;
         // Without the fill a raw tab draws as it always did.
         const line_has_tab = styles.filled and std.mem.findScalar(u8, line, '\t') != null;
-        while (remaining.len > 0) {
+        while (true) {
+            // A row after a wrap starts at its first character, never at the
+            // spaces of the wrap point.
+            if (remaining.len < line.len) remaining = display_width.trimBreakWhitespace(remaining);
+            if (remaining.len == 0) break;
             const row_text = if (line_has_tab) try tabs.expand(alloc, remaining, window, cols) else remaining;
             const c = wrapCut(row_text, window);
             const used = if (line_has_tab) tabs.lineBytesFor(c.skip_bytes) else c.skip_bytes;
             try build_checkpoint.consume(checkpoint, @max(c.keep_bytes, used));
+            if (c.keep_bytes == 0) {
+                remaining = remaining[used..];
+                continue;
+            }
             const fragment = row_text[0..c.keep_bytes];
             row_buf.clearRetainingCapacity();
             try writeRowPrefix(&row_buf.writer, styles);
@@ -686,7 +716,15 @@ fn collectLogicalLinesWithFirstPrefix(
             active_hyperlink = hyperlinkStateAfter(fragment, active_hyperlink);
             if (active_hyperlink != null) try row_buf.writer.writeAll(osc8_close);
             try appendVisibleRow(alloc, rows, row_buf.written(), max_rows);
+            line_rows += 1;
             remaining = remaining[used..];
+        }
+        // An empty line, or one of only spaces wider than the row, still
+        // draws its rail.
+        if (line_rows == 0) {
+            row_buf.clearRetainingCapacity();
+            try writeRowPrefix(&row_buf.writer, styles);
+            try appendVisibleRow(alloc, rows, row_buf.written(), max_rows);
         }
     }
 }
@@ -1487,6 +1525,46 @@ test "the fill keeps one column at each side at every width, and draws every cha
             const wide_wanted = try textCharacters(alloc, wide_text);
             defer alloc.free(wide_wanted);
             try std.testing.expectEqualStrings(wide_wanted, wide_drawn);
+        }
+    }
+}
+
+test "a space at the wrap point never makes a row of its own, with the fill on and off" {
+    const alloc = std.testing.allocator;
+    defer resetCardStyles();
+    const Case = struct { text: []const u8, expected: []const u8 };
+    const cases = [_]Case{
+        // A word that ends in the last column, then a space.
+        .{ .text = "abcdefghij klmnopqrst", .expected = "┃ abcdefghij\n┃ klmnopqrst" },
+        .{ .text = "abcd efghi jklm", .expected = "┃ abcd efghi\n┃ jklm" },
+        .{ .text = "你好世界你 好", .expected = "┃ 你好世界你\n┃ 好" },
+        // More than one space at the wrap point.
+        .{ .text = "abcdefghij   klm", .expected = "┃ abcdefghij\n┃ klm" },
+        .{ .text = "abcdefghij" ++ text_utils.repeat(" ", 12) ++ "x", .expected = "┃ abcdefghij\n┃ x" },
+        // A raw tab at the wrap point without the fill, its spaces with it.
+        .{ .text = "abcdefghij\tklm", .expected = "┃ abcdefghij\n┃ klm" },
+        // A line's own indentation stays, and a long word after it is cut
+        // rather than leaving the indentation alone on a row.
+        .{ .text = "  ab cd", .expected = "┃   ab cd" },
+        .{ .text = "  verylongword", .expected = "┃   verylong\n┃ word" },
+        // An indentation wider than the row is a wrap point itself.
+        .{ .text = text_utils.repeat(" ", 12) ++ "foo", .expected = "┃ foo" },
+        // A line of only spaces still draws one rail row.
+        .{ .text = "a\n" ++ text_utils.repeat(" ", 14) ++ "\nb", .expected = "┃ a\n┃\n┃ b" },
+    };
+    for (cases) |case| {
+        for ([_]bool{ false, true }) |filled| {
+            errdefer std.debug.print("text=\"{s}\" filled={}\n", .{ case.text, filled });
+            // Ten text columns either way: the fill leaves one more column
+            // clear at the right.
+            const cols: u16 = if (filled) 13 else 12;
+            applyTheme(shared_theme.fx_dark, dark_terminal, false);
+            setFillEnabled(filled);
+            const card = try buildUserPromptCard(alloc, case.text, &.{}, cols);
+            defer alloc.free(card);
+            const shown = try cardRowsText(alloc, card, cols, @intCast(countRows(card) + 1));
+            defer alloc.free(shown);
+            try std.testing.expectEqualStrings(case.expected, shown);
         }
     }
 }
