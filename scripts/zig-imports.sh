@@ -8,7 +8,9 @@
 # Prints the imports in the given files.
 zig_imports_in() {
   perl -0777 -ne '
-    my $gap = qr{(?:\s|//[^\n]*)*};
+    # A comment runs to the end of its line, so it cannot end early and let
+    # a bracket on the next line count.
+    my $gap = qr{(?:\s|//[^\n]*(?:\n|\z))*};
     while (/\@import(?![A-Za-z0-9_])$gap\($gap"([^"\n]+)"$gap,?$gap\)/g) {
       my $line = 1 + (substr($_, 0, $-[0]) =~ tr/\n//);
       print "$ARGV:$line:\@import(\"$1\")\n";
