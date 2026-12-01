@@ -803,8 +803,8 @@ fn validateStagedSource(
     while (true) {
         const bytes_read = reader.interface.readSliceShort(&chunk) catch
             return .io_failure;
-        if (bytes_read == 0) break;
         hasher.update(chunk[0..bytes_read]);
+        if (bytes_read < chunk.len) break;
     }
 
     var expected_hasher = std.crypto.hash.sha2.Sha256.init(.{});
@@ -1147,8 +1147,8 @@ fn validatePreimage(
             while (true) {
                 const bytes_read = reader.interface.readSliceShort(&chunk) catch
                     break :blk .io_failure;
-                if (bytes_read == 0) break;
                 hasher.update(chunk[0..bytes_read]);
+                if (bytes_read < chunk.len) break;
             }
             if (!std.mem.eql(u8, &hasher.finalResult(), &expected.content_hash)) {
                 break :blk .stale;
@@ -2362,6 +2362,50 @@ test "FXC-2444: prepare reads a preimage that grows during the read without pani
     const present = prepared.preimage.present;
     try std.testing.expectEqual(@as(usize, initial.len + GrowAfterSize.appended.len), present.content.len);
     try std.testing.expectEqualSlices(u8, &initial, present.content[0..initial.len]);
+}
+
+test "FXC-2597: apply hashes the preimage and the staged source at each chunk edge" {
+    const sizes = [_]usize{ 0, 8191, 8192, 8193 };
+    for (sizes) |size| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var call_arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer call_arena_state.deinit();
+        var result_arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer result_arena_state.deinit();
+        const call_alloc = call_arena_state.allocator();
+        const result_alloc = result_arena_state.allocator();
+
+        const old_content = try call_alloc.alloc(u8, size);
+        @memset(old_content, 'o');
+        const new_content = try call_alloc.alloc(u8, size);
+        @memset(new_content, 'n');
+        try createFile(&tmp, "edge.txt", old_content);
+        const root = try workspaceRoot(call_alloc, tmp);
+        const call: types.ToolCall = .{
+            .id = "apply-edge",
+            .name = "write_file",
+            .arguments_json = try writeArgumentsJson(call_alloc, "edge.txt", new_content),
+        };
+        const prepared = try prepareForApply(call_alloc, root, call);
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        const result = try apply(
+            call_alloc,
+            result_alloc,
+            call,
+            executionAuthorization(prepared),
+            &cancel_flag,
+        );
+        switch (result) {
+            .committed => {},
+            .rejected => return error.UnexpectedRejectedMutation,
+        }
+
+        var file = try tmp.dir.openFile(std.testing.io, "edge.txt", .{});
+        defer file.close(std.testing.io);
+        const written = try io_mod.readFileToEnd(call_alloc, &file, size + 1);
+        try std.testing.expectEqualSlices(u8, new_content, written);
+    }
 }
 
 test "prepare derives an existing write from the exact reviewed preimage" {
