@@ -15,7 +15,6 @@ if (!supportsJspi()) {
 
 const wasm = await readFile(wasmPath);
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
 const issuer = "https://vercel.com";
 const verificationUrl = "https://vercel.com/oauth/device";
 const verificationUrlComplete = `${verificationUrl}?user_code=TEST-CODE`;
@@ -140,6 +139,8 @@ const oauthSessionStore = {
 };
 
 function createTerminalCapture() {
+  const transcriptDecoder = new TextDecoder();
+  const traceDecoder = new TextDecoder();
   let transcript = "";
   let trace = "";
   const events = [];
@@ -149,7 +150,7 @@ function createTerminalCapture() {
       rows: 28,
       write(value) {
         const chunk = value instanceof Uint8Array ? value : encoder.encode(value);
-        transcript += decoder.decode(chunk, { stream: true });
+        transcript += transcriptDecoder.decode(chunk, { stream: true });
       },
       async drain() {},
       onData() { return () => {}; },
@@ -157,7 +158,7 @@ function createTerminalCapture() {
     },
     stderr(value) {
       const chunk = value instanceof Uint8Array ? value : encoder.encode(value);
-      trace += decoder.decode(chunk, { stream: true });
+      trace += traceDecoder.decode(chunk, { stream: true });
     },
     event(event) { events.push(event); },
     transcript() { return transcript; },

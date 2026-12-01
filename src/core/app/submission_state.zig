@@ -39,6 +39,9 @@ pub const PendingSubmission = struct {
     phase: PendingPhase = .awaiting_frame,
     credential_admitted: bool = false,
     skill_refresh_generation: ?u64 = null,
+    /// When the prompt began to wait for its skill refresh, on the awake
+    /// clock; null until it waits.
+    skill_refresh_wait_started_ms: ?i64 = null,
 
     pub fn init(draft: PendingPromptDraft) PendingSubmission {
         std.debug.assert(draft.turn_id != 0);
@@ -76,6 +79,26 @@ pub const PendingSkillRefresh = enum {
     pending,
     current,
 };
+
+/// How long a prompt waits for the skill refresh it asked for. A prompt
+/// holds the turn start while it waits, so a refresh that never finishes
+/// would hold every turn behind it (R2.3).
+pub const skill_refresh_wait_ms: i64 = 5_000;
+
+/// Whether a prompt that began to wait for its skill refresh at `started_ms`
+/// still waits at `now_ms`. After that it goes with the catalog fx already
+/// has.
+pub fn waitsForSkillRefresh(started_ms: i64, now_ms: i64) bool {
+    return now_ms - started_ms < skill_refresh_wait_ms;
+}
+
+test "a prompt waits for its skill refresh only until the limit" {
+    try std.testing.expect(waitsForSkillRefresh(1_000, 1_000));
+    try std.testing.expect(waitsForSkillRefresh(1_000, 1_000 + skill_refresh_wait_ms - 1));
+    try std.testing.expect(!waitsForSkillRefresh(1_000, 1_000 + skill_refresh_wait_ms));
+    // A clock that moved back counts as no wait yet.
+    try std.testing.expect(waitsForSkillRefresh(1_000, 500));
+}
 
 pub const State = struct {
     pending: ?PendingSubmission = null,

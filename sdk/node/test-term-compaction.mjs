@@ -178,6 +178,7 @@ async function runScenario(name) {
   async function start(args = []) {
     const terminal = new Terminal({ cols: 90, rows: 32, allowProposedApi: true, scrollback: 4000 });
     const adapter = xtermAdapter(terminal);
+    const stderrText = new TextDecoder();
     const state = { terminal, writes: 0, stderr: "", events: [], runtime: undefined };
     active = state;
     state.runtime = await createFxTerminal({
@@ -194,7 +195,7 @@ async function runScenario(name) {
       },
       fetch, sessionStore,
       configStore: { get(id) { return id === "model" ? "fixture/test-model" : null; }, set() {} },
-      stderr(bytes) { state.stderr += new TextDecoder().decode(bytes); },
+      stderr(bytes) { state.stderr += stderrText.decode(bytes, { stream: true }); },
       onEvent(event) { state.events.push(event); },
     });
     await waitFor(() => grid(terminal).includes(args.length ? "session resumed" : "Run /help for commands") && emptyComposer(grid(terminal)), "terminal startup");

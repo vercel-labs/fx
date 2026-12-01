@@ -533,7 +533,7 @@ pub const RenderContext = struct {
     /// A setting change that waits for its hooks, such as "Checking hooks for the permission mode… Esc twice stops it".
     gate_status: []const u8 = "",
     /// Hidden subagents working, such as "1 subagent working", shown on the
-    /// right only when nothing else is.
+    /// right after the status above it; it gives way first when the row is short.
     working_note: []const u8 = "",
     /// The activity row while the agent on screen is idle and its own
     /// subagents still work, such as "• waiting on 3 subagents · ↓ to view".

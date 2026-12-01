@@ -12,7 +12,9 @@
 // ending after an apostrophe, some with Unicode spaces between their words,
 // some with a line break other than LF between their own words and an English
 // line, some that quote English in quotation marks, brackets, or code spans,
-// some with an English word before a Turkish ending ("And'a"), and requests in
+// some with an English word before a Turkish ending ("And'a", "What'a") or with
+// more after its apostrophe ("And'-a", "And's1"), some with a lone backtick in a
+// quoted error message or a full-width or corner closing bracket, and requests in
 // Chinese, Russian, and Arabic that quote much more English than they hold.
 // Each prompt's labels say what the model needs to know about it
 // (ResponseLanguage.tla, Prompts). The driver runs every script up to
@@ -181,6 +183,11 @@ const PROMPTS: Prompt[] = [
   ),
   // English that quotes English, with a closing quote mark after a full stop.
   english("The log says 'lockfile broken.' Why does the parser fail?"),
+  // A lone backtick inside a quotation is quoted text, not the start of code.
+  other("The error is \"SyntaxError: unexpected ` at line 1.\" Terjemahkan ke bahasa Korea.", { bare: true, quoted: true }),
+  // An authority word before a Turkish ending, and "and" with a digit after its ending.
+  other("What'a yaz.", { word: false, suffix: true }),
+  other("Bunu And's1 Korece yaz. The lockfile is broken again.", { bare: true, suffix: true }),
 ];
 
 // tests/fixtures/response-language/requests.json: realistic short requests, run

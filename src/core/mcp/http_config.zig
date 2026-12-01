@@ -38,12 +38,9 @@ pub fn validateEndpoint(url: []const u8) EndpointError!void {
 
 fn validateEndpointParts(url: []const u8) EndpointError!void {
     const uri = std.Uri.parse(url) catch return error.InvalidEndpoint;
-    // `std.Uri.parse` keeps these bytes, and `std.http` writes the path into the request line as it is, so a CR or LF
-    // would add a header there. They come before the other reasons: a URL with one may read as a host or a path it does
+    // This reason comes before the others: a URL with a space or control character may read as a host or a path it does
     // not name.
-    for (url) |byte| {
-        if (byte <= 0x20 or byte == 0x7f) return error.EndpointHasSpaceOrControl;
-    }
+    if (url_authority.hasSpaceOrControl(url)) return error.EndpointHasSpaceOrControl;
     if (uri.user != null or uri.password != null) return error.EndpointHasCredentials;
     if (uri.fragment != null) return error.EndpointHasFragment;
     const host_component = uri.host orelse return error.EndpointNoHost;
@@ -74,8 +71,10 @@ pub fn validateOAuthResource(url: []const u8) error{InvalidOAuthResource}!void {
 }
 
 /// An `oauth.client_metadata_url`: an HTTPS document with a path, and no
-/// credentials or fragment.
+/// credentials, fragment, space or control character. fx sends it as its
+/// `client_id`, and the authorization server fetches it.
 pub fn validateClientMetadataUrl(url: []const u8) error{InvalidClientMetadataUrl}!void {
+    if (url_authority.hasSpaceOrControl(url)) return error.InvalidClientMetadataUrl;
     if (url_authority.bracketedAuthorityIsBad(url)) return error.InvalidClientMetadataUrl;
     const uri = std.Uri.parse(url) catch return error.InvalidClientMetadataUrl;
     if (!std.ascii.eqlIgnoreCase(uri.scheme, "https") or uri.host == null or
@@ -224,6 +223,50 @@ test "an OAuth resource and client metadata URL follow fx's URL rules" {
     try std.testing.expectError(error.InvalidClientMetadataUrl, validateClientMetadataUrl("http://fx.example.com/client.json"));
     try std.testing.expectError(error.InvalidClientMetadataUrl, validateClientMetadataUrl("https://fx.example.com/"));
     try std.testing.expectError(error.InvalidClientMetadataUrl, validateClientMetadataUrl("https://fx.example.com/client.json#part"));
+}
+
+test "a client metadata URL with a space in it is refused" {
+    try std.testing.expectError(error.InvalidClientMetadataUrl, validateClientMetadataUrl("https://fx.example.com/my client.json"));
+}
+
+test "a client metadata URL with a CR in it is refused" {
+    try std.testing.expectError(error.InvalidClientMetadataUrl, validateClientMetadataUrl("https://fx.example.com/client.json\rX-Injected:1"));
+}
+
+test "a client metadata URL with an LF in it is refused" {
+    try std.testing.expectError(error.InvalidClientMetadataUrl, validateClientMetadataUrl("https://fx.example.com/client.json\nX-Injected:1"));
+}
+
+test "a client metadata URL with a DEL in it is refused" {
+    try std.testing.expectError(error.InvalidClientMetadataUrl, validateClientMetadataUrl("https://fx.example.com/client\x7f.json"));
+}
+
+test "a client metadata URL with any byte up to 0x20 or 0x7f is refused wherever it is, and one without such a byte is taken as before" {
+    var bytes: [0x22]u8 = undefined;
+    for (bytes[0..0x21], 0..) |*byte, b| byte.* = @intCast(b);
+    bytes[0x21] = 0x7f;
+    for (bytes) |byte| {
+        // In the host, in the path, at the end, and before a header of the URL's own.
+        const forms = [_][2][]const u8{
+            .{ "https://fx", ".example.com/client.json" },
+            .{ "https://fx.example.com/client", ".json" },
+            .{ "https://fx.example.com/client.json", "" },
+            .{ "https://fx.example.com/client.json", "\nX-Injected:1" },
+        };
+        for (forms) |form| {
+            var buffer: [64]u8 = undefined;
+            const url = try std.mem.print(&buffer, "{s}{c}{s}", .{ form[0], byte, form[1] });
+            std.testing.expectError(error.InvalidClientMetadataUrl, validateClientMetadataUrl(url)) catch |err| {
+                std.debug.print("byte 0x{x:0>2} in {s}{s}\n", .{ byte, form[0], form[1] });
+                return err;
+            };
+        }
+    }
+    try std.testing.expectError(error.InvalidClientMetadataUrl, validateClientMetadataUrl("https://fx.example.com/client.json\r\nX-Injected:1"));
+    // Percent escapes and bytes past 0x7f are left to the other rules.
+    for ([_][]const u8{ "https://fx.example.com/client.json", "https://fx.example.com/my%20client.json", "https://fx.example.com/client%0A.json", "https://fx.example.com/\xc3\xa9.json" }) |url| {
+        try validateClientMetadataUrl(url);
+    }
 }
 
 test "an endpoint, an OAuth resource and a client metadata URL refuse a bracketed host that is no IPv6 literal and a port" {

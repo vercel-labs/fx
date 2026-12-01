@@ -79,10 +79,16 @@ fn presenceInProfile() host.SecretStorePresence {
         .follow_symlinks = false,
     }) catch |err| return if (err == error.FileNotFound) .missing else .unavailable;
     defer fx_dir.close(io_mod.getIo());
+    return presenceInDir(fx_dir);
+}
+
+fn presenceInDir(fx_dir: std.Io.Dir) host.SecretStorePresence {
     const stat = fx_dir.statFile(io_mod.getIo(), profile_paths.api_key_file_name, .{
         .follow_symlinks = false,
     }) catch |err| return if (err == error.FileNotFound) .missing else .unavailable;
     if (stat.kind != .file or stat.permissions.toMode() & 0o077 != 0) return .unavailable;
+    // The same limit `loadFromDir` reads to, so a key it refuses is not present.
+    if (stat.size > max_key_file_bytes) return .unavailable;
     return if (stat.size == 0) .missing else .present;
 }
 
@@ -137,12 +143,9 @@ fn loadFromProfile(alloc: Allocator) LoadError!?[]u8 {
 }
 
 fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) LoadError!?[]u8 {
-    var file = fx_dir.openFile(io_mod.getIo(), profile_paths.api_key_file_name, .{
-        .mode = .read_only,
-        .allow_directory = false,
-        .follow_symlinks = false,
-        .resolve_beneath = true,
-    }) catch |err| switch (err) {
+    // Opens only a regular file, so a FIFO or device there fails at once
+    // instead of blocking the open.
+    var file = io_mod.openExistingReadOnlyRegularFile(fx_dir.*, profile_paths.api_key_file_name, .no_follow) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => {
             debug_trace.logf("stored_key", "load failed step=open_file err={s}", .{@errorName(err)});
@@ -160,7 +163,9 @@ fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) LoadError!?[]u8 {
         return error.StoredKeyInsecure;
     }
 
-    const bytes = io_mod.readFileToEnd(alloc, &file, max_key_file_bytes) catch |err| switch (err) {
+    // `readFileToEnd` refuses a file of exactly its limit, so the limit is one
+    // past the longest key.
+    const bytes = io_mod.readFileToEnd(alloc, &file, max_key_file_bytes + 1) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             debug_trace.logf("stored_key", "load failed step=read err={s}", .{@errorName(err)});
@@ -217,6 +222,62 @@ test "stored key backend label names the platform store" {
         try std.testing.expectEqualStrings("profile file", backend_label);
     }
     try std.testing.expectEqualStrings(backend_label, provider.backend_label);
+}
+
+extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+
+test "stored key file refuses a fifo at once instead of blocking on it" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fx_dir = io_mod.VerifiedDir{
+        .dir = try tmp.dir.openDir(io_mod.getIo(), ".", .{ .iterate = true, .follow_symlinks = false }),
+    };
+    defer fx_dir.close();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(root);
+
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const fifo = try std.mem.printSentinel(&path_buf, "{s}/{s}", .{ root, profile_paths.api_key_file_name }, 0);
+    if (mkfifo(fifo, 0o600) != 0) return error.SkipZigTest;
+
+    try std.testing.expectEqual(host.SecretStorePresence.unavailable, presenceInDir(fx_dir.dir));
+    try std.testing.expectError(error.StoredKeyUnreadable, loadFromDir(alloc, &fx_dir.dir));
+}
+
+test "stored key file of exactly max_key_file_bytes is present and loads, and one byte more is refused" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fx_dir = io_mod.VerifiedDir{
+        .dir = try tmp.dir.openDir(io_mod.getIo(), ".", .{ .iterate = true, .follow_symlinks = false }),
+    };
+    defer fx_dir.close();
+
+    const max_key = try alloc.alloc(u8, max_key_file_bytes);
+    defer alloc.free(max_key);
+    @memset(max_key, 'k');
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = profile_paths.api_key_file_name,
+        .data = max_key,
+        .flags = .{ .permissions = .fromMode(0o600) },
+    });
+    try std.testing.expectEqual(host.SecretStorePresence.present, presenceInDir(fx_dir.dir));
+    const loaded = (try loadFromDir(alloc, &fx_dir.dir)) orelse return error.TestUnexpectedMissingStoredKey;
+    defer secret.zeroAndFree(alloc, loaded);
+    try std.testing.expectEqualStrings(max_key, loaded);
+
+    const over_key = try alloc.alloc(u8, max_key_file_bytes + 1);
+    defer alloc.free(over_key);
+    @memset(over_key, 'x');
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = profile_paths.api_key_file_name,
+        .data = over_key,
+        .flags = .{ .permissions = .fromMode(0o600) },
+    });
+    try std.testing.expectEqual(host.SecretStorePresence.unavailable, presenceInDir(fx_dir.dir));
+    try std.testing.expectError(error.StoredKeyUnreadable, loadFromDir(alloc, &fx_dir.dir));
 }
 
 test "stored key file round-trips byte-identically at mode 0600" {

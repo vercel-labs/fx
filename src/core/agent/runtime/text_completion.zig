@@ -328,8 +328,9 @@ pub const CompactorCaller = struct {
         };
     }
 
-    /// Every route's stream says which of its replies bind their reasoning:
-    /// fx's own summary over it keeps none of them raw.
+    /// Every route's stream says which replies bind their reasoning, for any
+    /// model whose replies a session on it may hold: fx's own summary over it
+    /// keeps none of them raw.
     fn bindsReasoning(context: *anyopaque, model: []const u8) bool {
         const self: *CompactorCaller = @ptrCast(@alignCast(context));
         return self.stream_provider.bindsReasoning(model);

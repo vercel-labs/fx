@@ -50,8 +50,10 @@ function stage(name: string, ok: boolean, summary: string) {
   if (!ok) failures.push(name);
 }
 
-/// Everything the core may not do, by the text that would do it.
-const IMPURE = [/@import\("(?!std")/, /std\.time/, /std\.Io/, /std\.fs/, /std\.process/, /std\.posix/, /std\.os/, /std\.Thread/, /@cImport/, /std\.crypto\.random/, /^var /m];
+/// Everything the core may not do, by the text that would do it. Zig allows
+/// space, a line break, or a line comment between @import and its bracket,
+/// and zig fmt keeps them, so the first pattern skips them too.
+const IMPURE = [/@import(?![A-Za-z0-9_])(?:\s|\/\/[^\n]*(?:\n|$))*\((?:\s|\/\/[^\n]*(?:\n|$))*"(?!std")/, /std\.time/, /std\.Io/, /std\.fs/, /std\.process/, /std\.posix/, /std\.os/, /std\.Thread/, /@cImport/, /std\.crypto\.random/, /^var /m];
 
 function sweepConfig(cfg: string): { config: Config; none: number } {
   const constants = configConstants(specFiles()[`${cfg}.cfg`]!);

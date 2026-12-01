@@ -576,6 +576,11 @@ pub fn Runtime(comptime App: type) type {
                     agent.managed_executions.replayStore()
                 else
                     null,
+                // Only the main conversation runs monitors; a subagent has none.
+                .monitors = if (comptime agents.hasAgentField(App, "monitors") and @hasField(App, "monitor_enabled"))
+                    (if (agent.child_run == null and app.monitor_enabled) &agent.monitors else null)
+                else
+                    null,
                 .session = &agent.session,
                 .session_allocator = app.alloc,
                 .skills_dir = app.skills.dir,
@@ -1973,6 +1978,8 @@ fn formatToolAction(
         defer arena.free(activity.detail);
         const base_label = if (activity.compatibility_tool) |compatibility_tool|
             specLabel(compatibility_tool, state, denied_label)
+        else if (try ownCommandLabel(arena, spec, call, state, denied_label)) |own|
+            own
         else switch (state) {
             .active => "Running",
             .completed => "Ran",
@@ -2079,6 +2086,24 @@ fn formatCommandActionValue(arena: Allocator, label: []const u8, command: []cons
         theme.tool_stdout_style,
     );
     return arena.print("● {s}\x1b[0m {s}\x1b[0m", .{ label, highlighted });
+}
+
+/// The label of a command that a tool other than `shell` runs, such as a
+/// monitor's start, from that tool's own presentation, so its row does not
+/// read like a shell run. Null for the shell itself and for a tool with none.
+fn ownCommandLabel(
+    arena: Allocator,
+    spec: *const tool_dispatch.Tool,
+    call: ToolCall,
+    state: ToolActionState,
+    denied_label: ?[]const u8,
+) !?[]const u8 {
+    if (std.mem.eql(u8, call.name, "shell") or spec.presentation_fn == null) return null;
+    const args = tool_args.parseToolArgsObject(arena, call.arguments_json) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    return presentationLabel(tool_dispatch.presentationForArgs(spec.*, args), state, denied_label);
 }
 
 fn specLabel(spec: *const tool_dispatch.Tool, state: ToolActionState, denied_label: ?[]const u8) []const u8 {
@@ -2271,13 +2296,58 @@ fn testToolContext(app: *FakeApp) tool_runtime.Context {
     return Runtime(FakeApp).toolContext(app, app.agent(), &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
 }
 
+/// Holds a projection inside its snapshot until the test releases it.
 const ProjectionBarrier = struct {
-    entered: std.atomic.Value(bool) = .init(false),
-    release: std.atomic.Value(bool) = .init(false),
+    mutex: std.Io.Mutex = .init,
+    changed: std.Io.Condition = .init,
+    entered: bool = false,
+    released: bool = false,
+    finished: bool = false,
 
+    /// The projection's side: says it is inside, then waits for `release`.
     fn wait(self: *ProjectionBarrier) void {
-        self.entered.store(true, .release);
-        while (!self.release.load(.acquire)) io_mod.sleep(std.time.ns_per_ms);
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.entered = true;
+        self.changed.broadcast(io);
+        while (!self.released) self.changed.waitUncancelable(io, &self.mutex);
+    }
+
+    fn release(self: *ProjectionBarrier) void {
+        self.set(&self.released);
+    }
+
+    /// The projection's thread ends, inside the barrier first or not.
+    fn finish(self: *ProjectionBarrier) void {
+        self.set(&self.finished);
+    }
+
+    /// Waits until the projection is inside, its thread ends, or `timeout_ms`
+    /// passes, and says whether it is inside.
+    fn awaitEntered(self: *ProjectionBarrier, timeout_ms: i64) bool {
+        const io = io_mod.getIo();
+        const deadline = io_mod.milliTimestamp() + timeout_ms;
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        while (!self.entered and !self.finished) {
+            const left = deadline - io_mod.milliTimestamp();
+            if (left <= 0) break;
+            self.changed.waitTimeout(io, &self.mutex, .{
+                .duration = .{ .raw = .fromMilliseconds(left), .clock = .awake },
+            }) catch |err| switch (err) {
+                error.Timeout, error.Canceled => {},
+            };
+        }
+        return self.entered;
+    }
+
+    fn set(self: *ProjectionBarrier, flag: *bool) void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        flag.* = true;
+        self.changed.broadcast(io);
     }
 };
 
@@ -4146,11 +4216,11 @@ test "a subagent turn's tool projection uses its immutable admission permission 
     app.snapshot_tools_error = error.TestExpectedEqual;
     const Project = struct {
         app: *FakeApp,
-        done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        barrier: *ProjectionBarrier,
         err: ?anyerror = null,
 
         fn run(self: *@This()) void {
-            defer self.done.store(true, .release);
+            defer self.barrier.finish();
             // The job's own mode is main's; a subagent's turn ignores it.
             var projection = Runtime(FakeApp).turnToolProjection(self.app, (self.app).agent(), std.testing.allocator, .yolo) catch |err| {
                 self.err = err;
@@ -4159,28 +4229,21 @@ test "a subagent turn's tool projection uses its immutable admission permission 
             projection.deinit(std.testing.allocator);
         }
     };
-    var project = Project{ .app = &app };
+    var project = Project{ .app = &app, .barrier = &barrier };
     const projection_thread = try std.Thread.spawn(.{}, Project.run, .{&project});
     var joined = false;
     defer if (!joined) {
-        barrier.release.store(true, .release);
+        barrier.release();
         projection_thread.join();
     };
-    const observation_deadline = io_mod.milliTimestamp() + 5_000;
-    while (!barrier.entered.load(.acquire) and
-        !project.done.load(.acquire) and
-        io_mod.milliTimestamp() < observation_deadline)
-    {
-        io_mod.sleep(std.time.ns_per_ms);
-    }
-    if (!barrier.entered.load(.acquire)) {
-        barrier.release.store(true, .release);
+    if (!barrier.awaitEntered(5_000)) {
+        barrier.release();
         projection_thread.join();
         joined = true;
         return error.TestProjectionNotEntered;
     }
     app.permission_engine.rules = .{ .rules = &replacement_rules };
-    barrier.release.store(true, .release);
+    barrier.release();
     projection_thread.join();
     joined = true;
 

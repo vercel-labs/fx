@@ -131,6 +131,7 @@ pub const Runtime = struct {
             .home = home,
             .workspace_root = workspace_root,
             .builtins = options.builtins,
+            .native = .{ .owner = live_groups.newOwner() },
         };
     }
 
@@ -156,9 +157,9 @@ pub const Runtime = struct {
         self.waitDetached();
         self.endOpenSessions();
         freeIdentities(self.alloc, &self.process_agent_trust_told);
-        // Stops the hook groups still live (R3.9). The registry is process-wide, so this assumes one runtime
-        // at a time: ACP frees the old runtime before it creates the new one (server.zig:3170-3171).
-        live_groups.killAll();
+        // Stops the hook groups this runtime started and still has live (R3.9). Each runtime stops only its own
+        // groups, so a temporary runtime, such as the one `/hook test` makes, leaves the app's hooks running.
+        live_groups.killOwned(self.native.owner);
         self.freePendingNotes();
         self.freeInstructionDecisions();
         if (self.current) |shared| {
@@ -341,7 +342,11 @@ pub const Runtime = struct {
         }
         defer if (allocated) alloc.free(runnable);
 
-        var gate = ChangeGate{ .inner = host, .snapshot = if (shared) |value| &value.snapshot else null };
+        var gate = ChangeGate{
+            .inner = host,
+            .snapshot = if (shared) |value| &value.snapshot else null,
+            .trust_required = trust_required,
+        };
         var engine = hooks.Engine{ .host = gate.host(), .builtins = self.builtins };
         if (!engine.wants(runnable, ev.name, ev.match_value)) return null;
         const outcome = try engine.run(alloc, runnable, ev, cancel);
@@ -975,11 +980,14 @@ const ExitBudget = struct {
 
 /// Checks each trusted hook right before the engine starts its process: a hook whose command or named files
 /// changed since the person trusted it does not start (`changedSinceTrusted`). The engine asks through `Host`,
-/// so this host wraps the one it was given and changes no engine code, as `ExitBudget` does.
+/// so this host wraps the one it was given and changes no engine code, as `ExitBudget` does. A run that does not
+/// need trust, such as a person's `fx hook test`, is not gated: the person asked for that hook, so it runs.
 const ChangeGate = struct {
     inner: hooks.Host,
     /// The snapshot this run uses, which holds the digests the check compares with. Null when there is none.
     snapshot: ?*const loader.Snapshot,
+    /// Whether this run needs trust, so a changed hook must not start. False for a person's `fx hook test`.
+    trust_required: bool,
 
     fn host(self: *ChangeGate) hooks.Host {
         return .{
@@ -987,7 +995,7 @@ const ChangeGate = struct {
             .run_process = runProcess,
             .now_ms = nowMs,
             .trace = trace,
-            .hook_changed = if (self.snapshot != null) &hookChanged else null,
+            .hook_changed = if (self.snapshot != null and self.trust_required) &hookChanged else null,
         };
     }
 
@@ -1440,6 +1448,77 @@ test "a trusted hook whose script changed after it was trusted does not start un
     const after_restore = try readRunLog(alloc, marks);
     defer alloc.free(after_restore);
     try std.testing.expectEqualStrings("ran\nran\n", after_restore);
+}
+
+/// Trusts the one project hook in `text` as `fx hook trust` does: its digest and its identity. The identity is what
+/// lets a later load read an edited hook as changed, instead of as untrusted.
+fn trustProjectHookWithIdentity(alloc: std.mem.Allocator, fixture: *const Fixture, text: []const u8) !void {
+    var project_file = try hooks.config.parse(alloc, text, .{ .layer = .project });
+    defer project_file.deinit(alloc);
+    const project_path = try std.Io.Dir.path.join(alloc, &.{ fixture.workspace, ".fx/hooks.json" });
+    defer alloc.free(project_path);
+    const identity = try trust.identityOf(alloc, &project_file.hooks[0], project_path);
+    defer alloc.free(identity);
+    var named = try trust.namedFiles(alloc, project_file.hooks[0].command, fixture.workspace, fixture.home);
+    defer named.deinit(alloc);
+    const value = try trust.digest(alloc, &project_file.hooks[0], fixture.workspace, named.files);
+    var store = trust.Store{};
+    defer store.deinit(alloc);
+    try store.addWithIdentity(alloc, value, "guard hook", identity);
+    const trust_file = try trust.path(alloc, fixture.home);
+    defer alloc.free(trust_file);
+    try trust.save(alloc, trust_file, &store);
+}
+
+test "a run that needs no trust runs a hook that changed since it was trusted" {
+    const alloc = std.testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    const project_text = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"*\",\"hooks\":[{\"type\":\"command\",\"id\":\"guard\",\"command\":\"sh check.sh\"}]}]}}";
+    try writeProject(alloc, &fixture, project_text);
+    const script = try std.Io.Dir.path.join(alloc, &.{ fixture.workspace, "check.sh" });
+    defer alloc.free(script);
+    const marks = try std.Io.Dir.path.join(alloc, &.{ fixture.workspace, "marks.txt" });
+    defer alloc.free(marks);
+    try writeFixture(alloc, script, "echo ran >> marks.txt\n");
+    try trustProjectHookWithIdentity(alloc, &fixture, project_text);
+
+    var env = try testEnv(alloc);
+    defer env.deinit();
+    var runtime = try Runtime.init(alloc, .{ .enabled = true, .home = fixture.home, .workspace_root = fixture.workspace });
+    defer runtime.deinit();
+    runtime.native.base_env = &env;
+    runtime.refresh();
+
+    const fields = [_]hooks.Field{
+        .{ .key = "tool_name", .value = .{ .string = "shell" } },
+    };
+    const event = testEvent(fixture.workspace, &fields);
+
+    // The script changes after the person trusted the hook, and the snapshot is read again.
+    try writeFixture(alloc, script, "echo changed >> marks.txt\n");
+    runtime.refresh();
+
+    // A person's `fx hook test` needs no trust, so the changed hook runs and nothing denies.
+    var person = (try runtime.dispatch(alloc, event, false, null)).?;
+    defer person.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), person.ran);
+    try std.testing.expectEqual(@as(usize, 0), person.changed);
+    try std.testing.expectEqual(hooks.Decision.proceed, person.decision);
+    const after_person = try readRunLog(alloc, marks);
+    defer alloc.free(after_person);
+    try std.testing.expectEqualStrings("changed\n", after_person);
+
+    // Production turns need trust, so the same changed hook still does not start and denies.
+    var agent = (try runtime.dispatch(alloc, event, true, null)).?;
+    defer agent.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), agent.ran);
+    try std.testing.expectEqual(@as(usize, 1), agent.changed);
+    try std.testing.expectEqual(hooks.Decision.deny, agent.decision);
+    try std.testing.expectEqualStrings(changed_reason_text, agent.reason.?);
+    const after_agent = try readRunLog(alloc, marks);
+    defer alloc.free(after_agent);
+    try std.testing.expectEqualStrings("changed\n", after_agent);
 }
 
 test "a trusted hook that named a script which did not exist does not start once the script appears" {
@@ -2166,6 +2245,49 @@ test "deinit stops a background run at once, and its group is gone" {
 
     try std.testing.expect(elapsed < exit_limit_ms);
     try std.testing.expect(test_signal.groupGone(pid));
+}
+
+fn spawnGroupSleeper(io: std.Io) !std.process.Child {
+    return std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "exec sleep 30" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .pgid = 0,
+    });
+}
+
+fn expectEndedBy(io: std.Io, child: *std.process.Child, expected: std.posix.SIG) !void {
+    switch (try child.wait(io)) {
+        .signal => |signal| try std.testing.expectEqual(expected, signal),
+        else => return error.ChildNotSignaled,
+    }
+}
+
+test "a second runtime's deinit leaves the first runtime's live hook running" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var first = try Runtime.init(alloc, .{ .enabled = false, .home = null, .workspace_root = "/tmp" });
+    var first_live = true;
+    defer if (first_live) first.deinit();
+
+    var kept = try spawnGroupSleeper(io);
+    const kept_slot = try live_groups.add(kept.id.?, first.native.owner);
+    var second = try Runtime.init(alloc, .{ .enabled = false, .home = null, .workspace_root = "/tmp" });
+    second.deinit();
+    // deinit sends its SIGKILL before it returns, so had it reached the first runtime's group, the group would
+    // end by SIGKILL, not by the SIGTERM sent now. The exit signal proves it without a wait on the clock.
+    _ = std.c.kill(-kept.id.?, std.c.SIG.TERM);
+    try expectEndedBy(io, &kept, .TERM);
+    live_groups.remove(kept_slot);
+
+    // The first runtime still stops its own group.
+    var owned = try spawnGroupSleeper(io);
+    const owned_slot = try live_groups.add(owned.id.?, first.native.owner);
+    defer live_groups.remove(owned_slot);
+    first.deinit();
+    first_live = false;
+    try expectEndedBy(io, &owned, .KILL);
 }
 
 test "a SessionEnd hook that outlives the exit budget is stopped at it, and its group is gone" {

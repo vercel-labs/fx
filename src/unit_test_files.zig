@@ -44,6 +44,7 @@ test {
     _ = @import("core/agent/runtime/cache_warming.zig");
     _ = @import("core/agent/runtime/checkpoint.zig");
     _ = @import("core/agent/runtime/deps.zig");
+    _ = @import("core/agent/runtime/effort_anchor.zig");
     _ = @import("core/agent/runtime/execution_memory.zig");
     _ = @import("core/agent/runtime/finalization.zig");
     _ = @import("core/agent/runtime/gateway_step.zig");
@@ -193,6 +194,7 @@ test {
     _ = @import("core/config/profile_shortcuts.zig");
     _ = @import("core/config/prompt_policy.zig");
     _ = @import("core/config/request_fragment.zig");
+    _ = @import("core/config/served_model.zig");
     _ = @import("core/config/settings_catalog.zig");
     _ = @import("core/config/settings_entries.zig");
     _ = @import("core/config/settings_keys.zig");
@@ -215,7 +217,9 @@ test {
     _ = @import("core/flight_recorder/flight_recorder.zig");
     _ = @import("core/flight_recorder/format.zig");
     _ = @import("core/flight_recorder/gaps.zig");
+    _ = @import("core/flight_recorder/gaps_fuzz.zig");
     _ = @import("core/flight_recorder/reader.zig");
+    _ = @import("core/flight_recorder/reader_fuzz.zig");
     _ = @import("core/flight_recorder/segment.zig");
     _ = @import("core/flight_recorder/writer.zig");
     _ = @import("core/gateway/gateway_provider.zig");
@@ -484,6 +488,7 @@ test {
     _ = @import("core/shared/net_connect.zig");
     _ = @import("core/shared/open_job.zig");
     _ = @import("core/shared/os_errors.zig");
+    _ = @import("core/shared/poll_once.zig");
     _ = @import("core/shared/process_group.zig");
     _ = @import("core/shared/profile_paths.zig");
     _ = @import("core/shared/recovery_prompt.zig");
@@ -499,6 +504,7 @@ test {
     _ = @import("core/shared/text_utils.zig");
     _ = @import("core/shared/theme.zig");
     _ = @import("core/shared/theme_retint.zig");
+    _ = @import("core/shared/tls_roots.zig");
     _ = @import("core/shared/token_estimate.zig");
     _ = @import("core/shared/types.zig");
     _ = @import("core/shared/url_authority.zig");

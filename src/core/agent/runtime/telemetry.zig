@@ -7,6 +7,13 @@ const diagnostics = @import("../../workspace/diagnostics.zig");
 const io_mod = @import("../../shared/io.zig");
 
 const runtime_tool_contracts = @import("tool_contracts.zig");
+const network_metrics = @import("../../workspace/network_metrics.zig");
+const configured_provider = @import("../../config/configured_provider.zig");
+
+comptime {
+    // A custom connection's id is never cut in the trace.
+    std.debug.assert(network_metrics.max_provider_len >= configured_provider.max_id_bytes);
+}
 
 const Allocator = std.mem.Allocator;
 const ChatMessage = types.ChatMessage;
@@ -57,6 +64,7 @@ pub const GatewayCallFacts = struct {
 
 pub fn recordGatewayCallMetricWithDiagnostics(
     model: []const u8,
+    provider: []const u8,
     started_at_ms: i64,
     status: u16,
     response_bytes: u32,
@@ -84,6 +92,7 @@ pub fn recordGatewayCallMetricWithDiagnostics(
         .subagent_id = subagent_id,
     };
     call.setModel(model);
+    if (provider.len > 0) call.setProvider(provider);
     if (error_name.len > 0) call.setError(error_name);
     if (terminal_stop_reason.len > 0) call.setTerminalStopReason(terminal_stop_reason);
     if (failure_diagnostics.provider_stop_reason.len > 0) call.setProviderStopReason(failure_diagnostics.provider_stop_reason);
@@ -360,9 +369,9 @@ test "gateway call metrics retain provider terminal stop reason" {
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
 
-    recordGatewayCallMetricWithDiagnostics("test/model", 0, 200, 12, 3, 4, 1, 1, 0, "", "stop", .{}, .{});
-    recordGatewayCallMetricWithDiagnostics("test/model", 0, 200, 12, 3, 4, 1, 2, 0, "", "length", .{}, .{});
-    recordGatewayCallMetricWithDiagnostics("test/model", 0, 200, 12, 3, 4, 1, 3, 0, "", "missing_provider_finish", .{}, .{});
+    recordGatewayCallMetricWithDiagnostics("test/model", "", 0, 200, 12, 3, 4, 1, 1, 0, "", "stop", .{}, .{});
+    recordGatewayCallMetricWithDiagnostics("test/model", "", 0, 200, 12, 3, 4, 1, 2, 0, "", "length", .{}, .{});
+    recordGatewayCallMetricWithDiagnostics("test/model", "", 0, 200, 12, 3, 4, 1, 3, 0, "", "missing_provider_finish", .{}, .{});
 
     var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;
     const count = diagnostics.snapshotNetworkCalls(&calls);
