@@ -873,7 +873,8 @@ export class TmuxSession {
     let stderrTail = "";
     if (this.stderrPath) {
       try {
-        stderrTail = readFileSync(this.stderrPath, "utf8").slice(-2000);
+        const stderr = readFileSync(this.stderrPath);
+        stderrTail = stderr.subarray(Math.max(0, stderr.length - 2000)).toString("utf8");
       } catch {}
     }
     return `\nThe tmux session has ended; its program's exit status: ${status}.` +
@@ -1629,7 +1630,7 @@ export class TmuxSession {
       await sleep(25);
     }
     throw new Error(
-      `Timed out waiting for stable terminal grid.\nExpected:\n${expected.join("\n")}\nActual:\n${latest.join("\n")}`,
+      `Timed out waiting for stable terminal grid.\nExpected:\n${expected.join("\n")}\nActual:\n${latest.join("\n")}${this.endedNote()}`,
     );
   }
 
@@ -1682,7 +1683,7 @@ export class TmuxSession {
       await sleep(25);
     }
     throw new Error(
-      `Timed out waiting for stable composer in ${this.name}.\nLast pane:\n${lastPane}`,
+      `Timed out waiting for stable composer in ${this.name}.\nLast pane:\n${lastPane}${this.endedNote()}`,
     );
   }
 
@@ -1712,7 +1713,7 @@ export class TmuxSession {
       await sleep(25);
     }
     throw new Error(
-      `Timed out waiting for stable scrollback in ${this.name}.\nLast scrollback:\n${lastScrollback}`,
+      `Timed out waiting for stable scrollback in ${this.name}.\nLast scrollback:\n${lastScrollback}${this.endedNote()}`,
     );
   }
 

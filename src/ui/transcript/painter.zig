@@ -3365,6 +3365,15 @@ fn advanceResetReplayDocumentCursor(
     }
 }
 
+test "a control boundary inside a character split across reads is refused" {
+    const alloc = std.testing.allocator;
+    // The engine holds the two bytes of an unfinished character, which a
+    // boundary's resume bytes, column, and wrap state cannot carry: resumed
+    // from there, `cd` would land one column left of where a full feed puts it.
+    const bytes = "ab\xe7\x95cd\n";
+    try std.testing.expectError(error.InvalidTranscriptTransition, controlBoundaryAt(alloc, bytes, 20, 4, null));
+}
+
 test "reset replay document preserves folded rows without filler" {
     const alloc = std.testing.allocator;
     var batch = try transcriptTestBatch(alloc, "hidden raw source\ntail", 24);

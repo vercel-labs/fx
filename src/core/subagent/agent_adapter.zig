@@ -68,7 +68,7 @@ pub const Config = struct {
     model_prompt_overlay: ?[]const u8 = null,
     skill_catalog: skill_invocation.Catalog = .{ .skills = &.{} },
     /// The built-in tools the parent offers through toolbox; the child offers
-    /// the same.
+    /// those of them its profile allows.
     toolbox_behind: []const []const u8 = &toolbox.default_behind,
     advertised_tool_names: []const []const u8 = &.{},
     advertised_functions: []const model_tool_schema.FunctionSchema = &.{},

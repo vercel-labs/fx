@@ -289,7 +289,12 @@ fn openTool(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispat
                 .{ definition.json, input.target },
             ) };
         },
-        .unavailable => |why| return .{ .failure = try ctx.allocator.dupe(u8, why) },
+        .unavailable => |why| {
+            if (why.display) |plain| {
+                tool_dispatch.recordFailureDisplayOutput(ctx, try ctx.allocator.dupe(u8, plain));
+            }
+            return .{ .failure = try ctx.allocator.dupe(u8, why.model) };
+        },
     }
 }
 

@@ -4138,8 +4138,9 @@ pub fn Runtime(comptime App: type) type {
         /// first, or the next instance when `child` is the first row. The
         /// rest of the host keeps running.
         pub fn closeInstance(app: *App, child: *ChildAgent) !void {
-            dropResumeHandoffOnClose(&child.agent, child.id);
             try closeTree(app, &child.agent, child, nextInstanceAfter(app, child), child.id);
+            // Only once the close can no longer fail and leave it open.
+            dropResumeHandoffOnClose(&child.agent, child.id);
             dropHosted(app, child);
         }
 
@@ -4151,8 +4152,8 @@ pub fn Runtime(comptime App: type) type {
         pub fn closeFirstInstance(app: *App) !void {
             const next = instanceAfterFirst(app) orelse return error.LastInstance;
             const first = &app.main_agent;
-            dropResumeHandoffOnClose(first, "first");
             try closeTree(app, first, null, next, "first");
+            dropResumeHandoffOnClose(first, "first");
             // A close the user chose leaves no monitors to restart, as a quit
             // does; after it no session is left to name the record by. It
             // clears the record only once the close can no longer fail and

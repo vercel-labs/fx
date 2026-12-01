@@ -536,7 +536,6 @@ const MockTransport = struct {
         const content_encoding = if (self.content_encoding) |encoding| try alloc.dupe(u8, encoding) else null;
         errdefer if (content_encoding) |owned| alloc.free(owned);
         const content_type = if (self.content_type) |mime| try alloc.dupe(u8, mime) else null;
-        errdefer if (content_type) |owned| alloc.free(owned);
         return .{
             .status = self.status,
             .body = body,
@@ -653,6 +652,7 @@ test "web_fetch requires only url and rejects unknown fields" {
 test "FXC-2450: fetchConvertedOutcome returns OutOfMemory when URL normalization runs out of memory" {
     const alloc = testing_allocator.no_resize;
 
+    var saw_oom = false;
     var saw_non_oom = false;
     var fail_index: usize = 0;
     while (fail_index < 256) : (fail_index += 1) {
@@ -673,7 +673,9 @@ test "FXC-2450: fetchConvertedOutcome returns OutOfMemory when URL normalization
             break;
         }
         try std.testing.expectError(error.OutOfMemory, result);
+        saw_oom = true;
     }
+    try std.testing.expect(saw_oom);
     try std.testing.expect(saw_non_oom);
 
     var ftp_transport = MockTransport{};

@@ -1305,7 +1305,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                         try app.input_runtime.picker.beginModelPickerFlow(app.alloc, model, model_capabilities.reasoningEffortIndex(capabilities, effort), true, false, .fast);
                     } else {
                         app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                        try session_commands.Commands(App).selectModelFromPicker(app, agent, model, effort, pickerFastMode(app, model), false);
+                        try session_commands.Commands(App).selectModelFromPicker(app, agent, model, effort, pickerFastMode(app, agent, model), false);
                     }
                     app.shell.render_requests.request(.footer);
                     return true;
@@ -1384,8 +1384,8 @@ pub fn CompletionRuntime(comptime App: type) type {
                 // card picker already open keeps the draft it set aside.
                 const InputRuntime = @TypeOf(app.input_runtime);
                 if (comptime @hasField(InputRuntime, "model_picker_draft")) {
+                    // The catalog's query was cleared and traced above.
                     if (app.input_runtime.model_picker_draft != null) {
-                        debug_trace.logf("input", "model picker closed and its query cleared reason={s} query_bytes={d}", .{ reason, app.input_runtime.edit_state.input.items.len });
                         _ = app.input_runtime.restoreShortcutModelPickerDraft(app.alloc);
                     }
                 }
@@ -1398,10 +1398,12 @@ pub fn CompletionRuntime(comptime App: type) type {
         /// the composer, so every menu that holds the composer or the footer
         /// closes first: one left open would hide it or take Enter, Esc, and
         /// Ctrl+C ahead of it. `/effort`, `/usage`, help, and the agent list
-        /// give back the draft they set aside, so their query is never kept as
-        /// the draft. The other menus set nothing aside, so the composer keeps
-        /// its text: a shortcut bound to `/status` opens it over the person's
-        /// draft, and a `$` skill list reads its query from the draft.
+        /// give back the draft they set aside. A menu that searches with the
+        /// composer has its query cleared (`closeQueryMenus`), so the picker
+        /// never sets the query aside as the draft. The panels set nothing
+        /// aside and hold no query, so the composer keeps its text: a shortcut
+        /// bound to `/status` opens one over the person's draft. A `$` skill
+        /// list reads its query from the draft, so that text stays too.
         pub fn closeComposerMenusForPicker(app: *App, reason: []const u8) void {
             const InputRuntime = @TypeOf(app.input_runtime);
             if (comptime @hasDecl(InputRuntime, "cancelEffortMenu")) _ = app.input_runtime.cancelEffortMenu(app.alloc, reason);
@@ -1409,37 +1411,12 @@ pub fn CompletionRuntime(comptime App: type) type {
             if (comptime @hasDecl(InputRuntime, "closeHelpMenu")) {
                 _ = app.input_runtime.closeHelpMenu(app.alloc, reason);
             } else if (comptime @hasField(InputRuntime, "help_menu")) app.input_runtime.help_menu.close();
-            // A typed command's menu searches with the composer: its query is
-            // cleared, so the picker never sets it aside as the draft.
-            var query_menu: ?[]const u8 = null;
-            if (comptime @hasField(InputRuntime, "settings_menu")) {
-                if (app.input_runtime.settings_menu.active) query_menu = "settings";
-                app.input_runtime.settings_menu.close();
-            }
+            const composer_agent = if (comptime agents.hasAgentField(App, "session_persistence")) composerAgentOf(app) else {};
+            _ = app_commands.Handlers(App).closeQueryMenus(app, composer_agent, reason);
             if (comptime @hasField(InputRuntime, "statusline_menu")) app.input_runtime.statusline_menu.close();
             if (comptime @hasField(InputRuntime, "info_panel")) app.input_runtime.info_panel.close();
             if (comptime @hasField(InputRuntime, "workspace_menu")) app.input_runtime.workspace_menu.close();
-            if (comptime @hasField(App, "model_cache")) {
-                if (app.model_cache.menu.active) {
-                    app.model_cache.closeMenu();
-                    query_menu = "model";
-                }
-            }
-            if (comptime @hasField(App, "mcp") and
-                @hasDecl(@TypeOf(app.mcp), "hostMenuActive") and
-                @hasDecl(@TypeOf(app.mcp), "closeHostMenu"))
-            {
-                if (app.mcp.hostMenuActive()) {
-                    app.mcp.closeHostMenu();
-                    query_menu = "mcp";
-                }
-            }
-            if (comptime @hasField(App, "skills")) {
-                if (app.skills.menu.active) {
-                    if (app.skills.menu.origin == .command) query_menu = "skills";
-                    app.skills.closeMenu();
-                }
-            }
+            if (comptime @hasField(App, "skills")) app.skills.closeMenu();
             if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "pickerView")) {
                 const auth_picker = app.auth.pickerView();
                 if (auth_picker.active) {
@@ -1457,17 +1434,12 @@ pub fn CompletionRuntime(comptime App: type) type {
                 }
             }
             if (comptime agents.hasAgentField(App, "session_persistence")) {
-                const composer_agent = composerAgentOf(app);
-                if (composer_agent.session_persistence.session_picker.active) {
-                    app_session_runtime.Runtime(App).cancelSessionPickerToComposer(app, composer_agent);
-                    query_menu = "sessions";
-                }
                 if (composer_agent.session_persistence.fork_menu.active()) {
                     composer_agent.session_persistence.fork_menu.close(app.alloc);
                 }
             }
-            // Before the agent list closes: it gives back the draft it set aside.
-            if (query_menu) |menu| app_commands.Handlers(App).clearClosedMenuQuery(app, reason, menu);
+            // After the query is cleared: the agent list gives back the draft
+            // it set aside.
             if (comptime @hasDecl(App, "openAgentsMenu")) _ = app_agents_runtime.Runtime(App).closeMenu(app);
         }
 
@@ -1499,7 +1471,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                 // The query text leaves the composer first, so the choice can
                 // give the person's draft back in its place.
                 app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                try session_commands.Commands(App).selectModelFromPicker(app, agent, model, agent.effort, pickerFastMode(app, model), false);
+                try session_commands.Commands(App).selectModelFromPicker(app, agent, model, agent.effort, pickerFastMode(app, agent, model), false);
                 app.shell.render_requests.request(.footer);
                 return;
             }
@@ -1531,11 +1503,12 @@ pub fn CompletionRuntime(comptime App: type) type {
             return capabilities;
         }
 
-        /// The Fast mode a pick without a speed stage keeps: the current
-        /// setting, but normal speed for a Token Pass model of a team with
+        /// The Fast mode a pick without a speed stage keeps: the target agent's
+        /// own setting, but normal speed for a Token Pass model of a team with
         /// Token Pass.
-        fn pickerFastMode(app: *App, model: []const u8) bool {
-            return if (token_pass_team.paysFor(model)) false else app.fast_mode;
+        fn pickerFastMode(app: *App, agent: *AppAgent, model: []const u8) bool {
+            if (token_pass_team.paysFor(model)) return false;
+            return session_commands.Commands(App).fastModeOf(app, agent);
         }
 
         pub fn beginExactModelSelection(app: *App, agent: *AppAgent, model: []const u8) !void {
@@ -1560,7 +1533,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                     if (capabilities.reasoning_efforts.len > 0) {
                         const effort_index = model_capabilities.reasoningEffortIndex(capabilities, model_capabilities.reasoningEffortAtIndex(capabilities, app.input_runtime.picker.model_picker_effort_index));
                         try setModelComposerText(app, "/model {s} ", .{model});
-                        try app.input_runtime.picker.beginModelPickerFlow(app.alloc, model, effort_index, app.fast_mode, agent.worker.agent_turn_settings.ultrafast_mode, .effort);
+                        try app.input_runtime.picker.beginModelPickerFlow(app.alloc, model, effort_index, session_commands.Commands(App).fastModeOf(app, agent), agent.worker.agent_turn_settings.ultrafast_mode, .effort);
                     } else {
                         try restoreModelPickerModelStage(app, model);
                     }
@@ -1668,6 +1641,11 @@ pub fn CompletionRuntime(comptime App: type) type {
                 app,
                 app.input_runtime.picker.model_picker_pending_model.items,
             );
+            return speedPickerLabelsFrom(capabilities, query, out);
+        }
+
+        /// The speed labels the picked model offers, from `capabilities`, the model's read by the caller.
+        pub fn speedPickerLabelsFrom(capabilities: model_capabilities.Capabilities, query: []const u8, out: *[3][]const u8) usize {
             var options: [3][]const u8 = .{ picker_state.model_picker_speed_options[0], undefined, undefined };
             var option_count: usize = 1;
             if (capabilities.supports_fast_mode) {
