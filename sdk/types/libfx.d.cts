@@ -60,7 +60,7 @@ export type FxModelChoice =
     ultrafast?: never;
   }
   | {
-    /** The model ID. On AI Gateway it defaults to fx's built-in model; Codex, Grok, and custom providers need one. */
+    /** The model ID. On AI Gateway it defaults to fx's built-in model; Google, Codex, Grok, and custom providers need one. */
     model?: string | undefined;
     /** @deprecated Use `model: { id, effort }`. */
     effort?: FxEffort;
@@ -761,7 +761,7 @@ export interface FxCustomProviderModel {
 
 /** A server that speaks OpenAI Chat Completions, such as a local model server or a router. */
 export interface FxCustomProviderDefinition {
-  /** Names the provider to `credentials()`: a letter, then letters, digits, `_` or `-`, at most 64 characters. Not `gateway`, `codex`, `grok` or `google`. */
+  /** Names the provider to `credentials()`: a letter, then letters, digits, `_` or `-`, at most 64 characters. Not `gateway`, `google`, `codex` or `grok`. */
   name: string;
   /** The API prefix: requests go to `{baseUrl}/chat/completions`. HTTPS, or HTTP on localhost. */
   baseUrl: string;

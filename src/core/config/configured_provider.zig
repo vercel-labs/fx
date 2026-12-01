@@ -331,7 +331,7 @@ pub fn failure_advice(err: anyerror) ?[]const u8 {
 pub fn mod_failure_advice(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.InvalidAuth => "auth is {\"type\": \"none\"}, {\"type\": \"bearer\", \"env\": \"VARIABLE\"}, or {\"type\": \"command\", \"command\": [\"program\", \"argument\"]}; a mod's program must stay inside the mod",
-        error.ReservedProviderId => "gateway, codex, grok, and google are fx's own providers; give the connection another name",
+        error.ReservedProviderId => "gateway, google, codex, and grok are fx's own providers; give the connection another name",
         else => failure_advice(err),
     };
 }

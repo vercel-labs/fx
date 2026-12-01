@@ -47,6 +47,7 @@ Sign in with one of these:
 
 ```bash
 fx login                    # Vercel AI Gateway
+fx login google             # Google AI Ultra plan
 fx login codex              # ChatGPT subscription
 fx login grok               # Grok subscription
 fx login vercel --api-key   # AI Gateway API key
