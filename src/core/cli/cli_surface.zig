@@ -3075,11 +3075,11 @@ fn promptYesNoConsentRetryFromFd(deps: RunDeps, fd: std.posix.fd_t) !bool {
     };
     var buf: [64]u8 = undefined;
     const read_len = std.posix.read(fd, &buf) catch |err| {
-        if (ui_terminal.terminalGone(fd, err)) return error.TerminalHungUp;
+        if (terminal_hangup.terminalGone(fd, err)) return error.TerminalHungUp;
         return false;
     };
     if (read_len == 0) {
-        if (ui_terminal.terminalInputGone(fd)) return error.TerminalHungUp;
+        if (terminal_hangup.terminalInputGone(fd)) return error.TerminalHungUp;
         return false;
     }
     const line_end = std.mem.findScalar(u8, buf[0..read_len], '\n') orelse read_len;
