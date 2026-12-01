@@ -401,7 +401,7 @@ function compactionLogPath(root: FixtureRoot): string {
 }
 
 function compactionCount(log: string): number {
-  return log.split("\n").slice(0, -1).filter((line) => JSON.parse(line).kind === "compacted").length;
+  return parseCompleteJsonlLines(log).filter((line) => line.kind === "compacted").length;
 }
 
 // Automatic compaction first asks right after the conversation, which keeps
