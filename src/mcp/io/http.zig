@@ -883,6 +883,9 @@ const testing = std.testing;
 const test_wait_seconds = 5;
 /// The same wait in milliseconds, for the calls that take one.
 const test_wait_ms = test_wait_seconds * std.time.ms_per_s;
+/// The wait for a request that a fake server answers only after several
+/// other things have happened.
+const long_wait_ms = 10_000;
 
 /// How long one poll waits while a test watches a socket, and how much of the
 /// test's wait each one takes.
@@ -906,13 +909,13 @@ test "a header that can't go out as it is never does, and the request ends refus
     defer c.deinit();
     for ([_][]const u8{ "a\r\nb", "a\nInjected: yes" }, 1..) |value, key| {
         try c.send(key, .post, "{}", &.{.{ .name = "X-Team", .value = value }});
-        try testing.expectEqual(Ending.http_failure, (try c.next(10_000)).ended.how);
+        try testing.expectEqual(Ending.http_failure, (try c.next(long_wait_ms)).ended.how);
     }
     try c.send(3, .post, "{}", &.{.{ .name = "X-Team", .value = "a b\tc" }});
-    try testing.expectEqual(Ending.broken, (try c.next(10_000)).ended.how);
+    try testing.expectEqual(Ending.broken, (try c.next(long_wait_ms)).ended.how);
     // A sign-in request is refused too: there, CR LF would abort in `std.http`.
     try c.fetch(4, .post, "http://127.0.0.1:1/token", "x", "text/plain", &.{.{ .name = "X-Team", .value = "a\r\nb" }});
-    try testing.expectEqual(@as(u16, 0), (try c.next(10_000)).fetched.status);
+    try testing.expectEqual(@as(u16, 0), (try c.next(long_wait_ms)).fetched.status);
 }
 
 test "a request whose trusted roots don't load never goes out, and the client says why until they load" {
@@ -928,11 +931,11 @@ test "a request whose trusted roots don't load never goes out, and the client sa
     defer c.deinit();
     try testing.expectEqual(@as(?anyerror, null), c.rootsError());
     try c.send(1, .post, "{}", &.{});
-    try testing.expectEqual(Ending.broken, (try c.next(10_000)).ended.how);
+    try testing.expectEqual(Ending.broken, (try c.next(long_wait_ms)).ended.how);
     try testing.expectEqual(@as(?anyerror, error.SslCertFileUnusable), c.rootsError());
     Roots.fail = false;
     try c.send(2, .post, "{}", &.{});
-    try testing.expectEqual(Ending.broken, (try c.next(10_000)).ended.how);
+    try testing.expectEqual(Ending.broken, (try c.next(long_wait_ms)).ended.how);
     try testing.expectEqual(@as(?anyerror, null), c.rootsError());
 }
 
@@ -943,13 +946,13 @@ test "a request past the slots waits for one, oldest first, and one cancelled wh
     defer c.deinit();
     for (1..5) |key| try c.send(key, .post, "{}", &.{});
     c.cancel(3);
-    for ([_]u64{ 1, 2, 4 }) |key| try testing.expectEqual(key, (try c.next(10_000)).ended.key);
+    for ([_]u64{ 1, 2, 4 }) |key| try testing.expectEqual(key, (try c.next(long_wait_ms)).ended.key);
     try testing.expect((try c.next(200)) == .timeout);
     // Cancelling the one in flight lets the next one in.
     try c.send(5, .post, "{}", &.{});
     try c.send(6, .post, "{}", &.{});
     c.cancel(5);
-    try testing.expectEqual(@as(u64, 6), (try c.next(10_000)).ended.key);
+    try testing.expectEqual(@as(u64, 6), (try c.next(long_wait_ms)).ended.key);
 }
 
 test "a request's end wakes a timed wait at once, with or without a shared bell" {
@@ -962,7 +965,7 @@ test "a request's end wakes a timed wait at once, with or without a shared bell"
         defer c.deinit();
         const started = now(testing.io);
         try c.send(1, .post, "{}", &.{});
-        try testing.expectEqual(Ending.broken, (try c.next(10_000)).ended.how);
+        try testing.expectEqual(Ending.broken, (try c.next(long_wait_ms)).ended.how);
         try testing.expect(now(testing.io) - started < 3_000);
     }
     try testing.expect(shared.rung);
@@ -1255,7 +1258,7 @@ fn manyLargeAnswers(events: bool) !void {
     try Io.sleep(testing.io, .fromMilliseconds(500), .awake);
     var answers: usize = 0;
     var ended: usize = 0;
-    while (ended < count) switch (try c.next(10_000)) {
+    while (ended < count) switch (try c.next(long_wait_ms)) {
         .message => |m| if (m.message == .response) {
             answers += 1;
         },
@@ -1464,7 +1467,7 @@ const Kept = struct {
             .revents = 0,
         }};
         var waited_ms: u32 = 0;
-        while (waited_ms < test_wait_seconds * std.time.ms_per_s) : (waited_ms += drop_poll_step_ms) {
+        while (waited_ms < test_wait_ms) : (waited_ms += drop_poll_step_ms) {
             if (try std.posix.poll(&fds, drop_poll_step_ms) > 0) return;
         }
         return error.TestConnectionNotDropped;
