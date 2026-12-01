@@ -3069,8 +3069,10 @@ fn promptYesNoConsentRetry(deps: RunDeps) !bool {
 }
 
 fn promptYesNoConsentRetryFromFd(deps: RunDeps, fd: std.posix.fd_t) !bool {
+    // A closed stderr pipe ends the command as an output reader gone (exit 141). Only this prompt
+    // needs BrokenPipe here, so isTerminalOrOutputGone stays as its other callers expect.
     writeStderr(deps, "Retry sign-in and ask for permission again? [y/N] ") catch |err| {
-        if (isTerminalOrOutputGone(err)) return err;
+        if (isTerminalOrOutputGone(err) or err == error.BrokenPipe) return err;
         return false;
     };
     var buf: [64]u8 = undefined;
@@ -9444,12 +9446,36 @@ test "FXC-2271: promptYesNoConsentRetry propagates OutputReaderGone on write and
         try write_file.writeStreamingAll(io_mod.getIo(), "yes\n");
         _ = std.c.close(yes_pipe[1]);
         try std.testing.expectEqual(true, try promptYesNoConsentRetryFromFd(cap.deps(), yes_pipe[0]));
-
-        if (comptime builtin.target.os.tag == .linux) {
-            const pty = try openTestPtyPair();
-            defer _ = std.c.close(pty.slave);
-            _ = std.c.close(pty.master);
-            try std.testing.expectError(error.TerminalHungUp, promptYesNoConsentRetryFromFd(cap.deps(), pty.slave));
-        }
     }
+}
+
+fn writeBrokenPipe(_: ?*anyopaque, _: []const u8) !void {
+    return error.BrokenPipe;
+}
+
+test "FXC-2465: promptYesNoConsentRetry propagates BrokenPipe and OutputReaderGone from the stderr write" {
+    const alloc = std.testing.allocator;
+    var cap = CaptureOutput.init(alloc);
+    defer cap.deinit();
+
+    var broken_deps = cap.deps();
+    broken_deps.write_stderr = writeBrokenPipe;
+    try std.testing.expectError(error.BrokenPipe, promptYesNoConsentRetry(broken_deps));
+
+    var gone_deps = cap.deps();
+    gone_deps.write_stderr = writeOutputReaderGone;
+    try std.testing.expectError(error.OutputReaderGone, promptYesNoConsentRetry(gone_deps));
+}
+
+test "FXC-2465: promptYesNoConsentRetryFromFd returns TerminalHungUp on a closed pty on every platform" {
+    const shell_runtime = @import("../../ui/shell_runtime.zig");
+    if (comptime builtin.target.os.tag == .windows or !builtin.link_libc) return error.SkipZigTest;
+    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
+
+    var cap = CaptureOutput.init(std.testing.allocator);
+    defer cap.deinit();
+    const pty = try shell_runtime.TestPty.open();
+    defer _ = std.c.close(pty.slave);
+    _ = std.c.close(pty.master);
+    try std.testing.expectError(error.TerminalHungUp, promptYesNoConsentRetryFromFd(cap.deps(), pty.slave));
 }
