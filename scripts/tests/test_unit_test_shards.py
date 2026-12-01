@@ -9,6 +9,7 @@ import time
 import unittest
 
 from scripts import unit_test_shards as shards
+from scripts.tests.workflow_text import workflow_files
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 
@@ -354,7 +355,7 @@ class UnitTestShardTests(unittest.TestCase):
         ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         count = int(re.search(r"UNIT_SHARD_COUNT: (\d+)", without_yaml_comments(ci)).group(1))
         saved = {f"ci-unit-ReleaseSafe-{i}" for i in range(count)}
-        for workflow in sorted((REPO_ROOT / ".github" / "workflows").glob("*.yml")):
+        for workflow in workflow_files(REPO_ROOT / ".github" / "workflows"):
             for key in unit_cache_keys(workflow.read_text(encoding="utf-8")):
                 with self.subTest(workflow=workflow.name, key=key):
                     self.assertIn(key, saved)
