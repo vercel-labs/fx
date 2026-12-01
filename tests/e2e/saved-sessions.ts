@@ -50,7 +50,7 @@ export type LogLine = { seq: number; kind: string; role?: string; type?: string;
 /// Parse every complete newline-terminated JSONL line so live pollers ignore
 /// a trailing partial write while fx is still appending.
 export function parseCompleteJsonlLines<T = LogLine>(text: string): T[] {
-  return text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  return text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter((line) => line.trim().length > 0).map((line) => JSON.parse(line));
 }
 
 /// Every complete line of a session's log. A line fx is still appending is
