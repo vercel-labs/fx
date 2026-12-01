@@ -332,12 +332,18 @@ fn firstCodeLine(content: []const u8, shell: bool) []const u8 {
 fn addCode(alloc: std.mem.Allocator, targets: *std.ArrayList(Target), names: *Names, language: []const u8, content: []const u8) !void {
     const shell = isShellLanguage(language);
     const first_line = firstCodeLine(content, shell);
-    const prompt = language.len == 0 and promptCommand(first_line) != null;
-    if (!shell and !prompt) {
+    // A block is a prompted transcript only when its first command shows the
+    // prompt, so a later `$ ` line, such as one inside a heredoc, is just text.
+    const prompted = promptCommand(first_line) != null;
+    if (!shell and !(prompted and language.len == 0)) {
         try add(alloc, targets, names, "code", if (first_line.len == 0) language else first_line, content);
         return;
     }
-    const commands = try shellCommands(alloc, content);
+    if (!prompted) {
+        try add(alloc, targets, names, "cmd", if (first_line.len == 0) language else first_line, content);
+        return;
+    }
+    const commands = try promptedCommands(alloc, content);
     defer alloc.free(commands);
     const label = firstCodeLine(commands, true);
     try add(alloc, targets, names, "cmd", if (label.len == 0) language else label, commands);
@@ -349,32 +355,32 @@ fn promptCommand(line: []const u8) ?[]const u8 {
     return if (std.mem.startsWith(u8, trimmed, "$ ")) trimmed[2..] else null;
 }
 
-/// What a person pastes into a shell. In a block that shows `$ ` prompts, the
-/// lines without one are the commands' output, so only the prompted commands
-/// stay, without the prompt, with the lines that a trailing backslash joins to
-/// them. A block without prompts stays as it is. The caller owns the result.
-fn shellCommands(alloc: std.mem.Allocator, content: []const u8) ![]u8 {
+/// What a person pastes into a shell from a prompted transcript: each
+/// prompted command without its prompt, and each line a continued command
+/// goes on to, as written. The other lines are the commands' output. The
+/// caller owns the result.
+fn promptedCommands(alloc: std.mem.Allocator, content: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     var pos: usize = 0;
-    var prompted = false;
     var continued = false;
     while (pos < content.len) {
         const start = pos;
         const line = nextLine(content, &pos);
-        const kept = if (promptCommand(line)) |command| blk: {
-            prompted = true;
-            break :blk command;
-        } else if (continued) line else continue;
+        const kept = if (continued) line else (promptCommand(line) orelse continue);
         try out.appendSlice(alloc, kept);
         try out.appendSlice(alloc, content[start + line.len .. pos]);
-        continued = std.mem.endsWith(u8, kept, "\\");
-    }
-    if (!prompted) {
-        out.deinit(alloc);
-        return alloc.dupe(u8, content);
+        continued = continuesOnNextLine(kept);
     }
     return out.toOwnedSlice(alloc);
+}
+
+/// A shell line goes on to the next line when it ends in an unescaped
+/// backslash: an odd run of them, since each pair is one escaped backslash.
+fn continuesOnNextLine(line: []const u8) bool {
+    var backslashes: usize = 0;
+    while (backslashes < line.len and line[line.len - 1 - backslashes] == '\\') backslashes += 1;
+    return backslashes % 2 == 1;
 }
 
 // Only ASCII letters and digits enter labels; source control bytes cannot reach the terminal.
@@ -1019,6 +1025,47 @@ test "command targets copy only the prompted commands" {
         try std.testing.expectEqualStrings(want.name, got.name);
         try std.testing.expectEqualStrings(want.text, got.text);
     }
+}
+
+test "a shell block whose first command has no prompt copies as it is" {
+    const reply = "```bash\ncat <<'EOF' > docs.md\n$ rm -rf build\nEOF\n```\n";
+    const targets = try collect(std.testing.allocator, &.{reply});
+    defer free(std.testing.allocator, targets);
+    try std.testing.expectEqual(@as(usize, 2), targets.len);
+    try std.testing.expectEqualStrings("cmd_cat_eof_docs_md", targets[1].name);
+    try std.testing.expectEqualStrings("cat <<'EOF' > docs.md\n$ rm -rf build\nEOF\n", targets[1].text);
+}
+
+test "an even run of trailing backslashes ends the command" {
+    const reply = "```bash\n$ echo foo\\\\\nfoo\\\n$ echo done\ndone\n```\n";
+    const targets = try collect(std.testing.allocator, &.{reply});
+    defer free(std.testing.allocator, targets);
+    try std.testing.expectEqual(@as(usize, 2), targets.len);
+    try std.testing.expectEqualStrings("cmd_echo_foo", targets[1].name);
+    try std.testing.expectEqualStrings("echo foo\\\\\necho done\n", targets[1].text);
+}
+
+test "a continued line stays as written even when it starts with a prompt" {
+    const reply = "```bash\r\n$ printf '%s\\n' \\\r\n  $ HOME \\\r\n\\\r\n  last\r\nprinted\r\n$ echo done\r\n```\r\n";
+    const targets = try collect(std.testing.allocator, &.{reply});
+    defer free(std.testing.allocator, targets);
+    try std.testing.expectEqual(@as(usize, 2), targets.len);
+    try std.testing.expectEqualStrings("cmd_printf_s_n", targets[1].name);
+    try std.testing.expectEqualStrings("printf '%s\\n' \\\r\n  $ HOME \\\r\n\\\r\n  last\r\necho done\r\n", targets[1].text);
+}
+
+test "allocation failures in command targets release everything" {
+    const Case = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const targets = try collect(alloc, &.{"```sh\necho plain\n```\n" ++
+                "```bash\n# setup\n$ npm test \\\n  --watch\nok\n```\n" ++
+                "```\n$ make\nbuilt\n```\n" ++
+                "```python\n$ echo hi\n```\n\n" ++
+                "    indented\n\n\n"});
+            defer free(alloc, targets);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(@import("../shared/testing_allocator.zig").no_resize, Case.run, .{});
 }
 
 test "three replies extract owned targets in appearance order" {
