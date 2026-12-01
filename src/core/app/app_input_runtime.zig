@@ -14597,7 +14597,9 @@ test "app_input_runtime clipboard text traces an allocation failure while copyin
 
     const trace = try readTraceFileForTest(alloc, trace_path);
     defer alloc.free(trace);
-    try std.testing.expect(std.mem.find(u8, trace, "composer paste dropped bytes=5 reason=alloc_failed") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "composer paste dropped bytes=5 reason=finalize_failed error=OutOfMemory"));
+    // One dropped paste writes one drop trace.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "paste dropped"));
 }
 
 test "app_input_runtime decision paste start clears pending ctrl-c and esc gestures" {

@@ -275,8 +275,9 @@ pub fn PasteEditRuntime(comptime App: type) type {
             }
 
             openPasteCapture(app, capture);
+            // A failed copy is traced once, by the reset, with every byte
+            // of `text`.
             app.input_runtime.paste.ingestDecodedSlice(app.alloc, text) catch |err| {
-                debug_trace.logf("input", "{s} paste dropped bytes={d} reason=alloc_failed", .{ @tagName(capture.owner), text.len });
                 if (capture.owner == .auth_code or capture.owner == .auth_picker) {
                     app.input_runtime.paste.resetSecretWithTrace(.{ .finalize_failed = .{
                         .owner = capture.owner,

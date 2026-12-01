@@ -169,8 +169,13 @@ pub const State = struct {
         std.debug.assert(self.boundary == .capturing);
         if (self.owner == .none) return;
         self.seen_bytes +|= bytes.len;
-        for (bytes) |byte| {
-            try self.captureByte(alloc, byte);
+        for (bytes, 0..) |byte, index| {
+            self.captureByte(alloc, byte) catch |err| {
+                // The bytes after the one that failed came with the paste
+                // too, so a drop trace counts them.
+                self.carried_bytes +|= bytes.len - index - 1;
+                return err;
+            };
         }
     }
 
@@ -884,6 +889,16 @@ test "a sign-in paste that kept no bytes still traces every byte it brought when
     defer alloc.free(trace);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "sign-in paste dropped bytes=3 reason=shutdown"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "sign-in paste dropped bytes=2 reason=new_paste_stale_state"));
+}
+
+test "a decoded paste whose copy fails still counts every byte it brought" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var state: State = .{};
+    defer state.deinit(failing.allocator());
+    state.begin(.composer, std.math.maxInt(usize));
+    try std.testing.expectError(error.OutOfMemory, state.ingestDecodedSlice(failing.allocator(), "hello"));
+    try std.testing.expectEqual(@as(usize, 5), state.carried_bytes);
+    state.resetWithTrace(.shutdown);
 }
 
 test "deinit traces an active capture once" {
