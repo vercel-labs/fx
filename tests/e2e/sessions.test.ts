@@ -5126,6 +5126,60 @@ test("fx ask: [Image #1] in main's message to its subagent on a turn its report 
   }
 }, TIMEOUT * 2);
 
+test("fx ask: a turn a subagent's report started can look at the session's image with vision, and sends no image to a model that can't see", async () => {
+  const fixture = createFixture("fx-v2-subagent-vision-later-");
+  const MAIN_MODEL = "zai/glm-5.2-fast";
+  const SEEING_MODEL = "google/gemini-2.5-flash";
+  let looked = false;
+  let seen = "";
+  const gateway = startDynamicFakeGateway((body) => {
+    // The model that can see answers the vision tool's request, which lists
+    // the images it is given (`vision_executor.zig` writeUserPrompt).
+    if (body.includes("image_id=1 media_type=")) {
+      return fakeGatewayFinalText(JSON.stringify({ images: [{ image_id: 1, status: "ok", summary: "QV a square mark", visible_text: ["QV_MARK"], details: [] }] }));
+    }
+    // The first turn has main look at the image its model can't see.
+    if (body.includes('"toolChoice":{"type":"required"}')) return fakeGatewayToolCall("first_look", "vision", { image_ids: [1], focus: "first" });
+    if (isChildRequest(body)) return fakeGatewayFinalText("QV_CHILD_REPORT");
+    // The child's report starts main's next turn, which looks at the image.
+    if (isReportTurn(body)) {
+      if (turnHasToolResult(body)) {
+        seen = body;
+        return fakeGatewayFinalText("QV_PARENT_DONE");
+      }
+      if (looked) return fakeGatewayFinalText("QV_PARENT_DONE");
+      looked = true;
+      return fakeGatewayToolCall("later_look", "vision", { image_ids: [1], focus: "describe" });
+    }
+    if (!body.includes('"delegate"')) {
+      return fakeGatewayToolCall("delegate", "subagent", { request: { action: "message", agent: "polish", message: "QV_TASK" } });
+    }
+    return fakeGatewayFinalText("QV_PARENT_OK");
+  }, {
+    models: [
+      { id: MAIN_MODEL, type: "language", tags: ["tool-use"] },
+      { id: SEEING_MODEL, type: "language", tags: ["vision", "file-input", "tool-use"] },
+    ],
+    classifierDecision: "clear",
+  });
+  try {
+    const image = join(fixture.workspace, "dot.png");
+    writeFileSync(image, Buffer.from(PNG_1X1, "base64"));
+    const result = await ask(fixture, gateway, ["--image", image, "Delegate, then look at [Image #1] later."], { FX_MODEL: MAIN_MODEL });
+    expect(result.code).toBe(0);
+    expect(looked).toBe(true);
+    // The vision call on the report's turn read the session's image.
+    expect(seen).toContain("QV_MARK");
+    // No request to main's model, which can't see, carries the image.
+    const mainRequests = gateway.requests.filter((request: any) => request.headers.get("ai-language-model-id") === MAIN_MODEL);
+    expect(mainRequests.length).toBeGreaterThan(0);
+    for (const request of mainRequests) expect(request.body.includes('"type":"file"'), "a request to main carries the image").toBe(false);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
+
 test("ACP runs a subagent on v2, and load replays the delegation", async () => {
   const fixture = createFixture("fx-v2-acp-subagent-");
   const gateway = startDynamicFakeGateway((body) => {

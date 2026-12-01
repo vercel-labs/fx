@@ -15247,9 +15247,16 @@ describe("acp: model-independent", () => {
       const imageData = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9WlXYX0AAAAASUVORK5CYII=";
       const childBodies: string[] = [];
       let sentImage = false;
+      let lookedAt = "";
+      let childLooked!: () => void;
+      const looked = new Promise<void>((resolve) => (childLooked = resolve));
       const route = (body: string) => {
         if (!body.includes('"name":"subagent"')) {
           childBodies.push(body);
+          if (body.includes("ACP_LOOK")) {
+            lookedAt = body;
+            childLooked();
+          }
           return finalText(childBodies.length === 1 ? "ACP_CHILD_REPORT" : "ACP_CHILD_SAW");
         }
         // A turn's step after its own subagent call ends that turn.
@@ -15276,12 +15283,12 @@ describe("acp: model-independent", () => {
           { type: "image", data: imageData, mimeType: "image/png" },
         ], TIMEOUT);
         expect(result.promptResult.result.stopReason).toBe("end_turn");
-        const lookedAt = () => childBodies.find((body) => body.includes("ACP_LOOK"));
-        for (const deadline = Date.now() + 30_000; !lookedAt() && Date.now() < deadline;) await Bun.sleep(50);
+        // The report starts main's next turn after this prompt ends; the test's
+        // timeout bounds the wait.
+        await looked;
         const blob = join(sessionDir(root.home, sessionId), "blobs", createHash("sha256").update(Buffer.from(imageData, "base64")).digest("hex"));
-        expect(lookedAt()).toBeDefined();
-        expect(lookedAt()!.includes("ACP_LOOK at [Image #1 (image/png) is saved at "), "the subagent's message names the saved image").toBe(true);
-        expect(lookedAt()!.includes(blob), "the note names the session's blob").toBe(true);
+        expect(lookedAt.includes("ACP_LOOK at [Image #1 (image/png) is saved at "), "the subagent's message names the saved image").toBe(true);
+        expect(lookedAt.includes(blob), "the note names the session's blob").toBe(true);
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
