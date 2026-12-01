@@ -1182,6 +1182,49 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
+const COMPACT_STOPPED = "Compaction stopped: hook pre-f changed since you trusted it. Run fx hook trust pre-f to trust it again.";
+
+test.skipIf(!tmuxAvailable())(
+  "/compact with a PreCompact hook that changed since trust says fx stopped the compaction",
+  async () => {
+    const fixture = makeFixture();
+    const sessionId = await seedCompactSession(fixture);
+
+    // The hook is trusted, then its script changes. The changed hook does not run, so the marker never appears.
+    const script = join(fixture.workspace, "pre-f.sh");
+    const marker = join(fixture.workspace, "pre-f-ran.log");
+    writeFileSync(script, `echo ran >> '${marker}'\n`);
+    writeProjectHooks(fixture, {
+      hooks: {
+        PreCompact: [{ hooks: [{ type: "command", id: "pre-f", command: "sh ./pre-f.sh" }] }],
+      },
+    });
+    await trust(fixture, "pre-f");
+    writeFileSync(script, `echo ran >> '${marker}'\n# changed after trust\n`);
+
+    let summaryRequests = 0;
+    const gateway = startDynamicFakeGateway((raw) => {
+      const request = JSON.parse(raw);
+      const summary = request.toolChoice?.type === "none" && request.tools?.length === 0;
+      if (summary) summaryRequests++;
+      return fakeGatewayFinalText(summary ? COMPACT_SUMMARY : "UNEXPECTED_TURN");
+    }, { models: () => catalog });
+    const { session } = await launchGateway(fixture, gateway, {}, sessionId);
+    await session.waitForStableComposer(20_000);
+    await session.sendText("/compact");
+    await session.waitForPane((pane) => pane.includes(COMPACT_STOPPED), TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+
+    const pane = await session.capturePane();
+    expect(pane).toContain(COMPACT_STOPPED);
+    expect(pane).not.toContain("A hook blocked this compaction");
+    expect(await session.captureFullScrollbackEscapes()).not.toContain("Context compacted (");
+    expect(existsSync(marker)).toBe(false);
+    expect(summaryRequests).toBe(0);
+  },
+  TEST_TIMEOUT,
+);
+
 // Seeds a saved session with COMPACT_SEED_TURNS older turns, written by separate fx runs. Each turn reads a file first,
 // as the compaction activity test's seed does, and has no usage: the resumed fx scales its size estimates by the last
 // usage the session saved, and a small usage would hide the seed's size from /compact.
