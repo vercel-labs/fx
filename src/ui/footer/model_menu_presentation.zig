@@ -494,7 +494,7 @@ fn composeTitleRow(
     if (columns) |c| try c.appendCells(alloc, &cells, item);
 
     const id_budget = if (columns) |c| c.start - indent_width - fact_gap else @as(usize, width) -| indent_width;
-    try row_text.appendSingleLineMiddleEllipsized(alloc, &row, label, id_budget);
+    try row_text.appendTerminalSafeSingleLineMiddleEllipsized(alloc, &row, label, id_budget);
 
     if (cells.items.len > 0) {
         try row_text.appendSpacesToColumn(alloc, &row, columns.?.start);
@@ -811,6 +811,25 @@ test "model menu places catalog note after an item gap and preserves the heading
     var status = try composeModelMenuRow(alloc, projection, 5, 120, rows);
     defer status.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, status.items, "Note: Gateway catalog is authenticated with an API key") != null);
+}
+
+test "model menu draws a catalog's escape bytes as text" {
+    const alloc = std.testing.allocator;
+    const items = [_]model_cache_runtime.ModelMenuItem{
+        .{ .id = @constCast("acme/\x1b[31mred\x1b]0;owned\x07"), .provider = "acme", .capabilities = .{} },
+    };
+    const projection: ModelMenuProjection = .{ .active = true, .load_state = .ready, .items = &items };
+    const rows = menuRowCount(projection, 80, 10);
+    for (0..rows) |index| {
+        var row = try composeModelMenuRow(alloc, projection, @intCast(index), 80, rows);
+        defer row.deinit(alloc);
+        try std.testing.expect(std.mem.find(u8, row.items, "\x1b[31m") == null);
+        try std.testing.expect(std.mem.find(u8, row.items, "\x1b]0;") == null);
+        try std.testing.expect(std.mem.find(u8, row.items, "\x07") == null);
+    }
+    var item_row = try composeModelMenuRow(alloc, projection, 2, 80, rows);
+    defer item_row.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, item_row.items, "acme/\\x1b[31mred") != null);
 }
 
 test "model menu holds its height while a query or a provider tab narrows it" {

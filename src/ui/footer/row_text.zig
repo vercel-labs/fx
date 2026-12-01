@@ -134,6 +134,14 @@ pub fn appendTerminalSafeSingleLine(alloc: Allocator, row: *std.ArrayList(u8), t
     try appendSingleLineEllipsized(alloc, row, encoded.bytes, width);
 }
 
+/// `appendTerminalSafeSingleLine` that cuts the middle, for ids whose start
+/// and end both matter.
+pub fn appendTerminalSafeSingleLineMiddleEllipsized(alloc: Allocator, row: *std.ArrayList(u8), text: []const u8, width: usize) !void {
+    var encoded = try text_utils.encodeTerminalSafeInline(alloc, text, safe_single_line_bytes);
+    defer encoded.deinit(alloc);
+    try appendSingleLineMiddleEllipsized(alloc, row, encoded.bytes, width);
+}
+
 const safe_single_line_bytes = 4096;
 /// Text longer than this is wider than any row, so only its start is measured.
 const max_measured_bytes = 1024;
