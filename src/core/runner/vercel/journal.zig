@@ -147,7 +147,7 @@ pub fn append(alloc: Allocator, dir: *io_mod.VerifiedDir, record: Record) !void 
     const io = io_mod.getIo();
     const line = try encodeLine(alloc, record);
     const existed = try exists(dir.dir, file_name);
-    var file = try io_mod.openAppendNoFollow(dir.dir, file_name, 0o600);
+    var file = try io_mod.openAppendNoFollow(dir.dir, file_name);
     defer file.close(io);
     try file.writeStreamingAll(io, line);
     try file.sync(io);
