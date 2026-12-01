@@ -273,10 +273,11 @@ test "an endpoint, an OAuth resource and a client metadata URL refuse a brackete
     // `std.Uri.parse` takes each of these but the last two: it finds the last `]` and the last `:`, and reads `http://[::1]evil.test:8080/mcp`
     // as host `[::1]` and port 8080. It refuses the last two itself, an empty port and one past 65535.
     const refused = [_][]const u8{
-        "https://[]/mcp",                 "https://[]:443/mcp", "https://[::1]:foo]/mcp",
-        "https://[::1]::1]/mcp",          "https://[::1]]/mcp", "https://[::1]:80]/mcp",
-        "http://[::1]evil.test:8080/mcp", "https://[]:80/mcp",  "https://[::1]]:80/mcp",
-        "https://[::1]evil.test/mcp",     "https://[::1]:/mcp", "https://[::1]:65536/mcp",
+        "https://[]/mcp",                 "https://[]:443/mcp",    "https://[::1]:foo]/mcp",
+        "https://[::1]::1]/mcp",          "https://[::1]]/mcp",    "https://[::1]:80]/mcp",
+        "http://[::1]evil.test:8080/mcp", "https://[]:80/mcp",     "https://[::1]]:80/mcp",
+        "https://[::1]evil.test/mcp",     "https://[::1]:/mcp",    "https://[::1]:65536/mcp",
+        "https://[::1]:+80/mcp",          "https://[::1]:8_0/mcp",
     };
     for (refused) |url| {
         std.testing.expectError(error.InvalidEndpoint, validateEndpoint(url)) catch |err| {
@@ -288,8 +289,8 @@ test "an endpoint, an OAuth resource and a client metadata URL refuse a brackete
     for ([_][]const u8{ "https://[]/client.json", "https://[::1]:foo]/client.json", "https://[::1]evil.test/client.json", "https://[::1]::1]/client.json" }) |url| {
         try std.testing.expectError(error.InvalidClientMetadataUrl, validateClientMetadataUrl(url));
     }
-    // A bracketed host with a port that `std.Uri` and `parseInt` read stays as it was.
-    for ([_][]const u8{ "https://[::1]/mcp", "https://[fe80::1]:443/mcp", "http://[::1]:8080/mcp", "http://[::1]/mcp", "https://[::1]:+80/mcp" }) |url| {
+    // A bracketed host with a port of digits that fit stays as it was; a sign or a separator is no port.
+    for ([_][]const u8{ "https://[::1]/mcp", "https://[fe80::1]:443/mcp", "http://[::1]:8080/mcp", "http://[::1]/mcp" }) |url| {
         try validateEndpoint(url);
         try validateOAuthResource(url);
     }

@@ -843,6 +843,12 @@ pub const State = struct {
         return self.host_menu.active;
     }
 
+    /// Whether the open menu shows its server list, where Esc closes it,
+    /// and not a server's screen, where Esc goes back to the list.
+    pub fn hostMenuOnList(self: *const State) bool {
+        return self.host_menu.screen == .list;
+    }
+
     pub fn openHostMenu(self: *State) void {
         self.closeHostMenu();
         mcp_menu.open(&self.host_menu);

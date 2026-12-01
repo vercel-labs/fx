@@ -464,7 +464,7 @@ fn send_review(raw: *anyopaque, alloc: Allocator, model: []const u8, payload: []
     // the connection for the trace itself, as `select` does.
     var review_stream = bundle(state.definition).agent_stream.?;
     review_stream.trace_name = state.definition.id;
-    var result = gateway_step.streamModelCompletion(review_stream, alloc, .{
+    const sent = gateway_step.streamModelCompletion(review_stream, alloc, .{
         .credential = .{ .direct = .{ .secret_bytes = state.input.credential, .source = state.input.credential_source } },
         .model = model,
         .retry_count = 1,
@@ -480,13 +480,23 @@ fn send_review(raw: *anyopaque, alloc: Allocator, model: []const u8, payload: []
         .attempt_evidence = &evidence,
         .events = .{ .context = &event_context, .emit_fn = ignore_event },
         .cancel_flag = cancel,
-    }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Cancelled => return .cancelled,
-        error.RequiredToolMissing => return .{ .completion = .{ .completion = .{} } },
-        else => return .{ .failed = classifier.TransportFailure.ofError(err, gateway_client.networkFailureCause(err)) },
+    });
+    return reviewSendOutcome(alloc, sent, cancel.load(.seq_cst));
+}
+
+/// How a review send ends, from what its stream returned and whether the
+/// review was cancelled by then. It takes ownership of `sent`.
+fn reviewSendOutcome(alloc: Allocator, sent: anyerror!streams.Result, cancelled: bool) !classifier.TransportOutcome {
+    var result = sent catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (err == error.RequiredToolMissing and !cancelled) return .{ .completion = .{ .completion = .{} } };
+        return classifier.TransportOutcome.ofSendError(err, cancelled, gateway_client.networkFailureCause(err));
     };
     errdefer result.deinit(alloc);
+    if (cancelled) {
+        result.deinit(alloc);
+        return .cancelled;
+    }
     if (result == .failed) {
         const failure = classifier.TransportFailure.ofProvider(result.failed);
         result.deinit(alloc);
@@ -498,9 +508,50 @@ fn send_review(raw: *anyopaque, alloc: Allocator, model: []const u8, payload: []
         result.deinit(alloc);
         return .{ .failed = .{ .kind = .rejected, .error_name = "output_limit" } };
     }
+    if (classifier.TransportFailure.ofFinishReason(result.completed.completion.finish_reason)) |failure| {
+        result.deinit(alloc);
+        return .{ .failed = failure };
+    }
     const owned = try alloc.create(streams.Result);
     owned.* = result;
     return .{ .completion = .{ .completion = owned.completed.completion, .context = owned, .deinit_fn = free_result } };
+}
+
+test "a custom connection's review send ends like the other reviewers' sends" {
+    const Tag = std.meta.Tag(classifier.TransportOutcome);
+    const finished = struct {
+        fn with(reason: ?types.ProviderFinishReason) streams.Result {
+            return .{ .completed = .{ .completion = .{ .finish_reason = reason } } };
+        }
+    }.with;
+    const cases = [_]struct {
+        sent: anyerror!streams.Result,
+        cancelled: bool = false,
+        outcome: Tag,
+        kind: ?classifier.TransportFailure.Kind = null,
+    }{
+        .{ .sent = error.Cancelled, .outcome = .cancelled },
+        // The proxy tunnel spells a cancel `Canceled` (`typesafe_permission_reviewer.zig`).
+        .{ .sent = error.Canceled, .outcome = .cancelled },
+        // An Esc that lands while the send fails is a cancel, never a failure the person is asked about.
+        .{ .sent = error.ProxyAuthenticationRequired, .cancelled = true, .outcome = .cancelled },
+        .{ .sent = finished(.tool_calls), .cancelled = true, .outcome = .cancelled },
+        // A filter refuses the same review again (`tests/tla/auto_classifier/ReviewWait.tla` NoRetryAfterPermanent).
+        .{ .sent = finished(.content_filter), .outcome = .failed, .kind = .content_filter },
+        .{ .sent = finished(.provider_error), .outcome = .failed, .kind = .server },
+        .{ .sent = finished(.length), .outcome = .failed, .kind = .rejected },
+        .{ .sent = error.ProxyAuthenticationRequired, .outcome = .failed, .kind = .rejected },
+        .{ .sent = error.ConnectionRefused, .outcome = .failed, .kind = .offline },
+        .{ .sent = .{ .failed = .{ .kind = .rate_limited } }, .outcome = .failed, .kind = .rate_limited },
+        .{ .sent = finished(.tool_calls), .outcome = .completion },
+        .{ .sent = finished(null), .outcome = .completion },
+    };
+    for (cases) |case| {
+        var outcome = try reviewSendOutcome(std.testing.allocator, case.sent, case.cancelled);
+        defer if (outcome == .completion) outcome.completion.deinit(std.testing.allocator);
+        try std.testing.expectEqual(case.outcome, std.meta.activeTag(outcome));
+        if (case.kind) |kind| try std.testing.expectEqual(kind, outcome.failed.kind);
+    }
 }
 
 test "eb03: ChatMessage.input_id leaves configured protocol request bodies byte-identical" {

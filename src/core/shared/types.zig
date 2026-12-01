@@ -1,6 +1,7 @@
 const std = @import("std");
 const testing_allocator = @import("testing_allocator.zig");
 const text_utils = @import("text_utils.zig");
+const durable_model = @import("durable_model.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const recovery = @import("../recovery/recovery.zig");
 const quiet_notice = @import("../execution/quiet_notice.zig");
@@ -1708,8 +1709,9 @@ pub const RequestEstimate = struct {
 /// notes do: the calls made for step `after_tool_step_count`, which a
 /// replay places with that step: failed attempts before its text, the call
 /// that wrote it after (`tests/tla/full_detail/FullDetailOrder.tla`
-/// ReplayMatchesSaved). Strings come from the provider and are checked
-/// before they are saved or shown (`validModelCallText`).
+/// ReplayMatchesSaved). Provider strings are checked before they are saved
+/// or shown (`validModelCallText`); the requested model is checked with
+/// `validModelCallModel`.
 pub const ModelCallRecord = struct {
     /// When the call settled, in Unix milliseconds.
     at_ms: i64,
@@ -1717,6 +1719,8 @@ pub const ModelCallRecord = struct {
     purpose: ModelCallPurpose = .turn,
     outcome: ModelCallOutcome = .completed,
     provider: []const u8,
+    /// The model the request asked for: a model ID of up to
+    /// `durable_model.max_bytes` (`validModelCallModel`).
     model: []const u8,
     served_by: ?[]const u8 = null,
     /// The model that answered in place of the requested one, when a custom
@@ -1735,12 +1739,13 @@ pub const ModelCallRecord = struct {
     /// is saved, and the session log never rewrites a record, so a saved one
     /// leaves it null (`full_transcript_metadata.savedNextTry`).
     next_try: ?u32 = null,
-    /// For a completed call that came after failed tries of its request: the
-    /// try that worked.
+    /// For a call that answered on a later try than its request's first: the
+    /// try that worked, counted as the status line counts it.
     recovered_on_try: ?u32 = null,
-    /// The try this call was when fx sent its request again on its own after
-    /// a failure. Null for a first send, a send the user asked for, and a
-    /// resume. A replay reads from it that the failed call before it was
+    /// On the first record of a send fx made on its own after a failure: the
+    /// try that send was. Null for a first send, a send the user asked for, a
+    /// resume, and a resend fx makes inside that try, such as after a
+    /// compaction. A replay reads from it that the failed call before it was
     /// retried (`full_transcript_metadata.savedNextTry`).
     resent_as_try: ?u32 = null,
     input_tokens: ?u64 = null,
@@ -1758,11 +1763,22 @@ pub const ModelCallRecord = struct {
 
 pub const model_call_text_max_bytes = 256;
 
-/// Whether `text` may be saved and shown in a call record: short, valid
-/// UTF-8, and free of control characters, so provider text cannot move the
-/// cursor or forge a line.
+/// Whether `text` may be saved and shown as a call record's provider text:
+/// at most `model_call_text_max_bytes`, valid UTF-8, and free of control
+/// characters, so provider text cannot move the cursor or forge a line.
 pub fn validModelCallText(text: []const u8) bool {
-    if (text.len == 0 or text.len > model_call_text_max_bytes) return false;
+    return validCallRecordText(text, model_call_text_max_bytes);
+}
+
+/// Whether `text` may be saved as a call record's requested model: a model ID
+/// up to `durable_model.max_bytes`, under the same rule as provider text. Edge
+/// spaces stay readable, because sessions saved before this rule hold them.
+pub fn validModelCallModel(text: []const u8) bool {
+    return validCallRecordText(text, durable_model.max_bytes);
+}
+
+fn validCallRecordText(text: []const u8, max_bytes: usize) bool {
+    if (text.len == 0 or text.len > max_bytes) return false;
     if (!std.unicode.utf8ValidateSlice(text)) return false;
     for (text) |byte| if (byte < 0x20 or byte == 0x7f) return false;
     return true;

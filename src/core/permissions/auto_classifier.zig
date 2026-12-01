@@ -11,6 +11,7 @@ const json_decode = @import("../shared/json_decode.zig");
 const permissions = @import("permissions.zig");
 const review_record = @import("review_record.zig");
 const review_retry = @import("review_retry.zig");
+const stream_provider = @import("../agent/stream_provider.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
@@ -508,7 +509,26 @@ pub const TransportOutcome = union(enum) {
     /// (`review_retry.Retry`).
     failed: TransportFailure,
     cancelled,
+
+    /// How a send that ended on `err` ends, for every reviewer transport.
+    /// fx's own paths spell a cancel `Cancelled` and the proxy tunnel spells
+    /// it `Canceled`; either, or a cancel flag set by then, is a cancel and
+    /// never a failure that the person is asked about
+    /// (`tests/tla/auto_classifier/ReviewWait.tla` Esc). `network` is
+    /// `gateway_client.networkFailureCause(err)`.
+    pub fn ofSendError(err: anyerror, cancelled: bool, network: ?stream_provider.NetworkFailureCause) TransportOutcome {
+        if (cancelled or err == error.Cancelled or err == error.Canceled) return .cancelled;
+        return .{ .failed = TransportFailure.ofError(err, network) };
+    }
 };
+
+test "a send that ends on either spelling of cancel, or after Esc, is a cancel" {
+    try std.testing.expect(TransportOutcome.ofSendError(error.Cancelled, false, null) == .cancelled);
+    try std.testing.expect(TransportOutcome.ofSendError(error.Canceled, false, null) == .cancelled);
+    try std.testing.expect(TransportOutcome.ofSendError(error.ProxyAuthenticationRequired, true, null) == .cancelled);
+    try std.testing.expectEqual(TransportFailure.Kind.rejected, TransportOutcome.ofSendError(error.ProxyAuthenticationRequired, false, null).failed.kind);
+    try std.testing.expectEqual(TransportFailure.Kind.offline, TransportOutcome.ofSendError(error.ConnectionSetupTimedOut, false, .connectivity_lost).failed.kind);
+}
 
 /// The attempt log's result for a failed send.
 fn failedResult(failure: TransportFailure) AttemptLog.Result {

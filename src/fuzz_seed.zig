@@ -33,13 +33,36 @@ fn slice(comptime bytes: []const u8) []const u8 {
 pub fn expectSavedSlices(inputs: []const []const u8) !void {
     for (inputs) |input| {
         if (startsWithLength(input)) continue;
-        std.debug.print("a saved input has no length in front: {s}\n", .{input[0..@min(input.len, 80)]});
+        std.debug.print("a saved input has no length in front: \"{f}\"\n", .{preview(input)});
         return error.TestUnexpectedResult;
     }
 }
 
 fn startsWithLength(input: []const u8) bool {
     return input.len >= 4 and std.mem.readInt(u32, input[0..4], .little) <= input.len - 4;
+}
+
+/// The first 80 bytes of `input`, escaped as in a Zig string, so a saved
+/// input that holds terminal codes prints them as text.
+fn preview(input: []const u8) @TypeOf(std.zig.fmtString("")) {
+    return std.zig.fmtString(input[0..@min(input.len, 80)]);
+}
+
+test "every saved input is checked, not only the first" {
+    const saved = slices(.{ "one", "split every field" });
+    try expectSavedSlices(&saved);
+    try std.testing.expectError(error.TestUnexpectedResult, expectSavedSlices(&.{ saved[0], saved[1], "\x1b[31mred\x1b[0m" }));
+}
+
+test "a saved input is shown escaped and cut to 80 bytes" {
+    const alloc = std.testing.allocator;
+    const shown = try alloc.print("{f}", .{preview("\x1b[31mred\x1b[0m\x00")});
+    defer alloc.free(shown);
+    try std.testing.expectEqualStrings("\\x1b[31mred\\x1b[0m\\x00", shown);
+    const hundred: [100]u8 = @splat('a');
+    const long = try alloc.print("{f}", .{preview(&hundred)});
+    defer alloc.free(long);
+    try std.testing.expectEqual(@as(usize, 80), long.len);
 }
 
 test "a saved input needs a length in front that fits the bytes after it" {

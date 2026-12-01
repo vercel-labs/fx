@@ -458,6 +458,13 @@ pub fn nextAutomaticTry(state: *const State) ?u16 {
     };
 }
 
+/// The try number of the request's latest send, counted across the fx
+/// processes it ran in, as the status line names it: a resumed request
+/// goes on from the try that was cut off.
+pub fn currentTry(state: *const State) u16 {
+    return state.attempt;
+}
+
 fn onSignInClosed(state: *State, now_ms: u64) Plan {
     if (state.phase != .need_user or state.need != .sign_in) return .{};
     return poll(state, now_ms);
@@ -1156,6 +1163,18 @@ test "the next automatic try is the resend on the wire or the one after the wait
     // A failure only the user can fix makes no try on its own.
     _ = fail(&state, .quota, 9_000);
     try testing.expectEqual(@as(?u16, null), nextAutomaticTry(&state));
+}
+
+test "a resumed request's try goes on from the try that was cut off" {
+    var state: State = .{};
+    const first = step(&state, .{ .start = .{} }, 1_000);
+    try testing.expectEqual(@as(u16, 1), currentTry(&state));
+    // fx dies with the first try on the wire; the next launch resumes it.
+    var resumed: State = .{};
+    const plan = step(&resumed, .{ .start = .{ .resume_from = first.save.? } }, 60_000);
+    try testing.expect(plan.send != null);
+    try testing.expectEqual(@as(u16, 2), currentTry(&resumed));
+    try testing.expectEqualStrings("Resuming the interrupted request · attempt 2", plan.status.?.text.slice());
 }
 
 test "a quick refusal goes from the retry status straight to its countdown" {
