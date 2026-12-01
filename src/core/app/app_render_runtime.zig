@@ -619,6 +619,9 @@ pub fn Runtime(comptime App: type) type {
             // flow left pending.
             const effort_command = if (model_query) |query| query.command == .effort else false;
             const pending_model = if (!effort_command and app.input_runtime.picker.hasPendingModelPickerSelection()) app.input_runtime.picker.model_picker_pending_model.items else null;
+            // Read once for the whole frame: the model the footer shows, which is the pending pick's when one is open.
+            const visible_model = pending_model orelse provider_runtime.modelOf(app, agent);
+            const visible_capabilities = model_capabilities.resolveForApp(App, app, visible_model);
             // The level the `/effort ` column highlights, which the status line
             // shows until the column applies or closes.
             var effort_command_preview: ?types.ReasoningEffort = null;
@@ -643,12 +646,10 @@ pub fn Runtime(comptime App: type) type {
                         picker_window_start = input_completion_runtime.CompletionRuntime(App).modelPickerWindowStart(app, count, picker_index);
                     },
                     .effort => {
-                        const target = pending_model orelse provider_runtime.modelOf(app, agent);
-                        const capabilities = model_capabilities.resolveForApp(App, app, target);
-                        const effort_count = model_capabilities.reasoningEffortOptionCount(capabilities);
+                        const effort_count = model_capabilities.reasoningEffortOptionCount(visible_capabilities);
                         effort_command_without_levels = effort_command and effort_count == 0;
                         for (0..effort_count) |i| {
-                            effort_picker_values_buf[i] = model_capabilities.reasoningEffortAtIndex(capabilities, i);
+                            effort_picker_values_buf[i] = model_capabilities.reasoningEffortAtIndex(visible_capabilities, i);
                             effort_picker_labels_buf[i] = effort_picker_values_buf[i].displayLabel();
                         }
                         const count = picker_state.filterCompletionLabels(picker_query.query, effort_picker_labels_buf[0..effort_count], effort_picker_labels_buf[0..]);
@@ -660,8 +661,8 @@ pub fn Runtime(comptime App: type) type {
                         }
                     },
                     .fast => {
-                        const count = input_completion_runtime.CompletionRuntime(App).speedPickerLabels(
-                            app,
+                        const count = input_completion_runtime.CompletionRuntime(App).speedPickerLabelsFrom(
+                            visible_capabilities,
                             picker_query.query,
                             &fast_picker_labels_buf,
                         );
@@ -738,8 +739,6 @@ pub fn Runtime(comptime App: type) type {
             const inline_completion =
                 input_completion_runtime.CompletionRuntime(App).visibleInlineCompletion(app, agent);
 
-            const visible_model = pending_model orelse provider_runtime.modelOf(app, agent);
-            const visible_capabilities = model_capabilities.resolveForApp(App, app, visible_model);
             const active_capabilities_pending = pending_model == null and visible_capabilities.catalog_loading and !visible_capabilities.catalog_listed;
             const model_supports_fast = visible_capabilities.supports_fast_mode;
             const model_supports_effort = visible_capabilities.reasoning_efforts.len > 0 or
@@ -5464,6 +5463,62 @@ test "core.app_render_runtime reads the active model's capabilities once for the
     );
 
     try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
+}
+
+test "core.app_render_runtime reads the visible model's capabilities once for the effort picker" {
+    const alloc = std.testing.allocator;
+    var app = CoordinatorTestApp{
+        .alloc = alloc,
+        .shell = .{},
+    };
+    defer app.deinit();
+    try app.selected_model.appendSlice(alloc, "anthropic/claude-opus-4.8");
+    try app.input_runtime.textReplacementState().replace(alloc, "/model anthropic/claude-opus-4.8 ");
+    try app.input_runtime.picker.beginModelPickerFlow(alloc, "anthropic/claude-opus-4.8", 0, false, false, .effort);
+
+    var upgrade_status_buf: [64]u8 = undefined;
+    var waiting_note_buf: [128]u8 = undefined;
+    const steering: SteeringProjection = .{};
+    _ = Runtime(CoordinatorTestApp).footerContext(
+        &app,
+        (&app).agent(),
+        &upgrade_status_buf,
+        &waiting_note_buf,
+        0,
+        &steering,
+    );
+
+    try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
+}
+
+test "core.app_render_runtime keeps the screen model's fast support in the settings menu during a pick for another model" {
+    const alloc = std.testing.allocator;
+    var app = CoordinatorTestApp{
+        .alloc = alloc,
+        .shell = .{},
+        .gateway_metadata_model = "anthropic/claude-opus-4.8",
+        .gateway_metadata = .{ .supports_fast_mode = true },
+    };
+    defer app.deinit();
+    try app.selected_model.appendSlice(alloc, "anthropic/claude-opus-4.8");
+    try app.input_runtime.textReplacementState().replace(alloc, "/model zai/glm-5.3 ");
+    try app.input_runtime.picker.beginModelPickerFlow(alloc, "zai/glm-5.3", 0, false, false, .effort);
+
+    var upgrade_status_buf: [64]u8 = undefined;
+    var waiting_note_buf: [128]u8 = undefined;
+    const steering: SteeringProjection = .{};
+    const ctx = Runtime(CoordinatorTestApp).footerContext(
+        &app,
+        (&app).agent(),
+        &upgrade_status_buf,
+        &waiting_note_buf,
+        0,
+        &steering,
+    );
+
+    try std.testing.expect(ctx.settings_menu.snapshot.supports_fast_mode);
+    // Two distinct models are read: the picked one for the footer and the screen's for the settings menu.
+    try std.testing.expectEqual(@as(usize, 2), app.capability_reads);
 }
 
 test "core.app_render_runtime keeps Kimi fast indicator stable across catalog hydration" {

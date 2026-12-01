@@ -5351,6 +5351,27 @@ test "each write of a turn's pieces to a session log marks the turn saved" {
             try std.testing.expectEqual(session_log_turns, finalization.turn_saved);
         }
     }
+
+    // A piece the session refuses leaves the turn unsaved: the prompt write
+    // is traced and swallowed, and the tool-call write returns the error.
+    const FailingSink = struct {
+        fn append(_: *anyopaque, _: runtime_deps.TurnProgress) !void {
+            return error.SessionCommitFailed;
+        }
+    };
+    deps.append_turn_piece = FailingSink.append;
+    for ([_]bool{ false, true }) |session_log_turns| {
+        deps.session_log_turns = session_log_turns;
+        var finalization = TurnFinalizationGuard.init(&deps, 1, support.testLifecycleContext(
+            hooks.RuntimeView.empty(),
+            std.testing.allocator,
+            fixture.workspace_root,
+        ));
+        defer finalization.deinit();
+        persistPromptBeforeCapture(&deps, &finalization, fixture.job(), &.{});
+        try std.testing.expectError(error.SessionCommitFailed, appendRunningToolCalls(&deps, &finalization, fixture.job(), &messages, &running));
+        try std.testing.expect(!finalization.turn_saved);
+    }
 }
 
 /// Shows a settled call in Ctrl+O as it happens and keeps it with the turn,
@@ -7877,6 +7898,8 @@ fn processQueuedPromptInner(
         if (job.images.len > 0) {
             const images = try arena.dupe(types.ImageAttachment, job.images);
             try save(deps.ctx, arena, images);
+            // The save opens the turn on disk (openTurnLocked), so it ends as failed like any written turn (`tests/tla/recovery/Resume.tla` `EndFail`).
+            if (deps.session_log_turns) finalization.turn_saved = true;
             job.images = images;
             // The tools' catalog names the same saved files, so a message to
             // a subagent can name the image the note names.
@@ -9180,6 +9203,7 @@ fn processQueuedPromptLoop(
     var local_grants = local_grants_ptr.*;
     var turn_file_mutation_denials: runtime_tool_admission.TurnFileMutationDenials = .{};
     var turn_review_cache: runtime_tool_admission.TurnReviewCache = .{};
+    var review_wait_line: runtime_tool_admission.ReviewWaitLine = .{ .deps = deps };
     var user_hooks = runtime_user_hooks.TurnHooks.init(lifecycle, deps, turn_id, config.cancel_flag);
     // A replacement tool output is cut to the same limit as the tool's own output.
     user_hooks.max_tool_result_bytes = config.max_tool_result_bytes;
@@ -13062,7 +13086,7 @@ fn processQueuedPromptLoop(
                     else
                         null;
                     const parallel_review_attempt_available = root_action_permission_mode != .auto or
-                        turn_review_cache.reviewAttemptAvailable(parallel_call);
+                        turn_review_cache.reviewAttemptAvailable();
                     var parallel_review_context = buildReviewTurnContext(
                         config,
                         successful_gateway_model,
@@ -13075,6 +13099,7 @@ fn processQueuedPromptLoop(
                     );
                     parallel_review_context.hook_permission = hook_permissions[tool_call_index + group_index];
                     parallel_review_context.permission_request_hook = user_hooks.permissionRequestHook();
+                    parallel_review_context.wait_status = review_wait_line.status();
                     if (parallel_preserved_review_hold) |hold| {
                         debug_trace.eventf(
                             "permission",
@@ -14072,7 +14097,7 @@ fn processQueuedPromptLoop(
             else
                 tool_call;
             const review_attempt_available = action_permission_mode != .auto or
-                turn_review_cache.reviewAttemptAvailable(execution_call);
+                turn_review_cache.reviewAttemptAvailable();
             var review_context = buildReviewTurnContext(
                 config,
                 successful_gateway_model,
@@ -14085,6 +14110,7 @@ fn processQueuedPromptLoop(
             );
             review_context.hook_permission = hook_permissions[tool_call_index];
             review_context.permission_request_hook = user_hooks.permissionRequestHook();
+            review_context.wait_status = review_wait_line.status();
             const tool_execution_root_user_context = try buildToolExecutionRootUserContext(
                 call_allocator,
                 root_user_intent_context,

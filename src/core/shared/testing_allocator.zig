@@ -31,6 +31,56 @@ fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usi
     std.testing.allocator.rawFree(memory, alignment, ret_addr);
 }
 
+/// Fails exactly one allocation, the `fail_index`th one, and forwards the rest
+/// to `child`. `std.testing.FailingAllocator` fails every allocation from its
+/// fail index on, so an out-of-memory error that code swallows is masked by the
+/// next allocation, which also fails. Here a swallowed error shows as a success
+/// after `induced` is set, so a sweep over every index can catch it.
+pub const OneShotFailure = struct {
+    child: std.mem.Allocator,
+    fail_index: usize,
+    /// Allocations asked for so far.
+    index: usize = 0,
+    /// Whether the allocation at `fail_index` was asked for and refused.
+    induced: bool = false,
+
+    pub fn allocator(self: *OneShotFailure) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = oneShotAlloc,
+            .resize = std.mem.Allocator.noResize,
+            .remap = std.mem.Allocator.noRemap,
+            .free = oneShotFree,
+        } };
+    }
+
+    fn oneShotAlloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *OneShotFailure = @ptrCast(@alignCast(ctx));
+        const index = self.index;
+        self.index += 1;
+        if (index == self.fail_index) {
+            self.induced = true;
+            return null;
+        }
+        return self.child.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn oneShotFree(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *OneShotFailure = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+test "OneShotFailure refuses its one allocation and forwards the rest" {
+    var once: OneShotFailure = .{ .child = std.testing.allocator, .fail_index = 1 };
+    const a = once.allocator();
+    const first = try a.alloc(u8, 4);
+    defer a.free(first);
+    try std.testing.expectError(error.OutOfMemory, a.alloc(u8, 4));
+    try std.testing.expect(once.induced);
+    const third = try a.alloc(u8, 4);
+    a.free(third);
+}
+
 /// Counts the bytes `child` holds for its user, now and at most, for tests
 /// that bound what code keeps while it works and after.
 pub const LiveBytes = struct {

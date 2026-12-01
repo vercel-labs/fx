@@ -317,6 +317,41 @@ test "requireTerminals calls a hung-up pty on either side a hang-up, never not a
     }
 }
 
+test "requireTerminals reads /dev/zero beside a live terminal at once, as not a terminal" {
+    const test_pty = @import("../../core/shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+
+    const pty = try test_pty.TestPty.open();
+    defer _ = std.c.close(pty.master);
+    defer _ = std.c.close(pty.slave);
+    const zero_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/zero", .{ .mode = .read_write });
+    defer zero_file.close(io_mod.getIo());
+
+    const zio = io_mod.getIo();
+    const started = std.Io.Clock.awake.now(zio).toNanoseconds();
+    const in_result = terminal_hangup.requireTerminals(zero_file.handle, pty.slave);
+    const out_result = terminal_hangup.requireTerminals(pty.slave, zero_file.handle);
+    const elapsed_ns = std.Io.Clock.awake.now(zio).toNanoseconds() - started;
+    try std.testing.expectError(error.NotATerminal, in_result);
+    try std.testing.expectError(error.NotATerminal, out_result);
+    try std.testing.expect(elapsed_ns < @as(@TypeOf(elapsed_ns), terminal_hangup.hangup_sign_wait_ms) * std.time.ns_per_ms);
+}
+
+test "requireTerminals beside a closed descriptor and a live terminal is not a terminal, not a hang-up" {
+    const test_pty = @import("../../core/shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+
+    const pty = try test_pty.TestPty.open();
+    defer _ = std.c.close(pty.master);
+    defer _ = std.c.close(pty.slave);
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    _ = std.c.close(pipe[0]);
+    _ = std.c.close(pipe[1]);
+
+    try std.testing.expectError(error.NotATerminal, terminal_hangup.requireTerminals(pipe[0], pty.slave));
+    try std.testing.expectError(error.NotATerminal, terminal_hangup.requireTerminals(pty.slave, pipe[1]));
+}
+
 test "terminalHungUp is true only for a pty whose master closed" {
     const test_pty = @import("../../core/shared/test_pty.zig");
     if (!test_pty.supports_test_pty) return error.SkipZigTest;

@@ -1380,6 +1380,41 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   );
 
   test(
+    "a subagent's toolbox lists only the tools behind it that its profile allows",
+    async () => {
+      const installSkill = "Install a skill into fx's skill storage";
+      const childBodies: string[] = [];
+      let mainBody = "";
+      await withFx(async (body) => {
+        if (!isMainRequest(body)) {
+          // The child's model requests carry its tools; a title request does not.
+          if (body.includes("BEHIND_TASK") && body.includes('"type":"function"')) childBodies.push(body);
+          return text("child_answer", "BEHIND_CHILD_DONE");
+        }
+        if (!mainBody) mainBody = body;
+        if (!body.includes('"main_sub"')) {
+          return toolCall("main_sub", "subagent", { request: { action: "message", agent: "reader", message: "BEHIND_TASK read the notes", profile: "reader" } });
+        }
+        return text("main_done", "BEHIND_MAIN_DONE");
+      }, async (session) => {
+        await session.sendText("SWITCH_USER");
+        await until("the subagent's model request", () => childBodies.length >= 1);
+        await session.waitForText("BEHIND_MAIN_DONE", 30_000);
+      }, (home) => {
+        // skill is one of the tools toolbox replaced, so the child keeps
+        // toolbox; install_skill, behind toolbox, needs toolbox in the list.
+        const folder = join(home, ".fx", "agents", "reader");
+        mkdirSync(folder, { recursive: true });
+        writeFileSync(join(folder, "profile.json"), JSON.stringify({ description: "Reads files", tools: ["read_file", "skill"] }));
+      });
+      expect(mainBody).toContain(installSkill);
+      expect(childBodies[0]).toContain('"name":"toolbox"');
+      for (const body of childBodies) expect(body).not.toContain(installSkill);
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a message main sends while a user's stop is ending the subagent's turn starts its next turn",
     async () => {
       const dir = realpathSync(mkdtempSync(join(tmpdir(), "fx-user-stop-end-")));

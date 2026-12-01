@@ -7246,6 +7246,52 @@ test "a footer close reset of a long transcript feeds its replay through the che
     }
 }
 
+test "a footer close reset of a transcript with background colors leaves the shadow equal to the terminal" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 100, 20, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try h.shell.initViewport(&h.metrics, 1);
+    var transcript: std.ArrayList(u8) = .empty;
+    defer transcript.deinit(alloc);
+    // A background that crosses a line end, and one that wraps, so the rows
+    // a scroll reveals are erased with a color.
+    for (0..120) |index| switch (index % 3) {
+        0 => try transcript.print(alloc, "\x1b[48;5;236mline {d:0>3} gray\nstill gray\x1b[0m\n", .{index}),
+        1 => try transcript.print(alloc, "\x1b[44m{d:0>3} blue that wraps past the right edge of the screen, blue that wraps past the right edge of the screen\x1b[0m\n", .{index}),
+        else => try transcript.print(alloc, "plain {d:0>3}\n", .{index}),
+    };
+    try h.shell.writeTranscript(alloc, &h.metrics, transcript.items, true);
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+
+    try input.edit_state.input.appendSlice(alloc, "/");
+    input.edit_state.cursor = input.edit_state.input.items.len;
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+    try h.shell.writeTranscript(alloc, &h.metrics, "\x1b[48;5;236mlast gray\nrow\x1b[0m\n", true);
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+    try std.testing.expect(h.shell.shadow_vt.?.sameVisibleState(h.vt));
+
+    const close_offset = try h.file.length(io_mod.getIo());
+    try std.testing.expect(input.deletionState(null).delete(alloc, .character_left, .clear));
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+    const close_bytes = try readEmittedSince(&h, close_offset);
+    defer alloc.free(close_bytes);
+
+    try std.testing.expect(std.mem.find(u8, close_bytes, "\x1b[3J") != null);
+    try std.testing.expect(h.shell.shadow_vt.?.sameVisibleState(h.vt));
+}
+
 test "a slash picker replaced by a smaller footer surface writes no scrollback clear" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 100, 20, 4);

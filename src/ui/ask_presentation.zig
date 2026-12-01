@@ -50,10 +50,7 @@ pub const Runtime = struct {
         header: ui_render.AskHeader,
         no_color: bool,
     ) !Runtime {
-        const raw_layout = ui_terminal.queryLayout(std.posix.STDOUT_FILENO, 0) catch |err| {
-            if (terminal_hangup.terminalInputGone(std.posix.STDOUT_FILENO)) return error.TerminalHungUp;
-            return err;
-        };
+        const raw_layout = try ui_terminal.queryLayout(std.posix.STDOUT_FILENO, 0);
         const layout = zeroFooterLayout(raw_layout);
         var terminal = shell_runtime.TerminalState{};
         const cursor = probeTerminal(&terminal, layout, no_color, .startup);

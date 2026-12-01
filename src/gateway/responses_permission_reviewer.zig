@@ -5,6 +5,7 @@ const types = @import("../core/shared/types.zig");
 const io_mod = @import("../core/shared/io.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const vercel_protocol = @import("vercel_protocol.zig");
+const gateway_client = @import("client.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -227,7 +228,7 @@ fn sendReview(
         std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake),
         .lt,
         deadline,
-    )) return .timed_out;
+    )) return .{ .failed = .{ .kind = .timed_out, .error_name = "deadline_passed" } };
 
     var delivery = stream_provider.DeliveryCertainty.init();
     var evidence: stream_provider.AttemptEvidence = .{};
@@ -261,63 +262,53 @@ fn sendReview(
         .provider_attempt_owner = .transport,
     }, payload) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        // A proxy that rejects its credentials rejects them again, so a retry
-        // sends the review through the same refused tunnel.
-        const outcome: permission_auto_classifier.TransportOutcome =
-            if (err == error.Cancelled or cancel_flag.load(.seq_cst))
-                .cancelled
-            else if (err == error.Timeout)
-                .timed_out
-            else if (err == error.ProxyAuthenticationRequired)
-                .permanent_failure
-            else
-                .transient_failure;
+        if (err == error.Cancelled or cancel_flag.load(.seq_cst)) return .cancelled;
+        // A proxy that rejects its credentials (407) is no network failure,
+        // so the review is not sent again through the same refused tunnel.
+        const failure = permission_auto_classifier.TransportFailure.ofError(err, gateway_client.networkFailureCause(err));
         debug_trace.logf(
             "permission",
-            "event=auto_review_transport result={s} reason=transport_error error={s}",
-            .{ @tagName(std.meta.activeTag(outcome)), @errorName(err) },
+            "event=auto_review_transport result=failed kind={s} reason=transport_error error={s}",
+            .{ @tagName(failure.kind), @errorName(err) },
         );
-        return outcome;
+        return .{ .failed = failure };
     };
     var result_owned = true;
     defer if (result_owned) result.deinit(alloc);
     if (!admission.admitted) {
         debug_trace.logf(
             "permission",
-            "event=auto_review_transport result=permanent_failure reason={s}",
+            "event=auto_review_transport result=failed kind=rejected reason={s}",
             .{@errorName(error.ProviderAdmissionMissing)},
         );
-        return .permanent_failure;
+        return .{ .failed = .{ .kind = .rejected, .error_name = @errorName(error.ProviderAdmissionMissing) } };
     }
     if (cancel_flag.load(.seq_cst)) return .cancelled;
     if (std.meta.activeTag(result) == .failed) {
-        const outcome: permission_auto_classifier.TransportOutcome = switch (result.failed.kind) {
-            .rate_limited, .server_error, .bad_gateway, .unavailable, .gateway_timeout => .transient_failure,
-            else => .permanent_failure,
-        };
+        const failure = permission_auto_classifier.TransportFailure.ofProvider(result.failed);
         debug_trace.logf(
             "permission",
-            "event=auto_review_transport result={s} reason=provider_failure failure_kind={s}",
-            .{ @tagName(std.meta.activeTag(outcome)), @tagName(result.failed.kind) },
+            "event=auto_review_transport result=failed kind={s} reason=provider_failure failure_kind={s}",
+            .{ @tagName(failure.kind), @tagName(result.failed.kind) },
         );
-        return outcome;
+        return .{ .failed = failure };
     }
     if (result.completed.completion.finish_reason) |reason| switch (reason) {
         .provider_error => {
             debug_trace.logf(
                 "permission",
-                "event=auto_review_transport result=transient_failure reason=provider_error",
+                "event=auto_review_transport result=failed kind=server reason=provider_error",
                 .{},
             );
-            return .transient_failure;
+            return .{ .failed = .{ .kind = .server, .error_name = "provider_error" } };
         },
         .content_filter => {
             debug_trace.logf(
                 "permission",
-                "event=auto_review_transport result=permanent_failure reason=content_filter",
+                "event=auto_review_transport result=failed kind=content_filter reason=content_filter",
                 .{},
             );
-            return .permanent_failure;
+            return .{ .failed = .{ .kind = .content_filter, .error_name = "content_filter" } };
         },
         .stop, .length, .tool_calls, .other => {},
     };
@@ -407,18 +398,19 @@ test "direct review maps every post-admission outcome" {
     const cases = [_]struct {
         payload: []const u8,
         outcome: std.meta.Tag(permission_auto_classifier.TransportOutcome),
+        kind: ?permission_auto_classifier.TransportFailure.Kind = null,
     }{
         .{ .payload = "cancelled", .outcome = .cancelled },
-        .{ .payload = "timed_out", .outcome = .timed_out },
-        // The proxy rejects the same credentials again, so a 407 is not retried
-        // while a refused tunnel still is.
-        .{ .payload = "proxy_407", .outcome = .permanent_failure },
+        .{ .payload = "timed_out", .outcome = .failed, .kind = .timed_out },
+        // The proxy rejects the same credentials again, so a 407 is not sent
+        // again, while a refused tunnel still is.
+        .{ .payload = "proxy_407", .outcome = .failed, .kind = .rejected },
         .{ .payload = "proxy_407_after_cancel", .outcome = .cancelled },
-        .{ .payload = "proxy_refused", .outcome = .transient_failure },
-        .{ .payload = "provider_failure", .outcome = .permanent_failure },
+        .{ .payload = "proxy_refused", .outcome = .failed, .kind = .dropped },
+        .{ .payload = "provider_failure", .outcome = .failed, .kind = .sign_in },
         .{ .payload = "malformed", .outcome = .completion },
         .{ .payload = "cancel_after_completion", .outcome = .cancelled },
-        .{ .payload = "provider_error", .outcome = .transient_failure },
+        .{ .payload = "provider_error", .outcome = .failed, .kind = .server },
     };
 
     for (cases) |case| {
@@ -446,5 +438,6 @@ test "direct review maps every post-admission outcome" {
         );
         defer if (outcome == .completion) outcome.completion.deinit(std.testing.allocator);
         try std.testing.expectEqual(case.outcome, std.meta.activeTag(outcome));
+        if (case.kind) |kind| try std.testing.expectEqual(kind, outcome.failed.kind);
     }
 }

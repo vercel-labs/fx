@@ -274,6 +274,22 @@ pub const Session = struct {
         };
     }
 
+    /// The stamp of this session's log as it stands now, which the catalog
+    /// entry records so a reader can tell whether the entry still matches
+    /// the log. Zero before the log exists, which no reader can match.
+    pub fn logStamp(session: *Session) LogStamp {
+        const s = session.env.s;
+        session.mutex.lockUncancelable(s.io);
+        defer session.mutex.unlock(s.io);
+        const live = switch (session.phase) {
+            .live => |live| live,
+            .failed => |maybe_live| maybe_live orelse return .{},
+            .held, .closed => return .{},
+        };
+        const st = s.statFile(live.log.file) catch return .{};
+        return .{ .len = st.size, .mtime_ms = std.math.cast(u64, st.mtime_ms) orelse 0 };
+    }
+
     /// Whether appending `events` leaves this session held in memory, so it
     /// needs no disk, not even the root folder (D2). A publishing thread
     /// always opens the root first, so a stale answer is harmless.
@@ -366,6 +382,11 @@ pub const Session = struct {
         listing_changed: bool,
         /// The batch starts a turn in a published session.
         turn_started: bool,
+        /// The batch ended a turn in a published session, so the list's turn
+        /// count and time are final for it. Read from the state's own counts,
+        /// not from the batch's kinds, so a counted interruption and a commit
+        /// read the same (D104).
+        turn_ended: bool,
     };
 
     /// `append`, plus what the catalog needs to know. `ts_ms` stamps the
@@ -378,17 +399,20 @@ pub const Session = struct {
             defer session.mutex.unlock(io);
             session.observe(.mutex_acquired);
             const was_held = session.phase == .held;
+            const turns_before = session.state.committed + session.state.interrupted;
             // An import's batches keep their own times; a host's append
             // after the publish, and the lines after it, take the clock.
             session.import_ts = ts_ms;
             const last = try session.appendLocked(events, &sync_through);
             session.observe(.mutex_releasing);
+            const live = session.phase == .live;
             break :blk Appended{
                 .last_seq = last,
-                .published = was_held and session.phase == .live,
+                .published = was_held and live,
                 // Only a published session is in the index.
-                .listing_changed = session.phase == .live and changesListing(events),
-                .turn_started = session.phase == .live and startsTurn(events),
+                .listing_changed = live and changesListing(events),
+                .turn_started = live and startsTurn(events),
+                .turn_ended = live and session.state.committed + session.state.interrupted != turns_before,
             };
         };
         if (sync_through) |seq| try session.syncThrough(seq);
@@ -2637,10 +2661,27 @@ pub const Summary = struct {
     state: fold.State,
     created_ms: u64,
     updated_ms: u64,
+    /// The log these facts were read from: its length and modification time.
+    /// A reader that cached this summary re-reads the log only when its own
+    /// stamp differs from this one.
+    log: LogStamp = .{},
 
     pub fn deinit(summary: *Summary, gpa: std.mem.Allocator) void {
         summary.identity.deinit(gpa);
         summary.state.deinit(gpa);
+    }
+};
+
+/// A log's identity for a cached summary: its length and modification time.
+/// Equal stamps mean the log cannot have changed, because a session log is
+/// only ever appended to, never rewritten or renamed (D2, R3.4).
+pub const LogStamp = struct {
+    len: u64 = 0,
+    /// Milliseconds since the epoch; 0 when the system gave none.
+    mtime_ms: u64 = 0,
+
+    pub fn same(a: LogStamp, b: LogStamp) bool {
+        return a.len == b.len and a.mtime_ms == b.mtime_ms;
     }
 };
 
@@ -2653,13 +2694,21 @@ pub fn readSummary(env: *const Env, id_: []const u8) OpenError!Summary {
     defer s.closeDir(dir);
     const file = s.openFile(dir, "log.jsonl", .read_only) catch |err| return notFoundOr(err);
     defer s.closeFile(file);
-    const len = s.length(file) catch |io_err| return storage.ioFault(io_err);
-    const end = log_mod.lastLineEnd(s, file, len) catch return error.Corrupt;
+    // One stat of the open handle gives both the end and the stamp the
+    // catalog stores with these facts.
+    const st = s.statFile(file) catch |io_err| return storage.ioFault(io_err);
+    const end = log_mod.lastLineEnd(s, file, st.size) catch return error.Corrupt;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     var damaged_at: u64 = 0;
     const loaded = try loadFolded(env, &arena_state, file, end, &damaged_at);
-    return .{ .identity = loaded.identity, .state = loaded.state, .created_ms = loaded.created_ms, .updated_ms = loaded.updated_ms };
+    return .{
+        .identity = loaded.identity,
+        .state = loaded.state,
+        .created_ms = loaded.created_ms,
+        .updated_ms = loaded.updated_ms,
+        .log = .{ .len = st.size, .mtime_ms = std.math.cast(u64, st.mtime_ms) orelse 0 },
+    };
 }
 
 const session_tests = struct {

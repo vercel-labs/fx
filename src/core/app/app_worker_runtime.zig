@@ -1724,9 +1724,7 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
             if (query_menu) |menu| {
-                debug_trace.logf("input", "menu closed and its query cleared reason={s} menu={s} query_bytes={d}", .{ reason, menu, app.input_runtime.edit_state.input.items.len });
-                app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                pasted_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
+                app_commands.Handlers(App).clearClosedMenuQuery(app, reason, menu);
                 closed = true;
             }
             // The agent list gives its draft back as it closes.

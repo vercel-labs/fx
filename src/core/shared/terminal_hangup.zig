@@ -169,8 +169,8 @@ pub fn requireTerminals(in_fd: std.posix.fd_t, out_fd: std.posix.fd_t) error{ No
     const out_is_terminal = fdIsTerminal(out_fd);
     if (in_is_terminal and out_is_terminal) return;
     if (comptime builtin.target.os.tag == .linux) {
-        if (!in_is_terminal and terminalInputGone(in_fd)) return error.TerminalHungUp;
-        if (!out_is_terminal and terminalInputGone(out_fd)) return error.TerminalHungUp;
+        if (!in_is_terminal and terminalHungUp(in_fd)) return error.TerminalHungUp;
+        if (!out_is_terminal and terminalHungUp(out_fd)) return error.TerminalHungUp;
     } else if (comptime builtin.target.os.tag != .wasi) {
         if (in_is_terminal and (pollGoneFlags(in_fd) catch false)) return error.TerminalHungUp;
         if (out_is_terminal and (pollGoneFlags(out_fd) catch false)) return error.TerminalHungUp;

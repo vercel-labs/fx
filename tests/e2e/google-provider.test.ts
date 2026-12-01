@@ -677,7 +677,7 @@ describe("Google provider (Gemini API key)", () => {
       expect(proxy.seen.targets).toContain("CONNECT generativelanguage.googleapis.com:443 HTTP/1.1");
       expect(reviewsReachedServer).toBe(0);
       const trace = readFileSync(tracePath, "utf8");
-      expect(trace).toContain("event=auto_review_transport result=permanent_failure reason=transport_error error=ProxyAuthenticationRequired");
+      expect(trace).toContain("event=auto_review_transport result=failed kind=rejected reason=transport_error error=ProxyAuthenticationRequired");
       expect(trace).not.toContain("auto_review_transport_retry");
       // Held, never run, and the proxy's password is nowhere.
       expect(existsSync(marker)).toBe(false);

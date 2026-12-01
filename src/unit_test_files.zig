@@ -385,6 +385,7 @@ test {
     _ = @import("core/permissions/permission_request.zig");
     _ = @import("core/permissions/permissions.zig");
     _ = @import("core/permissions/review_record.zig");
+    _ = @import("core/permissions/review_retry.zig");
     _ = @import("core/permissions/session_permission_state.zig");
     _ = @import("core/profiles/profiles.zig");
     _ = @import("core/profiles/started_with.zig");

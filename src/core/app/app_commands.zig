@@ -30,6 +30,7 @@ const editor_state = @import("../input/editor_state.zig");
 const settings_catalog = @import("../config/settings_catalog.zig");
 const setting_change = @import("../config/setting_change.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const pasted_blocks = @import("../input/pasted_blocks.zig");
 const feedback_runtime = @import("../feedback/runtime.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const workspace_commands = @import("../workspace/workspace_commands.zig");
@@ -1491,12 +1492,42 @@ pub fn Handlers(comptime App: type) type {
         }
 
         /// Closes every footer menu and panel, so another can open in its place.
+        /// A typed command's menu searches with the composer, so its query is
+        /// cleared and never kept as the draft that the next menu sets aside.
         pub fn closeFooterMenus(app: *App) void {
-            if (comptime @hasField(App, "skills")) app.skills.closeMenu();
-            if (comptime @hasField(App, "model_cache")) app.model_cache.closeMenu();
+            var query_menu: ?[]const u8 = null;
+            if (comptime @hasField(App, "skills")) {
+                if (app.skills.menu.active and app.skills.menu.origin == .command) query_menu = "skills";
+                app.skills.closeMenu();
+            }
+            if (comptime @hasField(App, "model_cache")) {
+                if (app.model_cache.menu.active) query_menu = "model";
+                app.model_cache.closeMenu();
+            }
             closeHelpMenuIfPresent(app);
+            if (app.input_runtime.settings_menu.active) query_menu = "settings";
             app.input_runtime.settings_menu.close();
+            if (comptime @hasField(App, "mcp") and
+                @hasDecl(@TypeOf(app.mcp), "hostMenuActive") and
+                @hasDecl(@TypeOf(app.mcp), "closeHostMenu"))
+            {
+                if (app.mcp.hostMenuActive()) {
+                    app.mcp.closeHostMenu();
+                    query_menu = "mcp";
+                }
+            }
+            if (query_menu) |menu| clearClosedMenuQuery(app, "menu_replaced", menu);
             closeInlineCommandMenusIfPresent(app);
+        }
+
+        /// Clears the composer that a closed menu searched with, so its query
+        /// is never kept as the draft. Only for menus that a typed command
+        /// opens over an empty composer and that set no draft aside: no
+        /// shortcut opens them over a draft (`command_router.chordCommandRoute`).
+        pub fn clearClosedMenuQuery(app: *App, reason: []const u8, menu: []const u8) void {
+            debug_trace.logf("input", "menu closed and its query cleared reason={s} menu={s} query_bytes={d}", .{ reason, menu, app.input_runtime.edit_state.input.items.len });
+            app.input_runtime.inputResetState().clearCurrent(app.alloc);
+            pasted_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
         }
 
         fn closeInlineCommandMenusIfPresent(app: *App) void {
@@ -2496,9 +2527,9 @@ pub fn finishGatedSetting(app: anytype, taken: *app_hook_gate_runtime.Taken) !vo
         const effort = change.effort orelse return error.MissingPickedEffort;
         const target = session_commands.Commands(@TypeOf(app.*)).modelChoiceTarget(app) orelse agents.screenAgentOf(app);
         if (change.setting == .effort) {
-            return session_commands.Commands(@TypeOf(app.*)).continuePickedModel(app, target, pick, effort);
+            return session_commands.Commands(@TypeOf(app.*)).continuePickedModel(app, target, pick, effort, null);
         }
-        return session_commands.Commands(@TypeOf(app.*)).startPickedModel(app, target, pick, effort);
+        return session_commands.Commands(@TypeOf(app.*)).startPickedModel(app, target, pick, effort, null);
     }
     try applySettingFromGate(app, change);
 }

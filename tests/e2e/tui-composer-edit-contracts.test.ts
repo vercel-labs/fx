@@ -1724,32 +1724,38 @@ function sendPasteEventText(text: string): void {
   writeToFx("\x1b]5522;type=read:status=DONE\x1b\\");
 }
 
-// The main agent starts a subagent, and the subagent asks one question. The
-// question waits until the test calls `showQuestion`, so the test can open a
-// menu first. `answers` gets each request that carries the person's answer.
+// The main agent starts a subagent, and the subagent asks one question. fx
+// sends a subagent's question to its parent, so main asks the person in its
+// own box. The subagent asks only once the test calls `showQuestion`, so the
+// test can open a menu first. `answers` gets each request that carries the
+// person's answer.
 function heldSubagentQuestion(question: string) {
   let showQuestion!: () => void;
   const shown = new Promise<void>((resolve) => {
     showQuestion = resolve;
   });
   const answers: string[] = [];
-  let subagentRequests = 0;
+  const subagentQuestion = "PASTE_EVENT_SUBAGENT_QUESTION which way should I go?";
+  const options = [{ label: "OptAlpha" }, { label: "OptBeta" }];
   const answer = async (body: string): Promise<Response> => {
     if (body.includes("PASTE_EVENT_SUBAGENT_TASK") && !body.includes("PASTE_EVENT_MAIN_TURN")) {
-      subagentRequests += 1;
-      if (subagentRequests === 1) {
-        await shown;
-        return fakeGatewayToolCall("ask_1", "ask_user_question", {
-          questions: [{ question, options: [{ label: "OptAlpha" }, { label: "OptBeta" }] }],
-        });
-      }
-      answers.push(body);
-      return fakeGatewayFinalText("SUBAGENT_DONE");
+      if (body.includes('"ask_1"')) return fakeGatewayFinalText("SUBAGENT_DONE");
+      await shown;
+      return fakeGatewayToolCall("ask_1", "ask_user_question", {
+        questions: [{ question: subagentQuestion, options }],
+      });
     }
     if (!body.includes('"spawn_1"')) {
       return fakeGatewayToolCall("spawn_1", "subagent", {
         request: { action: "message", agent: "helper", message: "PASTE_EVENT_SUBAGENT_TASK" },
       });
+    }
+    if (body.includes('"main_ask_1"')) {
+      answers.push(body);
+      return fakeGatewayFinalText("MAIN_ANSWERED");
+    }
+    if (body.includes(subagentQuestion)) {
+      return fakeGatewayToolCall("main_ask_1", "ask_user_question", { questions: [{ question, options }] });
     }
     return fakeGatewayFinalText("MAIN_DONE");
   };
@@ -1775,7 +1781,7 @@ async function pasteEventIntoFreeformAnswer(
 ): Promise<number> {
   const beforeQuestion = ptyOutput.length;
   held.showQuestion();
-  await waitForScreenText(question, beforeQuestion, "the subagent's question");
+  await waitForScreenText(question, beforeQuestion, "main's question");
 
   const beforeUp = ptyOutput.length;
   writeToFx("\x1b[A");
@@ -1798,7 +1804,7 @@ async function pasteEventIntoFreeformAnswer(
 
   const beforeSubmit = ptyOutput.length;
   writeToFx("\r");
-  await waitForOutput(() => held.answers.length > 0, "the subagent's next request");
+  await waitForOutput(() => held.answers.length > 0, "main's next request");
   expect(held.answers[0]).toContain(text);
   return beforeSubmit;
 }

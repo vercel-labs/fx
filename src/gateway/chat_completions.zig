@@ -16,6 +16,7 @@ const types = @import("../core/shared/types.zig");
 const model_provider = @import("../core/config/model_provider.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const sse = @import("sse.zig");
+const gateway_client = @import("client.zig");
 const transport = @import("configured_transport.zig");
 const responses = @import("configured_responses.zig");
 const responses_protocol = @import("responses_protocol.zig");
@@ -482,17 +483,20 @@ fn send_review(raw: *anyopaque, alloc: Allocator, model: []const u8, payload: []
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Cancelled => return .cancelled,
-        error.Timeout => return .timed_out,
         error.RequiredToolMissing => return .{ .completion = .{ .completion = .{} } },
-        else => return .permanent_failure,
+        else => return .{ .failed = classifier.TransportFailure.ofError(err, gateway_client.networkFailureCause(err)) },
     };
     errdefer result.deinit(alloc);
+    if (result == .failed) {
+        const failure = classifier.TransportFailure.ofProvider(result.failed);
+        result.deinit(alloc);
+        return .{ .failed = failure };
+    }
     // A review the output limit cut off holds no decision, and the same
     // review would be cut off again, so it stays unavailable.
-    const cut_off = result == .completed and result.completed.completion.finish_reason == .length;
-    if (result == .failed or cut_off) {
+    if (result.completed.completion.finish_reason == .length) {
         result.deinit(alloc);
-        return .permanent_failure;
+        return .{ .failed = .{ .kind = .rejected, .error_name = "output_limit" } };
     }
     const owned = try alloc.create(streams.Result);
     owned.* = result;

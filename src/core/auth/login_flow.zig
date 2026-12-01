@@ -550,6 +550,8 @@ pub const SignInRuntime = struct {
         };
     }
 
+    /// Waits up to `timeout_ms` for the sign-in's next transition. An idle
+    /// runtime has none coming, so it returns `error.TimedOut` at once.
     pub fn waitTransitionForTest(self: *Self, alloc: Allocator, timeout_ms: u32) !SignInTransition {
         const io = io_mod.getIo();
         const deadline = std.Io.Clock.Timestamp.fromNow(io, .{
@@ -560,6 +562,10 @@ pub const SignInRuntime = struct {
             const next = self.pollTransition(alloc);
             if (next != .none) return next;
             self.mutex.lockUncancelable(io);
+            if (self.state == .idle) {
+                self.mutex.unlock(io);
+                return error.TimedOut;
+            }
             const wait_err: ?anyerror = while (self.state == .polling) {
                 const now = std.Io.Clock.Timestamp.now(io, .awake);
                 const remaining = now.durationTo(deadline);
@@ -1174,8 +1180,12 @@ fn pollForTokenWithPrompt(
     prompt: *BrowserOpenPrompt,
     url_opener: host.UrlOpener,
 ) !oauth.TokenSet {
+    // The CLI owns this process's stdin and stdout, so only this wait checks
+    // them for a hang-up; a `SignInRuntime` worker keeps the default, which
+    // never reads process stdio.
     return pollForTokenWithDeps(alloc, transport, metadata, client_id, device, prompt, .{
         .url_opener = url_opener,
+        .terminal_hung_up = if (host_target.is_wasm) unavailableTerminalHungUp else realTerminalHungUp,
     });
 }
 
@@ -1193,10 +1203,7 @@ pub const LoginPollDeps = struct {
         std.Io.Clock.Timestamp,
     ) anyerror!oauth.PollResult = realPollDeviceToken,
     sleep_ms: *const fn (?*anyopaque, u64) void = realSleepMs,
-    terminal_hung_up: *const fn (?*anyopaque) error{TerminalHungUp}!void = if (host_target.is_wasm)
-        unavailableTerminalHungUp
-    else
-        realTerminalHungUp,
+    terminal_hung_up: *const fn (?*anyopaque) error{TerminalHungUp}!void = unavailableTerminalHungUp,
     wait_for_enter: *const fn (?*anyopaque, u64) error{TerminalHungUp}!bool = if (host_target.is_wasm)
         unavailableWaitForEnter
     else
@@ -1346,7 +1353,8 @@ fn waitBetweenPolls(
 
 /// Ends a login wait when the terminal hung up, so fx exits 129 quietly
 /// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`). A login passes `null`
-/// for stdin once it has stopped reading stdin.
+/// for stdin while its own stdin reader still reads it, since that reader sees
+/// the hang-up itself, and passes stdin once that reader has closed.
 pub fn failIfTerminalHungUp(stdin: ?std.posix.fd_t, stdout: std.posix.fd_t) error{TerminalHungUp}!void {
     if (stdin) |fd| {
         if (terminal_hangup.terminalHungUp(fd)) return error.TerminalHungUp;
@@ -2498,6 +2506,19 @@ test "a sign-in remembers the access token it saved, and only once it is saved" 
     }
 }
 
+test "waitTransitionForTest times out on an idle or still polling runtime instead of spinning" {
+    const alloc = std.testing.allocator;
+    var runtime: SignInRuntime = .{};
+    defer runtime.deinit(alloc);
+    for ([_]SignInState{ .idle, .polling }) |state| {
+        runtime.state = state;
+        const started = io_mod.awakeMilliTimestamp();
+        try std.testing.expectError(error.TimedOut, runtime.waitTransitionForTest(alloc, 50));
+        try std.testing.expect(io_mod.awakeMilliTimestamp() - started < 2_000);
+    }
+    runtime.state = .idle;
+}
+
 test "sign-in cancellation notifies failure without saving" {
     const alloc = std.testing.allocator;
     var runtime: SignInRuntime = .{};
@@ -3104,22 +3125,36 @@ test "FXC-2532: a login wait checks the terminal before each slice while it wait
     try std.testing.expectEqual(@as(usize, 0), state.open_count);
 }
 
+test "FXC-2568: a login poll checks process stdio for a hang-up only when the CLI asks for it" {
+    const defaults: LoginPollDeps = .{};
+    try std.testing.expect(defaults.terminal_hung_up == &unavailableTerminalHungUp);
+}
+
 test "FXC-2532: failIfTerminalHungUp reports a hang-up only on a checked descriptor that hung up" {
     const test_pty = @import("../shared/test_pty.zig");
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
     const pty = try test_pty.TestPty.open();
     defer _ = std.c.close(pty.slave);
+    var master_open = true;
+    defer if (master_open) {
+        _ = std.c.close(pty.master);
+    };
     const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     defer _ = std.c.close(pipe[0]);
     defer _ = std.c.close(pipe[1]);
+    const null_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/null", .{ .mode = .read_write });
+    defer null_file.close(io_mod.getIo());
 
     try failIfTerminalHungUp(pipe[0], pipe[1]);
+    try failIfTerminalHungUp(null_file.handle, pipe[1]);
     try failIfTerminalHungUp(null, pty.slave);
     _ = std.c.close(pty.master);
+    master_open = false;
     try std.testing.expectError(error.TerminalHungUp, failIfTerminalHungUp(null, pty.slave));
     try std.testing.expectError(error.TerminalHungUp, failIfTerminalHungUp(pipe[0], pty.slave));
     try std.testing.expectError(error.TerminalHungUp, failIfTerminalHungUp(pty.slave, pipe[1]));
+    try failIfTerminalHungUp(null_file.handle, pipe[1]);
 }
 
 test "login polling starts before waiting for browser input" {

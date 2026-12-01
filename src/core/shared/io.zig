@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const testing_fifo = @import("testing_fifo.zig");
 const darwin_process_spawn = @import("darwin_process_spawn.zig");
 const net_connect = @import("net_connect.zig");
 const os_errors = @import("os_errors.zig");
@@ -1524,11 +1525,13 @@ fn acquireTimedAdvisoryLockFile(
 
 pub fn copyFileAtomic(alloc: std.mem.Allocator, source_path: []const u8, dest_path: []const u8) !void {
     const zio = getIo();
-    var source = try std.Io.Dir.openFileAbsolute(zio, source_path, .{});
+    var source = openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), source_path, .follow) catch |err| return switch (err) {
+        error.DurablePathUnsafe => error.NotRegularFile,
+        else => err,
+    };
     defer source.close(zio);
 
     const stat = try source.stat(zio);
-    if (stat.kind != .file) return error.NotRegularFile;
     if (existingFilePermissions(dest_path)) |existing_permissions| {
         if (existing_permissions.toMode() & 0o222 == 0) return error.AccessDenied;
     }
@@ -1548,8 +1551,8 @@ pub fn copyFileAtomic(alloc: std.mem.Allocator, source_path: []const u8, dest_pa
         var transfer_buf: [64 * 1024]u8 = undefined;
         while (true) {
             const n = try reader.interface.readSliceShort(&transfer_buf);
-            if (n == 0) break;
             try dest.writeStreamingAll(zio, transfer_buf[0..n]);
+            if (n < transfer_buf.len) break;
         }
         try dest.sync(zio);
     }
@@ -2234,6 +2237,27 @@ test "copyFileAtomic copies through temp file and cleans up" {
     while (try iter.next(getIo())) |entry| {
         try std.testing.expect(std.mem.find(u8, entry.name, ".tmp.") == null);
     }
+}
+
+test "FXC-2533: copyFileAtomic refuses a FIFO source at once instead of waiting for a writer" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const fifo = try std.Io.Dir.path.joinZ(alloc, &.{ root, "source.fifo" });
+    defer alloc.free(fifo);
+    try testing_fifo.makeFifo(fifo.ptr);
+    const dest_path = try std.Io.Dir.path.join(alloc, &.{ root, "dest.txt" });
+    defer alloc.free(dest_path);
+
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(fifo.ptr);
+    defer guard.finish();
+
+    const result = copyFileAtomic(alloc, fifo, dest_path);
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try std.testing.expectError(error.NotRegularFile, result);
 }
 
 test "copyFileAtomic failed replacement leaves existing destination intact" {

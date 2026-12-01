@@ -1142,6 +1142,26 @@ test "a preview counts link ids in its own counter and never writes the shared o
     try std.testing.expectEqual(shared_before, link_id_counter);
 }
 
+test "a streamed preview starts with no copy of the escaped-line scratch buffer" {
+    const alloc = std.testing.allocator;
+    var processor = MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var committed: std.ArrayList(u8) = .empty;
+    defer committed.deinit(alloc);
+    // A committed line leaves its escaped copy in `safe_line`.
+    try processor.push(alloc, "plain prose line\nnext ", &committed);
+    try std.testing.expect(processor.safe_line.capacity > 0);
+
+    var link_id: u32 = 1;
+    var copy = try processor.cloneForPreview(alloc, &link_id);
+    defer copy.deinit(alloc);
+    // Each use clears the buffer before it writes, so a preview needs none
+    // of it, and copying it would cost every preview an allocation.
+    try std.testing.expectEqual(@as(usize, 0), copy.safe_line.items.len);
+    try std.testing.expectEqual(@as(usize, 0), copy.safe_line.capacity);
+    try std.testing.expectEqualStrings(processor.line_buf.items, copy.line_buf.items);
+}
+
 test "markdown link drops its title and unwraps angle destinations" {
     const alloc = std.testing.allocator;
     var processor = MarkdownProcessor{};

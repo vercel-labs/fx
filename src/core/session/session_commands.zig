@@ -928,7 +928,7 @@ pub fn Commands(comptime App: type) type {
         /// `agent`'s fast mode: the app's for the agent in context, else the
         /// mode its slot keeps while it is hidden. The setter follows the
         /// same split, so a subagent's change never moves the screen's mode.
-        fn fastModeOf(app: *App, agent: *const AppAgent) bool {
+        pub fn fastModeOf(app: *App, agent: *const AppAgent) bool {
             if (comptime @hasDecl(App, "fastModeOf")) return app.fastModeOf(agent);
             return app.fast_mode;
         }
@@ -1249,7 +1249,7 @@ pub fn Commands(comptime App: type) type {
             const picked = model_capabilities.resolveForApp(App, app, model);
             const pick: setting_change.PickedModel = .{ .model = model, .fast_mode = fast_mode, .ultrafast_mode = ultrafast_mode };
             if (picked.reasoning_efforts.len > 0 and try holdEffortChange(app, target, effort, .none, pick)) return;
-            try continuePickedModel(app, target, pick, effort);
+            try continuePickedModel(app, target, pick, effort, picked);
         }
 
         /// The speed a picker pick sets, as `finishPickerChoice` applies it: ultrafast wins over fast, and only a model that
@@ -1264,8 +1264,8 @@ pub fn Commands(comptime App: type) type {
         /// turns a speed on is named first, so a pick is checked as the speed it chooses.
         const PickedSpeedChange = struct { setting: settings_catalog.SettingId, enabled: bool };
 
-        fn pickedSpeedChange(app: *App, agent: *AppAgent, pick: setting_change.PickedModel) ?PickedSpeedChange {
-            const speed = pickedSpeed(app, agent, pick.model, model_capabilities.resolveForApp(App, app, pick.model), pick.fast_mode, pick.ultrafast_mode);
+        fn pickedSpeedChange(app: *App, agent: *AppAgent, pick: setting_change.PickedModel, capabilities: model_capabilities.Capabilities) ?PickedSpeedChange {
+            const speed = pickedSpeed(app, agent, pick.model, capabilities, pick.fast_mode, pick.ultrafast_mode);
             const ultrafast_now = agent.worker.agent_turn_settings.ultrafast_mode;
             const fast_now = fastModeOf(app, agent);
             if (speed.ultrafast and !ultrafast_now) return .{ .setting = .ultrafast_mode, .enabled = true };
@@ -1276,8 +1276,11 @@ pub fn Commands(comptime App: type) type {
         }
 
         /// Holds a picker pick's speed change for its ConfigChange check (R2.1). True when the pick must wait.
-        fn holdPickedSpeed(app: *App, agent: *AppAgent, pick: setting_change.PickedModel, effort: types.ReasoningEffort) !bool {
-            const change = pickedSpeedChange(app, agent, pick) orelse return false;
+        /// `picked` is the picked model's capabilities when the caller read them for this pick. Null reads them here, as a
+        /// held change does when it finishes later.
+        fn holdPickedSpeed(app: *App, agent: *AppAgent, pick: setting_change.PickedModel, effort: types.ReasoningEffort, picked: ?model_capabilities.Capabilities) !bool {
+            const capabilities = picked orelse model_capabilities.resolveForApp(App, app, pick.model);
+            const change = pickedSpeedChange(app, agent, pick, capabilities) orelse return false;
             var setting = setting_change.onOffSettingChange(change.setting, change.enabled);
             setting.effort = effort;
             setting.picked = pick;
@@ -1286,20 +1289,20 @@ pub fn Commands(comptime App: type) type {
 
         /// The steps of a picker pick after its effort, once the effort's check allows it or none asks: the speed's check,
         /// then the model (R2.1). A half-applied pick never shows: the speed and the effort apply with the model.
-        pub fn continuePickedModel(app: *App, agent: *AppAgent, pick: setting_change.PickedModel, effort: types.ReasoningEffort) !void {
-            if (try holdPickedSpeed(app, agent, pick, effort)) return;
-            try startPickedModel(app, agent, pick, effort);
+        pub fn continuePickedModel(app: *App, agent: *AppAgent, pick: setting_change.PickedModel, effort: types.ReasoningEffort, picked: ?model_capabilities.Capabilities) !void {
+            if (try holdPickedSpeed(app, agent, pick, effort, picked)) return;
+            try startPickedModel(app, agent, pick, effort, picked);
         }
 
         /// Changes the model to a picker pick's model, with the pick's effort and speed. Runs once every check that asks
         /// has allowed the pick.
-        pub fn startPickedModel(app: *App, agent: *AppAgent, pick: setting_change.PickedModel, effort: types.ReasoningEffort) !void {
+        pub fn startPickedModel(app: *App, agent: *AppAgent, pick: setting_change.PickedModel, effort: types.ReasoningEffort, picked: ?model_capabilities.Capabilities) !void {
             try startModelChange(app, agent, .{
                 .from = provider_runtime.modelOf(app, agent),
                 .to = pick.model,
                 .announce = false,
                 .picker = .{ .effort = effort, .fast_mode = pick.fast_mode, .ultrafast_mode = pick.ultrafast_mode },
-            });
+            }, picked);
         }
 
         /// Gives back the draft a card's "Change model" set aside when it
@@ -1518,7 +1521,7 @@ pub fn Commands(comptime App: type) type {
                 .to = resolved,
                 .announce = announce,
                 .picker = null,
-            });
+            }, null);
         }
 
         /// Whether a `/fast` or `/ultrafast` change is saved. Each saves the
@@ -1602,9 +1605,11 @@ pub fn Commands(comptime App: type) type {
 
         /// Changes the model: at once when no trusted PreModelSwitch hook would run, and otherwise on the hook gate, which
         /// the tick finishes (R2.1). A busy gate, or a gate that cannot start, refuses the change with a notice (R4.2).
-        fn startModelChange(app: *App, agent: *AppAgent, change: app_hook_gate_runtime.ModelChange) !void {
-            if (comptime !@hasField(App, "hook_gate")) return applyModelChange(app, agent, change);
-            if (std.mem.eql(u8, change.from, change.to)) return applyModelChange(app, agent, change);
+        /// `picked` is the capabilities of a picker pick's model, read once by the pick. It is used only when the change applies
+        /// now; a change that a hook holds reads them again when it finishes.
+        fn startModelChange(app: *App, agent: *AppAgent, change: app_hook_gate_runtime.ModelChange, picked: ?model_capabilities.Capabilities) !void {
+            if (comptime !@hasField(App, "hook_gate")) return applyModelChange(app, agent, change, picked);
+            if (std.mem.eql(u8, change.from, change.to)) return applyModelChange(app, agent, change, picked);
             const lifecycle = app_agent_runtime.Runtime(App).lifecycleContext(app, agent);
             const session_id = app_session_runtime.Runtime(App).activeSessionId(agent);
             const started = app.hook_gate.begin(lifecycle, .{ .model = change }, @intFromPtr(agent), session_id) catch |err| {
@@ -1617,13 +1622,13 @@ pub fn Commands(comptime App: type) type {
                 }
                 return;
             };
-            if (!started) try applyModelChange(app, agent, change);
+            if (!started) try applyModelChange(app, agent, change, picked);
         }
 
         /// The model change itself and what follows it, once no hook refuses it: replaces the model, starts the
         /// PostModelSwitch check, then finishes what the change asked for. A picker change sets its effort and speed; a
         /// typed change prints its announcement. Both save the choice. Runs on the UI thread.
-        fn applyModelChange(app: *App, agent: *AppAgent, change: app_hook_gate_runtime.ModelChange) !void {
+        fn applyModelChange(app: *App, agent: *AppAgent, change: app_hook_gate_runtime.ModelChange, picked: ?model_capabilities.Capabilities) !void {
             var arena_state = std.heap.ArenaAllocator.init(app.alloc);
             defer arena_state.deinit();
             // Copied before the change: replacing the model frees the text it was holding.
@@ -1632,7 +1637,7 @@ pub fn Commands(comptime App: type) type {
             try applyResolvedModel(app, agent, change.to);
             if (model_changed) app_agent_runtime.announceModelSwitch(app, agent, previous, change.to);
             settleStartModel(app);
-            if (change.picker) |choice| return finishPickerChoice(app, agent, change.to, choice);
+            if (change.picker) |choice| return finishPickerChoiceFrom(app, agent, change.to, choice, picked orelse model_capabilities.resolveForApp(App, app, change.to));
             if (model_changed and fastModeOf(app, agent)) {
                 try applyFastMode(app, agent, false, false, false);
             }
@@ -1654,14 +1659,18 @@ pub fn Commands(comptime App: type) type {
             );
         }
 
-        /// The model picker's steps once its model applies: the effort it chose, the speed, the announcement, and the saved choice.
+        /// The model picker's steps once its model applies, reading `model`'s capabilities once for them.
         fn finishPickerChoice(app: *App, agent: *AppAgent, model: []const u8, choice: app_hook_gate_runtime.PickerChoice) !void {
+            return finishPickerChoiceFrom(app, agent, model, choice, model_capabilities.resolveForApp(App, app, model));
+        }
+
+        /// The model picker's steps once its model applies: the effort it chose, the speed, the announcement, and the saved
+        /// choice. `capabilities` is `model`'s, read once by the caller and decides all three.
+        fn finishPickerChoiceFrom(app: *App, agent: *AppAgent, model: []const u8, choice: app_hook_gate_runtime.PickerChoice, capabilities: model_capabilities.Capabilities) !void {
             var patch = app_session_runtime.SessionPreferencePatch{
                 .provider = provider_runtime.providerOf(app, agent),
                 .model = model,
             };
-            // One read of the picked model's capabilities decides the effort, the speed, and the announcement.
-            const capabilities = model_capabilities.resolveForApp(App, app, model);
             const provider = provider_runtime.providerOf(app, agent);
             if (capabilities.reasoning_efforts.len > 0) {
                 try applyEffort(app, agent, choice.effort, .none, false);
@@ -1721,7 +1730,7 @@ pub fn Commands(comptime App: type) type {
             switch (taken.change) {
                 .model => |change| {
                     const target = if (change.picker != null) modelChoiceTarget(app) orelse agents.screenAgentOf(app) else agents.screenAgentOf(app);
-                    try applyModelChange(app, target, change);
+                    try applyModelChange(app, target, change, null);
                 },
                 .permission_mode, .setting, .model_switched => unreachable,
             }
@@ -1768,7 +1777,7 @@ pub fn Commands(comptime App: type) type {
         pub fn adoptStartModel(app: *App, agent: *AppAgent, model: []const u8, fast_mode: bool) !void {
             // Not asked of the hooks or announced: the token-pass start model is picked for the person.
             try applyResolvedModel(app, agent, model);
-            if (app.fast_mode != fast_mode) try applyFastMode(app, agent, fast_mode, false, false);
+            if (fastModeOf(app, agent) != fast_mode) try applyFastMode(app, agent, fast_mode, false, false);
         }
 
         /// The line a model change writes: the view's own for the agent on
@@ -3630,6 +3639,75 @@ test "session_commands picker choice for a hidden subagent warns about Token Pas
     try Commands(FakeApp).finishPickerChoice(&app, &hidden, "zai/glm-5.3", .{ .effort = .auto, .fast_mode = true, .ultrafast_mode = false });
 
     try expectTranscriptContains(&app, "Fast mode bills AI Gateway credits, not Token Pass.");
+}
+
+test "session_commands picker choice for a hidden subagent does not warn from the screen's fast mode" {
+    const alloc = std.testing.allocator;
+    const model_catalog = @import("../gateway/model_catalog.zig");
+    var entries = [_]model_catalog.ModelCatalogEntry{
+        .{ .id = @constCast("zai/glm-5.3"), .model_type = @constCast("language"), .token_pass = true },
+    };
+    token_pass_team.clear();
+    defer token_pass_team.clear();
+    token_pass_team.publishCatalog(&entries);
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "zai/glm-5.3");
+    defer app.deinit();
+    app.setGatewayControls("zai/glm-5.3", &.{}, true);
+    // The screen is on fast mode and the hidden subagent is off it, so the warning must not follow the screen.
+    app.fast_mode = true;
+    app.hidden_fast_mode = false;
+    var hidden: @FieldType(FakeApp, "main_agent") = .{};
+
+    try Commands(FakeApp).finishPickerChoice(&app, &hidden, "zai/glm-5.3", .{ .effort = .auto, .fast_mode = false, .ultrafast_mode = false });
+
+    try std.testing.expect(std.mem.find(u8, app.text(), "Fast mode bills AI Gateway credits, not Token Pass.") == null);
+}
+
+test "session_commands adoptStartModel keeps a hidden subagent's fast mode when it already matches" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "zai/glm-5.3");
+    defer app.deinit();
+    app.setGatewayControls("zai/glm-5.3", &.{}, true);
+    // The screen is off fast mode and the hidden subagent is on it, so asking for fast mode changes nothing.
+    app.fast_mode = false;
+    app.hidden_fast_mode = true;
+    var hidden: @FieldType(FakeApp, "main_agent") = .{};
+
+    try Commands(FakeApp).adoptStartModel(&app, &hidden, "zai/glm-5.3", true);
+
+    try std.testing.expect(!app.fast_mode);
+    try std.testing.expect(app.hidden_fast_mode);
+    try std.testing.expectEqual(@as(usize, 0), app.capability_reads);
+    try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
+    try std.testing.expect(std.mem.find(u8, app.text(), "Fast mode") == null);
+}
+
+test "session_commands adoptStartModel changes only the hidden subagent's fast mode when it differs" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "zai/glm-5.3");
+    defer app.deinit();
+    app.setGatewayControls("zai/glm-5.3", &.{}, true);
+    // The screen is on fast mode and the hidden subagent is off it, so only the subagent's mode may change.
+    app.fast_mode = true;
+    app.hidden_fast_mode = false;
+    var hidden: @FieldType(FakeApp, "main_agent") = .{};
+
+    try Commands(FakeApp).adoptStartModel(&app, &hidden, "zai/glm-5.3", true);
+
+    try std.testing.expect(app.fast_mode);
+    try std.testing.expect(app.hidden_fast_mode);
+}
+
+test "session_commands selectModelFromPicker with a speed reads the picked model's capabilities once" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-4o");
+    defer app.deinit();
+    app.setGatewayControls("anthropic/claude-opus-4.6", &.{}, true);
+
+    try Commands(FakeApp).selectModelFromPicker(&app, (&app).agent(), "anthropic/claude-opus-4.6", .auto, true, false);
+
+    try std.testing.expect(app.fast_mode);
+    try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
 }
 
 test "session_commands fast on for a hidden subagent warns about Token Pass fast from the subagent's fast mode" {

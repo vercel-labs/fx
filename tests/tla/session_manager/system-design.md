@@ -2327,7 +2327,9 @@ cached prompt prefix):
     publish is credited. Each
     turn's start writes the entry at once, one index line per turn, so the
     credit survives a crash before the close even when another window
-    worked meanwhile. Opening a session, even another host's newer one, and
+    worked meanwhile, and its end writes it once more so the listed time
+    and turn count are final without waiting for a close (D107). Opening a
+    session, even another host's newer one, and
     leaving it without a turn changes no `opened` entry. `-c`
     (`.last_opened`) then picks the session the host last worked in, not the
     one it last opened.
@@ -2477,11 +2479,58 @@ not drop the cached prompt):
   would get; or a field on the `user` piece, which an older fx's strict
   reader rejects with the whole session.
 
+- **D107 Decision:** the index entry is a cache of what a listing shows of
+  a session, and it says which log it came from. A listing re-reads a
+  session's log only when the entry's stamp differs from that log's own
+  length and modification time, so an entry a crash, a closed tab, or an
+  older fx left behind is repaired by the next listing instead of staying
+  wrong until that session is opened.
+  - **Why the stamp, and not only a better writer.** The entry was kept
+    right by guessing, on each append, whether that append had changed
+    what a listing shows. A guess misses paths it does not name: a commit
+    and a counted interruption wrote no entry, so an open session showed
+    its turn's start time and one turn too few, and a close that never
+    came, from a crash or a closed tab, left it that way for good. A cache
+    that says what it was made from cannot be wrong for long, whoever
+    wrote it.
+  - **Write:** a turn's start still writes the entry at once, which is what
+    credits the host for `-c` (D104); a turn's end now writes it too, so
+    the common case costs no re-read. Nothing else writes between them, so
+    a long turn still writes two entries, not one per line.
+  - **Read:** `list` and `resolve` stat each live root's log, one stat per
+    entry, and re-read the log of the entries whose stamp differs. The
+    re-read is the same backward scan a resume does, and the entry is
+    written again from it with the host times the index alone holds
+    carried over. The work happens on the picker's worker, never on the
+    input path.
+  - **Formats:** the log, the snapshot, and the index keep their fields;
+    a `put` gains `log` and `log_mtime`. An entry without them, as older
+    fx wrote, is re-read once and then matches. A `rebuild` writes the
+    same stamp.
+  - **Failed repair:** a log that will not read leaves its entry as it is;
+    `fx session recover` is where a damaged session gets fixed (D70).
+  - **Model:** `tests/tla/session_manager/Catalog.tla` `FreshListing`
+    holds that, at rest, every listed session shows the turn count its log
+    holds, unless a crash dropped that write and no listing has read the
+    log again yet; `EndTurn` owes the write, `Crash` records what it
+    dropped, and `Repair` is the listing that reads the log again. Two
+    planted bugs must break it: a turn's end that writes no entry, and a
+    crash that forgets which writes it dropped.
+
+  **Why:** the resume list is the one screen a person uses to choose what
+  to go back to, and it showed times and turn counts that the sessions
+  themselves did not hold. **Alternative:** write the entry at every
+  message and every turn's end only, with no stamp, which is right until
+  the first lost write and wrong forever after; or rebuild the index on
+  every listing, which reads every log.
+
 ## Design Risks And Failure Behavior
 
 - **Stale index.** A crash between publish and the index append hides a
   session until rebuild; `list` self-heals missing folders
-  (`Catalog.tla`).
+  (`Catalog.tla`). A crash between a log's append and its index write
+  leaves that entry behind its log, and the next listing reads the log
+  again and repairs it (D107, `Catalog.tla` `FreshListing`).
 - **Wrong snapshot.** Snapshots are derived and can be ignored; a test
   requires fold equivalence (`ResumeSnapshot.tla`). A state too large
   for one line gets no snapshot: the append succeeds, the diagnostic says
