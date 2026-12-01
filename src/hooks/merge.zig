@@ -546,29 +546,21 @@ test "merge keeps the deny of a blocking hook that fx cancelled, with no failure
     try std.testing.expectEqual(@as(usize, 0), outcome.notices.len);
 }
 
-/// Counts the new allocations made through it; resizes and frees pass through uncounted.
+/// Counts the new allocations made through it. It never grows a block in place, so a growth is always a new
+/// allocation and the count does not depend on where the backing allocator put the last block, as
+/// `testing_allocator.no_resize` does for code that may import it.
 const CountingAllocator = struct {
     backing: std.mem.Allocator,
     allocations: usize = 0,
 
     fn allocator(self: *CountingAllocator) std.mem.Allocator {
-        return .{ .ptr = self, .vtable = &.{ .alloc = countAlloc, .resize = countResize, .remap = countRemap, .free = countFree } };
+        return .{ .ptr = self, .vtable = &.{ .alloc = countAlloc, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap, .free = countFree } };
     }
 
     fn countAlloc(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
         const self: *CountingAllocator = @ptrCast(@alignCast(ptr));
         self.allocations += 1;
         return self.backing.rawAlloc(len, alignment, ret_addr);
-    }
-
-    fn countResize(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
-        const self: *CountingAllocator = @ptrCast(@alignCast(ptr));
-        return self.backing.rawResize(memory, alignment, new_len, ret_addr);
-    }
-
-    fn countRemap(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
-        const self: *CountingAllocator = @ptrCast(@alignCast(ptr));
-        return self.backing.rawRemap(memory, alignment, new_len, ret_addr);
     }
 
     fn countFree(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
