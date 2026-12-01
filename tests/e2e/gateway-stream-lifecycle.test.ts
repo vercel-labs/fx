@@ -5627,6 +5627,48 @@ describe("gateway stream lifecycle", () => {
     }
   });
 
+  test("ask keeps a Hangul reply when the request has an invalid word before an English clause", async () => {
+    const root = createFixtureRoot("response-language-invalid-word");
+    const hangul = "잠금 파일이 다시 손상되었습니다. 즉시 확인하겠습니다.";
+    const gateway = startGateway(() => fakeGatewayFinalText(hangul));
+    try {
+      const result = await runFx(["ask", "--json", "--auto", "--no-save", "Bunu 1and Korece yaz. The lockfile is broken again."], {
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway, join(root.root, "trace.log")),
+        timeoutMs: 15_000,
+      });
+
+      expect({ code: result.code, stderr: result.stderr }).toEqual({ code: 0, stderr: "" });
+      expect(parseAskJson(result.stdout).output).toBe(hangul);
+      expect(gateway.requestCount()).toBe(1);
+      expect(gateway.requests[0]!.body).not.toContain("The previous candidate used a different language");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
+  test("ask keeps an English reply that quotes 40 unquoted Han letters", async () => {
+    const root = createFixtureRoot("response-language-quoted-han");
+    const reply = `The README says: ${"中文".repeat(20)}`;
+    const gateway = startGateway(() => fakeGatewayFinalText(reply));
+    try {
+      const result = await runFx(["ask", "--json", "--auto", "--no-save", "What does the README say?"], {
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway, join(root.root, "trace.log")),
+        timeoutMs: 15_000,
+      });
+
+      expect({ code: result.code, stderr: result.stderr }).toEqual({ code: 0, stderr: "" });
+      expect(parseAskJson(result.stdout).output).toBe(reply);
+      expect(gateway.requestCount()).toBe(1);
+      expect(gateway.requests[0]!.body).not.toContain("The previous candidate used a different language");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
   test("legacy tool projection preserves surviving calls and replay through saved resume", async () => {
     for (const { tool, input } of [
       { tool: "terminal", input: { action: "read", session_id: "missing" } },
