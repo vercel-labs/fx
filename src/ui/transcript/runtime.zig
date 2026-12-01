@@ -8740,6 +8740,10 @@ pub const TranscriptRuntime = struct {
         return transcript_store.retintEntriesForTheme(self, alloc, from, to);
     }
 
+    pub fn redrawEntriesInActiveStyles(self: *TranscriptRuntime, alloc: Allocator) !void {
+        return transcript_store.redrawEntriesInActiveStyles(self, alloc);
+    }
+
     pub fn setTranscriptPresentationDepth(
         self: *TranscriptRuntime,
         alloc: Allocator,

@@ -840,6 +840,10 @@ test "the notes count keeps its laws on fuzzed replies" {
     });
 }
 
+test "every saved input of the compaction_progress fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").compaction_progress);
+}
+
 test "a checkpoint's provider block survives a round trip on fuzzed bytes" {
     try std.testing.fuzz({}, fuzzProviderBlock, .{
         .corpus = &(@import("fuzz_seed").slices(.{

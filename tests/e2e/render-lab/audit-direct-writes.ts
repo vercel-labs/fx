@@ -104,6 +104,7 @@ const allowlist: AllowRule[] = [
   rule("src/core/subagent/tool_host.zig", "(?:waitForRuns|startBlocked|finish|waitInSettleGap|expectEndedWithoutReport)", /debug_print/, "tests", "test diagnostics"),
   rule("src/protocol/spec/schemas.zig", "(?:parseSpecFile|checkRefs|expectMetaObjectKeys|printTableFailure|tableValues|requireField|requireStringField|checkBacktickedNames)", /debug_print/, "tests", "test diagnostics"),
   rule("src/ui/transcript/tool_group_projection.zig", "expectNoRawMcpEscapesForTest", /debug_print/, "tests", "test diagnostics"),
+  rule("src/fuzz_seed.zig", "expectSavedSlices", /debug_print/, "tests", "test diagnostics: names the saved fuzz input that has no length in front"),
 ];
 
 function rule(
