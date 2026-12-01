@@ -669,10 +669,27 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        pub fn expireTerminalInputGestures(app: *App, agent: *AppAgent, now: i64) void {
+        pub fn expireTerminalInputGestures(app: *App, agent: *AppAgent, now: i64) !void {
             expireCtrlCExitArm(app, now);
             expireEscClearArm(app, now);
             expireEscapeInterruptArm(app, agent, now);
+            try endStalledPaste(app, now);
+        }
+
+        /// Ends a sign-in paste that has had no bytes for a while: its end
+        /// marker is lost, so the keys that follow are the person's. Its text
+        /// was a secret and is only part of the paste, so it is dropped.
+        fn endStalledPaste(app: *App, now: i64) !void {
+            if (!app.input_runtime.paste.stalled(now)) return;
+            app.input_runtime.paste.resetSecretWithTrace(.stalled);
+            app.terminal_input_runtime.resetEscapeDecoder();
+            shell_runtime.resumeResizeCursorProbeAfterPaste(&app.terminal_input_runtime.terminal_cursor_probe, now);
+            app.shell.render_requests.request(.footer);
+            try app.writeDomainNotice(.{
+                .topic = "input",
+                .tone = .warning,
+                .body = "The paste stopped before it finished, so fx dropped it. Paste again.",
+            }, true);
         }
 
         fn terminalDecodeContext(
@@ -833,7 +850,7 @@ pub fn Runtime(comptime App: type) type {
 
         pub fn flushPendingEscape(app: *App, agent: *AppAgent, input_escape_timeout_ms: i64) !void {
             const now = io_mod.milliTimestamp();
-            expireTerminalInputGestures(app, agent, now);
+            try expireTerminalInputGestures(app, agent, now);
             const ingress = app.terminal_input_runtime.flushTerminalAction(
                 now,
                 input_escape_timeout_ms,
@@ -845,14 +862,7 @@ pub fn Runtime(comptime App: type) type {
                     .action => |decoded| {
                         std.debug.assert(decoded.action == .escape);
                         disarmCtrlCExit(app, "semantic_action");
-                        if (comptime runtime_profile.allows(App, .native_auth)) {
-                            if (authPickerPasteHiddenByPrompt(app, agent)) {
-                                debug_trace.logf("input", "auth picker paste key dropped action=escape reason=prompt_shows", .{});
-                                return;
-                            }
-                        }
                         defer settleModelPickerDraft(app);
-                        defer endAuthPickerPasteIfPickerClosed(app);
                         try resolveEscape(app, agent, decoded.cancel_pending, now);
                     },
                     .paste_byte, .raw => unreachable,
@@ -996,6 +1006,7 @@ pub fn Runtime(comptime App: type) type {
                     syncCatalogMenus(app, agent);
                     settleModelPickerDraft(app);
                 }
+                app.input_runtime.paste.noteDeliveryEnded(io_mod.milliTimestamp());
             }
         }
 
@@ -1155,15 +1166,7 @@ pub fn Runtime(comptime App: type) type {
 
             if (comptime runtime_profile.allows(App, .native_auth)) {
                 if (!modalPromptShows(app, agent)) {
-                    defer endAuthPickerPasteIfPickerClosed(app);
                     if (try app_auth_runtime.Runtime(App).routeAuthPickerByte(app, agent, byte)) return endArmedExitOnCtrlC(app, byte);
-                } else if (app.input_runtime.auth_picker_paste) {
-                    // The rest of a paste the picker took stays its own, so
-                    // a prompt that showed meanwhile never reads it as keys.
-                    if (!try app_auth_runtime.Runtime(App).routeAuthPickerByte(app, agent, byte)) {
-                        debug_trace.logf("input", "auth picker paste byte dropped reason=picker_closed_under_prompt", .{});
-                    }
-                    return;
                 }
             }
             if (try full_transcript_rt.routeByte(app, agent, byte)) return endArmedExitOnCtrlC(app, byte);
@@ -1218,10 +1221,6 @@ pub fn Runtime(comptime App: type) type {
                 else => if (!notAKey(resolved)) endArmedPresses(app, "semantic_action"),
             }
 
-            if (comptime runtime_profile.allows(App, .native_auth)) {
-                if (try routeAuthPickerPasteAction(app, resolved)) |route| return route;
-            }
-
             if (resolved == .escape) {
                 if (try full_transcript_rt.routeAction(app, agents.screenAgentOf(app), resolved)) {
                     _ = disarmEscapeInterrupt(app, "full_transcript");
@@ -1234,15 +1233,9 @@ pub fn Runtime(comptime App: type) type {
             }
 
             // A prompt over the sign-in or key picker hides it, so the picker
-            // sees none of its keys and no paste marker either: it would eat
-            // `.paste_start` and leave the pasted bytes to answer the prompt as
-            // keys. A paste still reaches an open sign-in code entry below.
-            if (authPickerTakesAction(app, resolved)) {
-                // A paste start the picker takes opens no paste capture: the
-                // picker reads the paste as its own keys.
-                if (resolved == .paste_start) app.input_runtime.auth_picker_paste = true;
-                return .done;
-            }
+            // sees none of its keys. A paste is never the picker's keys: the
+            // paste start below captures it whole.
+            if (authPickerTakesAction(app, resolved)) return .done;
 
             if (try full_transcript_rt.routeAction(app, agents.screenAgentOf(app), resolved)) {
                 // A Kitty Ctrl+C or Ctrl+L arrives as its byte, which the
@@ -1293,29 +1286,23 @@ pub fn Runtime(comptime App: type) type {
                 if (comptime runtime_profile.allows(App, .native_auth) and
                     @hasDecl(@TypeOf(app.auth), "signInCodeEntryActive"))
                 {
-                    if (app.auth.signInCodeEntryActive()) {
-                        paste_rt.beginPaste(app, screen_agent, max_input_len);
-                        return .done;
-                    }
+                    // A sign-in that takes a code opens its code entry for
+                    // the paste, unless a prompt hides it.
+                    if (!modalPromptShows(app, screen_agent)) app_auth_runtime.Runtime(App).openCodeEntryForPaste(app);
                 }
                 if (forkMenuAsking(screen_agent)) {
                     debug_trace.logf("input", "fork question ignored action=paste_start reason=not_an_answer", .{});
-                    paste_rt.beginPaste(app, screen_agent, max_input_len);
-                    return .done;
-                }
-                // The paste goes to the card's prompt owner, which drops it.
-                if (waitCardHoldsKeys(app, screen_agent)) {
+                } else if (waitCardHoldsKeys(app, screen_agent)) {
+                    // The paste goes to the card's prompt owner, which drops it.
                     debug_trace.logf("input", "wait card dropped paste reason=card_holds_keys", .{});
-                    paste_rt.beginPaste(app, screen_agent, max_input_len);
-                    return .done;
                 }
-                // A question or an approval takes the paste as its own input,
-                // never as an answer, so the menus and the sign-in it hides stay.
-                if (modalPromptShows(app, screen_agent)) {
-                    paste_rt.beginPaste(app, screen_agent, max_input_len);
-                    return .done;
+                // Only a paste into the composer closes the menus over it. A
+                // prompt or a card takes the paste as its own input, and a
+                // sign-in's entry takes it whole, so the menus and the
+                // sign-in behind them stay.
+                if (paste_rt.pasteCaptureTarget(app, screen_agent, max_input_len).owner == .composer) {
+                    dismissActiveMenusThenRedraw(app, screen_agent);
                 }
-                dismissActiveMenusThenRedraw(app, screen_agent);
                 paste_rt.beginPaste(app, screen_agent, max_input_len);
                 return .done;
             }
@@ -2643,61 +2630,12 @@ pub fn Runtime(comptime App: type) type {
             return agent.wait_card_prompt.isActive() and !agentsMenuActive(app);
         }
 
-        /// Whether the sign-in or key picker takes `action`. A prompt over the
-        /// picker hides it, so the picker sees none of its keys and no paste
-        /// start either: it would eat the start and leave the pasted text to
-        /// answer the prompt. Both a bracketed paste and a terminal paste
-        /// event ask here. A paste still reaches an open sign-in code entry.
-        pub fn authPickerTakesAction(app: *App, action: input_action.Action) bool {
+        /// Whether the sign-in or key picker takes `action` as its key. A
+        /// prompt over the picker hides it, so the picker sees none of its
+        /// keys. A paste marker is never its key (`routeAuthPickerEscapeAction`).
+        fn authPickerTakesAction(app: *App, action: input_action.Action) bool {
             if (modalPromptShows(app, agents.screenAgentOf(app))) return false;
             return app_auth_runtime.Runtime(App).routeAuthPickerEscapeAction(app, action);
-        }
-
-        /// Ends the picker's paste once its picker has closed with no prompt
-        /// over it, so later keys are the person's even if the end marker
-        /// never came. Under a prompt the paste stays marked: the rest of a
-        /// paste that closed its own picker, such as a key and Enter, still
-        /// reaches no prompt.
-        fn endAuthPickerPasteIfPickerClosed(app: *App) void {
-            if (comptime !@hasField(App, "auth")) return;
-            if (!app.input_runtime.auth_picker_paste) return;
-            if (app.auth.signInEntryActive() or app.auth.apiKeyEntryActive()) return;
-            app.input_runtime.auth_picker_paste = false;
-            debug_trace.logf("input", "auth picker paste ended reason=picker_closed", .{});
-        }
-
-        fn authPickerPasteHiddenByPrompt(app: *App, agent: *AppAgent) bool {
-            if (comptime !@hasField(App, "auth")) return false;
-            return app.input_runtime.auth_picker_paste and modalPromptShows(app, agent);
-        }
-
-        /// Keeps the rest of a paste the sign-in or key picker took away from
-        /// a prompt that showed meanwhile: its keys, Esc included, go to the
-        /// picker or nowhere. Its end marker, or a new paste, ends it. Null
-        /// when the action is routed as usual.
-        fn routeAuthPickerPasteAction(app: *App, resolved: input_action.Action) !?ResolvedEscapeRoute {
-            switch (resolved) {
-                .paste_start, .paste_end => {
-                    const was_open = app.input_runtime.auth_picker_paste;
-                    app.input_runtime.auth_picker_paste = false;
-                    if (resolved == .paste_end and was_open and modalPromptShows(app, agents.screenAgentOf(app))) return .done;
-                    return null;
-                },
-                else => {},
-            }
-            if (!app.input_runtime.auth_picker_paste) return null;
-            if (!modalPromptShows(app, agents.screenAgentOf(app))) {
-                endAuthPickerPasteIfPickerClosed(app);
-                return null;
-            }
-            switch (resolved) {
-                // The raw byte path keeps it with the picker as well.
-                .remapped_byte => |byte| return .{ .remapped_byte = byte },
-                .escape => {},
-                else => if (app_auth_runtime.Runtime(App).routeAuthPickerEscapeAction(app, resolved)) return .done,
-            }
-            debug_trace.logf("input", "auth picker paste key dropped action={s} reason=prompt_shows", .{@tagName(resolved)});
-            return .done;
         }
 
         /// Whether a question, an approval, or a wait card shows on
@@ -5910,7 +5848,7 @@ test "app_input_runtime double Escape interrupts an active operation with arm, e
     try std.testing.expect(app.agent().stream.active);
 
     // A press outside the window re-arms instead of cancelling.
-    Runtime(RoutingFakeApp).expireTerminalInputGestures(
+    try Runtime(RoutingFakeApp).expireTerminalInputGestures(
         &app,
         (&app).agent(),
         101 + gesture_state.escape_interrupt_window_ms,
@@ -5960,7 +5898,7 @@ test "app_input_runtime armed interrupt disarms when the active operation settle
     try std.testing.expect(app.input_runtime.gestures.escapeInterruptArmed());
 
     app.agent().stream.active = false;
-    Runtime(RoutingFakeApp).expireTerminalInputGestures(&app, (&app).agent(), 101);
+    try Runtime(RoutingFakeApp).expireTerminalInputGestures(&app, (&app).agent(), 101);
     try std.testing.expect(!app.input_runtime.gestures.escapeInterruptArmed());
     try std.testing.expect(!app.agent().worker.cancel_requested);
 }
@@ -13145,18 +13083,23 @@ test "app_input_runtime a card that shows mid-paste over the key field or a devi
                 },
             }
             // The paste is over, so the next typed key is the prompt's again.
-            try std.testing.expect(!app.input_runtime.auth_picker_paste);
+            try std.testing.expect(!app.input_runtime.paste.active());
         }
     }
 }
 
-test "app_input_runtime a picker paste that never ends stops at its picker, so a later card takes typed keys" {
+test "app_input_runtime a picker paste that never ends stops after a stall, so typed keys close the field and answer a later card" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
     app.auth.openApiKeyPicker(alloc);
-    // The end marker never comes, and typed Ctrl+C closes the key field.
+    // The end marker never comes, so the paste stalls and ends, and the
+    // person's Ctrl+C then closes the key field.
     try feedRoutingBytes(&app, "\x1b[200~ab");
+    try passStalledSignInPaste(&app);
+    try std.testing.expect(!app.input_runtime.paste.active());
+    try std.testing.expectEqualStrings("The paste stopped before it finished, so fx dropped it. Paste again.", app.notice_body.items);
+    try std.testing.expectEqual(@as(usize, 0), app.auth.pickerView().api_key_mask_count);
     try feedRoutingBytes(&app, "\x03");
     try std.testing.expect(!app.auth.apiKeyEntryActive());
 
@@ -13164,7 +13107,6 @@ test "app_input_runtime a picker paste that never ends stops at its picker, so a
     try feedRoutingBytes(&app, "\r");
 
     try std.testing.expectEqual(@as(usize, 1), app.wait_card_answers);
-    try std.testing.expect(!app.input_runtime.auth_picker_paste);
 }
 
 test "app_input_runtime a picker paste that never ends does not follow the person into a reopened key field" {
@@ -13173,8 +13115,9 @@ test "app_input_runtime a picker paste that never ends does not follow the perso
     defer app.deinit();
     app.auth.openApiKeyPicker(alloc);
     try feedRoutingBytes(&app, "\x1b[200~ab");
+    try passStalledSignInPaste(&app);
     try feedRoutingBytes(&app, "\x03");
-    try std.testing.expect(!app.input_runtime.auth_picker_paste);
+    try std.testing.expect(!app.input_runtime.paste.active());
 
     // The person opens the key field again, and a card shows over it.
     app.auth.openApiKeyPicker(alloc);
@@ -13198,6 +13141,102 @@ test "app_input_runtime a lone Esc that ends a read in a picker's paste never re
     try std.testing.expect(app.agent().wait_card_prompt.isActive());
     try std.testing.expectEqual(@as(usize, 0), app.wait_card_answers);
     try std.testing.expect(!app.agent().worker.cancel_requested);
+}
+
+const TestSignInPicker = enum { device_sign_in, api_key_entry };
+
+fn openTestSignInPicker(app: *RoutingFakeApp, alloc: std.mem.Allocator, picker: TestSignInPicker) !void {
+    switch (picker) {
+        .device_sign_in => try enterPendingTestSignIn(app, alloc, false),
+        .api_key_entry => app.auth.openApiKeyPicker(alloc),
+    }
+}
+
+fn testSignInPickerOpen(app: *RoutingFakeApp, picker: TestSignInPicker) bool {
+    return switch (picker) {
+        .device_sign_in => app.auth.signInEntryActive(),
+        .api_key_entry => app.auth.apiKeyEntryActive(),
+    };
+}
+
+/// Runs the input clock past the point where a sign-in paste with no new
+/// read has stalled.
+fn passStalledSignInPaste(app: *RoutingFakeApp) !void {
+    try Runtime(RoutingFakeApp).expireTerminalInputGestures(app, app.agent(), io_mod.milliTimestamp() + 5_000);
+}
+
+test "app_input_runtime an Esc in a sign-in paste that never ends closes no picker, and a later card still takes typed keys" {
+    const alloc = std.testing.allocator;
+    // A Kitty Esc, and an Esc that the next byte resolves at once.
+    for ([_][]const u8{ "\x1b[27u", "\x1b\x1b" }) |esc| {
+        for ([_]TestSignInPicker{ .device_sign_in, .api_key_entry }) |picker| {
+            var app = try RoutingFakeApp.init(alloc);
+            defer app.deinit();
+            try openTestSignInPicker(&app, alloc, picker);
+            try feedRoutingBytes(&app, "\x1b[200~ab");
+            try feedRoutingBytes(&app, esc);
+            app.agent().wait_card_prompt.active = true;
+
+            // The end marker never comes, so the paste stalls and ends.
+            try passStalledSignInPaste(&app);
+            try feedRoutingBytes(&app, "\r");
+
+            try std.testing.expectEqual(@as(usize, 1), app.wait_card_answers);
+            // The Esc was part of the paste, so it closed no picker.
+            try std.testing.expect(testSignInPickerOpen(&app, picker));
+        }
+    }
+}
+
+test "app_input_runtime a sign-in that closes by itself during a paste that never ends leaves a later card its keys" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try enterPendingTestSignIn(&app, alloc, false);
+    try feedRoutingBytes(&app, "\x1b[200~ab");
+    // The sign-in fails or finishes on its own, with no key pressed.
+    _ = app.auth.popPickerStage(alloc);
+    try std.testing.expect(!app.auth.signInEntryActive());
+    app.agent().wait_card_prompt.active = true;
+
+    try passStalledSignInPaste(&app);
+    try feedRoutingBytes(&app, "\r");
+
+    try std.testing.expectEqual(@as(usize, 1), app.wait_card_answers);
+}
+
+test "app_input_runtime a sign-in paste whose first read holds Ctrl+C answers no card that shows before its second read" {
+    const alloc = std.testing.allocator;
+    for ([_]TestSignInPicker{ .device_sign_in, .api_key_entry }) |picker| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try openTestSignInPicker(&app, alloc, picker);
+        try feedRoutingBytes(&app, "\x1b[200~ab\x03");
+        app.agent().wait_card_prompt.active = true;
+        // Typed, `1` then Enter would answer the card. They are the rest of
+        // the paste.
+        try feedRoutingBytes(&app, "1\r\x1b[201~");
+
+        try std.testing.expectEqual(@as(usize, 0), app.wait_card_answers);
+        try std.testing.expect(app.agent().wait_card_prompt.isActive());
+        try std.testing.expectEqual(@as(usize, 0), app.agent().wait_card_prompt.selected);
+
+        // The paste is over, so a typed Enter is the card's.
+        try feedRoutingBytes(&app, "\r");
+        try std.testing.expectEqual(@as(usize, 1), app.wait_card_answers);
+    }
+}
+
+test "app_input_runtime control bytes in a key-field paste close nothing, and its text fills the field" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.auth.openApiKeyPicker(alloc);
+    try feedRoutingBytes(&app, "\x1b[200~sk-a\x03\x04b\x1b[201~");
+
+    try std.testing.expect(app.auth.apiKeyEntryActive());
+    try std.testing.expectEqual(@as(usize, 5), app.auth.pickerView().api_key_mask_count);
+    try std.testing.expect(!app.input_runtime.paste.active());
 }
 
 const RoutingDraftKind = enum {

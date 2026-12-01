@@ -168,12 +168,12 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn reportTextTooLarge(app: *App, kept: @FieldType(@TypeOf(app.terminal_input_runtime.pending_clipboard_read), "paste_event_text")) !void {
-            if (kept.owner == .auth_code) {
+            if (kept.owner == .auth_code or kept.owner == .auth_picker) {
                 app.shell.render_requests.request(.footer);
                 try app.writeDomainNotice(.{
                     .topic = "auth",
                     .tone = .@"error",
-                    .body = "The authorization code is too long.",
+                    .body = if (kept.owner == .auth_code) "The authorization code is too long." else "The pasted key is too long.",
                 }, true);
                 return;
             }
@@ -181,7 +181,7 @@ pub fn Runtime(comptime App: type) type {
                 .composer => .composer,
                 .question_freeform => .question_freeform,
                 .approval_amendment => .approval_amendment,
-                .none, .decision_prompt, .auth_code => {
+                .none, .decision_prompt, .auth_code, .auth_picker => {
                     debug_trace.logf(
                         "clipboard",
                         "clipboard text dropped bytes={d} owner={s} reason=unsupported_too_large_owner",
@@ -229,29 +229,23 @@ pub fn Runtime(comptime App: type) type {
                 _ = app_agents_runtime.Runtime(App).closeMenu(app);
             }
             const input_rt = app_input_runtime.Runtime(App);
-            if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "signInEntryActive")) {
-                if (input_rt.authPickerTakesAction(app, .paste_start)) {
-                    try dropPasteEvent(app, "auth_screen");
-                    return;
-                }
-            }
-
             const paste_rt = input_paste_runtime.PasteEditRuntime(App);
             const agent = agents.screenAgentOf(app);
+            // As with a bracketed paste, a sign-in that takes a code opens its
+            // code entry for the paste, unless a prompt hides it.
+            if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "signInEntryActive")) {
+                if (!input_rt.modalPromptShows(app, agent)) app_auth_runtime.Runtime(App).openCodeEntryForPaste(app);
+            }
             const limits = inputLimitsForApp(App);
             const capture = paste_rt.pasteCaptureTarget(app, agent, limits.composer_bytes);
-            if (capture.owner == .decision_prompt) {
-                try dropPasteEvent(app, "decision_prompt");
+            if (!paste_rt.captureTakesText(app, capture.owner)) {
+                try dropPasteEvent(app, @tagName(capture.owner));
                 return;
             }
-            // The sign-in code belongs to the open sign-in entry, so its paste
-            // keeps the entry open, and a prompt takes a paste as its own
-            // input, so the menus behind it stay, as with a bracketed paste.
-            var sign_in_code_entry = false;
-            if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "signInCodeEntryActive")) {
-                sign_in_code_entry = app.auth.signInCodeEntryActive();
-            }
-            if (!sign_in_code_entry and !input_rt.modalPromptShows(app, agent)) input_rt.dismissActiveMenusThenRedraw(app, agent);
+            // Only a paste into the composer closes the menus over it. A
+            // sign-in's paste keeps its entry open, and a prompt takes a
+            // paste as its own input, as with a bracketed paste.
+            if (capture.owner == .composer) input_rt.dismissActiveMenusThenRedraw(app, agent);
 
             const image_allowed = capture.owner == .composer and !paste_rt.composerBorrowedAsQuery(app);
             const mime = clipboard_protocol.pickPasteMime(event.mimes.items, image_allowed) orelse {
@@ -819,10 +813,11 @@ test "terminal clipboard listing while decision prompt is open sends no request 
     try TestStd.testing.expectEqualStrings("this prompt doesn't take pasted text", app.notice_body.items);
 }
 
-test "terminal clipboard listing while API key or non-code sign-in is open drops with notice" {
+test "terminal clipboard paste event fills an open API key field, and a non-code sign-in drops it with notice" {
     const alloc = TestStd.testing.allocator;
 
-    // API key entry active.
+    // API key entry active: the key goes into the field, as a bracketed
+    // paste's does, and the field stays open.
     {
         var app = ClipboardTestFakeApp{ .alloc = alloc };
         defer app.deinit();
@@ -832,11 +827,20 @@ test "terminal clipboard listing while API key or non-code sign-in is open drops
 
         try deliverTestListing(&app, ":pw=c2VjcmV0MTIz", "text/plain");
         try Runtime(ClipboardTestFakeApp).collectFacts(&app);
+        try TestStd.testing.expectEqualStrings(
+            "\x1b]5522;type=read:pw=c2VjcmV0MTIz:name=UGFzdGUgZXZlbnQ=;dGV4dC9wbGFpbg==\x1b\\",
+            app.writtenBytes(),
+        );
 
-        try TestStd.testing.expectEqualStrings("", app.writtenBytes());
-        try TestStd.testing.expectEqual(@as(usize, 1), app.notice_count);
-        try TestStd.testing.expectEqual(TestTypes.NoticeTone.neutral, app.notice_tone.?);
-        try TestStd.testing.expectEqualStrings("this prompt doesn't take pasted text", app.notice_body.items);
+        deliverTestClipboardPacket(&app, "type=read:status=OK");
+        try deliverTestDataChunk(&app, "dGV4dC9wbGFpbg==", "sk-test-key");
+        deliverTestClipboardPacket(&app, "type=read:status=DONE");
+        try Runtime(ClipboardTestFakeApp).collectFacts(&app);
+
+        try TestStd.testing.expect(app.auth.apiKeyEntryActive());
+        try TestStd.testing.expectEqualStrings("sk-test-key", app.auth.api_key_input.items);
+        try TestStd.testing.expectEqual(@as(usize, 0), app.notice_count);
+        try TestStd.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     }
 
     // Sign-in screen without manual code entry support.
