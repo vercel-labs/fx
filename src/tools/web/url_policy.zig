@@ -24,7 +24,6 @@ pub const Error = error{
     NonPublicAddress,
     PortChanged,
     ProtocolChanged,
-    WriteFailed,
     OutOfMemory,
 };
 

@@ -179,8 +179,7 @@ const OutputView = struct {
 
 fn fetchConvertedOutcome(ctx: tool_dispatch.DispatchContext, url: []const u8, transport: http_fetch.Transport) tool_dispatch.DispatchError!FetchOutcome {
     var target = url_policy.normalize(ctx.allocator, url) catch |err| switch (err) {
-        // `url_policy.normalize` uses `std.Io.Writer.Allocating`, which reports OOM as `WriteFailed`.
-        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+        error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .failure = try fetchFailureBody(ctx.allocator, err, url) },
     };
     defer target.deinit(ctx.allocator);
@@ -657,7 +656,7 @@ test "FXC-2450: fetchConvertedOutcome returns OutOfMemory when URL normalization
     var saw_non_oom = false;
     var fail_index: usize = 0;
     while (fail_index < 256) : (fail_index += 1) {
-        var transport = MockTransport{};
+        var transport = MockTransport{ .content_type = "text/plain" };
         defer transport.deinit(alloc);
         var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
         const result = fetchConvertedOutcome(.{ .allocator = failing.allocator() }, "https://example.com/docs", transport.transport());
@@ -691,6 +690,7 @@ test "FXC-2450: fetchConvertedOutcome returns OutOfMemory when URL normalization
 test "FXC-2539: web_fetch transport failure path returns OutOfMemory at every allocation index" {
     const alloc = testing_allocator.no_resize;
 
+    var saw_non_oom = false;
     var fail_index: usize = 0;
     while (fail_index < 256) : (fail_index += 1) {
         var transport = MockTransport{ .err = error.OutOfMemory };
@@ -698,8 +698,12 @@ test "FXC-2539: web_fetch transport failure path returns OutOfMemory at every al
         var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
         const result = fetchConvertedOutcome(.{ .allocator = failing.allocator() }, "https://example.com/docs", transport.transport());
         try std.testing.expectError(error.OutOfMemory, result);
-        if (!failing.has_induced_failure) break;
+        if (!failing.has_induced_failure) {
+            saw_non_oom = true;
+            break;
+        }
     }
+    try std.testing.expect(saw_non_oom);
 
     // A socket's WriteFailed is a failed fetch, not out of memory, and keeps its failure body.
     var write_failed = MockTransport{ .err = error.WriteFailed };
