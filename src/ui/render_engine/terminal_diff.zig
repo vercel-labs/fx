@@ -1544,8 +1544,9 @@ fn appendDocumentMovement(
     if (vt_emulator.colors_enabled) {
         try bytes.writer.writeAll(document_append.bytes);
     } else {
-        // A skip ends between rows, at the default presentation, so the bytes
-        // before it lose their colors apart from the rest.
+        // A skip ends between rows and between sequences
+        // (`frame_scroll_plan.DocumentSkip`), so the bytes before it lose
+        // their colors apart from the rest.
         const split = @min(wire_skip_len, document_append.bytes.len);
         try vt_emulator.writeWithoutColors(&bytes.writer, document_append.bytes[0..split]);
         wire_skip_len = bytes.written().len - document_start;

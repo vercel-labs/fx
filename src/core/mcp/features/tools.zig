@@ -134,6 +134,20 @@ pub fn parseCallOutcome(
         return .{ .protocol_failure = try parseProtocolError(alloc, protocol_error, limits) };
     }
     const result = parsed.value.object.get("result") orelse return error.InvalidCallResult;
+    const is_error = try checkCallResult(alloc, result, limits);
+    _ = output_schema_json; // Tool semantics, including output assertions, belong to the server.
+    const serialization_limit = std.math.add(usize, max_result_bytes, 16 * 1024) catch
+        return error.MetadataLimitExceeded;
+    const result_json = try stringifyValueAlloc(alloc, result, serialization_limit);
+    return .{ .complete = .{
+        .result_json = result_json,
+        .is_error = is_error,
+    } };
+}
+
+/// Checks a call's `result` object at the wire boundary: its depth, its
+/// type, its content items, and its `isError` flag, which it returns.
+pub fn checkCallResult(alloc: Allocator, result: std.json.Value, limits: Limits) Error!bool {
     if (result != .object) return error.InvalidCallResult;
     try server_json_depth.require(result, .result);
     const result_type = result.object.get("resultType");
@@ -148,18 +162,11 @@ pub fn parseCallOutcome(
     }
     for (content.array.items) |item| try validateContentItem(alloc, item, limits);
 
-    const is_error = if (result.object.get("isError")) |value| blk: {
+    if (result.object.get("isError")) |value| {
         if (value != .bool) return error.InvalidCallResult;
-        break :blk value.bool;
-    } else false;
-    _ = output_schema_json; // Tool semantics, including output assertions, belong to the server.
-    const serialization_limit = std.math.add(usize, max_result_bytes, 16 * 1024) catch
-        return error.MetadataLimitExceeded;
-    const result_json = try stringifyValueAlloc(alloc, result, serialization_limit);
-    return .{ .complete = .{
-        .result_json = result_json,
-        .is_error = is_error,
-    } };
+        return value.bool;
+    }
+    return false;
 }
 
 /// Check the wire boundary only. The server owns its tool's semantic assertions.

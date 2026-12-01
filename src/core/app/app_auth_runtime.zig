@@ -24,11 +24,11 @@ const auth_transition = @import("../auth/auth_transition.zig");
 const model_provider = @import("../config/model_provider.zig");
 const model_catalog = @import("../gateway/model_catalog.zig");
 const token_pass = @import("../gateway/token_pass.zig");
-const token_pass_check = @import("token_pass_check.zig");
+const token_pass_check = @import("../gateway/token_pass_check.zig");
+const token_pass_runtime = @import("token_pass_runtime.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const picker_state = @import("../input/picker_state.zig");
 const provider_picker_runtime = @import("provider_picker_runtime.zig");
-const input_completion_runtime = @import("input_completion_runtime.zig");
 const types = @import("../shared/types.zig");
 
 fn oauthAuthEnabled(comptime App: type) bool {
@@ -2262,7 +2262,7 @@ pub fn Runtime(comptime App: type) type {
                         rememberCredentialSource(app, .fx_login);
                         app.auth.closePicker(app.alloc);
                         try app.writeDomainNotice(.{ .topic = "", .tone = .neutral, .body = body, .detail = detail orelse "" }, true);
-                        try token_pass_check.Runtime(App).adoptPrepared(app, credits_answer, catalog_has_marks);
+                        try token_pass_runtime.Runtime(App).adoptPrepared(app, credits_answer, catalog_has_marks);
                         return true;
                     }
                 }
@@ -2315,7 +2315,7 @@ pub fn Runtime(comptime App: type) type {
                 .body = body,
                 .detail = detail orelse "",
             }, true);
-            try token_pass_check.Runtime(App).adoptPrepared(app, credits_answer, catalog_has_marks);
+            try token_pass_runtime.Runtime(App).adoptPrepared(app, credits_answer, catalog_has_marks);
             try resumePromptAfterAuth(app, agent);
             return true;
         }
@@ -2705,10 +2705,11 @@ pub fn Runtime(comptime App: type) type {
                 .fx_login, .chatgpt_subscription, .grok_subscription, .google_subscription => {},
                 .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key, .host_managed, .configured => return,
             }
-            // The sign-in picker takes the footer and Enter, as every picker
-            // a worker or a card opens does, the session picker's open too.
-            if (comptime @hasField(App, "input_runtime")) {
-                input_completion_runtime.CompletionRuntime(App).closeComposerMenusForPicker(app, "recovery_sign_in");
+            // The sign-in picker takes the footer and Enter, so the menus that
+            // search with the composer close first, the session picker and
+            // its open too. A sign-in the person opened stays.
+            if (comptime @hasDecl(App, "closeQueryMenus")) {
+                app.closeQueryMenus(if (app.agent_on_screen) |child| &child.agent else &app.main_agent, "recovery_sign_in");
             }
             switch (source) {
                 .fx_login => try beginSignIn(app, agent, false),

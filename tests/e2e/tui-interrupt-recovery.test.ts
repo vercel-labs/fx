@@ -22,6 +22,7 @@ import {
   fakeGatewayToolCall,
   fakeShellRun,
   heldFakeGatewayFinalText,
+  shellQuote,
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
@@ -97,8 +98,7 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       const saved = readFileSync(eventPath);
       const stderrPath = join(root, "stderr.log"), tracePath = join(root, "trace.log");
       const arm = join(root, "armed"), receipt = join(root, "injected.txt");
-      const quote = (text: string) => `'${text.replaceAll("'", "'\\''")}'`;
-      session = await TmuxSession.create({ cmd: `${quote(FX_BIN)} --resume ${quote(id)}`, cwd: workspace,
+      session = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume ${shellQuote(id)}`, cwd: workspace,
         isolated: true, remainOnExit: true, width: 110, height: 36, stderrPath,
         env: { ...env, [process.platform === "darwin" ? "DYLD_INSERT_LIBRARIES" : "LD_PRELOAD"]: library,
           FX_TEST_SYNC_TARGET: eventPath, FX_TEST_SYNC_ARM: arm, FX_TEST_SYNC_RECORD: receipt,

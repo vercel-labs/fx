@@ -1106,7 +1106,7 @@ fn resolveBridgeTool(ctx: Context, arena: Allocator, tool: []const u8) !BridgeTo
         .rejected => |why| .{ .refused = try arena.print("{f}", .{text_utils.terminalSafe(why)}) },
         // As `toolbox {open}` says it: a subagent whose view the servers changed under hears why, not that the tool is gone.
         .missing => .{ .refused = if (types.isMcpToolName(tool) and mcpAccessChanged(ctx))
-            try arena.print("{f}", .{text_utils.terminalSafe(try staleViewRefusal(arena, tool))})
+            try arena.print("{f}", .{text_utils.terminalSafe((try staleViewRefusalTexts(arena, tool)).model)})
         else
             try noMcpToolText(arena, tool) },
     };
@@ -1245,11 +1245,11 @@ fn describeToolboxTool(raw: *anyopaque, arena: Allocator, tool: []const u8) anye
     if (std.mem.eql(u8, tool, toolbox.tool_name)) return null;
     const spec = state.runtime.tool_registry.lookup(tool) orelse return switch (try lookupToolboxMcpTool(state.runtime, arena, tool)) {
         .found => |found| .{ .definition = .{ .json = found.tool.schema_json, .notice = found.notice } },
-        .rejected => |why| .{ .unavailable = why },
-        .missing => if (types.isMcpToolName(tool) and mcpAccessChanged(state.runtime))
-            .{ .unavailable = try staleViewRefusal(arena, tool) }
-        else
-            null,
+        .rejected => |why| .{ .unavailable = .{ .model = why } },
+        .missing => if (types.isMcpToolName(tool) and mcpAccessChanged(state.runtime)) stale: {
+            const texts = try staleViewRefusalTexts(arena, tool);
+            break :stale .{ .unavailable = .{ .model = texts.model, .display = texts.display } };
+        } else null,
     };
     if (!spec.model_visible) return null;
     // Toolbox opens only the built-ins its menu lists: the ones this agent
@@ -1318,12 +1318,6 @@ fn explainToolboxRunTexts(raw: *anyopaque, arena: Allocator, tool: []const u8) a
 
 /// What a subagent hears for an MCP tool its view of the session's servers no
 /// longer holds: the cause, not that the tool is missing.
-fn staleViewRefusal(arena: Allocator, tool: []const u8) Allocator.Error![]const u8 {
-    const texts = try staleViewRefusalTexts(arena, tool);
-    if (texts.display) |d| arena.free(d);
-    return texts.model;
-}
-
 fn staleViewRefusalTexts(arena: Allocator, tool: []const u8) Allocator.Error!model_context_encoding.ModelAndDisplay {
     return model_context_encoding.formatModelAndDisplay(arena, "{f} is not available to this work: {s}", .{ model_context_encoding.scalar(tool), tool_mcp_runtime.servers_changed_reason });
 }
@@ -1459,56 +1453,12 @@ fn callBridgeTool(
         if (err == error.OutOfMemory) return err;
         return .{ .status = .failed, .bytes = try arena.print("The MCP call to {f} failed: {s}", .{ text_utils.terminalSafe(tool), @errorName(err) }) };
     }) orelse return .{ .status = .failed, .bytes = try arena.print("No MCP tool named {f} is available.", .{text_utils.terminalSafe(tool)}) };
+    // The `as_sent` view's output is the command's data, not an envelope.
     return switch (result.status) {
-        .success => .{ .status = .ok, .bytes = try bridgeResultData(arena, result.model_output) },
-        .tool_failure => .{ .status = .tool_error, .bytes = try bridgeResultData(arena, result.model_output) },
+        .success => .{ .status = .ok, .bytes = result.model_output },
+        .tool_failure => .{ .status = .tool_error, .bytes = result.model_output },
         .protocol_failure => .{ .status = .failed, .bytes = result.model_output },
     };
-}
-
-/// Just the data of an MCP result envelope: its structured content as JSON
-/// when it has some, otherwise its text content. A result the envelope cut
-/// short, or any other text that is not an envelope, passes through as is.
-fn bridgeResultData(arena: Allocator, envelope: []const u8) ![]const u8 {
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, envelope, .{}) catch return envelope;
-    if (parsed != .object) return envelope;
-    const result = parsed.object.get("result") orelse return envelope;
-    if (result != .object) return envelope;
-    var out: std.Io.Writer.Allocating = .init(arena);
-    if (result.object.get("structuredContent")) |structured| {
-        if (wrappedResultText(structured)) |text| {
-            try out.writer.writeAll(text);
-            if (!std.mem.endsWith(u8, text, "\n")) try out.writer.writeByte('\n');
-            return out.written();
-        }
-        if (structured != .null) {
-            try std.json.Stringify.value(structured, .{}, &out.writer);
-            try out.writer.writeByte('\n');
-            return out.written();
-        }
-    }
-    if (result.object.get("content")) |content| if (content == .array) {
-        for (content.array.items) |item| {
-            if (item != .object) continue;
-            const text = item.object.get("text") orelse continue;
-            if (text != .string) continue;
-            try out.writer.writeAll(text.string);
-            if (!std.mem.endsWith(u8, text.string, "\n")) try out.writer.writeByte('\n');
-        }
-        if (out.written().len > 0) return out.written();
-    };
-    try std.json.Stringify.value(result, .{}, &out.writer);
-    try out.writer.writeByte('\n');
-    return out.written();
-}
-
-/// The text of a structured result that holds nothing else,
-/// `{"result": "..."}`: how some servers, FastMCP's among them, wrap a tool
-/// that returns text. A command saving it wants the text, not the wrapper.
-fn wrappedResultText(structured: std.json.Value) ?[]const u8 {
-    if (structured != .object or structured.object.count() != 1) return null;
-    const value = structured.object.get("result") orelse return null;
-    return if (value == .string) value.string else null;
 }
 
 /// The most search pages one `list` reads: 2,000 tools.
@@ -1580,43 +1530,6 @@ fn lookupBridge(
         },
     }
     return .{ .status = .ok, .bytes = out.written() };
-}
-
-test "bridge result data is the structured content, else the text" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    try std.testing.expectEqualStrings("{\"issues\":[1,2]}\n", try bridgeResultData(arena,
-        \\{"server":"linear","tool":"list","result":{"content":[{"type":"text","text":"ignored"}],"structuredContent":{"issues":[1,2]},"isError":false}}
-    ));
-    try std.testing.expectEqualStrings("first\nsecond\n", try bridgeResultData(arena,
-        \\{"server":"linear","tool":"list","result":{"content":[{"type":"text","text":"first"},{"type":"image","data":"x"},{"type":"text","text":"second\n"}],"isError":false}}
-    ));
-    try std.testing.expectEqualStrings("{\"content\":[]}\n", try bridgeResultData(arena,
-        \\{"server":"s","tool":"t","result":{"content":[]}}
-    ));
-    const cut = "partial text\n... [mcp tool result truncated for s/t: original 9 bytes; cap is 4 bytes]\n";
-    try std.testing.expectEqualStrings(cut, try bridgeResultData(arena, cut));
-}
-
-test "bridge result data unwraps a structured result that is only one result string" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    // As DeepWiki answers: the text, and the same text wrapped as `result`.
-    try std.testing.expectEqualStrings("# Page: Overview\n\nDocs.\n", try bridgeResultData(arena,
-        \\{"server":"deepwiki","tool":"read","result":{"content":[{"type":"text","text":"# Page: Overview\n\nDocs."}],"structuredContent":{"result":"# Page: Overview\n\nDocs."},"isError":false}}
-    ));
-    // Anything more, or a result that is not text, stays JSON.
-    try std.testing.expectEqualStrings("{\"result\":5}\n", try bridgeResultData(arena,
-        \\{"server":"s","tool":"t","result":{"content":[{"type":"text","text":"5"}],"structuredContent":{"result":5}}}
-    ));
-    try std.testing.expectEqualStrings("{\"result\":\"a\",\"more\":1}\n", try bridgeResultData(arena,
-        \\{"server":"s","tool":"t","result":{"content":[],"structuredContent":{"result":"a","more":1}}}
-    ));
-    try std.testing.expectEqualStrings("{\"results\":\"a\"}\n", try bridgeResultData(arena,
-        \\{"server":"s","tool":"t","result":{"content":[],"structuredContent":{"results":"a"}}}
-    ));
 }
 
 test "a bridge call asks for the result as the server sent it, not the model's view" {
@@ -2085,6 +1998,25 @@ test "a subagent whose MCP view the servers changed under hears why for toolbox 
     rt.mcp_access_changed = null;
     const same = try executeToolCall(rt.context(), arena, .{ .id = "4", .name = "toolbox", .arguments_json = "{\"open\":\"mcp_fixture_echo\",\"kind\":\"tool\"}" });
     try expectContains(same.model_output, "No tool named mcp_fixture_echo is in the toolbox menu.");
+}
+
+test "FXC-2576: toolbox open of a tool on a changed MCP server gives people the plain name" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var host: u8 = 0;
+    var rt = TestRuntime{ .mcp_ctx = &host, .mcp_tool_schema = goneMcpSchema, .mcp_access_changed = accessAlwaysChanged };
+    defer rt.deinit(std.testing.allocator);
+
+    const opened = try executeToolCall(rt.context(), arena, .{ .id = "1", .name = "toolbox", .arguments_json = "{\"open\":\"mcp_fixture\\\"echo\",\"kind\":\"tool\"}" });
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, opened.status);
+    // The model keeps the scalar-encoded name; people read it plain.
+    try std.testing.expectEqualStrings("mcp_fixture&quot;echo is not available to this work: " ++ tool_mcp_runtime.servers_changed_reason, opened.model_output);
+    try std.testing.expectEqualStrings("mcp_fixture\"echo is not available to this work: " ++ tool_mcp_runtime.servers_changed_reason, opened.display_output.?);
+
+    // A name with nothing to encode has no second text.
+    const same = try executeToolCall(rt.context(), arena, .{ .id = "2", .name = "toolbox", .arguments_json = "{\"open\":\"mcp_fixture_echo\",\"kind\":\"tool\"}" });
+    try std.testing.expectEqual(@as(?[]const u8, null), same.display_output);
 }
 
 test "a subagent whose MCP view the servers changed under names a missing non-MCP tool for toolbox run" {

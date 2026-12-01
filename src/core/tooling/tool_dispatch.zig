@@ -490,7 +490,14 @@ pub const ProcessLocalFn = *const fn (ToolInput) bool;
 pub const ToolboxDescription = union(enum) {
     definition: Definition,
     /// Why the tool can't be used now, such as its server being unavailable.
-    unavailable: []const u8,
+    unavailable: Unavailable,
+
+    pub const Unavailable = struct {
+        /// The model's text, with names scalar-encoded.
+        model: []const u8,
+        /// The plain text people see, when it differs from `model`.
+        display: ?[]const u8 = null,
+    };
 
     pub const Definition = struct {
         /// The tool's name, description, and arguments as JSON.

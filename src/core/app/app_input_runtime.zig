@@ -4024,20 +4024,11 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Closes the session picker and drops the open its row runs, as two
-        /// Esc presses do. The agents list closes it before it opens: the
-        /// list may show another instance, and a hidden one is never
-        /// polled (`tests/tla/session_picker/SessionOpen.tla` SwitchAway).
-        pub fn closeSessionMenu(app: *App, agent: *AppAgent) void {
+        /// Esc presses do, and clears its query (`closeQueryMenus`).
+        fn closeSessionMenu(app: *App, agent: *AppAgent) void {
             if (comptime !agents.hasAgentField(App, "session_persistence")) return;
             if (!agent.session_persistence.session_picker.active) return;
-            app_session_runtime.Runtime(App).cancelSessionPickerToComposer(app, agent);
-            const query_bytes = app.input_runtime.edit_state.input.items.len;
-            const pastes = app.input_runtime.entities.pasted_blocks.items.len;
-            if (query_bytes > 0 or pastes > 0) {
-                debug_trace.logf("input", "menu closed and its query cleared reason=picker_closed menu=sessions query_bytes={d} pastes={d}", .{ query_bytes, pastes });
-            }
-            app.input_runtime.inputResetState().clearCurrent(app.alloc);
-            paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
+            _ = app_commands.Handlers(App).closeQueryMenus(app, agent, "cancel");
         }
 
         fn cancelForkMenu(app: *App, agent: *AppAgent) bool {
