@@ -2,7 +2,6 @@ const std = @import("std");
 const profile_paths = @import("../shared/profile_paths.zig");
 const agents = @import("../agents/agents.zig");
 const builtin = @import("builtin");
-const app_lifecycle = @import("app_lifecycle.zig");
 const app_process_runtime = @import("app_process_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const auto_upgrade = @import("../upgrade/auto_upgrade.zig");

@@ -36,8 +36,9 @@ const model_cache_runtime = @import("core/app/model_cache_runtime.zig");
 const personal_shortcut_runtime = @import("core/app/personal_shortcut_runtime.zig");
 const usage = @import("usage/usage.zig");
 const usage_host = @import("core/app/usage_host.zig");
-const credits_lookup = @import("core/app/credits_lookup.zig");
-const token_pass_check = @import("core/app/token_pass_check.zig");
+const credits_lookup = @import("core/gateway/credits_lookup.zig");
+const token_pass_check = @import("core/gateway/token_pass_check.zig");
+const token_pass_runtime = @import("core/app/token_pass_runtime.zig");
 const app_auth_runtime = @import("core/app/app_auth_runtime.zig");
 const app_host_config_runtime = @import("core/app/app_host_config_runtime.zig");
 const app_entry_runtime = @import("core/app/app_entry_runtime.zig");
@@ -57,7 +58,7 @@ const app_process_runtime = @import("core/app/app_process_runtime.zig");
 const managed_execution = @import("core/execution/managed_execution.zig");
 const prompt_history_runtime = @import("core/app/prompt_history_runtime.zig");
 const app_agent_runtime = @import("core/app/app_agent_runtime.zig");
-const app_runtime_setup = @import("core/app/app_runtime_setup.zig");
+const skill_loading = @import("core/skills/skill_loading.zig");
 const app_render_runtime = @import("core/app/app_render_runtime.zig");
 const app_session_runtime = @import("core/app/app_session_runtime.zig");
 const app_upgrade_runtime = @import("core/app/app_upgrade_runtime.zig");
@@ -177,6 +178,7 @@ const footer_runtime = @import("ui/footer/runtime.zig");
 const ui_input = @import("ui/input/runtime.zig");
 const input_action = @import("core/input/input_action.zig");
 const paste_framing = @import("core/input/paste_framing.zig");
+const composer_stash = @import("core/input/composer_stash.zig");
 const registered_entities = @import("core/input/registered_entities.zig");
 const ui_render = @import("ui/render.zig");
 const shell_runtime = @import("ui/shell_runtime.zig");
@@ -427,7 +429,7 @@ const App = struct {
     const Self = @This();
     const AgentAppRuntime = app_agent_runtime.Runtime(Self);
     const AuthAppRuntime = app_auth_runtime.Runtime(Self);
-    const TokenPassCheckRuntime = token_pass_check.Runtime(Self);
+    const TokenPassCheckRuntime = token_pass_runtime.Runtime(Self);
     const HostConfigAppRuntime = app_host_config_runtime.Runtime(Self);
     const BootstrapAppRuntime = app_bootstrap_runtime.Runtime(Self);
     const ProfileAppRuntime = app_profile_runtime.Runtime(Self);
@@ -2529,7 +2531,7 @@ const App = struct {
     }
 
     pub fn requestSkillsRefresh(self: *App) !u64 {
-        const home = try app_runtime_setup.resolveSkillsHome(std.heap.c_allocator);
+        const home = try skill_loading.resolveSkillsHome(std.heap.c_allocator);
         defer if (home) |value| std.heap.c_allocator.free(value);
         return self.skills.requestRefresh(
             std.heap.c_allocator,
@@ -3836,7 +3838,7 @@ const App = struct {
             }, true);
         }
         const input_now_ms = io_mod.milliTimestamp();
-        InputAppRuntime.expireTerminalInputGestures(self, self.screenAgent(), input_now_ms);
+        try InputAppRuntime.expireTerminalInputGestures(self, self.screenAgent(), input_now_ms);
         const terminal_input = self.terminal_input_runtime.flushTerminalAction(
             input_now_ms,
             input_escape_timeout_ms,
@@ -3965,9 +3967,17 @@ const App = struct {
     /// ↓, Ctrl+X, and `/agents`: opens the agent list in place of any other
     /// footer menu or panel.
     pub fn openAgentsMenu(self: *App) !void {
-        InputAppRuntime.closeSessionMenu(self, self.screenAgent());
+        // The list may show another instance, and a hidden one is never
+        // polled, so the session picker closes too
+        // (`tests/tla/session_picker/SessionOpen.tla` SwitchAway).
         app_commands.Handlers(App).closeFooterMenus(self);
         try AgentsAppRuntime.openMenu(self);
+    }
+
+    /// Closes the menus that search with `agent`'s composer, its session
+    /// picker and the open its row runs too (`closeQueryMenus`).
+    pub fn closeQueryMenus(self: *App, agent: *agents.Agent, reason: []const u8) void {
+        _ = app_commands.Handlers(App).closeQueryMenus(self, agent, reason);
     }
 
     pub fn closeAgentsMenu(self: *App) void {
@@ -6106,6 +6116,7 @@ test {
     _ = @import("usage/usage.zig");
     _ = credits_lookup;
     _ = token_pass_check;
+    _ = token_pass_runtime;
     _ = @import("core/app/app_entry_runtime.zig");
     _ = @import("core/app/app_input_runtime.zig");
     _ = input_submit_runtime;
@@ -6118,9 +6129,9 @@ test {
     _ = @import("ui/footer/surface_frame.zig");
     _ = @import("ui/footer/paint_plan.zig");
     _ = @import("ui/render_request.zig");
-    _ = @import("core/app/app_runtime_setup.zig");
+    _ = @import("core/skills/skill_loading.zig");
     _ = @import("core/app/app_session_runtime.zig");
-    _ = @import("core/app/session_persistence.zig");
+    _ = @import("core/session/session_persistence.zig");
     _ = @import("core/app/app_upgrade_runtime.zig");
     _ = @import("core/app/app_worker_runtime.zig");
     _ = @import("ui/event_loop.zig");
@@ -12956,13 +12967,218 @@ test "a typed /help query never becomes the draft when a card's model picker or 
     }
 }
 
+test "a typed query menu's query never becomes the draft when another surface replaces it" {
+    const alloc = std.testing.allocator;
+    // `dollar_skills` and `pasted_skills` are mention lists: their query is
+    // part of the draft, so the draft keeps it. Every other menu searches
+    // with the composer, so its query, pasted blocks included, is cleared.
+    const Menu = enum { settings, command_skills, model, mcp, session_picker, dollar_skills, pasted_skills };
+    const Opener = enum { card_model_picker, agent_list, skills_command, help_command };
+    for (std.enums.values(Menu)) |menu| {
+        for (std.enums.values(Opener)) |opener| {
+            var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+            defer sink.close(io_mod.getIo());
+            var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+            defer app.shell.deinit(alloc);
+            defer app.pacer.deinit(alloc);
+            defer app.input_runtime.deinit(alloc);
+            defer App.AgentsAppRuntime.deinitChildren(&app);
+            defer app.instances.agents_menu.deinit(alloc);
+            const refuser = try addTestChildAgent(&app, "refuser-id");
+            refuser.name = try alloc.dupe(u8, "refuser");
+            // A typed command opened the menu over an empty composer, and
+            // "sound" is its search query, with a pasted block in it.
+            const kept = menu == .dollar_skills or menu == .pasted_skills;
+            const query = if (kept) "use $so" else "sound";
+            switch (menu) {
+                .settings => app.input_runtime.settings_menu.open(),
+                .command_skills, .dollar_skills, .pasted_skills => {
+                    app.skills.menu.active = true;
+                    app.skills.menu.origin = switch (menu) {
+                        .dollar_skills => .dollar,
+                        .pasted_skills => .paste,
+                        else => .command,
+                    };
+                },
+                .model => app.model_cache.menu.active = true,
+                .mcp => app.mcp.openHostMenu(),
+                .session_picker => app.main_agent.session_persistence.session_picker.active = true,
+            }
+            try app.input_runtime.textReplacementState().replace(alloc, query);
+            try app.input_runtime.entities.pasted_blocks.append(alloc, .{ .id = 1, .text = try alloc.dupe(u8, "pasted"), .line_count = 1 });
+
+            switch (opener) {
+                .card_model_picker => {
+                    try app.openModelPickerFor(&refuser.agent);
+                    try std.testing.expectEqualStrings(if (kept) query else "", app.input_runtime.card_model_picker_draft.?.edit.input.items);
+                },
+                .agent_list => {
+                    try app.openAgentsMenu();
+                    try std.testing.expect(App.AgentsAppRuntime.closeMenu(&app));
+                    try std.testing.expectEqualStrings(if (kept) query else "", app.input_runtime.edit_state.input.items);
+                    try std.testing.expectEqual(@as(usize, if (kept) 1 else 0), app.input_runtime.entities.pasted_blocks.items.len);
+                },
+                .skills_command => {
+                    try app.handleCommand("/skills");
+                    try std.testing.expectEqualStrings(if (kept) query else "", app.input_runtime.edit_state.input.items);
+                    try std.testing.expectEqual(@as(usize, if (kept) 1 else 0), app.input_runtime.entities.pasted_blocks.items.len);
+                },
+                .help_command => {
+                    // Help sets a draft aside and gives it back when it closes.
+                    try app.handleCommand("/help");
+                    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+                    if (kept) {
+                        try std.testing.expectEqualStrings(query, app.input_runtime.help_menu_draft.?.edit.input.items);
+                    } else {
+                        try std.testing.expect(app.input_runtime.help_menu_draft == null);
+                    }
+                },
+            }
+            try std.testing.expect(!app.mcp.hostMenuActive());
+            try std.testing.expect(!app.main_agent.session_persistence.session_picker.active);
+            try std.testing.expect(!app.input_runtime.settings_menu.active);
+            try std.testing.expect(!app.model_cache.menu.active);
+            if (opener == .skills_command) {
+                try std.testing.expect(app.skills.menu.active and app.skills.menu.origin == .command);
+            } else {
+                try std.testing.expect(!app.skills.menu.active);
+            }
+            try std.testing.expectEqual(opener == .help_command, app.input_runtime.help_menu.active);
+        }
+    }
+}
+
+test "Ctrl+C or Ctrl+D that closes a query menu or help traces the close once, with its own reason" {
+    const alloc = std.testing.allocator;
+    // `settings_with_model` is `/settings` with its `/model` list open.
+    const Menu = enum { help, settings, settings_with_model, model, mcp, command_skills, session_picker };
+    const Key = struct { bytes: []const u8, reason: []const u8, query: []const u8 };
+    // Ctrl+D closes a menu only over an empty query; with text it deletes.
+    const keys = [_]Key{
+        .{ .bytes = "\x03", .reason = "ctrl_c", .query = "so" },
+        .{ .bytes = "\x04", .reason = "ctrl_d", .query = "" },
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    for (std.enums.values(Menu)) |menu| {
+        for (keys) |key| {
+            const trace_path = try alloc.print("{s}/{s}-{s}.log", .{ root, @tagName(menu), key.reason });
+            defer alloc.free(trace_path);
+            debug_trace.resetForTest();
+            defer debug_trace.resetForTest();
+            try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
+            var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+            defer sink.close(io_mod.getIo());
+            var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+            defer app.shell.deinit(alloc);
+            defer app.pacer.deinit(alloc);
+            defer app.input_runtime.deinit(alloc);
+            defer App.AgentsAppRuntime.deinitChildren(&app);
+            defer app.instances.agents_menu.deinit(alloc);
+            switch (menu) {
+                .help => app.input_runtime.openHelpMenu(),
+                .settings => app.input_runtime.settings_menu.open(),
+                .settings_with_model => {
+                    app.input_runtime.settings_menu.open();
+                    app.model_cache.menu.active = true;
+                },
+                .model => app.model_cache.menu.active = true,
+                .mcp => app.mcp.openHostMenu(),
+                .command_skills => {
+                    app.skills.menu.active = true;
+                    app.skills.menu.origin = .command;
+                },
+                .session_picker => app.main_agent.session_persistence.session_picker.active = true,
+            }
+            try app.input_runtime.textReplacementState().replace(alloc, key.query);
+
+            try sendTerminalBytes(&app, key.bytes);
+            debug_trace.shutdown();
+
+            try std.testing.expect(!app.input_runtime.help_menu.active);
+            try std.testing.expect(!app.input_runtime.settings_menu.active);
+            try std.testing.expect(!app.model_cache.menu.active);
+            try std.testing.expect(!app.mcp.hostMenuActive());
+            try std.testing.expect(!app.skills.menu.active);
+            try std.testing.expect(!app.main_agent.session_persistence.session_picker.active);
+            try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+            var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+            defer trace_file.close(io_mod.getIo());
+            const trace = try io_mod.readFileToEnd(alloc, &trace_file, 16384);
+            defer alloc.free(trace);
+            const line = try alloc.print("menu closed and its query cleared reason={s} menu={s} query_bytes={d}", .{
+                key.reason,
+                switch (menu) {
+                    .help => "help",
+                    .settings => "settings",
+                    .settings_with_model => "settings,model",
+                    .model => "model",
+                    .mcp => "mcp",
+                    .command_skills => "skills",
+                    .session_picker => "sessions",
+                },
+                key.query.len,
+            });
+            defer alloc.free(line);
+            std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "menu closed and its query cleared")) catch |err| {
+                std.debug.print("menu={s} key={s} trace:\n{s}\n", .{ @tagName(menu), key.reason, trace });
+                return err;
+            };
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, line));
+        }
+    }
+}
+
+test "a Ctrl+P stage's query is traced when a card's model picker takes the composer" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "ctrl-p-stage.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.instances.agents_menu.deinit(alloc);
+    const refuser = try addTestChildAgent(&app, "refuser-id");
+    refuser.name = try alloc.dupe(u8, "refuser");
+    // Ctrl+P set the person's draft aside. The catalog closed into its
+    // effort stage, which still holds the `/model gp` query.
+    try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
+    app.input_runtime.model_picker_draft = composer_stash.State.capture(app.input_runtime.composerStashView());
+    try app.input_runtime.textReplacementState().replace(alloc, "/model gp");
+    try std.testing.expect(!app.model_cache.menu.active);
+
+    try app.openModelPickerFor(&refuser.agent);
+    debug_trace.shutdown();
+
+    try std.testing.expectEqualStrings("keep my draft", app.input_runtime.card_model_picker_draft.?.edit.input.items);
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 8192);
+    defer alloc.free(trace);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "model picker closed and its query cleared reason=card_model_picker query_bytes=9"));
+}
+
 const HelpShortcutDraft = enum { typed, browsed };
 
 /// Binds Ctrl+F to `/help` and leaves "keep my draft" in the composer, or
 /// set aside by history browsing behind an empty composer.
 fn seedHelpShortcutDraft(app: *App, parsed: *const std.json.Parsed(std.json.Value), draft: HelpShortcutDraft) !void {
     const shortcut_rules = @import("core/shortcuts/shortcuts.zig");
-    app.personal_shortcuts.map = try shortcut_rules.parseJsonObject(parsed.value);
+    app.personal_shortcuts.map = try shortcut_rules.parseJsonObject(parsed.value, builtin_commands.shortcutMayBind);
     try app.input_runtime.composer_history.installTextEntries(app.alloc, &.{"history entry"});
     try app.input_runtime.textReplacementState().replace(app.alloc, "keep my draft");
     if (draft == .browsed) {

@@ -228,6 +228,9 @@ function expectFilledAfterRail(row: string, width: number): void {
   expect(filled[0]).toBe(false);
   expect(filled.slice(1, width - 1).every(Boolean)).toBe(true);
   expect(filled[width - 1]).toBe(false);
+  // The fill and the text end at the same column: no character sits in the
+  // column the fill leaves clear.
+  expect([...stripAnsi(row).trimEnd()].length).toBeLessThan(width);
 }
 
 test("selected slash row ignores the welcome header help hint", () => {
@@ -1995,7 +1998,43 @@ tmuxTest(
       expect(composer).toBeDefined();
       expect(rowHasBackgroundSgr(composer!)).toBe(false);
     }
+
+    // A resumed session draws the saved prompt the same way.
+    const env = {
+      HOME: testHome!,
+      AI_GATEWAY_API_KEY: "fake-message-background-key",
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_GATEWAY_BASE_URL: gateway!.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway!.chatUrl,
+      FX_MODEL: FAKE_GATEWAY_MODEL,
+      FX_AUTO_UPGRADE: "0",
+    };
     await active.sendText("/quit");
+    session = null;
+    const resumed = await TmuxSession.create({
+      cmd: `${shellQuote(FX_BIN)} -c`,
+      env,
+      width: 80,
+      height: 24,
+    });
+    session = resumed;
+    await resumed.waitForText("FILLED_PROMPT", 20_000);
+    const resumedRows = (await resumed.capturePaneEscapes()).split("\n");
+    const resumedStart = resumedRows.findIndex((row) =>
+      stripAnsi(row).startsWith("┃ FILLED_PROMPT"),
+    );
+    expect(resumedStart).toBeGreaterThanOrEqual(0);
+    let resumedCount = 0;
+    for (
+      let index = resumedStart;
+      index < resumedRows.length && stripAnsi(resumedRows[index]!).startsWith("┃ ");
+      index += 1
+    ) {
+      expectFilledAfterRail(resumedRows[index]!, 80);
+      resumedCount += 1;
+    }
+    expect(resumedCount).toBeGreaterThan(1);
+    await resumed.sendText("/quit");
   },
   60_000,
 );

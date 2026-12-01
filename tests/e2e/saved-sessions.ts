@@ -50,7 +50,7 @@ export type LogLine = { seq: number; kind: string; role?: string; type?: string;
 /// Parse every complete newline-terminated JSONL line so live pollers ignore
 /// a trailing partial write while fx is still appending.
 export function parseCompleteJsonlLines<T = LogLine>(text: string): T[] {
-  return text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  return text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter((line) => line.trim().length > 0).map((line) => JSON.parse(line));
 }
 
 /// Every complete line of a session's log. A line fx is still appending is
@@ -98,6 +98,16 @@ export function rewriteLogLines(home: string, id: string, edit: (head: string) =
     return `${head}${marker}${crc32c(Buffer.from(head)).toString(16).padStart(8, "0")}"}\n`;
   });
   writeFileSync(path, sealed.join(""));
+}
+
+/// Makes session `id`'s log look as an fx from before the compaction count
+/// saved it: its request estimates have no count. Each count is blanked in
+/// place, since the log's lines keep their length.
+export function saveAsOlderFx(home: string, id: string) {
+  const counted = /("request_estimate":\{[^}]*?),"compaction_count":(\d+)/g;
+  expect(readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8")).toMatch(counted);
+  rewriteLogLines(home, id, (head) => head.replace(counted, (_match, estimate: string, count: string) => estimate + " ".repeat(`,"compaction_count":${count}`.length)));
+  expect(readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8")).not.toMatch(counted);
 }
 
 /// Every line of a session's log, superseded turns included: for a test that

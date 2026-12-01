@@ -46,11 +46,9 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     const input = try ctx.allocator.create(Input);
     errdefer ctx.allocator.destroy(input);
     const url = try ctx.allocator.dupe(u8, url_value.string);
-    errdefer ctx.allocator.free(url);
     input.* = .{
         .url = url,
     };
-    errdefer input.deinit(ctx.allocator);
 
     return .{ .input = .{ .ptr = input, .deinit_fn = inputDeinit } };
 }
@@ -65,8 +63,7 @@ pub fn validate(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolIn
     }
 
     var normalized = url_policy.normalize(ctx.allocator, input.url) catch |err| switch (err) {
-        // `url_policy.normalize` uses `std.Io.Writer.Allocating`, which reports OOM as `WriteFailed`.
-        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+        error.OutOfMemory => return error.OutOfMemory,
         else => return try ctx.allocator.dupe(u8, urlValidationMessage(err)),
     };
     defer normalized.deinit(ctx.allocator);
@@ -116,9 +113,7 @@ fn urlValidationMessage(err: url_policy.Error) []const u8 {
         error.ProtocolChanged,
         error.RequestTargetWhitespace,
         => "web_fetch url is malformed",
-        error.OutOfMemory,
-        error.WriteFailed,
-        => unreachable,
+        error.OutOfMemory => unreachable,
     };
 }
 
@@ -248,6 +243,7 @@ test "FXC-2254: validate propagates OutOfMemory from url_policy.normalize" {
     defer alloc.free(saved_url);
 
     var induced: usize = 0;
+    var saw_non_oom = false;
     var target: usize = 0;
     while (target < 64) : (target += 1) {
         var fail_at = FailAt{ .backing = alloc, .target = target };
@@ -258,6 +254,7 @@ test "FXC-2254: validate propagates OutOfMemory from url_policy.normalize" {
                 input.url = try alloc.dupe(u8, saved_url);
             }
             if (try err_res) |msg| fail_at.allocator().free(msg);
+            saw_non_oom = true;
             break;
         }
         induced += 1;
@@ -273,6 +270,7 @@ test "FXC-2254: validate propagates OutOfMemory from url_policy.normalize" {
         }
     }
     try std.testing.expect(induced > 0);
+    try std.testing.expect(saw_non_oom);
 }
 
 test "web_fetch decode parses its arguments in the scratch allocator and leaves only the input in the turn" {

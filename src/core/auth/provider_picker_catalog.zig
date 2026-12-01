@@ -222,3 +222,14 @@ test "key source slugs round trip and map to their credentials" {
     try std.testing.expectEqual(types.CredentialSource.stored_key, keySourceCredential(.saved).?);
     try std.testing.expect(keySourceCredential(.new) == null);
 }
+
+test "provider options follow the catalog order" {
+    var buf: [max_provider_options][]const u8 = undefined;
+    const count = providerOptions(&buf);
+    const expected = if (comptime host_target.is_wasm)
+        &[_][]const u8{ "vercel", "codex" }
+    else
+        &[_][]const u8{ "vercel", "google", "codex", "grok" };
+    try std.testing.expectEqual(expected.len, count);
+    for (expected, buf[0..count]) |want, got| try std.testing.expectEqualStrings(want, got);
+}

@@ -1270,7 +1270,7 @@ test "ensureRemote refuses headless without consent, and accepts isolated once r
     var cancel = std.atomic.Value(bool).init(false);
     const without_consent = try policy.ensureRemote(setup_host.callFor(arena, repo, .{}, true, "session-a", 5, null, &cancel));
     try testing.expectEqual(std.meta.Tag(setup_host.Result).refused, std.meta.activeTag(without_consent));
-    try testing.expectEqualStrings(setup_host.e7_text, without_consent.refused);
+    try testing.expectEqualStrings(setup_host.e7_text, without_consent.refused.model);
 
     const key = try repoKey(arena, "usr_1", repo);
     try consent.write(arena, fx_home, key, "team_1", "prj_1", 1_800_000_000);

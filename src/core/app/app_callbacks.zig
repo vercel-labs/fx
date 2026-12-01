@@ -3,8 +3,6 @@ const agents = @import("../agents/agents.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_commands = @import("app_commands.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
-const text_utils = @import("../shared/text_utils.zig");
-const skill_contract = @import("../skills/skill_contract.zig");
 const agent_runtime = @import("../agent/agent_runtime.zig");
 const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
 const agent_stream_provider = @import("../agent/stream_provider.zig");
@@ -30,7 +28,6 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const diagnostics = @import("../workspace/diagnostics.zig");
 const diff_mod = @import("../output/diff.zig");
 const file_mutation = @import("../tooling/file_mutation.zig");
-const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
 const command_output_content = @import("../tooling/command_output_content.zig");
 const tool_admission = @import("../tooling/tool_admission.zig");
 const tool_presentation = @import("../tooling/tool_presentation.zig");
@@ -40,8 +37,6 @@ const io_mod = @import("../shared/io.zig");
 const session_runtime = @import("../session/session.zig");
 const subagent_tool_host = @import("../subagent/tool_host.zig");
 const subagent_model_contract = @import("../subagent/model_contract.zig");
-const result_store = @import("../session/result_store.zig");
-const tool_result_limits = @import("../tooling/tool_result_limits.zig");
 const types = @import("../shared/types.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const assistant_presentation = @import("../agent/assistant_presentation.zig");
@@ -1951,16 +1946,14 @@ pub fn Bindings(comptime App: type) type {
                 const InputRuntime = @TypeOf(app.input_runtime);
                 if (comptime @hasField(InputRuntime, "model_picker_draft")) {
                     if (app.input_runtime.card_model_picker_draft != null) return;
-                    if (app.input_runtime.model_picker_draft != null) {
-                        // Main's own Ctrl+P picker already serves main's
-                        // worker. A hidden subagent's prompt takes the
-                        // composer, so the Ctrl+P flow gives its draft back.
-                        if (agent.role != .subagent) return;
-                        debug_trace.logf("input", "model picker closed and its query cleared reason={s} query_bytes={d}", .{ reason, app.input_runtime.edit_state.input.items.len });
-                        _ = app.input_runtime.restoreShortcutModelPickerDraft(app.alloc);
-                    }
+                    // Main's own Ctrl+P picker already serves main's worker.
+                    if (app.input_runtime.model_picker_draft != null and agent.role != .subagent) return;
                 }
                 input_completion_runtime.CompletionRuntime(App).closeComposerMenusForPicker(app, reason);
+                // A hidden subagent's prompt takes the composer, so a Ctrl+P
+                // flow gives its draft back once its query is cleared above,
+                // as `openModelPickerForAgent` does.
+                _ = app_commands.Handlers(App).giveBackShortcutModelPickerDraft(app, reason);
                 try provider_picker_runtime.Runtime(App).openGoogleApiKeyPrompt(app);
             }
         }

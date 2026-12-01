@@ -4664,9 +4664,11 @@ test "foreground session owner loss kills the target and descendant before delay
     defer alloc.free(quoted_pids);
     const quoted_effect = try shellQuote(alloc, effect_path);
     defer alloc.free(quoted_effect);
-    // Keep a write window open, but publish readiness only after the PID record is complete.
+    // Keep a write window open, but publish readiness only after the PID
+    // record is complete. The temp file is named for this shell, as every
+    // test pid writer's is.
     const target_script = try alloc.print(
-        "sleep 30 & child=$!; (sleep 0.05; printf '%s %s' \"$$\" \"$child\") > {s}.pending && mv {s}.pending {s}; sleep 3; printf FINISHED > {s}",
+        "sleep 30 & child=$!; (sleep 0.05; printf '%s %s' \"$$\" \"$child\") > {s}.$$.pending && mv {s}.$$.pending {s}; sleep 3; printf FINISHED > {s}",
         .{ quoted_pids, quoted_pids, quoted_pids, quoted_effect },
     );
     defer alloc.free(target_script);
@@ -4732,9 +4734,10 @@ test "finishing a detached session leaves cleanup to its supervisor" {
     // The descendant leaves the supervisor's process group before it records
     // its PID, so killing that group cannot stop it. Only the supervisor's
     // own cleanup can. It ignores SIGHUP: the kernel's hang-up of an orphaned group could end it.
+    // Its temp file is named for its own PID, as every test pid writer's is.
     const script = try alloc.print(
         "python3 -c 'import os,signal,sys,time; signal.signal(signal.SIGHUP,signal.SIG_IGN); os.setpgid(0,0); p=sys.argv[1]; " ++
-            "open(p+\".pending\",\"w\").write(str(os.getpid())); os.rename(p+\".pending\",p); " ++
+            "t=p+\".\"+str(os.getpid())+\".pending\"; open(t,\"w\").write(str(os.getpid())); os.rename(t,p); " ++
             "time.sleep(30)' {s} & wait",
         .{quoted_pid},
     );
@@ -7659,8 +7662,11 @@ fn runReadyWaiterAbortCase(alloc: Allocator, pgid: std.posix.pid_t, child: *std.
     const trimmed_pid = std.mem.trim(u8, raw_pid, " \t\r\n");
     const bg_pid = try std.fmt.parseInt(std.posix.pid_t, trimmed_pid, 10);
     if (bg_pid <= 0) return error.TestUnexpectedResult;
-    // Best-effort test cleanup: the background child may already have exited.
-    defer _ = std.posix.kill(bg_pid, std.posix.SIG.KILL) catch {};
+    // Until the abort is seen to end it, so its pid is never signalled after another process may reuse it.
+    var bg_alive = true;
+    defer if (bg_alive) {
+        _ = std.posix.kill(bg_pid, std.posix.SIG.KILL) catch {};
+    };
 
     if (fail_early) return error.TestInjectedFailure;
 
@@ -7707,6 +7713,8 @@ fn runReadyWaiterAbortCase(alloc: Allocator, pgid: std.posix.pid_t, child: *std.
         }
     }
     try std.testing.expectEqual(true, eof_reached);
+    try expectProcessGone(bg_pid);
+    bg_alive = false;
 }
 
 test "ProcessObserver.abort terminates remaining process group even when waiter is already ready" {

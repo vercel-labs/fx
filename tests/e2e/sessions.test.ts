@@ -942,6 +942,84 @@ test("fx ask saves to v2, resumes by id and by last, and never writes v1", async
   }
 }, TIMEOUT * 3);
 
+test("fx sessions repairs an entry that a lost index write left behind (D107)", async () => {
+  const fixture = createFixture("fx-v2-index-repair-");
+  const gateway = startFakeGateway([
+    fakeGatewayFinalText("REPAIR_FIRST_ANSWER"),
+    fakeGatewayFinalText("REPAIR_SECOND_ANSWER"),
+  ]);
+  try {
+    const created = await ask(fixture, gateway, ["First repair question."]);
+    expect(created.code).toBe(0);
+    expect(created.stderr).toBe("");
+    const id: string = JSON.parse(created.stdout).session_id;
+    const indexPath = join(storeRoot(fixture.home), "index.jsonl");
+    const afterFirstTurn = readFileSync(indexPath);
+    // The close wrote the log's own stamp, not a zero one, so the first
+    // listing has nothing to repair and writes nothing, which is what a
+    // read-only profile needs too (D107).
+    const closedEntry = afterFirstTurn.toString().split("\n").filter(Boolean).at(-1)!;
+    expect(closedEntry).toContain('"op":"put"');
+    expect(closedEntry).not.toContain('"log":0,');
+    const firstListing = JSON.parse((await command(fixture, gateway, ["sessions", "--json"])).stdout);
+    expect(readFileSync(indexPath).toString()).toBe(afterFirstTurn.toString());
+    const firstRow = firstListing.sessions.find((session: any) => session.id === id);
+    expect(firstRow.history_len).toBe(1);
+
+    const second = await ask(fixture, gateway, ["--resume", id, "Second repair question."]);
+    expect(second.code).toBe(0);
+    // A crash between the log's append and the index write, or a tab that
+    // closed before either: the entry stays as it was while the log moved on.
+    writeFileSync(indexPath, afterFirstTurn);
+    const repairedListing = JSON.parse((await command(fixture, gateway, ["sessions", "--json"])).stdout);
+    const repairedRow = repairedListing.sessions.find((session: any) => session.id === id);
+    // One listing reads the log again and shows what it holds.
+    expect(repairedRow.history_len).toBe(2);
+    expect(repairedRow.updated_at_ms).toBeGreaterThan(firstRow.updated_at_ms);
+    // And the repair is written, so the next listing need not read the log.
+    const listedLines = readFileSync(indexPath, "utf8").split("\n").filter(Boolean).length;
+    await command(fixture, gateway, ["sessions", "--json"]);
+    expect(readFileSync(indexPath, "utf8").split("\n").filter(Boolean).length).toBe(listedLines);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 3);
+
+test.skipIf(fileModesIgnored)("a listing answers on a read-only store, and heals the index once it can write (D107, R3.1)", async () => {
+  const fixture = createFixture("fx-v2-index-readonly-");
+  const gateway = startFakeGateway([fakeGatewayFinalText("READONLY_ANSWER")]);
+  const store = storeRoot(fixture.home);
+  try {
+    const created = await ask(fixture, gateway, ["A read-only index question."]);
+    expect(created.code).toBe(0);
+    expect(created.stderr).toBe("");
+    const indexPath = join(store, "index.jsonl");
+    // A line the fold cannot read, which it would rewrite the index to drop.
+    appendFileSync(indexPath, '{"op":"put","id":"unreadable","role":"root"}\n');
+    // And a store that will not take the rewrite.
+    chmodSync(indexPath, 0o400);
+    chmodSync(store, 0o500);
+
+    // The listing reads what it has instead of failing.
+    const listed = await command(fixture, gateway, ["sessions", "--json"]);
+    expect(listed.code).toBe(0);
+    expect(listed.stderr).toBe("");
+    expect(JSON.parse(listed.stdout).count).toBe(1);
+
+    // Once the store can be written, the same listing drops the line.
+    chmodSync(store, 0o700);
+    chmodSync(indexPath, 0o600);
+    const healed = await command(fixture, gateway, ["sessions", "--json"]);
+    expect(healed.code).toBe(0);
+    expect(readFileSync(indexPath, "utf8")).not.toContain('"id":"unreadable"');
+  } finally {
+    chmodSync(store, 0o700);
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 3);
+
 test("a v2 session saved before model identity existed emits one <fx-context-update> with the model on first resume and none on the next", async () => {
   const fixture = createFixture("fx-v2-pre-model-resume-");
   const gateway = startFakeGateway([
@@ -2077,6 +2155,38 @@ test("a v1 file name's escape bytes show as text in fx ask and fx sessions conve
     gateway.stop();
     rmSync(fixture.root, { recursive: true, force: true });
     rmSync(jsonFixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT);
+
+test("fx session shows a damaged v1 session's file name escape bytes as text, and its JSON keeps the name", async () => {
+  // A name a v1 folder can hold: CSI, OSC with BEL, and a joined emoji.
+  const leaf = "bad\x1b[31m\x1b]999;owned\x07img \u{1f469}\u{200d}\u{1f4bb}.png";
+  const shown = "images/bad\\x1b[31m\\x1b]999;owned\\x07img \u{1f469}\u{200d}\u{1f4bb}.png can't be read";
+  const fixture = createFixture("fx-v2-session-detail-escapes-");
+  const gateway = replyToLatest([]);
+  try {
+    const [id] = copyV1Fixture(fixture.home, "image", 1, fixture.workspace);
+    // The log names an image at that name, which is a folder, and a broken
+    // line after it keeps the session from converting.
+    const folder = join(fixture.home, ".fx", "sessions", id!);
+    const events = join(folder, "events.jsonl");
+    const named = readFileSync(events, "utf8").replace(/images\/image-1-[0-9a-f]+\.bin/g, `images/${JSON.stringify(leaf).slice(1, -1)}`);
+    writeFileSync(events, `${named}{broken-json\n`);
+    mkdirSync(join(folder, "images", leaf), { recursive: true, mode: 0o700 });
+
+    const text = await command(fixture, gateway, ["session", id!]);
+    expect(text.code).toBe(1);
+    expect(text.stderr).toContain(`fx session: session ${id} can't be read: ${shown}`);
+    expect(text.stderr).not.toContain("\x1b");
+    expect(text.stderr).not.toContain("\x07");
+
+    const json = await command(fixture, gateway, ["session", id!, "--json"]);
+    expect(json.code).toBe(1);
+    expect(json.stdout).not.toContain("\x1b");
+    expect(JSON.parse(json.stdout).error).toContain(`images/${leaf} can't be read`);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
   }
 }, TIMEOUT);
 
@@ -5091,6 +5201,95 @@ test("fx ask: [Image #1] in a parent's message to its subagent names the saved i
   }
 }, TIMEOUT * 2);
 
+test("fx ask: [Image #1] in main's message to its subagent on a turn its report started names the saved image", async () => {
+  const fixture = createFixture("fx-v2-subagent-image-later-");
+  const childBodies: string[] = [];
+  let sentImage = false;
+  const gateway = startDynamicFakeGateway((body) => {
+    if (isChildRequest(body)) {
+      childBodies.push(body);
+      return fakeGatewayFinalText(childBodies.length === 1 ? "QC_CHILD_REPORT" : "QC_CHILD_SAW");
+    }
+    if (turnHasToolResult(body)) return fakeGatewayFinalText("QC_PARENT_OK");
+    // The child's report starts main's next turn, which sends the image on.
+    if (isReportTurn(body) && !sentImage) {
+      sentImage = true;
+      return fakeGatewayToolCall("later", "subagent", { request: { action: "message", agent: "polish", message: "QC_LOOK at [Image #1]." } });
+    }
+    if (isReportTurn(body)) return fakeGatewayFinalText("QC_PARENT_DONE");
+    return fakeGatewayToolCall("delegate", "subagent", { request: { action: "message", agent: "polish", message: "QC_TASK no image yet." } });
+  }, { ...VISION_MODEL, classifierDecision: "clear" });
+  try {
+    const image = join(fixture.workspace, "dot.png");
+    writeFileSync(image, Buffer.from(PNG_1X1, "base64"));
+    const result = await ask(fixture, gateway, ["--image", image, "Have a subagent look at [Image #1] later."]);
+    expect(result.code).toBe(0);
+    const images = savedImages(fixture, JSON.parse(result.stdout).session_id);
+    expect(images.length).toBe(1);
+    expect(sentImage).toBe(true);
+    const later = childBodies.map(latestUserOf).find((text) => text.includes("QC_LOOK"));
+    expect(later).toBeDefined();
+    expect(later).toContain(`QC_LOOK at [Image #1 (image/png) is saved at ${JSON.stringify(images[0]!.path)}.].`);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
+
+test("fx ask: a turn a subagent's report started can look at the session's image with vision, and sends no image to a model that can't see", async () => {
+  const fixture = createFixture("fx-v2-subagent-vision-later-");
+  const MAIN_MODEL = "zai/glm-5.2-fast";
+  const SEEING_MODEL = "google/gemini-2.5-flash";
+  let looked = false;
+  let seen = "";
+  const gateway = startDynamicFakeGateway((body) => {
+    // The model that can see answers the vision tool's request, which lists
+    // the images it is given (`vision_executor.zig` writeUserPrompt).
+    if (body.includes("image_id=1 media_type=")) {
+      return fakeGatewayFinalText(JSON.stringify({ images: [{ image_id: 1, status: "ok", summary: "QV a square mark", visible_text: ["QV_MARK"], details: [] }] }));
+    }
+    // The first turn has main look at the image its model can't see.
+    if (body.includes('"toolChoice":{"type":"required"}')) return fakeGatewayToolCall("first_look", "vision", { image_ids: [1], focus: "first" });
+    if (isChildRequest(body)) return fakeGatewayFinalText("QV_CHILD_REPORT");
+    // The child's report starts main's next turn, which looks at the image.
+    if (isReportTurn(body)) {
+      if (turnHasToolResult(body)) {
+        seen = body;
+        return fakeGatewayFinalText("QV_PARENT_DONE");
+      }
+      if (looked) return fakeGatewayFinalText("QV_PARENT_DONE");
+      looked = true;
+      return fakeGatewayToolCall("later_look", "vision", { image_ids: [1], focus: "describe" });
+    }
+    if (!body.includes('"delegate"')) {
+      return fakeGatewayToolCall("delegate", "subagent", { request: { action: "message", agent: "polish", message: "QV_TASK" } });
+    }
+    return fakeGatewayFinalText("QV_PARENT_OK");
+  }, {
+    models: [
+      { id: MAIN_MODEL, type: "language", tags: ["tool-use"] },
+      { id: SEEING_MODEL, type: "language", tags: ["vision", "file-input", "tool-use"] },
+    ],
+    classifierDecision: "clear",
+  });
+  try {
+    const image = join(fixture.workspace, "dot.png");
+    writeFileSync(image, Buffer.from(PNG_1X1, "base64"));
+    const result = await ask(fixture, gateway, ["--image", image, "Delegate, then look at [Image #1] later."], { FX_MODEL: MAIN_MODEL });
+    expect(result.code).toBe(0);
+    expect(looked).toBe(true);
+    // The vision call on the report's turn read the session's image.
+    expect(seen).toContain("QV_MARK");
+    // No request to main's model, which can't see, carries the image.
+    const mainRequests = gateway.requests.filter((request: any) => request.headers.get("ai-language-model-id") === MAIN_MODEL);
+    expect(mainRequests.length).toBeGreaterThan(0);
+    for (const request of mainRequests) expect(request.body.includes('"type":"file"'), "a request to main carries the image").toBe(false);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
+
 test("ACP runs a subagent on v2, and load replays the delegation", async () => {
   const fixture = createFixture("fx-v2-acp-subagent-");
   const gateway = startDynamicFakeGateway((body) => {
@@ -6895,7 +7094,7 @@ test.skipIf(!tmuxAvailable())("the app and ACP refuse a session whose blob went 
 /// pane's own shell quoting.
 function limitedAppScript(fixture: Fixture, id: string, blocks: number) {
   const script = join(fixture.root, `limited-fx-${blocks}.sh`);
-  writeFileSync(script, `#!/bin/sh\ntrap '' XFSZ\nulimit -f ${blocks}\nexec '${FX_BIN}' --resume ${id}\n`, { mode: 0o700 });
+  writeFileSync(script, `#!/bin/sh\ntrap '' XFSZ\nulimit -f ${blocks}\nexec ${shellQuote(FX_BIN)} --resume ${id}\n`, { mode: 0o700 });
   return script;
 }
 
@@ -8135,7 +8334,7 @@ async function gridEnterOnce(entry: GridEntry, c: GridCase, gateway: any, token:
       let cmd = `${shellQuote(FX_BIN)} ${args}`;
       if (limit !== undefined) {
         cmd = join(c.harness, `limited-${token}.sh`);
-        writeFileSync(cmd, `#!/bin/sh\ntrap '' XFSZ\nulimit -f ${limit}\nexec '${FX_BIN}' ${args}\n`, { mode: 0o700 });
+        writeFileSync(cmd, `#!/bin/sh\ntrap '' XFSZ\nulimit -f ${limit}\nexec ${shellQuote(FX_BIN)} ${args}\n`, { mode: 0o700 });
       }
       const paneShowsRestoredPrior = (pane: string) =>
         acceptRestoredPrior &&

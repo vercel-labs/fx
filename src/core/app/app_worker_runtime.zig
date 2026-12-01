@@ -6,14 +6,13 @@ const activity_status = @import("../output/activity_status.zig");
 const compaction_activity = @import("../output/compaction_activity.zig");
 const turn_clock = @import("../output/turn_clock.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
-const token_pass_check = @import("token_pass_check.zig");
+const token_pass_runtime = @import("token_pass_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_commands = @import("app_commands.zig");
 const personal_shortcut_runtime = @import("personal_shortcut_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const diff_mod = @import("../output/diff.zig");
-const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
 const command_output_content = @import("../tooling/command_output_content.zig");
 const io_mod = @import("../shared/io.zig");
 const permission_request = @import("../permissions/permission_request.zig");
@@ -1461,7 +1460,7 @@ pub fn Runtime(comptime App: type) type {
                     .model_call => |record| {
                         if (comptime @hasField(App, "model_cache")) {
                             if (record.outcome == .completed) {
-                                if (record.served_by) |served_by| token_pass_check.Runtime(App).observeServedBy(app, served_by);
+                                if (record.served_by) |served_by| token_pass_runtime.Runtime(App).observeServedBy(app, served_by);
                             }
                         }
                         // After the text the call wrote. The line shows only
@@ -1690,45 +1689,8 @@ pub fn Runtime(comptime App: type) type {
             }
             // Help clears its own query and gives back the draft it set aside.
             if (app.input_runtime.closeHelpMenu(app.alloc, reason)) closed = true;
-            var query_menu: ?[]const u8 = null;
-            if (app.input_runtime.settings_menu.active) {
-                app.input_runtime.settings_menu.close();
-                query_menu = "settings";
-            }
-            if (comptime @hasField(App, "model_cache")) {
-                if (app.model_cache.menu.active) {
-                    app.model_cache.closeMenu();
-                    query_menu = "model";
-                }
-            }
-            if (comptime @hasField(App, "mcp") and
-                @hasDecl(@TypeOf(app.mcp), "hostMenuActive") and
-                @hasDecl(@TypeOf(app.mcp), "closeHostMenu"))
-            {
-                if (app.mcp.hostMenuActive()) {
-                    app.mcp.closeHostMenu();
-                    query_menu = "mcp";
-                }
-            }
-            if (comptime @hasField(App, "skills")) {
-                if (app.skills.menu.active and !app.skills.menu.origin.isMention()) {
-                    app.skills.closeMenu();
-                    query_menu = "skills";
-                }
-            }
-            if (comptime agents.hasAgentField(App, "session_persistence")) {
-                const agent = agents.screenAgentOf(app);
-                if (agent.session_persistence.session_picker.active) {
-                    app_session_runtime.Runtime(App).cancelSessionPickerToComposer(app, agent);
-                    query_menu = "sessions";
-                }
-            }
-            if (query_menu) |menu| {
-                debug_trace.logf("input", "menu closed and its query cleared reason={s} menu={s} query_bytes={d}", .{ reason, menu, app.input_runtime.edit_state.input.items.len });
-                app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                pasted_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
-                closed = true;
-            }
+            const agent = if (comptime agents.hasAgentField(App, "session_persistence")) agents.screenAgentOf(app) else {};
+            if (app_commands.Handlers(App).closeQueryMenus(app, agent, reason)) closed = true;
             // The agent list gives its draft back as it closes.
             if (comptime @hasDecl(App, "openAgentsMenu")) {
                 if (app_agents_runtime.Runtime(App).closeMenu(app)) closed = true;
@@ -1741,10 +1703,7 @@ pub fn Runtime(comptime App: type) type {
                 _ = app.input_runtime.restoreModelPickerDraft(app.alloc);
                 closed = true;
             }
-            if (app.input_runtime.model_picker_draft != null) {
-                debug_trace.logf("input", "model picker closed and its query cleared reason={s} query_bytes={d}", .{ reason, app.input_runtime.edit_state.input.items.len });
-            }
-            if (app.input_runtime.restoreShortcutModelPickerDraft(app.alloc)) closed = true;
+            if (app_commands.Handlers(App).giveBackShortcutModelPickerDraft(app, reason)) closed = true;
             return closed;
         }
 
@@ -1869,7 +1828,7 @@ pub fn Runtime(comptime App: type) type {
         fn observeTokenPassDenial(app: *App, notice: types.SemanticNotice) void {
             if (comptime !@hasField(App, "model_cache")) return;
             if (notice.tone != .warning and notice.tone != .@"error") return;
-            token_pass_check.Runtime(App).observeErrorText(app, notice.body);
+            token_pass_runtime.Runtime(App).observeErrorText(app, notice.body);
         }
 
         fn resetStream(app: *App, agent: *AppAgent, clear_route_recovery: bool) void {

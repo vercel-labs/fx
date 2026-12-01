@@ -4,8 +4,7 @@
 const std = @import("std");
 const builtin_commands = @import("../../builtins/commands.zig");
 const cli_flags = @import("cli_flags.zig");
-const command_router = @import("../slash_commands/command_router.zig");
-const app_lifecycle = @import("../app/app_lifecycle.zig");
+const startup_state = @import("../config/startup_state.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const env_settings = @import("../config/env_settings.zig");
 const model_provider = @import("../config/model_provider.zig");
@@ -335,12 +334,13 @@ fn shortcutChange(options: Options, entry: []const u8, problem: *WriteProblem) e
         const patch: settings_store.ShortcutPatch = .{ .chord = chord, .action_json = raw, .check = checkShortcutMap };
         return .{ .patch = .{ .shortcut = patch }, .value = .{ .string = raw } };
     }
-    _ = shortcut_rules.parseAction(.{ .string = raw }) catch return invalid(problem, shortcut_value_expected);
-    const parsed = command_router.parse(builtin_commands.slash_registry, raw);
-    if (command_router.chordCommandRoute(parsed) == .refuse) {
-        problem.* = .{ .refused = "this command is not available from shortcuts; type it yourself if you intend to run it" };
-        return error.RefusedConfigSetting;
-    }
+    _ = shortcut_rules.parseAction(.{ .string = raw }, builtin_commands.shortcutMayBind) catch |err| switch (err) {
+        error.RefusedCommand => {
+            problem.* = .{ .refused = "this command is not available from shortcuts; type it yourself if you intend to run it" };
+            return error.RefusedConfigSetting;
+        },
+        else => return invalid(problem, shortcut_value_expected),
+    };
     const patch: settings_store.ShortcutPatch = .{ .chord = chord, .action_json = null, .command = raw, .check = checkShortcutMap };
     return .{ .patch = .{ .shortcut = patch }, .value = .{ .string = raw } };
 }
@@ -374,13 +374,13 @@ fn validatePresetText(raw: []const u8, problem: *WriteProblem) error{InvalidConf
     var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
     const value = std.json.parseFromSliceLeaky(std.json.Value, fixed.allocator(), raw, .{}) catch
         return invalid(problem, shortcut_value_expected);
-    _ = shortcut_rules.parseAction(value) catch return invalid(problem, shortcut_value_expected);
+    _ = shortcut_rules.parseAction(value, builtin_commands.shortcutMayBind) catch return invalid(problem, shortcut_value_expected);
 }
 
 /// The check the settings store runs on the whole `shortcuts` object after a
 /// write: the same grammar `parseJsonObject` applies at load time.
 fn checkShortcutMap(shortcuts: std.json.Value) bool {
-    _ = shortcut_rules.parseJsonObject(shortcuts) catch return false;
+    _ = shortcut_rules.parseJsonObject(shortcuts, builtin_commands.shortcutMayBind) catch return false;
     return true;
 }
 
@@ -642,11 +642,11 @@ const files_only_keys = [_][]const u8{
 };
 
 /// The value a run uses for `key`, read from a state that
-/// `app_lifecycle.resolveSettings` filled; `provider` is the provider the run
+/// `startup_state.resolveSettings` filled; `provider` is the provider the run
 /// selects. Strings borrow from `state`, and `arena` holds anything built here.
 pub fn effectiveValue(
     arena: Allocator,
-    state: *const app_lifecycle.StartupState,
+    state: *const startup_state.StartupState,
     provider: model_provider.ProviderId,
     key: []const u8,
 ) Allocator.Error!Effective {
@@ -690,7 +690,7 @@ pub fn effectiveValue(
     if (eql(u8, key, "status_line.session")) return boolean(state.statusline_session);
     if (eql(u8, key, "status_line.workspace")) return boolean(state.statusline_workspace);
     if (eql(u8, key, "theme")) {
-        if (app_lifecycle.themeEnvOverride()) |value| return string(value);
+        if (startup_state.themeEnvOverride()) |value| return string(value);
         return if (state.theme) |value| string(value) else .none;
     }
     if (eql(u8, key, "ultrafast_mode")) return boolean(state.ultrafast_mode);
@@ -789,7 +789,7 @@ fn integer(arena: Allocator, value: usize) Allocator.Error!Effective {
 /// fx doesn't resolve keeps its last entry in `set`. Everything is in `arena`.
 pub fn effectiveEntries(
     arena: Allocator,
-    state: *const app_lifecycle.StartupState,
+    state: *const startup_state.StartupState,
     provider: model_provider.ProviderId,
     set: []const settings_entries.Entry,
 ) ![]settings_entries.Entry {
@@ -1038,7 +1038,7 @@ test "rex_resume_rule set writes the profile and get reads the value in use" {
 
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
-    var state = app_lifecycle.StartupState{ .agent_step_limit = 25 };
+    var state = startup_state.StartupState{ .agent_step_limit = 25 };
     state.rex_resume_rule = false;
     const effective = try effectiveValue(arena_state.allocator(), &state, .gateway, "rex_resume_rule");
     switch (effective) {
@@ -1416,7 +1416,7 @@ test "effective entries show the value in use and the layer that set it" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var state = app_lifecycle.StartupState{ .agent_step_limit = 25 };
+    var state = startup_state.StartupState{ .agent_step_limit = 25 };
     state.permission_mode = .yolo;
     state.agent_step_limit = 25;
     const set = [_]settings_entries.Entry{
@@ -1447,7 +1447,7 @@ test "effectiveValue and effectiveEntries drop rejected sandbox_team and sandbox
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const state = app_lifecycle.StartupState{ .agent_step_limit = 25 };
+    const state = startup_state.StartupState{ .agent_step_limit = 25 };
     try std.testing.expect((try effectiveValue(arena, &state, .gateway, settings_keys.sandbox_team_key)) == .none);
     try std.testing.expect((try effectiveValue(arena, &state, .gateway, settings_keys.sandbox_project_key)) == .none);
 
@@ -1461,7 +1461,7 @@ test "effectiveValue and effectiveEntries drop rejected sandbox_team and sandbox
         try std.testing.expect(!std.mem.eql(u8, entry.key, settings_keys.sandbox_project_key));
     }
 
-    var resolved = app_lifecycle.StartupState{
+    var resolved = startup_state.StartupState{
         .agent_step_limit = 25,
         .sandbox_team = @constCast("acme"),
         .sandbox_project = @constCast("fx-sandbox"),

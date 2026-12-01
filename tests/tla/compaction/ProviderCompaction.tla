@@ -21,7 +21,9 @@
 (* writes keeps another model's steps after it only as text: that model    *)
 (* reads fx's summary in place of the block, so the steps' reasoning would *)
 (* follow a prefix it was never written after. A crash before the commit   *)
-(* saves nothing, so the resumed session sends what it sent before.        *)
+(* saves no summary, so the resumed session sends what it sent before,     *)
+(* and the running turn's message, saved as the turn started, stays with   *)
+(* the notes that say the turn ended early.                                *)
 (*                                                                         *)
 (* Each turn asks for one of Efforts (D106). Every request names the       *)
 (* session's first effort, the anchor; a block keeps it and fx's own       *)
@@ -231,13 +233,14 @@ EndTurn ==
 
 \* The turn ends without its final reply: fx was stopped or crashed. fx's
 \* interrupted-turn projection changes only the end of what it sends, which
-\* no finished request has sent: a turn with no step after its message
-\* leaves the conversation, and otherwise its last step goes as text,
-\* followed by two notes that say the turn ended early.
+\* no finished request has sent: its last step goes as text, and two notes
+\* that say the turn ended early follow. A turn with no step keeps its
+\* message, which fx saved as the turn started
+\* (`tests/tla/compaction/CompactionCancel.tla` PromptKept).
 Abort ==
   /\ Idle /\ open # 0
   /\ ctx' = LET tail == ctx[Len(ctx)] IN
-            IF tail.k = "user" THEN SubSeq(ctx, 1, Len(ctx) - 1)
+            IF tail.k = "user" THEN ctx \o << Note, Note >>
             ELSE SubSeq(ctx, 1, Len(ctx) - 1) \o << Item("text", tail.n, tail.m, <<>>), Note, Note >>
   /\ open' = 0
   /\ last' = "Abort"

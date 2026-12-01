@@ -1101,7 +1101,7 @@ test "every saved input of the OAuth answers target holds the length of the body
 
 /// What a token endpoint's answer can make the engine say or do, whatever its bytes and status: every reader
 /// returns, `tokenFailure` gives exactly the words `expectedTokenFailure` gives (the answer's error code when it is
-/// non-empty and printable, with its description after ": " when there is one, and otherwise fx's own phrase for
+/// non-empty and printable, with its description after ": " when it has text, and otherwise fx's own phrase for
 /// that answer), and `refreshRefusal` refuses a refresh only with one of fx's own codes, at the status it was given
 /// and a status that can refuse, and with a code that `tokenFailure` shows too. The description is shown as the
 /// server sent it, because every surface that shows it escapes it.
@@ -1142,7 +1142,8 @@ fn expectedTokenFailure(a: std.mem.Allocator, status: u16, body: []const u8) ![]
     } else true;
     if (shown) {
         const description = if (fields[1]) |raw| try wire.decodeString(a, raw) else null;
-        return if (description) |text| try std.mem.concat(a, u8, &.{ code, ": ", text }) else code;
+        if (description) |text| if (std.mem.trim(u8, text, " \t\r\n").len != 0) return try std.mem.concat(a, u8, &.{ code, ": ", text });
+        return code;
     }
     if (status != 200) return a.print("its token endpoint answered HTTP {d}", .{status});
     if (!json) return "its token endpoint's answer isn't a JSON object";

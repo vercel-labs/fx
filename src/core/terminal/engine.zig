@@ -1106,14 +1106,17 @@ pub const Grid = struct {
         self.cells[cell_idx].combining_suffix_id = @intCast(self.combining_suffix_pool.items.len);
     }
 
+    /// Whether the next byte starts a new sequence or character outside a
+    /// synchronized update, so the presentation state alone describes the
+    /// grid's parser.
     pub fn atControlSequenceBoundary(self: Grid) bool {
-        return self.state == .normal and !self.sync_active;
+        return self.appliesNextByteAtOnce() and !self.sync_active;
     }
 
     /// Whether the next byte starts a new sequence and is applied at once,
     /// not held for the end of a synchronized update.
     pub fn appliesNextByteAtOnce(self: Grid) bool {
-        return self.state == .normal and !(self.sync_active and self.defer_sync_updates);
+        return self.state == .normal and self.utf8_len == 0 and !(self.sync_active and self.defer_sync_updates);
     }
 
     pub fn restorePresentationBoundary(
@@ -1392,6 +1395,19 @@ pub const Grid = struct {
         if (self.cursor_row < self.rows) {
             self.cursor_row += 1;
         }
+    }
+
+    /// Moves the cursor and counts scrolls in `stats` as `count` calls of
+    /// `advanceRowOrScroll` would, but leaves every cell as it is: the rows
+    /// those scrolls would move and erase keep their old cells.
+    pub fn skipRowAdvances(self: *Grid, count: u16, stats: *FeedStats) void {
+        const last_row = if (self.cursor_row <= self.scroll_bottom) self.scroll_bottom else self.rows;
+        const moved = @min(count, last_row - self.cursor_row);
+        self.cursor_row += moved;
+        if (self.cursor_row != self.scroll_bottom or moved == count) return;
+        stats.scrolled = true;
+        stats.scroll_rows +|= count - moved;
+        stats.touchRow(self.scroll_bottom);
     }
 
     fn reverseIndex(self: *Grid) void {
@@ -2553,6 +2569,39 @@ pub const Grid = struct {
             .combining_suffix_pool = suffix_pool,
             .combining_pool_bytes = self.combining_pool_bytes,
         };
+    }
+
+    /// A deep copy of the whole grid, its parser and modes included, so the
+    /// copy reads the next bytes exactly as `self` would. `clone` copies
+    /// only the screen. The caller owns the copy.
+    pub fn duplicate(self: Grid, alloc: Allocator) !Grid {
+        var copy = self;
+        copy.alloc = alloc;
+        copy.feed_stats = null;
+        copy.feed_result = null;
+        copy.cells = &.{};
+        copy.tab_stops = &.{};
+        copy.sync_buffer = .empty;
+        copy.osc_buffer = .empty;
+        copy.dcs_buffer = .empty;
+        copy.hyperlink_pool = .empty;
+        copy.combining_suffix_pool = .empty;
+        copy.active_hyperlink_params = &.{};
+        copy.saved_normal_screen = null;
+        errdefer copy.deinit();
+
+        copy.cells = try alloc.dupe(Cell, self.cells);
+        copy.tab_stops = try alloc.dupe(bool, self.tab_stops);
+        try copy.sync_buffer.appendSlice(alloc, self.sync_buffer.items);
+        try copy.osc_buffer.appendSlice(alloc, self.osc_buffer.items);
+        try copy.dcs_buffer.appendSlice(alloc, self.dcs_buffer.items);
+        try copy.hyperlink_pool.ensureTotalCapacity(alloc, self.hyperlink_pool.items.len);
+        for (self.hyperlink_pool.items) |link| copy.hyperlink_pool.appendAssumeCapacity(try link.clone(alloc));
+        try copy.combining_suffix_pool.ensureTotalCapacity(alloc, self.combining_suffix_pool.items.len);
+        for (self.combining_suffix_pool.items) |suffix| copy.combining_suffix_pool.appendAssumeCapacity(try alloc.dupe(u8, suffix));
+        if (self.active_hyperlink_params.len > 0) copy.active_hyperlink_params = try alloc.dupe(u8, self.active_hyperlink_params);
+        if (self.saved_normal_screen) |saved| copy.saved_normal_screen = try saved.dupe(alloc);
+        return copy;
     }
 
     /// Emits the ANSI diff between equal-sized grids. Wide-glyph continuation
@@ -3896,6 +3945,65 @@ test "autowrap wraps past cols; ?7l disables wrap" {
 
     try g.feed("\x1b[3;1H\x1b[?7lXXXXXYY");
     try expectRow(g, 3, "XXXY");
+}
+
+test "skipped row advances move the cursor and count scrolls as line feeds do" {
+    const rows: u16 = 5;
+    for ([_][2]u16{ .{ 1, rows }, .{ 2, 4 } }) |region| {
+        var start_row: u16 = 1;
+        while (start_row <= rows) : (start_row += 1) {
+            var count: u16 = 0;
+            while (count <= 2 * rows + 1) : (count += 1) {
+                var fed = try Grid.init(testing.allocator, 4, rows);
+                defer fed.deinit();
+                fed.scroll_top = region[0];
+                fed.scroll_bottom = region[1];
+                fed.cursor_row = start_row;
+                var skipped = try fed.duplicate(testing.allocator);
+                defer skipped.deinit();
+
+                var fed_stats: FeedStats = .{};
+                var line_feeds: u16 = 0;
+                while (line_feeds < count) : (line_feeds += 1) try fed.feedWithStats("\n", &fed_stats);
+                var skipped_stats: FeedStats = .{};
+                skipped.skipRowAdvances(count, &skipped_stats);
+
+                try testing.expectEqual(fed.cursor_row, skipped.cursor_row);
+                try testing.expect(std.meta.eql(fed_stats, skipped_stats));
+            }
+        }
+    }
+}
+
+test "a duplicated grid reads the next bytes as the original does" {
+    var grid = try Grid.init(testing.allocator, 6, 3);
+    defer grid.deinit();
+    try grid.feed("\x1b]8;id=a;https://example.com\x1b\\li\x1b[2;3r\x1b[4h\x1b[?7l\x1b[48;5;236me\xcc\x81\x1b[?1049h");
+    // Stop inside a sequence, inside a character, and inside an OSC.
+    for ([_][]const u8{ "\x1b[3", "\xe7\x95", "\x1b]8;;https://exa" }) |cut| {
+        try grid.feed(cut);
+        var copy = try grid.duplicate(testing.allocator);
+        defer copy.deinit();
+        const rest = "1mmple.com\x1b\\\x8c ab\r\ncdefghij\x1b[?1049l\x1bM\x1b[K";
+        try grid.feed(rest);
+        try copy.feed(rest);
+        try testing.expect(grid.sameVisibleState(copy));
+        try testing.expectEqual(grid.scroll_top, copy.scroll_top);
+        try testing.expectEqual(grid.scroll_bottom, copy.scroll_bottom);
+        try testing.expectEqual(grid.insert_mode, copy.insert_mode);
+        try testing.expectEqual(grid.state, copy.state);
+    }
+}
+
+test "a character split across reads is not a control sequence boundary" {
+    var grid = try Grid.init(testing.allocator, 8, 1);
+    defer grid.deinit();
+    try grid.feed("ab\xe7\x95");
+    try testing.expect(!grid.atControlSequenceBoundary());
+    try testing.expect(!grid.appliesNextByteAtOnce());
+    try grid.feed("\x8c");
+    try testing.expect(grid.atControlSequenceBoundary());
+    try testing.expect(grid.appliesNextByteAtOnce());
 }
 
 test "horizontal tab clears pending wrap and uses the next absolute stop" {

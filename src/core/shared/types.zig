@@ -1697,9 +1697,10 @@ pub const RequestEstimate = struct {
     estimated_input_tokens: u64,
     image_identity: ?[32]u8 = null,
     /// How many compactions the request's conversation had been through. A
-    /// later compaction replaced what it measured. An estimate saved without
-    /// it counts as 0.
-    compaction_count: u64 = 0,
+    /// later compaction replaced what it measured. Null when an fx from
+    /// before this count saved the estimate; the call's place in the history
+    /// then decides (`Agent.restoreRequestTokenCalibration`).
+    compaction_count: ?u64 = null,
 };
 
 /// One settled model call, shown in Ctrl+O where it happened and never sent
@@ -3287,8 +3288,8 @@ pub const CompactedSummaryHistoryTurn = struct {
     /// Legacy completeness marker retained for storage compatibility.
     permission_feedback_complete: bool = true,
     /// The raw turns right after this summary that its compaction kept: the
-    /// log held them before it. Set when a session is restored from its log,
-    /// and never saved.
+    /// log held them before it. The compaction sets it in the session that
+    /// ran it, and a restore from the log counts it again; it is never saved.
     kept_turns: usize = 0,
 };
 

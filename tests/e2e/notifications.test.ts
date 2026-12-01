@@ -282,7 +282,7 @@ test.skipIf(!tmuxAvailable())(
       const fxCmd = `${shellQuote(FX_BIN)} ask --no-save "Try the prepared command."`;
       const script = `${fxCmd}; code=$?; printf '\\n__FX_EXIT_%s__\\n' "$code"; exit "$code"`;
       session = await TmuxSession.create({
-        cmd: `/bin/sh -c '${script.replace(/'/g, "'\\''")}'`,
+        cmd: `/bin/sh -c ${shellQuote(script)}`,
         cwd: fixture.workspace,
         env: {
           ...notificationEnv(fixture.home, gateway, tracePath),

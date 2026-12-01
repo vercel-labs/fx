@@ -952,27 +952,26 @@ test "a switch paused before its next store still lets the recorder prepare the 
         .on_switch_gap_for_test = SwitchPause.holdFirstSwitch,
         .test_ctx = &pause,
     });
-    while (rec.inner.next.load(.acquire) == null) try std.Thread.yield();
-    // The first tick may still be finishing its seal and sync steps, so wait for it to end before the paused tick.
-    try waitForTicks(rec, 1);
+    // The recorder stops once, and the worker is let go and joined once,
+    // on every way out of these blocks.
+    const stats = blk: {
+        defer rec.stop();
+        while (rec.inner.next.load(.acquire) == null) try std.Thread.yield();
+        // The first tick may still be finishing its seal and sync steps, so wait for it to end before the paused tick.
+        try waitForTicks(rec, 1);
+        {
+            const worker = try std.Thread.spawn(.{}, EmitWorker.run, .{ rec, switch_pause_events });
+            defer worker.join();
+            defer pause.released.store(true, .release);
+            try waitForFlag(&pause.paused);
+            try tickAndWait(rec);
 
-    const worker = try std.Thread.spawn(.{}, EmitWorker.run, .{ rec, switch_pause_events });
-    errdefer {
-        pause.released.store(true, .release);
-        worker.join();
-        rec.stop();
-    }
-    try waitForFlag(&pause.paused);
-    try tickAndWait(rec);
-
-    const current = rec.inner.current.load(.acquire) orelse return error.NoCurrentSegment;
-    const next = rec.inner.next.load(.acquire) orelse return error.NoNextSegment;
-    try testing.expect(next != current);
-
-    pause.released.store(true, .release);
-    worker.join();
-    const stats = rec.stats();
-    rec.stop();
+            const current = rec.inner.current.load(.acquire) orelse return error.NoCurrentSegment;
+            const next = rec.inner.next.load(.acquire) orelse return error.NoNextSegment;
+            try testing.expect(next != current);
+        }
+        break :blk rec.stats();
+    };
 
     const totals = try totalSegments(tmp.dir);
     try testing.expectEqual(@as(u64, switch_pause_events), totals.frames + totals.dropped + stats.startup_dropped);
@@ -992,23 +991,28 @@ test "stopping while a switch is paused before its next store keeps the current 
         .on_switch_gap_for_test = SwitchPause.holdFirstSwitch,
         .test_ctx = &pause,
     });
-    while (rec.inner.next.load(.acquire) == null) try std.Thread.yield();
+    defer testing.allocator.destroy(rec);
+    // The recorder is stopped once, by the stopper thread or here, and each
+    // thread is let go and joined once, on every way out of these blocks.
+    {
+        var stopper: ?std.Thread = null;
+        defer if (stopper) |thread| thread.join() else rec.inner.stop();
+        while (rec.inner.next.load(.acquire) == null) try std.Thread.yield();
+        {
+            const worker = try std.Thread.spawn(.{}, EmitWorker.run, .{ rec, switch_pause_events });
+            defer worker.join();
+            defer pause.released.store(true, .release);
+            try waitForFlag(&pause.paused);
+            for (0..switch_pause_main_events) |_| {
+                rec.emit(1, 2, "0123456789abcdef0123456789abcdef");
+            }
 
-    const worker = try std.Thread.spawn(.{}, EmitWorker.run, .{ rec, switch_pause_events });
-    try waitForFlag(&pause.paused);
-    for (0..switch_pause_main_events) |_| {
-        rec.emit(1, 2, "0123456789abcdef0123456789abcdef");
+            // The stop takes `next` out, then waits for the paused switch to finish with its segment.
+            stopper = try std.Thread.spawn(.{}, stopWriter, .{&rec.inner});
+            while (rec.inner.next.load(.acquire) != null) try std.Thread.yield();
+        }
     }
-
-    // The stop takes `next` out, then waits for the paused switch to finish with its segment.
-    const stopper = try std.Thread.spawn(.{}, stopWriter, .{&rec.inner});
-    while (rec.inner.next.load(.acquire) != null) try std.Thread.yield();
-    pause.released.store(true, .release);
-    worker.join();
-    stopper.join();
-
     const stats = rec.stats();
-    testing.allocator.destroy(rec);
 
     const totals = try totalSegments(tmp.dir);
     try testing.expectEqual(
@@ -1229,9 +1233,18 @@ test "stop while producers still emit before segment 0 keeps every event counted
         }
     };
     var threads: [2]std.Thread = undefined;
-    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Producer.run, .{&rec});
-    rec.inner.stop();
-    for (threads) |t| t.join();
+    {
+        // The recorder stops once while the producers still emit, and each
+        // started producer is joined once after it, on every way out of this
+        // block.
+        var started: usize = 0;
+        defer for (threads[0..started]) |t| t.join();
+        defer rec.inner.stop();
+        for (&threads) |*t| {
+            t.* = try std.Thread.spawn(.{}, Producer.run, .{&rec});
+            started += 1;
+        }
+    }
 
     try testing.expectEqual(2 * per_thread, rec.stats().startup_dropped);
 }

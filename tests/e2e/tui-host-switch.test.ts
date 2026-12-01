@@ -1380,6 +1380,41 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   );
 
   test(
+    "a subagent's toolbox lists only the tools behind it that its profile allows",
+    async () => {
+      const installSkill = "Install a skill into fx's skill storage";
+      const childBodies: string[] = [];
+      let mainBody = "";
+      await withFx(async (body) => {
+        if (!isMainRequest(body)) {
+          // The child's model requests carry its tools; a title request does not.
+          if (body.includes("BEHIND_TASK") && body.includes('"type":"function"')) childBodies.push(body);
+          return text("child_answer", "BEHIND_CHILD_DONE");
+        }
+        if (!mainBody) mainBody = body;
+        if (!body.includes('"main_sub"')) {
+          return toolCall("main_sub", "subagent", { request: { action: "message", agent: "reader", message: "BEHIND_TASK read the notes", profile: "reader" } });
+        }
+        return text("main_done", "BEHIND_MAIN_DONE");
+      }, async (session) => {
+        await session.sendText("SWITCH_USER");
+        await until("the subagent's model request", () => childBodies.length >= 1);
+        await session.waitForText("BEHIND_MAIN_DONE", 30_000);
+      }, (home) => {
+        // skill is one of the tools toolbox replaced, so the child keeps
+        // toolbox; install_skill, behind toolbox, needs toolbox in the list.
+        const folder = join(home, ".fx", "agents", "reader");
+        mkdirSync(folder, { recursive: true });
+        writeFileSync(join(folder, "profile.json"), JSON.stringify({ description: "Reads files", tools: ["read_file", "skill"] }));
+      });
+      expect(mainBody).toContain(installSkill);
+      expect(childBodies[0]).toContain('"name":"toolbox"');
+      for (const body of childBodies) expect(body).not.toContain(installSkill);
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a message main sends while a user's stop is ending the subagent's turn starts its next turn",
     async () => {
       const dir = realpathSync(mkdtempSync(join(tmpdir(), "fx-user-stop-end-")));
@@ -7629,6 +7664,127 @@ describe("a subagent's wait shows in the view the person is on", () => {
     TIMEOUT,
   );
 
+  // Opens /login, then vercel, then api-key, then `new`: the key field.
+  async function openKeyField(session: TmuxSession): Promise<void> {
+    await session.sendText("/login");
+    await session.waitForPane((pane) => pane.includes("vercel") && pane.includes("codex"), 10_000);
+    await session.sendKeys("Enter");
+    await session.waitForPane((pane) => pane.includes("oauth") && pane.includes("api-key"), 10_000);
+    await session.sendKeys("Down");
+    await session.sendKeys("Enter");
+    await session.waitForPane((pane) => pane.includes("new · paste a key"), 10_000);
+    await session.sendKeys("Down");
+    await session.sendKeys("Enter");
+    await session.waitForPane((pane) => pane.includes("Paste or type a key"), 10_000);
+  }
+
+  const pasteHex = (seq: string) => Array.from(Buffer.from(seq), (b) => b.toString(16).padStart(2, "0"));
+
+  test(
+    "S2o: a key-field paste whose first read holds Ctrl+C answers no card that shows before its second read",
+    async () => {
+      const secondModel = "openai/gpt-5-mini";
+      const childWaits = held();
+      let childCalls = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            if (childCalls === 1) return childWaits.promise.then(refused);
+            return text("child_again", "WAIT_S2O_CHILD_DONE");
+          }
+          if (!body.includes('"main_s2o"')) {
+            return toolCall("main_s2o", "subagent", { request: { action: "message", agent: "refuser", message: "WAIT_S2O_CHILD" } });
+          }
+          return text("main_s2o_done", "WAIT_S2O_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_S2O_TASK");
+          await session.waitForText("WAIT_S2O_MAIN_DONE", 30_000);
+          await openKeyField(session);
+          // The first read of the paste ends on a Ctrl+C, which typed would
+          // close the key field. Pasted, it is text.
+          await session.sendHexBytes(pasteHex("\x1b[200~ab\x03"));
+          childWaits.release();
+          // The paste goes on while the card comes up: each byte is paste
+          // text, so a slow machine never ends the paste on a stall.
+          const cardShows = (pane: string) =>
+            pane.includes("refuser: The provider rejected this request") && pane.includes("Stop refuser");
+          let card: string | null = null;
+          while (card === null) {
+            card = await session.waitForPane(cardShows, 300).catch(() => null);
+            if (card === null) await session.sendHexBytes(pasteHex("x"));
+          }
+          // Typed, this digit and Enter would stop the subagent. They are the
+          // rest of the paste.
+          await session.sendHexBytes(pasteHex(`${cardDigit(card, "Stop refuser")}\r\x1b[201~`));
+          // The card still takes its own keys after the paste, so the paste
+          // answered nothing.
+          await session.sendKeys(cardDigit(card, "Change model"));
+          await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane), 15_000);
+          await session.sendKeys("Down");
+          await session.sendKeys("Enter");
+          await session.waitForPane((pane) => pane.includes(`refuser continues with ${secondModel}`), 25_000);
+          await until("the subagent's next request", () => childCalls >= 2, 30_000);
+          expect(await session.capturePane()).not.toContain("refuser was cancelled");
+        },
+        undefined,
+        false,
+        { FX_DISABLE_KEYCHAIN: "1", FX_NO_OPEN_BROWSER: "1" },
+        {
+          models: [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: secondModel, type: "language", tags: ["tool-use"] },
+          ],
+        },
+      );
+      expect(childCalls).toBe(2);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S2p: a key-field paste that never ends stops after a second, and a later card takes typed keys",
+    async () => {
+      const childWaits = held();
+      let childCalls = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            if (childCalls === 1) return childWaits.promise.then(refused);
+            return text("child_again", "WAIT_S2P_CHILD_DONE");
+          }
+          if (!body.includes('"main_s2p"')) {
+            return toolCall("main_s2p", "subagent", { request: { action: "message", agent: "refuser", message: "WAIT_S2P_CHILD" } });
+          }
+          return text("main_s2p_done", "WAIT_S2P_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_S2P_TASK");
+          await session.waitForText("WAIT_S2P_MAIN_DONE", 30_000);
+          await openKeyField(session);
+          // The end marker never comes, and a Kitty Esc inside the paste is
+          // text, so it closes nothing.
+          await session.sendHexBytes(pasteHex("\x1b[200~ab\x1b[27u"));
+          await session.waitForPane((pane) => pane.includes("The paste stopped before it finished"), 10_000);
+          childWaits.release();
+          const card = await session.waitForPane(
+            (pane) => pane.includes("refuser: The provider rejected this request") && pane.includes("Stop refuser"),
+            30_000,
+          );
+          await session.sendKeys(cardDigit(card, "Stop refuser"));
+          await session.waitForPane((pane) => pane.includes("refuser was cancelled"), 15_000);
+        },
+        undefined,
+        false,
+        { FX_DISABLE_KEYCHAIN: "1", FX_NO_OPEN_BROWSER: "1" },
+      );
+      expect(childCalls).toBe(1);
+    },
+    TIMEOUT,
+  );
+
   test(
     "S2m: Change model over the /login key field closes it and gives back an empty composer, not its command line",
     async () => {
@@ -7777,6 +7933,122 @@ describe("a subagent's wait shows in the view the person is on", () => {
       );
       expect(childModel).toBe(secondModel);
       expect(mainModel).toBe(FAKE_GATEWAY_MODEL);
+    },
+    TIMEOUT,
+  );
+
+  // Main's fast mode and the subagent's own differ. Stepping back from the
+  // picker's speed stage shows the speed of the agent the picker changes, the
+  // subagent, not the one on screen.
+  async function stepBackFromSubagentSpeed(mainFastOn: boolean, subagentFastOn: boolean) {
+    const pickedModel = "openai/gpt-6-alt";
+    const bolt = "\u26a1";
+    const pickerModel = (id: string) => ({
+      id,
+      type: "language" as const,
+      owned_by: "openai",
+      tags: ["tool-use", "reasoning"],
+      reasoning_options: [{ type: "effort", values: ["high", "xhigh"] }],
+      pricing: {
+        service_tiers: {
+          priority: { input: "0.00003", output: "0.00015" },
+          ultrafast: { input: "0.00006", output: "0.0003" },
+        },
+      },
+    });
+    const pickerStatusLine = (pane: string) => pane.split("\n").filter((line) => line.includes("gpt-6-alt")).at(-1) ?? "";
+    const childWaits = held();
+    let childCalls = 0;
+    await withFx(
+      async (body) => {
+        if (!isMainRequest(body)) {
+          childCalls += 1;
+          if (childCalls === 1) {
+            await childWaits.promise;
+            return refused();
+          }
+          return text("child_again", "WAIT_S2D_CHILD_DONE");
+        }
+        if (!body.includes('"main_s2d"')) {
+          return toolCall("main_s2d", "subagent", { request: { action: "message", agent: "refuser", message: "WAIT_S2D_CHILD" } });
+        }
+        return text("main_s2d_done", "WAIT_S2D_MAIN_DONE");
+      },
+      async (session, context) => {
+        await session.sendText("SWITCH_USER WAIT_S2D_TASK");
+        await session.waitForText("WAIT_S2D_MAIN_DONE", 30_000);
+        // Main turns fast on after its subagent starts, so the subagent keeps the mode it started with.
+        if (mainFastOn) {
+          await session.sendText("/fast on");
+          await session.waitForPane((pane) => pane.includes("fast: on"), 15_000);
+        }
+        if (subagentFastOn) {
+          // The subagent's own screen turns its fast mode on while its first request waits.
+          await waitForSent(session, "refuser");
+          await showAgent(session, "refuser");
+          // The subagent's own screen shows no "fast: on" before its own /fast on.
+          expect(await session.capturePane()).not.toContain("fast: on");
+          await session.sendText("/fast on");
+          await session.waitForPane((pane) => pane.includes("fast: on"), 15_000);
+          await showAgent(session, "main");
+        }
+        childWaits.release();
+        const card = await session.waitForPane(
+          (pane) => pane.includes("refuser: The provider rejected this request") && pane.includes("Change model"),
+          30_000,
+        );
+        await session.sendKeys(cardDigit(card, "Change model"));
+        await session.waitForPane((pane) => composerContains(pane, "/model"), 15_000);
+        await session.sendLiteral("gpt-6-alt");
+        await session.sendKeys("Enter");
+        await session.waitForPane((pane) => pane.includes("default") && pane.includes("high") && pane.includes("xhigh"), 15_000);
+        // Enter takes the level and opens the speed stage.
+        await session.sendKeys("Enter");
+        await session.waitForPane((pane) => pane.includes("ultrafast") && pane.includes("normal") && pane.includes("fast"), 15_000);
+        await session.sendKeys("Left");
+        const backPane = await session.waitForPane(
+          (pane) => pane.includes("default") && pane.includes("high") && pane.includes("xhigh") && !pane.includes("ultrafast"),
+          15_000,
+        );
+        // The step back shows the subagent's speed.
+        expect(pickerStatusLine(backPane).includes(bolt)).toBe(subagentFastOn);
+        await session.sendKeys("Enter");
+        await session.waitForPane((pane) => pane.includes("ultrafast"), 15_000);
+        await session.sendKeys("Enter");
+        await session.waitForPane((pane) => pane.includes(`refuser continues with ${pickedModel}`), 25_000);
+        const childRequests = () => context.requests.filter((request) => request.body.includes("WAIT_S2D_CHILD") && !isMainRequest(request.body));
+        await until("the subagent's retry", () => childRequests().length >= 2, 30_000);
+        // The subagent's refused request and its one retry are the only requests it makes.
+        expect(childRequests().length).toBe(2);
+        expect(childRequests().at(-1)?.headers.get("ai-language-model-id")).toBe(pickedModel);
+        await session.sendText("/quit");
+        expect(await session.waitForSessionEnd(15_000)).toBe(true);
+        const status = session.paneStatus();
+        expect(status.dead).toBe(true);
+        expect(status.status).toBe(0);
+        expect(readFileSync(context.stderrPath!, "utf8")).toBe("");
+      },
+      undefined,
+      false,
+      {},
+      { models: [pickerModel(FAKE_GATEWAY_MODEL), pickerModel(pickedModel)] },
+      "",
+      true,
+    );
+  }
+
+  test(
+    "wait card: stepping back from a subagent's speed stage shows the subagent's fast mode, not main's (main on, subagent off)",
+    async () => {
+      await stepBackFromSubagentSpeed(true, false);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "wait card: stepping back from a subagent's speed stage shows the subagent's fast mode, not main's (main off, subagent on)",
+    async () => {
+      await stepBackFromSubagentSpeed(false, true);
     },
     TIMEOUT,
   );

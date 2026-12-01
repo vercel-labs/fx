@@ -47,7 +47,6 @@ const TailCapture = struct {
 
     fn capture(raw: *anyopaque, alloc: std.mem.Allocator, events: []Event) !void {
         const self: *TailCapture = @ptrCast(@alignCast(raw));
-        defer assistant_presentation.freeEventSlice(alloc, events);
         self.calls += 1;
         self.last_events = events.len;
         self.last_text.clearRetainingCapacity();
@@ -56,6 +55,8 @@ const TailCapture = struct {
             else => {},
         };
         try self.history.append(self.alloc, try self.alloc.dupe(u8, self.last_text.items));
+        // Freed only on success: on an error the events stay the stream's.
+        assistant_presentation.freeEventSlice(alloc, events);
     }
 
     fn unexpectedTable(_: *anyopaque, _: assistant_presentation.TablePayload) !void {

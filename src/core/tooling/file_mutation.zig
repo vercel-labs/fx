@@ -4,6 +4,7 @@ const builtin = @import("builtin");
 const diff_mod = @import("../output/diff.zig");
 const file_mutation_contract = @import("file_mutation_contract.zig");
 const io_mod = @import("../shared/io.zig");
+const testing_fifo = @import("../shared/testing_fifo.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const pathing = @import("../workspace/pathing.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -802,8 +803,8 @@ fn validateStagedSource(
     while (true) {
         const bytes_read = reader.interface.readSliceShort(&chunk) catch
             return .io_failure;
-        if (bytes_read == 0) break;
         hasher.update(chunk[0..bytes_read]);
+        if (bytes_read < chunk.len) break;
     }
 
     var expected_hasher = std.crypto.hash.sha2.Sha256.init(.{});
@@ -1146,8 +1147,8 @@ fn validatePreimage(
             while (true) {
                 const bytes_read = reader.interface.readSliceShort(&chunk) catch
                     break :blk .io_failure;
-                if (bytes_read == 0) break;
                 hasher.update(chunk[0..bytes_read]);
+                if (bytes_read < chunk.len) break;
             }
             if (!std.mem.eql(u8, &hasher.finalResult(), &expected.content_hash)) {
                 break :blk .stale;
@@ -1547,9 +1548,6 @@ fn verifyAndReadPreimage(
             return .{ .semantic_failure = "file mutation preparation failed: unable to read the approved preimage" };
         },
     };
-    if (content.len > max_content_bytes) {
-        return .{ .semantic_failure = file_too_large_message };
-    }
 
     var content_hasher = std.crypto.hash.sha2.Sha256.init(.{});
     content_hasher.update(content);
@@ -2366,6 +2364,50 @@ test "FXC-2444: prepare reads a preimage that grows during the read without pani
     try std.testing.expectEqualSlices(u8, &initial, present.content[0..initial.len]);
 }
 
+test "FXC-2597: apply hashes the preimage and the staged source at each chunk edge" {
+    const sizes = [_]usize{ 0, 8191, 8192, 8193 };
+    for (sizes) |size| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var call_arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer call_arena_state.deinit();
+        var result_arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer result_arena_state.deinit();
+        const call_alloc = call_arena_state.allocator();
+        const result_alloc = result_arena_state.allocator();
+
+        const old_content = try call_alloc.alloc(u8, size);
+        @memset(old_content, 'o');
+        const new_content = try call_alloc.alloc(u8, size);
+        @memset(new_content, 'n');
+        try createFile(&tmp, "edge.txt", old_content);
+        const root = try workspaceRoot(call_alloc, tmp);
+        const call: types.ToolCall = .{
+            .id = "apply-edge",
+            .name = "write_file",
+            .arguments_json = try writeArgumentsJson(call_alloc, "edge.txt", new_content),
+        };
+        const prepared = try prepareForApply(call_alloc, root, call);
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        const result = try apply(
+            call_alloc,
+            result_alloc,
+            call,
+            executionAuthorization(prepared),
+            &cancel_flag,
+        );
+        switch (result) {
+            .committed => {},
+            .rejected => return error.UnexpectedRejectedMutation,
+        }
+
+        var file = try tmp.dir.openFile(std.testing.io, "edge.txt", .{});
+        defer file.close(std.testing.io);
+        const written = try io_mod.readFileToEnd(call_alloc, &file, size + 1);
+        try std.testing.expectEqualSlices(u8, new_content, written);
+    }
+}
+
 test "prepare derives an existing write from the exact reviewed preimage" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -2992,41 +3034,6 @@ test "FXC-2288_U1: preimage read of a target swapped for a FIFO after the stat f
     try std.testing.expect(!released_by_helper.load(.seq_cst));
 }
 
-/// Opens a FIFO for writing once a bound has passed, so a test that reads it
-/// cannot hang. The writer opens without waiting, so it succeeds only when a
-/// reader is already blocked on the FIFO. `fired` reports that the code under
-/// test did not return within the bound.
-const FifoWriterGuard = struct {
-    const bound_ms = 2000;
-
-    done: std.Io.Event = .unset,
-    fired: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    thread: std.Thread = undefined,
-
-    fn start(self: *FifoWriterGuard, fifo: [*:0]const u8) !void {
-        self.thread = try std.Thread.spawn(.{}, run, .{ self, fifo });
-    }
-
-    fn finish(self: *FifoWriterGuard) void {
-        self.done.set(io_mod.getIo());
-        self.thread.join();
-    }
-
-    fn run(self: *FifoWriterGuard, fifo: [*:0]const u8) void {
-        self.done.waitTimeout(io_mod.getIo(), .{ .duration = .{
-            .clock = .awake,
-            .raw = .fromMilliseconds(bound_ms),
-        } }) catch |err| switch (err) {
-            error.Timeout => {
-                self.fired.store(true, .seq_cst);
-                const fd = std.c.open(fifo, .{ .ACCMODE = .WRONLY, .NONBLOCK = true }, @as(c_uint, 0));
-                if (fd >= 0) _ = std.c.close(fd);
-            },
-            else => {},
-        };
-    }
-};
-
 /// Replaces the file `name` in `tmp` with a FIFO. Returns its absolute path,
 /// owned by `alloc`.
 fn replaceWithFifo(alloc: Allocator, tmp: *std.testing.TmpDir, name: []const u8) ![:0]u8 {
@@ -3038,10 +3045,7 @@ fn replaceWithFifo(alloc: Allocator, tmp: *std.testing.TmpDir, name: []const u8)
     const path_z = try alloc.allocSentinel(u8, path.len, 0);
     errdefer alloc.free(path_z);
     @memcpy(path_z, path);
-    const fifo_c = struct {
-        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
-    };
-    if (fifo_c.mkfifo(path_z.ptr, 0o600) != 0) return error.MkfifoFailed;
+    try testing_fifo.makeFifo(path_z.ptr);
     return path_z;
 }
 
@@ -3055,7 +3059,7 @@ test "FXC-2428: validateTargetEntry refuses a target swapped for a FIFO without 
 
     const fifo_z = try replaceWithFifo(alloc, &tmp, "target.txt");
     defer alloc.free(fifo_z);
-    var guard: FifoWriterGuard = .{};
+    var guard: testing_fifo.WriterGuard = .{};
     try guard.start(fifo_z.ptr);
     defer guard.finish();
 
@@ -3075,7 +3079,7 @@ test "FXC-2428: observedFileIdentity reads a target swapped for a FIFO as absent
 
     const fifo_z = try replaceWithFifo(alloc, &tmp, "target.txt");
     defer alloc.free(fifo_z);
-    var guard: FifoWriterGuard = .{};
+    var guard: testing_fifo.WriterGuard = .{};
     try guard.start(fifo_z.ptr);
     defer guard.finish();
 

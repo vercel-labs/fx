@@ -236,6 +236,11 @@ pub const Session = struct {
     /// one: the host using it worked in it. An import's held lines do not
     /// count (D104). Under `mutex`.
     worked: bool = false,
+    /// The log's stamp as the close left it, taken while its file was still
+    /// open. The entry a close writes describes the log after the close's own
+    /// lines, so it carries this and not a stamp read once the file is gone
+    /// (D107). Under `mutex`.
+    closed_log: ?LogStamp = null,
 
     // Scratch and held lines, under `mutex`.
     held: std.ArrayList(u8) = .empty,
@@ -275,6 +280,43 @@ pub const Session = struct {
             .live => true,
             .failed => |live| live != null,
         };
+    }
+
+    /// The one read an index entry is built from: the state, whether this
+    /// host worked in the session, and the stamp of the log that state
+    /// describes, taken together under one lock. Reading them apart lets an
+    /// append land between two of the reads and pair a stale summary with a
+    /// newer stamp, which the cache would then trust for good (D107).
+    pub const IndexSnapshot = struct {
+        state: fold.State,
+        worked: bool,
+        log: LogStamp,
+    };
+
+    /// The state, the host flag, and the log stamp one index entry is built
+    /// from, all read with the session's mutex held, so they cannot come
+    /// from two different moments (D107).
+    pub fn indexSnapshot(session: *Session, gpa: std.mem.Allocator) error{OutOfMemory}!IndexSnapshot {
+        const io = session.env.s.io;
+        session.mutex.lockUncancelable(io);
+        defer session.mutex.unlock(io);
+        var copy = try session.state.clone(gpa);
+        copy.created_ms = session.created_ms orelse 0;
+        copy.updated_ms = session.updated_ms;
+        return .{ .state = copy, .worked = session.worked, .log = session.stampLocked() };
+    }
+
+    /// The stamp of the log as this handle last left it. Under `mutex`.
+    fn stampLocked(session: *Session) LogStamp {
+        const live = switch (session.phase) {
+            .live => |live| live,
+            .failed => |maybe_live| maybe_live orelse return .{},
+            // A close released the file; the stamp it took then is the one
+            // the entry must carry.
+            .closed => return session.closed_log orelse .{},
+            .held => return .{},
+        };
+        return stampOfLog(session.env.s, live.log.file);
     }
 
     /// Whether appending `events` leaves this session held in memory, so it
@@ -337,14 +379,6 @@ pub const Session = struct {
         session.updated_ms = @max(ts, session.created_ms orelse 0);
     }
 
-    /// Whether the host using this handle worked in the session (`worked`).
-    pub fn workedIn(session: *Session) bool {
-        const io = session.env.s.io;
-        session.mutex.lockUncancelable(io);
-        defer session.mutex.unlock(io);
-        return session.worked;
-    }
-
     /// `wrote`, when `bodies` hold an activity line that the host wrote.
     /// The manager's own lines, such as the close that interrupts an
     /// imported turn, move the time but are no host's work (D104).
@@ -369,6 +403,11 @@ pub const Session = struct {
         listing_changed: bool,
         /// The batch starts a turn in a published session.
         turn_started: bool,
+        /// The batch ended a turn in a published session, so the list's turn
+        /// count and time are final for it. Read from the state's own counts,
+        /// not from the batch's kinds, so a counted interruption and a commit
+        /// read the same (D104).
+        turn_ended: bool,
     };
 
     /// `append`, plus what the catalog needs to know. `ts_ms` stamps the
@@ -381,17 +420,20 @@ pub const Session = struct {
             defer session.mutex.unlock(io);
             session.observe(.mutex_acquired);
             const was_held = session.phase == .held;
+            const turns_before = session.state.committed + session.state.interrupted;
             // An import's batches keep their own times; a host's append
             // after the publish, and the lines after it, take the clock.
             session.import_ts = ts_ms;
             const last = try session.appendLocked(events, &sync_through);
             session.observe(.mutex_releasing);
+            const live = session.phase == .live;
             break :blk Appended{
                 .last_seq = last,
-                .published = was_held and session.phase == .live,
+                .published = was_held and live,
                 // Only a published session is in the index.
-                .listing_changed = session.phase == .live and changesListing(events),
-                .turn_started = session.phase == .live and startsTurn(events),
+                .listing_changed = live and changesListing(events),
+                .turn_started = live and startsTurn(events),
+                .turn_ended = live and session.state.committed + session.state.interrupted != turns_before,
             };
         };
         if (sync_through) |seq| try session.syncThrough(seq);
@@ -994,6 +1036,13 @@ pub const Session = struct {
                     .failed => |l| l.?,
                     else => unreachable,
                 };
+                // The entry a close writes describes the log as the close
+                // leaves it, so its stamp is taken now, while the file is
+                // still open (D107). A failed close keeps whatever the last
+                // write left, which is the truth about this log. The arm is
+                // read after the switch, because a failed write moves the
+                // session from `.live` to `.failed`.
+                session.closed_log = stampOfLog(session.env.s, resources.log.file);
                 session.env.s.clearLockPid(resources.lock);
                 session.release(resources);
                 session.phase = .closed;
@@ -2668,12 +2717,37 @@ pub const Summary = struct {
     state: fold.State,
     created_ms: u64,
     updated_ms: u64,
+    /// The log these facts were read from: its length and modification time.
+    /// A reader that cached this summary re-reads the log only when its own
+    /// stamp differs from this one.
+    log: LogStamp = .{},
 
     pub fn deinit(summary: *Summary, gpa: std.mem.Allocator) void {
         summary.identity.deinit(gpa);
         summary.state.deinit(gpa);
     }
 };
+
+/// A log's identity for a cached summary: its length and modification time.
+/// Equal stamps mean the log cannot have changed, because a session log is
+/// only ever appended to, never rewritten or renamed (D2, R3.4).
+pub const LogStamp = struct {
+    len: u64 = 0,
+    /// Milliseconds since the epoch; 0 when the system gave none.
+    mtime_ms: u64 = 0,
+
+    pub fn same(a: LogStamp, b: LogStamp) bool {
+        return a.len == b.len and a.mtime_ms == b.mtime_ms;
+    }
+};
+
+/// The stamp of an open log, read from its own handle. Zero when the system
+/// will not say, which no reader can match, so the entry is repaired instead
+/// of trusted.
+fn stampOfLog(s: storage.Storage, file: storage.File) LogStamp {
+    const st = s.statFile(file) catch return .{};
+    return .{ .len = st.size, .mtime_ms = std.math.cast(u64, st.mtime_ms) orelse 0 };
+}
 
 /// Line 1, the newest snapshot and the tail of a session, read-only.
 pub fn readSummary(env: *const Env, id_: []const u8) OpenError!Summary {
@@ -2684,13 +2758,21 @@ pub fn readSummary(env: *const Env, id_: []const u8) OpenError!Summary {
     defer s.closeDir(dir);
     const file = s.openFile(dir, "log.jsonl", .read_only) catch |err| return notFoundOr(err);
     defer s.closeFile(file);
-    const len = s.length(file) catch |io_err| return storage.ioFault(io_err);
-    const end = log_mod.lastLineEnd(s, file, len) catch return error.Corrupt;
+    // One stat of the open handle gives both the end and the stamp the
+    // catalog stores with these facts.
+    const st = s.statFile(file) catch |io_err| return storage.ioFault(io_err);
+    const end = log_mod.lastLineEnd(s, file, st.size) catch return error.Corrupt;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     var damaged_at: u64 = 0;
     const loaded = try loadFolded(env, &arena_state, file, end, &damaged_at);
-    return .{ .identity = loaded.identity, .state = loaded.state, .created_ms = loaded.created_ms, .updated_ms = loaded.updated_ms };
+    return .{
+        .identity = loaded.identity,
+        .state = loaded.state,
+        .created_ms = loaded.created_ms,
+        .updated_ms = loaded.updated_ms,
+        .log = .{ .len = st.size, .mtime_ms = std.math.cast(u64, st.mtime_ms) orelse 0 },
+    };
 }
 
 const session_tests = struct {

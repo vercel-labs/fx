@@ -599,7 +599,8 @@ describe("Google provider (Gemini API key)", () => {
     let proxy: Awaited<ReturnType<typeof startRefusingConnectProxy>> | undefined;
 
     // The real Gemini host name, answered by a local TLS server the proxy
-    // tunnels to: fx never resolves the name, so only the proxy can reach it.
+    // tunnels to: only this run's proxy reaches it, because it answers for the
+    // name, and nothing here touches the internet.
     const gemini = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
@@ -677,7 +678,7 @@ describe("Google provider (Gemini API key)", () => {
       expect(proxy.seen.targets).toContain("CONNECT generativelanguage.googleapis.com:443 HTTP/1.1");
       expect(reviewsReachedServer).toBe(0);
       const trace = readFileSync(tracePath, "utf8");
-      expect(trace).toContain("event=auto_review_transport result=permanent_failure reason=transport_error error=ProxyAuthenticationRequired");
+      expect(trace).toContain("event=auto_review_transport result=failed kind=rejected reason=transport_error error=ProxyAuthenticationRequired");
       expect(trace).not.toContain("auto_review_transport_retry");
       // Held, never run, and the proxy's password is nowhere.
       expect(existsSync(marker)).toBe(false);

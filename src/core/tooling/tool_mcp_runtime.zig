@@ -63,7 +63,9 @@ pub const Binding = types.McpToolBinding;
 
 /// Who reads a call's result.
 pub const ResultView = enum {
-    /// A command, through `fx mcp call`: every content item the server sent.
+    /// A command, through `fx mcp call`: not an envelope but the data itself,
+    /// from every content item the server sent (`src/core/mcp/tool_result.zig`
+    /// `commandData`).
     as_sent,
     /// The model: a text item that only repeats `structuredContent` goes when the
     /// structured copy reaches the model whole (`src/core/mcp/tool_result.zig`).
@@ -388,12 +390,6 @@ pub fn isAvailableDynamicTool(input: AvailabilityInput, name: []const u8) bool {
 
 /// The result of a direct call of an MCP tool the request didn't send. The
 /// name is the model's, so it is written as visible text.
-pub fn notSelectedOutput(arena: Allocator, name: []const u8) ![]const u8 {
-    const texts = try notSelectedOutputTexts(arena, name);
-    if (texts.display) |d| arena.free(d);
-    return texts.model;
-}
-
 pub fn notSelectedOutputTexts(arena: Allocator, name: []const u8) !model_context_encoding.ModelAndDisplay {
     const shown = model_context_encoding.scalar(name);
     return model_context_encoding.formatModelAndDisplay(
@@ -406,7 +402,7 @@ pub fn notSelectedOutputTexts(arena: Allocator, name: []const u8) !model_context
 test "a direct call of a tool the request didn't send names it as visible text" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const text = try notSelectedOutput(arena_state.allocator(), "mcp_x\x00y");
+    const text = (try notSelectedOutputTexts(arena_state.allocator(), "mcp_x\x00y")).model;
     try std.testing.expect(std.mem.find(u8, text, "mcp_x&#x00;y is not one of the tools") != null);
     for (text) |byte| try std.testing.expect(byte >= 0x20);
 }

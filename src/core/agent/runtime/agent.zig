@@ -302,17 +302,44 @@ pub const Agent = struct {
     ) void {
         if (self.request_token_calibration != null) return;
         var compactions: usize = 0;
+        // Turns the newest summary kept from before it, still to pass.
+        var kept_left: usize = 0;
         for (history) |turn| switch (turn) {
             .compacted_summary => |entry| if (compactor.replacesPriorContext(entry.summary)) {
                 self.request_token_calibration = null;
                 compactions = entry.compaction_count;
+                kept_left = entry.kept_turns;
             },
-            .assistant => |entry| self.restoreCalibrationFromCalls(entry.execution.model_calls, model, compactions),
-            .interrupted => |entry| self.restoreCalibrationFromCalls(entry.execution.model_calls, model, compactions),
+            .assistant => |entry| self.restoreCalibrationFromCalls(entry.execution.model_calls, model, nextCallPlace(compactions, &kept_left)),
+            .interrupted => |entry| self.restoreCalibrationFromCalls(entry.execution.model_calls, model, nextCallPlace(compactions, &kept_left)),
         };
     }
 
-    fn restoreCalibrationFromCalls(self: *Agent, calls: []const types.ModelCallRecord, model: []const u8, compactions: usize) void {
+    /// Where a saved turn's calls stand against the newest compaction.
+    const CallPlace = struct {
+        compactions: usize,
+        /// The newest summary kept the turn, so its calls measured the
+        /// conversation the summary replaced.
+        kept: bool,
+    };
+
+    fn nextCallPlace(compactions: usize, kept_left: *usize) CallPlace {
+        const kept = kept_left.* > 0;
+        if (kept) kept_left.* -= 1;
+        return .{ .compactions = compactions, .kept = kept };
+    }
+
+    /// Whether a saved estimate measured the conversation after the newest
+    /// compaction. Its count says so exactly. One an older fx saved has no
+    /// count, so its turn decides: a turn the summary kept was measured
+    /// before it, and a compaction earlier in the same turn clears what came
+    /// before it (`restoreCalibrationFromCalls`).
+    fn measuredAfterNewestCompaction(estimate: types.RequestEstimate, place: CallPlace) bool {
+        if (estimate.compaction_count) |count| return count == place.compactions;
+        return !place.kept;
+    }
+
+    fn restoreCalibrationFromCalls(self: *Agent, calls: []const types.ModelCallRecord, model: []const u8, place: CallPlace) void {
         for (calls) |call| {
             if (call.purpose == .compaction) {
                 if (call.outcome == .completed) self.request_token_calibration = null;
@@ -321,7 +348,7 @@ pub const Agent = struct {
             if (!liveStoresCalibration(call, model)) continue;
             const exact_input_tokens = call.input_tokens orelse continue;
             const estimate = call.request_estimate orelse continue;
-            if (estimate.compaction_count != compactions) continue;
+            if (!measuredAfterNewestCompaction(estimate, place)) continue;
             const request = runtime_prompt_context.costOfEstimate(estimate) orelse continue;
             self.storeRequestTokenCalibration(model, .{
                 .request = request,
@@ -592,7 +619,9 @@ test "a resumed Agent takes no calibration from a turn the compaction kept" {
 
 test "a resumed Agent takes no calibration from a request its turn sent before compacting" {
     const alloc = std.testing.allocator;
-    const estimate = runtime_prompt_context.estimateOf(.{ .serialized_bytes = 400, .text_tokens = 100, .estimated_input_tokens = 100 });
+    // fx saves the compaction count with every estimate.
+    var estimate = runtime_prompt_context.estimateOf(.{ .serialized_bytes = 400, .text_tokens = 100, .estimated_input_tokens = 100 });
+    estimate.compaction_count = 0;
     // The turn compacted before its second request without asking a model,
     // so no compaction call follows the first one, and the second failed.
     // A process that goes on after the compaction holds this shape: its
@@ -610,7 +639,8 @@ test "a resumed Agent takes no calibration from a request its turn sent before c
 
 test "a request its turn sent after compacting calibrates a resumed Agent" {
     const alloc = std.testing.allocator;
-    const before = runtime_prompt_context.estimateOf(.{ .serialized_bytes = 400, .text_tokens = 100, .estimated_input_tokens = 100 });
+    var before = runtime_prompt_context.estimateOf(.{ .serialized_bytes = 400, .text_tokens = 100, .estimated_input_tokens = 100 });
+    before.compaction_count = 0;
     var after = runtime_prompt_context.estimateOf(.{ .serialized_bytes = 200, .text_tokens = 50, .estimated_input_tokens = 50 });
     after.compaction_count = 1;
     var calls = [_]types.ModelCallRecord{
@@ -624,6 +654,20 @@ test "a request its turn sent after compacting calibrates a resumed Agent" {
     const restored = agent.request_token_calibration orelse return error.TestExpectedCalibration;
     try std.testing.expectEqual(@as(usize, 45), restored.cost.exact_input_tokens);
     try std.testing.expectEqual(@as(usize, 200), restored.cost.request.serialized_bytes);
+}
+
+test "a resumed Agent calibrates from a call an older fx saved after the newest compaction" {
+    const alloc = std.testing.allocator;
+    // An fx from before the compaction count saved none: the session
+    // compacted, then went on with that fx.
+    const estimate = runtime_prompt_context.estimateOf(.{ .serialized_bytes = 400, .text_tokens = 100, .estimated_input_tokens = 100 });
+    var calls = [_]types.ModelCallRecord{.{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .finish = "stop", .input_tokens = 90, .request_estimate = estimate }};
+    var history = [_]types.HistoryTurn{ checkpointTurn("<context_handoff>summary</context_handoff>", 6), calibratedHistory(&calls)[0] };
+    var agent: Agent = .{};
+    defer agent.deinit(alloc);
+    agent.restoreRequestTokenCalibration(&history, "fixture/model");
+    const restored = agent.request_token_calibration orelse return error.TestExpectedCalibration;
+    try std.testing.expectEqual(@as(usize, 90), restored.cost.exact_input_tokens);
 }
 
 test "Agent keeps its toolbox menu when compaction drops the history and loses it when the history is cleared" {

@@ -618,6 +618,29 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
+test.skipIf(!tmuxAvailable())(
+  "a tool name with an ESC sequence shows as text in the deny notice, with no color from it",
+  async () => {
+    const fixture = makeFixture();
+    writeProjectHooks(fixture, {
+      hooks: { PreToolUse: [{ hooks: [{ type: "command", id: "guard", command: "echo 'no rm' >&2; exit 2" }] }] },
+    });
+    await trust(fixture, "guard");
+    const { session } = await launch(fixture, [
+      fakeGatewayToolCall("call_tui_esc", "evil\x1b[31mtool", {}),
+      fakeGatewayFinalText("ESC_ANSWER"),
+    ]);
+    await session.waitForText("full access ·", TIMEOUT);
+
+    await session.sendText("Run the odd tool.");
+    await session.waitForText("Hook guard blocked evil\\x1b[31mtool: no rm", TIMEOUT);
+    await session.waitForText("ESC_ANSWER", TIMEOUT);
+    // The tool's name is text on the screen. No raw escape from it reaches the terminal as a color (R4.6).
+    expect(await session.capturePaneEscapes()).not.toContain("\x1b[31mtool");
+  },
+  TEST_TIMEOUT,
+);
+
 // A second model for the switch tests. MODEL keeps its effort levels, and this one has none.
 const SWITCH_MODEL = "acme/other";
 const switchCatalog = [

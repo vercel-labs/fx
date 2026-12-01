@@ -881,6 +881,8 @@ fn connectionCanceled(connection: *const std.http.Client.Connection) bool {
 const testing = std.testing;
 /// The longest a test waits for a signal before it fails.
 const test_wait_seconds = 5;
+/// The same wait in milliseconds, for the calls that take one.
+const test_wait_ms = test_wait_seconds * std.time.ms_per_s;
 
 /// How long one poll waits while a test watches a socket, and how much of the
 /// test's wait each one takes.
@@ -1018,7 +1020,7 @@ test "an answer over max_message ends too_large, not broken, in a JSON body and 
         try c.init(testing.io, testing.allocator, .{ .url = try std.mem.print(&url, "http://127.0.0.1:{d}/mcp", .{server.socket.address.getPort()}), .max_message = 64 });
         defer c.deinit();
         try c.send(1, .post, "{}", &.{});
-        while (true) switch (try c.next(5_000)) {
+        while (true) switch (try c.next(test_wait_ms)) {
             .ended => |e| {
                 try testing.expectEqual(Ending.too_large, e.how);
                 break;
@@ -1047,7 +1049,7 @@ test "a 200 body that is no JSON-RPC message ends unreadable, and an SSE event t
         defer c.deinit();
         try c.send(1, .post, "{}", &.{});
         var refused = false;
-        while (true) switch (try c.next(5_000)) {
+        while (true) switch (try c.next(test_wait_ms)) {
             .refused => |r| {
                 // The event's own bytes and ids, not an ending: the engine decides what it was.
                 try testing.expectEqual(@as(usize, 2), n);
@@ -1078,7 +1080,7 @@ test "an error status whose JSON body is no JSON-RPC message stays an http_failu
     try c.init(testing.io, testing.allocator, .{ .url = try std.mem.print(&url, "http://127.0.0.1:{d}/mcp", .{server.socket.address.getPort()}) });
     defer c.deinit();
     try c.send(1, .post, "{}", &.{});
-    while (true) switch (try c.next(5_000)) {
+    while (true) switch (try c.next(test_wait_ms)) {
         .ended => |e| {
             try testing.expectEqual(@as(u16, 500), e.status);
             try testing.expectEqual(Ending.http_failure, e.how);
@@ -1117,7 +1119,7 @@ test "a request that leaves its answer unread ends at once while the server hold
     try c.init(testing.io, testing.allocator, .{ .url = try std.mem.print(&url, "http://127.0.0.1:{d}/mcp", .{server.socket.address.getPort()}) });
     defer c.deinit();
     try c.send(1, .post, "{}", &.{});
-    while (true) switch (try c.next(5_000)) {
+    while (true) switch (try c.next(test_wait_ms)) {
         .ended => |e| {
             try testing.expectEqual(Ending.accepted, e.how);
             break;
@@ -1140,7 +1142,7 @@ test "events past the budget all arrive, each once the one before it is taken" {
     defer c.deinit();
     try c.send(1, .post, "{}", &.{});
     var notes: usize = 0;
-    while (true) switch (try c.next(5_000)) {
+    while (true) switch (try c.next(test_wait_ms)) {
         .message => |m| if (m.message == .notification) {
             notes += 1;
         },
@@ -1323,14 +1325,14 @@ test "a large comment doesn't keep the large read from the next large event" {
     // Request 2 sends only once request 1 has its answer's head and the
     // server has flushed the whole comment, so the comment is being read
     // before the next request starts (RULES.md R7.3).
-    while (true) switch (try c.next(5_000)) {
+    while (true) switch (try c.next(test_wait_ms)) {
         .opened => |key| if (key == 1) break,
         .timeout => return error.TestTimeout,
         else => {},
     };
     try waitFor(&comment_flushed);
     try c.send(2, .post, "{}", &.{});
-    while (true) switch (try c.next(5_000)) {
+    while (true) switch (try c.next(test_wait_ms)) {
         .message => |m| if (m.message == .response) break,
         .timeout => return error.TestTimeout,
         else => {},
@@ -1476,7 +1478,7 @@ const Kept = struct {
 
 /// How the request `c` sent last ended, past its messages.
 fn endingOf(c: *Client) !Ending {
-    while (true) switch (try c.next(5_000)) {
+    while (true) switch (try c.next(test_wait_ms)) {
         .ended => |e| return e.how,
         .timeout => return error.TestTimeout,
         else => {},
@@ -1484,7 +1486,7 @@ fn endingOf(c: *Client) !Ending {
 }
 
 fn fetchedStatus(c: *Client) !u16 {
-    while (true) switch (try c.next(5_000)) {
+    while (true) switch (try c.next(test_wait_ms)) {
         .fetched => |f| return f.status,
         .timeout => return error.TestTimeout,
         else => {},
@@ -1593,7 +1595,7 @@ test "a request whose send path is canceled ends as a cancel, with no ending" {
     try c.send(1, .post, "{}", &.{});
     // The send path runs in the request's own task: wait for it to run, and
     // for its task to end, so no word it posted could still arrive.
-    try canceled_request_ran.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(test_wait_seconds), .clock = .awake } });
+    try waitFor(&canceled_request_ran);
     c.settle(1);
     try expectNoWord(&c, 1);
     try testing.expectEqual(@as(u32, 0), kept.requests.load(.monotonic));
@@ -1623,6 +1625,13 @@ test "a stream that a cancel interrupts ends the request as a cancel, with no wo
     defer c.deinit();
     try c.send(5, .post, "{}", &.{});
     try waitFor(&partial.answered);
+    // The head is read before the stream is: wait for `.opened`, so the
+    // cancel lands in the stream read and not in `receiveHead`.
+    while (true) switch (try c.next(test_wait_ms)) {
+        .opened => |key| if (key == 5) break,
+        .timeout => return error.TestTimeout,
+        else => {},
+    };
     c.cancel(5);
     try expectNoWord(&c, 5);
 }
@@ -1703,7 +1712,6 @@ const Silent = struct {
 /// body that never finishes. It must not move once started.
 const PartialBody = struct {
     server: Io.net.Server,
-    head: []const u8,
     /// Set once the head is on its way.
     answered: std.Io.Event = .unset,
     /// Set by the test to let the server close.
@@ -1714,7 +1722,7 @@ const PartialBody = struct {
 
     fn start(b: *PartialBody, head: []const u8) !void {
         var address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
-        b.* = .{ .server = try address.listen(testing.io, .{ .reuse_address = true }), .head = head };
+        b.* = .{ .server = try address.listen(testing.io, .{ .reuse_address = true }) };
         b.url = try std.mem.print(&b.url_buffer, "http://{f}/mcp", .{b.server.socket.address});
         b.serving = try testing.io.concurrent(servePartialBody, .{ &b.server, head, &b.answered, &b.released });
     }
@@ -1765,7 +1773,7 @@ test "a request canceled while it waits for the server's reply head ends as a ca
     try c.send(1, .post, "{}", &.{});
     // The server has the whole request and says nothing, so the request waits
     // for its reply head until the cancel reaches it.
-    silent.reading.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(test_wait_seconds), .clock = .awake } }) catch return error.TestServerNeverRead;
+    try waitFor(&silent.reading);
     c.cancel(1);
     try expectNoWord(&c, 1);
 }
@@ -1778,7 +1786,7 @@ test "a fetch canceled while it waits for the server's reply head posts no resul
     try c.init(testing.io, testing.allocator, .{ .url = silent.url });
     defer c.deinit();
     try c.fetch(2, .post, silent.url, "{}", "application/json", &.{});
-    silent.reading.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(test_wait_seconds), .clock = .awake } }) catch return error.TestServerNeverRead;
+    try waitFor(&silent.reading);
     c.cancel(2);
     try expectNoWord(&c, 2);
 }
@@ -1917,7 +1925,7 @@ test "a request to [::1] names the host in its Host header as the URL writes it,
     var want: [128]u8 = undefined;
     const answer = try std.mem.print(&want, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"host\":\"[::1]:{d}\"}}}}", .{port});
     var answered = false;
-    while (true) switch (try c.next(5_000)) {
+    while (true) switch (try c.next(test_wait_ms)) {
         .message => |m| {
             try testing.expectEqualStrings(answer, m.bytes);
             answered = true;
