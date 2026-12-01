@@ -30,6 +30,7 @@ import {
   TmuxSession,
   tmuxAvailable,
   turnSettled,
+  shellQuote,
 } from "./tmux-helpers";
 import { savedSessionIds } from "./saved-sessions";
 
@@ -590,9 +591,8 @@ function creditsGate(): { wait: Promise<void>; open: () => void } {
 }
 
 /// A credits reply for a team with Token Pass, or for one without
-/// (`token_pass: null`). It waits for `hold`: a number of milliseconds, or a
-/// gate the test opens.
-function tokenPassCredits(hasPass: () => boolean, hold: number | Promise<void> = 0, onRequest?: () => void) {
+/// (`token_pass: null`). When `hold` is given, the reply waits for that gate.
+function tokenPassCredits(hasPass: () => boolean, hold?: Promise<void>, onRequest?: () => void) {
   return (url: URL) => {
     if (url.pathname !== "/coding-agent/v1/credits") return null;
     onRequest?.();
@@ -601,8 +601,7 @@ function tokenPassCredits(hasPass: () => boolean, hold: number | Promise<void> =
       total_used: "1.25",
       token_pass: hasPass() ? { remaining: "79.92906", resets_at: "2026-12-05T08:00:00.000Z" } : null,
     });
-    if (typeof hold !== "number") return hold.then(reply);
-    return hold > 0 ? Bun.sleep(hold).then(reply) : reply();
+    return hold ? hold.then(reply) : reply();
   };
 }
 
@@ -1472,7 +1471,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       };
 
       session = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: workspace,
         env,
         stderrPath,
@@ -1513,7 +1512,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       gateway.stop();
       gateway = startFakeGateway([]);
       session = await TmuxSession.create({
-        cmd: `${FX_BIN} --resume ${sessionIds[0]}`,
+        cmd: `${shellQuote(FX_BIN)} --resume ${sessionIds[0]}`,
         cwd: resumedWorkspace,
         env: {
           ...env,
@@ -1565,7 +1564,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       gateway = startFakeGateway([fakeGatewayFinalText(longAssistantResponse())]);
 
       session = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: workspace,
         env: {
           HOME: home,
@@ -1587,7 +1586,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendText("Print the deterministic slash footer transcript fixture.");
       await session.waitForText("SLASH_FOOTER_E2E_082", 30_000);
       await session.waitForPane(
-        (pane) => !pane.includes("esc interrupt") && !pane.includes("Thinking"),
+        (pane) => !pane.includes("esc interrupt") && turnSettled(pane),
         5_000,
       );
       await Bun.sleep(300);
@@ -1602,7 +1601,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       gateway.stop();
       gateway = startFakeGateway([]);
       session = await TmuxSession.create({
-        cmd: `${FX_BIN} --resume ${sessionIds[0]}`,
+        cmd: `${shellQuote(FX_BIN)} --resume ${sessionIds[0]}`,
         cwd: workspace,
         env: {
           HOME: home,
@@ -3718,6 +3717,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         env: tokenPassEnv(fixture, gateway, apiKey, tracePath),
         width: 160,
         height: 40,
+        startupWaitMs: 0,
       });
       await session.waitForComposer(10_000);
       await waitForTokenPassAnswer(tracePath, "no_pass");
@@ -3793,6 +3793,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         env: tokenPassEnv(fixture, gateway, apiKey, tracePath),
         width: 160,
         height: 40,
+        startupWaitMs: 0,
       });
       await session.waitForComposer(10_000);
 
@@ -4130,18 +4131,12 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         const tracePath = join(fixture.home, "trace.log");
         let creditsResponded = false;
         let creditsRespondedAtFirstRequest: boolean | null = null;
-        let resolveCreditsGate: (() => void) | null = null;
-        const creditsGate = new Promise<void>((resolve) => {
-          resolveCreditsGate = resolve;
-        });
+        const credits = creditsGate();
         let resolveCreditsSeen: (() => void) | null = null;
         const creditsSeen = new Promise<void>((resolve) => {
           resolveCreditsSeen = resolve;
         });
-        const releaseCredits = () => {
-          resolveCreditsGate?.();
-          resolveCreditsGate = null;
-        };
+        const releaseCredits = credits.open;
         if (mode === "settings") {
           writeFileSync(fixture.settingsPath, JSON.stringify({ model: "provider/fast-model" }));
         } else if (mode === "profile") {
@@ -4164,7 +4159,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
             if (url.pathname !== "/coding-agent/v1/credits") return null;
             resolveCreditsSeen?.();
             resolveCreditsSeen = null;
-            return creditsGate.then(() => {
+            return credits.wait.then(() => {
               creditsResponded = true;
               return Response.json({
                 balance: "12.50",
@@ -4178,10 +4173,10 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
           const env = tokenPassEnv(fixture, gateway, apiKey, tracePath);
           if (mode === "env") (env as Record<string, string | undefined>).FX_MODEL = "provider/plain-model";
           const cmd = mode === "cli_flag"
-            ? `${FX_BIN} --model provider/plain-model`
+            ? `${shellQuote(FX_BIN)} --model provider/plain-model`
             : mode === "profile"
-              ? `${FX_BIN} --profile custom`
-              : FX_BIN;
+              ? `${shellQuote(FX_BIN)} --profile custom`
+              : shellQuote(FX_BIN);
           session = await TmuxSession.create({
             cmd,
             cwd: fixture.workspace,
@@ -4299,6 +4294,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         env: { ...tokenPassEnv(fixture, gateway, apiKey, tracePath), FX_MODEL: "provider/fast-model" },
         width: 160,
         height: 40,
+        startupWaitMs: 0,
       });
       await session.waitForComposer(10_000);
       await waitForTokenPassAnswer(tracePath, "has_pass");
@@ -4348,6 +4344,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         env: tokenPassEnv(fixture, gateway, apiKey, tracePath),
         width: 160,
         height: 40,
+        startupWaitMs: 0,
       });
       await session.waitForComposer(10_000);
       const savedDeadline = Date.now() + 10_000;
@@ -4390,7 +4387,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         ],
         // The launch check and the first /credits see Token Pass; the
         // second /credits says the team no longer has an active one.
-        usage: tokenPassCredits(() => creditsReplies <= 2, 0, () => { creditsReplies += 1; }),
+        usage: tokenPassCredits(() => creditsReplies <= 2, undefined, () => { creditsReplies += 1; }),
       });
       session = await TmuxSession.create({
         cwd: fixture.workspace,
@@ -4398,6 +4395,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         env: { ...tokenPassEnv(fixture, gateway, apiKey, tracePath), FX_MODEL: "provider/plain-model" },
         width: 140,
         height: 32,
+        startupWaitMs: 0,
       });
       await session.waitForComposer(10_000);
       await waitForTokenPassAnswer(tracePath, "has_pass");
@@ -4476,6 +4474,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
           },
           width: 140,
           height: 32,
+          startupWaitMs: 0,
         });
         await session.waitForComposer(10_000);
 
@@ -4549,6 +4548,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         },
         width: 140,
         height: 32,
+        startupWaitMs: 0,
       });
       await session.waitForComposer(10_000);
       await session.waitForPane(() => creditsReplies === 1, 10_000);
@@ -4572,7 +4572,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       creditsReplies = 0;
       gateway = startFakeGateway([], { models, usage });
       session = await TmuxSession.create({
-        cmd: `${FX_BIN} --resume ${sessionIds[0]}`,
+        cmd: `${shellQuote(FX_BIN)} --resume ${sessionIds[0]}`,
         cwd: fixture.workspace,
         stderrPath: fixture.stderrPath,
         env: {
@@ -4584,6 +4584,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         },
         width: 140,
         height: 32,
+        startupWaitMs: 0,
       });
       await session.waitForComposer(10_000);
       await session.waitForPane((pane) => pane.includes("plain-model"), 5_000);
@@ -4634,6 +4635,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         env: { ...tokenPassEnv(fixture, gateway, "fake-model-columns-key", tracePath), FX_MODEL: "amazon/nova-pro" },
         width: 120,
         height: 32,
+        startupWaitMs: 0,
       });
       await session.waitForComposer(10_000);
       await waitForTokenPassAnswer(tracePath, "has_pass");
@@ -5278,6 +5280,7 @@ describe.skipIf(SKIP)("tui: custom shortcuts", () => {
   const ACTIVE_MODEL = "private-team/active-model";
   const TARGET_MODEL = "private-team/target-model";
   const CTRL_2 = ["1b", "5b", "35", "30", "3b", "35", "75"];
+  const CTRL_O = ["0f"];
   const CTRL_3 = ["1b", "5b", "35", "31", "3b", "35", "75"];
   const ALT_M = ["1b", "6d"];
   const TARGET_PRESET = { provider: "gateway", model: TARGET_MODEL, effort: "high", fast_mode: true };
@@ -5285,14 +5288,12 @@ describe.skipIf(SKIP)("tui: custom shortcuts", () => {
     "ctrl+2": TARGET_PRESET,
     "alt+m": "/model",
   };
-  // Shell-quotes one argument for the fake shell tool call.
-  const quote = (text: string) => `'${text.replace(/'/g, `'\\''`)}'`;
   // Runs the worktree's own binary through `fx config set`, with HOME and FX_HOME
   // both pinned to the fixture profile, so no mutation reaches the developer's ~/.fx.
   function setterCommand(fixture: { home: string }, chord: string, value: string): string {
     const profileDir = join(fixture.home, ".fx");
-    return `HOME=${quote(fixture.home)} FX_HOME=${quote(profileDir)} ${quote(FX_BIN)} ` +
-      `config set shortcuts.${chord} ${quote(value)} && printf 'SETTER_%s\\n' OK`;
+    return `HOME=${shellQuote(fixture.home)} FX_HOME=${shellQuote(profileDir)} ${shellQuote(FX_BIN)} ` +
+      `config set shortcuts.${chord} ${shellQuote(value)} && printf 'SETTER_%s\\n' OK`;
   }
 
   const CATALOG = [
@@ -5440,10 +5441,22 @@ describe.skipIf(SKIP)("tui: custom shortcuts", () => {
     const before = readFileSync(fixture.settingsPath, "utf8");
     const fake = startFakeGateway([fakeGatewayFinalText("UNCHANGED")], { models: CATALOG });
     session = await openShell(fixture, fake);
-    await session.sendKeys("Up");
-    const pane = await session.waitForPane(
-      (screen) => screen.includes("not available from shortcuts") && hasEmptyComposer(screen), TIMEOUT,
+
+    // The refused command never loads: the startup footer counts the issue, and ctrl+o names the key and why.
+    await session.waitForPane((screen) => screen.includes("config: 1 configuration issue (ctrl+o to view)"), TIMEOUT);
+    await session.sendHexBytes(CTRL_O);
+    await session.waitForPane(
+      (screen) => screen.includes("invalid_shortcuts") && screen.includes("/permissions ask is not available from shortcuts"),
+      TIMEOUT,
     );
+    await session.sendKeys("Escape");
+    await session.waitForPane((screen) => hasEmptyComposer(screen) && !screen.includes("invalid_shortcuts"), TIMEOUT);
+
+    // The key does nothing: no command runs, no draft is staged, and the permission mode stays auto.
+    await session.sendKeys("Up");
+    const pane = await session.capturePane();
+    expect(hasEmptyComposer(pane)).toBe(true);
+    expect(pane).toContain("auto · active-model");
     expect(pane).not.toContain("/permissions ask");
     expect(fake.requests).toHaveLength(0);
     await session.sendKeys("Enter");
@@ -5451,6 +5464,26 @@ describe.skipIf(SKIP)("tui: custom shortcuts", () => {
     await session.waitForPane((screen) => composerContains(screen, "still editing"), TIMEOUT);
     expect(fake.requests).toHaveLength(0);
     expect(readFileSync(fixture.settingsPath, "utf8")).toBe(before);
+  }, TEST_TIMEOUT);
+
+  test("a refused command edited in mid-session is named at the turn end, and the last map stays", async () => {
+    const fixture = createModelsMenuFixture();
+    writeProfile(fixture.settingsPath, { shortcuts: { "ctrl+f": "/fast" } });
+    const fake = startFakeGateway([fakeGatewayFinalText("REFUSED_EDIT")], { models: CATALOG });
+    session = await openShell(fixture, fake);
+
+    // The refused command lands while fx runs; the next turn end reads it and keeps the map it had.
+    writeProfile(fixture.settingsPath, { shortcuts: { "ctrl+f": "/fast", up: "/permissions ask" } });
+    await session.sendText("un pedido");
+    await session.waitForPane(replySettled("REFUSED_EDIT"), TIMEOUT);
+    // The notice wraps at 120 columns, so the check reads its named key, reason, and outcome separately.
+    await session.waitForPane(
+      (pane) =>
+        pane.includes('profile shortcut "up" is invalid; /permissions ask is not available from shortcuts;') &&
+        pane.includes("stay active"),
+      TIMEOUT,
+    );
+    expect(session.isAlive()).toBe(true);
   }, TEST_TIMEOUT);
 
   test(

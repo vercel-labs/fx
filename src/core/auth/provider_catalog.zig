@@ -13,6 +13,7 @@ pub const Entry = struct {
     login_source: types.CredentialSource,
 };
 
+/// The order here is the order of every list of providers to choose from.
 pub const entries = [_]Entry{
     .{
         .id = .gateway,
@@ -23,6 +24,15 @@ pub const entries = [_]Entry{
         .description = "Vercel account or AI Gateway billing",
         .subscription = false,
         .login_source = .fx_login,
+    },
+    .{
+        .id = .google,
+        .slug = "google",
+        .name = "Google",
+        .route_name = "Google",
+        .description = "Google AI Ultra plan or Gemini API key",
+        .subscription = false,
+        .login_source = .gemini_api_key,
     },
     .{
         .id = .codex,
@@ -41,15 +51,6 @@ pub const entries = [_]Entry{
         .description = "SuperGrok or X Premium subscription",
         .subscription = true,
         .login_source = .grok_subscription,
-    },
-    .{
-        .id = .google,
-        .slug = "google",
-        .name = "Google",
-        .route_name = "Google",
-        .description = "Google AI Ultra plan or Gemini API key",
-        .subscription = false,
-        .login_source = .gemini_api_key,
     },
 };
 
@@ -100,4 +101,10 @@ test "auth provider catalog uses the model provider identity and explicit aliase
     try std.testing.expectEqualStrings("Google AI Ultra plan or Gemini API key", google.description);
     try std.testing.expect(!google.subscription);
     try std.testing.expectEqual(types.CredentialSource.gemini_api_key, google.login_source);
+}
+
+test "catalog lists Vercel first, then Google, Codex, and Grok" {
+    const expected = [_]model_provider.ProviderId{ .gateway, .google, .codex, .grok };
+    try std.testing.expectEqual(expected.len, entries.len);
+    for (expected, entries) |id, entry| try std.testing.expect(entry.id.eql(id));
 }

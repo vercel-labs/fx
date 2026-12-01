@@ -4664,9 +4664,11 @@ test "foreground session owner loss kills the target and descendant before delay
     defer alloc.free(quoted_pids);
     const quoted_effect = try shellQuote(alloc, effect_path);
     defer alloc.free(quoted_effect);
-    // Keep a write window open, but publish readiness only after the PID record is complete.
+    // Keep a write window open, but publish readiness only after the PID
+    // record is complete. The temp file is named for this shell, as every
+    // test pid writer's is.
     const target_script = try alloc.print(
-        "sleep 30 & child=$!; (sleep 0.05; printf '%s %s' \"$$\" \"$child\") > {s}.pending && mv {s}.pending {s}; sleep 3; printf FINISHED > {s}",
+        "sleep 30 & child=$!; (sleep 0.05; printf '%s %s' \"$$\" \"$child\") > {s}.$$.pending && mv {s}.$$.pending {s}; sleep 3; printf FINISHED > {s}",
         .{ quoted_pids, quoted_pids, quoted_pids, quoted_effect },
     );
     defer alloc.free(target_script);
@@ -4700,15 +4702,20 @@ test "foreground session owner loss kills the target and descendant before delay
     var pids = std.mem.tokenizeAny(u8, pids_text, " \r\n\t");
     const target_pid = try std.fmt.parseInt(std.posix.pid_t, pids.next() orelse return error.TestUnexpectedResult, 10);
     const descendant_pid = try std.fmt.parseInt(std.posix.pid_t, pids.next() orelse return error.TestUnexpectedResult, 10);
+    if (target_pid <= 0 or descendant_pid <= 0) return error.TestUnexpectedResult;
     try std.testing.expect(pids.next() == null);
-    defer signalProcess(target_pid, std.posix.SIG.KILL) catch {};
-    defer signalProcess(descendant_pid, std.posix.SIG.KILL) catch {};
+    var target_alive = true;
+    var descendant_alive = true;
+    defer if (target_alive) signalProcess(target_pid, std.posix.SIG.KILL) catch {};
+    defer if (descendant_alive) signalProcess(descendant_pid, std.posix.SIG.KILL) catch {};
 
     owner_write.close(io_mod.getIo());
     owner_open = false;
     _ = try child.wait(io_mod.getIo());
     try expectProcessGoneWithinForTest(target_pid, 2_000);
+    target_alive = false;
     try expectProcessGoneWithinForTest(descendant_pid, 2_000);
+    descendant_alive = false;
     try std.testing.expect(!absoluteFileExists(effect_path));
 }
 
@@ -4727,9 +4734,10 @@ test "finishing a detached session leaves cleanup to its supervisor" {
     // The descendant leaves the supervisor's process group before it records
     // its PID, so killing that group cannot stop it. Only the supervisor's
     // own cleanup can. It ignores SIGHUP: the kernel's hang-up of an orphaned group could end it.
+    // Its temp file is named for its own PID, as every test pid writer's is.
     const script = try alloc.print(
         "python3 -c 'import os,signal,sys,time; signal.signal(signal.SIGHUP,signal.SIG_IGN); os.setpgid(0,0); p=sys.argv[1]; " ++
-            "open(p+\".pending\",\"w\").write(str(os.getpid())); os.rename(p+\".pending\",p); " ++
+            "t=p+\".\"+str(os.getpid())+\".pending\"; open(t,\"w\").write(str(os.getpid())); os.rename(t,p); " ++
             "time.sleep(30)' {s} & wait",
         .{quoted_pid},
     );
@@ -4757,11 +4765,14 @@ test "finishing a detached session leaves cleanup to its supervisor" {
     const pid_text = try readAbsoluteFile(alloc, pid_path, 32);
     defer alloc.free(pid_text);
     const descendant_pid = try std.fmt.parseInt(std.posix.pid_t, pid_text, 10);
-    defer signalProcess(descendant_pid, std.posix.SIG.KILL) catch {};
+    if (descendant_pid <= 0) return error.TestUnexpectedResult;
+    var descendant_alive = true;
+    defer if (descendant_alive) signalProcess(descendant_pid, std.posix.SIG.KILL) catch {};
 
     finished = true;
     _ = try finishDetachedSession(&child);
     try expectProcessGoneWithinForTest(descendant_pid, 2_000);
+    descendant_alive = false;
 }
 
 test "foreground session bootstrap EOF executes no target" {
@@ -6214,6 +6225,7 @@ test "timeout terminates foreground process group descendants" {
         std.mem.trim(u8, pid_text, " \t\r\n"),
         10,
     );
+    if (pid <= 0) return error.TestUnexpectedResult;
 
     const started_ms = io_mod.milliTimestamp();
     while (true) {
@@ -6354,16 +6366,24 @@ test "timeout terminates environment-sanitized double-fork descendants" {
     defer pids.deinit(alloc);
     var lines = std.mem.tokenizeAny(u8, pid_text, " \t\r\n");
     while (lines.next()) |line| {
-        try pids.append(alloc, try std.fmt.parseInt(std.posix.pid_t, line, 10));
+        const pid = try std.fmt.parseInt(std.posix.pid_t, line, 10);
+        if (pid <= 0) return error.TestUnexpectedResult;
+        try pids.append(alloc, pid);
     }
-    defer for (pids.items) |pid| {
+    // Pids before `gone` are confirmed exited, so the cleanup signals only the rest.
+    var gone: usize = 0;
+    defer for (pids.items[gone..]) |pid| {
         std.posix.kill(pid, std.posix.SIG.KILL) catch {};
     };
     try std.testing.expectEqual(@as(usize, 16), pids.items.len);
-    for (pids.items) |pid| try expectProcessGone(pid);
+    for (pids.items) |pid| {
+        try expectProcessGone(pid);
+        gone += 1;
+    }
 }
 
 fn expectProcessGone(pid: std.posix.pid_t) !void {
+    if (pid <= 0) return error.TestUnexpectedResult;
     const started_ms = io_mod.milliTimestamp();
     while (true) {
         if (!try process_tree.processIsAlive(std.testing.allocator, pid)) return;
@@ -6766,9 +6786,11 @@ test "natural command completion stops a same-session process that left the proc
 
     const pids = try readPidsForTest(alloc, pid_path);
     defer alloc.free(pids);
-    defer stopProcessesForTest(pids);
+    var pids_alive = true;
+    defer if (pids_alive) stopProcessesForTest(pids);
     try std.testing.expectEqual(@as(usize, 1), pids.len);
     try expectProcessGone(pids[0]);
+    pids_alive = false;
 }
 
 test "natural completion keeps its exit when the deadline passes during the output drain" {
@@ -7126,7 +7148,9 @@ fn readPidsForTest(alloc: Allocator, path: []const u8) ![]std.posix.pid_t {
     errdefer pids.deinit(alloc);
     var tokens = std.mem.tokenizeAny(u8, text, " \t\r\n");
     while (tokens.next()) |token| {
-        try pids.append(alloc, try std.fmt.parseInt(std.posix.pid_t, token, 10));
+        const pid = try std.fmt.parseInt(std.posix.pid_t, token, 10);
+        if (pid <= 0) return error.TestUnexpectedResult;
+        try pids.append(alloc, pid);
     }
     return pids.toOwnedSlice(alloc);
 }
@@ -7637,8 +7661,12 @@ fn runReadyWaiterAbortCase(alloc: Allocator, pgid: std.posix.pid_t, child: *std.
     defer alloc.free(raw_pid);
     const trimmed_pid = std.mem.trim(u8, raw_pid, " \t\r\n");
     const bg_pid = try std.fmt.parseInt(std.posix.pid_t, trimmed_pid, 10);
-    // Best-effort test cleanup: the background child may already have exited.
-    defer _ = std.posix.kill(bg_pid, std.posix.SIG.KILL) catch {};
+    if (bg_pid <= 0) return error.TestUnexpectedResult;
+    // Until the abort is seen to end it, so its pid is never signalled after another process may reuse it.
+    var bg_alive = true;
+    defer if (bg_alive) {
+        _ = std.posix.kill(bg_pid, std.posix.SIG.KILL) catch {};
+    };
 
     if (fail_early) return error.TestInjectedFailure;
 
@@ -7685,6 +7713,8 @@ fn runReadyWaiterAbortCase(alloc: Allocator, pgid: std.posix.pid_t, child: *std.
         }
     }
     try std.testing.expectEqual(true, eof_reached);
+    try expectProcessGone(bg_pid);
+    bg_alive = false;
 }
 
 test "ProcessObserver.abort terminates remaining process group even when waiter is already ready" {
@@ -7912,6 +7942,7 @@ test "refreshForegroundTargetTree adopts macOS grandchild without witness fd whe
     const g_line = line_buf[0..line_len];
     try std.testing.expect(std.mem.startsWith(u8, g_line, "G "));
     const g_pid = try std.fmt.parseInt(std.posix.pid_t, g_line[2..], 10);
+    if (g_pid <= 0) return error.TestUnexpectedResult;
     grandchild_pid = g_pid;
     line_len = 0;
     while (line_len < line_buf.len) {

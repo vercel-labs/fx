@@ -113,15 +113,27 @@ fn resultBytes(ctx: tool_dispatch.DispatchContext) usize {
 /// is set) was admitted, so its tool went away since, and its result says so
 /// in toolbox's words. A direct call gets the generic text. Either way the
 /// name is the model's, so the result writes it as visible text.
-pub fn unsupportedOutput(alloc: Allocator, name: []const u8, carried_by: ?[]const u8) Allocator.Error![]u8 {
-    if (carried_by != null) return alloc.print("{f} is no longer available. Use toolbox search to find current tools.", .{model_context_encoding.scalar(name)});
-    return tool_dispatch.unsupportedToolOutput(alloc, .{}, name);
+pub fn unsupportedOutputTexts(
+    alloc: Allocator,
+    name: []const u8,
+    carried_by: ?[]const u8,
+) Allocator.Error!model_context_encoding.ModelAndDisplay {
+    if (carried_by != null) {
+        return model_context_encoding.formatModelAndDisplay(
+            alloc,
+            "{f} is no longer available. Use toolbox search to find current tools.",
+            .{model_context_encoding.scalar(name)},
+        );
+    }
+    return tool_dispatch.unsupportedToolOutputTexts(alloc, .{}, name);
 }
 
 fn unsupported(
     ctx: tool_dispatch.DispatchContext,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
-    return .{ .failure = try unsupportedOutput(ctx.allocator, ctx.tool_call_name, ctx.tool_call_carried_by) };
+    const texts = try unsupportedOutputTexts(ctx.allocator, ctx.tool_call_name, ctx.tool_call_carried_by);
+    tool_dispatch.recordFailureDisplayOutput(ctx, texts.display);
+    return .{ .failure = texts.model };
 }
 
 fn readsOnly(_: tool_dispatch.ToolInput) bool {
@@ -157,7 +169,7 @@ test "a call of a tool fx does not know names it as visible text, and a plain na
         .{ .name = "a\xffb", .shown = "Unsupported tool: a\xffb", .visible = false },
     };
     for (cases) |case| {
-        const shown = try unsupportedOutput(arena, case.name, null);
+        const shown = (try unsupportedOutputTexts(arena, case.name, null)).model;
         std.testing.expectEqualStrings(case.shown, shown) catch |failure| {
             std.debug.print("name: {f}\n", .{std.zig.fmtString(case.name)});
             return failure;
@@ -169,11 +181,11 @@ test "a call of a tool fx does not know names it as visible text, and a plain na
     const prefix = "Unsupported tool: ";
     const long = try arena.alloc(u8, 100_000);
     @memset(long, 'a');
-    const long_shown = try unsupportedOutput(arena, long, null);
+    const long_shown = (try unsupportedOutputTexts(arena, long, null)).model;
     try std.testing.expectEqual(prefix.len + long.len, long_shown.len);
     try std.testing.expectEqualStrings(long, long_shown[prefix.len..]);
     @memset(long, 0x1b);
-    const escaped_shown = try unsupportedOutput(arena, long, null);
+    const escaped_shown = (try unsupportedOutputTexts(arena, long, null)).model;
     try std.testing.expectEqual(prefix.len + long.len * "&#x1b;".len, escaped_shown.len);
     try std.testing.expect(std.mem.startsWith(u8, escaped_shown[prefix.len..], "&#x1b;&#x1b;"));
     for (escaped_shown) |byte| try std.testing.expect(byte >= 0x20);
@@ -203,7 +215,7 @@ fn fuzzUnsupportedName(_: void, smith: *std.testing.Smith) !void {
     const arena = arena_state.allocator();
 
     const prefix = "Unsupported tool: ";
-    const shown = try unsupportedOutput(arena, name, null);
+    const shown = (try unsupportedOutputTexts(arena, name, null)).model;
     try std.testing.expect(std.mem.startsWith(u8, shown, prefix));
     const encoded = shown[prefix.len..];
     for (encoded) |byte| {

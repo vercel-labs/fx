@@ -1504,6 +1504,13 @@ pub fn finishExecutedToolStatus(
     else
         null;
     const outcome_decision = command_decision orelse terminal_action_decision;
+    // Only the prepared display text is shown: `prepareToolExecutionOutput`
+    // sanitizes it and leaves it out when the result was truncated, so the
+    // row and Ctrl+O stay within `max_tool_result_bytes`.
+    const display_result = if (result.status == .failure)
+        result_memory.display_output orelse safe_result
+    else
+        safe_result;
     const base_line = if (try tooling_presentation.subagentStatusLine(arena, call, result.model_output)) |line|
         line
     else if (outcome_decision) |decision| blk: {
@@ -1536,16 +1543,16 @@ pub fn finishExecutedToolStatus(
                 arena,
                 call,
                 display_target,
-                try tooling_presentation.subagentFailureLabel(call, safe_result),
+                try tooling_presentation.subagentFailureLabel(call, display_result),
                 advertised_dynamic_tool_names,
             );
             if (std.mem.eql(u8, call.name, "shell")) {
-                if (try tool_result_errors.isTerminalEndedFailure(arena, safe_result)) {
+                if (try tool_result_errors.isTerminalEndedFailure(arena, display_result)) {
                     break :blk try arena.print("{s} · ended when fx exited", .{base});
                 }
                 if (try tool_result_errors.inspectTerminalActionFieldCorrection(
                     arena,
-                    safe_result,
+                    display_result,
                 )) |correction| {
                     break :blk try arena.print(
                         "{s} · {d} invalid field{s}",
@@ -1561,7 +1568,7 @@ pub fn finishExecutedToolStatus(
                 arena,
                 call,
                 result,
-                safe_result,
+                display_result,
                 advertised_dynamic_tool_names,
             )) orelse break :blk base;
             if (detail.len == 0) break :blk base;
@@ -1585,12 +1592,14 @@ pub fn finishExecutedToolStatus(
         arena,
         call,
         activity_kind,
-        if (shell_command) result.model_output else safe_result,
+        if (shell_command) (result_memory.display_output orelse result.model_output) else display_result,
     );
     var presentation_memory = result_memory;
-    if (shell_command) {
+    if (shell_command or (result.status == .failure and result_memory.display_output != null)) {
         presentation_memory.output_handle = null;
         presentation_memory.preview = presentation_result;
+    }
+    if (shell_command) {
         presentation_memory.notice = try tool_result_notice.visibleNotice(arena, result.model_output);
     }
     if (call.command_placement) |placement| {

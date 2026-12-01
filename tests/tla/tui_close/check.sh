@@ -33,4 +33,10 @@ TuiClose simulate-ideal simulate $sim
 TuiClose simulate-nonideal simulate $sim
 TuiClose simulate-ideal-b simulate $sim
 TuiClose simulate-nonideal-b simulate $sim
+HangupClose hangup-current RunningResumes
+HangupClose hangup-design-a -
+HangupClose hangup-design-b IdleCloseIsGraceful
+HangupClose hangup-mutant-close-skips-children RunningResumes
+HangupClose hangup-limit-finished FinishedCommitted
+HangupClose hangup-simulate simulate $sim
 EOF

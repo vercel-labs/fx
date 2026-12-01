@@ -37,6 +37,9 @@ pub fn makePersistedToolResult(
     const tool_images = if (memory) |info| if (tool_image_handle == null) try types.dupeToolImages(alloc, info.tool_images) else try alloc.alloc(types.ToolImage, 0) else try alloc.alloc(types.ToolImage, 0);
     errdefer types.freeToolImages(alloc, tool_images);
     const opened_record = try types.dupeOpenedRecord(alloc, if (memory) |info| info.opened_record else null);
+    errdefer types.freeOpenedRecord(alloc, opened_record);
+    const display_output = if (memory) |info| if (info.display_output) |value| try alloc.dupe(u8, value) else null else null;
+    errdefer if (display_output) |value| alloc.free(value);
     var result: types.PersistedToolResult = .{
         .tool_images = tool_images,
         .tool_image_handle = tool_image_handle,
@@ -57,6 +60,7 @@ pub fn makePersistedToolResult(
         .terminal_action_presentation = if (memory) |info| info.terminal_action_presentation else null,
         .subagent_started = if (memory) |info| info.subagent_started else false,
         .opened_record = opened_record,
+        .display_output = display_output,
     };
     if (memory) |info| {
         if (info.committed_file_presentation) |presentation| {
@@ -606,6 +610,7 @@ pub fn freeTransientPersistedToolResult(
         types.freeCommandOutputReplay(alloc, replay);
     }
     types.freeOpenedRecord(alloc, result.opened_record);
+    if (result.display_output) |value| alloc.free(value);
 }
 
 fn appendPersistedPermissionFeedback(

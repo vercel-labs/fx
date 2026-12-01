@@ -3524,8 +3524,12 @@ pub const WorkerRuntime = struct {
         });
     }
 
+    /// Waits while the main thread saves a finished compaction. A cancel
+    /// does not end the wait: the save is quick and the main thread, which
+    /// took the cancel, goes on serving it. A stop does, since the main
+    /// thread then waits for this one to end.
     fn awaitHistoryPublicationLocked(self: *WorkerRuntime, alloc: std.mem.Allocator, event: WorkerEvent) !void {
-        if (self.worker_stop_requested or self.isCancelRequested()) return error.Aborted;
+        if (self.worker_stop_requested) return error.Aborted;
         std.debug.assert(self.history_publication_response == .idle);
         const owned_event = try dupeWorkerEvent(alloc, event);
         var owns_event = true;
@@ -3537,9 +3541,7 @@ pub const WorkerRuntime = struct {
         owns_event = false;
         self.worker_cond.broadcast(io_mod.getIo());
 
-        while (self.history_publication_response == .waiting and
-            !self.worker_stop_requested and !self.isCancelRequested())
-        {
+        while (self.history_publication_response == .waiting and !self.worker_stop_requested) {
             try self.worker_cond.wait(io_mod.getIo(), &self.worker_mutex);
         }
         switch (self.history_publication_response) {
@@ -3573,7 +3575,7 @@ pub const WorkerRuntime = struct {
             return;
         }
         defer self.worker_cond.broadcast(io_mod.getIo());
-        if (self.worker_stop_requested or self.isCancelRequested()) {
+        if (self.worker_stop_requested) {
             self.history_publication_response = .{ .failed = error.Aborted };
             return;
         }
@@ -5349,7 +5351,7 @@ test "context compaction acknowledgment commits or fails before worker continuat
     }
 }
 
-test "context compaction waiter exits on cancellation and rejects stale delivery" {
+test "context compaction waiter exits on shutdown and rejects stale delivery, and a cancel still saves" {
     const Probe = struct {
         returned: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         failure: ?anyerror = null,
@@ -5393,7 +5395,17 @@ test "context compaction waiter exits on cancellation and rejects stale delivery
         var events = runtime.takeEvents();
         defer events.deinit(alloc);
         defer for (events.items) |event| freeWorkerEvent(alloc, event);
-        if (shutdown) runtime.requestShutdown() else runtime.requestInteractiveCancel();
+        if (!shutdown) {
+            // A cancel leaves the finished summary to be saved.
+            runtime.requestInteractiveCancel();
+            runtime.resolveContextCompaction(alloc, events.items[0].context_compaction, &probe, Probe.commit);
+            thread.join();
+            joined = true;
+            try std.testing.expect(probe.failure == null);
+            try std.testing.expectEqual(@as(usize, 1), probe.commits);
+            continue;
+        }
+        runtime.requestShutdown();
         while (!probe.returned.load(.acquire)) {
             if (io_mod.milliTimestamp() >= deadline) return error.TestExpectedCompactionCancellation;
             io_mod.sleep(std.time.ns_per_ms);
@@ -6044,6 +6056,9 @@ fn dupeToolResultMemory(
         null;
     errdefer if (quiet_crossing) |crossing| alloc.free(crossing.command);
     const opened_record = try types.dupeOpenedRecord(alloc, memory.opened_record);
+    errdefer types.freeOpenedRecord(alloc, opened_record);
+    const display_output = if (memory.display_output) |value| try alloc.dupe(u8, value) else null;
+    errdefer if (display_output) |value| alloc.free(value);
     return .{
         .output_handle = output_handle,
         .preview = preview,
@@ -6059,6 +6074,7 @@ fn dupeToolResultMemory(
         .subagent_started = memory.subagent_started,
         .opened_record = opened_record,
         .command_placement = memory.command_placement,
+        .display_output = display_output,
     };
 }
 
@@ -6075,6 +6091,7 @@ fn freeToolResultMemory(
     }
     if (value.quiet_crossing) |crossing| alloc.free(@constCast(crossing.command));
     types.freeOpenedRecord(alloc, value.opened_record);
+    if (value.display_output) |display| alloc.free(@constCast(display));
 }
 
 fn makePrompt(alloc: std.mem.Allocator, text: []const u8, model: []const u8) !QueuedPrompt {

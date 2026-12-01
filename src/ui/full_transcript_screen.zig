@@ -6243,7 +6243,7 @@ const ProjectionComposeContext = struct {
             .semantic_notice => |value| value,
             else => return false,
         };
-        if (notice.tone == .@"error" or !std.mem.eql(u8, notice.topic, full_transcript_metadata.model_call_topic)) return false;
+        if (notice.tone != .neutral or !std.mem.eql(u8, notice.topic, full_transcript_metadata.model_call_topic)) return false;
         return switch (previous) {
             .assistant_turn, .assistant_table, .assistant_code_block, .assistant_thematic_rule => true,
             else => false,

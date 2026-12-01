@@ -1,8 +1,10 @@
 //! Checks that std's certificate parser can read a DER certificate without a
 //! panic. It follows `Certificate.parse` in Zig 0.17.1
 //! (lib/std/crypto/Certificate.zig): the same reads, in the same order, under
-//! the same conditions. Each element header, long-form length and content is
-//! checked against the bytes before it is read. The std helpers it calls
+//! the same conditions. The check walks the certificate inside its outer
+//! element, the range that `tls_roots.addRoots` copies, so a read past that
+//! range refuses the certificate. Each element header, long-form length and
+//! content is checked against the bytes before it is read. The std helpers it calls
 //! (parseVersion, parseTime, parseBitString, parseAlgorithm, parseAlgorithmCategory,
 //! parseNamedCurve, parseAttribute, parseExtensionId) read only inside the element
 //! they are given, so they run after that check. Where std returns an error on
@@ -32,7 +34,9 @@ pub fn certificateFits(der: []const u8) bool {
     return true;
 }
 
-fn walk(bytes: []const u8) Walk!void {
+fn walk(full: []const u8) Walk!void {
+    const outer = try element(full, 0);
+    const bytes = full[0..outer.slice.end];
     const cert: Certificate = .{ .buffer = bytes, .index = 0 };
     const certificate = try element(bytes, 0);
     const tbs_certificate = try element(bytes, certificate.slice.start);
@@ -228,11 +232,15 @@ fn testRsaCaDer(gpa: std.mem.Allocator) ![]u8 {
 }
 
 /// When `certificateFits` accepts `bytes`, std's parser must return a value or
-/// an error for an exact-size copy. A handshake also reads the issuer's key,
-/// so an RSA key is read the same way here. Only a panic fails the test.
+/// an error for a copy of the outer element, the copy `addRoots` parses. A
+/// handshake also reads the issuer's key, so an RSA key is read the same way
+/// here. Only a panic fails the test.
 fn expectParsesWhenFits(bytes: []const u8) !void {
     if (!certificateFits(bytes)) return;
-    const exact = try std.testing.allocator.dupe(u8, bytes);
+    // std's outer read stops at a length field over four bytes, and addRoots
+    // refuses that certificate before it copies it, so there is no copy to parse.
+    const outer = element(bytes, 0) catch return;
+    const exact = try std.testing.allocator.dupe(u8, bytes[0..outer.slice.end]);
     defer std.testing.allocator.free(exact);
     // A value and an error from std are both correct outcomes.
     const parsed = Certificate.parse(.{ .buffer = exact, .index = 0 }) catch return;
@@ -320,6 +328,46 @@ test "certificateFits refuses a certificate whose public key bit string is empty
     try std.testing.expect(!certificateFits(der));
 }
 
+test "certificateFits refuses the test CA when its outer length is one byte short" {
+    const der = try testCaDer(std.testing.allocator);
+    defer std.testing.allocator.free(der);
+    try std.testing.expectEqualSlices(u8, "\x30\x82\x01\x9a", der[0..4]);
+    der[3] -= 1;
+    try std.testing.expect(!certificateFits(der));
+}
+
+test "certificateFits refuses the test CA when its outer length is zero" {
+    const der = try testCaDer(std.testing.allocator);
+    defer std.testing.allocator.free(der);
+    try std.testing.expectEqualSlices(u8, "\x30\x82\x01\x9a", der[0..4]);
+    der[2] = 0x00;
+    der[3] = 0x00;
+    try std.testing.expect(!certificateFits(der));
+}
+
+test "certificateFits refuses a certificate whose signature bit string is empty" {
+    const der = try testRsaCaDer(std.testing.allocator);
+    defer std.testing.allocator.free(der);
+    // The signature BIT STRING has a two-byte length, 0x0101 (257 bytes: an
+    // unused-bits byte, then the 256-byte signature). Here the length becomes 0.
+    const signature_header = "\x03\x82\x01\x01\x00";
+    const at = std.mem.find(u8, der, signature_header) orelse return error.TestUnexpectedResult;
+    der[at + 2] = 0x00;
+    der[at + 3] = 0x00;
+    try std.testing.expect(!certificateFits(der));
+}
+
+test "certificateFits refuses an RSA key whose exponent length passes the end of the key" {
+    const der = try testRsaCaDer(std.testing.allocator);
+    defer std.testing.allocator.free(der);
+    // The public exponent INTEGER is 65537, three bytes. Its length becomes
+    // 127, which passes the end of the key.
+    const exponent_header = "\x02\x03\x01\x00\x01";
+    const at = std.mem.find(u8, der, exponent_header) orelse return error.TestUnexpectedResult;
+    der[at + 1] = 0x7f;
+    try std.testing.expect(!certificateFits(der));
+}
+
 test "rsaKeyFits lets std's parseDer error on a five-byte length stop only the key read" {
     // The second element's header has five length bytes, which std's element read rejects.
     try rsaKeyFits("\x30\x05\x02\x85\x01\x00\x00\x00\x00");
@@ -334,6 +382,12 @@ test "certificateFits accepts only DER that std parses without a panic, for fuzz
             "\x30\x84\xff\xff\xff\xff",
         }) ++ @import("fuzz_corpus").cert_der_check.*),
     });
+}
+
+// Only `src/fuzz_targets.zig` runs this file's tests, so the name starts with the fuzz test's name, which is the
+// filter `zig build fuzz` selects them by.
+test "certificateFits accepts only DER that std parses without a panic, for fuzzed bytes: every saved input starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").cert_der_check);
 }
 
 fn fuzzCertificate(_: void, smith: *std.testing.Smith) anyerror!void {

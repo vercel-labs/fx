@@ -335,12 +335,15 @@ fn deinitOwnedDecision(raw: *anyopaque, alloc: Allocator) void {
     alloc.destroy(owned);
 }
 
-/// How a review whose request failed with `err` ends. A proxy that rejects
-/// its credentials (407) rejects them again, so that review is not retried.
+/// How a review whose request failed with `err` ends. A network failure is
+/// sent again (`TransportFailure.ofError`). A proxy that rejects its
+/// credentials (407) is no network failure and rejects them again, so that
+/// review is not.
 fn fetchErrorOutcome(err: anyerror, cancelled: bool) permission_auto_classifier.TransportOutcome {
-    if (err == error.Cancelled or cancelled) return .cancelled;
-    if (err == error.ProxyAuthenticationRequired) return .permanent_failure;
-    return .transient_failure;
+    // The transport hands a cancel on from the proxy tunnel as `Canceled`,
+    // while its own paths spell it `Cancelled`. Both are a cancel.
+    if (err == error.Cancelled or err == error.Canceled or cancelled) return .cancelled;
+    return .{ .failed = permission_auto_classifier.TransportFailure.ofError(err, gateway_client.networkFailureCause(err)) };
 }
 
 fn sendReview(
@@ -354,7 +357,7 @@ fn sendReview(
     const config: *Config = @ptrCast(@alignCast(raw_ctx));
     _ = model;
     if (cancel_flag.load(.seq_cst)) return .cancelled;
-    if (config.api_key.len == 0 or config.endpoint.len == 0) return .permanent_failure;
+    if (config.api_key.len == 0 or config.endpoint.len == 0) return .{ .failed = .{ .kind = .sign_in, .error_name = "missing_reviewer_credential" } };
 
     const auth_header = alloc.print("Bearer {s}", .{config.api_key}) catch |err| return err;
     defer alloc.free(auth_header);
@@ -393,28 +396,28 @@ fn sendReview(
     }) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         const outcome = fetchErrorOutcome(err, cancel_flag.load(.seq_cst));
-        debug_trace.logf("permission", "event=auto_review_typesafe_transport result={s} reason=fetch_error error={s}", .{ @tagName(outcome), @errorName(err) });
+        debug_trace.logf("permission", "event=auto_review_typesafe_transport result={s} kind={s} reason=fetch_error error={s}", .{
+            @tagName(outcome),
+            if (outcome == .failed) @tagName(outcome.failed.kind) else "none",
+            @errorName(err),
+        });
         return outcome;
     };
     if (cancel_flag.load(.seq_cst)) return .cancelled;
 
     const status_code: u16 = @backingInt(result.status);
     if (result.status != .ok) {
-        const outcome: permission_auto_classifier.TransportOutcome =
-            if (status_code == 408 or status_code == 425 or status_code == 429 or status_code >= 500)
-                .transient_failure
-            else
-                .permanent_failure;
-        debug_trace.logf("permission", "event=auto_review_typesafe_transport result={s} http_status={d}", .{ @tagName(outcome), status_code });
-        return outcome;
+        const failure = permission_auto_classifier.TransportFailure.ofHttpStatus(status_code, null);
+        debug_trace.logf("permission", "event=auto_review_typesafe_transport result=failed kind={s} http_status={d}", .{ @tagName(failure.kind), status_code });
+        return .{ .failed = failure };
     }
 
     const body = out.written();
     const jev = parseJevDecision(alloc, body) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Malformed => {
-            debug_trace.logf("permission", "event=auto_review_typesafe_transport result=transient_failure reason=malformed_jev_body body_bytes={d}", .{body.len});
-            return .transient_failure;
+            debug_trace.logf("permission", "event=auto_review_typesafe_transport result=failed kind=dropped reason=malformed_jev_body body_bytes={d}", .{body.len});
+            return .{ .failed = .{ .kind = .dropped, .error_name = "malformed_jev_body" } };
         },
     };
     debug_trace.logf(
@@ -534,7 +537,7 @@ test "transport maps a loopback 200 to a permission_decision completion" {
     }
 }
 
-test "transport maps a loopback 500 to transient failure and cancel to cancelled" {
+test "transport maps a loopback 500 to a server failure and cancel to cancelled" {
     const alloc = std.testing.allocator;
     var server = try FakeJevServer.init(.internal_error);
     defer server.deinit();
@@ -542,10 +545,9 @@ test "transport maps a loopback 500 to transient failure and cancel to cancelled
     var cancel = std.atomic.Value(bool).init(false);
     var config = Config{ .api_key = "test-key", .endpoint = server.url };
     const deadline: std.Io.Clock.Timestamp = .fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(5000) });
-    try std.testing.expectEqual(
-        permission_auto_classifier.TransportOutcome.transient_failure,
-        try sendReview(@ptrCast(&config), alloc, "jev-latest", "{}", deadline, &cancel),
-    );
+    const failed = try sendReview(@ptrCast(&config), alloc, "jev-latest", "{}", deadline, &cancel);
+    try std.testing.expectEqual(permission_auto_classifier.TransportFailure.Kind.server, failed.failed.kind);
+    try std.testing.expectEqual(@as(u16, 500), failed.failed.http_status);
     cancel.store(true, .seq_cst);
     try std.testing.expectEqual(
         permission_auto_classifier.TransportOutcome.cancelled,
@@ -553,13 +555,18 @@ test "transport maps a loopback 500 to transient failure and cancel to cancelled
     );
 }
 
-test "a request that fails on a proxy's 407 is a permanent failure; other failures stay transient" {
-    const Outcome = permission_auto_classifier.TransportOutcome;
-    try std.testing.expectEqual(Outcome.permanent_failure, fetchErrorOutcome(error.ProxyAuthenticationRequired, false));
-    try std.testing.expectEqual(Outcome.transient_failure, fetchErrorOutcome(error.ProxyConnectFailed, false));
-    try std.testing.expectEqual(Outcome.transient_failure, fetchErrorOutcome(error.ConnectionRefused, false));
-    try std.testing.expectEqual(Outcome.cancelled, fetchErrorOutcome(error.ProxyAuthenticationRequired, true));
-    try std.testing.expectEqual(Outcome.cancelled, fetchErrorOutcome(error.Cancelled, false));
+test "a request that fails on a proxy's 407 is not sent again; network failures are" {
+    const Kind = permission_auto_classifier.TransportFailure.Kind;
+    const rejected = fetchErrorOutcome(error.ProxyAuthenticationRequired, false);
+    try std.testing.expectEqual(Kind.rejected, rejected.failed.kind);
+    try std.testing.expect(!rejected.failed.temporary());
+    try std.testing.expectEqual(Kind.dropped, fetchErrorOutcome(error.ProxyConnectFailed, false).failed.kind);
+    try std.testing.expectEqual(Kind.offline, fetchErrorOutcome(error.ConnectionRefused, false).failed.kind);
+    try std.testing.expect(fetchErrorOutcome(error.ProxyAuthenticationRequired, true) == .cancelled);
+    // The transport hands a cancel on from the proxy tunnel as `Canceled`,
+    // while its own paths spell it `Cancelled`. Both are a cancel.
+    try std.testing.expect(fetchErrorOutcome(error.Canceled, false) == .cancelled);
+    try std.testing.expect(fetchErrorOutcome(error.Cancelled, false) == .cancelled);
 }
 
 test "the fake jev server stops when no client connects" {

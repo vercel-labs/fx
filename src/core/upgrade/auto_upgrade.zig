@@ -379,12 +379,19 @@ pub const AutoUpgrade = struct {
                 debug_trace.logf("upgrade", "event=later_download_dropped target={s} err={s} kept=waiting_update", .{ label, @errorName(err) });
                 return;
             }
+            if (!failureToShow(err)) return;
             self.setState(.failed);
             return;
         };
         staged.record(target);
         self.setLatestVersion(label);
         self.setState(.ready);
+    }
+
+    /// Whether a failed install is worth showing: a cancel the person made ends
+    /// the update without a failure to show (RULES.md R2.4).
+    fn failureToShow(err: anyerror) bool {
+        return err != error.Cancelled;
     }
 
     const InstallError = error{
@@ -783,6 +790,12 @@ test "statusLabel checking returns empty" {
     var buf: [64]u8 = undefined;
     const label = au.statusLabel(&buf);
     try std.testing.expectEqual(@as(usize, 0), label.len);
+}
+
+test "a canceled install shows no failure, and another one does" {
+    try std.testing.expect(!AutoUpgrade.failureToShow(error.Cancelled));
+    try std.testing.expect(AutoUpgrade.failureToShow(error.DownloadFailed));
+    try std.testing.expect(AutoUpgrade.failureToShow(error.ChecksumFailed));
 }
 
 test "statusLabel failed shows update failed" {

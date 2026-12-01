@@ -109,6 +109,9 @@ pub const Registry = struct {
     /// The session whose monitors these are, so a switch to another session
     /// (`/new`, `/resume`) is noticed (`followSession`). Owned.
     session: ?[]u8 = null,
+    /// The conversation whose monitors these are, so a `/new` or `/clear`
+    /// between two conversations that save no session is noticed too.
+    conversation: u64 = 0,
 
     pub const AddError = error{ TooManyMonitors, OutOfMemory };
 
@@ -314,7 +317,7 @@ pub const Registry = struct {
     }
 
     /// Moves `id`'s held events out. Free with `freeBatch`, or give back with
-    /// `restoreHeld` when the post fails.
+    /// `restoreHeld` when the post fails. The registry's allocator owns them.
     pub fn takeHeld(self: *Registry, id: []const u8) Allocator.Error!?Batch {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -355,14 +358,19 @@ pub const Registry = struct {
             }
             return;
         }
-        freeBatch(self.alloc, batch);
+        freeEvents(self.alloc, batch);
+    }
+
+    /// Frees a batch `takeHeld` moved out, with the allocator that made it.
+    pub fn freeBatch(self: *Registry, batch: Batch) void {
+        freeEvents(self.alloc, batch);
     }
 
     /// Out of memory while giving a batch back: its events are dropped, and
     /// the count says so.
     fn dropBatch(self: *Registry, batch: Batch, item: *Item) void {
         item.dropped += batch.dropped + batch.events.len;
-        freeBatch(self.alloc, batch);
+        freeEvents(self.alloc, batch);
     }
 
     /// Records that `id` told the agent something at `now_ms`.
@@ -452,47 +460,72 @@ pub const Registry = struct {
     }
 
     /// Monitors of a session that is no longer open. Free with `freeDeparted`.
-    pub const Departed = struct { session: []u8, ids: [][]u8 };
+    /// The monitors of the conversation that closed, and its session; a
+    /// conversation that saved no session has none.
+    pub const Departed = struct { session: ?[]u8, ids: [][]u8 };
+
+    /// What `followSession` saw: the monitors of the session that closed, if
+    /// any ran, and whether another session opened, whichever way it opened
+    /// (launch, the picker, `/resume`, `/new`).
+    pub const Followed = struct { departed: ?Departed = null, opened: bool = false };
 
     pub fn freeDeparted(self: *Registry, departed: Departed) void {
-        self.alloc.free(departed.session);
+        if (departed.session) |session| self.alloc.free(session);
         for (departed.ids) |id| self.alloc.free(id);
         self.alloc.free(departed.ids);
     }
 
     /// Records `id` as the open session. When monitors of another session
     /// are still listed, takes them all out and gives them back, so the loop
-    /// stops them: they belong to a conversation that is gone.
-    pub fn followSession(self: *Registry, id: ?[]const u8) Allocator.Error!?Departed {
-        const open = id orelse return null;
+    /// stops them: they belong to a conversation that is gone. A null `id`
+    /// after a session, such as a `/new` that could not save one, leaves
+    /// that session too; before any session it changes nothing. A new
+    /// `conversation`, which `/new` and `/clear` start, leaves the old one
+    /// even when neither saves a session.
+    pub fn followSession(self: *Registry, id: ?[]const u8, conversation: u64) Allocator.Error!Followed {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        if (self.session) |known| if (std.mem.eql(u8, known, open)) return null;
-        const replacement = try self.alloc.dupe(u8, open);
-        errdefer self.alloc.free(replacement);
-        var departed: ?Departed = null;
-        if (self.session != null and self.items.items.len > 0) {
-            const old = try self.alloc.dupe(u8, self.session.?);
-            errdefer self.alloc.free(old);
-            const ids = try self.alloc.alloc([]u8, self.items.items.len);
-            var copied: usize = 0;
-            errdefer {
-                for (ids[0..copied]) |copy| self.alloc.free(copy);
-                self.alloc.free(ids);
-            }
-            for (self.items.items) |item| {
-                ids[copied] = try self.alloc.dupe(u8, item.id);
-                copied += 1;
-            }
-            for (self.items.items) |item| freeItem(self.alloc, item);
-            self.items.clearRetainingCapacity();
-            self.version += 1;
-            departed = .{ .session = old, .ids = ids };
+        const same_session = if (self.session) |known| (id != null and std.mem.eql(u8, known, id.?)) else id == null;
+        if (same_session and self.conversation == conversation) return .{};
+        const replacement: ?[]u8 = if (same_session) null else if (id) |open| try self.alloc.dupe(u8, open) else null;
+        errdefer if (replacement) |value| self.alloc.free(value);
+        const departed = try self.takeDeparted();
+        self.conversation = conversation;
+        if (!same_session) {
+            if (self.session) |old| self.alloc.free(old);
+            self.session = replacement;
         }
-        if (self.session) |old| self.alloc.free(old);
-        self.session = replacement;
-        return departed;
+        // A restart note not yet posted belongs to the conversation that closed.
+        if (self.restart_note) |note| {
+            self.alloc.free(note);
+            self.restart_note = null;
+            debug_trace.logf("monitor", "event=restart_note_dropped reason=session_changed", .{});
+        }
+        return .{ .departed = departed, .opened = replacement != null };
+    }
+
+    /// Takes out every listed monitor, with the session they ran in, for the
+    /// loop to stop. Monitors belong to the conversation that started them,
+    /// even one that saved no session. Null when none is listed.
+    fn takeDeparted(self: *Registry) Allocator.Error!?Departed {
+        if (self.items.items.len == 0) return null;
+        const old: ?[]u8 = if (self.session) |known| try self.alloc.dupe(u8, known) else null;
+        errdefer if (old) |value| self.alloc.free(value);
+        const ids = try self.alloc.alloc([]u8, self.items.items.len);
+        var copied: usize = 0;
+        errdefer {
+            for (ids[0..copied]) |copy| self.alloc.free(copy);
+            self.alloc.free(ids);
+        }
+        for (self.items.items) |item| {
+            ids[copied] = try self.alloc.dupe(u8, item.id);
+            copied += 1;
+        }
+        for (self.items.items) |item| freeItem(self.alloc, item);
+        self.items.clearRetainingCapacity();
+        self.version += 1;
+        return .{ .session = old, .ids = ids };
     }
 
     /// Whether the loop looks now, and records the look when it does.
@@ -567,7 +600,7 @@ pub const Batch = struct {
     ended: bool,
 };
 
-pub fn freeBatch(alloc: Allocator, batch: Batch) void {
+fn freeEvents(alloc: Allocator, batch: Batch) void {
     for (batch.events) |entry| alloc.free(entry.text);
     alloc.free(batch.events);
 }
@@ -627,6 +660,81 @@ test "the record is taken only when the monitors changed" {
     try std.testing.expectEqual(@as(usize, 0), none.len);
 }
 
+test "a restart note not yet posted is dropped when another session opens" {
+    var registry: Registry = .{ .alloc = std.testing.allocator };
+    defer registry.deinit();
+    _ = try registry.followSession("crashed", 0);
+    registry.setRestartNote(try std.testing.allocator.dupe(u8, "the monitors of crashed ended"));
+    // The same session keeps it.
+    _ = try registry.followSession("crashed", 0);
+    try std.testing.expect(registry.restart_note != null);
+    _ = try registry.followSession("other", 0);
+    try std.testing.expect(registry.takeRestartNote(10_000) == null);
+}
+
+test "a session that leaves for none drops its restart note and hands back its monitors" {
+    var registry: Registry = .{ .alloc = std.testing.allocator };
+    defer registry.deinit();
+    _ = try registry.followSession("crashed", 0);
+    try registry.add("shell-1", "ci", "true");
+    registry.setRestartNote(try std.testing.allocator.dupe(u8, "the monitors of crashed ended"));
+    const left = try registry.followSession(null, 0);
+    try std.testing.expect(!left.opened);
+    const departed = left.departed.?;
+    defer registry.freeDeparted(departed);
+    try std.testing.expectEqualStrings("crashed", departed.session.?);
+    try std.testing.expectEqual(@as(usize, 1), departed.ids.len);
+    try std.testing.expect(registry.takeRestartNote(10_000) == null);
+    try std.testing.expect(registry.session == null);
+    // Still no session: nothing changes again.
+    const still = try registry.followSession(null, 0);
+    try std.testing.expect(!still.opened and still.departed == null);
+    // The same session opening again counts as opening.
+    try std.testing.expect((try registry.followSession("crashed", 0)).opened);
+}
+
+test "monitors started with no session stop when a saved session opens" {
+    var registry: Registry = .{ .alloc = std.testing.allocator };
+    defer registry.deinit();
+    // A conversation that saves no session starts a monitor.
+    try std.testing.expect(!(try registry.followSession(null, 0)).opened);
+    try registry.add("shell-1", "ci", "true");
+    const opened = try registry.followSession("resumed", 0);
+    try std.testing.expect(opened.opened);
+    const departed = opened.departed.?;
+    defer registry.freeDeparted(departed);
+    try std.testing.expect(departed.session == null);
+    try std.testing.expectEqual(@as(usize, 1), departed.ids.len);
+    try std.testing.expectEqualStrings("shell-1", departed.ids[0]);
+    try std.testing.expectEqual(@as(usize, 0), registry.count());
+}
+
+test "a new conversation with no session hands back the monitors of the one before" {
+    var registry: Registry = .{ .alloc = std.testing.allocator };
+    defer registry.deinit();
+    // A conversation that saves no session starts a monitor; nothing changed yet.
+    try std.testing.expect((try registry.followSession(null, 1)).departed == null);
+    try registry.add("shell-1", "ci", "true");
+    registry.setRestartNote(try std.testing.allocator.dupe(u8, "the monitors of crashed ended"));
+    try std.testing.expect((try registry.followSession(null, 1)).departed == null);
+    // `/new` starts another conversation that saves none either.
+    const next = try registry.followSession(null, 2);
+    try std.testing.expect(!next.opened);
+    const departed = next.departed.?;
+    defer registry.freeDeparted(departed);
+    try std.testing.expect(departed.session == null);
+    try std.testing.expectEqualStrings("shell-1", departed.ids[0]);
+    try std.testing.expectEqual(@as(usize, 0), registry.count());
+    try std.testing.expect(registry.takeRestartNote(10_000) == null);
+    // A saved conversation's `/new` changes both, and counts once.
+    _ = try registry.followSession("one", 3);
+    try registry.add("shell-2", "log", "true");
+    const fresh = try registry.followSession("two", 4);
+    try std.testing.expect(fresh.opened);
+    defer registry.freeDeparted(fresh.departed.?);
+    try std.testing.expectEqualStrings("one", fresh.departed.?.session.?);
+}
+
 test "the restart note is kept once and replaced by a newer one" {
     var registry: Registry = .{ .alloc = std.testing.allocator };
     defer registry.deinit();
@@ -682,19 +790,24 @@ test "a save that failed is tried again, at most once a gap" {
 test "a switch to another session hands back the monitors of the old one" {
     var registry: Registry = .{ .alloc = std.testing.allocator };
     defer registry.deinit();
-    try std.testing.expect((try registry.followSession(null)) == null);
-    try std.testing.expect((try registry.followSession("one")) == null);
+    try std.testing.expect(!(try registry.followSession(null, 0)).opened);
+    const first = try registry.followSession("one", 0);
+    try std.testing.expect(first.opened and first.departed == null);
     try registry.add("shell-1", "ci", "true");
     try registry.add("shell-2", "log", "true");
-    try std.testing.expect((try registry.followSession("one")) == null);
-    const departed = (try registry.followSession("two")).?;
+    const same = try registry.followSession("one", 0);
+    try std.testing.expect(!same.opened and same.departed == null);
+    const switched = try registry.followSession("two", 0);
+    try std.testing.expect(switched.opened);
+    const departed = switched.departed.?;
     defer registry.freeDeparted(departed);
-    try std.testing.expectEqualStrings("one", departed.session);
+    try std.testing.expectEqualStrings("one", departed.session.?);
     try std.testing.expectEqual(@as(usize, 2), departed.ids.len);
     try std.testing.expectEqualStrings("shell-1", departed.ids[0]);
     try std.testing.expectEqual(@as(usize, 0), registry.count());
-    // With none listed, a switch hands back nothing.
-    try std.testing.expect((try registry.followSession("three")) == null);
+    // With none listed, a switch hands back nothing, and still says it opened.
+    const empty = try registry.followSession("three", 0);
+    try std.testing.expect(empty.opened and empty.departed == null);
 }
 
 test "a monitor keeps the output between two events, up to its cap" {
@@ -736,7 +849,7 @@ test "events a monitor cannot post are held, the newest twenty, and the older on
     }
     try std.testing.expect((try registry.pushHeld("shell-9", "x", 0, false)) == null);
     const batch = (try registry.takeHeld("shell-1")).?;
-    defer freeBatch(std.testing.allocator, batch);
+    defer registry.freeBatch(batch);
     try std.testing.expectEqual(@as(usize, 20), batch.events.len);
     try std.testing.expectEqual(@as(u64, 5), batch.dropped);
     try std.testing.expectEqualStrings("event 5", batch.events[0].text);
@@ -754,7 +867,7 @@ test "a batch a post did not take goes back in front of what came since" {
     _ = try registry.pushHeld("shell-1", "new", 2, true);
     registry.restoreHeld("shell-1", batch);
     const again = (try registry.takeHeld("shell-1")).?;
-    defer freeBatch(std.testing.allocator, again);
+    defer registry.freeBatch(again);
     try std.testing.expectEqual(@as(usize, 2), again.events.len);
     try std.testing.expectEqualStrings("old", again.events[0].text);
     try std.testing.expectEqualStrings("new", again.events[1].text);

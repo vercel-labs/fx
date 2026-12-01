@@ -966,6 +966,10 @@ test "an owner wire frame decodes or is refused on fuzzed bytes, and what decode
     });
 }
 
+test "every saved input of the mcp_owner_wire fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_owner_wire);
+}
+
 fn fuzzDecode(_: void, smith: *std.testing.Smith) anyerror!void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();

@@ -31,6 +31,9 @@ pub const max_denied_retries: u8 = 3;
 pub const PreCompactApplied = struct {
     /// Set when a hook blocked the compaction; the caller skips it and shows this notice.
     blocked_notice: ?[]const u8 = null,
+    /// Set with `blocked_notice` when the hook that stopped it changed since it was trusted. That hook did
+    /// not run, so the caller says fx stopped the compaction rather than that a hook blocked it.
+    stopped_by_changed_hook: bool = false,
     /// Extra instructions for the summary, as the hook wrote them.
     instructions: ?[]const u8 = null,
 };
@@ -203,7 +206,7 @@ pub const TurnHooks = struct {
         }) orelse return null;
         return switch (outcome.decision) {
             .allow => .allow,
-            .deny => .{ .deny = outcome.reason orelse "no reason given" },
+            .deny => permissionRequestDenial(&outcome),
             .proceed, .ask => null,
         };
     }
@@ -285,7 +288,7 @@ pub const TurnHooks = struct {
             return .{ .output = original };
         };
         if (prepared.truncated) {
-            if (arena.print("Hook output for {s} was cut to {d} bytes, the tool result limit", .{ tool_name, self.max_tool_result_bytes })) |text| {
+            if (arena.print("Hook output for {f} was cut to {d} bytes, the tool result limit", .{ text_utils.terminalSafe(tool_name), self.max_tool_result_bytes })) |text| {
                 self.deps.pushHookNotice(.neutral, text) catch |err| {
                     debug_trace.logf("hooks", "dropped hook notice: {s}", .{@errorName(err)});
                 };
@@ -573,12 +576,7 @@ pub const TurnHooks = struct {
 
         // A block never turns into a proceed: if the notice cannot be built, a fixed notice is used.
         if (outcome.decision == .deny or outcome.stop_reason != null) {
-            const reason = if (outcome.decision == .deny) outcome.reason orelse "no reason given" else outcome.stop_reason.?;
-            const notice = arena.print("A hook blocked this prompt: {f}", .{text_utils.terminalSafe(reason)}) catch |err| blk: {
-                debug_trace.logf("hooks", "blocked prompt notice shortened: {s}", .{@errorName(err)});
-                break :blk "A hook blocked this prompt.";
-            };
-            return .{ .blocked_notice = notice };
+            return .{ .blocked_notice = promptBlockNotice(arena, &outcome) };
         }
 
         var applied: PromptSubmitApplied = .{ .prompt = outcome.updated_input };
@@ -607,14 +605,7 @@ pub const TurnHooks = struct {
             return .{};
         }) orelse return .{};
 
-        if (outcome.decision == .deny) {
-            const reason = outcome.reason orelse "no reason given";
-            const notice = arena.print("A hook blocked this compaction: {f}", .{text_utils.terminalSafe(reason)}) catch |err| blk: {
-                debug_trace.logf("hooks", "blocked compaction notice shortened: {s}", .{@errorName(err)});
-                break :blk "A hook blocked this compaction.";
-            };
-            return .{ .blocked_notice = notice };
-        }
+        if (outcome.decision == .deny) return preCompactDenied(arena, &outcome);
         return .{ .instructions = outcome.additional_context };
     }
 
@@ -764,7 +755,7 @@ pub const TurnHooks = struct {
         }
 
         if (outcome.decision == .deny) {
-            const notice = try denyNoticeText(arena, outcome.decided_by orelse "?", name, outcome.reason);
+            const notice = try denyNoticeFor(arena, &outcome, name);
             self.deps.pushHookNotice(.warning, notice) catch |err| {
                 debug_trace.logf("hooks", "dropped hook notice: {s}", .{@errorName(err)});
             };
@@ -803,13 +794,101 @@ pub const TurnHooks = struct {
 };
 
 /// The warning a PreToolUse deny shows on screen: the hook, the tool it stopped, and its reason
-/// when it gave one. The model gets the bare reason separately, unescaped. The hook's id and reason
-/// are hook text, so they are escaped here, where the person's text is built (R4.6).
+/// when it gave one. The model gets the bare reason separately, unescaped. The hook's id, its reason,
+/// and the tool's name are outside text, so they are escaped here, where the person's text is built (R4.6).
 fn denyNoticeText(arena: std.mem.Allocator, hook_id: []const u8, tool: []const u8, reason: ?[]const u8) std.mem.Allocator.Error![]u8 {
     if (reason) |text| {
-        if (text.len > 0) return arena.print("Hook {f} blocked {s}: {f}", .{ text_utils.terminalSafe(hook_id), tool, text_utils.terminalSafe(text) });
+        if (text.len > 0) return arena.print("Hook {f} blocked {f}: {f}", .{ text_utils.terminalSafe(hook_id), text_utils.terminalSafe(tool), text_utils.terminalSafe(text) });
     }
-    return arena.print("Hook {f} blocked {s}.", .{ text_utils.terminalSafe(hook_id), tool });
+    return arena.print("Hook {f} blocked {f}.", .{ text_utils.terminalSafe(hook_id), text_utils.terminalSafe(tool) });
+}
+
+/// The notice for a compaction that a PreCompact deny stopped. A changed hook did not run, so it did not
+/// block anything: fx stopped the compaction, and the notice says how to trust the hook again. Any other
+/// deny came from a hook that ran. Allocated with `arena`.
+fn compactionStopNotice(arena: std.mem.Allocator, outcome: *const hooks_engine.Outcome) []const u8 {
+    const reason = outcome.reason orelse "no reason given";
+    if (decidedByChangedHook(outcome)) {
+        return arena.print("Compaction stopped: {f}", .{text_utils.terminalSafe(reason)}) catch |err| blk: {
+            debug_trace.logf("hooks", "stopped compaction notice shortened: {s}", .{@errorName(err)});
+            break :blk "Compaction stopped: a hook changed since you trusted it.";
+        };
+    }
+    return arena.print("A hook blocked this compaction: {f}", .{text_utils.terminalSafe(reason)}) catch |err| blk: {
+        debug_trace.logf("hooks", "blocked compaction notice shortened: {s}", .{@errorName(err)});
+        break :blk "A hook blocked this compaction.";
+    };
+}
+
+/// Whether the hook that decided an outcome changed since it was trusted: its notice has kind `.changed` and its id.
+fn decidedByChangedHook(outcome: *const hooks_engine.Outcome) bool {
+    const decider = outcome.decided_by orelse return false;
+    for (outcome.notices) |notice| {
+        if (notice.kind == .changed and std.mem.eql(u8, notice.hook_id, decider)) return true;
+    }
+    return false;
+}
+
+/// The notice for a UserPromptSubmit deny or stop. A changed hook did not run, so it did not block the prompt:
+/// fx stopped it. Every other stop keeps the blocked wording. Allocated with `arena`; a notice that cannot be
+/// built falls back to a fixed one.
+fn promptBlockNotice(arena: std.mem.Allocator, outcome: *const hooks_engine.Outcome) []const u8 {
+    if (outcome.decision == .deny and decidedByChangedHook(outcome)) {
+        const reason = outcome.reason orelse "no reason given";
+        return arena.print("Prompt stopped: {f}", .{text_utils.terminalSafe(reason)}) catch |err| blk: {
+            debug_trace.logf("hooks", "stopped prompt notice shortened: {s}", .{@errorName(err)});
+            break :blk "Prompt stopped: a hook changed since you trusted it.";
+        };
+    }
+    const reason = if (outcome.decision == .deny) outcome.reason orelse "no reason given" else outcome.stop_reason orelse "no reason given";
+    return arena.print("A hook blocked this prompt: {f}", .{text_utils.terminalSafe(reason)}) catch |err| blk: {
+        debug_trace.logf("hooks", "blocked prompt notice shortened: {s}", .{@errorName(err)});
+        break :blk "A hook blocked this prompt.";
+    };
+}
+
+/// What a PreCompact deny becomes: its notice, and whether a changed hook stopped the compaction.
+fn preCompactDenied(arena: std.mem.Allocator, outcome: *const hooks_engine.Outcome) PreCompactApplied {
+    return .{
+        .blocked_notice = compactionStopNotice(arena, outcome),
+        .stopped_by_changed_hook = decidedByChangedHook(outcome),
+    };
+}
+
+/// The refusal for a setting or model change that a deny stopped. A changed hook did not run, so it did not
+/// refuse the change: fx stopped it. Allocated with `arena`; a refusal that cannot be built falls back to a fixed one.
+fn changeRefusal(arena: std.mem.Allocator, kind: ChangeKind, outcome: *const hooks_engine.Outcome) []const u8 {
+    const reason = outcome.reason orelse "no reason given";
+    if (decidedByChangedHook(outcome)) {
+        return arena.print("{s}: {f}", .{ kind.stoppedLabel(), text_utils.terminalSafe(reason) }) catch |err| blk: {
+            debug_trace.logf("hooks", "stopped change notice shortened: {s}", .{@errorName(err)});
+            break :blk kind.fallbackStopped();
+        };
+    }
+    return arena.print("A hook refused {s}: {f}", .{ kind.subject(), text_utils.terminalSafe(reason) }) catch |err| blk: {
+        debug_trace.logf("hooks", "refusal notice shortened: {s}", .{@errorName(err)});
+        break :blk kind.fallbackRefusal();
+    };
+}
+
+/// The PermissionRequest verdict for a hook's deny. A changed hook did not run, so fx stops the request
+/// instead of denying it; tool admission words the two differently.
+fn permissionRequestDenial(outcome: *const hooks_engine.Outcome) permission_auto_classifier.PermissionRequestVerdict {
+    const reason = outcome.reason orelse "no reason given";
+    if (decidedByChangedHook(outcome)) return .{ .stopped = reason };
+    return .{ .deny = reason };
+}
+
+/// The warning for a PreToolUse deny. A changed hook did not run, so fx stopped the call rather than a hook
+/// blocking it; its reason says how to trust the hook again. Allocated with `arena`.
+fn denyNoticeFor(arena: std.mem.Allocator, outcome: *const hooks_engine.Outcome, tool: []const u8) std.mem.Allocator.Error![]u8 {
+    if (decidedByChangedHook(outcome)) {
+        if (outcome.reason) |text| {
+            if (text.len > 0) return arena.print("Call to {f} stopped: {f}", .{ text_utils.terminalSafe(tool), text_utils.terminalSafe(text) });
+        }
+        return arena.print("Call to {f} stopped: a hook changed since you trusted it.", .{text_utils.terminalSafe(tool)});
+    }
+    return denyNoticeText(arena, outcome.decided_by orelse "?", tool, outcome.reason);
 }
 
 /// The notice a PreToolUse hook's stop shows the person: the reason the hook gave, escaped as the
@@ -1109,6 +1188,20 @@ pub const ChangeKind = enum {
             .model, .observed => "A hook refused the model change.",
         };
     }
+
+    fn stoppedLabel(self: ChangeKind) []const u8 {
+        return switch (self) {
+            .setting => "Setting change stopped",
+            .model, .observed => "Model change stopped",
+        };
+    }
+
+    fn fallbackStopped(self: ChangeKind) []const u8 {
+        return switch (self) {
+            .setting => "Setting change stopped: a hook changed since you trusted it.",
+            .model, .observed => "Model change stopped: a hook changed since you trusted it.",
+        };
+    }
 };
 
 /// The one decision for a ConfigChange or PreModelSwitch event (R1.8). It runs the hooks that listen for `event`
@@ -1133,12 +1226,7 @@ fn decideChange(
     const notices = decidedNotices(arena, outcome.notices);
     if (outcome.decision != .deny) return .{ .notices = notices };
 
-    const reason = outcome.reason orelse "no reason given";
-    const refusal = arena.print("A hook refused {s}: {f}", .{ kind.subject(), text_utils.terminalSafe(reason) }) catch |err| blk: {
-        debug_trace.logf("hooks", "refusal notice shortened: {s}", .{@errorName(err)});
-        break :blk kind.fallbackRefusal();
-    };
-    return .{ .refusal = refusal, .notices = notices };
+    return .{ .refusal = changeRefusal(arena, kind, &outcome), .notices = notices };
 }
 
 /// Whether an enabled hook the person trusted, or one that changed since, listens for this event, so the change must
@@ -2277,7 +2365,7 @@ test "a PermissionRequest hook allow answers the prompt" {
     const verdict = hook.run(hook.context, arena, call, "shell: rm -rf /") orelse return error.ExpectedVerdict;
     switch (verdict) {
         .allow => {},
-        .deny => return error.ExpectedAllow,
+        .deny, .stopped => return error.ExpectedAllow,
     }
 }
 
@@ -2301,6 +2389,7 @@ test "a PermissionRequest hook deny carries its message" {
     switch (verdict) {
         .allow => return error.ExpectedDeny,
         .deny => |reason| try std.testing.expectEqualStrings("not here", reason),
+        .stopped => return error.ExpectedDeny,
     }
 }
 
@@ -2452,6 +2541,38 @@ test "a PostToolUse replacement longer than the tool result limit is cut like a 
     try std.testing.expectEqual(@as(usize, 1), capture.hook_count);
     try std.testing.expectEqual(deps_mod.HookNoticeTone.neutral, capture.tones[0]);
     try std.testing.expectEqualStrings("Hook output for shell was cut to 200 bytes, the tool result limit", capture.hook_texts[0]);
+}
+
+test "a PostToolUse replacement cut for a tool with an escaped name shows the name as text" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const long = try arena.alloc(u8, 300);
+    @memset(long, 'x');
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    try writeHookFile(alloc, &fixture, try postToolReplaceFile(arena, &fixture, long));
+    runtime.refresh();
+
+    var capture = NoticeCapture{};
+    var deps: AgentRuntimeDeps = undefined;
+    deps.ctx = &capture;
+    deps.push_system_notice = NoticeCapture.pushSystem;
+    deps.push_hook_notice = NoticeCapture.pushHook;
+    var turn = hookTurnWithDeps(&runtime, fixture.workspace, arena, &deps);
+    turn.max_tool_result_bytes = 200;
+
+    var batch = runtime_tool_batch.StepBatchState{};
+    const call = types.ToolCall{ .id = "call-1", .name = "evil\x1b[31mtool", .arguments_json = "{\"command\":\"ls\"}" };
+    const applied = turn.postToolResult(arena, &batch, call, "short", true);
+    try std.testing.expect(applied.replaced);
+    try std.testing.expectEqual(@as(usize, 1), capture.hook_count);
+    try std.testing.expect(std.mem.findScalar(u8, capture.hook_texts[0], 0x1b) == null);
+    try std.testing.expectEqualStrings("Hook output for evil\\x1b[31mtool was cut to 200 bytes, the tool result limit", capture.hook_texts[0]);
 }
 
 test "a PostToolUse replacement within the tool result limit is kept as it is, with no notice" {
@@ -2970,6 +3091,278 @@ test "a PreToolUse deny notice names the hook and the tool, with the reason when
     try std.testing.expectEqualStrings("Hook guard blocked shell: no rm", try denyNoticeText(arena, "guard", "shell", "no rm"));
     try std.testing.expectEqualStrings("Hook guard blocked shell.", try denyNoticeText(arena, "guard", "shell", null));
     try std.testing.expectEqualStrings("Hook guard blocked shell.", try denyNoticeText(arena, "guard", "shell", ""));
+}
+
+test "a PreToolUse deny notice shows an escaped tool name as text, with no raw ESC byte" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tool = "evil\x1b[31mtool";
+
+    const with_reason = try denyNoticeText(arena, "guard", tool, "no rm");
+    try std.testing.expect(std.mem.findScalar(u8, with_reason, 0x1b) == null);
+    try std.testing.expectEqualStrings("Hook guard blocked evil\\x1b[31mtool: no rm", with_reason);
+
+    const without_reason = try denyNoticeText(arena, "guard", tool, null);
+    try std.testing.expect(std.mem.findScalar(u8, without_reason, 0x1b) == null);
+    try std.testing.expectEqualStrings("Hook guard blocked evil\\x1b[31mtool.", without_reason);
+}
+
+test "a PreToolUse deny by a changed hook shows an escaped tool name as text, with no raw ESC byte" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const changed_notices = try arena.alloc(hooks_engine.answer.Notice, 1);
+    changed_notices[0] = .{
+        .kind = .changed,
+        .hook_id = try arena.dupe(u8, "guard"),
+        .text = try arena.dupe(u8, "guard: its command or a file it runs changed since you trusted it. Run fx hook trust guard to trust it again."),
+    };
+    var changed: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "hook guard changed since you trusted it. Run fx hook trust guard to trust it again."),
+        .decided_by = try arena.dupe(u8, "guard"),
+        .notices = changed_notices,
+    };
+    const tool = "evil\x1b[31mtool";
+
+    const with_reason = try denyNoticeFor(arena, &changed, tool);
+    try std.testing.expect(std.mem.findScalar(u8, with_reason, 0x1b) == null);
+    try std.testing.expectEqualStrings(
+        "Call to evil\\x1b[31mtool stopped: hook guard changed since you trusted it. Run fx hook trust guard to trust it again.",
+        with_reason,
+    );
+
+    changed.reason = null;
+    const without_reason = try denyNoticeFor(arena, &changed, tool);
+    try std.testing.expect(std.mem.findScalar(u8, without_reason, 0x1b) == null);
+    try std.testing.expectEqualStrings("Call to evil\\x1b[31mtool stopped: a hook changed since you trusted it.", without_reason);
+}
+
+test "a compaction stopped by a changed hook says fx stopped it and how to trust it again" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const changed_notices = try arena.alloc(hooks_engine.answer.Notice, 1);
+    changed_notices[0] = .{
+        .kind = .changed,
+        .hook_id = try arena.dupe(u8, "pre-f"),
+        .text = try arena.dupe(u8, "pre-f: its command or a file it runs changed since you trusted it. Run fx hook trust pre-f to trust it again."),
+    };
+    const changed: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "hook pre-f changed since you trusted it. Run fx hook trust pre-f to trust it again."),
+        .decided_by = try arena.dupe(u8, "pre-f"),
+        .notices = changed_notices,
+    };
+    try std.testing.expectEqualStrings(
+        "Compaction stopped: hook pre-f changed since you trusted it. Run fx hook trust pre-f to trust it again.",
+        compactionStopNotice(arena, &changed),
+    );
+
+    const plain: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "repair deny"),
+        .decided_by = try arena.dupe(u8, "repair"),
+    };
+    try std.testing.expectEqualStrings("A hook blocked this compaction: repair deny", compactionStopNotice(arena, &plain));
+
+    // A hook that ran and denied wins over a changed hook that did not run, so its own notice stays.
+    const ran_wins: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "repair deny"),
+        .decided_by = try arena.dupe(u8, "repair"),
+        .notices = changed_notices,
+    };
+    try std.testing.expectEqualStrings("A hook blocked this compaction: repair deny", compactionStopNotice(arena, &ran_wins));
+}
+
+test "a prompt stopped by a changed hook says fx stopped it, and other stops keep the blocked wording" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const changed_notices = try arena.alloc(hooks_engine.answer.Notice, 1);
+    changed_notices[0] = .{
+        .kind = .changed,
+        .hook_id = try arena.dupe(u8, "guard"),
+        .text = try arena.dupe(u8, "guard: its command or a file it runs changed since you trusted it. Run fx hook trust guard to trust it again."),
+    };
+    const changed: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "hook guard changed since you trusted it. Run fx hook trust guard to trust it again."),
+        .decided_by = try arena.dupe(u8, "guard"),
+        .notices = changed_notices,
+    };
+    try std.testing.expectEqualStrings(
+        "Prompt stopped: hook guard changed since you trusted it. Run fx hook trust guard to trust it again.",
+        promptBlockNotice(arena, &changed),
+    );
+
+    const plain: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "no secrets"),
+        .decided_by = try arena.dupe(u8, "guard"),
+    };
+    try std.testing.expectEqualStrings("A hook blocked this prompt: no secrets", promptBlockNotice(arena, &plain));
+
+    // A stop reason is not a deny, so it keeps the blocked wording even when a changed hook also has notices.
+    const stopped: hooks_engine.Outcome = .{
+        .decision = .proceed,
+        .stop_reason = try arena.dupe(u8, "enough"),
+        .decided_by = try arena.dupe(u8, "guard"),
+        .notices = changed_notices,
+    };
+    try std.testing.expectEqualStrings("A hook blocked this prompt: enough", promptBlockNotice(arena, &stopped));
+}
+
+test "a setting or model change stopped by a changed hook says fx stopped it" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const changed_notices = try arena.alloc(hooks_engine.answer.Notice, 1);
+    changed_notices[0] = .{
+        .kind = .changed,
+        .hook_id = try arena.dupe(u8, "guard"),
+        .text = try arena.dupe(u8, "guard: its command or a file it runs changed since you trusted it. Run fx hook trust guard to trust it again."),
+    };
+    const changed: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "hook guard changed since you trusted it. Run fx hook trust guard to trust it again."),
+        .decided_by = try arena.dupe(u8, "guard"),
+        .notices = changed_notices,
+    };
+    try std.testing.expectEqualStrings(
+        "Setting change stopped: hook guard changed since you trusted it. Run fx hook trust guard to trust it again.",
+        changeRefusal(arena, .setting, &changed),
+    );
+    try std.testing.expectEqualStrings(
+        "Model change stopped: hook guard changed since you trusted it. Run fx hook trust guard to trust it again.",
+        changeRefusal(arena, .model, &changed),
+    );
+
+    const plain: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "locked"),
+        .decided_by = try arena.dupe(u8, "guard"),
+    };
+    try std.testing.expectEqualStrings("A hook refused this setting change: locked", changeRefusal(arena, .setting, &plain));
+    try std.testing.expectEqualStrings("A hook refused the model change: locked", changeRefusal(arena, .model, &plain));
+}
+
+test "a PreCompact deny by a changed hook marks the compaction as stopped, not blocked" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const changed_notices = try arena.alloc(hooks_engine.answer.Notice, 1);
+    changed_notices[0] = .{
+        .kind = .changed,
+        .hook_id = try arena.dupe(u8, "pre-f"),
+        .text = try arena.dupe(u8, "pre-f: its command or a file it runs changed since you trusted it. Run fx hook trust pre-f to trust it again."),
+    };
+    const changed: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "hook pre-f changed since you trusted it. Run fx hook trust pre-f to trust it again."),
+        .decided_by = try arena.dupe(u8, "pre-f"),
+        .notices = changed_notices,
+    };
+    const stopped = preCompactDenied(arena, &changed);
+    try std.testing.expect(stopped.stopped_by_changed_hook);
+    try std.testing.expectEqualStrings(
+        "Compaction stopped: hook pre-f changed since you trusted it. Run fx hook trust pre-f to trust it again.",
+        stopped.blocked_notice.?,
+    );
+
+    const plain: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "repair deny"),
+        .decided_by = try arena.dupe(u8, "repair"),
+    };
+    const blocked = preCompactDenied(arena, &plain);
+    try std.testing.expect(!blocked.stopped_by_changed_hook);
+    try std.testing.expectEqualStrings("A hook blocked this compaction: repair deny", blocked.blocked_notice.?);
+}
+
+test "a PermissionRequest deny by a changed hook stops the request, and a hook's own deny still denies" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const changed_notices = try arena.alloc(hooks_engine.answer.Notice, 1);
+    changed_notices[0] = .{
+        .kind = .changed,
+        .hook_id = try arena.dupe(u8, "guard"),
+        .text = try arena.dupe(u8, "guard: its command or a file it runs changed since you trusted it. Run fx hook trust guard to trust it again."),
+    };
+    const changed: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "hook guard changed since you trusted it. Run fx hook trust guard to trust it again."),
+        .decided_by = try arena.dupe(u8, "guard"),
+        .notices = changed_notices,
+    };
+    switch (permissionRequestDenial(&changed)) {
+        .stopped => |reason| try std.testing.expectEqualStrings("hook guard changed since you trusted it. Run fx hook trust guard to trust it again.", reason),
+        else => return error.ChangedDenyWasNotStopped,
+    }
+
+    const plain: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "no"),
+        .decided_by = try arena.dupe(u8, "guard"),
+    };
+    switch (permissionRequestDenial(&plain)) {
+        .deny => |reason| try std.testing.expectEqualStrings("no", reason),
+        else => return error.PlainDenyWasNotDenied,
+    }
+}
+
+test "a PreToolUse deny by a changed hook says fx stopped the call, and a hook's own deny keeps its notice" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const changed_notices = try arena.alloc(hooks_engine.answer.Notice, 1);
+    changed_notices[0] = .{
+        .kind = .changed,
+        .hook_id = try arena.dupe(u8, "guard"),
+        .text = try arena.dupe(u8, "guard: its command or a file it runs changed since you trusted it. Run fx hook trust guard to trust it again."),
+    };
+    const changed: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "hook guard changed since you trusted it. Run fx hook trust guard to trust it again."),
+        .decided_by = try arena.dupe(u8, "guard"),
+        .notices = changed_notices,
+    };
+    try std.testing.expectEqualStrings(
+        "Call to shell stopped: hook guard changed since you trusted it. Run fx hook trust guard to trust it again.",
+        try denyNoticeFor(arena, &changed, "shell"),
+    );
+
+    var unexplained = changed;
+    unexplained.reason = null;
+    try std.testing.expectEqualStrings(
+        "Call to shell stopped: a hook changed since you trusted it.",
+        try denyNoticeFor(arena, &unexplained, "shell"),
+    );
+
+    const plain: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "no rm"),
+        .decided_by = try arena.dupe(u8, "guard"),
+    };
+    try std.testing.expectEqualStrings("Hook guard blocked shell: no rm", try denyNoticeFor(arena, &plain, "shell"));
 }
 
 test "a ConfigChange hook that fails does not refuse, and its notice names the hook" {
