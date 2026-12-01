@@ -9281,6 +9281,53 @@ test "FXC-2441: an automatic review clear of a file write records only the exact
     try expectOnlyExactOnceGrants(authorization, target_path, sibling_path);
 }
 
+test "FXC-2441: a new-file write through the automatic reversible bypass returns once with exact grants" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "workspace/other.txt", .data = "other\n" });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{};
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(
+            @ptrCast(&fake),
+            FakeAutoClassifier.classify,
+        ),
+    );
+    input.workspace_root = workspace;
+    const target_path = try std.Io.Dir.path.join(arena, &.{ workspace, "brand-new.txt" });
+    const sibling_path = try std.Io.Dir.path.join(arena, &.{ workspace, "other.txt" });
+    const arguments_json = try arena.print(
+        "{{\"path\":\"{s}\",\"content\":\"hello\\n\"}}",
+        .{target_path},
+    );
+
+    const outcome = try requestPermissionOutcome(
+        input,
+        arena,
+        .{ .id = "fxc2441-new-file-reversible", .name = "write_file", .arguments_json = arguments_json },
+        .auto,
+        &.{},
+    );
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
+    const authority = outcome.execution_authority orelse return error.TestExpectedEqual;
+    const authorization = switch (authority) {
+        .file_mutation => |value| value,
+        else => return error.TestExpectedEqual,
+    };
+    try expectOnlyExactOnceGrants(authorization, target_path, sibling_path);
+}
+
 test "FXC-2441: a PermissionRequest hook allow on a no-op write under read ask records only exact read grants" {
     const alloc = std.testing.allocator;
     var fx = try ExternalNoopFixture.init(alloc);
