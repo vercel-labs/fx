@@ -194,7 +194,7 @@ export function normalizeAgentOptions(value) {
     ? customProviderDefinition(options.provider)
     : undefined;
   if (!custom && options.provider !== undefined && options.provider !== "gateway" && !subscriptionProviders.has(options.provider) && !apiKeyProviders.has(options.provider)) {
-    throw new TypeError("provider must be \"gateway\", \"codex\", \"grok\", \"google\" or a custom provider { name, baseUrl }");
+    throw new TypeError("provider must be \"gateway\", \"google\", \"codex\", \"grok\" or a custom provider { name, baseUrl }");
   }
   options.customProvider = custom;
   options.providerName = custom ? custom.name : options.provider;
@@ -206,7 +206,7 @@ export function normalizeAgentOptions(value) {
     throw new TypeError(`provider "${options.provider}" needs a credentials() function`);
   }
   if (!subscription && !hostKeyProvider && !custom && options.credentials !== undefined) {
-    throw new TypeError("credentials needs provider \"codex\", \"grok\", \"google\" or a custom provider");
+    throw new TypeError("credentials needs provider \"google\", \"codex\", \"grok\" or a custom provider");
   }
   // An API key is never refreshed, so it has no onCredentials or refreshLock.
   for (const name of ["onCredentials", "refreshLock"]) {

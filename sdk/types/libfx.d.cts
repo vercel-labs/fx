@@ -761,7 +761,7 @@ export interface FxCustomProviderModel {
 
 /** A server that speaks OpenAI Chat Completions, such as a local model server or a router. */
 export interface FxCustomProviderDefinition {
-  /** Names the provider to `credentials()`: a letter, then letters, digits, `_` or `-`, at most 64 characters. Not `gateway`, `codex`, `grok` or `google`. */
+  /** Names the provider to `credentials()`: a letter, then letters, digits, `_` or `-`, at most 64 characters. Not `gateway`, `google`, `codex` or `grok`. */
   name: string;
   /** The API prefix: requests go to `{baseUrl}/chat/completions`. HTTPS, or HTTP on localhost. */
   baseUrl: string;
