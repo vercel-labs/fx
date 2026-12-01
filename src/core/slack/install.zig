@@ -102,6 +102,7 @@ pub fn run(alloc: Allocator, action: Action, transport: transport_mod.Provider, 
         var state_buf: [43]u8 = undefined;
         const state = std.base64.url_safe_no_pad.Encoder.encode(&state_buf, &entropy);
         const start_url = try alloc.print("{s}/api/slack/install?state={s}&challenge={s}&port={d}", .{ origin, state, challenge, listener.socket.address.getPort() });
+        try failIfTerminalsHungUp();
         try writeProgress("Authorize the workspace installation in your browser. Keep fx running.\n");
         if (io.getenv("FX_NO_OPEN_BROWSER") != null or !try opener.open(alloc, start_url)) {
             try writeProgress(try alloc.print("Open on this computer: {s}\n", .{start_url}));

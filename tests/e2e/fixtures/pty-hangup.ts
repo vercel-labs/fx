@@ -20,7 +20,7 @@ const SCRIPT = [
   "stdin_mode = cfg['stdin']",
   "stdout_mode = cfg['stdout']",
   "stderr_mode = cfg['stderr']",
-  "closed_master = stderr_mode == 'closed'",
+  "closed_master = stderr_mode == 'closed' or stdin_mode == 'closed'",
   "pipe_r, pipe_w = os.pipe() if stdin_mode == 'pipe' else (None, None)",
   "if closed_master: os.close(master)",
   "def preexec():",
@@ -111,7 +111,8 @@ export async function runUntilTerminalHangsUp(opts: {
   cwd: string;
   env: Record<string, string | undefined>;
   needle: string;
-  stdin: "pty" | "devnull" | "pipe";
+  /** stdin is the terminal (default `pty`), or a terminal that hung up before fx started (`closed`). */
+  stdin: "pty" | "devnull" | "pipe" | "closed";
   /** stdout goes to the terminal (default) or to a file that the run returns. */
   stdout?: "pty" | "file";
   /** stderr goes to a file (default), to the terminal, or to a terminal that hung up before fx started. */

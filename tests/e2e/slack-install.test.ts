@@ -1,8 +1,8 @@
 import { afterEach, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { FX_BIN, fxChildEnv } from '../evals/eval-helpers';
 import { runUntilTerminalHangsUp } from './fixtures/pty-hangup';
 
@@ -251,5 +251,45 @@ test('FXC-2595: fx slack install --json with stdout in a file keeps waiting on a
   const run = await runUntilTerminalHangsUp({ fxBin: FX_BIN, argv: ['slack', 'install', '--json'], cwd: home, env: slackHangupEnv(home, slackConfigOrigin()), needle: 'Open on this computer', stdin: 'devnull', stdout: 'file', stderr: 'pty', holdMs: 1_500 });
   expect(run).toMatchObject({ needleSeen: true, exitedWhileLive: false, killed: false, status: 129, stdout: '' });
   expect(run.terminalOutput).toContain('Open on this computer');
+  expect(existsSync(join(home, '.fx/slack/installation.json'))).toBe(false);
+}, 30_000);
+
+// A fake `open` and `xdg-open` on PATH, which log the URL they are given.
+function fakeOpener() {
+  const root = mkdtempSync(join(tmpdir(), 'fx-slack-opener-'));
+  cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+  const bin = join(root, 'bin');
+  mkdirSync(bin);
+  const log = join(root, 'opened.log');
+  for (const name of ['open', 'xdg-open']) {
+    writeFileSync(join(bin, name), `#!/bin/sh\nprintf '%s\\n' "$1" >> '${log}'\nexit 0\n`);
+    chmodSync(join(bin, name), 0o700);
+  }
+  return { bin, log };
+}
+
+test('FXC-2615: fx slack install exits 129 before it prompts or opens a browser when its stdin terminal hung up before it started', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'fx-slack-preopen-'));
+  cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+  const opener = fakeOpener();
+  const env = { ...slackHangupEnv(home, slackConfigOrigin()), FX_NO_OPEN_BROWSER: undefined, PATH: `${opener.bin}${delimiter}${process.env.PATH ?? ''}` };
+  const run = await runUntilTerminalHangsUp({ fxBin: FX_BIN, argv: ['slack', 'install'], cwd: home, env, needle: 'Authorize the workspace', stdin: 'closed', stdout: 'file', stderr: 'file' });
+  expect(existsSync(opener.log)).toBe(false);
+  expect(run).toMatchObject({ needleSeen: false, killed: false, status: 129, stdout: '', stderr: '' });
+  expect(existsSync(join(home, '.fx/slack/installation.json'))).toBe(false);
+}, 30_000);
+
+test('FXC-2615: fx slack install exits 141 with empty stdout when its stderr is a closed pipe', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'fx-slack-reader-gone-'));
+  cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+  const stdoutPath = join(home, 'stdout.log');
+  const statusPath = join(home, 'fx.status');
+  // `true` reads stderr and exits at once, and the short sleep lets it go before fx writes, as cli.test.ts does. stdout is a file.
+  const script = '(sleep 0.2; "$0" "$@" > "$FX_STDOUT_PATH"; echo $? > "$FX_STATUS_PATH") 2>&1 | true';
+  const env = { ...slackHangupEnv(home, slackConfigOrigin()), FX_STDOUT_PATH: stdoutPath, FX_STATUS_PATH: statusPath };
+  const proc = Bun.spawn(['sh', '-c', script, FX_BIN, 'slack', 'install'], { cwd: home, env, stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' });
+  await proc.exited;
+  expect(Number(readFileSync(statusPath, 'utf8').trim())).toBe(141);
+  expect(readFileSync(stdoutPath, 'utf8')).toBe('');
   expect(existsSync(join(home, '.fx/slack/installation.json'))).toBe(false);
 }, 30_000);
