@@ -20171,3 +20171,52 @@ test(
   },
   TIMEOUT,
 );
+
+test(
+  "FXC-2598: ACP live tool_call_update of a parallel batch's truncated invalid field shows the prepared text, not the plain cut",
+  async () => {
+    const root = createIsolatedRoot("fx-acp-fxc2598-");
+    writeFileSync(join(root.workspace, "a.txt"), "hello\n");
+    // The smallest profile cap, so the failure text is cut as the prepared path cuts it.
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ max_tool_result_bytes: 1024 }));
+    const badFetch = { url: "https://example.com", [`bad"field${"x".repeat(1400)}`]: 1 };
+    let step = 0;
+    const gateway = startDynamicFakeGateway(() => {
+      step += 1;
+      if (step === 1) {
+        return fakeGatewaySse([
+          { type: "tool-call", toolCallId: "par_read", toolName: "read_file", input: { path: "a.txt" } },
+          { type: "tool-call", toolCallId: "par_fetch", toolName: "web_fetch", input: badFetch },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+      return finalText(`FXC2598_ACP_DONE_${step}`);
+    });
+    const updatesFor = (messages: any[], id: string) =>
+      messages
+        .filter((n: any) => n.params?.update?.sessionUpdate === "tool_call_update" && n.params?.update?.toolCallId === id)
+        .map((n: any) => JSON.stringify(n.params.update));
+
+    let client: AcpClient | undefined;
+    try {
+      client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+      await startAutoSession(client);
+
+      const batch = await runPrompt(client, "Read and fetch.", TIMEOUT);
+      expect(batch.promptResult.result.stopReason).toBe("end_turn");
+
+      // The live update is the prepared text, the model's scalar-encoded
+      // preview, as the sequential path sends it; the plain cut is not shown.
+      const updates = updatesFor(batch.messages, "par_fetch");
+      expect(updates.some((u) => u.includes("&quot;"))).toBe(true);
+      expect(updates.some((u) => u.includes('bad\\"field'))).toBe(false);
+      // The model still reads the scalar-encoded text.
+      expect(gateway.requests[1]!.body).toContain("bad&quot;field");
+    } finally {
+      await client?.close();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT,
+);

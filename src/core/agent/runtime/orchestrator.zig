@@ -5411,7 +5411,7 @@ test "each write of a turn's pieces to a session log marks the turn saved" {
             fixture.workspace_root,
         ));
         defer finalization.deinit();
-        persistPromptBeforeCapture(&deps, &finalization, fixture.job(), &.{});
+        persistPromptAtStart(&deps, &finalization, fixture.job(), &.{});
         try std.testing.expectError(error.SessionCommitFailed, appendRunningToolCalls(&deps, &finalization, fixture.job(), &messages, &running));
         try std.testing.expect(!finalization.turn_saved);
     }
@@ -13400,11 +13400,19 @@ fn processQueuedPromptLoop(
                 const admitted_parallel_calls = parallel_calls;
                 const admitted_precomputed_results = precomputed_results;
                 const admitted_status_started = parallel_status_started;
+                const admitted_prepared = try runtime_tool_batch.prepareParallelPrecomputed(
+                    arena,
+                    config,
+                    admitted_parallel_calls,
+                    admitted_precomputed_results,
+                );
                 for (
                     admitted_parallel_calls,
                     admitted_precomputed_results,
-                ) |parallel_call, precomputed| {
+                    admitted_prepared,
+                ) |parallel_call, precomputed, prepared_slot| {
                     const execution = precomputed orelse continue;
+                    const prepared = prepared_slot orelse continue;
                     if (parallel_call.argument_integrity != .valid) continue;
                     // Results that failed the tool's own preflight/content
                     // checks are tool failures, not permission rejections.
@@ -13413,16 +13421,16 @@ fn processQueuedPromptLoop(
                             deps,
                             arena,
                             parallel_call,
-                            execution.model_output,
-                            execution.display_output,
+                            prepared.model_output,
+                            prepared.memory.display_output,
                             null,
                         ),
                         .none, .denied => try runtime_tool_admission.recordRejectedToolCall(
                             deps,
                             arena,
                             parallel_call,
-                            execution.model_output,
-                            execution.display_output,
+                            prepared.model_output,
+                            prepared.memory.display_output,
                             null,
                         ),
                     }
@@ -13438,6 +13446,7 @@ fn processQueuedPromptLoop(
                     stream_ctx.alloc,
                     admitted_parallel_calls,
                     admitted_precomputed_results,
+                    admitted_prepared,
                     if (parallel_run) |run| run.attempts else &.{},
                     admitted_status_started,
                     parallel_status_terminalized,
