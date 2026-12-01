@@ -30,10 +30,13 @@ let pendingInitialize = null;
 let urlRequiredSent = false;
 let completionStage = 0;
 
-// Written whole: tests poll for the file and read it at once.
+// Written whole: tests poll for the file and read it at once, and the temp
+// name is this process's own: two copies can share one pid path
+// (mcp-shared.test.ts "stdio MCP fixtures that share one pid path").
 if (pidPath) {
-  writeFileSync(`${pidPath}.tmp`, String(process.pid));
-  renameSync(`${pidPath}.tmp`, pidPath);
+  const pidTempPath = `${pidPath}.${process.pid}.tmp`;
+  writeFileSync(pidTempPath, String(process.pid));
+  renameSync(pidTempPath, pidPath);
 }
 
 // Startup failure modes model a package runner that exits before the server

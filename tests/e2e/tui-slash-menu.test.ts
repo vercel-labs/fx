@@ -4041,6 +4041,57 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
+    "/launch lists agent profiles under FX_HOME and creates none under HOME",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-home-agents-")));
+      workDirs.push(root);
+      const home = join(root, "hq");
+      const fxHome = join(root, "fx-profile");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      const profileDir = join(fxHome, "agents", "fxhome-reviewer");
+      mkdirSync(home, { recursive: true });
+      mkdirSync(profileDir, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(profileDir, "profile.json"), JSON.stringify({ description: "Reviews under FX_HOME" }));
+      writeFileSync(stderrPath, "");
+      gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("UNUSED"));
+
+      session = await TmuxSession.create({
+        cwd: workspace,
+        stderrPath,
+        env: {
+          HOME: home,
+          FX_HOME: fxHome,
+          AI_GATEWAY_API_KEY: "fxhome-agents-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_PROVIDER: "gateway",
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_AUTO_UPGRADE: "0",
+          FX_PERMISSION_MODE: "auto",
+        },
+        width: 120,
+        height: 32,
+      });
+      const s = session;
+      await s.waitForComposer(10_000);
+      await s.sendLiteralText("/launch ");
+      await s.waitForText("fxhome-reviewer", 5_000);
+      await clearRenameComposer(s);
+      await s.sendText("/quit");
+      expect(await s.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+
+      expect(existsSync(join(home, ".fx", "agents"))).toBe(false);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
     "with a model chosen by flag, env, settings, or launch profile, the first TUI prompt does not wait for a slow credits check",
     async () => {
       for (const mode of ["cli_flag", "env", "settings", "profile", "default"] as const) {
@@ -5641,6 +5692,58 @@ describe.skipIf(SKIP)("tui: custom shortcuts", () => {
       // Down brings the draft back.
       await session.sendKeys("Down");
       await session.waitForPane((pane) => liveComposer(pane).includes("keep my browsed draft"), TIMEOUT);
+      expect(fake.requests).toHaveLength(1);
+      expect(session.isAlive()).toBe(true);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test.each([
+    { draft: "typed", close: "Escape" },
+    { draft: "typed", close: "C-c" },
+    { draft: "browsed", close: "Escape" },
+  ])(
+    "custom shortcut to /help over a $draft draft sets it aside, and $close gives it back",
+    async ({ draft, close }) => {
+      const fixture = createModelsMenuFixture();
+      writeProfile(fixture.settingsPath, { shortcuts: { "ctrl+f": "/help" } });
+      const fake = startFakeGateway([fakeGatewayFinalText("PRIOR_REPLY_DONE")], { models: CURRENT_CATALOG });
+      session = await openShell(fixture, fake, CURRENT_FAST);
+      const liveComposer = (pane: string) => {
+        const grid = pane.split("\n");
+        return grid[composerRow(grid) - 1] ?? "";
+      };
+      await session.sendText("prior prompt");
+      await session.waitForPane(replySettled("PRIOR_REPLY_DONE"), TIMEOUT);
+
+      await session.sendLiteralText("keep my help draft");
+      await session.waitForPane((pane) => liveComposer(pane).includes("keep my help draft"), TIMEOUT);
+      if (draft === "browsed") {
+        // Up recalls the last prompt over the draft, and Ctrl+U clears it,
+        // so history browsing holds the draft behind an empty composer.
+        await session.sendKeys("C-a");
+        await session.sendKeys("Up");
+        await session.waitForPane((pane) => liveComposer(pane).includes("prior prompt"), TIMEOUT);
+        await session.sendKeys("C-u");
+        await session.waitForPane((pane) => liveComposer(pane).trim().length === 1, TIMEOUT);
+      }
+
+      // Help opens with an empty query, so the draft is not its search.
+      await session.sendHexBytes(["06"]);
+      await session.waitForPane(
+        (pane) => pane.includes("Commands ") && liveComposer(pane).trim().length === 1,
+        TIMEOUT,
+      );
+      await session.sendLiteral("mo");
+      await session.waitForPane((pane) => pane.includes("Commands ") && liveComposer(pane).includes("mo"), TIMEOUT);
+
+      await session.sendKeys(close);
+      await session.waitForPane((pane) => !pane.includes("Commands "), TIMEOUT);
+      if (draft === "browsed") {
+        await session.sendKeys("Down");
+      }
+      const pane = await session.waitForPane((current) => liveComposer(current).includes("keep my help draft"), TIMEOUT);
+      expect(liveComposer(pane)).not.toContain("mo");
       expect(fake.requests).toHaveLength(1);
       expect(session.isAlive()).toBe(true);
     },

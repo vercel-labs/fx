@@ -221,7 +221,7 @@ jobs:
         run: python3 -m unittest scripts.tests.test_merge_group scripts.tests.test_merge_group_base
 
       - name: Test CI and release scripts
-        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_workflow_temp_paths scripts.tests.test_dev_release scripts.tests.test_pgso_concurrency scripts.tests.test_cdn_backfill scripts.tests.test_unit_test_shards scripts.tests.test_ci_job_limits scripts.tests.test_shellcheck_list
+        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_workflow_temp_paths scripts.tests.test_dev_release scripts.tests.test_pgso_concurrency scripts.tests.test_cdn_backfill scripts.tests.test_unit_test_shards scripts.tests.test_ci_job_limits scripts.tests.test_shellcheck_list scripts.tests.test_workflow_text scripts.tests.test_sdk_model_check
 
       - name: Test benchmark scripts
         run: python3 -m unittest benchmarks.shell_command_overhead_test benchmarks.mcp_tools_ready_test benchmarks.first_frame_test
@@ -310,7 +310,7 @@ jobs:
   zig:
     name: Build & Test
     if: ${{ always() && !inputs.dev_gate }}
-    needs: [zig_mode, checks, drivers, sdk-node-wasm, sdk-node-napi, sdk-bun, sdk-package-guards, sdk-browser-wasm, tla-mcp, tla-mcp-host, tla-transcript-window, tla-subagent, tla-managed-execution, tla-acp]
+    needs: [zig_mode, checks, drivers, sdk-node-wasm, sdk-node-napi, sdk-bun, sdk-model, sdk-package-guards, sdk-browser-wasm, tla-mcp, tla-mcp-host, tla-transcript-window, tla-subagent, tla-managed-execution, tla-acp]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -319,7 +319,7 @@ jobs:
           RESULTS: ${{ toJSON(needs.*.result) }}
         run: |
           printf '%s\n' "$RESULTS"
-          jq -e 'length == 14 and all(.[]; . == "success")' <<<"$RESULTS"
+          jq -e 'length == 15 and all(.[]; . == "success")' <<<"$RESULTS"
 
   build:
     name: Build fx (ReleaseSafe)
@@ -361,10 +361,11 @@ jobs:
           cache-key: ${{ steps.zig.outputs.cache-key }}
           cache-hit: ${{ steps.zig.outputs.cache-hit }}
 
-  # The durable-session model check in SDK (Bun + N-API/WASM) takes about 40
-  # minutes, the TLA+ MCP jobs 7 to 28 each (the engine's the longest, the host's
-  # three parts the shortest), and the TLA+ transcript window, subagent, and
-  # shell quiet notice models and the TLA+ ACP models and drivers a few each. A
+  # The durable-session model check takes about 45 minutes, split over the
+  # four SDK durable model check parts, the TLA+ MCP jobs 7 to 28 each (the
+  # engine's the longest, the host's three parts the shortest), and the TLA+
+  # transcript window, subagent, and shell quiet notice models and the TLA+
+  # ACP models and drivers a few each. A
   # pull request runs each only when it changes the code that check covers; see
   # scripts/detect-ci-need.sh. Pushes to main and manual dispatches always run
   # all six, so the main run that Publish libfx waits for includes them.
@@ -686,38 +687,6 @@ jobs:
           bun sdk/tests/test-durable-core.mjs local
           node sdk/tests/test-durable-sigterm.mjs
 
-      - name: Model-check durable sessions and drive the code along the model
-        if: needs.ci-need.outputs.libfx == 'true'
-        run: |
-          set -euo pipefail
-          jar="$RUNNER_TEMP/tla2tools.jar"
-          curl -fsSL -o "$jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
-          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum -c -
-          TLA2TOOLS_JAR="$jar" tests/tla/sdk/check.sh
-          bun tests/tla/drivers/drive.mjs send --walks 40
-          bun tests/tla/drivers/drive.mjs send --walks 20 --seed 3 --hooks
-          bun tests/tla/drivers/drive.mjs lookup --walks 40 --seed 7
-          bun tests/tla/drivers/drive.mjs send --walks 20 --seed 3 --durability world
-          bun tests/tla/drivers/drive.mjs lookup --walks 20 --seed 9 --durability world
-          bun tests/tla/drivers/drive.mjs write --walks 20 --seed 4
-          bun tests/tla/drivers/drive.mjs cutoff --walks 20 --seed 5
-          bun tests/tla/drivers/drive.mjs handoff --walks 25 --seed 7
-          bun tests/tla/drivers/drive.mjs leased --walks 40 --seed 12
-          bun tests/tla/drivers/drive.mjs queue --walks 40 --seed 4
-          bun tests/tla/drivers/drive-intake.mjs --walks 60 --seed 1
-          bun tests/tla/drivers/drive-intake.mjs --walks 30 --seed 2 --durability world
-          bun tests/tla/drivers/drive-images.mjs --walks 40 --seed 1
-          bun tests/tla/drivers/drive-images.mjs --walks 20 --seed 2 --backend wasm
-          bun tests/tla/drivers/drive-agents.mjs --walks 60 --seed 11
-          bun tests/tla/drivers/drive-tenants.mjs --walks 60 --seed 11
-          bun tests/tla/drivers/drive-steer.mjs ideal --walks 20 --seed 2
-          bun tests/tla/drivers/drive-steer.mjs faults --walks 20 --seed 4
-          bun tests/tla/drivers/drive-steer.mjs faults --walks 10 --seed 4 --hooks
-          bun tests/tla/drivers/drive-steer.mjs faults --walks 10 --seed 6 --backend wasm
-          bun tests/tla/drivers/drive-steer.mjs faults --walks 8 --seed 8 --stream-lag 400
-          TLA2TOOLS_JAR="$jar" bun tests/tla/drivers/sdk/ui-order.ts
-          TLA2TOOLS_JAR="$jar" bun tests/tla/drivers/sdk/ui-order.ts --fuzz 20 --seed 3
-
       - name: Test libfx on a World
         run: |
           # The World libfx bundles, installed above from its lockfile.
@@ -803,6 +772,76 @@ jobs:
             ${{ runner.temp }}/libfx-package-evidence/libfx-trace-*/*.log
             ${{ runner.temp }}/libfx-package-evidence/libfx-trace-*/results.json
           if-no-files-found: ignore
+
+  # The durable-session model check runs in four parts side by side, each
+  # with its own drivers; see scripts/sdk-model-check.sh. Like the TLA+ jobs,
+  # every part runs and passes without its heavy steps when the change does
+  # not need the libfx check, so Build & Test still requires every part.
+  sdk-model:
+    name: SDK durable model check (part ${{ matrix.part }}/4)
+    if: ${{ !inputs.dev_gate }}
+    needs: [ci-need, sdk-wasm, sdk-napi]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+        if: needs.ci-need.outputs.libfx == 'true'
+
+      - name: Setup Node
+        if: needs.ci-need.outputs.libfx == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup Bun
+        if: needs.ci-need.outputs.libfx == 'true'
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Download WASM surfaces
+        if: needs.ci-need.outputs.libfx == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: sdk-wasm
+          path: zig-out/bin
+
+      - name: Download native addons
+        if: needs.ci-need.outputs.libfx == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sdk-napi-*
+          path: native-addons
+          merge-multiple: true
+
+      - name: Install the Linux addon
+        if: needs.ci-need.outputs.libfx == 'true'
+        run: |
+          mkdir -p zig-out/lib
+          cp native-addons/libfx.linux-x64.node zig-out/lib/libfx.node
+
+      - name: Install terminal test dependencies
+        if: needs.ci-need.outputs.libfx == 'true'
+        run: npm ci --prefix sdk/node
+
+      - name: Install the durable Worlds
+        if: needs.ci-need.outputs.libfx == 'true'
+        run: npm ci --prefix sdk/durable
+
+      - name: Model-check durable sessions and drive the code along the model
+        if: needs.ci-need.outputs.libfx == 'true'
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          curl -fsSL -o "$jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum -c -
+          TLA2TOOLS_JAR="$jar" scripts/sdk-model-check.sh "$PART"
 
   sdk-package-guards:
     name: SDK package guards
@@ -1498,6 +1537,7 @@ jobs:
             scripts/smoke-binary.sh
             tests/e2e/ci-run-files.sh
             tests/tla/acp/check.sh
+            scripts/sdk-model-check.sh
           )
           # bash -n parses only its first argument, so check each script.
           for script in "${scripts[@]}"; do

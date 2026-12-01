@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runFx } from "../evals/eval-helpers";
 import { contentText } from "./conditional-guidance-oracle";
@@ -463,4 +463,51 @@ describe("shared MCP servers", () => {
 
     await expectExited([...serverPids(root.wire), ...ownerPids(root.fxHome)]);
   }, 120_000);
+});
+
+// The tests above start two copies of one fixture with one FX_MCP_PID_PATH.
+// Each copy must write its pid file whole without touching the other's temp
+// file, or one crashes on start and fx restarts it after a backoff.
+describe("stdio MCP fixtures that share one pid path", () => {
+  const ROUNDS = 40;
+  const errorLine = (stderr: string) => stderr.split("\n").find((line) => /error/i.test(line)) ?? stderr.trim();
+  const fixtures = {
+    modern: FIXTURE,
+    legacy: join(import.meta.dirname, "fixtures", "mcp-legacy-stdio.mjs"),
+  };
+
+  for (const [name, fixture] of Object.entries(fixtures)) {
+    test(`two ${name} fixtures that start at once both start`, async () => {
+      const root = mkdtempSync(join("/tmp", `fxs-pid-${name}-`));
+      try {
+        const pidPath = join(root, "mcp.pid");
+        const failures: string[] = [];
+        for (let round = 0; round < ROUNDS; round++) {
+          rmSync(pidPath, { force: true });
+          const copies = [0, 1].map(() =>
+            Bun.spawn([process.execPath, fixture], {
+              env: { PATH: process.env.PATH ?? "", FX_MCP_PID_PATH: pidPath },
+              stdin: "pipe",
+              stdout: "ignore",
+              stderr: "pipe",
+            })
+          );
+          for (const copy of copies) copy.stdin.end();
+          const exits = await Promise.all(copies.map(async (copy) => ({
+            code: await copy.exited,
+            stderr: await new Response(copy.stderr).text(),
+          })));
+          for (const exit of exits) {
+            if (exit.code !== 0) failures.push(`round ${round}: exit ${exit.code}: ${errorLine(exit.stderr)}`);
+          }
+          const written = existsSync(pidPath) ? readFileSync(pidPath, "utf8") : "";
+          if (!copies.some((copy) => String(copy.pid) === written)) failures.push(`round ${round}: pid file holds ${JSON.stringify(written)}`);
+        }
+        expect(failures).toEqual([]);
+        expect(readdirSync(root)).toEqual(["mcp.pid"]);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }, 60_000);
+  }
 });

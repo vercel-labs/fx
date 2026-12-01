@@ -187,7 +187,7 @@ pub fn managedSkillsDirIn(alloc: Allocator, root_parent: []const u8) ![]u8 {
 pub const agents_dir_name = "agents";
 
 pub fn agentsDir(alloc: Allocator, home: []const u8) ![]u8 {
-    return std.Io.Dir.path.join(alloc, &.{ home, root_dir_name, agents_dir_name });
+    return rootPath(alloc, home, &.{agents_dir_name});
 }
 
 pub fn authPath(alloc: Allocator, home: []const u8) ![]u8 {
@@ -217,7 +217,7 @@ pub fn sessionsDir(alloc: Allocator, home: []const u8) ![]u8 {
 /// The host records, which list the sessions that ran together in one fx
 /// process.
 pub fn hostsDir(alloc: Allocator, home: []const u8) ![]u8 {
-    return std.Io.Dir.path.join(alloc, &.{ home, root_dir_name, hosts_dir_name });
+    return rootPath(alloc, home, &.{hosts_dir_name});
 }
 
 pub fn promptHistoryPath(alloc: Allocator, home: []const u8) ![]u8 {
@@ -410,4 +410,25 @@ test "file index folder follows FX_HOME" {
     const moved_dir = try fileIndexDir(alloc, "/home/u");
     defer alloc.free(moved_dir);
     try std.testing.expectEqualStrings("/tmp/fx-profile/file-index", moved_dir);
+}
+
+test "agent profiles and host records follow FX_HOME" {
+    const alloc = std.testing.allocator;
+    defer resetFxHomeForTest();
+
+    resetFxHomeForTest();
+    const default_agents = try agentsDir(alloc, "/h");
+    defer alloc.free(default_agents);
+    try std.testing.expectEqualStrings("/h/.fx/agents", default_agents);
+    const default_hosts = try hostsDir(alloc, "/h");
+    defer alloc.free(default_hosts);
+    try std.testing.expectEqualStrings("/h/.fx/hosts", default_hosts);
+
+    try useFxHome("/tmp/fx-profile", "/h");
+    const moved_agents = try agentsDir(alloc, "/h");
+    defer alloc.free(moved_agents);
+    try std.testing.expectEqualStrings("/tmp/fx-profile/agents", moved_agents);
+    const moved_hosts = try hostsDir(alloc, "/h");
+    defer alloc.free(moved_hosts);
+    try std.testing.expectEqualStrings("/tmp/fx-profile/hosts", moved_hosts);
 }
