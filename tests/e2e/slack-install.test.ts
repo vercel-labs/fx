@@ -232,3 +232,24 @@ for (const stdin of ['devnull', 'pipe'] as const) {
     expect(run.stderr).toMatch(progressLines);
   }, 30_000);
 }
+
+// A stderr terminal that hung up before fx started leaves no terminal to write
+// its prompt to. stdout is a file, as a script that redirects --json runs it.
+for (const [label, argv] of [['text', ['slack', 'install']], ['--json', ['slack', 'install', '--json']]] as const) {
+  test(`FXC-2595: fx slack install exits 129 when its stderr terminal hung up before it started, in ${label} mode`, async () => {
+    const home = mkdtempSync(join(tmpdir(), 'fx-slack-closed-'));
+    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const run = await runUntilTerminalHangsUp({ fxBin: FX_BIN, argv: [...argv], cwd: home, env: slackHangupEnv(home, slackConfigOrigin()), needle: 'Authorize the workspace', stdin: 'devnull', stdout: 'file', stderr: 'closed' });
+    expect(run).toMatchObject({ needleSeen: false, killed: false, status: 129, stdout: '', terminalOutput: '' });
+    expect(existsSync(join(home, '.fx/slack/installation.json'))).toBe(false);
+  }, 30_000);
+}
+
+test('FXC-2595: fx slack install --json with stdout in a file keeps waiting on a live stderr terminal, then exits 129 when it hangs up', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'fx-slack-json-stderr-'));
+  cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+  const run = await runUntilTerminalHangsUp({ fxBin: FX_BIN, argv: ['slack', 'install', '--json'], cwd: home, env: slackHangupEnv(home, slackConfigOrigin()), needle: 'Open on this computer', stdin: 'devnull', stdout: 'file', stderr: 'pty', holdMs: 1_500 });
+  expect(run).toMatchObject({ needleSeen: true, exitedWhileLive: false, killed: false, status: 129, stdout: '' });
+  expect(run.terminalOutput).toContain('Open on this computer');
+  expect(existsSync(join(home, '.fx/slack/installation.json'))).toBe(false);
+}, 30_000);
