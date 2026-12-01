@@ -1117,9 +1117,50 @@ fn shipped(comptime name: []const u8, comptime description: []const u8) NamedThe
     return .{
         .name = name,
         .description = description,
-        .dark = @embedFile("themes/" ++ name ++ "-dark.json"),
-        .light = @embedFile("themes/" ++ name ++ "-light.json"),
+        .dark = comptime withoutJsonSpace(@embedFile("themes/" ++ name ++ "-dark.json")),
+        .light = comptime withoutJsonSpace(@embedFile("themes/" ++ name ++ "-light.json")),
     };
+}
+
+/// `json` without the spaces and line breaks between its tokens, so the
+/// binary carries the theme files compact while the repository keeps them
+/// readable. Text inside strings stays as it is.
+fn withoutJsonSpace(comptime json: []const u8) []const u8 {
+    @setEvalBranchQuota(64 * json.len + 1000);
+    comptime var out: [json.len]u8 = undefined;
+    comptime var len: usize = 0;
+    comptime var in_string = false;
+    comptime var escaped = false;
+    inline for (json) |byte| {
+        if (in_string) {
+            out[len] = byte;
+            len += 1;
+            if (escaped) {
+                escaped = false;
+            } else if (byte == '\\') {
+                escaped = true;
+            } else if (byte == '"') {
+                in_string = false;
+            }
+        } else if (!std.ascii.isWhitespace(byte)) {
+            out[len] = byte;
+            len += 1;
+            if (byte == '"') in_string = true;
+        }
+    }
+    const compact = out[0..len].*;
+    return &compact;
+}
+
+test "shipped themes drop JSON spacing but keep every value" {
+    try std.testing.expectEqualStrings("{\"a\":\"x y\\\" z\",\"b\":[1,2]}", comptime withoutJsonSpace("{\n  \"a\": \"x y\\\" z\",\n  \"b\": [ 1, 2 ]\n}\n"));
+    for (named_themes) |theme| {
+        for ([_]bool{ false, true }) |light| {
+            try std.testing.expect(std.mem.findScalar(u8, theme.bytes(light), '\n') == null);
+            var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, theme.bytes(light), .{});
+            parsed.deinit();
+        }
+    }
 }
 
 pub const named_themes = [_]NamedTheme{
