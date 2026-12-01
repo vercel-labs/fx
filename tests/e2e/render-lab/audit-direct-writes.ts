@@ -76,6 +76,8 @@ const allowlist: AllowRule[] = [
   rule("src/core/auth/chatgpt_oauth.zig", "writeStdout", /(?:stdio_acquisition_write|fixed_descriptor)/, "noninteractive_output", "Codex CLI login output"),
   rule("src/core/auth/grok_oauth.zig", "writeStdout", /(?:stdio_acquisition_write|fixed_descriptor)/, "noninteractive_output", "Grok CLI login output"),
   rule("src/core/auth/google_oauth.zig", "writeStdout", /(?:stdio_acquisition_write|fixed_descriptor)/, "noninteractive_output", "Google CLI login output"),
+  rule("src/core/auth/chatgpt_oauth.zig", "failIfTerminalHungUp", /fixed_descriptor/, "terminal_probe", "Codex login hang-up probe of stdin and stdout"),
+  rule("src/core/auth/google_oauth.zig", "(?:point|restore)", /fixed_descriptor/, "tests", "test helper that points stdout at a pipe or closed PTY"),
   rule("src/core/slack/install.zig", "run", /stdio_acquisition_write/, "noninteractive_output", "Slack CLI installation authorization prompt"),
   rule("src/core/shared/debug_trace.zig", "(?:writeLine|writeNoninteractiveStderr)", /debug_print/, "noninteractive_output", "opt-in tracing"),
   rule("src/main.zig", "(?:writeStdoutFast|writeStderrFast)", /(?:stdio_acquisition_write|fixed_fd_write|raw_fd_write)/, "noninteractive_output", "top-level help and CLI validation output"),

@@ -268,7 +268,14 @@ fn stillRunning(ctx: tool_dispatch.DispatchContext, id: []const u8) bool {
 fn stopQuietly(ctx: tool_dispatch.DispatchContext, id: []const u8) void {
     const shell_args = shellArguments(ctx.allocator, .{ .action = "stop", .session_id = id, .force = true }) catch return;
     defer ctx.allocator.free(shell_args);
-    const result = runShell(ctx, shell_args) catch return;
+    // The stop's result is read here and thrown away, so its hold on the
+    // command's output is released here too, never left in the caller's sink.
+    var stop_ctx = ctx;
+    var stop_commit: ?result_commit.Token = null;
+    stop_ctx.result_commit_sink = &stop_commit;
+    defer if (stop_commit) |token| token.commit() catch |err|
+        debug_trace.logf("monitor", "event=stop_commit_failed id={s} err={s}", .{ id, @errorName(err) });
+    const result = runShell(stop_ctx, shell_args) catch return;
     result.deinit(ctx.allocator);
 }
 
@@ -443,4 +450,37 @@ test "the session id comes from a running shell result" {
     try std.testing.expectEqualStrings("shell-3", id);
     try std.testing.expectError(error.NoSessionId, sessionId(std.testing.allocator, "{\"state\":\"completed\"}"));
     try std.testing.expectError(error.NoSessionId, sessionId(std.testing.allocator, "not json"));
+}
+
+test "a quiet stop releases its own hold and leaves the caller's sink empty" {
+    if (comptime @import("builtin").target.os.tag == .wasi) return;
+    const managed_execution = @import("../../core/execution/managed_execution.zig");
+    const command_admission = @import("../../core/permissions/command_admission.zig");
+    const alloc = std.testing.allocator;
+    var runtime = managed_execution.Runtime.init(alloc);
+    defer runtime.deinit();
+    const command_ctx = command_admission.CommandContext{
+        .command = "sleep 30",
+        .resolved_cwd = "/tmp",
+        .target_os = @import("builtin").target.os.tag,
+        .environment = .legacy,
+    };
+    var prepared = try runtime.startCaptured(alloc, .{
+        .execution_id = "quiet-stop",
+        .command = command_ctx.command,
+        .cwd = command_ctx.resolved_cwd,
+        .environment = command_ctx.environment,
+        .authority = .{ .shell_allowed = .{ .fingerprint = .init(command_ctx), .source = .yolo } },
+        .max_output_bytes = 4096,
+        .timeout_ms = 60_000,
+        .command_artifact_dir = null,
+        .yield_time_ms = 0,
+    });
+    defer prepared.deinit(alloc);
+    try runtime.commitDelivery(prepared.snapshot.execution_id, prepared.reservation_id);
+
+    var caller_commit: ?result_commit.Token = null;
+    stopQuietly(.{ .allocator = alloc, .managed_executions = &runtime, .result_commit_sink = &caller_commit }, "quiet-stop");
+    try std.testing.expect(caller_commit == null);
+    if (runtime.stateFor("quiet-stop")) |state| try std.testing.expect(state != .running);
 }

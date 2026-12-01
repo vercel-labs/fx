@@ -963,7 +963,10 @@ fn findServer(host: *Host, name: []const u8) ?@import("config.zig").Server {
 
 /// A tool's description, first line only.
 pub fn toolDescription(arena: Allocator, raw: []const u8) !?[]const u8 {
-    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch return null;
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
     if (value != .object) return null;
     const d = value.object.get("description") orelse return null;
     if (d != .string) return null;
@@ -1525,6 +1528,18 @@ test "a verb that fails for another reason says it in fx's words and exits 1" {
     defer err.deinit();
     try testing.expectEqual(@as(u8, 1), reportFailure(&err.writer, .cli, error.OutOfMemory));
     try testing.expectEqualStrings("fx mcp: out of memory\n", err.written());
+}
+
+test "FXC-2450: toolDescription returns OutOfMemory when the tool JSON parse runs out of memory" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var failing = std.testing.FailingAllocator.init(arena.allocator(), .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, toolDescription(failing.allocator(), "{\"description\":\"Reads a file.\"}"));
+    try std.testing.expect(failing.has_induced_failure);
+
+    const first_line = (try toolDescription(arena.allocator(), "{\"description\":\"Reads a file.\\nMore.\"}")).?;
+    try std.testing.expectEqualStrings("Reads a file.", first_line);
+    try std.testing.expectEqual(@as(?[]const u8, null), try toolDescription(arena.allocator(), "not json"));
 }
 
 test "a server name is letters, digits, underscores, and hyphens" {

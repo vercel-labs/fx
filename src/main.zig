@@ -926,9 +926,6 @@ const App = struct {
                 // with the startup instances, or once the picker has chosen.
                 if (picks) app.instances.restore_on_pick = true else app.instances.restore_pending = true;
                 SessionAppRuntime.syncTerminalTitle(&app, &app.main_agent);
-                if (comptime !host_target.is_wasm) {
-                    if (app.monitor_enabled) MonitorAppRuntime.noteLeftRunning(&app);
-                }
             } else if (launch.upgrade_relaunch) |relaunch| {
                 SessionAppRuntime.writeUpgradeNotice(&app, app_version, build_update_channel, relaunch.previous_revision orelse "", build_revision) catch |err|
                     debug_trace.logf("session", "event=upgrade_notice_unavailable err={s}", .{@errorName(err)});
@@ -2393,6 +2390,13 @@ const App = struct {
         );
     }
 
+    /// Whether `agent` runs monitors: only the main conversation does. The
+    /// main loop polls, saves, and stops only its monitors, so another
+    /// instance or a subagent never gets the tool.
+    pub fn runsMonitors(self: *const App, agent: *const agents.Agent) bool {
+        return !host_target.is_wasm and self.monitor_enabled and agent == &self.main_agent;
+    }
+
     fn snapshotModelToolProjectionForRules(
         self: *App,
         agent: *agents.Agent,
@@ -2413,8 +2417,7 @@ const App = struct {
             .permission_mode = permission_mode,
             .permission_rules = permission_rules,
             .subagent_available = subagent_available,
-            // Monitors run for the main conversation only.
-            .monitor_available = !host_target.is_wasm and self.monitor_enabled and agent.child_run == null,
+            .monitor_available = self.runsMonitors(agent),
             .subagent_profiles = subagent_profiles,
             .behind_toolbox = self.toolbox_behind.slice(),
         }, .{ .runner = self.sandbox_policy != null });

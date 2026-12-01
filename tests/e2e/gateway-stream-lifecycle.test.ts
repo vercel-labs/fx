@@ -49,6 +49,7 @@ import {
   TmuxSession,
   tmuxAvailable,
   turnSettled,
+  shellQuote,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
 import { ipv6LoopbackAvailable } from "./fixtures/shared-helpers";
@@ -1621,7 +1622,7 @@ describe("gateway stream lifecycle", () => {
     let session: TmuxSession | null = null;
     try {
       session = await TmuxSession.create({
-        cmd: FX_BIN, cwd: root.workspace, isolated: true, remainOnExit: true, width: 100, height: 30, stderrPath: stderr,
+        cmd: shellQuote(FX_BIN), cwd: root.workspace, isolated: true, remainOnExit: true, width: 100, height: 30, stderrPath: stderr,
         env: { ...fixtureEnv(root, gateway, trace), FX_PERMISSION_MODE: "auto", FX_DISABLE_KEYCHAIN: "1", FX_SOUND: "0", FX_AUTO_UPGRADE: "0" },
       });
       await session.waitForStableComposer(15_000);
@@ -5385,7 +5386,7 @@ describe("gateway stream lifecycle", () => {
         if (tmuxAvailable()) {
           const stderrPath = join(root.root, "tui-stderr.log");
           const tui = await TmuxSession.create({
-            cmd: `${FX_BIN} --resume last`,
+            cmd: `${shellQuote(FX_BIN)} --resume last`,
             cwd: root.workspace,
             env: fixtureEnv(root, gateway, join(root.root, "tui-trace.log")),
             stderrPath,
@@ -9797,7 +9798,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
 
         const compactionStderrPath = join(root.root, "compaction-stderr.log");
         tui = await TmuxSession.create({
-          cmd: `${FX_BIN} --resume ${sessionId}`,
+          cmd: `${shellQuote(FX_BIN)} --resume ${sessionId}`,
           cwd: root.workspace,
           env: fixtureEnv(root, gateway, tracePath),
           stderrPath: compactionStderrPath,
@@ -9924,7 +9925,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
 
         const resumedStderrPath = join(root.root, "resumed-stderr.log");
         tui = await TmuxSession.create({
-          cmd: `${FX_BIN} --resume ${sessionId}`,
+          cmd: `${shellQuote(FX_BIN)} --resume ${sessionId}`,
           cwd: root.workspace,
           env: fixtureEnv(root, gateway, tracePath),
           stderrPath: resumedStderrPath,
@@ -10104,7 +10105,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           await tui.waitForPane(() => paneExitMatches(tui!.paneStatus(), 0), 15000);
           expect(readFileSync(stderrPath, "utf8")).toBe("");
           await tui.kill();
-          tui = await TmuxSession.create({ cmd: `${FX_BIN} --resume ${sessionId}`, cwd: root.workspace, env, stderrPath, remainOnExit: true });
+          tui = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume ${sessionId}`, cwd: root.workspace, env, stderrPath, remainOnExit: true });
           await tui.waitForPane((text) => hasEmptyComposer(text) && text.includes("WAITER_REPORT_NOTED"), 15000);
           expect(restartReport).toMatch(/\\"outcome\\":\\"cancelled\\"/);
           await tui.sendText("Continue without repeating cancelled work.");
@@ -11724,7 +11725,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     let session: TmuxSession | null = null;
     try {
       session = await TmuxSession.create({
-        cmd: FX_BIN, cwd: root.workspace, isolated: true, remainOnExit: true, width: 120, height: 38, stderrPath: stderr,
+        cmd: shellQuote(FX_BIN), cwd: root.workspace, isolated: true, remainOnExit: true, width: 120, height: 38, stderrPath: stderr,
         env: { ...fixtureEnv(root, gateway, trace), FX_PERMISSION_MODE: "auto", FX_DISABLE_KEYCHAIN: "1", FX_SOUND: "0", FX_AUTO_UPGRADE: "0",
           FX_TRACE_SCOPES: "agent,tool,permission,subagent" },
       });
@@ -11823,7 +11824,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     let session: TmuxSession | null = null;
     try {
       session = await TmuxSession.create({
-        cmd: FX_BIN, cwd: root.workspace, isolated: true, remainOnExit: true, width: 120, height: 38, stderrPath: stderr,
+        cmd: shellQuote(FX_BIN), cwd: root.workspace, isolated: true, remainOnExit: true, width: 120, height: 38, stderrPath: stderr,
         env: { ...fixtureEnv(root, gateway, trace), FX_PERMISSION_MODE: "yolo", FX_DISABLE_KEYCHAIN: "1", FX_SOUND: "0", FX_AUTO_UPGRADE: "0",
           FX_TRACE_SCOPES: "agent,tool,permission,subagent" },
       });

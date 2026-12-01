@@ -919,7 +919,7 @@ describe("fx ask presentation", () => {
 
       const session = await TmuxSession.create({
         isolated: true,
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
         width: 82,

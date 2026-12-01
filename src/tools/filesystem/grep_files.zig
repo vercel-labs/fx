@@ -375,7 +375,9 @@ fn writeMatchWithContext(
 }
 
 fn readContextContent(arena: Allocator, absolute_path: []const u8) !?[]const u8 {
-    var file = std.Io.Dir.openFileAbsolute(io_mod.getIo(), absolute_path, .{}) catch return null;
+    // Follow a final symlink as the match read does, but refuse a FIFO or other
+    // non-regular file swapped in after the match without a blocking open.
+    var file = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), absolute_path, .follow) catch return null;
     defer file.close(io_mod.getIo());
     const content = io_mod.readFileToEnd(arena, &file, context_file_byte_cap + 1) catch return null;
     if (content.len > context_file_byte_cap) return null;
@@ -845,6 +847,69 @@ test "grep_files clips a long match line at a whole UTF-8 character" {
     try std.testing.expectEqual(.success, result.status);
     try std.testing.expectEqualStrings("[grep] 1 matches for needle\n - a.txt:1: needle éé...\n", result.body);
     try std.testing.expect(std.mem.find(u8, result.body, "\\x") == null);
+}
+
+/// Opens a FIFO for writing once a bound has passed, so a read that waits on
+/// it cannot hang the test. The writer opens without waiting, so it succeeds
+/// only when a reader is already blocked. `fired` reports that the read did
+/// not return within the bound.
+const FifoWriterGuard = struct {
+    const bound_ms = 2000;
+
+    done: std.Io.Event = .unset,
+    fired: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    thread: std.Thread = undefined,
+
+    fn start(self: *FifoWriterGuard, fifo: [*:0]const u8) !void {
+        self.thread = try std.Thread.spawn(.{}, run, .{ self, fifo });
+    }
+
+    fn finish(self: *FifoWriterGuard) void {
+        self.done.set(io_mod.getIo());
+        self.thread.join();
+    }
+
+    fn run(self: *FifoWriterGuard, fifo: [*:0]const u8) void {
+        self.done.waitTimeout(io_mod.getIo(), .{ .duration = .{
+            .clock = .awake,
+            .raw = .fromMilliseconds(bound_ms),
+        } }) catch |err| switch (err) {
+            error.Timeout => {
+                self.fired.store(true, .seq_cst);
+                const fd = std.c.open(fifo, .{ .ACCMODE = .WRONLY, .NONBLOCK = true }, @as(c_uint, 0));
+                if (fd >= 0) _ = std.c.close(fd);
+            },
+            else => {},
+        };
+    }
+};
+
+test "FXC-2428: context read of a match swapped for a FIFO returns no context without hanging" {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try writeTempFile(alloc, &tmp, "match.txt", "one\nneedle\nthree\n");
+    defer alloc.free(path);
+    try tmp.dir.deleteFile(io_mod.getIo(), "match.txt");
+    const path_z = try alloc.allocSentinel(u8, path.len, 0);
+    defer alloc.free(path_z);
+    @memcpy(path_z, path);
+    const fifo_c = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    try std.testing.expectEqual(@as(c_int, 0), fifo_c.mkfifo(path_z.ptr, 0o600));
+
+    var guard: FifoWriterGuard = .{};
+    try guard.start(path_z.ptr);
+    defer guard.finish();
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const content = try readContextContent(arena_state.allocator(), path);
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try std.testing.expect(content == null);
 }
 
 fn writeTempFile(alloc: Allocator, tmp: *std.testing.TmpDir, sub_path: []const u8, content: []const u8) ![]u8 {

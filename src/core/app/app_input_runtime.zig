@@ -1236,9 +1236,7 @@ pub fn Runtime(comptime App: type) type {
             // sees none of its keys and no paste marker either: it would eat
             // `.paste_start` and leave the pasted bytes to answer the prompt as
             // keys. A paste still reaches an open sign-in code entry below.
-            if (!modalPromptShows(app, agents.screenAgentOf(app)) and
-                app_auth_runtime.Runtime(App).routeAuthPickerEscapeAction(app, resolved))
-            {
+            if (authPickerTakesAction(app, resolved)) {
                 // A paste start the picker takes opens no paste capture: the
                 // picker reads the paste as its own keys.
                 if (resolved == .paste_start) app.input_runtime.auth_picker_paste = true;
@@ -2644,6 +2642,16 @@ pub fn Runtime(comptime App: type) type {
             return agent.wait_card_prompt.isActive() and !agentsMenuActive(app);
         }
 
+        /// Whether the sign-in or key picker takes `action`. A prompt over the
+        /// picker hides it, so the picker sees none of its keys and no paste
+        /// start either: it would eat the start and leave the pasted text to
+        /// answer the prompt. Both a bracketed paste and a terminal paste
+        /// event ask here. A paste still reaches an open sign-in code entry.
+        pub fn authPickerTakesAction(app: *App, action: input_action.Action) bool {
+            if (modalPromptShows(app, agents.screenAgentOf(app))) return false;
+            return app_auth_runtime.Runtime(App).routeAuthPickerEscapeAction(app, action);
+        }
+
         /// Ends the picker's paste once its picker has closed with no prompt
         /// over it, so later keys are the person's even if the end marker
         /// never came. Under a prompt the paste stays marked: the rest of a
@@ -2695,7 +2703,7 @@ pub fn Runtime(comptime App: type) type {
         /// `agent`'s screen. Each one hides the sign-in or key picker behind
         /// it (`surface_frame`), so it takes the keys before the picker does.
         /// The open agent list covers them all, as in `routeActiveModalInput`.
-        fn modalPromptShows(app: *App, agent: *AppAgent) bool {
+        pub fn modalPromptShows(app: *App, agent: *AppAgent) bool {
             if (agentsMenuActive(app)) return false;
             if (agent.question_prompt.isActive() or approvalOwnsCurrentSurface(app, agent)) return true;
             return waitCardHoldsKeys(app, agent);
@@ -12098,7 +12106,7 @@ test "FXC-2484: wait card over hidden /settings and /fork traces Super+R as held
         app.input_runtime.settings_menu.open();
         app.agent().wait_card_prompt.active = true;
 
-        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .open_all_sessions, null, null, null, false, 4096);
+        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .open_all_sessions, null, null, null, false, RoutingFakeApp.input_byte_limit);
         try std.testing.expect(app.input_runtime.settings_menu.active);
         try std.testing.expect(!app.agent().session_persistence.session_picker.active);
         try std.testing.expect(app.agent().wait_card_prompt.isActive());
@@ -12111,7 +12119,7 @@ test "FXC-2484: wait card over hidden /settings and /fork traces Super+R as held
         app.agent().session_persistence.fork_menu = .{ .points = points, .selected = 0 };
         app.agent().wait_card_prompt.active = true;
 
-        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .open_all_sessions, null, null, null, false, 4096);
+        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .open_all_sessions, null, null, null, false, RoutingFakeApp.input_byte_limit);
         try std.testing.expect(app.agent().session_persistence.fork_menu.active());
         try std.testing.expect(!app.agent().session_persistence.session_picker.active);
         try std.testing.expect(app.agent().wait_card_prompt.isActive());
@@ -12127,8 +12135,21 @@ test "FXC-2484: wait card over hidden /settings and /fork traces Super+R as held
 
 test "FXC-2484: wait card over hidden /workspace takes Down and Enter for its own choice" {
     const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(std.testing.io, "primary", .default_dir);
+    try tmp.dir.createDir(std.testing.io, "saved-a", .default_dir);
+    try tmp.dir.createDir(std.testing.io, "saved-b", .default_dir);
+    const primary = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "primary");
+    defer alloc.free(primary);
+    const saved_a = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "saved-a");
+    defer alloc.free(saved_a);
+    const saved_b = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "saved-b");
+    defer alloc.free(saved_b);
+
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
+    app.workspace_access = try app_workspace_runtime.Access.init(alloc, primary, &.{ saved_a, saved_b }, &.{}, false);
     app.input_runtime.workspace_menu.open();
     app.agent().wait_card_prompt.active = true;
 

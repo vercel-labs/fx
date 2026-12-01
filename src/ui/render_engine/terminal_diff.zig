@@ -97,6 +97,7 @@ pub const TerminalMovementSegment = struct {
     start: usize = 0,
     end: usize = 0,
     scroll_rows: u16 = 0,
+    skip: ?WireSkip = null,
 
     pub fn hasBytes(self: TerminalMovementSegment) bool {
         return self.end > self.start;
@@ -107,9 +108,71 @@ pub const TerminalMovementSegment = struct {
             .start = base + self.start,
             .end = base + self.end,
             .scroll_rows = self.scroll_rows,
+            .skip = if (self.skip) |gap| gap.absolute(base) else null,
         };
     }
 };
+
+/// Wire bytes `start..end`: the rows a reset replay scrolls off the screen
+/// (`frame_scroll_plan.DocumentSkip`), which a grid with no scrollback may
+/// replace with `resume_bytes`, counting `rows` as scrolled.
+pub const WireSkip = struct {
+    start: usize,
+    end: usize,
+    rows: u16,
+    resume_bytes: []const u8,
+
+    fn absolute(self: WireSkip, base: usize) WireSkip {
+        return .{
+            .start = base + self.start,
+            .end = base + self.end,
+            .rows = self.rows,
+            .resume_bytes = self.resume_bytes,
+        };
+    }
+};
+
+/// Feeds `bytes[start..end]` into `grid`, a grid with no scrollback. When
+/// `skip` lies inside the range and the grid reaches it at column 1 with the
+/// default presentation, the skipped rows are not fed: the grid gets the
+/// presentation after them, and `stats` counts them as scrolled. Test builds
+/// also feed every byte into a copy and fail when the two differ.
+fn feedWithSkip(
+    grid: *vt_emulator.Grid,
+    bytes: []const u8,
+    start: usize,
+    end: usize,
+    skip: ?WireSkip,
+    stats: *vt_emulator.FeedStats,
+) !void {
+    const gap = skip orelse return grid.feedWithStats(bytes[start..end], stats);
+    if (gap.start < start or gap.end > end) return grid.feedWithStats(bytes[start..end], stats);
+
+    var oracle: ?vt_emulator.Grid = if (builtin.is_test) try grid.clone(grid.alloc) else null;
+    defer if (oracle) |*copy| copy.deinit();
+    var oracle_stats = stats.*;
+    if (oracle) |*copy| {
+        const counted = vt_emulator.test_fed_bytes;
+        defer vt_emulator.test_fed_bytes = counted;
+        try copy.feedWithStats(bytes[start..end], &oracle_stats);
+    }
+
+    try grid.feedWithStats(bytes[start..gap.start], stats);
+    const at_skip_start = grid.appliesNextByteAtOnce() and grid.cursor_col == 1 and
+        !grid.pending_wrap and grid.current_style.eql(.{});
+    if (at_skip_start) {
+        try grid.feedWithStats(gap.resume_bytes, stats);
+        stats.scroll_rows +|= gap.rows;
+        if (gap.rows > 0) stats.scrolled = true;
+        try grid.feedWithStats(bytes[gap.end..end], stats);
+    } else {
+        try grid.feedWithStats(bytes[gap.start..end], stats);
+    }
+
+    if (oracle) |copy| {
+        if (!grid.sameVisibleState(copy) or !std.meta.eql(stats.*, oracle_stats)) return error.DocumentSkipMismatch;
+    }
+}
 
 pub const TerminalMovementSegments = struct {
     terminal_transition: TerminalMovementSegment = .{},
@@ -538,7 +601,8 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
             error.TestShadowFeedFailure,
         );
     }
-    fed_shadow.feed(wire_frame_bytes) catch |err| {
+    var shadow_stats: vt_emulator.FeedStats = .{};
+    feedWithSkip(&fed_shadow, wire_frame_bytes, 0, wire_frame_bytes.len, frame_movement_segments.document_append.skip, &shadow_stats) catch |err| {
         return shadowFeedFailedWithRepair(input, changed_cells, full_repaint, accepted_write.accepted_bytes, scroll_commit, accepted_write.scroll_attribution, accepted_write.document_append_committed, err);
     };
     if (consumeShadowTestFault(.normal_clone_invalid)) fed_shadow.defer_sync_updates = true;
@@ -906,12 +970,13 @@ fn attributeAcceptedTerminalScrollRows(
         );
         cursor = segment_start;
         const segment_end = @min(document_append.end, accepted_len);
-        try feedAttributionRange(
+        try feedAttributionRangeSkipping(
             &simulated,
             wire_frame,
             cursor,
             segment_end,
             .document_append,
+            document_append.skip,
             &attribution,
         );
         cursor = segment_end;
@@ -984,9 +1049,21 @@ fn feedAttributionRange(
     bucket: ScrollAttributionBucket,
     attribution: *FrameScrollAttribution,
 ) !void {
+    return feedAttributionRangeSkipping(simulated, wire_frame, start, end, bucket, null, attribution);
+}
+
+fn feedAttributionRangeSkipping(
+    simulated: *vt_emulator.Grid,
+    wire_frame: []const u8,
+    start: usize,
+    end: usize,
+    bucket: ScrollAttributionBucket,
+    skip: ?WireSkip,
+    attribution: *FrameScrollAttribution,
+) !void {
     if (end <= start) return;
     var stats: vt_emulator.FeedStats = .{};
-    try simulated.feedWithStats(wire_frame[start..end], &stats);
+    try feedWithSkip(simulated, wire_frame, start, end, skip, &stats);
     switch (bucket) {
         .control_prefix => attribution.control_prefix_scroll_rows +|= stats.scroll_rows,
         .document_append => attribution.document_append_scroll_rows +|= stats.scroll_rows,
@@ -1356,7 +1433,7 @@ fn appendFrameReset(
         sync_prefix_offset = bytes.written().len;
     }
     try bytes.writer.writeAll("\x1b[0m\x1b[2J\x1b[3J\x1b[H");
-    const segment = try feedMovementSegment(bytes, post_movement, start);
+    const segment = try feedMovementSegment(bytes, post_movement, start, null);
     if (segment.scroll_rows != 0) return error.InvalidFrameScrollPlan;
     return sync_prefix_offset;
 }
@@ -1368,7 +1445,7 @@ fn appendTerminalTransition(
 ) !TerminalMovementSegment {
     const transition_start = bytes.written().len;
     try bytes.writer.writeAll(transition.sequence());
-    const transition_segment = try feedMovementSegment(bytes, post_movement, transition_start);
+    const transition_segment = try feedMovementSegment(bytes, post_movement, transition_start, null);
     if (transition_segment.scroll_rows != 0) return error.InvalidFrameScrollPlan;
     return transition_segment;
 }
@@ -1450,12 +1527,42 @@ fn appendDocumentMovement(
     if (document_append.start_pending_wrap) {
         try post_movement.writePendingWrapRestore(document_append.start_row, &bytes.writer);
     }
+    const document_start = bytes.written().len;
     try bytes.writer.writeAll(document_append.bytes);
     if (!autowrap_was_enabled) try bytes.writer.writeAll("\x1b[?7l");
 
-    const append_segment = try feedMovementSegment(bytes, post_movement, append_start);
+    const append_segment = try feedMovementSegment(
+        bytes,
+        post_movement,
+        append_start,
+        documentWireSkip(document_append, document_start, start_col, target_cols, target_rows),
+    );
     return .{
         .segment = append_segment,
+    };
+}
+
+/// The wire bytes of a reset replay's `DocumentSkip`, when the document is
+/// fed where the skip holds: at column 1, at the skip's width, on a screen
+/// that the rows after it fill.
+fn documentWireSkip(
+    document_append: frame_scroll_plan.FrameDocumentAppend,
+    document_start: usize,
+    start_col: u16,
+    target_cols: u16,
+    target_rows: u16,
+) ?WireSkip {
+    const skip = document_append.skip orelse return null;
+    if (!document_append.reset_replay or document_append.start_pending_wrap or start_col != 1 or
+        skip.cols != target_cols or skip.rows_after < target_rows or skip.len > document_append.bytes.len)
+    {
+        return null;
+    }
+    return .{
+        .start = document_start,
+        .end = document_start + skip.len,
+        .rows = skip.rows,
+        .resume_bytes = skip.resume_bytes,
     };
 }
 
@@ -1472,7 +1579,7 @@ fn appendAlignmentScroll(
         try writeBandClears(&bytes.writer, clear_start_row, target_rows);
     }
     try writeTerminalScroll(&bytes.writer, alignment_scroll_rows, target_rows);
-    const alignment_segment = try feedMovementSegment(bytes, post_movement, alignment_start);
+    const alignment_segment = try feedMovementSegment(bytes, post_movement, alignment_start, null);
     if (!alignment_segment.hasBytes()) return alignment_segment;
 
     try validateAlignmentScrollRows(alignment_segment.scroll_rows, alignment_scroll_rows);
@@ -1483,6 +1590,7 @@ fn feedMovementSegment(
     bytes: *std.Io.Writer.Allocating,
     post_movement: *vt_emulator.Grid,
     start: usize,
+    skip: ?WireSkip,
 ) !TerminalMovementSegment {
     const end = bytes.written().len;
     if (end == start) return .{
@@ -1491,11 +1599,12 @@ fn feedMovementSegment(
         .scroll_rows = 0,
     };
     var stats: vt_emulator.FeedStats = .{};
-    try post_movement.feedWithStats(bytes.written()[start..end], &stats);
+    try feedWithSkip(post_movement, bytes.written(), start, end, skip, &stats);
     return .{
         .start = start,
         .end = end,
         .scroll_rows = stats.scroll_rows,
+        .skip = skip,
     };
 }
 

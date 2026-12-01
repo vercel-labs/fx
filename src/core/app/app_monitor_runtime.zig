@@ -23,7 +23,7 @@ pub fn Runtime(comptime App: type) type {
         /// Tells the agent which monitors a restart ended, once the session
         /// that held them is open again: Ctrl+G and a crash leave the record
         /// that a normal quit removes. fx starts none of them by itself.
-        pub fn noteLeftRunning(app: *App) void {
+        fn noteLeftRunning(app: *App) void {
             const home = io_mod.homeDir() orelse return;
             const id = Session.activeSessionId(&app.main_agent) orelse return;
             var loaded = saved.load(app.alloc, home, id) orelse return;
@@ -60,7 +60,7 @@ pub fn Runtime(comptime App: type) type {
             const agent = &app.main_agent;
             const registry = &agent.monitors;
             const now_ms = io_mod.milliTimestamp();
-            stopDeparted(app, registry);
+            followOpenSession(app, registry);
             saveChange(app, registry, now_ms);
             postRestartNote(app, agent, registry, now_ms);
             if (!registry.takePoll(now_ms)) return;
@@ -75,11 +75,19 @@ pub fn Runtime(comptime App: type) type {
             for (seen) |item| poll(app, agent, registry, item, now_ms);
         }
 
+        /// Follows the open session. The monitors of one that closed stop,
+        /// and one that opened, by launch, the picker, or `/resume`, gets the
+        /// note of the monitors a restart ended, if any.
+        fn followOpenSession(app: *App, registry: *monitor.Registry) void {
+            const followed = registry.followSession(Session.activeSessionId(&app.main_agent)) catch return;
+            if (followed.departed) |departed| stopDeparted(app, registry, departed);
+            if (followed.opened) noteLeftRunning(app);
+        }
+
         /// Stops the monitors of a session that is no longer open, in the
         /// background so the loop never waits on a command, and removes that
         /// session's record.
-        fn stopDeparted(app: *App, registry: *monitor.Registry) void {
-            const departed = (registry.followSession(Session.activeSessionId(&app.main_agent)) catch return) orelse return;
+        fn stopDeparted(app: *App, registry: *monitor.Registry, departed: monitor.Registry.Departed) void {
             debug_trace.logf("monitor", "event=session_changed count={d}", .{departed.ids.len});
             if (io_mod.homeDir()) |home| {
                 saved.clear(app.alloc, home, departed.session);
@@ -300,7 +308,7 @@ pub fn Runtime(comptime App: type) type {
             };
             debug_trace.logf("monitor", "event=event id={s} events={d} dropped={d} bytes={d} ended={}", .{ id, batch.events.len, batch.dropped, body.len, batch.ended });
             const ended = batch.ended;
-            monitor.freeBatch(app.alloc, batch);
+            registry.freeBatch(batch);
             if (ended) {
                 _ = registry.remove(id);
                 debug_trace.logf("monitor", "event=stop id={s} reason=command_ended", .{id});

@@ -17,8 +17,9 @@ source scripts/zig-imports.sh
 
 folder="src/core/continuation"
 
+outside_imports="$(zig_imports --untracked -- src ":(exclude)$folder")"
 reaching_in="$({
-  zig_imports --untracked -- src ":(exclude)$folder" | grep -E '@import\("[^"]*continuation/[a-z_]+\.zig"\)' || true
+  saved_imports "$outside_imports" | grep -E '@import\("[^"]*continuation/[a-z_]+\.zig"\)' || true
 } | grep -v 'continuation/continuation\.zig")' || true)"
 if [[ -n "$reaching_in" ]]; then
   printf 'Only %s/continuation.zig may be imported from outside the continuation module:\n%s\n' "$folder" "$reaching_in" >&2
@@ -27,13 +28,14 @@ fi
 
 allowed='^(std|[a-z_]+\.zig)$'
 reaching_out=""
+inside_imports="$(zig_imports --untracked -- "$folder")"
 while IFS= read -r line; do
   target="${line#*@import(\"}"
   target="${target%\")}"
   if [[ ! "$target" =~ $allowed ]]; then
     reaching_out+="$line"$'\n'
   fi
-done < <(zig_imports --untracked -- "$folder")
+done < <(saved_imports "$inside_imports")
 if [[ -n "$reaching_out" ]]; then
   printf 'The continuation module may import only std and its own files:\n%s' "$reaching_out" >&2
   exit 1
