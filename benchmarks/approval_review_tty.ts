@@ -31,6 +31,7 @@ const DIFF_LINES = (() => {
 })();
 const DEFAULT_CYCLES = 100;
 const TIMEOUT_MS = 120_000;
+const TAPE_READ_TIMEOUT_MS = 5_000;
 const WHEEL_UP = [
   "1b", "5b", "3c", "36", "34", "3b", "31", "3b", "31", "4d",
 ] as const;
@@ -242,6 +243,31 @@ function tapeLatencyToLastOutput(
   };
 }
 
+// fx writes each tape frame after handing its bytes to the terminal, so a read
+// can catch the final frame half-written. Re-read until the tape parses.
+async function readCompleteTape(path: string): Promise<TapeFrame[]> {
+  const started = performance.now();
+  while (true) {
+    try {
+      return readTapeFrames(path);
+    } catch (error) {
+      if (performance.now() - started >= TAPE_READ_TIMEOUT_MS) throw error;
+    }
+    await Bun.sleep(5);
+  }
+}
+
+async function waitForGatewayRequests(
+  gateway: { readonly requests: readonly unknown[] },
+  expected: number,
+  timeoutMs: number,
+): Promise<void> {
+  const started = performance.now();
+  while (gateway.requests.length < expected && performance.now() - started < timeoutMs) {
+    await Bun.sleep(25);
+  }
+}
+
 async function waitForTapeLatency(
   path: string,
   start: number,
@@ -263,9 +289,18 @@ async function waitForTapeLatency(
 function resourceSample(pid: number): ResourceSample {
   const rssRaw = execFileSync("ps", ["-o", "rss=", "-p", String(pid)], { encoding: "utf8" }).trim();
   const rss = Number.parseInt(rssRaw, 10);
-  const threadLines = execFileSync("ps", ["-M", String(pid)], { encoding: "utf8" })
-    .trimEnd()
-    .split("\n");
+  // `ps -M` lists threads only on macOS; Linux exposes the count in /proc.
+  const threads = process.platform === "linux"
+    ? Number.parseInt(
+      readFileSync(`/proc/${pid}/status`, "utf8").match(/^Threads:\s+(\d+)$/m)?.[1] ?? "",
+      10,
+    )
+    : Math.max(
+      1,
+      execFileSync("ps", ["-M", String(pid)], { encoding: "utf8" }).trimEnd().split("\n").length -
+        1,
+    );
+  assert(Number.isSafeInteger(threads) && threads >= 1, `invalid thread count ${threads}`);
   const lsof = execFileSync("lsof", ["-a", "-p", String(pid), "-d", "0-999", "-Ff"], {
     encoding: "utf8",
   });
@@ -276,7 +311,7 @@ function resourceSample(pid: number): ResourceSample {
   assert(Number.isSafeInteger(rss) && rss >= 0, `invalid RSS ${JSON.stringify(rssRaw)}`);
   return {
     rss_kib: rss,
-    threads: Math.max(1, threadLines.length - 1),
+    threads,
     fds: lsof.split("\n").filter((line) => /^f\d/.test(line)).length,
     children: childOutput.trim().length === 0 ? 0 : childOutput.trim().split("\n").length,
   };
@@ -482,7 +517,7 @@ try {
     appendJson(resourcesPath, { phase: "before_open", run: cycle, ...expectedBefore });
     const desiredKind = planned[cycle]!;
     const desiredContent = contentByKind[desiredKind];
-    const frameStart = readTapeFrames(tapePath).length;
+    const frameStart = (await readCompleteTape(tapePath)).length;
     const openStarted = performance.now();
     await session.sendText(`approval-cycle-${cycle}`);
     const approvalPane = await waitForPane(
@@ -528,7 +563,7 @@ try {
       write_calls: ready.write_calls,
     });
 
-    const navStart = readTapeFrames(tapePath).length;
+    const navStart = (await readCompleteTape(tapePath)).length;
     const navWallStarted = performance.now();
     const navBefore = await session.capturePane();
     const wheelBytes = Array.from({ length: cycle % 10 === 0 ? 8 : 1 }, () => WHEEL_UP).flat();
@@ -552,7 +587,7 @@ try {
     });
 
     const geometry = geometries[cycle % geometries.length]!;
-    const resizeStart = readTapeFrames(tapePath).length;
+    const resizeStart = (await readCompleteTape(tapePath)).length;
     const resizeWallStarted = performance.now();
     const resizeBefore = await session.capturePane();
     await session.resizeWindow(geometry.cols, geometry.rows);
@@ -581,7 +616,7 @@ try {
     });
 
     if (geometry.cols !== 120 || geometry.rows !== 40) {
-      const restoreStart = readTapeFrames(tapePath).length;
+      const restoreStart = (await readCompleteTape(tapePath)).length;
       const restoreWallStarted = performance.now();
       await session.resizeWindow(120, 40);
       const restore = await waitForTapeLatency(
@@ -603,7 +638,7 @@ try {
       });
     }
 
-    const tailStart = readTapeFrames(tapePath).length;
+    const tailStart = (await readCompleteTape(tapePath)).length;
     const tailWallStarted = performance.now();
     const tailBefore = await session.capturePane();
     const downBytes = Array.from({ length: cycle % 10 === 0 ? 8 : 1 }, () => WHEEL_DOWN).flat();
@@ -633,7 +668,7 @@ try {
     });
 
     const choice = cycle % 2 === 0 ? 1 : 3;
-    const decisionStart = readTapeFrames(tapePath).length;
+    const decisionStart = (await readCompleteTape(tapePath)).length;
     const decisionWallStarted = performance.now();
     await session.sendKeys(String(choice));
     await waitForPane(
@@ -651,7 +686,11 @@ try {
       "\u001b[?1049l",
       TIMEOUT_MS,
     );
-    const completion = tapeLatencyToLastOutput(readTapeFrames(tapePath), decisionStart, 2);
+    const completion = tapeLatencyToLastOutput(
+      await readCompleteTape(tapePath),
+      decisionStart,
+      2,
+    );
     appendJson(samplesPath, {
       kind: "sample",
       run: cycle,
@@ -701,12 +740,11 @@ try {
       TIMEOUT_MS,
       `${key} approval review`,
     );
-    const frameStart = readTapeFrames(tapePath).length;
+    const frameStart = (await readCompleteTape(tapePath)).length;
     const started = performance.now();
     await session.sendKeys(key);
     await waitForPane(session, hasEmptyComposer, TIMEOUT_MS, "composer");
-    const frames = readTapeFrames(tapePath);
-    const close = tapeLatency(frames, frameStart, 2, "\u001b[?1049l");
+    const close = await waitForTapeLatency(tapePath, frameStart, 2, "\u001b[?1049l", TIMEOUT_MS);
     assert(sha256(readFileSync(targetPath)) === expectedHash, `${key} changed the target file`);
     const quiescence = await waitForQuiescence(pid, before, 2_000);
     appendJson(samplesPath, {
@@ -733,7 +771,12 @@ try {
   assert(readFileSync(stderrPath, "utf8") === "", "fx wrote to stderr");
   // Escape cancels without a tool-result request. Ctrl-C reports the
   // interrupted tool result once before returning to the composer.
-  assert(gateway.requests.length === 1 + cycles * 2 + 3, `unexpected gateway request count ${gateway.requests.length}`);
+  const expectedGatewayRequests = 1 + cycles * 2 + 3;
+  await waitForGatewayRequests(gateway, expectedGatewayRequests, TIMEOUT_MS);
+  assert(
+    gateway.requests.length === expectedGatewayRequests,
+    `unexpected gateway request count ${gateway.requests.length}`,
+  );
 
   await session.sendText("/quit");
   const exitStatus = await waitForPaneDeath(session, TIMEOUT_MS);

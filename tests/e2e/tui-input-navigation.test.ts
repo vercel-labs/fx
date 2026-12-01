@@ -195,6 +195,16 @@ function rowHasBackgroundSgr(row: string): boolean {
   return /\x1b\[[0-9;:]*48[;:]/.test(row) || /\x1b\[(?:4[0-7]|10[0-7])m/.test(row);
 }
 
+// A sent message keeps its rail on the terminal background; the fill starts
+// right after the rail and runs to the right edge of the pane.
+function expectFilledAfterRail(row: string, width: number): void {
+  const rail = row.indexOf("┃");
+  expect(rail).toBeGreaterThanOrEqual(0);
+  expect(rowHasBackgroundSgr(row.slice(0, rail))).toBe(false);
+  expect(rowHasBackgroundSgr(row.slice(rail))).toBe(true);
+  expect([...stripAnsi(row)].length).toBe(width);
+}
+
 test("selected slash row ignores the welcome header help hint", () => {
   const header = `${SELECTED_COMPLETION_SGR}𝒇x\x1b[0m\x1b[38;5;245m v0.3.27 · Run /help for commands`;
   const composer = `${SELECTED_COMPLETION_SGR}┃ /\x1b[39m`;
@@ -1815,7 +1825,7 @@ tmuxTest(
 );
 
 tmuxTest(
-  "current composer and submitted prompt use connected rails",
+  "current composer and submitted prompt use connected rails, with a fill behind the submitted prompt only",
   async () => {
     testHome = mkdtempSync(join(tmpdir(), "fx-tui-current-rails-"));
     mkdirSync(join(testHome, ".fx"), { recursive: true });
@@ -1882,9 +1892,10 @@ tmuxTest(
       transcript,
       (visible) => visible.includes(lines.at(-1)!),
     );
-    expect(rowHasBackgroundSgr(first)).toBe(false);
-    expect(rowHasBackgroundSgr(last)).toBe(false);
-    expect(first).toContain(`\x1b[38;5;255m┃\x1b[39m \x1b[1m${lines[0]}`);
+    expectFilledAfterRail(first, 80);
+    expectFilledAfterRail(last, 80);
+    expect(first).toContain("\x1b[38;5;255m┃");
+    expect(stripAnsi(first).startsWith(`┃ ${lines[0]}`)).toBe(true);
     expect(stripAnsi(last).trimStart().startsWith("┃ ")).toBe(true);
 
     await active.sendText("/quit");
