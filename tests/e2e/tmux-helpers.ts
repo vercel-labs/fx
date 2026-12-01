@@ -1577,7 +1577,15 @@ export class TmuxSession {
     let lastObserved: { row: number; col: number } | null = null;
     let stableMatches = 0;
     while (Date.now() - start < timeoutMs) {
-      const position = this.cursorPosition();
+      let position: { row: number; col: number };
+      try {
+        position = this.cursorPosition();
+      } catch (err) {
+        // tmux cannot read the cursor of a session that has ended; say why.
+        const note = this.endedNote();
+        if (!note) throw err;
+        throw new Error(`Cannot read the cursor in ${this.name}; last=${JSON.stringify(lastObserved)}${note}`);
+      }
       lastObserved = position;
       const key = `${position.row}:${position.col}`;
       if (predicate(position)) {
@@ -1591,7 +1599,7 @@ export class TmuxSession {
       await sleep(25);
     }
     throw new Error(
-      `Timed out waiting for cursor predicate in ${this.name}; last=${JSON.stringify(lastObserved)}`,
+      `Timed out waiting for cursor predicate in ${this.name}; last=${JSON.stringify(lastObserved)}${this.endedNote()}`,
     );
   }
 
