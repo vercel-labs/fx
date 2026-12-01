@@ -13064,7 +13064,7 @@ test "Ctrl+C or Ctrl+D that closes a query menu or help traces the close once, w
     defer alloc.free(root);
     for (std.enums.values(Menu)) |menu| {
         for (keys) |key| {
-            const trace_path = try std.fmt.allocPrint(alloc, "{s}/{s}-{s}.log", .{ root, @tagName(menu), key.reason });
+            const trace_path = try alloc.print("{s}/{s}-{s}.log", .{ root, @tagName(menu), key.reason });
             defer alloc.free(trace_path);
             debug_trace.resetForTest();
             defer debug_trace.resetForTest();
@@ -13109,7 +13109,7 @@ test "Ctrl+C or Ctrl+D that closes a query menu or help traces the close once, w
             defer trace_file.close(io_mod.getIo());
             const trace = try io_mod.readFileToEnd(alloc, &trace_file, 16384);
             defer alloc.free(trace);
-            const line = try std.fmt.allocPrint(alloc, "menu closed and its query cleared reason={s} menu={s} query_bytes={d}", .{
+            const line = try alloc.print("menu closed and its query cleared reason={s} menu={s} query_bytes={d}", .{
                 key.reason,
                 switch (menu) {
                     .help => "help",
