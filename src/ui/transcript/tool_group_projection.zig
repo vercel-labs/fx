@@ -2581,16 +2581,17 @@ fn webSearchSubject(scratch: std.mem.Allocator, record: *const ToolDetailRecord)
     };
 }
 
-/// A web search as its rows name it: its subject, and whether it still runs.
+/// A web search as its rows name it: its subject, which names words, a
+/// site, or both, and whether it still runs.
 const WebSearchCall = struct {
-    words: []const u8,
+    words: ?[]const u8,
     site: ?[]const u8,
     running: bool,
 };
 
 /// The web search a call made, in `scratch`. Null for a call that is not a
-/// web search, or one that failed, was denied, or names no words, whose row
-/// keeps core's words.
+/// web search, or one that failed, was denied, or names neither words nor a
+/// site, whose row keeps core's words.
 fn webSearchCall(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !?WebSearchCall {
     if (!tooling_presentation.isWebSearchName(record.tool_name)) return null;
     if (storyCallFailed(record)) return null;
@@ -2599,7 +2600,8 @@ fn webSearchCall(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !?
         else => return null,
     } else true;
     const subject = try webSearchSubject(scratch, record) orelse return null;
-    return .{ .words = subject.words orelse return null, .site = subject.site, .running = running };
+    if (subject.words == null and subject.site == null) return null;
+    return .{ .words = subject.words, .site = subject.site, .running = running };
 }
 
 /// How a web search's row names it.
@@ -2628,14 +2630,19 @@ fn webSearchRowText(scratch: std.mem.Allocator, call: WebSearchCall, form: WebSe
     const verb = if (call.running) "Searching " else "Searched ";
     switch (form) {
         .lone => {
-            const head = try std.mem.concat(scratch, u8, &.{ verb, call.site orelse whole_web_label, " for " });
-            return .{ .phrase = try std.mem.concat(scratch, u8, &.{ head, call.words }), .sites = "", .words_start = head.len };
+            const site = call.site orelse whole_web_label;
+            // A search that names only its site, such as `site:github.com`,
+            // reads by the site.
+            const words = call.words orelse return .{ .phrase = try std.mem.concat(scratch, u8, &.{ verb, site }), .sites = "", .words_start = verb.len };
+            const head = try std.mem.concat(scratch, u8, &.{ verb, site, " for " });
+            return .{ .phrase = try std.mem.concat(scratch, u8, &.{ head, words }), .sites = "", .words_start = head.len };
         },
         .child => |child| {
             const head = if (child.verb) verb else "";
+            const words = call.words orelse return .{ .phrase = try std.mem.concat(scratch, u8, &.{ head, call.site orelse whole_web_label }), .sites = "", .words_start = head.len };
             const named_site = if (child.sites_in_header) null else call.site;
             return .{
-                .phrase = try std.mem.concat(scratch, u8, &.{ head, call.words }),
+                .phrase = try std.mem.concat(scratch, u8, &.{ head, words }),
                 .sites = if (named_site) |site| try std.mem.concat(scratch, u8, &.{ " · ", site }) else "",
                 .words_start = head.len,
             };
@@ -4315,6 +4322,8 @@ test "a web search with no site filter names a site its query names, and its row
         // A query that is only its site's word keeps it, so the row says
         // what was looked for.
         .{ .query = "github", .row = "● Searched GitHub for github" },
+        // A query that is only search syntax names its site, and no syntax.
+        .{ .query = "site:github.com", .row = "● Searched GitHub" },
     };
     inline for (cases) |case| try expectSearchRowsForTest(alloc, &.{webSearchCallForTest(1, "exa_search", case.query, "", "", .completed)}, 120, case.row);
     // A cut row never ends on a small word, on punctuation, or inside an
@@ -4351,10 +4360,9 @@ test "web searches kept to different sites name the web, and each row names its 
     );
 }
 
-test "a web search whose row keeps core's words still counts its sites in the header" {
+test "a web search with no words reads by the site it kept to, and counts its site in the header" {
     const alloc = std.testing.allocator;
-    // An empty query names nothing, so its row keeps core's words, but the
-    // search still kept to its own site.
+    // An empty query has no words, so its row names the site it kept to.
     const calls = [_]SearchCallForTest{
         webSearchCallForTest(1, "exa_search", "zig 0.17 release notes", ",\"include_domains\":[\"github.com\"]", "", .completed),
         webSearchCallForTest(2, "exa_search", "", ",\"include_domains\":[\"gitlab.com\"]", "", .completed),
@@ -4362,7 +4370,7 @@ test "a web search whose row keeps core's words still counts its sites in the he
     try expectSearchRowsForTest(alloc, &calls, 120,
         \\● Searched the web · 2 queries
         \\├ zig 0.17 release notes · GitHub
-        \\└ Searched
+        \\└ GitLab
     );
 }
 
