@@ -2,7 +2,9 @@ const std = @import("std");
 const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const ctrl_o_byte: u8 = 15;
+const ctrl_p_byte: u8 = 16;
 const ctrl_r_byte: u8 = 18;
+const ctrl_t_byte: u8 = 20;
 const ctrl_v_byte: u8 = 22;
 const ctrl_d_byte: u8 = 4;
 const file_picker_path = @import("../input/file_picker_path.zig");
@@ -11331,7 +11333,7 @@ test "app_input_runtime shift+tab leaves the permission mode alone while the eff
     try std.testing.expect(app.input_runtime.effort_menu.active);
 }
 
-test "app_input_runtime blocks shift+tab, ctrl+r, and stray edits while fork menu or its question is open" {
+test "app_input_runtime blocks shift+tab, Super+R, and stray edits while fork menu or its question is open" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
@@ -11463,7 +11465,7 @@ test "FXC-2133: fork question ignores Ctrl+D, Tab, Ctrl+K, Ctrl+J, and Shift/Alt
     }
 }
 
-test "FXC-2133: wait card blocks Shift+Tab, Ctrl+R, Ctrl+P, Ctrl+T, and Shift/Alt+Enter" {
+test "FXC-2133: wait card blocks Shift+Tab, Super+R, Ctrl+P, Ctrl+T, and Shift/Alt+Enter" {
     const alloc = std.testing.allocator;
     {
         var app = try RoutingFakeApp.init(alloc);
@@ -11964,8 +11966,8 @@ test "FXC-2429: wait card over hidden /statusline drops Shift+Tab, Ctrl+P, Ctrl+
     const effort_before = app.agent().effort;
 
     try feedRoutingBytes(&app, "\x1b[Z");
-    try feedRoutingBytes(&app, &.{16});
-    try feedRoutingBytes(&app, &.{20});
+    try feedRoutingBytes(&app, &.{ctrl_p_byte});
+    try feedRoutingBytes(&app, &.{ctrl_t_byte});
     try feedRoutingBytes(&app, "\x1b[114;9u");
     try feedRoutingBytes(&app, "\x1b[13;2u");
 
@@ -12013,6 +12015,64 @@ test "FXC-2429: with no wait card, Ctrl+O over a visible /statusline stays with 
     try feedRoutingBytes(&app, &.{ctrl_o_byte});
     try std.testing.expect(!app.terminal.fullTranscriptScreenActive());
     try std.testing.expect(app.input_runtime.statusline_menu.active);
+}
+
+test "FXC-2484: wait card over hidden /settings and /fork traces Super+R as held by the card" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const trace_path = try startInputTraceForTest(alloc, tmp, "fxc-2484-super-r.log");
+    defer alloc.free(trace_path);
+    defer debug_trace.resetForTest();
+
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.input_runtime.settings_menu.open();
+        app.agent().wait_card_prompt.active = true;
+
+        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .open_all_sessions, null, null, null, false, 4096);
+        try std.testing.expect(app.input_runtime.settings_menu.active);
+        try std.testing.expect(!app.agent().session_persistence.session_picker.active);
+        try std.testing.expect(app.agent().wait_card_prompt.isActive());
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const points = try alloc.alloc(session_adapter.Session.ForkPoint, 1);
+        points[0] = .{ .turn = 1, .prompt = try alloc.dupe(u8, "first") };
+        app.agent().session_persistence.fork_menu = .{ .points = points, .selected = 0 };
+        app.agent().wait_card_prompt.active = true;
+
+        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .open_all_sessions, null, null, null, false, 4096);
+        try std.testing.expect(app.agent().session_persistence.fork_menu.active());
+        try std.testing.expect(!app.agent().session_persistence.session_picker.active);
+        try std.testing.expect(app.agent().wait_card_prompt.isActive());
+    }
+
+    debug_trace.shutdown();
+    const trace = try readTraceFileForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "open_all_sessions ignored reason=wait_card_holds_keys"));
+    try std.testing.expect(std.mem.find(u8, trace, "open_all_sessions ignored reason=settings_menu_active") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "open_all_sessions ignored reason=fork_menu_active") == null);
+}
+
+test "FXC-2484: wait card over hidden /workspace takes Down and Enter for its own choice" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.input_runtime.workspace_menu.open();
+    app.agent().wait_card_prompt.active = true;
+
+    try feedRoutingBytes(&app, "\x1b[B");
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.workspace_menu.selected_index);
+    try std.testing.expectEqual(wait_card.Choice.sign_in, app.agent().wait_card_prompt.highlighted().?);
+    try feedRoutingBytes(&app, "\r");
+    try std.testing.expectEqual(@as(usize, 1), app.wait_card_answers);
+    try std.testing.expectEqual(wait_card.Choice.sign_in, app.last_wait_card_choice.?);
+    try std.testing.expect(app.input_runtime.workspace_menu.active);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 }
 
 test "app_input_runtime typing over the open effort menu filters it, and Enter with no match sends nothing" {
