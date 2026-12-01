@@ -1669,11 +1669,14 @@ fn lineStartSecretSpan(text: []const u8, at: usize) ?SecretSpan {
 /// and an unquoted value stops at the line's end, not after the next line's
 /// `Bearer` or key. Inside the run a secret can start only after a byte that
 /// cannot be part of a key's name, such as the `.` of `CFG.API_KEY=` or the
-/// `:` of `Authorization:Bearer`.
+/// `:` of `Authorization:Bearer`, and only in the run's first
+/// `max_cut_short_secret_len` bytes, which hold any real name's prefix, so a
+/// long run costs no more than a short one.
 fn ownSecretSpan(text: []const u8, at: usize) ?SecretSpan {
     const line = text[at..lineEnd(text, at)];
+    const last_start = @min(line.len, max_cut_short_secret_len);
     var start: usize = 0;
-    while (start < line.len and inSecretRun(line[start])) : (start += 1) {
+    while (start < last_start and inSecretRun(line[start])) : (start += 1) {
         if (start > 0 and isAssignmentKeyChar(line[start - 1])) continue;
         if (findSecretSpan(line, start)) |span| return span;
     }
