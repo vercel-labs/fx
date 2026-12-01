@@ -39,7 +39,7 @@ import {
   startFakeGateway,
   tokenPassCatalog,
 } from "./tmux-helpers";
-import { onlySessionId, savedSession, savedText, sessionDir } from "./saved-sessions";
+import { onlySessionId, rewriteLogLines, savedSession, savedText, sessionDir } from "./saved-sessions";
 import { PtySession } from "./pty-session";
 import { startFakeIssuer } from "./fx-login-fakes";
 import { startRemoteSetupFixture } from "./remote-setup-fixture";
@@ -3281,6 +3281,92 @@ describe("cli: resumed token calibration", () => {
         // does not calibrate the request after it.
         expect(firstPriorInputTokens(resumed.trace), resumed.trace).toBe("null");
       });
+    },
+    60_000,
+  );
+
+  // An fx from before the compaction count saved its estimates without one.
+  // Each count is blanked in place, since the log's lines keep their length.
+  function saveAsOlderFx(home: string, id: string) {
+    const counted = /("request_estimate":\{[^}]*?),"compaction_count":(\d+)/g;
+    expect(readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8")).toMatch(counted);
+    rewriteLogLines(home, id, (head) => head.replace(counted, (_match, estimate: string, count: string) => estimate + " ".repeat(`,"compaction_count":${count}`.length)));
+    expect(readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8")).not.toMatch(counted);
+  }
+
+  test(
+    "fx ask --resume calibrates from a call an older fx saved in a turn after the compaction",
+    async () => {
+      const home = createIsolatedTestHome();
+      let phase: "long" | "turn" | "next" | "resume" = "long";
+      let turnRequests = 0;
+      const gateway = startDynamicFakeGateway((_body) => {
+        if (phase === "long") return answer(longReply);
+        if (phase === "next") return answer("NEXT_TURN_REPLY", 888);
+        if (phase === "resume") return answer("RESUMED_REPLY", 500);
+        turnRequests += 1;
+        return turnRequests === 1 ? readNote(170_000) : answer("AFTER_COMPACTION_REPLY", 777);
+      }, calibrationModels);
+      const ask = tracedAsk(home, gateway);
+      try {
+        const first = await ask(80, [], "CALIBRATION_LONG Write the long reply.");
+        expect(first.code, first.stderr).toBe(0);
+        const sessionId = (JSON.parse(first.stdout) as { session_id: string }).session_id;
+        phase = "turn";
+        const turn = await ask(80, ["--resume", sessionId], "CALIBRATION_TOOL Read note.txt, then reply.");
+        expect(turn.code, turn.stderr).toBe(0);
+        expect(turn.trace).toMatch(/event=committed .*removed_turns=1\b/);
+        phase = "next";
+        const next = await ask(80, ["--resume", sessionId], "CALIBRATION_NEXT Reply briefly.");
+        expect(next.code, next.stderr).toBe(0);
+        saveAsOlderFx(home, sessionId);
+        phase = "resume";
+        const resumed = await ask(80, ["--resume", sessionId], "CALIBRATION_RESUMED Go on.");
+        expect(resumed.code, resumed.stderr).toBe(0);
+        // The newest turn came after the compaction, which did not keep it.
+        expect(firstPriorInputTokens(resumed.trace), resumed.trace).toBe("888");
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    60_000,
+  );
+
+  test(
+    "fx ask --resume takes no calibration from a turn an older fx saved that the compaction kept",
+    async () => {
+      const home = createIsolatedTestHome();
+      let phase: "long" | "kept" | "refuse" | "after" = "long";
+      const gateway = startDynamicFakeGateway((_body) => {
+        if (phase === "long") return answer(longReply);
+        if (phase === "kept") return answer("KEPT_TURN_REPLY", 60_000);
+        if (phase === "refuse") return refused();
+        return answer("AFTER_REPLY", 500);
+      }, calibrationModels);
+      const ask = tracedAsk(home, gateway);
+      try {
+        const first = await ask(80, [], "CALIBRATION_LONG Write the long reply.");
+        expect(first.code, first.stderr).toBe(0);
+        const sessionId = (JSON.parse(first.stdout) as { session_id: string }).session_id;
+        phase = "kept";
+        const kept = await ask(80, ["--resume", sessionId], "CALIBRATION_KEPT Reply briefly.");
+        expect(kept.code, kept.stderr).toBe(0);
+        phase = "refuse";
+        const failed = await ask(25, ["--resume", sessionId], "CALIBRATION_REFUSED Go on.");
+        expect(failed.code, failed.stderr).not.toBe(0);
+        expect(failed.trace).toMatch(/event=committed .*removed_turns=1\b/);
+        saveAsOlderFx(home, sessionId);
+        phase = "after";
+        const resumed = await ask(80, ["--resume", sessionId], "CALIBRATION_AFTER Go on.");
+        expect(resumed.code, resumed.stderr).toBe(0);
+        expect(gateway.requests.at(-1)!.body).toContain("KEPT_TURN_REPLY");
+        // The kept turn was measured before the compaction.
+        expect(firstPriorInputTokens(resumed.trace), resumed.trace).toBe("null");
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
     },
     60_000,
   );
