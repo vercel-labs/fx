@@ -7,7 +7,7 @@ import { compactionRecordPath, logLines, logLinesWithCopies, rebuildLog, rewrite
 
 process.env.FX_E2E_DISABLE_DOTENV = "1";
 const { FAMILIES, isCompactionRequest, isFxSummaryRequest, lastUserText, leadingSystem, startProviderGateway, withoutCacheMarkers, blockKeyOf } = await import("./provider-compaction-gateway");
-const { TmuxSession, tmuxAvailable } = await import("./tmux-helpers");
+const { TmuxSession, shellQuote, tmuxAvailable } = await import("./tmux-helpers");
 type Gateway = ReturnType<typeof startProviderGateway>;
 const binary = resolve(import.meta.dir, "../../zig-out/bin/fx");
 
@@ -147,10 +147,6 @@ function keptAfterSummary<T>(items: T[], isUser: (item: T) => boolean, kindOf: (
 /** `keptAfterSummary` for the conversation of a Gateway agent request. */
 function gatewayKeptAfterSummary(body: Body): (string | undefined)[] {
   return keptAfterSummary(conversationOf(body), (message) => message.role === "user", (message) => message.role);
-}
-
-function shellQuote(value: string): string {
-  return `'${value.replaceAll("'", `'\\''`)}'`;
 }
 
 /** The `<fx-turn-context>` system message a request sends. */
