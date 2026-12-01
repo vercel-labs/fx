@@ -166,12 +166,21 @@ async function waitFor(label: string, predicate: () => boolean, timeoutMs = 20_0
   throw new Error(`timed out waiting for ${label}`);
 }
 
+/**
+ * Whether a `ps` line is the owner of `fxHome`. The owner runs as
+ * `fx --fx-internal-mcp-owner <fx_home>` and takes no later argument, so its line
+ * ends with the flag and the whole path, which can hold spaces.
+ */
+function isOwnerLineFor(line: string, fxHome: string): boolean {
+  return line.trimEnd().endsWith(` ${OWNER_MARK} ${fxHome}`);
+}
+
 /** Every owner process for `fxHome`, by its arguments. */
 function ownerPids(fxHome: string): number[] {
   const listed = Bun.spawnSync(["ps", "-ww", "-eo", "pid,stat,args"]).stdout.toString();
   const found: number[] = [];
   for (const line of listed.split("\n")) {
-    if (!line.includes(OWNER_MARK) || !line.includes(fxHome)) continue;
+    if (!isOwnerLineFor(line, fxHome)) continue;
     const [pidText, stat] = line.trim().split(/\s+/);
     const pid = Number(pidText);
     if (!Number.isInteger(pid) || pid <= 0) continue;
@@ -211,6 +220,18 @@ async function expectExited(pids: Iterable<number>, timeoutMs = 5_000) {
   }
   throw new Error(`processes did not exit: ${unique.filter(isRunning).join(", ")}`);
 }
+
+test("an owner line counts only for its own exact fx home", () => {
+  const home = "/tmp/fx-mcp-shared-abc/.fx";
+  expect(isOwnerLineFor(`  101 S    /x/fx ${OWNER_MARK} ${home}`, home)).toBe(true);
+  expect(isOwnerLineFor(`  101 S    /x/fx ${OWNER_MARK} ${home}  `, home)).toBe(true);
+  // A sibling home that starts with the same path is another owner.
+  expect(isOwnerLineFor(`  102 S    /x/fx ${OWNER_MARK} ${home}2`, home)).toBe(false);
+  expect(isOwnerLineFor(`  103 S    /x/fx ${OWNER_MARK} ${home} 2`, home)).toBe(false);
+  // Both strings in another order, or the home with no owner flag, is not an owner.
+  expect(isOwnerLineFor(`  104 S    /x/fx --cwd ${home} ${OWNER_MARK} /other/.fx`, home)).toBe(false);
+  expect(isOwnerLineFor(`  105 S    /x/fx ask --fx-home ${home}`, home)).toBe(false);
+});
 
 describe("shared MCP servers", () => {
   test("two fx processes share one stdio server", async () => {

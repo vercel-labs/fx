@@ -34,6 +34,8 @@ pub const Runtime = struct {
     thinking: bool = true,
     terminal_prepared: bool = false,
     finished: bool = false,
+    /// True once `deinit` has run. The value stays in its owner's frame, so the owner's teardown can still read it.
+    freed: bool = false,
     /// True once an outside prompt has restarted this presentation. Tool events
     /// for calls that started before the prompt have no row here; see `pushToolLifecycle`.
     restarted_below_prompt: bool = false,
@@ -157,6 +159,7 @@ pub const Runtime = struct {
         }
         self.shell.deinit(self.alloc);
         self.finished = true;
+        self.freed = true;
     }
 
     pub fn semanticSink(self: *Runtime) @import("../core/agent/agent_runtime.zig").SemanticPresentationSink {

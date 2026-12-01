@@ -183,10 +183,10 @@ test "worker status shows the recovery module's text behind the sign its kind ca
     // from the module replaces the row; nothing counts locally.
     state.set_route_recovery(.{
         .kind = .retrying,
-        .text = testText("Connection lost · retrying · attempt 2 · 14s"),
+        .text = testText("Connection lost · retrying (try 2) · 14s"),
         .attempt = 2,
     });
-    try expectLabel(&state, "• Connection lost · retrying · attempt 2 · 14s", null, .live);
+    try expectLabel(&state, "• Connection lost · retrying (try 2) · 14s", null, .live);
 
     state.set_route_recovery(.{
         .kind = .need_user,

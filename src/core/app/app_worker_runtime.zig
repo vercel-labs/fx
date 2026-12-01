@@ -136,7 +136,7 @@ fn recordRouteRecoveryNotice(app: anytype, status: types.RouteRecoveryStatus) !v
 }
 
 /// One settled model call as the full-only notice Ctrl+O shows where it
-/// happened; a failed call shows as an error.
+/// happened (`full_transcript_metadata.modelCallTone`).
 pub fn writeModelCallNotice(
     ctx: *anyopaque,
     write: *const fn (*anyopaque, types.SemanticNotice) anyerror!void,
@@ -147,7 +147,7 @@ pub fn writeModelCallNotice(
     try full_transcript_metadata.writeModelCallText(&body.writer, record);
     try write(ctx, .{
         .topic = full_transcript_metadata.model_call_topic,
-        .tone = if (record.outcome == .failed) .@"error" else .neutral,
+        .tone = full_transcript_metadata.modelCallTone(record),
         .body = body.written(),
         .visibility = .full_only,
     });
@@ -3586,7 +3586,7 @@ test "core.app_worker_runtime a recovery leaves no status and no recovered summa
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = testWaitingStatus(2) });
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = .{
         .kind = .recovered,
-        .text = testRecoveryText("Connection lost · retrying · attempt 2 · 5s"),
+        .text = testRecoveryText("Connection lost · retrying (try 2) · 5s"),
         .attempt = 2,
     } });
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{ .turn = .{ .compacted_summary = .{
@@ -3685,6 +3685,26 @@ test "core.app_worker_runtime writes a model call as a full-only notice without 
     );
 }
 
+test "a failed call fx sends again shows as a warning in Ctrl+O, and only a final failure as an error" {
+    const Capture = struct {
+        var tones: [2]types.NoticeTone = undefined;
+        var count: usize = 0;
+        fn write(_: *anyopaque, notice: types.SemanticNotice) !void {
+            tones[count] = notice.tone;
+            count += 1;
+        }
+    };
+    Capture.count = 0;
+    var ctx: u8 = 0;
+    const failed: types.ModelCallRecord = .{ .at_ms = 1, .outcome = .failed, .provider = "gateway", .model = "m", .failure = "ReadFailed" };
+    var retried = failed;
+    retried.next_try = 2;
+    try writeModelCallNotice(&ctx, Capture.write, retried);
+    try writeModelCallNotice(&ctx, Capture.write, failed);
+    try std.testing.expectEqual(types.NoticeTone.warning, Capture.tones[0]);
+    try std.testing.expectEqual(types.NoticeTone.@"error", Capture.tones[1]);
+}
+
 const test_held_call: types.ModelCallRecord = .{
     .at_ms = 1_000,
     .elapsed_ms = 900,
@@ -3753,7 +3773,7 @@ test "core.app_worker_runtime keeps recovery module statuses out of the transcri
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = testWaitingStatus(1) });
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = .{
         .kind = .recovered,
-        .text = testRecoveryText("Connection lost · retrying · attempt 2 · 5s"),
+        .text = testRecoveryText("Connection lost · retrying (try 2) · 5s"),
         .attempt = 2,
     } });
     try tickNoop(&app);

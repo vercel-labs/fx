@@ -180,11 +180,16 @@ pub fn requireTerminals(in_fd: std.posix.fd_t, out_fd: std.posix.fd_t) error{ No
 
 /// Whether `fd` is a terminal that hung up, checked at once and without a wait
 /// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`). Linux reports such a pty
-/// as not a terminal, so Linux probes only a descriptor that is not one. Other
-/// systems still call it a terminal, so they poll only one that is.
+/// as not a terminal, so Linux polls only a character device that is not one and
+/// is not /dev/null. A closed descriptor is never a hang-up. Other systems still
+/// call such a pty a terminal, so they poll only one that is.
 pub fn terminalHungUp(fd: std.posix.fd_t) bool {
     const is_terminal = fdIsTerminal(fd);
-    if (comptime builtin.target.os.tag == .linux) return !is_terminal and terminalInputGone(fd);
+    if (comptime builtin.target.os.tag == .linux) {
+        if (is_terminal) return false;
+        const mode = fdMode(fd) orelse return false;
+        return isCharacterDeviceMode(mode) and !isNullDevice(fd) and (pollGoneFlags(fd) catch false);
+    }
     if (comptime builtin.target.os.tag == .wasi) return false;
     return is_terminal and (pollGoneFlags(fd) catch false);
 }

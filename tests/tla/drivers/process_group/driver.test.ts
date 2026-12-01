@@ -89,8 +89,8 @@ function installHelper(home: string, answers: boolean): { path: string; helperFi
   writeFileSync(path, [
     "#!/bin/sh",
     "sleep 61 >/dev/null 2>&1 &",
-    `echo $! > "${childFile}.part" && mv "${childFile}.part" "${childFile}"`,
-    `echo $$ > "${helperFile}.part" && mv "${helperFile}.part" "${helperFile}"`,
+    `echo $! > "${childFile}.$$.part" && mv "${childFile}.$$.part" "${childFile}"`,
+    `echo $$ > "${helperFile}.$$.part" && mv "${helperFile}.$$.part" "${helperFile}"`,
     answers ? "sleep 3\nprintf '{\"token\":\"tok-driver\"}\\n'" : "exec sleep 60",
     "",
   ].join("\n"));

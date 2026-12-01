@@ -1151,8 +1151,8 @@ write_atomic() {
   name="$1"
   value="$2"
   target="$artifact_dir/$name"
-  printf '%s\\n' "$value" > "$target.tmp"
-  /bin/mv "$target.tmp" "$target"
+  printf '%s\\n' "$value" > "$target.$$.tmp"
+  /bin/mv "$target.$$.tmp" "$target"
 }
 
 write_atomic "wrapper.pid" "$$"
@@ -2261,6 +2261,78 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(releaseCatalog).not.toBeNull();
       await session.waitForReplyAndTurnEnd("SLOW_CATALOG_PROMPT_OK", 10_000);
       expect(catalogGateway.modelRequests).toHaveLength(1);
+
+      await session.waitForStableComposer(TIMEOUT);
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    } finally {
+      releaseCatalog?.();
+    }
+  }, TIMEOUT * 2);
+
+  test("a slow first model catalog load leaves a set effort without a false notice", async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-catalog-slow-effort-")));
+    const home = join(root, "home");
+    const workspacePath = join(root, "workspace");
+    const stderrPath = join(root, "stderr.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspacePath, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ effort: "high" }));
+    const workspace = realpathSync(workspacePath);
+
+    // On a slow link the startup catalog load can take far longer than the
+    // turn should wait. This one answers only when the test lets it.
+    let releaseCatalog: (() => void) | null = null;
+    const catalogGateway = startFakeGateway([fakeGatewayFinalText("SLOW_CATALOG_PROMPT_OK")], {
+      models: () => new Promise<Response>((resolve) => {
+        releaseCatalog = () => resolve(Response.json({ data: [{
+          id: MODEL,
+          type: "language",
+          tags: ["reasoning", "tool-use"],
+          reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }],
+        }] }));
+      }),
+    });
+    gateway = catalogGateway;
+
+    session = await TmuxSession.create({
+      cwd: workspace,
+      stderrPath,
+      width: 120,
+      height: 40,
+      env: {
+        HOME: home,
+        TMPDIR: root,
+        AI_GATEWAY_API_KEY: "fake-catalog-slow-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_PERMISSION_MODE: "auto",
+        FX_GATEWAY_BASE_URL: catalogGateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: catalogGateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: catalogGateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${catalogGateway.baseUrl}/coding-agent/v1/models`,
+        FX_MODEL: MODEL,
+      },
+    });
+    try {
+      await session.waitForComposer(TIMEOUT);
+      await waitForCondition(() => catalogGateway.modelRequests.length === 1, "startup catalog request");
+
+      // The request goes out within the bound fx waits for the catalog, with
+      // the catalog still loading.
+      const sentAt = Date.now();
+      await session.sendText("Prompt while the catalog loads.");
+      await waitForCondition(() => catalogGateway.requests.length === 1, "first prompt request");
+      expect(Date.now() - sentAt).toBeLessThan(10_000);
+      expect(releaseCatalog).not.toBeNull();
+      const scrollback = await session.waitForReplyAndTurnEnd("SLOW_CATALOG_PROMPT_OK", 10_000);
+      expect(catalogGateway.modelRequests).toHaveLength(1);
+      // The catalog has not said which efforts the model takes, so fx makes
+      // no claim that "high" is not available.
+      expect(scrollback).not.toContain("is not available");
+      expect(await session.captureFullScrollback()).not.toContain("is not available");
 
       await session.waitForStableComposer(TIMEOUT);
       await session.sendText("/quit");
@@ -3586,7 +3658,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
   );
 
   test(
-    "provider route recovery counts down, then shows the thinking row while the resend waits on silent headers",
+    "provider route recovery counts down, keeps the retry status over a silent resend, and Ctrl+O shows the retry and the recovery",
     async () => {
       root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-route-recovery-")));
       const home = join(root, "home");
@@ -3598,10 +3670,16 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const workspace = realpathSync(workspacePath);
 
       const finalText = "TUI route recovery completed.";
+      // The resend stays silent until the test has watched it for longer
+      // than fx's old two-second hand-off to the thinking row.
+      let answerResend!: () => void;
+      const resendAnswered = new Promise<void>((resolve) => {
+        answerResend = resolve;
+      });
       const queuedGateway = startFakeGateway([
         retryAfterUnavailable(4),
         async () => {
-          await Bun.sleep(35_000);
+          await resendAnswered;
           return fakeGatewayFinalText(finalText);
         },
       ], {
@@ -3639,37 +3717,37 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         () => queuedGateway.requests.length === 2,
         "silent-head retry request",
       );
-      // The resend shows its retry status briefly. Its bullet blinks, so match
-      // the text alone.
-      await session.waitForText("Gateway error · retrying · attempt 2", TIMEOUT);
-      // The gateway sends no headers while a model thinks, so the response
-      // stays silent. The thinking row takes the line back instead of
-      // leaving "retrying" over a healthy connection.
-      await session.waitForPane(
-        (pane) => pane.includes("Thinking") && !pane.includes("retrying"),
-        TIMEOUT,
-      );
+      // The gateway sends no headers while a model thinks, so the resend is
+      // silent. For all of it, the status row says the request is a retry,
+      // in the thinking row's place, and never plain "Thinking". Its bullet
+      // blinks, so the row reads with or without it.
+      const retryRow = /^(?:•| ) Gateway error · retrying \(try 2\)$/;
+      await session.waitForText("Gateway error · retrying (try 2)", TIMEOUT);
+      const silentUntil = Date.now() + 5_000;
+      let silentFrames = 0;
+      while (Date.now() < silentUntil) {
+        const pane = await session.capturePane();
+        expect(pane).not.toContain("Thinking");
+        expect(pane.split("\n").filter((row) => retryRow.test(row.trimEnd()))).toHaveLength(1);
+        silentFrames += 1;
+      }
+      expect(silentFrames).toBeGreaterThan(5);
       expect(queuedGateway.requests.length).toBe(2);
 
-      const inFlightPane = await session.capturePane();
-      expect(inFlightPane).not.toContain("Gateway error");
-      expect(inFlightPane).not.toContain("next try in");
-      expect(inFlightPane).not.toContain("attempt 2/");
-
       await session.resizeWindow(32, 24);
+      // A narrow row wraps the status onto a second row.
       const narrowPane = await session.capturePane();
-      expect(narrowPane).toContain("Thinking");
-      expect(narrowPane).not.toContain("retrying");
-      expect(narrowPane).not.toContain("▲");
-
+      expect(narrowPane).toMatch(/^(?:•| ) Gateway error · retrying \(try\n  2\)$/m);
+      expect(narrowPane).not.toContain("Thinking");
       await session.resizeWindow(72, 24);
+
+      answerResend();
       const scrollback = await waitForScrollback(
         session,
         (candidate) => candidate.includes(finalText) && TURN_SUMMARY_WITH_TOKENS.test(candidate),
         "completed route recovery summary",
         TIMEOUT * 2,
       );
-
       expect(queuedGateway.requests.length).toBe(2);
       expect(scrollback).not.toContain("System");
       expect(scrollback).not.toContain("Attempt 1 failed. Retrying route.");
@@ -3677,6 +3755,20 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(scrollback).not.toContain("Gateway error ·");
       expect(scrollback).toMatch(TURN_SUMMARY_WITH_TOKENS);
       expect(scrollback).toContain(finalText);
+
+      // Ctrl+O shows the failure as retried, not as a final error, and the
+      // call that answered as the try that recovered. A wide window keeps
+      // each record on its own rows.
+      await session.resizeWindow(110, 24);
+      await session.sendKeys("C-o");
+      const full = await session.waitForPane((pane) => pane.includes("recovered on try 2"), TIMEOUT);
+      const rows = full.split("\n").map((row) => row.trimEnd());
+      expect(full).not.toContain("Error ·");
+      expect(rows.filter((row) => /^  \d\d:\d\d:\d\d · unavailable · retrying \(try 2\)$/.test(row))).toHaveLength(1);
+      expect(rows.filter((row) => row === "    gateway · gpt-5.5 · retrying in 4 s · no gen ID returned")).toHaveLength(1);
+      expect(rows.filter((row) => /^  \d\d:\d\d:\d\d · gpt-5\.5 · \d+\.\d s · in \d+ · out \d+ · recovered on try 2 · no gen ID returned$/.test(row))).toHaveLength(1);
+      await session.sendKeys("C-o");
+      await session.waitForComposer(TIMEOUT);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TIMEOUT * 2,
@@ -3741,6 +3833,44 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       // The provider's reason showed once, while fx waited.
       expect(countOccurrences(scrollback, "unsupported parameter")).toBe(1);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      // The user sent it again, so Ctrl+O keeps the failure as an error, live
+      // and after a resume, and names no retry of fx's own.
+      const failureRow = /^  Error · \d\d:\d\d:\d\d · invalid request$/;
+      const expectFinalFailure = async (who: TmuxSession) => {
+        await who.resizeWindow(110, 40);
+        await who.sendKeys("C-o");
+        const full = await who.waitForPane((pane) => pane.includes("recovered on try 2"), TIMEOUT);
+        const rows = full.split("\n").map((row) => row.trimEnd());
+        expect(rows.filter((row) => failureRow.test(row))).toHaveLength(1);
+        expect(full).not.toContain("retrying (try");
+        await who.sendKeys("C-o");
+        await who.waitForComposer(TIMEOUT);
+      };
+      await session!.waitForReplyAndTurnEnd(finalText, TIMEOUT);
+      await expectFinalFailure(session!);
+      await session!.sendText("/quit");
+      expect(await session!.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = await TmuxSession.create({
+        cmd: `${FX_BIN} --resume last`,
+        cwd: join(root!, "workspace"),
+        width: 110,
+        height: 40,
+        stderrPath: join(root!, "resumed-stderr.log"),
+        env: {
+          HOME: join(root!, "home"),
+          AI_GATEWAY_API_KEY: "fake-route-recovery-key",
+          FX_AUTO_UPGRADE: "0",
+          FX_PERMISSION_MODE: "auto",
+          FX_GATEWAY_BASE_URL: queuedGateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: queuedGateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: queuedGateway.chatUrl,
+          FX_MODEL: MODEL,
+        },
+      });
+      await session.waitForComposer(TIMEOUT);
+      await expectFinalFailure(session);
+      expect(readFileSync(join(root!, "resumed-stderr.log"), "utf8")).toBe("");
     },
     TIMEOUT * 2,
   );
@@ -3804,11 +3934,13 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await waitForCondition(() => continued.started, "autonomous continued response");
       expect(queuedGateway.requests).toHaveLength(11);
 
-      // The resend shows its retry status, then the thinking row takes the
-      // line back while the held response stays silent. The bullet blinks,
-      // so match the text alone.
-      await session!.waitForText("Gateway error · retrying · attempt 11", TIMEOUT);
-      await session!.waitForPane((pane) => pane.includes("Thinking") && !pane.includes("retrying"), TIMEOUT);
+      // The resend keeps its retry status while the held response stays
+      // silent, and the thinking row never takes the line. The bullet
+      // blinks, so match the text alone.
+      await session!.waitForText("Gateway error · retrying (try 11)", TIMEOUT);
+      const silentPane = await session!.capturePane();
+      expect(silentPane).toContain("Gateway error · retrying (try 11)");
+      expect(silentPane).not.toContain("Thinking");
       continued.release?.();
       try {
         await session!.waitForText(finalText, TIMEOUT);
@@ -3922,10 +4054,12 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         // again on its own (`tests/tla/recovery/Resume.tla` AutoResumes).
         await waitForCondition(() => resumed.started, "admitted resumed response");
         await session.waitForText("Resuming the interrupted request", TIMEOUT);
-        // Right after the send, the status row says which attempt is
-        // resuming the request; then the thinking row takes the line back.
+        // The status row says which attempt is resuming the request, and it
+        // keeps saying so while the resumed response is silent.
         await session.waitForText("Resuming the interrupted request · attempt", TIMEOUT);
-        await session.waitForPane((pane) => pane.includes("Thinking") && !pane.includes("· attempt"), TIMEOUT);
+        const silentPane = await session.capturePane();
+        expect(silentPane).toContain("Resuming the interrupted request · attempt");
+        expect(silentPane).not.toContain("Thinking");
         expect(queuedGateway.requests).toHaveLength(3);
 
         if (outcome === "finish") {

@@ -7,6 +7,7 @@ import {
   closeSync,
   constants,
   copyFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -6574,6 +6575,12 @@ for (const blocker of ["queued", "draft", "image"] as const) {
           });
         }
         return fakeGatewayFinalText("Local title");
+      }, {
+        // An image prompt goes to a model that takes images natively, so fx
+        // sends the image itself and does not need a vision tool call first.
+        models: blocker === "image"
+          ? [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use", "vision"] }]
+          : undefined,
       });
       const release = startUpgradeServer(root, argvLogPath);
       const relaunched = () => existsSync(argvLogPath) && readFileSync(argvLogPath, "utf8").includes("\t--upgrade-relaunch");
@@ -16681,3 +16688,206 @@ describe.skipIf(!tmuxAvailable())("tui: a prompt sent while resumed history is w
     for (const rows of result.frames.before) expect(rows).toBeLessThanOrEqual(DRAIN_ROWS_PER_FRAME);
   }, TIMEOUT * 4);
 });
+
+/// What `fx` and `fx -c` would call an unfinished turn in `home`'s root
+/// sessions: one still open, or one a crash or a closed window ended.
+function unfinishedRootTurns(home: string): string[] {
+  const found: string[] = [];
+  if (!existsSync(storeRoot(home))) return found;
+  for (const id of rootSessionIds(home)) {
+    const lines = readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    const started = lines.filter((line) => line.kind === "turn_started").length;
+    const ended = lines.filter((line) => line.kind === "turn_committed" || line.kind === "turn_interrupted").length;
+    if (started > ended) found.push("open");
+    for (const line of lines) {
+      if (line.kind === "turn_interrupted" && (line.reason === "closed" || line.reason === "crash")) found.push(line.reason);
+    }
+  }
+  return found;
+}
+
+/// Picks the numbered row of the card on screen that says `label`.
+async function pickCardRow(session: TmuxSession, label: string): Promise<void> {
+  const card = await session.waitForPane((pane) => pane.includes(label), TIMEOUT);
+  const digit = card.split("\n").find((line) => line.includes(label))?.match(/([1-9])/)?.[1];
+  expect(digit).toBeDefined();
+  await session.sendKeys(digit!);
+}
+
+const creditsGone = () => new Response(
+  JSON.stringify({ error: { code: "credit_card_required", message: "Buy credits to use AI Gateway." } }),
+  { status: 403, headers: { "content-type": "application/json" } },
+);
+
+const endedTurnCases: Array<{
+  name: string;
+  fail: () => Response;
+  /// Drives fx from the failure to a turn that has ended, composer empty.
+  end: (session: TmuxSession, prompt: string) => Promise<void>;
+}> = [
+  {
+    name: "a refused AI Gateway key",
+    fail: () => new Response(
+      JSON.stringify({ error: { message: "Invalid API key.", type: "authentication_error" } }),
+      { status: 401, headers: { "content-type": "application/json" } },
+    ),
+    end: async (session) => {
+      await session.waitForPane((pane) => pane.includes("authentication failed · HTTP 401") && turnSettled(pane), TIMEOUT);
+    },
+  },
+  {
+    name: "a cancelled out-of-credits card",
+    fail: creditsGone,
+    end: async (session) => {
+      await pickCardRow(session, "Cancel this turn");
+      await session.waitForPane((pane) => !pane.includes("Out of credits. What should fx do?") && turnSettled(pane), TIMEOUT);
+    },
+  },
+  {
+    name: "a model switch from the out-of-credits card",
+    fail: creditsGone,
+    end: async (session, prompt) => {
+      await pickCardRow(session, "Switch to another model");
+      await session.waitForPane((pane) => /^┃ \/model *$/m.test(pane), TIMEOUT);
+      await session.sendKeys("Escape");
+      // The prompt is back in the composer, as before.
+      await session.waitForPane((pane) => pane.includes(`┃ ${prompt}`) && turnSettled(pane), TIMEOUT);
+      await session.sendKeys("C-u");
+      await session.waitForComposer(TIMEOUT);
+    },
+  },
+  {
+    name: "a reply that fails with no text",
+    fail: () => fakeGatewaySse([
+      { type: "error", error: { code: "invalid_request_error", message: "bad input" } },
+      { type: "finish", finishReason: { unified: "error" } },
+    ]),
+    end: async (session, prompt) => {
+      // The prompt goes back to the composer, as before.
+      await session.waitForPane((pane) => pane.includes("Request failed") && pane.includes(`┃ ${prompt}`) && turnSettled(pane), TIMEOUT);
+      await session.sendKeys("C-u");
+      await session.waitForComposer(TIMEOUT);
+    },
+  },
+];
+
+for (const scenario of endedTurnCases) {
+  test.skipIf(!tmuxAvailable())(
+    `a clean exit after ${scenario.name} leaves no interrupted turn, and fx -c sends nothing again`,
+    async () => {
+      const fixture = resumeFixture("fx-ended-turn-");
+      const copy = resumeFixture("fx-ended-turn-copy-");
+      const prompt = "Start the failing turn";
+      let failing = true;
+      const gateway = startDynamicFakeGateway((body) =>
+        failing && body.includes(prompt) ? scenario.fail() : fakeGatewayFinalText("FRESH_ANSWER"),
+      );
+      const sessions: TmuxSession[] = [];
+      try {
+        const first = await launchFx(fixture, gateway, "", "first");
+        sessions.push(first.session);
+        await first.session.sendText(prompt);
+        await scenario.end(first.session, prompt);
+        await first.session.sendText("/exit");
+        await first.session.waitForSessionEnd(TIMEOUT);
+        expect(readFileSync(first.stderrPath, "utf8")).toBe("");
+
+        // The turn ended on the error, so no launch calls it interrupted.
+        expect(unfinishedRootTurns(fixture.home)).toEqual([]);
+        cpSync(join(fixture.home, ".fx"), join(copy.home, ".fx"), { recursive: true, force: true });
+        failing = false;
+
+        // Plain fx shows no hint: it is written after the first frame,
+        // before fx answers the message typed after it.
+        const plain = await launchFx({ ...copy, workspace: fixture.workspace }, gateway, "", "plain");
+        sessions.push(plain.session);
+        await plain.session.sendText("Say hello");
+        await plain.session.waitForText("FRESH_ANSWER", TIMEOUT);
+        expect(await plain.session.captureFullScrollback()).not.toContain("Interrupted turn");
+        expect(readFileSync(plain.stderrPath, "utf8")).toBe("");
+        await plain.session.kill();
+
+        // fx -c sends nothing on its own: a resend would go out at launch,
+        // before the message typed after it.
+        const before = gateway.requests.length;
+        const continued = await launchFx(fixture, gateway, "-c", "continued");
+        sessions.push(continued.session);
+        await continued.session.sendText("Say hello again");
+        await continued.session.waitForText("FRESH_ANSWER", TIMEOUT);
+        const scrollback = await continued.session.captureFullScrollback();
+        expect(scrollback).toContain(prompt);
+        expect(scrollback).not.toContain("Resuming the interrupted request");
+        const sent = gateway.requests.slice(before).map((request) => request.body).filter((body) => !body.includes("Generate a short title"));
+        expect(sent.length).toBeGreaterThan(0);
+        expect(sent.filter((body) => !body.includes("Say hello again"))).toEqual([]);
+        expect(readFileSync(continued.stderrPath, "utf8")).toBe("");
+      } finally {
+        for (const session of sessions) await session.kill();
+        gateway.stop();
+        rmSync(fixture.root, { recursive: true, force: true });
+        rmSync(copy.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 4,
+  );
+}
+
+test.skipIf(!tmuxAvailable())(
+  "a closed window during a wait for the user still resumes the request",
+  async () => {
+    const fixture = resumeFixture("fx-closed-during-wait-");
+    const prompt = "Wait for me";
+    let failing = true;
+    const gateway = startDynamicFakeGateway((body) =>
+      failing && body.includes(prompt) ? creditsGone() : fakeGatewayFinalText("RESUMED_AFTER_CLOSE"),
+    );
+    let active: TmuxSession | null = null;
+    try {
+      const first = await launchFx(fixture, gateway, "", "first");
+      active = first.session;
+      await active.sendText(prompt);
+      await active.waitForText("Out of credits. What should fx do?", TIMEOUT);
+      await endFx(active, "SIGHUP");
+      // The close left the turn open with a clean record, not ended as failed.
+      expect(unfinishedRootTurns(fixture.home)).not.toEqual([]);
+      failing = false;
+
+      const second = await launchFx(fixture, gateway, "-c", "second");
+      active = second.session;
+      // The request waited for the user, so the launch waits again before
+      // it sends; Enter resends it.
+      await active.waitForPane((pane) => pane.includes("Resuming the interrupted request") && pane.includes("Out of credits"), TIMEOUT);
+      await active.sendKeys("Enter");
+      await active.waitForText("RESUMED_AFTER_CLOSE", TIMEOUT);
+      expect(readFileSync(second.stderrPath, "utf8")).toBe("");
+    } finally {
+      await active?.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test("fx ask ends a turn that a failed request ends as failed, not open", async () => {
+  const fixture = resumeFixture("fx-ask-ended-turn-");
+  const gateway = startFakeGateway([
+    () => new Response(JSON.stringify({ error: { message: "unsupported parameter: foo" } }), { status: 400, headers: { "content-type": "application/json" } }),
+  ]);
+  try {
+    const result = await runFx(["ask", "Start the failing ask"], {
+      cwd: fixture.workspace,
+      env: gatewayEnv(fixture.home, gateway),
+      timeoutMs: TIMEOUT,
+    });
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("unsupported parameter: foo");
+    expect(unfinishedRootTurns(fixture.home)).toEqual([]);
+    const id = onlySessionId(fixture.home);
+    const ends = logLines(fixture.home, id).filter((line) => line.kind === "turn_interrupted").map((line) => line.reason);
+    expect(ends).toEqual(["failed"]);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT);
