@@ -60,7 +60,6 @@ const AgentRuntimeDeps = runtime_deps.AgentRuntimeDeps;
 const Config = runtime_config.Config;
 const ToolExecutionResult = runtime_tool_contracts.ToolExecutionResult;
 const ToolExecutionRequest = runtime_tool_contracts.ToolExecutionRequest;
-const ToolCallValidationResult = runtime_tool_contracts.ToolCallValidationResult;
 const DiffEntryPayload = runtime_tool_contracts.DiffEntryPayload;
 const SecondaryPublicationReport = runtime_tool_contracts.SecondaryPublicationReport;
 

@@ -29,7 +29,6 @@ const WorkerEvent = worker_runtime.WorkerEvent;
 
 const DeferredToolCompletion = tool_contracts.DeferredToolCompletion;
 const DiffEntryPayload = tool_contracts.DiffEntryPayload;
-const ToolCallValidationResult = tool_contracts.ToolCallValidationResult;
 const ToolCallValidationTexts = tool_contracts.ToolCallValidationTexts;
 const ToolExecutionRequest = tool_contracts.ToolExecutionRequest;
 const ToolExecutionResult = tool_contracts.ToolExecutionResult;
