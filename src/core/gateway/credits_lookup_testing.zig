@@ -1,7 +1,7 @@
 //! A credits endpoint for tests: it answers only once the test releases it,
 //! or once the lookup is cancelled.
 const std = @import("std");
-const gateway_provider = @import("../gateway/gateway_provider.zig");
+const gateway_provider = @import("gateway_provider.zig");
 const io_mod = @import("../shared/io.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 
