@@ -1178,11 +1178,22 @@ pub fn appendOnceFileMutationExecutionGrants(
             file_auth.policy_targets,
             shell_epoch,
         )
-    else if (file_auth.grant_offer) |offer|
-        offer.grants
-    else
-        return;
+    else if (file_auth.grant_offer) |offer| blk: {
+        debug_trace.logf(
+            "permission",
+            "event=file_once_grants_fallback tool_name={s} exact_grants=0 offer_grants={d} reason=no_exact_grants_recorded",
+            .{ fileMutationToolName(file_auth.input), offer.grants.len },
+        );
+        break :blk offer.grants;
+    } else return;
     try appendFrozenFileMutationGrants(arena, grants, once_grants);
+}
+
+fn fileMutationToolName(input: file_mutation_contract.FileMutationInput) []const u8 {
+    return switch (input) {
+        .write => "write_file",
+        .edit => "edit_file",
+    };
 }
 
 fn propagateGrant(hooks: *const AgentRuntimeDeps, grant: PermissionGrant) !void {
@@ -1459,9 +1470,19 @@ test "FXC-2336_U2: an equality-disclosure once with no recorded grants falls bac
         .rule = .none,
         .session_grant_allowed = false,
     }};
-    // The fallback reads only the policy targets and the approval fields, never the input.
+    // The folder offer is set, so the test fails if the offer branch runs before the equality-disclosure fallback.
+    var folder_grant_tool = "edit".*;
+    var folder_grant_target = "/workspace/**".*;
+    const folder_grants = [_]PermissionGrant{.{
+        .shell_epoch = 0,
+        .tool_name = &folder_grant_tool,
+        .target_path = &folder_grant_target,
+    }};
     const file_auth: file_mutation_contract.FileExecutionAuthorization = .{
-        .input = undefined,
+        .input = .{ .write = .{
+            .path = @constCast(@as([]const u8, target_path)),
+            .content = @constCast(&[_]u8{}),
+        } },
         .policy_targets = .{
             .canonical_target_path = target_path,
             .anchor = .{
@@ -1474,6 +1495,7 @@ test "FXC-2336_U2: an equality-disclosure once with no recorded grants falls bac
             .items = &items,
             .prompt_required = true,
         },
+        .grant_offer = .{ .grants = &folder_grants, .scope = .workspace_files },
         .read_disclosure_required = true,
         .approval_intent = .equality_disclosure,
     };
