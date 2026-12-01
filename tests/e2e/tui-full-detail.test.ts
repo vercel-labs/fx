@@ -296,6 +296,38 @@ describe("Ctrl+O full detail", () => {
     }
   }, 120_000);
 
+  test.skipIf(!tmuxAvailable())("a blocked reply and a cut-off reply show as tries fx sent again, and only the call that answered recovered, live and after a resume", async () => {
+    const blocked = fakeGatewaySse([{ type: "finish", finishReason: { unified: "content-filter", raw: "content_filter" } }]);
+    // Some text, then the stream ends without its finish.
+    const cutOff = fakeGatewaySse([{ type: "text-delta", id: "answer_1", delta: "CUT_OFF_PART" }]);
+    const env = setup([blocked, cutOff, textReply("Recovered answer.", 90, 4, genId(9))]);
+    // The rows each call shows: its failure and next try, or the try that worked.
+    const callRows = (rows: string[]) => rows.filter((row) => / · (retrying \(try|recovered on try)|Error · /.test(row)).map((row) => row.replace(/\d\d:\d\d:\d\d/, "T"));
+    let session: Session | undefined;
+    try {
+      session = await start(shellQuote(binary), env.workspace, env.env);
+      await ask(session, "Try the blocked route", "Recovered answer.");
+      const live = await fullDetail(session);
+      expectNoClutter(live);
+      expectInOrder(live, [
+        ["┃ Try the blocked route"],
+        ["content filter · retrying (try 2)"],
+        ["interrupted · retrying (try 3)"],
+        ["Recovered answer."],
+        [MODEL, "in 90", "out 4", "recovered on try 3", genId(9)],
+        ["Turn ·"],
+      ]);
+      expect(live.filter((row) => row.includes("recovered on try"))).toHaveLength(1);
+      expect(live.some((row) => row.includes("Error ·"))).toBe(false);
+      await session.kill();
+      session = await start(`${shellQuote(binary)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
+      expect(callRows(await fullDetail(session))).toEqual(callRows(live));
+    } finally {
+      await session?.kill();
+      env.cleanup();
+    }
+  }, 120_000);
+
   test.skipIf(!tmuxAvailable())("a call with no gen ID says so, and a step with only tools shows its call line alone before them", async () => {
     const env = setup([toolOnlyStep("run_1", "printf quiet", genId(5)), anonymousReply("Answered without an ID.")]);
     let session: Session | undefined;

@@ -486,7 +486,7 @@ test "a reserved chord is refused as reserved, and keeps its reason" {
     var problem: Problem = .{};
     try std.testing.expectError(error.ReservedChord, parseJsonObjectChecked(parsed.value, &problem, allowEveryCommand));
     try std.testing.expectEqualStrings("Ctrl+C", problem.chord);
-    var buffer: [256]u8 = undefined;
+    var buffer: [max_reason_bytes]u8 = undefined;
     try std.testing.expectEqualStrings(
         "ctrl+c is reserved for fx: interrupts a running turn and exits",
         problem.reserved.?.chord.reservedMessage(&buffer).?,
@@ -527,6 +527,8 @@ test "shortcut map parses or is refused on fuzzed bytes" {
             "{}",
             "[]",
             "{\"alt+m\":\"/model\"}",
+            "{\"alt+m\":\"/model\",\"ctrl+u\":\"/permissions ask\"}",
+            "{\"ctrl+c\":\"/fast\"}",
             "{\"ctrl+1\":{\"provider\":\"gateway\",\"model\":\"m\",\"effort\":\"high\",\"fast_mode\":true}}",
             "\xff\x00{",
         }) ++ @import("fuzz_corpus").shortcut_map.*),
@@ -546,8 +548,35 @@ fn fuzzShortcutMap(_: void, smith: *std.testing.Smith) anyerror!void {
     var parsed = std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{}) catch return;
     defer parsed.deinit();
     var problem: Problem = .{};
-    const map = parseJsonObjectChecked(parsed.value, &problem, allowEveryCommand) catch return;
-    try expectMapLaws(map);
+    if (parseJsonObjectChecked(parsed.value, &problem, allowEveryCommand)) |map| {
+        try expectMapLaws(map);
+    } else |_| {}
+    try expectRefusalLaws(parsed.value);
+}
+
+/// Under a rule that refuses some commands, the map keeps none of them, and a
+/// refused or reserved chord carries a reason that fits its buffer and is safe
+/// to draw.
+fn expectRefusalLaws(value: std.json.Value) !void {
+    var problem: Problem = .{};
+    const map = parseJsonObjectChecked(value, &problem, refusePermissions) catch |err| {
+        var reason_buffer: [max_reason_bytes]u8 = undefined;
+        const reason = problemReason(problem, &reason_buffer);
+        switch (err) {
+            error.RefusedCommand => {
+                const command = problem.command orelse return error.TestUnexpectedResult;
+                try std.testing.expect(!refusePermissions(command));
+                try std.testing.expect(text_utils.isTerminalSafe(reason orelse return error.TestUnexpectedResult));
+            },
+            error.ReservedChord => try std.testing.expect(text_utils.isTerminalSafe(reason orelse return error.TestUnexpectedResult)),
+            else => try std.testing.expect(reason == null),
+        }
+        return;
+    };
+    for (map.items()) |entry| switch (entry.action) {
+        .command => |command| try std.testing.expect(refusePermissions(command.text())),
+        .select_model => {},
+    };
 }
 
 fn expectMapLaws(map: Map) !void {

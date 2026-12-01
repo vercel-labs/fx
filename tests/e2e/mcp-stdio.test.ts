@@ -6431,8 +6431,8 @@ describe("fx mcp call", () => {
     // The command waits for the child's ready file, written after setsid, so
     // the child has left the session before the command ends. The child waits
     // for the file go, which the test writes only after the command has ended.
-    const childScript = `: > child.ready; while [ ! -f go ]; do sleep 0.1; done; "${FX_BIN}" mcp call ${TOOL_NAME} "{\\"text\\":\\"late\\"}" > late.json 2> late.err; echo $? > late.code`;
-    const command = `perl -MPOSIX -e 'setsid; exec @ARGV' /bin/sh -c '${childScript}' > child.log 2>&1 & i=0; while [ ! -f child.ready ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done; echo started`;
+    const childScript = `: > child.ready; while [ ! -f go ]; do sleep 0.1; done; ${shellQuote(FX_BIN)} mcp call ${TOOL_NAME} "{\\"text\\":\\"late\\"}" > late.json 2> late.err; echo $? > late.code`;
+    const command = `perl -MPOSIX -e 'setsid; exec @ARGV' /bin/sh -c ${shellQuote(childScript)} > child.log 2>&1 & i=0; while [ ! -f child.ready ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done; echo started`;
     let runResult: Record<string, unknown> = {};
     let lateCode = "";
     const activeGateway = startFakeGateway([

@@ -12410,3 +12410,54 @@ test "FXC-2613: a sequential review hold longer than max_tool_result_bytes is cu
     try std.testing.expect(saved.output.len <= config.max_tool_result_bytes);
     try std.testing.expectEqualStrings(shown, saved.output);
 }
+
+test "FXC-2629: a sequential review hold stored behind a handle is a bounded preview marked as review feedback" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(result_dir);
+    // The reviewer keeps at most 240 bytes of a rationale. Each ESC byte is
+    // six characters once the held JSON escapes it, so the held text passes
+    // 1024 bytes.
+    const rationale = try alloc.alloc(u8, 240);
+    defer alloc.free(rationale);
+    @memset(rationale, 0x1b);
+    const reviews = [_]?permission_auto_classifier.Result{.{
+        .risk = .high,
+        .decision = .caution,
+        .rationale = rationale,
+    }};
+    const calls = [_]ToolCall{toolCall("call_review", "run_command", "{\"command\":\"touch blocked\"}")};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "Done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.permission_decisions = &.{.deny};
+    hooks.permission_denial_reasons = &.{.review_caution};
+    hooks.permission_auto_review_results = &reviews;
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.max_tool_result_bytes = 1024;
+    config.tool_result_dir = result_dir;
+    var job = fixture.job();
+    job.permission_mode = .auto;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hooks.rejected_shown.items.len);
+    const shown = hooks.rejected_shown.items[0];
+    try std.testing.expect(std.mem.find(u8, shown, "<tool_result_preview") != null);
+    try std.testing.expect(std.mem.findScalar(u8, shown, 0x1b) == null);
+    const saved = savedResultFor(&hooks, "call_review").?;
+    try std.testing.expect(saved.review_feedback);
+    try std.testing.expect(saved.truncated);
+    try std.testing.expect(saved.output_handle != null);
+    try std.testing.expect(std.mem.find(u8, saved.output, "<tool_result_preview") != null);
+    try std.testing.expect(std.mem.findScalar(u8, saved.output, 0x1b) == null);
+}
