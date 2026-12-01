@@ -215,12 +215,14 @@ pub const ProvisionalToolStatuses = struct {
         else
             null else null;
         if (streamed_value) |value| observed_label = value;
+        // Every target is cut to fit the row's label, such as the whole query
+        // of a provider's own search, which no builtin spec names.
         const shown_label = if (is_subagent and observed_label != null)
             (try text_utils.encodeTerminalSafe(scratch.allocator(), observed_label.?, 64)).bytes
-        else if (streamed_value) |value|
-            (try text_utils.encodeTerminalSafe(scratch.allocator(), value, 240)).bytes
+        else if (observed_label) |value|
+            (try text_utils.encodeTerminalSafe(scratch.allocator(), value, provisional_target_max_bytes)).bytes
         else
-            observed_label;
+            null;
         const label = argument_label orelse try formatProvisionalProgressLabel(&buf, action_label, shown_label);
         const recorded = try self.recordTracked(
             alloc,
@@ -868,7 +870,6 @@ pub fn activityKindForCall(
     registry: tool_dispatch.Registry,
     call: ToolCall,
 ) types.ToolActivityKind {
-    if (tooling_presentation.isProviderSearchAlias(call.name)) return .read;
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
     defer scratch_state.deinit();
     const shown = toolbox.shownBuiltinRun(scratch_state.allocator(), registry, call) catch |err| blk: {
@@ -978,6 +979,11 @@ fn toolboxBuiltinRunRow(
         .label_value = value,
     };
 }
+
+/// The most bytes of a call's target that a provisional row's label shows, so
+/// the label always fits the buffer `ProvisionalToolStatuses.publish` prints
+/// it into. A label that did not fit lost the call's arguments too.
+const provisional_target_max_bytes = 240;
 
 fn formatProvisionalProgressLabel(
     buf: []u8,
@@ -2782,6 +2788,35 @@ test "a streaming builtin call's row names its target once that value arrives, a
         defer alloc.free(more);
         try statuses.observeArguments(&hooks, alloc, 7, "call_1", more);
         try std.testing.expectEqual(@as(usize, 4), capture.events.items.len);
+    }
+}
+
+test "a provider's search with a long query still gives its row the call's whole arguments" {
+    const alloc = std.testing.allocator;
+    // One long word, and words with spaces, as a model writes a query.
+    for ([_][]const u8{ "x", "zig " }) |word| {
+        var query: std.ArrayList(u8) = .empty;
+        defer query.deinit(alloc);
+        while (query.items.len < 600) try query.appendSlice(alloc, word);
+        const arguments = try alloc.print("{{\"query\":\"{s}\",\"include_domains\":[\"github.com\"]}}", .{query.items});
+        defer alloc.free(arguments);
+        var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+        defer capture.deinit();
+        const hooks = capture.hooks();
+        var statuses = ProvisionalToolStatuses{};
+        defer statuses.deinit(alloc);
+        const action = eligibleActionLabel("exa_search");
+        // The stream names the call when its input starts, then sends the
+        // whole call, with its first string as the row's label.
+        try statuses.publish(&hooks, alloc, 7, "call_1", "exa_search", .read, action, null, null);
+        try statuses.publish(&hooks, alloc, 7, "call_1", "exa_search", .read, action, query.items, arguments);
+        var last_arguments: ?[]const u8 = null;
+        for (capture.events.items) |event| switch (event) {
+            .provisional => |provisional| last_arguments = provisional.arguments_json,
+            else => {},
+        };
+        errdefer std.debug.print("word: \"{s}\"\n", .{word});
+        try std.testing.expectEqualStrings(arguments, last_arguments orelse "(none)");
     }
 }
 

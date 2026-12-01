@@ -498,10 +498,9 @@ fn namedCall(tool: []const u8, args: std.json.ObjectMap) ?types.OpenedRecord {
 
 /// The argument that names a saved call of `tool`. A web search, fx's own or
 /// a provider's, such as AI Gateway's `exa_search`, is named by its query, as
-/// the search's own row is (`tool_presentation.isWebSearchName` and
-/// `isProviderSearchAlias`).
+/// the search's own row is (`tool_presentation.isWebSearchName`).
 fn namingArgument(tool: []const u8) ?NamingArgument {
-    if (tool_presentation.isWebSearchName(tool) or tool_presentation.isProviderSearchAlias(tool)) return .{ .tool = tool, .kind = .search, .field = "query" };
+    if (tool_presentation.isWebSearchName(tool)) return .{ .tool = tool, .kind = .search, .field = "query" };
     for (naming_arguments) |naming| if (std.mem.eql(u8, tool, naming.tool)) return naming;
     return null;
 }

@@ -8778,10 +8778,11 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const refusedRow = "Couldn't fetch prompt-turn · 127.0.0.1";
       const deniedRow = "Denied slash-commands · agentclientprotocol.com";
       const searchRow = "Searched web results for “\"url\":\"https://agentclientprotocol.com”";
-      // The provider's search counts as a search in the header, not as a
-      // web search. After a resume the header reads as it does on main.
-      const liveHeader = "● Searched · 1 denied";
-      const resumedHeader = "● Searched, used a tool · 1 denied";
+      // The provider's search is a web search, and the header names the site
+      // it kept to, live and after a resume. A narrow header keeps its
+      // states and cuts the site.
+      const liveHeader = "● Searched agentclientprotocol.com, searched · 1 denied";
+      const resumedHeader = (width: number) => (width >= liveHeader.length ? liveHeader : "● Searched agentclientprotocol.c… · 1 denied");
       const expectRows = (rows: string[], header: string, cols = Infinity) => {
         const clip = (row: string) => (row.length + 2 <= cols ? row : `${row.slice(0, cols - 3)}…`);
         expect(rows).toContain(header);
@@ -8812,7 +8813,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         session = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume last`, cwd: workspace, width, height: 35, stderrPath: resumedStderr, env });
         await session.waitForComposer(TIMEOUT);
         await session.waitForText(finalText, TIMEOUT);
-        expectRows(toolRows(await session.captureFullScrollback()), resumedHeader, width);
+        expectRows(toolRows(await session.captureFullScrollback()), resumedHeader(width), width);
         expect(readFileSync(resumedStderr, "utf8")).toBe("");
         await session.sendText("/quit");
         expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);

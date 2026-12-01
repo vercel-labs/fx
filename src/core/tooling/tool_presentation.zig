@@ -1307,11 +1307,27 @@ pub const RunCommandActivity = struct {
     compatibility_tool: ?*const tool_dispatch.Tool,
 };
 
-/// fx's own web search, or a provider's that a row counts as one: OpenAI's
-/// `web_search_preview` and Google's `google_search`. A provider's search
-/// under its own name, such as `exa_search`, is `isProviderSearchAlias`.
+/// fx's own web search, or a provider's: OpenAI's `web_search_preview`,
+/// Google's `google_search`, and a search under the provider's own name,
+/// such as `exa_search` (`isProviderSearchAlias`).
 pub fn isWebSearchName(name: []const u8) bool {
-    return std.mem.eql(u8, name, "web_search") or std.mem.eql(u8, name, "web_search_preview") or std.mem.eql(u8, name, "google_search");
+    return std.mem.eql(u8, name, "web_search") or std.mem.eql(u8, name, "web_search_preview") or std.mem.eql(u8, name, "google_search") or
+        isProviderSearchAlias(name);
+}
+
+/// The argument in which each web search names the sites it keeps to. fx
+/// does not know the words Perplexity and Parallel take sites in from a
+/// model, only the ones it sends them itself, so their searches name none.
+const web_search_site_arguments = [_]struct { tool: []const u8, argument: []const u8 }{
+    .{ .tool = "web_search", .argument = "allowed_domains" },
+    .{ .tool = "exa_search", .argument = "include_domains" },
+};
+
+/// The argument in which the web search `name` names the sites it keeps to,
+/// or null for a search whose sites fx cannot name.
+pub fn webSearchSiteArgument(name: []const u8) ?[]const u8 {
+    for (web_search_site_arguments) |entry| if (std.mem.eql(u8, entry.tool, name)) return entry.argument;
+    return null;
 }
 
 pub fn isProviderSearchAlias(name: []const u8) bool {
