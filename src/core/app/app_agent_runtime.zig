@@ -3,7 +3,6 @@ const agents = @import("../agents/agents.zig");
 const profiles = @import("../profiles/profiles.zig");
 const agent_runtime = @import("../agent/agent_runtime.zig");
 const runtime_deps = @import("../agent/runtime/deps.zig");
-const auto_classifier = @import("../permissions/auto_classifier.zig");
 const agent_stream_provider = @import("../agent/stream_provider.zig");
 const compaction_activity = @import("../output/compaction_activity.zig");
 const command_admission = @import("../permissions/command_admission.zig");
@@ -19,19 +18,18 @@ const runtime_lifecycle = @import("../agent/runtime/lifecycle.zig");
 const runtime_user_hooks = @import("../agent/runtime/user_hooks.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_hook_gate_runtime = @import("app_hook_gate_runtime.zig");
+const setting_change = @import("../config/setting_change.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
 const change_tracker = @import("../workspace/change_tracker.zig");
-const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
 const hooks = @import("../hooks/hooks.zig");
 const io_mod = @import("../shared/io.zig");
 const settings_catalog = @import("../config/settings_catalog.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const mcp_elicitation_interaction = @import("../mcp/elicitation_interaction.zig");
-const permission_gate = @import("../permissions/permission_gate.zig");
 const permissions = @import("../permissions/permissions.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const prompt_policy_contract = @import("../config/prompt_policy.zig");
@@ -43,7 +41,6 @@ const session_child_store = @import("../session/session_child_store.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
 const subagent_agent_adapter = @import("../subagent/agent_adapter.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
-const app_auth_runtime = @import("app_auth_runtime.zig");
 const subagent_domain = @import("../subagent/domain.zig");
 const subagent_execution = @import("../subagent/execution.zig");
 const subagent_authority = @import("../subagent/authority.zig");
@@ -89,7 +86,7 @@ const ToolPermissionDecision = types.ToolPermissionDecision;
 /// waits, or the check could not start (a notice says so). False when no trusted hook would run for it: the caller
 /// applies the change now. A refusal arrives when the check finishes (`finishGatedSetting`). An App without a hook gate
 /// never asks. The gate copies the change, so its strings may go away once this returns.
-pub fn holdConfigChange(app: anytype, agent: anytype, change: app_hook_gate_runtime.SettingChange) !bool {
+pub fn holdConfigChange(app: anytype, agent: anytype, change: setting_change.SettingChange) !bool {
     if (comptime !@hasField(@TypeOf(app.*), "hook_gate")) return false;
     const lifecycle = Runtime(@TypeOf(app.*)).lifecycleContext(app, agent);
     const session_id = app_session_runtime.Runtime(@TypeOf(app.*)).activeSessionId(agent);
@@ -108,37 +105,15 @@ pub fn holdConfigChange(app: anytype, agent: anytype, change: app_hook_gate_runt
 
 /// `holdConfigChange` for the screen agent, which the settings, statusline, sound, and history commands act on. The guard
 /// comes first, so an App without a hook gate never reaches `screenAgentOf`.
-pub fn holdScreenConfigChange(app: anytype, change: app_hook_gate_runtime.SettingChange) !bool {
+pub fn holdScreenConfigChange(app: anytype, change: setting_change.SettingChange) !bool {
     if (comptime !@hasField(@TypeOf(app.*), "hook_gate")) return false;
     return holdConfigChange(app, agents.screenAgentOf(app), change);
-}
-
-/// The text an on/off setting shows when it is `enabled`, and the text it had before it changed to `enabled`.
-pub fn onOffText(enabled: bool) []const u8 {
-    return if (enabled) "on" else "off";
-}
-
-pub fn previousOnOff(enabled: bool) []const u8 {
-    return if (enabled) "off" else "on";
-}
-
-/// The ConfigChange fields of an on/off setting turning to `enabled`. Its text is static, so the change borrows nothing.
-/// A caller that adds to it (a picker pick's effort or model) sets those fields itself.
-pub fn onOffSettingChange(setting: settings_catalog.SettingId, enabled: bool) app_hook_gate_runtime.SettingChange {
-    const text = onOffText(enabled);
-    return .{
-        .setting = setting,
-        .source = "settings",
-        .old_value = previousOnOff(enabled),
-        .new_value = text,
-        .value = text,
-    };
 }
 
 /// Holds an on/off change of a screen setting for its ConfigChange hooks (R2.1). True when it must not apply now. The
 /// settings menu, the typed settings commands, and the picker's speed all ask through this one shape.
 pub fn holdOnOffSetting(app: anytype, setting: settings_catalog.SettingId, enabled: bool) !bool {
-    return holdScreenConfigChange(app, onOffSettingChange(setting, enabled));
+    return holdScreenConfigChange(app, setting_change.onOffSettingChange(setting, enabled));
 }
 
 /// Shows the notices of a settings or model hook, each under the `hooks` topic with its tone. A
@@ -370,7 +345,9 @@ pub fn Runtime(comptime App: type) type {
                 if (run.startedByParent()) ctx.permission_prompter = turn.permissionPrompter();
             }
             ctx.interactive = false;
-            ctx.ask_user_questions = true;
+            // Its questions go to its parent, never to the user
+            // (`tests/tla/subagent/QuestionRoute.tla` NoChildAsksUser).
+            ctx.questions_go_to_parent = true;
             ctx.provider = run.admission.provider;
             ctx.model = run.admission.model;
             if (comptime @hasDecl(App, "providerSet")) {
@@ -574,6 +551,10 @@ pub fn Runtime(comptime App: type) type {
                     null,
                 .ephemeral_command_replay = if (comptime agents.hasAgentField(App, "managed_executions"))
                     agent.managed_executions.replayStore()
+                else
+                    null,
+                .monitors = if (comptime agents.hasAgentField(App, "monitors") and @hasDecl(App, "runsMonitors"))
+                    (if (app.runsMonitors(agent)) &agent.monitors else null)
                 else
                     null,
                 .session = &agent.session,
@@ -1066,6 +1047,23 @@ pub fn Runtime(comptime App: type) type {
             return tool_runtime.validateToolCall(toolContext(app, agent, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), arena, call);
         }
 
+        pub fn validateToolCallTexts(
+            app: *App,
+            agent: *AppAgent,
+            arena: Allocator,
+            call: ToolCall,
+            ignored_list_entries: []const []const u8,
+            max_list_entries: usize,
+            max_read_file_bytes: usize,
+            max_read_file_lines: usize,
+            max_read_file_line_len: usize,
+            max_command_output_bytes: usize,
+            gateway_retry_count: usize,
+            gateway_chat_url: []const u8,
+        ) !agent_runtime.ToolCallValidationTexts {
+            return tool_runtime.validateToolCallTexts(toolContext(app, agent, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), arena, call);
+        }
+
         /// The current definition of a live MCP tool the model called without
         /// loading it this turn, or null when no permitted tool has that name.
         pub fn resolveUnselectedMcpTool(
@@ -1161,8 +1159,8 @@ pub fn Runtime(comptime App: type) type {
             ctx.root_user_evidence_complete = request.root_user_evidence_complete;
             // The execution reads the approvals the call began with, from the
             // request, and the copy ends with the call. A command's
-            // `fx mcp call` borrows it only while the call runs, since
-            // `mcp_call_bridge.unregister` waits for its borrowers.
+            // `fx mcp call` borrows it only while a shell call follows the
+            // command, since `mcp_call_bridge.unfollow` waits for its borrowers.
             var copy = std.heap.ArenaAllocator.init(app.alloc);
             defer copy.deinit();
             ctx.advertised_dynamic_tool_names = request.advertised_dynamic_tool_names;
@@ -1432,7 +1430,7 @@ pub fn Runtime(comptime App: type) type {
                 const toolbox_arena = toolbox_arena_state.allocator();
                 config.toolbox_mcp_servers = try allowedMcpServers(toolbox_arena, try app.mcpServerNames(toolbox_arena), instanceMcpProfile(agent));
             }
-            if (comptime @hasField(App, "toolbox_behind")) config.toolbox_behind = app.toolbox_behind.slice();
+            if (comptime @hasField(App, "toolbox_behind")) config.toolbox_behind = tool_projection.toolbox_builtins;
             // A subagent is shown only the built-in tools its run was admitted
             // with, the ones its live authority lets it call.
             var child_tools = std.heap.ArenaAllocator.init(std.heap.c_allocator);
@@ -1451,6 +1449,14 @@ pub fn Runtime(comptime App: type) type {
                 config.advertised_functions = try subagent_agent_adapter.childFunctions(
                     child_tools.allocator(),
                     config.advertised_functions,
+                    deps.tool_registry,
+                    shown,
+                );
+                // Its toolbox lists, finds, and opens only the tools behind it
+                // that the run was admitted with.
+                if (comptime @hasField(App, "toolbox_behind")) config.toolbox_behind = try subagent_agent_adapter.childToolNames(
+                    child_tools.allocator(),
+                    config.toolbox_behind,
                     deps.tool_registry,
                     shown,
                 );
@@ -1544,15 +1550,23 @@ pub fn Runtime(comptime App: type) type {
                 .renewal_deps = &deps,
             };
             defer summary_model.deinit();
-            var user_hooks = runtime_user_hooks.TurnHooks.init(lifecycleContext(app, agent), &deps, job.turn_id, null);
+            var user_hooks = runtime_user_hooks.TurnHooks.init(lifecycleContext(app, agent), &deps, job.turn_id, &agent.worker.worker_cancel_requested);
+            // The manual compaction runs outside a turn, so it reads the hook files itself (no turn's refresh ran yet).
+            if (comptime !host_target.is_wasm) {
+                if (user_hooks.runtime) |rt| rt.refresh();
+            }
             user_hooks.mode = app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent).mode;
             const pre_compact = user_hooks.preCompact(arena, "manual");
+            // A cancel stops the PreCompact hooks early, so their answer is not a check, and the compaction does not start.
+            // This matches the quiet return on a cancelled compaction below.
+            if (agent.worker.worker_cancel_requested.load(.seq_cst)) return;
             if (pre_compact.blocked_notice) |notice| {
                 deps.pushHookNotice(.warning, notice) catch |err| {
                     debug_trace.logf("hooks", "compaction block notice dropped: {s}", .{@errorName(err)});
                 };
-                // Settled as a compaction with nothing to do, the same as when the compactor finds nothing.
-                agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op });
+                // The hook's notice above already says why, so the activity shows no row of its own
+                // instead of "No context to compact.", which is false when the history has turns to compact.
+                agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op, .stopped_by_hook = true });
                 return;
             }
             // Raw turns fx's own summary kept with reasoning this route binds
@@ -1973,6 +1987,8 @@ fn formatToolAction(
         defer arena.free(activity.detail);
         const base_label = if (activity.compatibility_tool) |compatibility_tool|
             specLabel(compatibility_tool, state, denied_label)
+        else if (try ownCommandLabel(arena, spec, call, state, denied_label)) |own|
+            own
         else switch (state) {
             .active => "Running",
             .completed => "Ran",
@@ -2079,6 +2095,24 @@ fn formatCommandActionValue(arena: Allocator, label: []const u8, command: []cons
         theme.tool_stdout_style,
     );
     return arena.print("● {s}\x1b[0m {s}\x1b[0m", .{ label, highlighted });
+}
+
+/// The label of a command that a tool other than `shell` runs, such as a
+/// monitor's start, from that tool's own presentation, so its row does not
+/// read like a shell run. Null for the shell itself and for a tool with none.
+fn ownCommandLabel(
+    arena: Allocator,
+    spec: *const tool_dispatch.Tool,
+    call: ToolCall,
+    state: ToolActionState,
+    denied_label: ?[]const u8,
+) !?[]const u8 {
+    if (std.mem.eql(u8, call.name, "shell") or spec.presentation_fn == null) return null;
+    const args = tool_args.parseToolArgsObject(arena, call.arguments_json) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    return presentationLabel(tool_dispatch.presentationForArgs(spec.*, args), state, denied_label);
 }
 
 fn specLabel(spec: *const tool_dispatch.Tool, state: ToolActionState, denied_label: ?[]const u8) []const u8 {
@@ -2271,13 +2305,58 @@ fn testToolContext(app: *FakeApp) tool_runtime.Context {
     return Runtime(FakeApp).toolContext(app, app.agent(), &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
 }
 
+/// Holds a projection inside its snapshot until the test releases it.
 const ProjectionBarrier = struct {
-    entered: std.atomic.Value(bool) = .init(false),
-    release: std.atomic.Value(bool) = .init(false),
+    mutex: std.Io.Mutex = .init,
+    changed: std.Io.Condition = .init,
+    entered: bool = false,
+    released: bool = false,
+    finished: bool = false,
 
+    /// The projection's side: says it is inside, then waits for `release`.
     fn wait(self: *ProjectionBarrier) void {
-        self.entered.store(true, .release);
-        while (!self.release.load(.acquire)) io_mod.sleep(std.time.ns_per_ms);
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.entered = true;
+        self.changed.broadcast(io);
+        while (!self.released) self.changed.waitUncancelable(io, &self.mutex);
+    }
+
+    fn release(self: *ProjectionBarrier) void {
+        self.set(&self.released);
+    }
+
+    /// The projection's thread ends, inside the barrier first or not.
+    fn finish(self: *ProjectionBarrier) void {
+        self.set(&self.finished);
+    }
+
+    /// Waits until the projection is inside, its thread ends, or `timeout_ms`
+    /// passes, and says whether it is inside.
+    fn awaitEntered(self: *ProjectionBarrier, timeout_ms: i64) bool {
+        const io = io_mod.getIo();
+        const deadline = io_mod.milliTimestamp() + timeout_ms;
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        while (!self.entered and !self.finished) {
+            const left = deadline - io_mod.milliTimestamp();
+            if (left <= 0) break;
+            self.changed.waitTimeout(io, &self.mutex, .{
+                .duration = .{ .raw = .fromMilliseconds(left), .clock = .awake },
+            }) catch |err| switch (err) {
+                error.Timeout, error.Canceled => {},
+            };
+        }
+        return self.entered;
+    }
+
+    fn set(self: *ProjectionBarrier, flag: *bool) void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        flag.* = true;
+        self.changed.broadcast(io);
     }
 };
 
@@ -2437,10 +2516,13 @@ const FakeApp = struct {
         errdefer alloc.free(advertised_names);
         const advertised_functions = try alloc.alloc(model_tool_schema.FunctionSchema, 0);
         errdefer alloc.free(advertised_functions);
+        const toolbox_builtins = try alloc.alloc([]const u8, 0);
+        errdefer alloc.free(toolbox_builtins);
         return .{
             .advertised_names = advertised_names,
             .advertised_functions = advertised_functions,
             .custom_guidance = try alloc.dupe(u8, self.snapshot_custom_guidance),
+            .toolbox_builtins = toolbox_builtins,
         };
     }
 
@@ -2463,10 +2545,13 @@ const FakeApp = struct {
         errdefer alloc.free(advertised_names);
         const advertised_functions = try alloc.alloc(model_tool_schema.FunctionSchema, 0);
         errdefer alloc.free(advertised_functions);
+        const toolbox_builtins = try alloc.alloc([]const u8, 0);
+        errdefer alloc.free(toolbox_builtins);
         return .{
             .advertised_names = advertised_names,
             .advertised_functions = advertised_functions,
             .custom_guidance = try alloc.dupe(u8, self.snapshot_custom_guidance),
+            .toolbox_builtins = toolbox_builtins,
         };
     }
 
@@ -4146,11 +4231,11 @@ test "a subagent turn's tool projection uses its immutable admission permission 
     app.snapshot_tools_error = error.TestExpectedEqual;
     const Project = struct {
         app: *FakeApp,
-        done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        barrier: *ProjectionBarrier,
         err: ?anyerror = null,
 
         fn run(self: *@This()) void {
-            defer self.done.store(true, .release);
+            defer self.barrier.finish();
             // The job's own mode is main's; a subagent's turn ignores it.
             var projection = Runtime(FakeApp).turnToolProjection(self.app, (self.app).agent(), std.testing.allocator, .yolo) catch |err| {
                 self.err = err;
@@ -4159,28 +4244,21 @@ test "a subagent turn's tool projection uses its immutable admission permission 
             projection.deinit(std.testing.allocator);
         }
     };
-    var project = Project{ .app = &app };
+    var project = Project{ .app = &app, .barrier = &barrier };
     const projection_thread = try std.Thread.spawn(.{}, Project.run, .{&project});
     var joined = false;
     defer if (!joined) {
-        barrier.release.store(true, .release);
+        barrier.release();
         projection_thread.join();
     };
-    const observation_deadline = io_mod.milliTimestamp() + 5_000;
-    while (!barrier.entered.load(.acquire) and
-        !project.done.load(.acquire) and
-        io_mod.milliTimestamp() < observation_deadline)
-    {
-        io_mod.sleep(std.time.ns_per_ms);
-    }
-    if (!barrier.entered.load(.acquire)) {
-        barrier.release.store(true, .release);
+    if (!barrier.awaitEntered(5_000)) {
+        barrier.release();
         projection_thread.join();
         joined = true;
         return error.TestProjectionNotEntered;
     }
     app.permission_engine.rules = .{ .rules = &replacement_rules };
-    barrier.release.store(true, .release);
+    barrier.release();
     projection_thread.join();
     joined = true;
 
@@ -4358,6 +4436,7 @@ test "app agent runtime queued prompt config uses captured job settings over sta
         .advertised_names = try alloc.alloc([]const u8, 0),
         .advertised_functions = try alloc.alloc(model_tool_schema.FunctionSchema, 0),
         .custom_guidance = custom_guidance,
+        .toolbox_builtins = try alloc.alloc([]const u8, 0),
     };
     defer tool_projection.deinit(alloc);
     const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), job, .{ .skills = &.{} }, &.{}, 1, test_gateway_chat_url, &tool_projection, null);

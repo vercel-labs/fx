@@ -87,6 +87,7 @@ CONSTANTS
   Joins,     \* TRUE where turns take mail (the app, fx ask); FALSE in ACP
   Commits,   \* TRUE where the host commits a finished turn in a later step (the app)
   Handoff,   \* TRUE where mail waits in the host's hand-off before the worker's queue (the app)
+  HangUps,   \* TRUE where the terminal may hang up while a tool question asks it (fx ask's subagent host)
   Bug        \* "none" is the design; the others are fx before it or planted
 
 Bugs == {"none",
@@ -99,13 +100,15 @@ Bugs == {"none",
          "drop_unacknowledged",\* a finish the loop drops unsaved leaves the gate's count as it was
          "nudge_blind",        \* an empty reply's check ignores mail in the hand-off (fx before the wait)
          "unbounded_wait",     \* the worker waits for mail in the hand-off with no bound
-         "wait_behind"}        \* the worker keeps waiting for mail that older work keeps out of the turn
+         "wait_behind",        \* the worker keeps waiting for mail that older work keeps out of the turn
+         "hangup_next_turn"}   \* the loop starts the next turn after the terminal hung up
 
 ASSUME /\ Bug \in Bugs
        /\ Joins \in BOOLEAN
        /\ Commits \in BOOLEAN
        /\ Handoff \in BOOLEAN
        /\ MaxTurns \in Nat \ {0}
+       /\ HangUps \in BOOLEAN
 
 VARIABLES
   turn,     \* main's running turn, 0 between turns
@@ -130,7 +133,10 @@ VARIABLES
             \*   nudges |-> the nudges sent: [t |-> turn, listed |-> mail then in the list, gaveUp |-> ...,
             \*   behind |-> older work kept that mail out of the turn]]
 
-vars == <<turn, turns, open, marked, queue, posted, readIn, order, due, aborted, waits, twice, uncommitted, owed, early, hand>>
+\* 0 while the terminal is open; else the turns main had when a tool question found it gone.
+VARIABLE hung
+
+vars == <<turn, turns, open, marked, queue, posted, readIn, order, due, aborted, waits, twice, uncommitted, owed, early, hand, hung>>
 commitVars == <<uncommitted, owed, early>>
 
 Range(s) == {s[i] : i \in DOMAIN s}
@@ -168,6 +174,7 @@ Init ==
   /\ owed = 0
   /\ early = FALSE
   /\ hand = [list |-> <<>>, empty |-> FALSE, waited |-> 0, gaveUp |-> FALSE, pointless |-> FALSE, nudges |-> {}]
+  /\ hung = 0
 
 \* The user's prompt starts main's first turn.
 UserTurn ==
@@ -176,7 +183,7 @@ UserTurn ==
   /\ turns' = 1
   /\ open' = TRUE
   /\ marked' = Marks
-  /\ UNCHANGED <<queue, posted, readIn, order, due, aborted, waits, twice, uncommitted, owed, early, hand>>
+  /\ UNCHANGED <<hung, queue, posted, readIn, order, due, aborted, waits, twice, uncommitted, owed, early, hand>>
 
 \* Mail `m` reaches main's queue (`postMailWith`), joining the running turn
 \* when it can.
@@ -193,7 +200,7 @@ Post(m) ==
   /\ turns > 0
   /\ m \notin Range(posted)
   /\ Arrive(m)
-  /\ UNCHANGED <<turn, turns, open, marked, readIn, order, aborted, waits, twice, uncommitted, owed, early, hand>>
+  /\ UNCHANGED <<hung, turn, turns, open, marked, readIn, order, aborted, waits, twice, uncommitted, owed, early, hand>>
 
 \* A boundary of the running turn takes the mail that joined it.
 Take ==
@@ -203,7 +210,7 @@ Take ==
   /\ Joined # <<>>
   /\ queue' = Rest
   /\ Read(Mails(Joined), turn)
-  /\ UNCHANGED <<turn, turns, open, marked, posted, due, aborted, waits, uncommitted, owed, early, hand>>
+  /\ UNCHANGED <<hung, turn, turns, open, marked, posted, due, aborted, waits, uncommitted, owed, early, hand>>
 
 \* A final boundary that finds no joined mail closes the turn.
 Close ==
@@ -212,7 +219,7 @@ Close ==
   /\ ~hand.empty
   /\ Joined = <<>> \/ Bug = "close_with_mail"
   /\ open' = FALSE
-  /\ UNCHANGED <<turn, turns, marked, queue, posted, readIn, order, due, aborted, waits, twice, uncommitted, owed, early, hand>>
+  /\ UNCHANGED <<hung, turn, turns, marked, queue, posted, readIn, order, due, aborted, waits, twice, uncommitted, owed, early, hand>>
 
 \* The turn ends early, as a failed or cancelled request ends it. A stop,
 \* a shutdown, or a cancel also ends a wait for mail at once.
@@ -222,7 +229,7 @@ Abort ==
   /\ open' = FALSE
   /\ aborted' = aborted \cup {turn}
   /\ hand' = [hand EXCEPT !.empty = FALSE, !.waited = 0, !.gaveUp = FALSE]
-  /\ UNCHANGED <<turn, turns, marked, queue, posted, readIn, order, due, waits, twice, uncommitted, owed, early>>
+  /\ UNCHANGED <<hung, turn, turns, marked, queue, posted, readIn, order, due, waits, twice, uncommitted, owed, early>>
 
 \* The turn finishes; the mail left for it waits for the next turn.
 Finish ==
@@ -235,7 +242,17 @@ Finish ==
   /\ marked' = FALSE
   /\ uncommitted' = uncommitted + (IF Commits THEN 1 ELSE 0)
   /\ owed' = owed + (IF Commits THEN 1 ELSE 0)
-  /\ UNCHANGED <<turns, open, posted, readIn, order, due, aborted, waits, twice, early, hand>>
+  /\ UNCHANGED <<hung, turns, open, posted, readIn, order, due, aborted, waits, twice, early, hand>>
+
+\* A tool question finds the terminal gone (`askTerminalMcpQuestion` marks it, and
+\* the mail loop in src/core/cli/cli_ask.zig ends the ask with 129 before it
+\* starts another turn). The mark records the turns main had then.
+HangUp ==
+  /\ HangUps
+  /\ turns > 0
+  /\ hung = 0
+  /\ hung' = turns
+  /\ UNCHANGED <<turn, turns, open, marked, queue, posted, readIn, order, due, aborted, waits, twice, uncommitted, owed, early, hand>>
 
 \* Between turns, the oldest waiting mail starts main's next turn.
 NextTurn ==
@@ -244,6 +261,7 @@ NextTurn ==
   /\ turns < MaxTurns
   /\ queue # <<>>
   /\ (owed = 0 \/ Bug = "no_gate")
+  /\ (hung = 0 \/ Bug = "hangup_next_turn")
   /\ early' = (early \/ owed > 0)
   /\ turn' = turns + 1
   /\ turns' = turns + 1
@@ -251,7 +269,7 @@ NextTurn ==
   /\ marked' = Marks
   /\ queue' = Tail(queue)
   /\ Read(<<Head(queue).m>>, turns + 1)
-  /\ UNCHANGED <<posted, due, aborted, waits, uncommitted, owed, hand>>
+  /\ UNCHANGED <<hung, posted, due, aborted, waits, uncommitted, owed, hand>>
 
 \* `wait` wakes on waiting mail and says whether it follows. Its return
 \* that asks the model to answer the user first takes no mail, so it is
@@ -264,7 +282,7 @@ Wait ==
   /\ LET said == IF Bug \in {"today", "wait_always_follows"} \/ Joined # <<>>
                  THEN "follows" ELSE "next"
      IN waits' = waits \cup {[t |-> turn, mail |-> Range(Mails(queue)), said |-> said]}
-  /\ UNCHANGED <<turn, turns, open, marked, queue, posted, readIn, order, due, aborted, twice, uncommitted, owed, early, hand>>
+  /\ UNCHANGED <<hung, turn, turns, open, marked, queue, posted, readIn, order, due, aborted, twice, uncommitted, owed, early, hand>>
 
 \* The main loop commits a finished turn to the session and acknowledges it
 \* (`appendFinishedPrompt`), whether the commit worked or failed. An
@@ -273,7 +291,7 @@ Commit ==
   /\ uncommitted > 0
   /\ uncommitted' = uncommitted - 1
   /\ owed' = IF Bug = "stuck_gate" \/ owed = 0 THEN owed ELSE owed - 1
-  /\ UNCHANGED <<turn, turns, open, marked, queue, posted, readIn, order, due, aborted, waits, twice, early, hand>>
+  /\ UNCHANGED <<hung, turn, turns, open, marked, queue, posted, readIn, order, due, aborted, waits, twice, early, hand>>
 
 \* The main loop drops a finished turn without committing it, as a cancel or a
 \* session switch drops the one the pacer held, or a drain that cannot save
@@ -283,14 +301,14 @@ Drop ==
   /\ uncommitted > 0
   /\ uncommitted' = uncommitted - 1
   /\ owed' = IF Bug = "drop_unacknowledged" \/ owed = 0 THEN owed ELSE owed - 1
-  /\ UNCHANGED <<turn, turns, open, marked, queue, posted, readIn, order, due, aborted, waits, twice, early, hand>>
+  /\ UNCHANGED <<hung, turn, turns, open, marked, queue, posted, readIn, order, due, aborted, waits, twice, early, hand>>
 
 \* The limit passes with the commit still owed: the gate forgets it and lets
 \* the mail start the next turn, as before the gate (`commit_gate_expired`).
 Expire ==
   /\ owed > 0
   /\ owed' = 0
-  /\ UNCHANGED <<turn, turns, open, marked, queue, posted, readIn, order, due, aborted, waits, twice, uncommitted, early, hand>>
+  /\ UNCHANGED <<hung, turn, turns, open, marked, queue, posted, readIn, order, due, aborted, waits, twice, uncommitted, early, hand>>
 
 \* The host queues a subagent's mail in its hand-off (`postDelivery`), on the
 \* subagent's thread. Only the main loop posts it to the worker.
@@ -299,7 +317,7 @@ Queue(m) ==
   /\ turns > 0
   /\ m \notin Range(posted) \cup Range(hand.list)
   /\ hand' = [hand EXCEPT !.list = Append(@, m)]
-  /\ UNCHANGED <<turn, turns, open, marked, queue, posted, readIn, order, due, aborted, waits, twice, uncommitted, owed, early>>
+  /\ UNCHANGED <<hung, turn, turns, open, marked, queue, posted, readIn, order, due, aborted, waits, twice, uncommitted, owed, early>>
 
 \* The main loop posts the oldest mail in the hand-off to the worker's queue
 \* (`deliverReports`), and only then takes it off the list.
@@ -308,7 +326,7 @@ Deliver ==
   /\ hand.list # <<>>
   /\ Arrive(Head(hand.list))
   /\ hand' = [hand EXCEPT !.list = Tail(@)]
-  /\ UNCHANGED <<turn, turns, open, marked, readIn, order, aborted, waits, twice, uncommitted, owed, early>>
+  /\ UNCHANGED <<hung, turn, turns, open, marked, readIn, order, aborted, waits, twice, uncommitted, owed, early>>
 
 \* The turn's step ends with an empty reply, the finish reason `other` and no
 \* text or tool call. The worker now decides between waiting for mail,
@@ -319,7 +337,7 @@ EmptyReply ==
   /\ open
   /\ ~hand.empty
   /\ hand' = [hand EXCEPT !.empty = TRUE]
-  /\ UNCHANGED <<turn, turns, open, marked, queue, posted, readIn, order, due, aborted, waits, twice, uncommitted, owed, early>>
+  /\ UNCHANGED <<hung, turn, turns, open, marked, queue, posted, readIn, order, due, aborted, waits, twice, uncommitted, owed, early>>
 
 \* The worker waits on its condition for the mail in the hand-off, and a tick
 \* of the bound passes. A wait ends when mail joins the turn, which signals
@@ -334,7 +352,7 @@ Tick ==
   /\ ~hand.gaveUp
   /\ (hand.waited < MaxWait \/ Bug = "unbounded_wait")
   /\ hand' = [hand EXCEPT !.waited = @ + 1, !.pointless = @ \/ ~NothingOlder]
-  /\ UNCHANGED <<turn, turns, open, marked, queue, posted, readIn, order, due, aborted, waits, twice, uncommitted, owed, early>>
+  /\ UNCHANGED <<hung, turn, turns, open, marked, queue, posted, readIn, order, due, aborted, waits, twice, uncommitted, owed, early>>
 
 \* The bound passes with the mail still in the hand-off: the wait ends, and
 \* the worker logs that the mail did not land in time.
@@ -348,7 +366,7 @@ GiveUp ==
   /\ ~hand.gaveUp
   /\ hand.waited = MaxWait
   /\ hand' = [hand EXCEPT !.gaveUp = TRUE]
-  /\ UNCHANGED <<turn, turns, open, marked, queue, posted, readIn, order, due, aborted, waits, twice, uncommitted, owed, early>>
+  /\ UNCHANGED <<hung, turn, turns, open, marked, queue, posted, readIn, order, due, aborted, waits, twice, uncommitted, owed, early>>
 
 \* The worker's check as the empty reply's step ends, once it waits for
 \* nothing more (`takeSteeringBoundaryIntoInner`, finalizing): it takes the
@@ -373,8 +391,8 @@ Decide ==
         /\ open' = FALSE
         /\ hand' = [hand EXCEPT !.empty = FALSE, !.waited = 0, !.gaveUp = FALSE,
                      !.nudges = @ \cup {[t |-> turn, listed |-> Range(hand.list), gaveUp |-> hand.gaveUp, behind |-> ~NothingOlder]}]
-        /\ UNCHANGED <<queue, readIn, order, twice>>
-  /\ UNCHANGED <<turn, turns, marked, posted, due, aborted, waits, uncommitted, owed, early>>
+        /\ UNCHANGED <<hung, queue, readIn, order, twice>>
+  /\ UNCHANGED <<hung, turn, turns, marked, posted, due, aborted, waits, uncommitted, owed, early>>
 
 Next ==
   \/ UserTurn
@@ -394,6 +412,7 @@ Next ==
   \/ Commit
   \/ Drop
   \/ Expire
+  \/ HangUp
 
 Spec == Init /\ [][Next]_vars
 
@@ -410,6 +429,7 @@ TypeOK ==
   /\ uncommitted \in 0..MaxTurns
   /\ owed \in 0..MaxTurns
   /\ early \in BOOLEAN
+  /\ hung \in 0..MaxTurns
   /\ Range(hand.list) \subseteq Mail
   /\ hand.empty \in BOOLEAN
   /\ hand.waited \in 0..(MaxWait + 1)
@@ -446,5 +466,9 @@ NoNudgeWithMail == \A n \in hand.nudges : n.listed = {} \/ n.gaveUp \/ n.behind
 WaitBounded == hand.waited <= MaxWait
 
 NoPointlessWait == ~hand.pointless
+
+\* Once a tool question finds the terminal gone, main starts no turn
+\* (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+NoTurnAfterHangUp == hung # 0 => turns = hung
 
 =============================================================================

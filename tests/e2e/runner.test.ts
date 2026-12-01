@@ -14,6 +14,7 @@ import {
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
+  shellQuote,
 } from "./tmux-helpers";
 import { type FakeVercelLogEntry, tarEntries } from "./fixtures/fake-vercel-api";
 import {
@@ -249,7 +250,7 @@ async function tuiShellSchema(runnerOn: boolean): Promise<ShellSchema> {
   const gateway = startFakeGateway([fakeGatewayFinalText("Schema checked.\n"), fakeGatewayFinalText("Schema checked.\n")]);
   gateways.push(gateway);
   const session = await TmuxSession.create({
-    cmd: FX_BIN,
+    cmd: shellQuote(FX_BIN),
     cwd: workspace,
     env: gatewayEnv(home, gateway),
     width: 112,
@@ -303,9 +304,10 @@ async function withSandboxFixture(
   sandboxOn = true,
   setup?: RemoteSetupFixture,
   homeViaLink = false,
+  homeName = "home",
 ) {
   const root = createDir();
-  const home = join(root, "home");
+  const home = join(root, homeName);
   const repo = join(root, "repo");
   // The fake maps this root's Mac paths to its own folder, so a command's mkdir and the
   // push agree on one path. A test that brings its own setup keeps it.
@@ -935,7 +937,13 @@ async function acpRun(
     permissionOption?: (params: Record<string, any>) => string;
     env?: Record<string, string | undefined>;
   } = {},
-): Promise<{ elicitations: AcpElicitation[]; stopReasons: string[]; permissions: Array<Record<string, any>> }> {
+): Promise<{
+  elicitations: AcpElicitation[];
+  stopReasons: string[];
+  permissions: Array<Record<string, any>>;
+  updates: Array<Record<string, any>>;
+  sessionId: string;
+}> {
   const env: Record<string, string> = {};
   const merged = {
     ...gatewayEnv(fixture.home, fixture.gateway),
@@ -951,6 +959,7 @@ async function acpRun(
   const elicitations: AcpElicitation[] = [];
   const stopReasons: string[] = [];
   const permissions: Array<Record<string, any>> = [];
+  const updates: Array<Record<string, any>> = [];
   let turn = 0;
   let nextId = 1;
   let buffer = "";
@@ -969,6 +978,8 @@ async function acpRun(
         const params = message.params ?? {};
         elicitations.push({ turn, message: params.message, params });
         send({ id: message.id, result: answer(params) });
+      } else if (message.method === "session/update") {
+        updates.push(message as Record<string, any>);
       } else if (message.method === "session/request_permission" && message.id !== undefined) {
         const params = message.params ?? {};
         permissions.push(params);
@@ -1000,7 +1011,7 @@ async function acpRun(
     stopReasons.push(String(result.stopReason));
   }
   proc.stdin!.end();
-  return { elicitations, stopReasons, permissions };
+  return { elicitations, stopReasons, permissions, updates, sessionId: created.sessionId };
 }
 
 describe("a command grant names its placement and project (A1, AC-13)", () => {
@@ -1027,6 +1038,145 @@ describe("a command grant names its placement and project (A1, AC-13)", () => {
         expect((toolTexts(fixture.gateway).match(/same-command/g) ?? []).length).toBeGreaterThanOrEqual(2);
       },
     );
+  }, TIMEOUT * 3);
+});
+
+// ---- FXC-2596: a hostile refusal reaches the model encoded and the person plain ----
+
+// The text as it sits inside a JSON string, without the quotes.
+function jsonText(text: string): string {
+  return JSON.stringify(text).slice(1, -1);
+}
+
+// The lines of every saved session log under the fixture's home.
+function savedLogLines(home: string): string[] {
+  const logs = (readdirSync(join(home, ".fx"), { recursive: true }) as string[]).filter((name) => basename(name) === "log.jsonl");
+  return logs.flatMap((name) =>
+    readFileSync(join(home, ".fx", name), "utf8")
+      .split("\n")
+      .filter((line) => line.length > 0),
+  );
+}
+
+// `session/load` in a new `fx acp` process: the session/update notifications it replays.
+async function acpLoadUpdates(fixture: Fixture, sessionId: string): Promise<Array<Record<string, any>>> {
+  const merged = {
+    ...gatewayEnv(fixture.home, fixture.gateway),
+    ...fixture.setup.env,
+    FX_PERMISSION_MODE: "full-access",
+    PATH: process.env.PATH,
+  };
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(merged)) if (value !== undefined) env[key] = value;
+  const proc = spawn(FX_BIN, ["acp"], { cwd: fixture.workspace, env, stdio: ["pipe", "pipe", "pipe"] });
+  children.push(proc);
+  const received: Array<Record<string, any>> = [];
+  const waiting = new Map<number, () => void>();
+  let buffer = "";
+  proc.stdout!.on("data", (chunk: Buffer) => {
+    buffer += chunk.toString();
+    const lines = buffer.split("\n");
+    buffer = lines.pop() ?? "";
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      const message = JSON.parse(line) as Record<string, any>;
+      received.push(message);
+      if (message.method === undefined) waiting.get(message.id)?.();
+    }
+  });
+  const responseTo = (id: number) =>
+    new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`ACP response ${id} timed out`)), TIMEOUT);
+      waiting.set(id, () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  const send = (message: object) => proc.stdin!.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+  const initialized = responseTo(1);
+  send({ id: 1, method: "initialize", params: { protocolVersion: 1, clientCapabilities: {} } });
+  await initialized;
+  const loaded = responseTo(2);
+  send({ id: 2, method: "session/load", params: { sessionId, mcpServers: [] } });
+  await loaded;
+  proc.stdin!.end();
+  return received.filter((message) => message.method === "session/update");
+}
+
+// One refused shell run, in the sandbox fixture. `fx ask --json` gets the encoded model text
+// and saves the plain text; ACP shows the plain text live and after session/load.
+async function expectHostileRefusal(options: {
+  call: string;
+  input: object;
+  config: (repo: string) => object;
+  homeName?: string;
+  encoded: string;
+  plain: string;
+}) {
+  await withSandboxFixture(
+    [
+      fakeGatewayToolCall(`${options.call}_ask`, "shell", options.input),
+      fakeGatewayFinalText("done\n"),
+      fakeGatewayToolCall(`${options.call}_acp`, "shell", options.input),
+      fakeGatewayFinalText("done\n"),
+    ],
+    async (fixture) => {
+      const modelText = await askSandbox(fixture);
+      expect(modelText).toContain(options.encoded);
+      expect(modelText).not.toContain("\u001b");
+
+      const displays = savedLogLines(fixture.home).filter((line) => line.includes('"tool_display_output"'));
+      expect(displays.some((line) => line.includes(jsonText(options.plain)))).toBe(true);
+      expect(displays.some((line) => line.includes("\\u001b"))).toBe(false);
+
+      const run = await acpRun(fixture, ["Run it."], () => "", { permissionMode: "full-access" });
+      const failedUpdates = (updates: Array<Record<string, any>>) =>
+        updates
+          .filter(
+            (message) =>
+              message.params?.update?.sessionUpdate === "tool_call_update" &&
+              message.params?.update?.toolCallId === `${options.call}_acp`,
+          )
+          .map((message) => JSON.stringify(message.params.update));
+      const live = failedUpdates(run.updates);
+      expect(live.some((update) => update.includes(jsonText(options.plain)))).toBe(true);
+      expect(live.some((update) => update.includes("\\u001b"))).toBe(false);
+
+      const replayed = failedUpdates(await acpLoadUpdates(fixture, run.sessionId));
+      expect(replayed.some((update) => update.includes(jsonText(options.plain)))).toBe(true);
+      expect(replayed.some((update) => update.includes("\\u001b"))).toBe(false);
+    },
+    options.config,
+    true,
+    undefined,
+    false,
+    options.homeName,
+  );
+}
+
+describe("FXC-2596: a hostile sandbox config or provider refusal shows plain text to the person", () => {
+  test("a config path with ESC, BEL, LF and a quote: the model gets it encoded, the log and ACP plain", async () => {
+    await expectHostileRefusal({
+      call: "call_hostile_config",
+      input: { command: "echo hostile-config" },
+      config: () => ({ rules: [{ command: "echo hostile*", runner: "sandbox" }] }),
+      homeName: 'bad\x1b[31m\x07\n"cfg',
+      encoded: "bad&#x1b;[31m&#x07;&#x0a;&quot;cfg/.fx/sandbox/config.json",
+      plain: 'bad\\x1b[31m\\x07\\x0a"cfg/.fx/sandbox/config.json',
+    });
+  }, TIMEOUT * 3);
+
+  test("a provider path with ESC, BEL, LF and a quote: the model gets it encoded, the log and ACP plain", async () => {
+    await expectHostileRefusal({
+      call: "call_hostile_provider",
+      input: { command: "echo hostile-provider", runner: "remote" },
+      // A short fixed path, as the unit tests use: ACP shows only the first 200
+      // bytes of a failure, and a long temp folder (as on macOS) would push the
+      // hostile name past them.
+      config: () => ({ provider: ['/no/such/bad\x1b[31m\x07\n"prov'] }),
+      encoded: "bad&#x1b;[31m&#x07;&#x0a;&quot;prov is not an executable file",
+      plain: 'bad\\x1b[31m\\x07\\x0a"prov is not an executable file',
+    });
   }, TIMEOUT * 3);
 });
 
@@ -1913,7 +2063,7 @@ describe("login changes, first use, the model's view and include (V1, R5, AC-5, 
         async (fixture) => {
           rmSync(join(fixture.home, ".fx", "sandbox"), { recursive: true, force: true });
           const session = await TmuxSession.create({
-            cmd: `${FX_BIN} ask --permission-mode full-access "Run it."`,
+            cmd: `${shellQuote(FX_BIN)} ask --permission-mode full-access "Run it."`,
             cwd: fixture.workspace,
             width: 200,
             env: { ...gatewayEnv(fixture.home, fixture.gateway), ...setup.env },
@@ -1946,7 +2096,7 @@ describe("login changes, first use, the model's view and include (V1, R5, AC-5, 
         async (fixture) => {
           rmSync(join(fixture.home, ".fx", "sandbox"), { recursive: true, force: true });
           const session = await TmuxSession.create({
-            cmd: FX_BIN,
+            cmd: shellQuote(FX_BIN),
             cwd: fixture.workspace,
             width: 200,
             env: { ...gatewayEnv(fixture.home, fixture.gateway), ...setup.env, FX_PERMISSION_MODE: "full-access" },
@@ -1985,13 +2135,13 @@ describe("login changes, first use, the model's view and include (V1, R5, AC-5, 
           }
           if (body.includes("config-set-call")) return fakeGatewayFinalText("Team set to fx-second-team.\n");
           return fakeGatewayToolCall("config-set-call", "shell", {
-            command: `${FX_BIN} config set sandbox_team ${fakeSecondTeam.slug}`,
+            command: `${shellQuote(FX_BIN)} config set sandbox_team ${fakeSecondTeam.slug}`,
           });
         },
         async (fixture) => {
           rmSync(join(fixture.home, ".fx", "sandbox"), { recursive: true, force: true });
           const session = await TmuxSession.create({
-            cmd: FX_BIN,
+            cmd: shellQuote(FX_BIN),
             cwd: fixture.workspace,
             width: 200,
             env: { ...gatewayEnv(fixture.home, fixture.gateway), ...setup.env, FX_PERMISSION_MODE: "full-access" },
@@ -2024,7 +2174,7 @@ describe("remote setup in a terminal (AC-25)", () => {
         shellCall({ command: "printf 'tui%s\\n' ok-42", runner: "remote" }),
         async (fixture) => {
           const session = await TmuxSession.create({
-            cmd: `${FX_BIN} ask --permission-mode full-access "Run it."`,
+            cmd: `${shellQuote(FX_BIN)} ask --permission-mode full-access "Run it."`,
             cwd: fixture.workspace,
             width: 200,
             env: { ...gatewayEnv(fixture.home, fixture.gateway), ...setup.env },
@@ -2051,7 +2201,6 @@ describe("remote setup in a terminal (AC-25)", () => {
   }, TIMEOUT * 3);
 
   test.skipIf(!tmuxAvailable())("AC-25: width 120 keeps the copy Reason line and the remote command output intact without garbling", async () => {
-    const shellQuote = (value: string): string => `'${value.replace(/'/g, "'\\''")}'`;
     await withSetup({ teams: [teamWithSandbox(fakeTeam)] }, async (setup) => {
       await withSandboxFixture(
         [
@@ -2115,7 +2264,6 @@ describe("remote setup in a terminal (AC-25)", () => {
   }, TIMEOUT * 3);
 
   test.skipIf(!tmuxAvailable())("AC-25: width 80 keeps the copy Reason line and the remote command output intact without garbling", async () => {
-    const shellQuote = (value: string): string => `'${value.replace(/'/g, "'\\''")}'`;
     await withSetup({ teams: [teamWithSandbox(fakeTeam)] }, async (setup) => {
       await withSandboxFixture(
         [
@@ -2189,7 +2337,7 @@ describe("remote setup in a terminal (AC-25)", () => {
         ],
         async (fixture) => {
           const session = await TmuxSession.create({
-            cmd: `${FX_BIN} ask --no-save --permission-mode full-access "Run two commands."`,
+            cmd: `${shellQuote(FX_BIN)} ask --no-save --permission-mode full-access "Run two commands."`,
             cwd: fixture.workspace,
             env: { ...gatewayEnv(fixture.home, fixture.gateway), ...setup.env },
           });
@@ -3758,9 +3906,8 @@ describe("a placed run's result through the host: the runner's lines pass throug
 // `fx ask` as a person runs it in a terminal: its exit code is printed on a line of its
 // own, and the pane stays after fx exits, so the scrollback can be read at the end.
 function askInTerminal(): string {
-  const quote = (value: string): string => `'${value.replace(/'/g, "'\\''")}'`;
-  const script = `${quote(FX_BIN)} ask --permission-mode full-access ${quote("Run it.")}; code=$?; printf '\\n__FX_EXIT_%s__\\n' "$code"; exit "$code"`;
-  return `/bin/sh -c ${quote(script)}`;
+  const script = `${shellQuote(FX_BIN)} ask --permission-mode full-access ${shellQuote("Run it.")}; code=$?; printf '\\n__FX_EXIT_%s__\\n' "$code"; exit "$code"`;
+  return `/bin/sh -c ${shellQuote(script)}`;
 }
 
 describe("the notice of a shell run reaches the person in the TUI and in plain fx ask (D7)", () => {
@@ -3772,7 +3919,7 @@ describe("the notice of a shell run reaches the person in the TUI and in plain f
       shellCall({ command: "uname -s", runner: "remote" }),
       async (fixture) => {
         const session = await TmuxSession.create({
-          cmd: FX_BIN,
+          cmd: shellQuote(FX_BIN),
           cwd: fixture.workspace,
           width: 200,
           env: { ...gatewayEnv(fixture.home, fixture.gateway), ...fixture.setup.env, FX_PERMISSION_MODE: "full-access" },
@@ -3849,7 +3996,7 @@ describe("shell rows and group headers name non-local runners (D8)", () => {
         ],
         async (fixture) => {
           const session = await TmuxSession.create({
-            cmd: FX_BIN,
+            cmd: shellQuote(FX_BIN),
             cwd: fixture.workspace,
             width: 200,
             env: { ...gatewayEnv(fixture.home, fixture.gateway), ...fixture.setup.env, FX_PERMISSION_MODE: "full-access" },
@@ -3886,7 +4033,7 @@ describe("shell rows and group headers name non-local runners (D8)", () => {
         ],
         async (fixture) => {
           const session = await TmuxSession.create({
-            cmd: FX_BIN,
+            cmd: shellQuote(FX_BIN),
             cwd: fixture.workspace,
             width: 200,
             env: { ...gatewayEnv(fixture.home, fixture.gateway), ...fixture.setup.env, FX_PERMISSION_MODE: "full-access" },

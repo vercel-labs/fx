@@ -1458,11 +1458,7 @@ pub fn publishSubagentCompletionPreview(
             arena,
             call,
             null,
-            try tooling_presentation.subagentFailureLabel(
-                arena,
-                call,
-                result.model_output,
-            ),
+            try tooling_presentation.subagentFailureLabel(call, result.model_output),
             advertised_dynamic_tool_names,
         ),
     };
@@ -1502,6 +1498,13 @@ pub fn finishExecutedToolStatus(
     else
         null;
     const outcome_decision = command_decision orelse terminal_action_decision;
+    // Only the prepared display text is shown: `prepareToolExecutionOutput`
+    // sanitizes it and leaves it out when the result was truncated, so the
+    // row and Ctrl+O stay within `max_tool_result_bytes`.
+    const display_result = if (result.status == .failure)
+        result_memory.display_output orelse safe_result
+    else
+        safe_result;
     const base_line = if (try tooling_presentation.subagentStatusLine(arena, call, result.model_output)) |line|
         line
     else if (outcome_decision) |decision| blk: {
@@ -1534,16 +1537,16 @@ pub fn finishExecutedToolStatus(
                 arena,
                 call,
                 display_target,
-                try tooling_presentation.subagentFailureLabel(arena, call, safe_result),
+                try tooling_presentation.subagentFailureLabel(call, display_result),
                 advertised_dynamic_tool_names,
             );
             if (std.mem.eql(u8, call.name, "shell")) {
-                if (try tool_result_errors.isTerminalEndedFailure(arena, safe_result)) {
+                if (try tool_result_errors.isTerminalEndedFailure(arena, display_result)) {
                     break :blk try arena.print("{s} · ended when fx exited", .{base});
                 }
                 if (try tool_result_errors.inspectTerminalActionFieldCorrection(
                     arena,
-                    safe_result,
+                    display_result,
                 )) |correction| {
                     break :blk try arena.print(
                         "{s} · {d} invalid field{s}",
@@ -1559,7 +1562,7 @@ pub fn finishExecutedToolStatus(
                 arena,
                 call,
                 result,
-                safe_result,
+                display_result,
                 advertised_dynamic_tool_names,
             )) orelse break :blk base;
             if (detail.len == 0) break :blk base;
@@ -1583,12 +1586,14 @@ pub fn finishExecutedToolStatus(
         arena,
         call,
         activity_kind,
-        if (shell_command) result.model_output else safe_result,
+        if (shell_command) (result_memory.display_output orelse result.model_output) else display_result,
     );
     var presentation_memory = result_memory;
-    if (shell_command) {
+    if (shell_command or (result.status == .failure and result_memory.display_output != null)) {
         presentation_memory.output_handle = null;
         presentation_memory.preview = presentation_result;
+    }
+    if (shell_command) {
         presentation_memory.notice = try tool_result_notice.visibleNotice(arena, result.model_output);
     }
     if (call.command_placement) |placement| {
@@ -3496,6 +3501,38 @@ test "subagent completion preview updates progress without publishing a terminal
             try std.testing.expectEqualStrings("● reviewer still running · inspect auth", progress.text);
         },
         else => return error.TestExpectedEqual,
+    }
+}
+
+test "a subagent row reads its result without keeping a parse of it in the turn" {
+    const note = text_utils.repeat("a line\\n", 4096);
+    const call = ToolCall{
+        .id = "child",
+        .name = "subagent",
+        .arguments_json = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"inspect auth\"}",
+    };
+    const cases = [_]struct { result: ToolExecutionResult, line: []const u8 }{
+        // The status line reads the result.
+        .{ .result = .{ .model_output = "{\"ok\":true,\"pending\":true,\"note\":\"" ++ note ++ "\"}" }, .line = "● reviewer still running · inspect auth" },
+        // The status line reads it and finds nothing; the failure label reads it again.
+        .{ .result = .{ .status = .failure, .model_output = "{\"ok\":false,\"error_code\":\"child_busy\",\"note\":\"" ++ note ++ "\"}" }, .line = "Busy subagent" },
+    };
+    for (cases) |case| {
+        var capture = ProvisionalStatusTestCapture{ .alloc = std.testing.allocator };
+        defer capture.deinit();
+        const hooks = capture.hooks();
+        var turn: testing_allocator.TurnArena = .init();
+        defer turn.deinit();
+        // The agent loop passes its turn's arena.
+        try std.testing.expect(try publishSubagentCompletionPreview(&hooks, turn.allocator(), 3, call, case.result, &.{}));
+        try std.testing.expectEqual(@as(usize, 1), capture.events.items.len);
+        switch (capture.events.items[0]) {
+            .progress => |progress| try std.testing.expectEqualStrings(case.line, progress.text),
+            else => return error.TestExpectedEqual,
+        }
+        // The turn keeps the row. Each parse of the 28 KiB result went back
+        // when its helper returned.
+        try std.testing.expect(turn.requested_bytes < 1024);
     }
 }
 

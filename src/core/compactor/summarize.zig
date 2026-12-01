@@ -587,7 +587,10 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
                 trace.log(false, "compaction notes follow-up: missing_turns={d} summary_missing={} noted={d} reply_bytes={d}", .{ asked_turns.len, summary_missing, more.written.noted.len, more.bytes });
                 read = try merged(scratch, read, more.written);
             } else |err| switch (err) {
-                error.Cancelled, error.OutOfMemory => |fatal| return fatal,
+                error.OutOfMemory => |fatal| return fatal,
+                // The first notes stand on their own, so a cancel ends only
+                // the follow-up, as any other failure of it does.
+                error.Cancelled => trace.log(false, "compaction notes follow-up cancelled; keeping the first notes", .{}),
                 else => trace.log(true, "compaction notes follow-up failed err={s}; keeping the first notes", .{@errorName(err)}),
             }
         }
@@ -1531,6 +1534,9 @@ const FakeModel = struct {
     reply: []const u8 = sample_notes,
     replies: []const []const u8 = &.{},
     fail: ?ModelError = null,
+    /// Cancels this call and every one after it, as a cancel while the
+    /// request waits does.
+    cancel_from_call: ?usize = null,
     /// Fails only the requests sent after the conversation.
     fail_after_conversation: bool = false,
     /// Refuses as too long every request over this many estimated tokens.
@@ -1571,6 +1577,7 @@ const FakeModel = struct {
         self.seen_user.clearRetainingCapacity();
         try self.seen_user.appendSlice(testing.allocator, prompt.user);
         if (self.fail) |err| return err;
+        if (self.cancel_from_call) |first| if (self.calls >= first) return error.Cancelled;
         if (self.too_long_over) |limit| if (tokens(&.{ prompt.system, prompt.user }) > limit) return error.SummaryTooLong;
         if (prompt.after_conversation) {
             self.after_conversation_calls += 1;
@@ -1806,6 +1813,33 @@ test "a request after the conversation that fails or does not fit writes the tur
     try testing.expectEqual(@as(usize, 1), cramped.calls);
     try testing.expectEqual(@as(usize, 0), cramped.after_conversation_calls);
     try testing.expect(std.mem.startsWith(u8, cramped.seen_user.items, "[Turn 1]\n"));
+}
+
+test "a cancel during the follow-up keeps the notes the first reply wrote" {
+    const turns = [_]Turn{ workedTurn("first", "call-1", "one"), workedTurn("second", "call-2", "two") };
+    var model = FakeModel{
+        .reply = "Turn 2\nIn between: Ran make again.\nT2: second build\n\nFacts:\nF1 (T2): the second build printed two",
+        .cancel_from_call = 2,
+    };
+    defer model.deinit();
+    var result = try compact(testing.allocator, .{ .model = "m", .turns = &turns }, model.model(), null);
+    defer result.deinit();
+
+    // Turn 1 was left out, so fx asked once more, and that request was
+    // cancelled. The first reply's notes stand, as when the follow-up fails.
+    try testing.expectEqual(@as(usize, 2), model.calls);
+    try testing.expectEqualStrings("", result.compacted.turns[0].work);
+    try testing.expectEqualStrings("Ran make again.", result.compacted.turns[1].work);
+    try testing.expectEqual(@as(usize, 1), result.compacted.entries.len);
+    try testing.expectEqualStrings("F1", result.compacted.entries[0].id);
+}
+
+test "a cancel during the first notes request cancels the compaction" {
+    const turns = [_]Turn{ workedTurn("first", "call-1", "one"), workedTurn("second", "call-2", "two") };
+    var model = FakeModel{ .cancel_from_call = 1 };
+    defer model.deinit();
+    try testing.expectError(error.Cancelled, compact(testing.allocator, .{ .model = "m", .turns = &turns }, model.model(), null));
+    try testing.expectEqual(@as(usize, 1), model.calls);
 }
 
 test "a follow-up after the conversation lists only the skipped turns, findable" {

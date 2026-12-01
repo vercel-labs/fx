@@ -15,7 +15,7 @@ permissions:
 jobs:
   dispatch:
     name: Dispatch macOS for ci:macos label
-    if: ${{ github.event.label.name == 'ci:macos' && github.event.pull_request.head.repo.full_name == github.repository }}
+    if: ${{ github.event.label.name == 'ci:macos' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.state == 'open' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

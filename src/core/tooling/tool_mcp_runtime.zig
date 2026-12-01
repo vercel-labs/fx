@@ -63,7 +63,9 @@ pub const Binding = types.McpToolBinding;
 
 /// Who reads a call's result.
 pub const ResultView = enum {
-    /// A command, through `fx mcp call`: every content item the server sent.
+    /// A command, through `fx mcp call`: not an envelope but the data itself,
+    /// from every content item the server sent (`src/core/mcp/tool_result.zig`
+    /// `commandData`).
     as_sent,
     /// The model: a text item that only repeats `structuredContent` goes when the
     /// structured copy reaches the model whole (`src/core/mcp/tool_result.zig`).
@@ -152,6 +154,9 @@ pub const InputResponder = struct {
     /// Tells the user, where this surface shows MCP warnings, that fx declined a question it could not take.
     /// The text is fx's reason (`elicitation_interaction.declinedText`), safe for a terminal, and valid for the call.
     declined_notice: ?*const fn (*anyopaque, text: []const u8) void = null,
+    /// Set (release) once the terminal behind this responder has hung up. A reader on another task checks it
+    /// with an acquire load, so a question is not asked again on a dead terminal.
+    hung_up: ?*const std.atomic.Value(bool) = null,
 
     pub fn finish(self: InputResponder, alloc: Allocator, origin: InputOrigin, outcome: ContinuationTerminal) void {
         const callback = self.continuation_terminal orelse return;
@@ -385,9 +390,10 @@ pub fn isAvailableDynamicTool(input: AvailabilityInput, name: []const u8) bool {
 
 /// The result of a direct call of an MCP tool the request didn't send. The
 /// name is the model's, so it is written as visible text.
-pub fn notSelectedOutput(arena: Allocator, name: []const u8) ![]const u8 {
+pub fn notSelectedOutputTexts(arena: Allocator, name: []const u8) !model_context_encoding.ModelAndDisplay {
     const shown = model_context_encoding.scalar(name);
-    return arena.print(
+    return model_context_encoding.formatModelAndDisplay(
+        arena,
         "{f} is not one of the tools in this request. Open it with toolbox to see its arguments, then call toolbox with run: \"{f}\" and those arguments.",
         .{ shown, shown },
     );
@@ -396,7 +402,7 @@ pub fn notSelectedOutput(arena: Allocator, name: []const u8) ![]const u8 {
 test "a direct call of a tool the request didn't send names it as visible text" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const text = try notSelectedOutput(arena_state.allocator(), "mcp_x\x00y");
+    const text = (try notSelectedOutputTexts(arena_state.allocator(), "mcp_x\x00y")).model;
     try std.testing.expect(std.mem.find(u8, text, "mcp_x&#x00;y is not one of the tools") != null);
     for (text) |byte| try std.testing.expect(byte >= 0x20);
 }

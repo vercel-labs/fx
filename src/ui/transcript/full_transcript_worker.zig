@@ -271,6 +271,7 @@ pub const Task = struct {
             if (self.source.capability) |*capability| capability else null,
             self.source.request.cols,
             &checkpoint,
+            self.source.presentation.bookmark_command_line,
         ) catch |err| {
             self.failure = err;
             self.done.store(true, .release);

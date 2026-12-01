@@ -4,6 +4,7 @@ const builtin = @import("builtin");
 const diff_mod = @import("../output/diff.zig");
 const file_mutation_contract = @import("file_mutation_contract.zig");
 const io_mod = @import("../shared/io.zig");
+const testing_fifo = @import("../shared/testing_fifo.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const pathing = @import("../workspace/pathing.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -192,6 +193,10 @@ pub fn resetTargetResolutionCheckCountForTest() void {
 pub fn targetResolutionCheckCountForTest() usize {
     return if (builtin.is_test) target_resolution_check_count else 0;
 }
+
+const AfterTargetStatHook = *const fn (dir: std.Io.Dir, name: []const u8) void;
+var after_target_stat_hook_for_test: if (builtin.is_test) ?AfterTargetStatHook else void =
+    if (builtin.is_test) null else {};
 
 pub fn prepare(
     call_alloc: std.mem.Allocator,
@@ -416,11 +421,9 @@ const ApplyResources = struct {
 };
 
 pub fn verifyFreshness(
-    call_alloc: std.mem.Allocator,
     call: types.ToolCall,
     authorization: file_mutation_contract.FileExecutionAuthorization,
-) FileMutationApplyError!?ApplyRejection {
-    _ = call_alloc;
+) ?ApplyRejection {
     const prepared = authorization.prepared orelse {
         return .{ .reason = .binding_mismatch, .created_parent_residue = &.{} };
     };
@@ -800,8 +803,8 @@ fn validateStagedSource(
     while (true) {
         const bytes_read = reader.interface.readSliceShort(&chunk) catch
             return .io_failure;
-        if (bytes_read == 0) break;
         hasher.update(chunk[0..bytes_read]);
+        if (bytes_read < chunk.len) break;
     }
 
     var expected_hasher = std.crypto.hash.sha2.Sha256.init(.{});
@@ -1144,8 +1147,8 @@ fn validatePreimage(
             while (true) {
                 const bytes_read = reader.interface.readSliceShort(&chunk) catch
                     break :blk .io_failure;
-                if (bytes_read == 0) break;
                 hasher.update(chunk[0..bytes_read]);
+                if (bytes_read < chunk.len) break;
             }
             if (!std.mem.eql(u8, &hasher.finalResult(), &expected.content_hash)) {
                 break :blk .stale;
@@ -1182,12 +1185,12 @@ fn validateTargetEntry(
         return .changed;
     }
 
-    var file = parent.openFile(zio, name, .{
-        .allow_directory = false,
-        .follow_symlinks = false,
-        .path_only = true,
-        .resolve_beneath = true,
-    }) catch |err| return if (pathStateChanged(err)) .changed else .io_failure;
+    // The helper never waits on a FIFO, and it reports a directory or other non-regular file as
+    // DurablePathUnsafe, which is a change here, as before.
+    var file = io_mod.openExistingReadOnlyRegularFile(parent, name, .no_follow) catch |err| return switch (err) {
+        error.DurablePathUnsafe => .changed,
+        else => if (pathStateChanged(err)) .changed else .io_failure,
+    };
     defer file.close(zio);
     const stat = file.stat(zio) catch return .io_failure;
     if (stat.kind != .file) return .changed;
@@ -1205,12 +1208,7 @@ fn observedFileIdentity(
     parent: std.Io.Dir,
     name: []const u8,
 ) ?file_mutation_contract.FileIdentity {
-    var file = parent.openFile(io_mod.getIo(), name, .{
-        .allow_directory = false,
-        .follow_symlinks = false,
-        .path_only = true,
-        .resolve_beneath = true,
-    }) catch return null;
+    var file = io_mod.openExistingReadOnlyRegularFile(parent, name, .no_follow) catch return null;
     defer file.close(io_mod.getIo());
     const stat = file.stat(io_mod.getIo()) catch return null;
     if (stat.kind != .file or stat.nlink != 1) return null;
@@ -1499,6 +1497,9 @@ fn verifyAndReadPreimage(
             return .{ .semantic_failure = identity_changed_message };
         },
     };
+    if (builtin.is_test) {
+        if (after_target_stat_hook_for_test) |hook| hook(current_dir, target_name);
+    }
     const expected_identity = expected_target_identity orelse {
         return .{ .semantic_failure = identity_changed_message };
     };
@@ -1506,10 +1507,14 @@ fn verifyAndReadPreimage(
         return .{ .semantic_failure = "file mutation preparation failed: target is not a regular file" };
     }
 
-    var file = current_dir.openFile(zio, target_name, .{
-        .allow_directory = false,
-        .follow_symlinks = false,
-    }) catch |err| {
+    var file = io_mod.openExistingReadOnlyRegularFile(
+        current_dir,
+        target_name,
+        .no_follow,
+    ) catch |err| {
+        if (err == error.DurablePathUnsafe) {
+            return .{ .semantic_failure = identity_changed_message };
+        }
         if (operationalError(err)) |operational| return operational;
         return .{ .semantic_failure = identity_changed_message };
     };
@@ -1528,23 +1533,21 @@ fn verifyAndReadPreimage(
         return .{ .semantic_failure = identity_changed_message };
     }
 
-    var read_buf: [8192]u8 = undefined;
-    var reader = file.reader(zio, &read_buf);
-    const content = reader.interface.allocRemaining(
+    var reader_err: ?anyerror = null;
+    const content = io_mod.readFileToEndWithReaderErr(
         alloc,
-        .limited(max_content_bytes + 1),
+        &file,
+        max_content_bytes + 1,
+        &reader_err,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.StreamTooLong => return .{ .semantic_failure = file_too_large_message },
         error.ReadFailed => {
-            const root = reader.err orelse return error.Unexpected;
+            const root = reader_err orelse return error.Unexpected;
             if (operationalError(root)) |operational| return operational;
             return .{ .semantic_failure = "file mutation preparation failed: unable to read the approved preimage" };
         },
     };
-    if (content.len > max_content_bytes) {
-        return .{ .semantic_failure = file_too_large_message };
-    }
 
     var content_hasher = std.crypto.hash.sha2.Sha256.init(.{});
     content_hasher.update(content);
@@ -2319,6 +2322,92 @@ test "prepare retains full review separately from the bounded approval preview" 
     try std.testing.expectEqualStrings("line 30", viewport.lines[5].text);
 }
 
+test "FXC-2444: prepare reads a preimage that grows during the read without panicking" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const initial: [100]u8 = @splat('a');
+    try createFile(&tmp, "grow.txt", &initial);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try workspaceRoot(arena, tmp);
+    const call: types.ToolCall = .{
+        .id = "grow-preimage",
+        .name = "write_file",
+        .arguments_json = try writeArgumentsJson(arena, "grow.txt", "new\n"),
+    };
+    const policy = try evaluatePolicy(arena, root, call);
+
+    const GrowAfterSize = struct {
+        const appended: [200]u8 = @splat('b');
+        var dir: std.Io.Dir = undefined;
+        var fired = false;
+
+        fn run(r: *std.Io.File.Reader) void {
+            if (fired) return;
+            fired = true;
+            _ = r.getSize() catch {};
+            var file = dir.openFile(io_mod.getIo(), "grow.txt", .{ .mode = .write_only }) catch return;
+            defer file.close(io_mod.getIo());
+            const end = file.length(io_mod.getIo()) catch return;
+            file.writePositionalAll(io_mod.getIo(), &appended, end) catch return;
+        }
+    };
+    GrowAfterSize.dir = tmp.dir;
+    GrowAfterSize.fired = false;
+    io_mod.test_after_reader_init = &GrowAfterSize.run;
+    defer io_mod.test_after_reader_init = null;
+
+    const prepared = try expectPrepared(arena, call, policy);
+    const present = prepared.preimage.present;
+    try std.testing.expectEqual(@as(usize, initial.len + GrowAfterSize.appended.len), present.content.len);
+    try std.testing.expectEqualSlices(u8, &initial, present.content[0..initial.len]);
+}
+
+test "FXC-2597: apply hashes the preimage and the staged source at each chunk edge" {
+    const sizes = [_]usize{ 0, 8191, 8192, 8193 };
+    for (sizes) |size| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var call_arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer call_arena_state.deinit();
+        var result_arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer result_arena_state.deinit();
+        const call_alloc = call_arena_state.allocator();
+        const result_alloc = result_arena_state.allocator();
+
+        const old_content = try call_alloc.alloc(u8, size);
+        @memset(old_content, 'o');
+        const new_content = try call_alloc.alloc(u8, size);
+        @memset(new_content, 'n');
+        try createFile(&tmp, "edge.txt", old_content);
+        const root = try workspaceRoot(call_alloc, tmp);
+        const call: types.ToolCall = .{
+            .id = "apply-edge",
+            .name = "write_file",
+            .arguments_json = try writeArgumentsJson(call_alloc, "edge.txt", new_content),
+        };
+        const prepared = try prepareForApply(call_alloc, root, call);
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        const result = try apply(
+            call_alloc,
+            result_alloc,
+            call,
+            executionAuthorization(prepared),
+            &cancel_flag,
+        );
+        switch (result) {
+            .committed => {},
+            .rejected => return error.UnexpectedRejectedMutation,
+        }
+
+        var file = try tmp.dir.openFile(std.testing.io, "edge.txt", .{});
+        defer file.close(std.testing.io);
+        const written = try io_mod.readFileToEnd(call_alloc, &file, size + 1);
+        try std.testing.expectEqualSlices(u8, new_content, written);
+    }
+}
+
 test "prepare derives an existing write from the exact reviewed preimage" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -2859,6 +2948,143 @@ test "prepare rejects an intermediate-directory retarget" {
         "file mutation preparation failed: approved target no longer matches the call",
         try expectSemanticFailure(arena, call, policy),
     );
+}
+
+test "FXC-2288_U1: preimage read of a target swapped for a FIFO after the stat fails as changed without hanging" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const fifo_c = struct {
+        extern "c" fn mkfifoat(dirfd: c_int, path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    const SwapForFifo = struct {
+        fn run(dir: std.Io.Dir, name: []const u8) void {
+            dir.deleteFile(std.testing.io, name) catch @panic("FXC-2288_U1: deleting the target failed");
+            var name_z: [256:0]u8 = undefined;
+            @memcpy(name_z[0..name.len], name);
+            name_z[name.len] = 0;
+            if (fifo_c.mkfifoat(dir.handle, &name_z, 0o600) != 0) {
+                @panic("FXC-2288_U1: creating the FIFO failed");
+            }
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "target.txt",
+        .data = "same\n",
+    });
+    const root = try workspaceRoot(alloc, tmp);
+    defer alloc.free(root);
+    const target_path = try std.Io.Dir.path.join(alloc, &.{ root, "target.txt" });
+    defer alloc.free(target_path);
+    const target_z = try alloc.allocSentinel(u8, target_path.len, 0);
+    defer alloc.free(target_z);
+    @memcpy(target_z, target_path);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const call: types.ToolCall = .{
+        .id = "fxc2288-u1",
+        .name = "write_file",
+        .arguments_json = try writeArgumentsJson(arena, "target.txt", "same\n"),
+    };
+    const policy = try evaluatePolicy(arena, root, call);
+
+    var done_event: std.Io.Event = .unset;
+    var released_by_helper = std.atomic.Value(bool).init(false);
+    const Helper = struct {
+        const release_deadline_ms = 250;
+
+        fn releaseAfterDeadline(
+            event: *std.Io.Event,
+            released: *std.atomic.Value(bool),
+            fifo: [*:0]const u8,
+        ) void {
+            event.waitTimeout(io_mod.getIo(), .{ .duration = .{
+                .clock = .awake,
+                .raw = .fromMilliseconds(release_deadline_ms),
+            } }) catch |err| switch (err) {
+                error.Timeout => {
+                    released.store(true, .seq_cst);
+                    // NONBLOCK: with no reader waiting, the open fails with ENXIO instead of blocking. Nothing to release.
+                    const fd = std.c.open(fifo, .{ .ACCMODE = .WRONLY, .NONBLOCK = true }, @as(c_uint, 0));
+                    if (fd >= 0) _ = std.c.close(fd);
+                },
+                else => {},
+            };
+        }
+    };
+    const helper = try std.Thread.spawn(.{}, Helper.releaseAfterDeadline, .{
+        &done_event,
+        &released_by_helper,
+        target_z.ptr,
+    });
+    defer helper.join();
+    defer done_event.set(io_mod.getIo());
+
+    after_target_stat_hook_for_test = &SwapForFifo.run;
+    defer after_target_stat_hook_for_test = null;
+
+    try std.testing.expectEqualStrings(
+        identity_changed_message,
+        try expectSemanticFailure(arena, call, policy),
+    );
+    try std.testing.expect(!released_by_helper.load(.seq_cst));
+}
+
+/// Replaces the file `name` in `tmp` with a FIFO. Returns its absolute path,
+/// owned by `alloc`.
+fn replaceWithFifo(alloc: Allocator, tmp: *std.testing.TmpDir, name: []const u8) ![:0]u8 {
+    try tmp.dir.deleteFile(io_mod.getIo(), name);
+    const root = try workspaceRoot(alloc, tmp.*);
+    defer alloc.free(root);
+    const path = try std.Io.Dir.path.join(alloc, &.{ root, name });
+    defer alloc.free(path);
+    const path_z = try alloc.allocSentinel(u8, path.len, 0);
+    errdefer alloc.free(path_z);
+    @memcpy(path_z, path);
+    try testing_fifo.makeFifo(path_z.ptr);
+    return path_z;
+}
+
+test "FXC-2428: validateTargetEntry refuses a target swapped for a FIFO without hanging" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "target.txt", .data = "same\n" });
+    const identity = observedFileIdentity(tmp.dir, "target.txt") orelse return error.TestUnexpectedResult;
+
+    const fifo_z = try replaceWithFifo(alloc, &tmp, "target.txt");
+    defer alloc.free(fifo_z);
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(fifo_z.ptr);
+    defer guard.finish();
+
+    try std.testing.expectEqual(
+        TargetEntryValidation.changed,
+        validateTargetEntry(tmp.dir, "target.txt", identity),
+    );
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+}
+
+test "FXC-2428: observedFileIdentity reads a target swapped for a FIFO as absent without hanging" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "target.txt", .data = "same\n" });
+
+    const fifo_z = try replaceWithFifo(alloc, &tmp, "target.txt");
+    defer alloc.free(fifo_z);
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(fifo_z.ptr);
+    defer guard.finish();
+
+    try std.testing.expect(observedFileIdentity(tmp.dir, "target.txt") == null);
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
 }
 
 test "prepare rejects a corrupted permission target proof" {
@@ -4067,8 +4293,7 @@ test "2090_U4: verifyFreshness on absent target creates no parent directories an
     const prepared = try prepareForApply(arena, root, call);
     try std.testing.expect(std.meta.activeTag(prepared.prepared.preimage) == .absent);
 
-    // Must use std.testing.allocator directly so any residue_storage leak fails immediately.
-    const rejection = try verifyFreshness(alloc, call, executionAuthorization(prepared));
+    const rejection = verifyFreshness(call, executionAuthorization(prepared));
     try std.testing.expect(rejection != null);
     try std.testing.expectEqual(ApplyRejectionReason.traversal_changed, rejection.?.reason);
     try std.testing.expectError(error.FileNotFound, tmp.dir.openDir(std.testing.io, "missing", .{}));

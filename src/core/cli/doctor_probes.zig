@@ -1014,6 +1014,25 @@ test "a catalog request still out at the deadline is cancelled and joined before
     try std.testing.expectEqualStrings("could not reach AI Gateway in 1 s", checks.items[0].detail);
 }
 
+fn groupProbeSettled(err: std.posix.KillError) !bool {
+    return switch (err) {
+        error.ProcessNotFound => true,
+        // On macOS, kill(-pgid, 0) can return EPERM briefly right after the
+        // group leader is reaped while the kernel finishes tearing down the group.
+        error.PermissionDenied => false,
+        else => err,
+    };
+}
+
+test "FXC-2261: doctor group probe retries PermissionDenied and settles on ProcessNotFound" {
+    try std.testing.expectEqual(false, try groupProbeSettled(error.PermissionDenied));
+    try std.testing.expectEqual(true, try groupProbeSettled(error.ProcessNotFound));
+}
+
+test "FXC-2431: doctor group probe reports an unexpected kill error instead of settling" {
+    try std.testing.expectError(error.Unexpected, groupProbeSettled(error.Unexpected));
+}
+
 test "a child still running at the deadline is killed with its group and its waiter joined" {
     if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.heap.c_allocator;
@@ -1031,14 +1050,19 @@ test "a child still running at the deadline is killed with its group and its wai
     try std.testing.expect(probe.term.? == .signal);
     // Nothing is left in the child's group, once the system reaps the
     // grandchild it killed.
+    const settle_max_polls = 200;
+    const settle_poll_ms = 5;
     var left = true;
-    for (0..200) |_| {
+    for (0..settle_max_polls) |_| {
         std.posix.kill(-probe.pid, @fromBackingInt(@intCast(0))) catch |err| {
-            try std.testing.expectEqual(error.ProcessNotFound, err);
-            left = false;
-            break;
+            if (try groupProbeSettled(err)) {
+                left = false;
+                break;
+            }
+            io_mod.sleep(settle_poll_ms * std.time.ns_per_ms);
+            continue;
         };
-        io_mod.sleep(5 * std.time.ns_per_ms);
+        io_mod.sleep(settle_poll_ms * std.time.ns_per_ms);
     }
     try std.testing.expect(!left);
 }
@@ -1063,7 +1087,9 @@ test "a waiter blocked by a process that left the group is cancelled after the g
     const escaped: std.posix.pid_t = for (0..2_000) |_| {
         if (tmp.dir.readFileAlloc(io_mod.getIo(), "escaped.pid", alloc, .limited(32))) |text| {
             defer alloc.free(text);
-            if (std.fmt.parseInt(std.posix.pid_t, text, 10)) |pid| break pid else |_| {}
+            if (std.fmt.parseInt(std.posix.pid_t, text, 10)) |pid| {
+                if (pid > 0) break pid;
+            } else |_| {}
         } else |_| {}
         io_mod.sleep(5 * std.time.ns_per_ms);
     } else return error.EscapedProcessDidNotStart;
@@ -1385,11 +1411,14 @@ test "a check killed at the deadline takes with it what it started in a group of
     const server: std.posix.pid_t = for (0..2_000) |_| {
         if (tmp.dir.readFileAlloc(io_mod.getIo(), "server.pid", alloc, .limited(32))) |text| {
             defer alloc.free(text);
-            if (std.fmt.parseInt(std.posix.pid_t, text, 10)) |pid| break pid else |_| {}
+            if (std.fmt.parseInt(std.posix.pid_t, text, 10)) |pid| {
+                if (pid > 0) break pid;
+            } else |_| {}
         } else |_| {}
         io_mod.sleep(5 * std.time.ns_per_ms);
     } else return error.ServerDidNotStart;
-    defer std.posix.kill(server, .KILL) catch {};
+    var server_alive = true;
+    defer if (server_alive) std.posix.kill(server, .KILL) catch {};
     const started = io_mod.milliTimestamp();
     try std.testing.expect(wait(started + 50, null, &.{probe}, &waiters, null) == null);
     // The pipe closed with the server, so no waiter needed the grace.
@@ -1398,6 +1427,7 @@ test "a check killed at the deadline takes with it what it started in a group of
     var gone = false;
     for (0..200) |_| {
         if (!try process_tree.processIsAlive(alloc, server)) {
+            server_alive = false;
             gone = true;
             break;
         }

@@ -94,6 +94,12 @@ pub const Capabilities = struct {
     reasoning_efforts: ReasoningEffortOptions = .{},
     supports_fast_mode: bool = false,
     supports_ultrafast_mode: bool = false,
+    /// True when a model catalog entry supplied these capabilities. It comes from the same read as the
+    /// capabilities, so a decision and its explanation never see two different catalogs.
+    catalog_listed: bool = false,
+    /// True when the model catalog was still loading at the read that produced these capabilities, so an
+    /// unlisted model may still get an entry.
+    catalog_loading: bool = false,
     intrinsic_fast: bool = false,
     supports_tool_use: bool = false,
     supports_vision: bool = false,
@@ -137,6 +143,7 @@ pub const Resolver = struct {
 pub fn mergeCapabilities(capabilities_value: Capabilities, gateway_metadata: ?GatewayMetadata) Capabilities {
     var capabilities = capabilities_value;
     if (gateway_metadata) |metadata| {
+        capabilities.catalog_listed = true;
         capabilities.supports_reasoning = metadata.supports_reasoning or metadata.reasoning_efforts.len > 0;
         capabilities.reasoning_efforts = metadata.reasoning_efforts;
         capabilities.supports_fast_mode = metadata.supports_fast_mode;
@@ -503,9 +510,7 @@ pub fn resolveUltrafastProviderOptions(
 ) error{UltrafastUnavailable}!ResolvedProviderOptions {
     var options = resolveProviderOptionsForCapabilities(capabilities, effort, fast_mode);
     if (!ultrafast_mode) return options;
-    if (!ultrafastRoute(provider, model) or !capabilities.supports_ultrafast_mode) {
-        return error.UltrafastUnavailable;
-    }
+    if (!ultrafastSupported(capabilities, provider, model)) return error.UltrafastUnavailable;
     options.fast = false;
     options.ultrafast = true;
     return options;
@@ -516,41 +521,115 @@ fn ultrafastRoute(provider: model_provider.ProviderId, model: []const u8) bool {
     return provider == .gateway and std.mem.startsWith(u8, model, "openai/");
 }
 
-pub const UltrafastAvailability = enum { available, missing, unknown };
+/// The one rule for whether fx may turn on, offer, or send Ultrafast for `model` under `provider`: the
+/// model is on the Ultrafast route and its catalog entry has the tier. A catalog entry with the tier off
+/// the route does not count, because every request for it would fail.
+pub fn ultrafastSupported(capabilities: Capabilities, provider: model_provider.ProviderId, model: []const u8) bool {
+    return ultrafastRoute(provider, model) and capabilities.supports_ultrafast_mode;
+}
 
-/// What fx knows about `model`'s Ultrafast mode. A model off the Ultrafast
-/// route never has it. On the route only a loaded catalog entry can say it has
-/// none, so before that entry loads the answer is unknown.
+/// `capabilities` with Ultrafast kept only where `ultrafastSupported` allows it, for code that reads the
+/// capability flag of a model under a known provider.
+pub fn withUltrafastRule(capabilities: Capabilities, provider: model_provider.ProviderId, model: []const u8) Capabilities {
+    var ruled = capabilities;
+    ruled.supports_ultrafast_mode = ultrafastSupported(capabilities, provider, model);
+    return ruled;
+}
+
+/// `loading` and `unconfirmed` are the two unknown answers: the catalog entry has not loaded yet, or the
+/// catalog finished without it.
+pub const UltrafastAvailability = enum { available, missing, loading, unconfirmed };
+
+/// What fx knows about `model`'s Ultrafast mode, from one read of its capabilities. A model off the
+/// Ultrafast route never has it. On the route only a catalog entry can say it has none, so before that
+/// entry loads the answer is unknown.
 pub fn ultrafastAvailability(
     capabilities: Capabilities,
     provider: model_provider.ProviderId,
     model: []const u8,
-    catalog_entry_loaded: bool,
 ) UltrafastAvailability {
-    if (!ultrafastRoute(provider, model)) return .missing;
-    if (capabilities.supports_ultrafast_mode) return .available;
-    return if (catalog_entry_loaded) .missing else .unknown;
+    if (ultrafastSupported(capabilities, provider, model)) return .available;
+    if (!ultrafastRoute(provider, model) or capabilities.catalog_listed) return .missing;
+    return if (capabilities.catalog_loading) .loading else .unconfirmed;
+}
+
+/// What fx knows about a model's fast mode, with the same unknown answers as `UltrafastAvailability`.
+pub const FastAvailability = enum { available, missing, loading, unconfirmed };
+
+/// What fx knows about `model`'s fast mode, from one read of its capabilities. The providers whose catalog decides
+/// fast mode are AI Gateway, Codex, and Grok. A model they do not list is unknown until the catalog finishes loading.
+/// A model the catalog lists without fast mode has none, and so does any model of another provider.
+pub fn fastAvailability(capabilities: Capabilities, provider: model_provider.ProviderId) FastAvailability {
+    if (capabilities.supports_fast_mode) return .available;
+    if (!catalogDecidesFast(provider) or capabilities.catalog_listed) return .missing;
+    return if (capabilities.catalog_loading) .loading else .unconfirmed;
+}
+
+fn catalogDecidesFast(provider: model_provider.ProviderId) bool {
+    return provider == .gateway or provider == .codex or provider == .grok;
+}
+
+test "fast availability says what is known about a model's fast mode" {
+    const fast = Capabilities{ .supports_fast_mode = true, .catalog_listed = true };
+    const cases = [_]struct {
+        capabilities: Capabilities,
+        provider: model_provider.ProviderId,
+        expected: FastAvailability,
+    }{
+        .{ .capabilities = fast, .provider = .gateway, .expected = .available },
+        .{ .capabilities = .{ .supports_fast_mode = true }, .provider = .codex, .expected = .available },
+        .{ .capabilities = .{ .catalog_listed = true }, .provider = .gateway, .expected = .missing },
+        .{ .capabilities = .{ .catalog_listed = true, .catalog_loading = true }, .provider = .gateway, .expected = .missing },
+        .{ .capabilities = .{}, .provider = .codex, .expected = .unconfirmed },
+        .{ .capabilities = .{ .catalog_loading = true }, .provider = .codex, .expected = .loading },
+        .{ .capabilities = .{ .catalog_listed = true }, .provider = .codex, .expected = .missing },
+        .{ .capabilities = .{ .catalog_loading = true }, .provider = .grok, .expected = .loading },
+        .{ .capabilities = .{}, .provider = .grok, .expected = .unconfirmed },
+        .{ .capabilities = .{ .catalog_listed = true }, .provider = .grok, .expected = .missing },
+        .{ .capabilities = .{}, .provider = .google, .expected = .missing },
+        .{ .capabilities = .{ .catalog_loading = true }, .provider = .google, .expected = .missing },
+        .{ .capabilities = .{}, .provider = .{ .configured = .{ .len = 0 } }, .expected = .missing },
+        .{ .capabilities = .{ .catalog_loading = true }, .provider = .{ .configured = .{ .len = 0 } }, .expected = .missing },
+        .{ .capabilities = .{ .catalog_loading = true }, .provider = .gateway, .expected = .loading },
+        .{ .capabilities = .{}, .provider = .gateway, .expected = .unconfirmed },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(case.expected, fastAvailability(case.capabilities, case.provider));
+    }
 }
 
 test "Ultrafast availability is unknown only for a Gateway OpenAI model whose catalog entry has not loaded" {
-    const priced = Capabilities{ .supports_ultrafast_mode = true };
+    const priced = Capabilities{ .supports_ultrafast_mode = true, .catalog_listed = true };
+    const listed = Capabilities{ .catalog_listed = true };
     const cases = [_]struct {
         capabilities: Capabilities,
         provider: model_provider.ProviderId,
         model: []const u8,
-        loaded: bool,
         expected: UltrafastAvailability,
+        supported: bool,
     }{
-        .{ .capabilities = priced, .provider = .gateway, .model = "openai/gpt-6-astra", .loaded = true, .expected = .available },
-        .{ .capabilities = .{}, .provider = .gateway, .model = "openai/gpt-5.6-sol", .loaded = true, .expected = .missing },
-        .{ .capabilities = .{}, .provider = .gateway, .model = "openai/gpt-6-astra", .loaded = false, .expected = .unknown },
-        .{ .capabilities = .{}, .provider = .gateway, .model = "google/gemini-4-neon", .loaded = false, .expected = .missing },
-        .{ .capabilities = .{}, .provider = .google, .model = "gemini-4-neon", .loaded = false, .expected = .missing },
-        .{ .capabilities = priced, .provider = .codex, .model = "openai/gpt-6-astra", .loaded = true, .expected = .missing },
+        .{ .capabilities = priced, .provider = .gateway, .model = "openai/gpt-6-astra", .expected = .available, .supported = true },
+        .{ .capabilities = listed, .provider = .gateway, .model = "openai/gpt-5.6-sol", .expected = .missing, .supported = false },
+        .{ .capabilities = .{}, .provider = .gateway, .model = "openai/gpt-6-astra", .expected = .unconfirmed, .supported = false },
+        .{ .capabilities = .{ .catalog_loading = true }, .provider = .gateway, .model = "openai/gpt-6-astra", .expected = .loading, .supported = false },
+        // A loaded entry decides even when another catalog read is still in flight.
+        .{ .capabilities = .{ .catalog_listed = true, .catalog_loading = true }, .provider = .gateway, .model = "openai/gpt-5.6-sol", .expected = .missing, .supported = false },
+        .{ .capabilities = .{}, .provider = .gateway, .model = "google/gemini-4-neon", .expected = .missing, .supported = false },
+        .{ .capabilities = .{}, .provider = .google, .model = "gemini-4-neon", .expected = .missing, .supported = false },
+        .{ .capabilities = priced, .provider = .codex, .model = "openai/gpt-6-astra", .expected = .missing, .supported = false },
+        // An OpenAI-owned catalog entry with the tier off the `openai/` route.
+        .{ .capabilities = priced, .provider = .gateway, .model = "partner/gpt-6-astra", .expected = .missing, .supported = false },
     };
     for (cases) |case| {
-        try std.testing.expectEqual(case.expected, ultrafastAvailability(case.capabilities, case.provider, case.model, case.loaded));
+        try std.testing.expectEqual(case.expected, ultrafastAvailability(case.capabilities, case.provider, case.model));
+        try std.testing.expectEqual(case.supported, ultrafastSupported(case.capabilities, case.provider, case.model));
+        try std.testing.expectEqual(case.supported, withUltrafastRule(case.capabilities, case.provider, case.model).supports_ultrafast_mode);
     }
+}
+
+test "a merged catalog entry marks its capabilities as listed" {
+    try std.testing.expect(!resolveCapabilities("openai/gpt-6-astra", null).catalog_listed);
+    try std.testing.expect(resolveCapabilities("openai/gpt-6-astra", .{}).catalog_listed);
 }
 
 test "Ultrafast requires explicit opt-in and verified OpenAI Gateway capability" {

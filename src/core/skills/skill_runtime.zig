@@ -29,6 +29,7 @@ pub const ModSkillRoots = if (build_options.libfx) struct {
 const sort_utils = @import("../shared/sort_utils.zig");
 const tool_result_limits = @import("../tooling/tool_result_limits.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const testing_fifo = @import("../shared/testing_fifo.zig");
 
 const Allocator = std.mem.Allocator;
 const catalog_notice_name_count: usize = 8;
@@ -81,10 +82,7 @@ pub const OpenedSkillCandidate = struct {
         if (invalidResourceSegment(segment)) return error.InvalidSkillResourcePath;
 
         const child_segment = segments.next() orelse {
-            return self.dir.openFile(io_mod.getIo(), segment, .{
-                .allow_directory = false,
-                .follow_symlinks = false,
-            });
+            return openResourceFile(self.dir, segment);
         };
         if (invalidResourceSegment(child_segment)) return error.InvalidSkillResourcePath;
 
@@ -103,12 +101,29 @@ pub const OpenedSkillCandidate = struct {
             current_dir = next_dir;
             segment = next_segment;
         }
-        return current_dir.openFile(io_mod.getIo(), segment, .{
-            .allow_directory = false,
-            .follow_symlinks = false,
-        });
+        return openResourceFile(current_dir, segment);
     }
 };
+
+/// Opens a skill resource without following a link. The helper refuses every
+/// non-regular file before it opens, so a FIFO cannot hang fx. A directory and
+/// a symlink keep their earlier errors (IsDir, SymLinkLoop). Any other
+/// non-regular file is InvalidSkillResource, the error the caller gives it.
+fn openResourceFile(dir: std.Io.Dir, name: []const u8) !std.Io.File {
+    return io_mod.openExistingReadOnlyRegularFile(dir, name, .no_follow) catch |err| switch (err) {
+        error.DurablePathUnsafe => return unsafeResourceError(dir, name),
+        else => return err,
+    };
+}
+
+fn unsafeResourceError(dir: std.Io.Dir, name: []const u8) error{ IsDir, SymLinkLoop, InvalidSkillResource } {
+    const stat = dir.statFile(io_mod.getIo(), name, .{ .follow_symlinks = false }) catch return error.InvalidSkillResource;
+    return switch (stat.kind) {
+        .directory => error.IsDir,
+        .sym_link => error.SymLinkLoop,
+        else => error.InvalidSkillResource,
+    };
+}
 
 pub const SkillCandidateOpenResult = union(enum) {
     current: OpenedSkillCandidate,
@@ -264,13 +279,12 @@ pub const skill_menu_source_filters = [_]SkillMenuSourceFilter{
 pub const SkillMenuOrigin = enum {
     command,
     dollar,
-    slash,
     paste,
 
     pub fn isMention(self: SkillMenuOrigin) bool {
         return switch (self) {
             .dollar, .paste => true,
-            .command, .slash => false,
+            .command => false,
         };
     }
 };
@@ -279,7 +293,6 @@ test "skill menu origins classify mention surfaces exhaustively" {
     try std.testing.expect(SkillMenuOrigin.dollar.isMention());
     try std.testing.expect(SkillMenuOrigin.paste.isMention());
     try std.testing.expect(!SkillMenuOrigin.command.isMention());
-    try std.testing.expect(!SkillMenuOrigin.slash.isMention());
 }
 
 pub const SkillMenuTarget = struct {
@@ -4587,6 +4600,61 @@ fn waitForAdoptedRefreshForTest(
         if (io_mod.milliTimestamp() >= deadline_ms) return adopted;
         io_mod.sleep(std.time.ns_per_ms);
     }
+}
+
+test "FXC-2612: a FIFO skill resource fails at once, and regular resources still open" {
+    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTempFile(&tmp, "skill/SKILL.md", "---\nname: skill\ndescription: fifo\n---\n\nbody\n");
+    try writeTempFile(&tmp, "skill/plain.md", "plain\n");
+    try writeTempFile(&tmp, "skill/sub/notes.md", "notes\n");
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "skill");
+    defer alloc.free(root);
+    const fifo_resources = [_][]const u8{ "pipe.md", "sub/pipe.md" };
+    for (fifo_resources) |resource| {
+        const fifo = try std.Io.Dir.path.joinZ(alloc, &.{ root, resource });
+        defer alloc.free(fifo);
+        try testing_fifo.makeFifo(fifo.ptr);
+    }
+
+    var candidate = switch (try openValidatedSkillCandidate(alloc, .{
+        .name = "skill",
+        .description = "fifo",
+        .path = root,
+        .source = .workspace_shared,
+    })) {
+        .current => |current| current,
+        .missing, .name_mismatch, .skipped => return error.TestExpectedCurrentSkill,
+    };
+    defer candidate.deinit();
+
+    for (fifo_resources) |resource| {
+        const fifo = try std.Io.Dir.path.joinZ(alloc, &.{ root, resource });
+        defer alloc.free(fifo);
+        var guard: testing_fifo.WriterGuard = .{};
+        try guard.start(fifo.ptr);
+        defer guard.finish();
+
+        const opened = candidate.openResource(resource);
+        if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+        if (opened) |file| {
+            var opened_file = file;
+            opened_file.close(io_mod.getIo());
+            return error.TestUnexpectedResult;
+        } else |err| try std.testing.expectEqual(error.InvalidSkillResource, err);
+    }
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "skill/folder");
+    try std.testing.expectError(error.IsDir, candidate.openResource("folder"));
+    try createTempSymlinkOrSkip(&tmp, "plain.md", "skill/link.md");
+    try std.testing.expectError(error.SymLinkLoop, candidate.openResource("link.md"));
+
+    var plain = try candidate.openResource("plain.md");
+    plain.close(io_mod.getIo());
+    var notes = try candidate.openResource("sub/notes.md");
+    notes.close(io_mod.getIo());
 }
 
 fn writeTempFile(tmp: *std.testing.TmpDir, sub_path: []const u8, content: []const u8) !void {

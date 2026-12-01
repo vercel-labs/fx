@@ -42,6 +42,7 @@ jobs:
     if: inputs.signed_run == '' && inputs.pgso_control_artifact == '' && inputs.pgso_candidate_artifact == ''
     name: Startup Latency
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -55,10 +56,33 @@ jobs:
       - name: Build (ReleaseSafe)
         run: zig build -Doptimize=ReleaseSafe
 
+      # A cache from main and a retried, checksum-pinned download keep a
+      # brief GitHub releases outage from failing this check by itself.
+      - name: Restore hyperfine
+        id: hyperfine-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/hyperfine
+          key: hyperfine-1.19.0-amd64-5ffe6996aefbbf547f383116eea53569263cc7cf6598ee53f0081e37b702055d
+
       - name: Install hyperfine
         run: |
-          wget -q https://github.com/sharkdp/hyperfine/releases/download/v1.19.0/hyperfine_1.19.0_amd64.deb
-          sudo dpkg -i hyperfine_1.19.0_amd64.deb
+          mkdir -p "$RUNNER_TEMP/hyperfine"
+          deb="$RUNNER_TEMP/hyperfine/hyperfine_1.19.0_amd64.deb"
+          scripts/download-verified.sh \
+            https://github.com/sharkdp/hyperfine/releases/download/v1.19.0/hyperfine_1.19.0_amd64.deb \
+            5ffe6996aefbbf547f383116eea53569263cc7cf6598ee53f0081e37b702055d \
+            "$deb"
+          sudo dpkg -i "$deb"
+          test "$(hyperfine --version)" = "hyperfine 1.19.0"
+
+      # Only main saves the cache, so pull requests never fill the quota.
+      - name: Save hyperfine
+        if: github.event_name == 'push' && steps.hyperfine-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/hyperfine
+          key: ${{ steps.hyperfine-cache.outputs.cache-primary-key }}
 
       - name: Run benchmarks
         run: ./benchmarks/startup.sh --ci
@@ -162,7 +186,7 @@ jobs:
           names="$RUNNER_TEMP/changed-files"
           git diff --name-only --no-renames -z "$base" HEAD > "$names"
           changed="$(tr '\0' '\n' < "$names")"
-          pattern='^(src/tools/shell/|src/core/execution/|src/core/shell_command/|src/core/tooling/|src/core/mcp_host/mcp_call|benchmarks/shell_command_overhead|\.github/workflows/bench\.yml$|build\.zig$|build\.zig\.zon$)'
+          pattern='^(src/tools/shell/|src/core/execution/|src/core/shell_command/|src/core/tooling/|src/core/mcp_host/mcp_call|benchmarks/shell_command_overhead|\.github/workflows/bench\.yml$|scripts/ci-diff-base\.sh$|build\.zig$|build\.zig\.zon$)'
           if grep -Eq "$pattern" <<<"$changed"; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
@@ -228,6 +252,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.libfx_runtime && inputs.signed_run == '' && inputs.pgso_control_artifact == '' && inputs.pgso_candidate_artifact == ''
     name: libfx Runtime
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 

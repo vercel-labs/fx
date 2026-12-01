@@ -17,7 +17,9 @@ const io_mod = @import("../shared/io.zig");
 const child_wait = @import("../shared/child_wait.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const net_connect = @import("../shared/net_connect.zig");
+const poll_once = @import("../shared/poll_once.zig");
 const self_exe = @import("../shared/self_exe.zig");
+const signal_storm = @import("../shared/testing_signal_storm.zig");
 const owner = @import("owner.zig");
 const owner_test_controls = @import("owner_test_controls.zig");
 const wire = @import("owner_wire.zig");
@@ -197,13 +199,17 @@ pub const Client = struct {
                 .events = std.posix.POLL.IN,
                 .revents = 0,
             }};
-            const ready = std.posix.poll(&fds, @intCast(@min(left, std.math.maxInt(i32)))) catch |err| {
+            const outcome = poll_once.pollOnce(&fds, left) catch |err| {
                 debug_trace.logf("mcp-owner", "event=owner_ready_dropped reason=poll err={s}", .{@errorName(err)});
                 return .eof;
             };
-            if (ready == 0) {
-                debug_trace.logf("mcp-owner", "event=owner_ready_dropped reason=timeout", .{});
-                return .timeout;
+            switch (outcome) {
+                .interrupted => continue,
+                .timed_out => {
+                    debug_trace.logf("mcp-owner", "event=owner_ready_dropped reason=timeout", .{});
+                    return .timeout;
+                },
+                .ready => {},
             }
             if (fds[0].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL) != 0) {
                 if (fds[0].revents & std.posix.POLL.NVAL != 0) {
@@ -342,8 +348,8 @@ pub const Client = struct {
             const left = deadline - c.now();
             if (left <= 0) return error.SharingUnavailable;
             var fds = [_]std.posix.pollfd{.{ .fd = stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-            const ready = std.posix.poll(&fds, @intCast(@min(left, std.math.maxInt(i32)))) catch return error.SharingUnavailable;
-            if (ready > 0) return;
+            const outcome = poll_once.pollOnce(&fds, left) catch return error.SharingUnavailable;
+            if (outcome == .ready) return;
         }
     }
 
@@ -998,12 +1004,13 @@ test "a spawned owner connects right after signaling ready with no retry sleep" 
     owner_test_controls.on_ready_outcome = Harness.onReadyOutcome;
     owner_test_controls.sleep_ms_hook = Harness.onSleep;
     defer {
+        // Join the owner thread before clearing the hooks it reads.
+        Harness.cleanup(testing.io);
         owner_test_controls.spawn_hook = null;
         owner_test_controls.on_listening_hook = null;
         owner_test_controls.on_connect_attempt = null;
         owner_test_controls.on_ready_outcome = null;
         owner_test_controls.sleep_ms_hook = null;
-        Harness.cleanup(testing.io);
     }
 
     var woken: u8 = 0;
@@ -1335,4 +1342,66 @@ test "ensureReady returns SharingUnavailable and traces owner_ready_dropped when
     try testing.expect(std.mem.find(u8, trace, "event=owner_ready_dropped reason=timeout") != null);
     try testing.expect(std.mem.find(u8, trace, "event=owner_ready ") == null);
     try testing.expect(std.mem.find(u8, trace, "event=owner_ready_eof") == null);
+}
+
+/// Fails with the time it took when a wait with a 300 ms deadline, under a
+/// signal storm, ran for 1 s or more.
+fn expectStormWaitEnded(started_ms: i64, what: []const u8) !void {
+    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
+    testing.expect(elapsed_ms < 1_000) catch |err| {
+        std.debug.print("the {s} took {d} ms against its 300 ms deadline\n", .{ what, elapsed_ms });
+        return err;
+    };
+}
+
+test "the wait for a spawned owner's ready byte keeps its deadline while signals interrupt it" {
+    const alloc = testing.allocator;
+    const home = try shortHome(alloc, "ready-storm");
+    defer {
+        removeTestDir(home);
+        alloc.free(home);
+    }
+    var woken: u8 = 0;
+    const wake: Wake = .{ .context = &woken, .wake = wakeNothing };
+    var client = try Client.init(testing.io, alloc, home, false, wake);
+    defer client.deinit();
+    var ends: [2]std.posix.fd_t = undefined;
+    if (std.c.pipe(&ends) != 0) return error.PipeFailed;
+    defer _ = std.c.close(ends[1]);
+    // The wait closes the read end.
+    const read_end: std.Io.File = .{ .handle = ends[0], .flags = .{ .nonblocking = false } };
+
+    var storm: signal_storm.Storm = .{};
+    try storm.start();
+    defer storm.stop();
+    const started_ms = io_mod.milliTimestamp();
+    try testing.expectEqual(Client.ReadyOutcome.timeout, client.waitReadyPipe(read_end, client.now() + 300));
+    try expectStormWaitEnded(started_ms, "ready wait");
+}
+
+test "the wait for the owner's welcome keeps its deadline while signals interrupt it" {
+    const alloc = testing.allocator;
+    const home = try shortHome(alloc, "welcome-storm");
+    defer {
+        removeTestDir(home);
+        alloc.free(home);
+    }
+    var woken: u8 = 0;
+    const wake: Wake = .{ .context = &woken, .wake = wakeNothing };
+    var client = try Client.init(testing.io, alloc, home, false, wake);
+    defer client.deinit();
+    var handles: [2]std.posix.fd_t = undefined;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &handles) != 0) return error.SocketPairFailed;
+    defer for (handles) |fd| {
+        _ = std.c.close(fd);
+    };
+    // An owner that took the hello and never answers.
+    const stream: std.Io.net.Stream = .{ .socket = .{ .handle = handles[0], .address = .{ .ip4 = .loopback(0) } } };
+
+    var storm: signal_storm.Storm = .{};
+    try storm.start();
+    defer storm.stop();
+    const started_ms = io_mod.milliTimestamp();
+    try testing.expectError(error.SharingUnavailable, client.waitReadable(stream, client.now() + 300));
+    try expectStormWaitEnded(started_ms, "welcome wait");
 }

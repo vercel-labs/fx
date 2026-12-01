@@ -20,7 +20,9 @@ import { traceReportNames, waitForNewTraceReport, type TraceReport } from "./tra
 import { catalogMenuItemCount } from "./tui-render-assertions";
 import { spawnSync } from "node:child_process";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { loadsPreloadedLibraries } from "./preloaded-libraries";
 import { startIdleDropProxy } from "./fixtures/idle-drop-proxy";
+import { runUntilTerminalHangsUp } from "./fixtures/pty-hangup";
 import { startLegacyStreamableHttpFixture } from "./fixtures/mcp-legacy-remote";
 import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
 import { PtySession, revokeAvailable } from "./pty-session";
@@ -1265,6 +1267,97 @@ describe("MCP login", () => {
     expect(auth.revocations).toBe(2);
   }, 60_000);
 
+  // A terminal that hangs up ends the wait quietly with 129, as fx login does (FXC-2532).
+  test("FXC-2568: fx mcp login exits 129 quietly when its terminal hangs up while it waits for the browser", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url);
+    // The fake browser follows the authorize URL unless told not to, and that approves the login at once. Skip it so the wait stays open.
+    const root = createRoot(auth, true, "http", auth.url, false);
+    const run = await runUntilTerminalHangsUp({
+      fxBin: FX_BIN,
+      argv: ["mcp", "login", "fixture"],
+      cwd: root.workspace,
+      env: fxChildEnv({ ...v2Env(root), FX_SOUND: "0" }),
+      needle: "Approve in your browser.",
+      stdin: "pty",
+      holdMs: 1_500,
+    });
+    expect(run).toMatchObject({ needleSeen: true, exitedWhileLive: false, killed: false, status: 129, stderr: "" });
+    expect(await statusOf(root)).toBe("not_started");
+  }, 30_000);
+
+  test("FXC-2568: fx mcp login waiting for a pasted address exits 129 when its terminal hangs up, with /dev/null on stdin", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url);
+    const root = createRoot(auth);
+    const run = await runUntilTerminalHangsUp({
+      fxBin: FX_BIN,
+      argv: ["mcp", "login", "fixture"],
+      cwd: root.workspace,
+      env: fxChildEnv({ ...v2Env(root), FX_NO_OPEN_BROWSER: "1", FX_SOUND: "0" }),
+      needle: "Then paste the address",
+      stdin: "devnull",
+    });
+    expect(run).toMatchObject({ needleSeen: true, killed: false, status: 129, stderr: "" });
+    expect(await statusOf(root)).toBe("not_started");
+  }, 30_000);
+
+  for (const stdin of ["devnull", "pipe"] as const) {
+    test(`FXC-2568: fx mcp login keeps waiting for a pasted address on a live terminal with ${stdin} on stdin`, async () => {
+      upstream = startModernMcpHttpFixture("json");
+      auth = startAuthFixture(upstream.url);
+      const root = createRoot(auth);
+      const run = await runUntilTerminalHangsUp({
+        fxBin: FX_BIN,
+        argv: ["mcp", "login", "fixture"],
+        cwd: root.workspace,
+        env: fxChildEnv({ ...v2Env(root), FX_NO_OPEN_BROWSER: "1", FX_SOUND: "0" }),
+        needle: "Then paste the address",
+        stdin,
+        holdMs: 1_500,
+      });
+      expect(run).toMatchObject({ needleSeen: true, exitedWhileLive: false, killed: false, status: 129, stderr: "" });
+      expect(await statusOf(root)).toBe("not_started");
+    }, 30_000);
+  }
+
+  test("FXC-2595: fx mcp login waiting for a pasted address on a terminal stdin exits 129 when the terminal hangs up", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url);
+    const root = createRoot(auth);
+    const run = await runUntilTerminalHangsUp({
+      fxBin: FX_BIN,
+      argv: ["mcp", "login", "fixture"],
+      cwd: root.workspace,
+      env: fxChildEnv({ ...v2Env(root), FX_NO_OPEN_BROWSER: "1", FX_SOUND: "0" }),
+      needle: "Then paste the address",
+      stdin: "pty",
+      holdMs: 1_500,
+    });
+    expect(run).toMatchObject({ needleSeen: true, exitedWhileLive: false, killed: false, status: 129, stderr: "" });
+    expect(await statusOf(root)).toBe("not_started");
+  }, 30_000);
+
+  // `add` waits for the browser when it signs in, so a terminal that hangs up
+  // there must end the add as quietly as `login` does, and keep the server.
+  test("FXC-2595: fx mcp add exits 129 quietly when its terminal hangs up while it waits for the browser", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { registration: true });
+    const root = createRoot(auth, false, "http", auth.url, false);
+    rmSync(join(root.home, ".fx", "mcp.json"));
+    const run = await runUntilTerminalHangsUp({
+      fxBin: FX_BIN,
+      argv: ["mcp", "add", "fixture", auth.url],
+      cwd: root.workspace,
+      env: fxChildEnv({ ...baseEnv(root), DISPLAY: ":99", FX_SOUND: "0" }),
+      needle: "Approve in your browser.",
+      stdin: "pty",
+      holdMs: 1_500,
+    });
+    expect(run).toMatchObject({ needleSeen: true, exitedWhileLive: false, killed: false, status: 129, stderr: "" });
+    expect(readFileSync(join(root.home, ".fx", "mcp.json"), "utf8")).toContain("fixture");
+  }, 30_000);
+
   test("the next fx mcp login that signs in revokes a sign-out its server didn't confirm", async () => {
     upstream = startModernMcpHttpFixture("json");
     const options: { revokeStatus?: number } = { revokeStatus: 503 };
@@ -1402,6 +1495,36 @@ describe("MCP login", () => {
     expect(login.code).toBe(1);
     expect(login.stderr).toBe("Couldn't sign in to fixture: it didn't accept the sign-in (its token endpoint answered HTTP 400).\n");
     expect(login.stderr).not.toContain("\u001b");
+  }, 60_000);
+
+  test("fx mcp login shows no error words when the error code is empty, whatever the description says", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { codeExchangeAnswer: { status: 400, body: '{"error":"","error_description":"empty code desc"}' } });
+    const root = createRoot(auth);
+    const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(login.code).toBe(1);
+    expect(login.stderr).toBe("Couldn't sign in to fixture: it didn't accept the sign-in (its token endpoint answered HTTP 400).\n");
+  }, 60_000);
+
+  test("fx mcp login shows the error code alone when its description is empty", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { codeExchangeAnswer: { status: 400, body: '{"error":"invalid_grant","error_description":""}' } });
+    const root = createRoot(auth);
+    const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(login.code).toBe(1);
+    expect(login.stderr).toBe("Couldn't sign in to fixture: it didn't accept the sign-in (invalid_grant).\n");
+  }, 60_000);
+
+  // The description is the server's own text and is not checked for control bytes where it is read; the sign-in's
+  // words escape it where they are printed.
+  test("fx mcp login prints a control byte in the error description escaped, never raw", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { codeExchangeAnswer: { status: 400, body: '{"error":"invalid_grant","error_description":"bad\\u001b[31m and \\u007f and \\u0007"}' } });
+    const root = createRoot(auth);
+    const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(login.code).toBe(1);
+    for (const raw of ["\u001b", "\u007f", "\u0007"]) expect(login.stderr).not.toContain(raw);
+    expect(login.stderr).toBe("Couldn't sign in to fixture: it didn't accept the sign-in (invalid_grant: bad\\x1b[31m and \\x7f and \\x07).\n");
   }, 60_000);
 
   for (const [what, status, body] of [
@@ -2436,7 +2559,7 @@ describe("MCP login", () => {
   // The macOS test above, on Linux, where revoke(2) does not exist: stdin-eio-linux.c
   // answers stdin as a revoked terminal does once FX_STDIN_EIO_ARM exists, so
   // the paste wait's read fails with EIO and the terminal no longer answers as one.
-  test.skipIf(process.platform !== "linux")("a terminal that reads EIO and stops answering as one ends fx mcp login --no-browser quietly on Linux", async () => {
+  test.skipIf(process.platform !== "linux" || !loadsPreloadedLibraries(FX_BIN))("a terminal that reads EIO and stops answering as one ends fx mcp login --no-browser quietly on Linux", async () => {
     upstream = startModernMcpHttpFixture("json");
     auth = startAuthFixture(upstream.url);
     const root = createRoot(auth, true, "http", auth.url, false);
@@ -2681,6 +2804,37 @@ describe("MCP login", () => {
     expect(await new Response(child.stderr).text()).toBe("Couldn't sign in to fixture: the sign-in page returned an error (access_denied).\n");
     expect(auth.tokenExchanges).toBe(0);
   }, 40_000);
+
+  test("fx mcp login names the sign-in page's error when its description is empty or blank", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url);
+    const root = createRoot(auth, true, "http", auth.url, false);
+    for (const description of ["", "  "]) {
+      const child = Bun.spawn([FX_BIN, "mcp", "login", "--no-browser", "fixture"], {
+        cwd: root.workspace,
+        env: Object.fromEntries(Object.entries(fxChildEnv(v2Env(root))).filter(([, v]) => v !== undefined)) as Record<string, string>,
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const reader = child.stdout.getReader();
+      const { address } = await readLoginAddress(child, reader, root.trace);
+      const approved = await fetch(address, { redirect: "manual" });
+      const back = new URL(approved.headers.get("location")!);
+      back.searchParams.delete("code");
+      back.searchParams.set("error", "access_denied");
+      back.searchParams.set("error_description", description);
+      child.stdin.write(`${back}\n`);
+      child.stdin.flush();
+      while (true) {
+        const { done } = await reader.read();
+        if (done) break;
+      }
+      expect(await child.exited).toBe(1);
+      expect(await new Response(child.stderr).text()).toBe("Couldn't sign in to fixture: the sign-in page returned an error (access_denied).\n");
+      expect(auth.tokenExchanges).toBe(0);
+    }
+  }, 60_000);
 
   // What `readLoginAddress` throws when the login never prints its address.
   const endOf = (waiting: Promise<unknown>) => waiting.then(() => "", (error: Error) => error.message);

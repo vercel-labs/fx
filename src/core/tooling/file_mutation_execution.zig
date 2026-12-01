@@ -84,12 +84,8 @@ pub fn execute(input: Input) Error!ToolExecutionResult {
     const prepared = authorization.prepared.?;
     if (file_mutation_contract.preparedMutationIsNoop(prepared)) {
         if (file_mutation.verifyFreshness(
-            input.call_allocator,
             input.call,
             authorization,
-        ) catch |err| return mapFileMutationApplyError(
-            input.result_allocator,
-            err,
         )) |rejection| {
             return fileMutationRejectionResult(
                 input.result_allocator,
@@ -738,11 +734,63 @@ test "1998_U3: prepared no-op rejects stale file bytes changed on disk after pre
     try std.testing.expectEqualStrings("changed-on-disk\n", after);
 }
 
+const NoopFixture = struct {
+    input: file_mutation_contract.FileMutationInput,
+    policy_targets: file_mutation_contract.PolicyEvaluatedFileTargets,
+    prepared: file_mutation_contract.PreparedFileMutation,
+};
+
+fn prepareNoopFixture(
+    call_alloc: Allocator,
+    workspace: []const u8,
+    permission_mode: types.PermissionMode,
+    call: ToolCall,
+    path: []const u8,
+) !NoopFixture {
+    const permissions = @import("../permissions/permissions.zig");
+
+    const mutation_input: file_mutation_contract.FileMutationInput = .{ .write = .{
+        .path = try call_alloc.dupe(u8, path),
+        .content = try call_alloc.dupe(u8, "same\n"),
+    } };
+    const allow_rules = try call_alloc.dupe(types.PermissionRule, &.{.{
+        .permission = @constCast("edit"),
+        .pattern = @constCast("**"),
+        .action = .allow,
+    }});
+    const policy_targets = switch (try permissions.evaluateFileMutationTargets(
+        call_alloc,
+        workspace,
+        mutation_input,
+        permission_mode,
+        .{ .rules = allow_rules },
+        &.{},
+        &.{},
+    )) {
+        .evaluated => |value| value,
+        .target_resolution_failure, .policy_denied => return error.TestExpectedAllowed,
+    };
+    const prepared = switch (try file_mutation.prepare(
+        call_alloc,
+        call,
+        mutation_input,
+        policy_targets,
+        .plain,
+    )) {
+        .prepared => |value| value,
+        .semantic_failure => return error.TestExpectedPrepared,
+    };
+    return .{
+        .input = mutation_input,
+        .policy_targets = policy_targets,
+        .prepared = prepared,
+    };
+}
+
 test "2090_U2: prepared no-op target replaced with FIFO returns stale without hanging" {
     const builtin = @import("builtin");
     if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
     const io_mod = @import("../shared/io.zig");
-    const permissions = @import("../permissions/permissions.zig");
     const fifo_c = struct {
         extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
     };
@@ -770,37 +818,10 @@ test "2090_U2: prepared no-op target replaced with FIFO returns stale without ha
         .name = "write_file",
         .arguments_json = "{\"path\":\"target.txt\",\"content\":\"same\\n\"}",
     };
-    const mutation_input: file_mutation_contract.FileMutationInput = .{ .write = .{
-        .path = try call_alloc.dupe(u8, "target.txt"),
-        .content = try call_alloc.dupe(u8, "same\n"),
-    } };
-    var allow_rules = [_]types.PermissionRule{.{
-        .permission = @constCast("edit"),
-        .pattern = @constCast("**"),
-        .action = .allow,
-    }};
-    const policy_targets = switch (try permissions.evaluateFileMutationTargets(
-        call_alloc,
-        workspace,
-        mutation_input,
-        .auto,
-        .{ .rules = &allow_rules },
-        &.{},
-        &.{},
-    )) {
-        .evaluated => |value| value,
-        .target_resolution_failure, .policy_denied => return error.TestExpectedAllowed,
-    };
-    const prepared = switch (try file_mutation.prepare(
-        call_alloc,
-        call,
-        mutation_input,
-        policy_targets,
-        .plain,
-    )) {
-        .prepared => |value| value,
-        .semantic_failure => return error.TestExpectedPrepared,
-    };
+    const fixture = try prepareNoopFixture(call_alloc, workspace, .auto, call, "target.txt");
+    const mutation_input = fixture.input;
+    const policy_targets = fixture.policy_targets;
+    const prepared = fixture.prepared;
     try std.testing.expect(file_mutation_contract.preparedMutationIsNoop(prepared));
 
     try tmp.dir.deleteFile(io_mod.getIo(), "workspace/target.txt");
@@ -812,6 +833,8 @@ test "2090_U2: prepared no-op target replaced with FIFO returns stale without ha
     var done_event: std.Io.Event = .unset;
     var released_by_helper = std.atomic.Value(bool).init(false);
     const Helper = struct {
+        const release_deadline_ms = 250;
+
         fn releaseAfterDeadline(
             event: *std.Io.Event,
             released: *std.atomic.Value(bool),
@@ -819,11 +842,12 @@ test "2090_U2: prepared no-op target replaced with FIFO returns stale without ha
         ) void {
             event.waitTimeout(io_mod.getIo(), .{ .duration = .{
                 .clock = .awake,
-                .raw = .fromMilliseconds(250),
+                .raw = .fromMilliseconds(release_deadline_ms),
             } }) catch |err| switch (err) {
                 error.Timeout => {
                     released.store(true, .seq_cst);
-                    const fd = std.c.open(fifo, .{ .ACCMODE = .WRONLY }, @as(c_uint, 0));
+                    // NONBLOCK: with no reader waiting, the open fails with ENXIO instead of blocking. Nothing to release.
+                    const fd = std.c.open(fifo, .{ .ACCMODE = .WRONLY, .NONBLOCK = true }, @as(c_uint, 0));
                     if (fd >= 0) _ = std.c.close(fd);
                 },
                 else => {},
@@ -836,6 +860,7 @@ test "2090_U2: prepared no-op target replaced with FIFO returns stale without ha
         target_z.ptr,
     });
     defer helper.join();
+    defer done_event.set(io_mod.getIo());
 
     const result = try execute(.{
         .call_allocator = call_alloc,
@@ -847,7 +872,6 @@ test "2090_U2: prepared no-op target replaced with FIFO returns stale without ha
             .prepared = prepared,
         },
     });
-    done_event.set(io_mod.getIo());
 
     try std.testing.expect(!released_by_helper.load(.seq_cst));
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, result.status);
@@ -858,7 +882,6 @@ test "2090_U3: unchanged 0444 file no-op write after reveal-once succeeds with N
     const builtin = @import("builtin");
     if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
     const io_mod = @import("../shared/io.zig");
-    const permissions = @import("../permissions/permissions.zig");
 
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -874,6 +897,7 @@ test "2090_U3: unchanged 0444 file no-op write after reveal-once succeeds with N
     defer {
         if (tmp.dir.openFile(io_mod.getIo(), "external/readonly.txt", .{})) |file| {
             defer file.close(io_mod.getIo());
+            // A failed chmod leaves a read-only file that the temp cleanup still deletes, since its folder is writable.
             file.setPermissions(io_mod.getIo(), .fromMode(0o644)) catch {};
         } else |_| {}
     }
@@ -892,37 +916,10 @@ test "2090_U3: unchanged 0444 file no-op write after reveal-once succeeds with N
         .name = "write_file",
         .arguments_json = try call_alloc.print("{{\"path\":\"{s}\",\"content\":\"same\\n\"}}", .{ro_path}),
     };
-    const mutation_input: file_mutation_contract.FileMutationInput = .{ .write = .{
-        .path = ro_path,
-        .content = try call_alloc.dupe(u8, "same\n"),
-    } };
-    var allow_rules = [_]types.PermissionRule{.{
-        .permission = @constCast("edit"),
-        .pattern = @constCast("**"),
-        .action = .allow,
-    }};
-    const policy_targets = switch (try permissions.evaluateFileMutationTargets(
-        call_alloc,
-        external,
-        mutation_input,
-        .ask,
-        .{ .rules = &allow_rules },
-        &.{},
-        &.{},
-    )) {
-        .evaluated => |value| value,
-        .target_resolution_failure, .policy_denied => return error.TestExpectedAllowed,
-    };
-    const prepared = switch (try file_mutation.prepare(
-        call_alloc,
-        call,
-        mutation_input,
-        policy_targets,
-        .plain,
-    )) {
-        .prepared => |value| value,
-        .semantic_failure => return error.TestExpectedPrepared,
-    };
+    const fixture = try prepareNoopFixture(call_alloc, external, .ask, call, ro_path);
+    const mutation_input = fixture.input;
+    const policy_targets = fixture.policy_targets;
+    const prepared = fixture.prepared;
     try std.testing.expect(file_mutation_contract.preparedMutationIsNoop(prepared));
 
     const result = try execute(.{
@@ -943,7 +940,6 @@ test "2090_U3: unchanged 0444 file no-op write after reveal-once succeeds with N
 
 test "2090_U6: prepared no-op target deleted or replaced with symlink rejects as stale" {
     const io_mod = @import("../shared/io.zig");
-    const permissions = @import("../permissions/permissions.zig");
 
     const alloc = std.testing.allocator;
     // Part A: deleted after preview
@@ -970,37 +966,10 @@ test "2090_U6: prepared no-op target deleted or replaced with symlink rejects as
             .name = "write_file",
             .arguments_json = "{\"path\":\"target.txt\",\"content\":\"same\\n\"}",
         };
-        const mutation_input: file_mutation_contract.FileMutationInput = .{ .write = .{
-            .path = try call_alloc.dupe(u8, "target.txt"),
-            .content = try call_alloc.dupe(u8, "same\n"),
-        } };
-        var allow_rules = [_]types.PermissionRule{.{
-            .permission = @constCast("edit"),
-            .pattern = @constCast("**"),
-            .action = .allow,
-        }};
-        const policy_targets = switch (try permissions.evaluateFileMutationTargets(
-            call_alloc,
-            workspace,
-            mutation_input,
-            .auto,
-            .{ .rules = &allow_rules },
-            &.{},
-            &.{},
-        )) {
-            .evaluated => |value| value,
-            .target_resolution_failure, .policy_denied => return error.TestExpectedAllowed,
-        };
-        const prepared = switch (try file_mutation.prepare(
-            call_alloc,
-            call,
-            mutation_input,
-            policy_targets,
-            .plain,
-        )) {
-            .prepared => |value| value,
-            .semantic_failure => return error.TestExpectedPrepared,
-        };
+        const fixture = try prepareNoopFixture(call_alloc, workspace, .auto, call, "target.txt");
+        const mutation_input = fixture.input;
+        const policy_targets = fixture.policy_targets;
+        const prepared = fixture.prepared;
 
         try tmp.dir.deleteFile(io_mod.getIo(), "workspace/target.txt");
         const result = try execute(.{
@@ -1045,37 +1014,10 @@ test "2090_U6: prepared no-op target deleted or replaced with symlink rejects as
             .name = "write_file",
             .arguments_json = "{\"path\":\"target.txt\",\"content\":\"same\\n\"}",
         };
-        const mutation_input: file_mutation_contract.FileMutationInput = .{ .write = .{
-            .path = try call_alloc.dupe(u8, "target.txt"),
-            .content = try call_alloc.dupe(u8, "same\n"),
-        } };
-        var allow_rules = [_]types.PermissionRule{.{
-            .permission = @constCast("edit"),
-            .pattern = @constCast("**"),
-            .action = .allow,
-        }};
-        const policy_targets = switch (try permissions.evaluateFileMutationTargets(
-            call_alloc,
-            workspace,
-            mutation_input,
-            .auto,
-            .{ .rules = &allow_rules },
-            &.{},
-            &.{},
-        )) {
-            .evaluated => |value| value,
-            .target_resolution_failure, .policy_denied => return error.TestExpectedAllowed,
-        };
-        const prepared = switch (try file_mutation.prepare(
-            call_alloc,
-            call,
-            mutation_input,
-            policy_targets,
-            .plain,
-        )) {
-            .prepared => |value| value,
-            .semantic_failure => return error.TestExpectedPrepared,
-        };
+        const fixture = try prepareNoopFixture(call_alloc, workspace, .auto, call, "target.txt");
+        const mutation_input = fixture.input;
+        const policy_targets = fixture.policy_targets;
+        const prepared = fixture.prepared;
 
         try tmp.dir.deleteFile(io_mod.getIo(), "workspace/target.txt");
         try tmp.dir.symLink(io_mod.getIo(), "other.txt", "workspace/target.txt", .{});

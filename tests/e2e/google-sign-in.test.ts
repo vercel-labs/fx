@@ -20,7 +20,7 @@ import {
   unsignedFunctionCallError,
   unsignedFunctionCallResponse,
 } from "./gemini-review-fake";
-import { startFakeGateway, TmuxSession, tmuxAvailable } from "./tmux-helpers";
+import { startFakeGateway, TmuxSession, tmuxAvailable, shellQuote } from "./tmux-helpers";
 
 const HAS_TMUX = tmuxAvailable();
 if (process.env.FX_REQUIRE_TMUX === "1" && !HAS_TMUX) {
@@ -349,7 +349,7 @@ test("fx login google completes via loopback callback, verifies PKCE and code-ha
   expect(result.stderr).toBe("");
   expect(result.stdout).toContain("Open this URL to sign in with Google:");
   expect(result.stdout).toContain("Paste the full callback URL and press enter");
-  expect(result.stdout).toContain("Google AI Pro or Ultra plan connected (ultra@example.com).");
+  expect(result.stdout).toContain("Google AI Ultra plan connected (ultra@example.com).");
   expect(result.stdout).toContain("https://ai.google.dev/gemini-api/terms#unpaid-services");
 
   expect(google.tokenChecks).toHaveLength(1);
@@ -451,7 +451,7 @@ test("fx login google accepts manual paste of the full callback URL on stdin", a
 
   const result = await closePromise;
   expect(result.code).toBe(0);
-  expect(result.stdout).toContain("Google AI Pro or Ultra plan connected (ssh-user@example.com).");
+  expect(result.stdout).toContain("Google AI Ultra plan connected (ssh-user@example.com).");
   expect(google.tokenChecks).toHaveLength(1);
   expect(google.tokenChecks[0]!.pkceValid).toBe(true);
   expect(google.tokenChecks[0]!.dpopJtiMatchesCodeHash).toBe(true);
@@ -507,7 +507,7 @@ test("fx logout google --disconnect posts refresh token to /revoke with no DPoP 
 }, TIMEOUT);
 
 tmuxTest(
-  "TUI /provider shows Sign in with Google (AI Pro or Ultra) before and Google AI Pro or Ultra plan with email after sign-in",
+  "TUI /provider shows Sign in with Google (AI Ultra) before and Google AI Ultra plan with email after sign-in",
   async () => {
     const home = createIsolatedTestHome("fx-google-tui-");
     cleanups.push(() => cleanupIsolatedTestHome(home));
@@ -519,7 +519,7 @@ tmuxTest(
     cleanups.push(() => google.stop());
 
     const session = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       env: {
         HOME: home,
         AI_GATEWAY_API_KEY: "test-gateway-key",
@@ -549,19 +549,19 @@ tmuxTest(
 
     const beforePane = await session.waitForPane(
       (pane) =>
-        pane.includes("plan    · Sign in with Google (AI Pro or Ultra)") &&
+        pane.includes("plan    · Sign in with Google (AI Ultra)") &&
         pane.includes("api-key · Gemini API key"),
       TIMEOUT,
     );
-    expect(beforePane.indexOf("plan    · Sign in with Google (AI Pro or Ultra)")).toBeLessThan(
+    expect(beforePane.indexOf("plan    · Sign in with Google (AI Ultra)")).toBeLessThan(
       beforePane.indexOf("api-key · Gemini API key"),
     );
 
     await session.sendKeys("Enter");
     await session.waitForPane(
       (pane) =>
-        pane.includes("Sign in with Google (AI Pro or Ultra)") &&
-        pane.includes("Authorize with Google") &&
+        pane.includes("Sign in with Google (AI Ultra)") &&
+        pane.includes("Continue with Google") &&
         pane.includes("Browser didn't return? press tab to paste the callback URL"),
       TIMEOUT,
     );
@@ -578,7 +578,7 @@ tmuxTest(
 
     await session.waitForPane(
       (pane) =>
-        pane.includes("Google AI Pro or Ultra plan connected (tui-ultra@example.com).") &&
+        pane.includes("Google AI Ultra plan connected (tui-ultra@example.com).") &&
         pane.includes("Switched to Google with gemini-4-hydrogen."),
       TIMEOUT,
     );
@@ -591,7 +591,7 @@ tmuxTest(
 
     await session.sendText("/provider");
     await session.waitForPane(
-      (pane) => pane.includes("google · Google AI Pro or Ultra plan · current"),
+      (pane) => pane.includes("google · Google AI Ultra plan · current"),
       TIMEOUT,
     );
     await session.sendKeys("Down");
@@ -600,24 +600,24 @@ tmuxTest(
     await session.sendKeys("Enter");
     const afterPane = await session.waitForPane(
       (pane) =>
-        pane.includes("plan    · Google AI Pro or Ultra plan · tui-ultra@example.com · current") &&
+        pane.includes("plan    · Google AI Ultra plan · tui-ultra@example.com · current") &&
         pane.includes("api-key · Gemini API key") &&
         pane.includes("Sign out on this device: /logout google") &&
         pane.includes("Disconnect Google Account: /logout google --disconnect") &&
         pane.includes("Manage access: https://myaccount.google.com/connections"),
       TIMEOUT,
     );
-    expect(afterPane).toContain("plan    · Google AI Pro or Ultra plan · tui-ultra@example.com · current");
+    expect(afterPane).toContain("plan    · Google AI Ultra plan · tui-ultra@example.com · current");
     expect(afterPane).toContain("Sign out on this device: /logout google");
     expect(afterPane).toContain("Disconnect Google Account: /logout google --disconnect");
     expect(afterPane).toContain("Manage access: https://myaccount.google.com/connections");
     await session.sendKeys("Escape");
     await session.sendKeys("C-u");
-    await session.waitForPane((pane) => !pane.includes("plan    · Google AI Pro or Ultra plan"), TIMEOUT);
+    await session.waitForPane((pane) => !pane.includes("plan    · Google AI Ultra plan"), TIMEOUT);
 
     await session.sendText("/model");
     await session.waitForPane(
-      (pane) => pane.includes("Using your Google AI Pro or Ultra plan"),
+      (pane) => pane.includes("Using your Google AI Ultra plan"),
       TIMEOUT,
     );
     await session.sendKeys("Escape");
@@ -813,7 +813,7 @@ tmuxTest(
     expect((await login.closePromise).code).toBe(0);
 
     const session = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       env: {
         HOME: home,
         AI_GATEWAY_API_KEY: "test-gateway-key",
@@ -899,7 +899,7 @@ tmuxTest(
     expect((await login.closePromise).code).toBe(0);
 
     const session = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       env: {
         HOME: home,
         AI_GATEWAY_API_KEY: "test-gateway-key",
@@ -920,11 +920,11 @@ tmuxTest(
 
     await session.waitForComposer(TIMEOUT);
     await session.sendText("Trigger TUI plan upgrade");
-    await session.waitForPane((value) => value.includes("Upgrade: one.google.com"), TIMEOUT);
+    await session.waitForPane((value) => value.includes("Upgrade to Google AI Ultra: one.google.com"), TIMEOUT);
 
     const scrollback = await session.captureFullScrollback();
     expect(scrollback.replace(/\s+/g, " ")).toContain(
-      "Google AI Pro or Google AI Ultra subscription to use your plan in fx. Upgrade: one.google.com",
+      "Google AI Ultra subscription to use your plan in fx. Upgrade to Google AI Ultra: one.google.com",
     );
     expect(scrollback).not.toContain("https://one.google.com");
     for (const row of scrollback.split("\n")) {
@@ -945,6 +945,39 @@ tmuxTest(
   },
   60_000,
 );
+
+test("fx login google announces provider switch when changing from gateway and stays silent when already google", async () => {
+  const home = createIsolatedTestHome("fx-google-login-switch-notice-");
+  cleanups.push(() => cleanupIsolatedTestHome(home));
+  const google = startFakeGoogleOAuth({ email: "ultra@example.com", sub: "sub-switch-1" });
+  cleanups.push(() => google.stop());
+
+  mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ provider: "gateway" }) + "\n", {
+    mode: 0o600,
+  });
+
+  const first = spawnFxLoginGoogle({ HOME: home, ...google.env });
+  expect((await fetch(await first.urlPromise, { redirect: "follow" })).status).toBe(200);
+  const firstResult = await first.closePromise;
+  expect(firstResult.code).toBe(0);
+  expect(firstResult.stderr).toBe("");
+  expect(firstResult.stdout).toContain(
+    "Google AI Ultra plan connected (ultra@example.com).\n" +
+      "Requests follow the Gemini API Unpaid Services Terms: https://ai.google.dev/gemini-api/terms#unpaid-services\n" +
+      "New chats now use Google with gemini-4-hydrogen. To go back, run fx provider gateway.\n",
+  );
+
+  // Re-running while settings.provider is already google prints nothing extra.
+  const second = spawnFxLoginGoogle({ HOME: home, ...google.env });
+  expect((await fetch(await second.urlPromise, { redirect: "follow" })).status).toBe(200);
+  const secondResult = await second.closePromise;
+  expect(secondResult.code).toBe(0);
+  expect(secondResult.stderr).toBe("");
+  expect(secondResult.stdout).toContain("Google AI Ultra plan connected (ultra@example.com).\n");
+  expect(secondResult.stdout).not.toContain("New chats now use");
+  expect(secondResult.stdout).not.toContain("To go back, run fx provider");
+}, TIMEOUT);
 
 const notEntitledBody = {
   error: {
@@ -1071,7 +1104,7 @@ const accountErrorCases: AccountErrorCase[] = [
     name: "a plan 403",
     route: "plan",
     failures: [() => Response.json(notEntitledBody, { status: 403 })],
-    notice: "Upgrade: one.google.com",
+    notice: "Upgrade to Google AI Ultra: one.google.com",
   },
   {
     name: "an invalid Gemini API key",
@@ -1086,7 +1119,7 @@ const accountErrorCases: AccountErrorCase[] = [
       () => Response.json({ error: { code: 503, message: "overloaded", status: "UNAVAILABLE" } }, { status: 503, headers: { "retry-after": "0" } }),
       () => Response.json(notEntitledBody, { status: 403 }),
     ],
-    notice: "Upgrade: one.google.com",
+    notice: "Upgrade to Google AI Ultra: one.google.com",
   },
 ];
 
@@ -1118,7 +1151,7 @@ for (const scenario of accountErrorCases) {
         const stderrPath = join(fxHome, `stderr-${label}.log`);
         writeFileSync(stderrPath, "");
         const session = await TmuxSession.create({
-          cmd: args ? `${FX_BIN} ${args}` : FX_BIN,
+          cmd: args ? `${shellQuote(FX_BIN)} ${args}` : shellQuote(FX_BIN),
           env: {
             HOME: fxHome,
             AI_GATEWAY_API_KEY: "test-gateway-key",

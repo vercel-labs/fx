@@ -15,6 +15,7 @@ const content = @import("content.zig");
 const html_to_markdown = @import("html_to_markdown.zig");
 const http_fetch = @import("http_fetch.zig");
 const url_policy = @import("url_policy.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -177,8 +178,9 @@ const OutputView = struct {
 };
 
 fn fetchConvertedOutcome(ctx: tool_dispatch.DispatchContext, url: []const u8, transport: http_fetch.Transport) tool_dispatch.DispatchError!FetchOutcome {
-    var target = url_policy.normalize(ctx.allocator, url) catch |err| {
-        return .{ .failure = try fetchFailureBody(ctx.allocator, err, url) };
+    var target = url_policy.normalize(ctx.allocator, url) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .failure = try fetchFailureBody(ctx.allocator, err, url) },
     };
     defer target.deinit(ctx.allocator);
 
@@ -187,6 +189,7 @@ fn fetchConvertedOutcome(ctx: tool_dispatch.DispatchContext, url: []const u8, tr
     emitProgress(ctx, .{ .fetching = display_url });
     const transport_started_at_ms = io_mod.milliTimestamp();
     var result = http_fetch.fetch(ctx.allocator, target, .{ .cancel_flag = ctx.cancel_flag }, transport) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
         recordTargetHttpDiagnostic(transport_started_at_ms, 0, 0, @errorName(err));
         return .{ .failure = try transportFailureBody(ctx.allocator, err, url) };
     };
@@ -387,7 +390,6 @@ fn convertSuccess(alloc: Allocator, success: http_fetch.Success) !ConvertedFetch
     classification.mime_type = &.{};
     errdefer alloc.free(mime_type);
     const final_url = try alloc.dupe(u8, success.final_url);
-    errdefer alloc.free(final_url);
     return .{
         .final_url = final_url,
         .status = success.status,
@@ -533,7 +535,6 @@ const MockTransport = struct {
         const content_encoding = if (self.content_encoding) |encoding| try alloc.dupe(u8, encoding) else null;
         errdefer if (content_encoding) |owned| alloc.free(owned);
         const content_type = if (self.content_type) |mime| try alloc.dupe(u8, mime) else null;
-        errdefer if (content_type) |owned| alloc.free(owned);
         return .{
             .status = self.status,
             .body = body,
@@ -645,6 +646,79 @@ test "web_fetch requires only url and rejects unknown fields" {
     try expectDecodeFailure("{\"prompt\":\"extract\"}", "web_fetch field \"prompt\" is not allowed");
     try expectDecodeFailure("{\"url\":\"https://example.com\",\"prompt\":\"extract\"}", "web_fetch field \"prompt\" is not allowed");
     try expectDecodeFailure("{\"url\":\"https://example.com\",\"extra\":true}", "web_fetch field \"extra\" is not allowed");
+}
+
+test "FXC-2450: fetchConvertedOutcome returns OutOfMemory when URL normalization runs out of memory" {
+    const alloc = testing_allocator.no_resize;
+
+    var saw_oom = false;
+    var saw_non_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 256) : (fail_index += 1) {
+        var transport = MockTransport{ .content_type = "text/plain" };
+        defer transport.deinit(alloc);
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        const result = fetchConvertedOutcome(.{ .allocator = failing.allocator() }, "https://example.com/docs", transport.transport());
+        if (!failing.has_induced_failure) {
+            var outcome = try result;
+            switch (outcome) {
+                .success => |*converted| converted.deinit(alloc),
+                .failure => |body| {
+                    alloc.free(body);
+                    return error.TestUnexpectedResult;
+                },
+            }
+            saw_non_oom = true;
+            break;
+        }
+        try std.testing.expectError(error.OutOfMemory, result);
+        saw_oom = true;
+    }
+    try std.testing.expect(saw_oom);
+    try std.testing.expect(saw_non_oom);
+
+    var ftp_transport = MockTransport{};
+    defer ftp_transport.deinit(alloc);
+    const outcome = try fetchConvertedOutcome(.{ .allocator = alloc }, "ftp://example.com", ftp_transport.transport());
+    const body = switch (outcome) {
+        .failure => |value| value,
+        .success => return error.TestUnexpectedResult,
+    };
+    defer alloc.free(body);
+    try std.testing.expect(std.mem.find(u8, body, "UnsupportedScheme") != null);
+}
+
+test "FXC-2539: web_fetch transport failure path returns OutOfMemory at every allocation index" {
+    const alloc = testing_allocator.no_resize;
+
+    var saw_oom = false;
+    var saw_non_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 256) : (fail_index += 1) {
+        var transport = MockTransport{ .err = error.OutOfMemory };
+        defer transport.deinit(alloc);
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        const result = fetchConvertedOutcome(.{ .allocator = failing.allocator() }, "https://example.com/docs", transport.transport());
+        try std.testing.expectError(error.OutOfMemory, result);
+        if (!failing.has_induced_failure) {
+            saw_non_oom = true;
+            break;
+        }
+        saw_oom = true;
+    }
+    try std.testing.expect(saw_oom);
+    try std.testing.expect(saw_non_oom);
+
+    // A socket's WriteFailed is a failed fetch, not out of memory, and keeps its failure body.
+    var write_failed = MockTransport{ .err = error.WriteFailed };
+    defer write_failed.deinit(alloc);
+    const outcome = try fetchConvertedOutcome(.{ .allocator = alloc }, "https://example.com/docs", write_failed.transport());
+    const body = switch (outcome) {
+        .failure => |value| value,
+        .success => return error.TestUnexpectedResult,
+    };
+    defer alloc.free(body);
+    try std.testing.expect(std.mem.find(u8, body, "WriteFailed") != null);
 }
 
 test "web_fetch validates known public HTTP URLs only" {

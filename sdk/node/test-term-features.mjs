@@ -291,6 +291,7 @@ async function runFastTerminal(scenario, sessionStore = createFastSessionStore()
   const host = xtermAdapter(terminal);
   const released = { data: 0, resize: 0, key: 0 };
   const decoder = new TextDecoder();
+  const stderrBytes = new TextDecoder();
   let output = "";
   let stderr = "";
   const adapter = {
@@ -370,7 +371,7 @@ async function runFastTerminal(scenario, sessionStore = createFastSessionStore()
       set() { throw new Error("Fast must not write a host config preference"); },
     },
     sessionStore,
-    stderr(bytes) { stderr += new TextDecoder().decode(bytes); },
+    stderr(bytes) { stderr += stderrBytes.decode(bytes, { stream: true }); },
   });
   const grid = () => {
     const lines = [];

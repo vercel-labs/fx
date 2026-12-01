@@ -25,6 +25,7 @@ import {
   startDynamicFakeGateway,
   TmuxSession,
   tmuxAvailable,
+  shellQuote,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
 import { catalogMenuItemCount } from "./tui-render-assertions";
@@ -459,7 +460,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
 
       try {
         session = await TmuxSession.create({
-          cmd: `${FX_BIN} "fix the launch prompt fixture"`,
+          cmd: `${shellQuote(FX_BIN)} "fix the launch prompt fixture"`,
           cwd: root,
           env: {
             HOME: home,
@@ -523,7 +524,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
       try {
         writeFileSync(stderrPath, "");
         session = await TmuxSession.create({
-          cmd: `${FX_BIN} "first launch fixture prompt"`,
+          cmd: `${shellQuote(FX_BIN)} "first launch fixture prompt"`,
           cwd: root,
           env,
           stderrPath,
@@ -539,7 +540,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
         expect(readFileSync(stderrPath, "utf8")).toBe("");
 
         session = await TmuxSession.create({
-          cmd: `${FX_BIN} -c "second launch fixture prompt"`,
+          cmd: `${shellQuote(FX_BIN)} -c "second launch fixture prompt"`,
           cwd: root,
           env,
           stderrPath,
@@ -933,7 +934,7 @@ describe.skipIf(SKIP_TMUX)("tui: startup errors", () => {
       mkdirSync(join(home, ".fx", "sessions"), { recursive: true });
       writeFileSync(join(home, ".fx", "sessions", "v2"), "not a folder\n");
       writeFileSync(stderrPath, "");
-      const quotedFx = `'${FX_BIN.replaceAll("'", "'\\''")}'`;
+      const quotedFx = shellQuote(FX_BIN);
 
       try {
         session = await TmuxSession.create({
@@ -982,7 +983,7 @@ describe.skipIf(SKIP_TMUX)("tui: startup errors", () => {
       mkdirSync(home, { recursive: true });
       writeFileSync(
         limited,
-        `#!/bin/sh\ntrap '' XFSZ\nLLVM_PROFILE_FILE='${join(root, "limited-%p.profraw").replaceAll("'", "'\\''")}'\nexport LLVM_PROFILE_FILE\nulimit -f 0\nexec '${FX_BIN.replaceAll("'", "'\\''")}'\n`,
+        `#!/bin/sh\ntrap '' XFSZ\nLLVM_PROFILE_FILE=${shellQuote(join(root, "limited-%p.profraw"))}\nexport LLVM_PROFILE_FILE\nulimit -f 0\nexec ${shellQuote(FX_BIN)}\n`,
         { mode: 0o700 },
       );
 
@@ -1472,10 +1473,6 @@ describe.skipIf(SKIP_TMUX)("tui: theme notifications", () => {
   const notificationsOff = "\x1b[?2031l";
   const notificationsOn = "\x1b[?2031h";
 
-  function shellQuote(value: string): string {
-    return `'${value.replace(/'/g, "'\\''")}'`;
-  }
-
   function notificationsOnAfterLastOff(bytes: string): boolean {
     const off = bytes.lastIndexOf(notificationsOff);
     return off >= 0 && bytes.indexOf(notificationsOn, off) > off;
@@ -1599,7 +1596,7 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
       writeFileSync(stderrPath, "");
       const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("NEW_FOLDER_OK"));
       gatewayToStop = gateway;
-      const quotedFx = `'${FX_BIN.replaceAll("'", "'\\''")}'`;
+      const quotedFx = shellQuote(FX_BIN);
 
       try {
         session = await TmuxSession.create({

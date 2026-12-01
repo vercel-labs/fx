@@ -267,6 +267,8 @@ fn isListed(pid: std.posix.pid_t) bool {
     return false;
 }
 
+// Test-only: a group fx cannot signal (EPERM) must still count as alive
+// because a setuid or another-user member may genuinely remain.
 fn groupLives(pid: std.posix.pid_t) bool {
     std.posix.kill(-pid, @fromBackingInt(@intCast(0))) catch |err| return switch (err) {
         error.ProcessNotFound => false,
@@ -348,7 +350,20 @@ test "stopAll kills a listed group, waits for its run to leave, and keeps later 
 
     try std.testing.expect(io_mod.milliTimestamp() - started < 5_000);
     try std.testing.expect(result.term == .signal);
-    try std.testing.expect(!groupLives(seen_pid.load(.seq_cst)));
+    // Settle briefly: on macOS, kill(-pgid, 0) can return EPERM for a moment
+    // right after the group leader is reaped before ESRCH settles.
+    const target_pgid = seen_pid.load(.seq_cst);
+    const settle_max_polls = 600;
+    const settle_poll_ms = 5;
+    var left = true;
+    for (0..settle_max_polls) |_| {
+        if (!groupLives(target_pgid)) {
+            left = false;
+            break;
+        }
+        io_mod.sleep(settle_poll_ms * std.time.ns_per_ms);
+    }
+    try std.testing.expect(!left);
     try std.testing.expectEqual(@as(u32, 0), in_flight.load(.seq_cst));
     try std.testing.expectError(error.Canceled, run(std.testing.allocator, std.testing.io, .{ .argv = &.{"/bin/true"} }));
 }

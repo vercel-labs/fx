@@ -830,6 +830,10 @@ pub const Provider = struct {
     /// When set, context must remain valid until every in-flight `stream` returns.
     context: ?*anyopaque = null,
     stream_fn: StreamFn,
+    /// The provider's name in `/trace`, such as `google` or a custom
+    /// connection's id. `provider_set.Set.select` sets it; empty for a
+    /// provider no set chose, such as a test fake.
+    trace_name: []const u8 = "",
     /// Optional exact provider serializer used for request-capacity decisions.
     build_request_fn: ?BuildRequestFn = null,
     /// Pure provider-owned slicing when one reply becomes separate history units.

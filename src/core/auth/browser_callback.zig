@@ -1,6 +1,8 @@
 const std = @import("std");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const poll_once = @import("../shared/poll_once.zig");
+const signal_storm = @import("../shared/testing_signal_storm.zig");
 const secret = @import("secret.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 
@@ -205,10 +207,13 @@ fn requestReadable(
             .events = std.posix.POLL.IN,
             .revents = 0,
         }};
-        const ready = try std.posix.poll(&fds, wait_ms);
+        const outcome = try poll_once.pollOnce(&fds, wait_ms);
         if (cancel_flag.cancelled()) return error.Cancelled;
-        if (ready != 0) return true;
-        if (remaining_ms <= 0) return false;
+        switch (outcome) {
+            .ready => return true,
+            .interrupted => continue,
+            .timed_out => if (remaining_ms <= 0) return false,
+        }
     }
 }
 
@@ -619,6 +624,26 @@ const HeldPreconnectProbe = struct {
     }
 };
 
+test "an idle callback connection keeps its deadline while signals interrupt the wait" {
+    var handles: [2]std.posix.fd_t = undefined;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &handles) != 0) return error.SocketPairFailed;
+    defer for (handles) |fd| {
+        _ = std.c.close(fd);
+    };
+    var cancel_flag = std.atomic.Value(bool).init(false);
+
+    var storm: signal_storm.Storm = .{};
+    try storm.start();
+    defer storm.stop();
+    const started_ms = io_mod.milliTimestamp();
+    try std.testing.expect(!try requestReadable(handles[0], .{ .caller = &cancel_flag }, started_ms + 300));
+    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
+    std.testing.expect(elapsed_ms < 1_000) catch |err| {
+        std.debug.print("the request wait took {d} ms against its 300 ms deadline\n", .{elapsed_ms});
+        return err;
+    };
+}
+
 test "browser callback outruns an idle preconnect held open" {
     var listener = try bindTestListener();
     defer listener.deinit(io_mod.getIo());
@@ -794,13 +819,8 @@ const CorsCallbackProbe = struct {
 
         var read_buffer: [1024]u8 = undefined;
         var reader = stream.reader(io, &read_buffer);
-        var total: usize = 0;
-        while (total < response.len) {
-            const read_len = reader.interface.readSliceShort(response[total..]) catch return null;
-            if (read_len == 0) break;
-            total += read_len;
-        }
-        return total;
+        // `readSliceShort` reads until `response` is full or the stream ends.
+        return reader.interface.readSliceShort(response) catch return null;
     }
 
     fn markFailed(self: *CorsCallbackProbe) void {

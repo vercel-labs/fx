@@ -10,7 +10,7 @@ const io_mod = @import("../../core/shared/io.zig");
 const record_tape = @import("../../core/workspace/record_tape.zig");
 const types = @import("../../core/shared/types.zig");
 const terminal_diff = @import("../render_engine/terminal_diff.zig");
-const ui_terminal = @import("../terminal/terminal.zig");
+const terminal_hangup = @import("../../core/shared/terminal_hangup.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
 
 const Allocator = std.mem.Allocator;
@@ -40,7 +40,7 @@ pub fn disableShadowVt(shell: anytype) void {
 }
 
 /// Writes `bytes` to the terminal. A write that fails because the terminal
-/// hung up reports `error.TerminalHungUp` (`ui_terminal.terminalGone`), so the
+/// hung up reports `error.TerminalHungUp` (`terminal_hangup.terminalGone`), so the
 /// frame commit can close fx as a hang-up; every other failure reports its own
 /// error.
 pub fn writeFrameBytes(shell: anytype, metrics: *Metrics, bytes: []const u8) terminal_diff.FrameSinkWriteResult {
@@ -54,7 +54,7 @@ pub fn writeFrameBytes(shell: anytype, metrics: *Metrics, bytes: []const u8) ter
         ) catch |err| return recordPartialFrame(
             metrics,
             bytes[0..accepted_bytes],
-            if (ui_terminal.terminalGone(shell.stdout_file.handle, err)) error.TerminalHungUp else err,
+            if (terminal_hangup.terminalGone(shell.stdout_file.handle, err)) error.TerminalHungUp else err,
         );
         if (written == 0) return recordPartialFrame(metrics, bytes[0..accepted_bytes], error.NoProgress);
         accepted_bytes += written;
@@ -130,11 +130,11 @@ test "standalone presentation bell is written without changing the shadow grid" 
 }
 
 test "writeFrameBytes reports a terminal that hung up as a hang-up" {
-    const shell_runtime = @import("../shell_runtime.zig");
-    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
+    const test_pty = @import("../../core/shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
     const FakeShell = struct { stdout_file: std.Io.File };
 
-    const pty = try shell_runtime.TestPty.open();
+    const pty = try test_pty.TestPty.open();
     var master: ?std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
     defer if (master) |file| file.close(io_mod.getIo());
     const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
