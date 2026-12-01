@@ -37,7 +37,7 @@ import { LineQueue } from "./line-queue";
 import { RAW_ANSWER, RAW_KEYS, RAW_STATE, expectRawRetry, rawLinesAt, rawRequests } from "./mcp-raw-rounds";
 import { expectPermissionModeContext } from "./permission-mode-context";
 import { paddedPng, pngPixelSize, solidPng } from "./fixtures/image-encoding";
-import { childLines, childWork, copyV1Fixture, logLines, parseCompleteJsonlLines, savedSessionIds, savedText, sessionDir } from "./saved-sessions";
+import { childLines, childWork, copyV1Fixture, logLines, logLinesWithCopies, parseCompleteJsonlLines, savedSessionIds, savedText, sessionDir } from "./saved-sessions";
 import { bearer, rotateFxLogin, startFakeIssuer, storedFxLoginToken, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import { ignoresFileModes } from "./file-modes";
 import {
@@ -19708,6 +19708,72 @@ test("ACP answers a failed first request with refusal and leaves the prompt out 
   expect(run.requests[1]).toContain("Next question.");
   expect(run.requests[1]).not.toContain("This prompt fails.");
 }, 45000);
+
+test("ACP drops a refused first request from a native session log: the turn is superseded, not closed, and a reload or the next prompt does not hold it", async () => {
+  // A gateway 401 ends the first prompt with refusal. ACP keeps that turn out of
+  // the history, so the session log must supersede it when the process exits.
+  // A turn that stays open would close as interrupted and come back on reload.
+  const root = createIsolatedRoot("fx-acp-refused-v2-");
+  let calls = 0;
+  const gateway = startDynamicFakeGateway(() => {
+    calls += 1;
+    if (calls === 1) {
+      return new Response(JSON.stringify({ error: { message: "expired" } }), {
+        status: 401,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return finalText("Fresh start.");
+  });
+  const env = fakeGatewayEnv(root, gateway);
+  let sessionId = "";
+  try {
+    const first = await AcpClient.create({ cwd: root.workspace, env });
+    try {
+      await first.request("initialize", { protocolVersion: 1 }, 1);
+      const created = await first.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+      if (created.error) throw new Error(JSON.stringify(created));
+      sessionId = created.result.sessionId;
+      await first.request("session/set_mode", { modeId: "full-access" }, 3);
+      sendPrompt(first, 10, "This prompt fails.");
+      const refused = await readUntilResponses(first, [10]);
+      expect(refused.responses.get(10)!.result.stopReason).toBe("refusal");
+      first.endStdin();
+      expect(await first.waitForExit()).toBe(0);
+      expect(first.stderr).toBe("");
+    } finally {
+      await first.close();
+    }
+
+    const ends = logLinesWithCopies(root.home, sessionId).filter((line) =>
+      line.kind === "turn_interrupted" || line.type === "superseded"
+    );
+    expect(ends.filter((line) => line.kind === "turn_interrupted").map((line) => line.reason)).toEqual(["failed"]);
+    expect(ends.filter((line) => line.type === "superseded")).toHaveLength(1);
+
+    const reloaded = await AcpClient.create({ cwd: root.workspace, env });
+    try {
+      await reloaded.request("initialize", { protocolVersion: 1 }, 1);
+      const loaded = await reloaded.request("session/load", { sessionId, cwd: root.workspace, mcpServers: [] }, 2) as any;
+      if (loaded.error) throw new Error(JSON.stringify(loaded));
+      expect(reloaded.rawLines.some((line) => line.includes("This prompt fails."))).toBe(false);
+
+      await reloaded.request("session/set_mode", { modeId: "full-access" }, 3);
+      sendPrompt(reloaded, 10, "Next question.");
+      const next = await readUntilResponses(reloaded, [10]);
+      expect(next.responses.get(10)!.result.stopReason).toBe("end_turn");
+      const nextBodies = gateway.requests.map((request) => request.body).filter((body) => body.includes("Next question."));
+      expect(nextBodies.length).toBeGreaterThan(0);
+      for (const body of nextBodies) expect(body).not.toContain("This prompt fails.");
+      expect(reloaded.stderr).toBe("");
+    } finally {
+      await reloaded.close();
+    }
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 60000);
 
 test("ACP answers a rejected stream inside a tool call with a JSON-RPC error and leaves the prompt out of the next request", async () => {
   // The provider starts a tool call, then rejects the request with a code a
