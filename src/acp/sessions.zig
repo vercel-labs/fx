@@ -2,9 +2,11 @@ const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const io_mod = @import("../core/shared/io.zig");
+const local_time = @import("../core/shared/local_time.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const agent_frame = @import("../core/shared/agent_frame.zig");
 const recovery_prompt = @import("../core/shared/recovery_prompt.zig");
+const turn_continuation = @import("../core/continuation/continuation.zig");
 const mem_utils = @import("../core/shared/mem_utils.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const jsonrpc = @import("jsonrpc.zig");
@@ -455,7 +457,7 @@ pub fn handleNewSession(state: *server.ServerState, alloc: Allocator, msg: *json
     }
     const session_host = mcp_preparation.takeHost();
     var session_host_owned = true;
-    defer if (session_host_owned) if (session_host) |h| h.destroy();
+    defer if (state.cfg.allowsAcpMcp() and session_host_owned) if (session_host) |h| h.destroy();
     const v2_store = server.sessionsStore(state) orelse return state.writer.writeError(alloc, msg.id, .{
         .code = ErrorCode.internal_error,
         .message = "Session store not available",
@@ -493,7 +495,7 @@ fn startV2Session(
 ) !void {
     const session_host = start.mcp_host;
     var session_host_owned = true;
-    defer if (session_host_owned) if (session_host) |h| h.destroy();
+    defer if (state.cfg.allowsAcpMcp() and session_host_owned) if (session_host) |h| h.destroy();
     const workspace_root = if (start.workspace) |binding| binding.root else state.workspace_root;
     // The new session replaces the active one, so its prompt ends first and
     // the wait below holds no prompt's `session/cancel` or EOF.
@@ -725,10 +727,11 @@ pub fn handleListWasmSessions(state: *server.ServerState, alloc: Allocator, msg:
         try writeJsonStr(entry.id, &out.writer);
         try out.writer.writeAll(",\"cwd\":");
         try writeJsonStr(state.workspace_root, &out.writer);
-        try out.writer.writeAll(",\"updatedAt\":");
-        const iso = try formatIso8601(alloc, entry.updated_at_ms);
-        defer alloc.free(iso);
-        try writeJsonStr(iso, &out.writer);
+        if (try formatIso8601(alloc, entry.updated_at_ms)) |iso| {
+            defer alloc.free(iso);
+            try out.writer.writeAll(",\"updatedAt\":");
+            try writeJsonStr(iso, &out.writer);
+        }
         try out.writer.writeByte('}');
     }
     try out.writer.writeAll("]}");
@@ -849,7 +852,7 @@ fn handleRestoreSession(
     }
     const session_host = mcp_preparation.takeHost();
     var session_host_owned = true;
-    defer if (session_host_owned) if (session_host) |h| h.destroy();
+    defer if (state.cfg.allowsAcpMcp() and session_host_owned) if (session_host) |h| h.destroy();
 
     if (state.active_session) |*active| {
         // Loading the active session into another workspace releases it and
@@ -914,14 +917,7 @@ fn handleRestoreSession(
         if (err != error.ProviderCredentialUnavailable) return err;
         return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_request,
-            .message = if (effective_provider == .codex)
-                credentials.missing_chatgpt_credential_message
-            else if (effective_provider == .grok)
-                credentials.missing_grok_credential_message
-            else if (effective_provider == .configured)
-                "Configured provider authentication is unavailable"
-            else
-                credentials.missing_credential_message,
+            .message = server.missingCredentialMessage(effective_provider),
         });
     };
     defer if (staged_credential) |*credential| credential.deinit(alloc);
@@ -1206,7 +1202,7 @@ fn reloadActiveSession(
         active.permission_mode = start.permission_mode;
         active.observer_hooks = observer_hooks;
     }
-    if (!in_place) if (previous_host) |h| h.stop();
+    if (state.cfg.allowsAcpMcp() and !in_place) if (previous_host) |h| h.stop();
     // A session whose host did not build when it opened gets one now, as
     // every reload gave it before.
     if (state.subagent_host == null) server.enableSubagentHost(state);
@@ -1650,10 +1646,11 @@ fn writeSessionPage(
             try out.writer.writeAll(",\"title\":");
             try writeJsonStr(title, &out.writer);
         }
-        try out.writer.writeAll(",\"updatedAt\":");
-        const iso = try formatIso8601(alloc, summary.updated_at_ms);
-        defer alloc.free(iso);
-        try writeJsonStr(iso, &out.writer);
+        if (try formatIso8601(alloc, summary.updated_at_ms)) |iso| {
+            defer alloc.free(iso);
+            try out.writer.writeAll(",\"updatedAt\":");
+            try writeJsonStr(iso, &out.writer);
+        }
         try out.writer.writeAll("}");
     }
     try out.writer.writeAll("]");
@@ -1885,6 +1882,12 @@ fn sendExecutionHistory(
                     debug_trace.logf("acp", "event=history_steering_skipped reason=subagent_frame bytes={d}", .{text.len});
                     continue;
                 }
+                // fx's resume notice is not the user's words: it replays as
+                // the notice the terminal app shows.
+                if (std.mem.eql(u8, text, turn_continuation.resume_notice)) {
+                    try sendAgentHistoryChunk(state, alloc, session_id, session_runtime.resumed_request_notice.body);
+                    continue;
+                }
                 // Nor is fx's own prompt to a stalled turn.
                 if (recovery_prompt.fromSaved(text) != null) {
                     debug_trace.logf("acp", "event=history_steering_skipped reason=recovery_prompt bytes={d}", .{text.len});
@@ -1972,7 +1975,7 @@ fn planToolCallFrame(
             if (identities) |record| try record.lookup(arena, shown.name) else null
     else
         null;
-    const presentation = tool_call_presentation.describeToolCall(registry, arena, shown, mcp_identity);
+    const presentation = try tool_call_presentation.describeToolCall(registry, arena, shown, mcp_identity);
     const masked_arguments = try agent_execution_memory.redactToolArgumentsJson(arena, shown.name, shown.arguments_json);
     // Parsed with the arena and returned in the frame; no deinit, the caller's
     // arena frees it in bulk.
@@ -2006,6 +2009,7 @@ fn planToolCallFrame(
 
 fn activeSessionHost(state: *server.ServerState) ?*mcp_host.Host {
     if (comptime host_target.is_wasm) return null;
+    if (!state.cfg.allowsAcpMcp()) return null;
     const session = if (state.active_session) |*active| active else return null;
     return session.mcp_host;
 }
@@ -2258,7 +2262,7 @@ pub fn sendActiveSessionInfoUpdate(state: *server.ServerState, alloc: Allocator)
         if (info.updated_ms > 0) info.updated_ms else io_mod.milliTimestamp()
     else
         io_mod.milliTimestamp();
-    const updated_at = try formatIso8601(alloc, @max(updated_at_ms, 0));
+    const updated_at = (try formatIso8601(alloc, std.math.clamp(updated_at_ms, 0, local_time.max_timestamp_ms))) orelse return error.TimestampOutOfRange;
     defer alloc.free(updated_at);
 
     var out: std.Io.Writer.Allocating = .init(alloc);
@@ -2292,14 +2296,16 @@ pub fn sendActiveSessionUsageUpdate(state: *server.ServerState, alloc: Allocator
     try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
 }
 
-fn formatIso8601(alloc: Allocator, timestamp_ms: i64) ![]u8 {
+/// The time as ISO 8601 UTC, or null when it is outside the years 1970 to 9999.
+fn formatIso8601(alloc: Allocator, timestamp_ms: i64) !?[]u8 {
+    if (timestamp_ms < 0 or timestamp_ms > local_time.max_timestamp_ms) return null;
     const epoch_secs: u64 = @intCast(@divTrunc(timestamp_ms, 1000));
     const epoch = std.time.epoch.EpochSeconds{ .secs = epoch_secs };
     const day = epoch.getDaySeconds();
     const year_day = epoch.getEpochDay().calculateYearDay();
     const month_day = year_day.calculateMonthDay();
 
-    return alloc.print("{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
+    return try alloc.print("{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
         year_day.year,
         @backingInt(month_day.month),
         month_day.day_index + 1,
@@ -2345,7 +2351,7 @@ pub fn writeProviderConfigOption(
     current: model_provider.ProviderId,
     definitions: []const @import("../core/config/configured_provider.zig").Definition,
 ) !void {
-    try w.writeAll("{\"id\":\"provider\",\"name\":\"Provider\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":");
+    try w.writeAll("{\"id\":\"provider\",\"name\":\"Provider\",\"category\":\"model_config\",\"type\":\"select\",\"currentValue\":");
     try writeJsonStr(current.label(), w);
     try w.writeAll(",\"options\":[{\"value\":\"gateway\",\"name\":\"Vercel AI Gateway\"},{\"value\":\"codex\",\"name\":\"Codex subscription\"}");
     if (comptime !host_target.is_wasm) {
@@ -2435,7 +2441,7 @@ pub fn fastConfigState(state: *server.ServerState) ?bool {
 }
 
 pub fn writeFastConfigOption(w: *std.Io.Writer, current: bool) !void {
-    try w.writeAll("{\"id\":\"fast\",\"name\":\"Fast Mode\",\"description\":\"Uses the model's fast lane\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":");
+    try w.writeAll("{\"id\":\"fast\",\"name\":\"Fast Mode\",\"description\":\"Uses the model's fast lane\",\"category\":\"model_config\",\"type\":\"select\",\"currentValue\":");
     try writeJsonStr(if (current) "true" else "false", w);
     try w.writeAll(",\"options\":[{\"value\":\"false\",\"name\":\"off\"},{\"value\":\"true\",\"name\":\"on\"}]}");
 }
@@ -2456,22 +2462,21 @@ test "writeFastConfigOption produces an off/on select with the current value" {
     try std.testing.expectEqualStrings("true", choices[1].object.get("value").?.string);
 }
 
-/// Active-session ultrafast selector state. The option is exposed only for a
-/// verified Gateway catalog model with the explicit capability.
+/// Active-session ultrafast selector state. The option is exposed only where
+/// `model_capabilities.ultrafastSupported` allows Ultrafast.
 pub fn ultrafastConfigState(state: *server.ServerState) ?bool {
     const active = if (state.active_session) |*session| session else return null;
-    if (active.provider != .gateway) return null;
     const bundle = state.cfg.provider_set.select(active.provider);
     const capabilities = state.capability_resolver.available(
         active.model,
         bundle.fallbackModelCapabilities(active.model),
     );
-    if (!capabilities.supports_ultrafast_mode) return null;
+    if (!model_capabilities.ultrafastSupported(capabilities, active.provider, active.model)) return null;
     return active.ultrafast_mode;
 }
 
 pub fn writeUltrafastConfigOption(w: *std.Io.Writer, current: bool) !void {
-    try w.writeAll("{\"id\":\"ultrafast\",\"name\":\"Ultrafast Mode\",\"description\":\"Uses the model's ultrafast Gateway lane\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":");
+    try w.writeAll("{\"id\":\"ultrafast\",\"name\":\"Ultrafast Mode\",\"description\":\"Uses the model's ultrafast Gateway lane\",\"category\":\"model_config\",\"type\":\"select\",\"currentValue\":");
     try writeJsonStr(if (current) "true" else "false", w);
     try w.writeAll(",\"options\":[{\"value\":\"false\",\"name\":\"off\"},{\"value\":\"true\",\"name\":\"on\"}]}");
 }
@@ -2561,7 +2566,7 @@ test "writeEffortConfigOption appends an unadvertised current effort" {
 
 test "formatIso8601 produces valid format" {
     const alloc = std.testing.allocator;
-    const result = try formatIso8601(alloc, 1700000000000);
+    const result = (try formatIso8601(alloc, 1700000000000)) orelse return error.TestUnexpectedResult;
     defer alloc.free(result);
     try std.testing.expect(result.len > 0);
     try std.testing.expect(std.mem.endsWith(u8, result, "Z"));
@@ -2570,9 +2575,49 @@ test "formatIso8601 produces valid format" {
 
 test "formatIso8601 produces known timestamp" {
     const alloc = std.testing.allocator;
-    const result = try formatIso8601(alloc, 0);
+    const result = (try formatIso8601(alloc, 0)) orelse return error.TestUnexpectedResult;
     defer alloc.free(result);
     try std.testing.expectEqualStrings("1970-01-01T00:00:00Z", result);
+}
+
+test "formatIso8601 has no value outside 1970 to 9999 and keeps 9999-12-31" {
+    const alloc = std.testing.allocator;
+    try std.testing.expect((try formatIso8601(alloc, -1)) == null);
+    try std.testing.expect((try formatIso8601(alloc, local_time.max_timestamp_ms + 1)) == null);
+    try std.testing.expect((try formatIso8601(alloc, std.math.maxInt(i64))) == null);
+    const last = (try formatIso8601(alloc, local_time.max_timestamp_ms)) orelse return error.TestUnexpectedResult;
+    defer alloc.free(last);
+    try std.testing.expectEqualStrings("9999-12-31T23:59:59Z", last);
+}
+
+// ACP clients take the first option with category `model` as the model
+// picker (`tests/tla/acp/AcpConfigCategories.tla` ModelPickerFirst).
+test "only the model option uses the model config category" {
+    const alloc = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try out.writer.writeAll("[");
+    try writeProviderConfigOption(&out.writer, .gateway, &.{});
+    try out.writer.writeAll(",");
+    try writeModelConfigOption(&out.writer, "example/model", null);
+    try out.writer.writeAll(",");
+    try writeFastConfigOption(&out.writer, true);
+    try out.writer.writeAll(",");
+    try writeUltrafastConfigOption(&out.writer, false);
+    try out.writer.writeAll("]");
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
+    defer parsed.deinit();
+    const expected = [_]struct { id: []const u8, category: []const u8 }{
+        .{ .id = "provider", .category = "model_config" },
+        .{ .id = "model", .category = "model" },
+        .{ .id = "fast", .category = "model_config" },
+        .{ .id = "ultrafast", .category = "model_config" },
+    };
+    try std.testing.expectEqual(expected.len, parsed.value.array.items.len);
+    for (expected, parsed.value.array.items) |want, item| {
+        try std.testing.expectEqualStrings(want.id, item.object.get("id").?.string);
+        try std.testing.expectEqualStrings(want.category, item.object.get("category").?.string);
+    }
 }
 
 test "writeModelConfigOption produces valid json with single model fallback" {
@@ -2845,6 +2890,40 @@ test "ACP history replays a resumed request as its line, not fx's note" {
     try std.testing.expect(std.mem.find(u8, captured, "session_resumed") == null);
     const line = std.mem.find(u8, captured, session_runtime.resumed_request_notice.body).?;
     try std.testing.expect(std.mem.find(u8, captured[line..], "RESUMED_ANSWER") != null);
+}
+
+test "ACP history replays a resume notice in steering as fx's notice, not the user's words" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-resume-notice.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+
+    var steering = [_]types.PersistedSteering{.{
+        .text = @constCast(turn_continuation.resume_notice),
+        .after_tool_step_count = 0,
+    }};
+    {
+        var state = try initAcpSessionTestState(arena, workspace, capture);
+        defer state.deinit();
+        try sendTestHistoryTurn(&state, arena, "session-1", .{ .assistant = .{
+            .user = .{ .text = try arena.dupe(u8, "work") },
+            .assistant = try arena.dupe(u8, "DONE_ANSWER"),
+            .execution = .{ .steering = &steering },
+        } });
+    }
+
+    const captured = try readCaptured(&capture, alloc);
+    defer alloc.free(captured);
+    try std.testing.expect(std.mem.find(u8, captured, turn_continuation.resume_notice) == null);
+    try std.testing.expect(std.mem.find(u8, captured, session_runtime.resumed_request_notice.body) != null);
+    try std.testing.expect(std.mem.find(u8, captured, "DONE_ANSWER") != null);
 }
 
 fn readCaptured(capture_file: *std.Io.File, alloc: Allocator) ![]u8 {
@@ -3927,6 +4006,69 @@ test "a paged session/list reads v1's sessions once for the whole listing" {
     try std.testing.expectEqual(@as(usize, 4), v1_roots_read);
     try std.testing.expectEqual(@as(usize, 1), v1_roots_dropped);
     try std.testing.expectEqual(@as(usize, 1), dropped_by_new_listing);
+}
+
+test "a session list leaves updatedAt out for a time past 9999 and keeps a normal one" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.createDirPath(io, "workspace");
+
+    const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_path);
+    const workspace_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_path);
+    const test_home = try AcpSessionTestHome.install(alloc, home_path);
+    defer test_home.deinit();
+
+    var capture = try tmp.dir.createFile(io, "acp-output.jsonl", .{ .read = true });
+    defer capture.close(io);
+    var state = try initAcpSessionTestState(arena, workspace_path, capture);
+    defer state.deinit();
+    state.sessions_v2 = try session_adapter.Store.open(arena, home_path);
+
+    const normal = try state.sessions_v2.?.manager.openImport(.{ .id = "list-normal", .workspace = workspace_path, .host = .ask, .created_ms = 1000 });
+    defer normal.release();
+    _ = try normal.appendAt(&.{ .turn_started, .turn_committed }, 5000);
+    try normal.publishImport();
+
+    const late = try state.sessions_v2.?.manager.openImport(.{ .id = "list-late", .workspace = workspace_path, .host = .ask, .created_ms = 1000 });
+    defer late.release();
+    _ = try late.appendAt(&.{ .turn_started, .turn_committed }, @as(u64, std.math.maxInt(i64)));
+    try late.publishImport();
+
+    var msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/list", .params_raw = null };
+    try handleListSessions(&state, arena, &msg);
+
+    const captured = try readCaptured(&capture, arena);
+    var lines = std.mem.splitScalar(u8, captured, '\n');
+    var last_line: []const u8 = "";
+    while (lines.next()) |raw| {
+        const text = std.mem.trim(u8, raw, " \r\t");
+        if (text.len > 0) last_line = text;
+    }
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, last_line, .{});
+    const result = parsed.object.get("result") orelse return error.TestUnexpectedResult;
+    const listed = result.object.get("sessions") orelse return error.TestUnexpectedResult;
+    var late_seen = false;
+    var normal_seen = false;
+    for (listed.array.items) |item| {
+        const id = (item.object.get("sessionId") orelse return error.TestUnexpectedResult).string;
+        const updated_at = item.object.get("updatedAt");
+        if (std.mem.eql(u8, id, "list-late")) {
+            late_seen = true;
+            try std.testing.expect(updated_at == null);
+        } else if (std.mem.eql(u8, id, "list-normal")) {
+            normal_seen = true;
+            try std.testing.expectEqualStrings("1970-01-01T00:00:05Z", (updated_at orelse return error.TestUnexpectedResult).string);
+        }
+    }
+    try std.testing.expect(late_seen and normal_seen);
 }
 
 test "a reload under another cwd and a libfx/new drop what the host they replace queued" {

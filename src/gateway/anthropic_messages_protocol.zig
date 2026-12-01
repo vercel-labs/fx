@@ -548,13 +548,14 @@ const Counts = struct {
 
 /// Single-owner, request-local state machine. No I/O, callbacks, tool
 /// execution, or hidden cancellation reads. Owns all retained input until
-/// deinit, and borrows the request's structured format name. Any accept or
-/// finish failure poisons the reducer; deinit remains mandatory. A
+/// deinit, and borrows the request's model and structured format name. Any
+/// accept or finish failure poisons the reducer; deinit remains mandatory. A
 /// successful finish transfers independent owned results.
 const Reducer = struct {
     alloc: Allocator,
     limits: Limits,
     choice: types.ToolChoice,
+    requested_model: []const u8,
     structured_name: ?[]const u8,
     call_ids: tool_call_ids.ReplyIds,
     blocks: std.ArrayList(Block) = .empty,
@@ -579,6 +580,7 @@ const Reducer = struct {
             .alloc = alloc,
             .limits = limits,
             .choice = request.tool_choice,
+            .requested_model = request.model,
             .structured_name = if (request.response_format) |format| format.name else null,
             .call_ids = try tool_call_ids.ReplyIds.init(alloc, .{ .messages = request.messages, .current_turn_messages = request.current_turn_messages }),
         };
@@ -949,9 +951,10 @@ const Reducer = struct {
             tool.name = null;
         }
         if (content == null and self.content.items.len != 0) content = try self.content.toOwnedSlice(self.alloc);
-        const owned_calls = try calls.toOwnedSlice(self.alloc);
-        const served = try served_model.fromReply(self.alloc, self.response_model);
+        const served = try served_model.fromReply(self.alloc, self.requested_model, self.response_model);
         errdefer if (served) |model| self.alloc.free(model);
+        // Last: emptying `calls` disarms its errdefer.
+        const owned_calls = try calls.toOwnedSlice(self.alloc);
         const generation_id = self.generation_id;
         self.generation_id = null;
         self.phase = .closed;
@@ -2113,4 +2116,31 @@ fn test_consume_allocations(alloc: Allocator) !void {
 test "anthropic messages allocation failures release every partial reply" {
     try test_consume_allocations(std.testing.allocator);
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, test_consume_allocations, .{});
+}
+
+test "anthropic messages finish frees the reply's tool calls when an allocation fails" {
+    const start_with_model =
+        \\{"type":"message_start","message":{"id":"msg-1","type":"message","role":"assistant","model":"served-model","content":[],"usage":{"input_tokens":4,"output_tokens":0}}}
+    ;
+    var finish_allocations: usize = 0;
+    while (true) : (finish_allocations += 1) {
+        var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
+        const alloc = failing.allocator();
+        var reducer = try Reducer.init(alloc, test_tool_request(), .{});
+        defer reducer.deinit();
+        for ([_][]const u8{ start_with_model, test_tool_start, test_tool_delta, test_stop_0, test_tool_use_stop, test_message_stop }) |event| try test_accept(&reducer, event);
+        // Only the allocations finish() makes fail, one at a time.
+        failing.fail_index = failing.alloc_index + finish_allocations;
+        var result = reducer.finish(false) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        defer result.deinit(alloc);
+        const completion = result.completed.completion;
+        try std.testing.expectEqual(@as(usize, 1), completion.tool_calls.len);
+        try std.testing.expectEqualStrings("served-model", completion.served_model.?);
+        break;
+    }
+    // The calls and the served name each take an allocation.
+    try std.testing.expect(finish_allocations >= 2);
 }
