@@ -45,7 +45,7 @@ const GatewayConfig = struct {
 pub const provider = permission_auto_classifier.Provider{ .review_fn = reviewGateway, .resolve_route_fn = resolveReviewRoute };
 
 fn resolveReviewRoute(alloc: Allocator, input: permission_auto_classifier.ProviderInput, deadline: std.Io.Clock.Timestamp) !permission_auto_classifier.Provider.Route {
-    // Both legacy Jev spellings select its credential-aware adapter, not a catalog model.
+    // Both Jev model IDs use the TypeSafe reviewer without a catalog lookup.
     if (typesafe_permission_reviewer.isJevModelId(input.reviewer_model)) return .reviewer;
     var fallback_cancel = std.atomic.Value(bool).init(false);
     const kind = try review_model_catalog.lookup(alloc, input.endpoint, input.reviewer_model, input.cancel_flag orelse &fallback_cancel, deadline);

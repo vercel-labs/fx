@@ -468,7 +468,7 @@ test "request body carries policy, context, and the exact unmasked action" {
     try std.testing.expect(std.mem.find(u8, body, "\"caution\"") != null);
 }
 
-test "Jev request keeps the legacy wire envelope for both model routes" {
+test "Jev sends the same request shape directly and through Gateway" {
     for ([_][]const u8{ jev_model, gateway_model_id }) |model| {
         const args = "{\"path\":\"a b\"}";
         const messages = [_]types.ChatMessage{
@@ -477,14 +477,14 @@ test "Jev request keeps the legacy wire envelope for both model routes" {
         };
         const body = try requestBodyJson(std.testing.allocator, model, &.{.{ .role = .system, .content = "policy" }}, &messages, "one");
         defer std.testing.allocator.free(body);
-        var legacy: std.Io.Writer.Allocating = .init(std.testing.allocator);
-        defer legacy.deinit();
+        var expected: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer expected.deinit();
         try std.json.Stringify.value(.{
             .model = model,
             .state = .{ .review_policy = "policy", .review_context = "context\nline", .pending_action_tool = "read", .pending_action_arguments = args, .pending_action_call_id = "one" },
             .questions = .{ .decision = .{ .type = "choice", .instructions = decision_instructions, .criteria = .{ .clear = clear_criterion, .caution = caution_criterion } } },
-        }, .{}, &legacy.writer);
-        try std.testing.expectEqualStrings(legacy.written(), body);
+        }, .{}, &expected.writer);
+        try std.testing.expectEqualStrings(expected.written(), body);
     }
 }
 
@@ -523,7 +523,7 @@ test "jev decision parsing reads the gateway envelope" {
     try std.testing.expect(std.mem.find(u8, args, "confidence=0.940") != null);
 }
 
-test "legacy Jev accepts malformed optional probabilities and prefers direct usage fields" {
+test "Jev ignores malformed optional probabilities and prefers direct usage fields" {
     const body =
         \\{"answers":{"decision":{"type":"other","choice":"caution","probabilities":{"clear":"unknown","caution":0.3},"confidence":0.25}},"usage":{"input_tokens":4,"inputTokens":8,"output_tokens":1,"outputTokens":2},"providerMetadata":{"typesafe":{"confidence":{"decision":0.75}}}}
     ;
