@@ -736,12 +736,8 @@ fn checkRoleParent(role: Role, parent: ?[]const u8) error{InvalidArgument}!void 
 /// bytes back, and a resumed state equals the live one.
 fn checkJson(gpa: std.mem.Allocator, raw: []const u8) AppendError!void {
     if (raw.len > max_value_bytes) return error.TooLarge;
-    if (raw.len == 0 or isJsonSpace(raw[0]) or isJsonSpace(raw[raw.len - 1])) return error.InvalidArgument;
+    if (raw.len == 0 or schema.isJsonSpace(raw[0]) or schema.isJsonSpace(raw[raw.len - 1])) return error.InvalidArgument;
     if (!(std.json.validate(gpa, raw) catch return error.OutOfMemory)) return error.InvalidArgument;
-}
-
-fn isJsonSpace(c: u8) bool {
-    return c == ' ' or c == '\t' or c == '\r' or c == '\n';
 }
 
 fn checkJsonString(gpa: std.mem.Allocator, raw: []const u8) AppendError!void {

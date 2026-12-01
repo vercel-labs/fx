@@ -471,10 +471,6 @@ pub const Fields = struct {
         }
     }
 
-    fn isJsonSpace(byte: u8) bool {
-        return byte == ' ' or byte == '\t' or byte == '\r' or byte == '\n';
-    }
-
     /// Just past the closing quote of the string opening at `open`: the next
     /// quote not escaped by an odd run of backslashes.
     fn stringEnd(bytes: []const u8, open: usize) ?usize {
@@ -657,6 +653,12 @@ pub fn appendJsonString(gpa: std.mem.Allocator, out: *std.ArrayList(u8), s: []co
     }
     try out.appendSlice(gpa, s[start..]);
     try out.append(gpa, '"');
+}
+
+/// JSON's whitespace: space, tab, CR and LF. The fast path refuses a value
+/// with it at either end, and `api.zig` refuses a raw value that has it there.
+pub fn isJsonSpace(byte: u8) bool {
+    return byte == ' ' or byte == '\t' or byte == '\r' or byte == '\n';
 }
 
 // ---------------------------------------------------------------------------
