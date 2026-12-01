@@ -579,7 +579,7 @@ describe("fx mcp", () => {
     // not this command, which the model's request carries too.
     const wait = [
       `for i in $(seq 1 150); do [ -e ${shellQuote(`${marker}.ready`)} ] && break; sleep 0.2; done`,
-      `[ -e "${marker}.ready" ] || { echo "WAIT_FAIL""ED the second process never started"; exit 1; }`,
+      `[ -e ${shellQuote(`${marker}.ready`)} ] || { echo "WAIT_FAIL""ED the second process never started"; exit 1; }`,
       `for i in $(seq 1 150); do ${shellQuote(FX_BIN)} mcp show web 2>&1 | grep -q "ready, tool list refused" && exit 0; sleep 0.2; done`,
       `echo "WAIT_FAIL""ED show never said ready with its list refused"; exit 1`,
     ].join("; ");

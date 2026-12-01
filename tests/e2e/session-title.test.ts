@@ -486,7 +486,7 @@ test.skipIf(SKIP_TMUX)("tui generates a title in the fresh session an upgrade re
   let tui: TmuxSession | undefined;
   try {
     tui = await TmuxSession.create({
-      cmd: JSON.stringify(installedFx),
+      cmd: shellQuote(installedFx),
       cwd: root.workspace,
       isolated: true,
       remainOnExit: true,

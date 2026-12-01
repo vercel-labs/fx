@@ -3546,7 +3546,7 @@ describe("gateway stream lifecycle", () => {
     let tui: TmuxSession | null = null;
     try {
       tui = await TmuxSession.create({
-        cmd: binary,
+        cmd: shellQuote(binary),
         cwd: root.workspace,
         env: fixtureEnv(root, gateway, join(root.root, "trace.log")),
         stderrPath,
@@ -3687,7 +3687,7 @@ describe("gateway stream lifecycle", () => {
         let tui: TmuxSession | null = null;
         try {
           tui = await TmuxSession.create({
-            cmd: binary,
+            cmd: shellQuote(binary),
             cwd: root.workspace,
             isolated: true,
             remainOnExit: true,

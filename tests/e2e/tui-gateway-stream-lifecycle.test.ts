@@ -1622,7 +1622,7 @@ async function runCanonicalLifecycleFixture(
   gateway = queuedGateway;
 
   session = await TmuxSession.create({
-    cmd: wrapperPath,
+    cmd: shellQuote(wrapperPath),
     cwd: workspace,
     env: {
       HOME: home,

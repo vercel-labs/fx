@@ -678,7 +678,7 @@ describe("fx doctor MCP", () => {
     // the limit when every slot is still taken.
     const names = Array.from({ length: 20 }, (_, i) => `late${i}`);
     const mcp: Record<string, unknown> = {};
-    for (const name of names) mcp[name] = { command: "/bin/sh", args: ["-c", `: > '${join(r.root, name)}'; /bin/sleep 30`] };
+    for (const name of names) mcp[name] = { command: "/bin/sh", args: ["-c", `: > ${shellQuote(join(r.root, name))}; /bin/sleep 30`] };
     writeFileSync(join(r.home, ".fx", "mcp.json"), JSON.stringify({ mcp }));
     const trace = join(r.root, "trace.log");
     const result = await doctor(r, env(r, { FX_TEST_DOCTOR_DEADLINE_MS: "1", FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "doctor" }));

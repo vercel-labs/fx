@@ -737,7 +737,7 @@ describe("configured providers", () => {
         ...(decision === "caution" ? { category: "system_harm", evidence: reviewedActionEvidence(JSON.stringify(body)) } : {}),
       });
       if (body.messages.some((message: any) => message.role === "tool")) return completion(body.model, "action held");
-      return toolCompletion(body.model, "shell", { request: { action: "run", command: `python3 -c 'open("${marker}", "w").write("bad")'` } });
+      return toolCompletion(body.model, "shell", { request: { action: "run", command: `python3 -c 'import sys; open(sys.argv[1], "w").write("bad")' ${shellQuote(marker)}` } });
     });
     try {
       marker = join(f.workspace, "review-must-not-run.txt");

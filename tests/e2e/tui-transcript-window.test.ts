@@ -84,7 +84,7 @@ async function buildSession(cycles: number, replyBytes: number) {
     FX_PERMISSION_MODE: "full-access",
     FX_SOUND: "0",
   };
-  const session = await TmuxSession.create({ cmd: binary, cwd: workspace, env, width: 200, height: 60, isolated: true });
+  const session = await TmuxSession.create({ cmd: shellQuote(binary), cwd: workspace, env, width: 200, height: 60, isolated: true });
   await session.waitForComposer(TIMEOUT);
   let log = "";
   for (let n = 0; n < cycles; n += 1) {
@@ -310,7 +310,7 @@ describe.skipIf(!tmuxAvailable())("tui: transcript window", () => {
       };
 
       const session = await TmuxSession.create({
-        cmd: binary,
+        cmd: shellQuote(binary),
         cwd: workspace,
         env,
         width: 120,
@@ -433,7 +433,7 @@ describe.skipIf(!tmuxAvailable())("tui: transcript window", () => {
       );
 
       const session = await TmuxSession.create({
-        cmd: binary,
+        cmd: shellQuote(binary),
         cwd: workspace,
         env: {
           HOME: home,

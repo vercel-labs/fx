@@ -202,7 +202,7 @@ async function withHost(
   let session: TmuxSession | null = null;
   try {
     session = await TmuxSession.create({
-      cmd: options.args ? `${shellQuote(FX_BIN)} ${options.args}` : FX_BIN,
+      cmd: options.args ? `${shellQuote(FX_BIN)} ${options.args}` : shellQuote(FX_BIN),
       cwd: workspace,
       env: {
         HOME: home,

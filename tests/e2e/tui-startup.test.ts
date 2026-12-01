@@ -981,7 +981,7 @@ describe.skipIf(SKIP_TMUX)("tui: startup errors", () => {
 
       try {
         session = await TmuxSession.create({
-          cmd: limited,
+          cmd: shellQuote(limited),
           cwd: root,
           env: {
             HOME: home,
