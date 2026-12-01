@@ -1220,7 +1220,42 @@ test.skipIf(!tmuxAvailable())(
     expect(pane).toContain(COMPACT_STOPPED);
     expect(pane).not.toContain("A hook blocked this compaction");
     expect(await session.captureFullScrollbackEscapes()).not.toContain("Context compacted (");
+    expect(await session.captureFullScrollbackEscapes()).not.toContain("No context to compact.");
     expect(existsSync(marker)).toBe(false);
+    expect(summaryRequests).toBe(0);
+  },
+  TEST_TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "/compact stopped by a PreCompact hook shows only the hook's notice",
+  async () => {
+    const fixture = makeFixture();
+    const sessionId = await seedCompactSession(fixture);
+
+    // The trusted hook denies, so the compaction stops before any summary request.
+    writeProjectHooks(fixture, {
+      hooks: {
+        PreCompact: [{ hooks: [{ type: "command", id: "pre-deny", command: "echo 'compact deny' >&2; exit 2" }] }],
+      },
+    });
+    await trust(fixture, "pre-deny");
+
+    let summaryRequests = 0;
+    const gateway = startDynamicFakeGateway((raw) => {
+      const request = JSON.parse(raw);
+      const summary = request.toolChoice?.type === "none" && request.tools?.length === 0;
+      if (summary) summaryRequests++;
+      return fakeGatewayFinalText(summary ? COMPACT_SUMMARY : "UNEXPECTED_TURN");
+    }, { models: () => catalog });
+    const { session } = await launchGateway(fixture, gateway, {}, sessionId);
+    await session.waitForStableComposer(20_000);
+    await session.sendText("/compact");
+    await session.waitForText("A hook blocked this compaction: compact deny", TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+
+    // The history has turns to compact, so "No context to compact." would be false here.
+    expect(await session.captureFullScrollback()).not.toContain("No context to compact.");
     expect(summaryRequests).toBe(0);
   },
   TEST_TIMEOUT,
