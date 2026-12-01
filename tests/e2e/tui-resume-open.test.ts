@@ -524,6 +524,7 @@ async function withWaitCardOverOpeningRow(
   choice: string | null,
   answer: (run: WaitCardRun) => Promise<void>,
   prepare: (home: string) => Record<string, string | undefined> = () => ({}),
+  query = "",
 ): Promise<void> {
   const fixture = setup();
   fixture.gateway.stop();
@@ -561,7 +562,7 @@ async function withWaitCardOverOpeningRow(
       FX_GATEWAY_CHAT_URL: gateway.chatUrl,
       FX_TEST_SESSION_FINALIZE_HELD: finalizeHeld,
       FX_TEST_SESSION_FINALIZE_RELEASE: finalizeRelease,
-      FX_TRACE_SCOPES: "frame_commit,session,theme,host",
+      FX_TRACE_SCOPES: "frame_commit,session,theme,host,input",
       ...prepare(fixture.home),
     });
     active = await TmuxSession.create({
@@ -577,9 +578,14 @@ async function withWaitCardOverOpeningRow(
     await active.waitForText("WAIT_CARD_MAIN_DONE", TIMEOUT);
     await active.sendText("/resume");
     await active.waitForPane((pane) => pane.includes(NEWER) && pane.includes(OLDER), TIMEOUT);
+    if (query) {
+      await active.sendLiteral(query);
+      await active.waitForPane((pane) => pane.includes(NEWER) && !pane.includes(OLDER), TIMEOUT);
+    }
     await active.sendKeys("Enter");
     await waitForFile(`${finalizeHeld}.1`);
-    await active.waitForPane((pane) => rowOf(pane, NEWER).includes(OPENING), TIMEOUT);
+    // The search box holds the query too, so look for the row itself.
+    await active.waitForPane((pane) => stripAnsi(pane).split("\n").some((line) => line.includes(NEWER) && line.includes(OPENING)), TIMEOUT);
 
     releaseChild();
     await waitForTrace(fixture.tracePath, "wait_card_lent");
@@ -603,15 +609,17 @@ test.skipIf(!tmuxAvailable())(
   async () => {
     await withWaitCardOverOpeningRow(refused, "Open payer's screen", async ({ active, fixture, finalizeRelease }) => {
       await waitForTrace(fixture.tracePath, "agent_switched");
-      // Leaving main closes its picker and drops the open, as Ctrl+X does.
+      // Leaving main closes its picker and drops the open, as Ctrl+X does,
+      // and the search typed in it never becomes main's draft (R3.8).
       await waitForTrace(fixture.tracePath, "event=picker_open_cancelled reason=picker_closed stage=finalize");
+      await waitForTrace(fixture.tracePath, `menu closed and its query cleared reason=agent_switched menu=sessions query_bytes=${NEWER.length}`);
 
       writeFileSync(finalizeRelease, "");
       turnTerminalLight(active);
       const settled = await waitForTrace(fixture.tracePath, "theme_update_settled light=true");
       // No poll of hidden main freed the open first.
       expect(settled).not.toContain("event=picker_open_dropped");
-    });
+    }, undefined, NEWER);
   },
   TIMEOUT * 3,
 );
