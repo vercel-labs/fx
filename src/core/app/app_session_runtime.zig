@@ -1226,6 +1226,7 @@ pub fn Runtime(comptime App: type) type {
                 agent.session_persistence.pending_live_session_wait = null;
                 releaseLiveSessionTransitionHold(app, agent);
             }
+            errdefer noteSwitchSaveFailure(app, agent);
             // The new session keeps what the one it replaces had saved: its
             // profile's model and effort, or a /model or /effort choice, never
             // a run flag.
@@ -1404,7 +1405,7 @@ pub fn Runtime(comptime App: type) type {
         ) !void {
             // Read before the handoff moves the painted rows; applied only once
             // the switch goes ahead, since a deferred handoff paints again.
-            const unpainted_save_failure = unpaintedSaveFailure(app, agent);
+            const unpainted_save_failure = unpaintedSaveFailure(agent);
             if (preserve_scrollback) {
                 if (comptime @hasField(App, "terminal")) {
                     if (comptime @hasField(@TypeOf(app.terminal), "alternate_screen_owner")) {
@@ -3363,19 +3364,51 @@ pub fn Runtime(comptime App: type) type {
             agents.screenAgentOf(app).session_persistence.written_save_failure = .{ .entry_id = entry_id, .failure = failure };
         }
 
-        /// The failure of a save-failure notice that no frame painted yet. A
-        /// switch hands off only painted rows and then clears the transcript, so
-        /// such a notice must go to the next session.
-        fn unpaintedSaveFailure(app: *App, agent: *AppAgent) ?anyerror {
+        /// Forgets the remembered save-failure notice once a committed frame
+        /// painted it. Called after every committed frame: a later frame, a
+        /// screen reset (Ctrl+L), or an invalid commit state can no longer
+        /// show which rows were painted.
+        pub fn notePaintedSaveFailure(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasField(App, "shell") or !@hasDecl(@TypeOf(app.shell), "committedRowProvenance")) return;
+            forgetPaintedSaveFailure(agent, app.shell.committedRowProvenance());
+        }
+
+        fn forgetPaintedSaveFailure(agent: *AppAgent, painted_rows: anytype) void {
             if (comptime !agents.hasAgentField(App, "session_persistence") or
-                !@hasField(@TypeOf(agent.session_persistence), "written_save_failure") or
-                !@hasField(App, "shell") or !@hasDecl(@TypeOf(app.shell), "committedRowProvenance"))
+                !@hasField(@TypeOf(agent.session_persistence), "written_save_failure"))
+            {
+                return;
+            }
+            const written = agent.session_persistence.written_save_failure orelse return;
+            if (savedNoticePainted(painted_rows, written.entry_id)) agent.session_persistence.written_save_failure = null;
+        }
+
+        /// The failure of a save-failure notice that no frame painted yet:
+        /// `notePaintedSaveFailure` forgets a painted one. A switch hands off
+        /// only painted rows and then clears the transcript, so such a notice
+        /// must go to the next session.
+        fn unpaintedSaveFailure(agent: *AppAgent) ?anyerror {
+            if (comptime !agents.hasAgentField(App, "session_persistence") or
+                !@hasField(@TypeOf(agent.session_persistence), "written_save_failure"))
             {
                 return null;
             }
             const written = agent.session_persistence.written_save_failure orelse return null;
-            if (savedNoticePainted(app.shell.committedRowProvenance(), written.entry_id)) return null;
             return written.failure;
+        }
+
+        /// Takes the screen agent's unpainted save-failure notice. A screen
+        /// reset hides every inline entry, so the caller writes it again.
+        pub fn takeUnpaintedSaveFailure(app: *App) ?anyerror {
+            if (comptime !agents.hasAgentField(App, "session_persistence") or
+                !@hasField(@TypeOf(agents.screenAgentOf(app).session_persistence), "written_save_failure"))
+            {
+                return null;
+            }
+            const agent = agents.screenAgentOf(app);
+            const failure = unpaintedSaveFailure(agent) orelse return null;
+            agent.session_persistence.written_save_failure = null;
+            return failure;
         }
 
         /// Moves an unpainted save-failure notice to the next session once the
@@ -15814,6 +15847,9 @@ const SwitchSaveNoticeApp = struct {
     permission_state: struct {
         authority_mutex: std.Io.Mutex = .init,
     } = .{},
+    /// Makes the next welcome write fail, so a test can fail a fresh switch
+    /// after it cleared the transcript.
+    fail_welcome: bool = false,
 
     fn init(alloc: Allocator, workspace_root: []const u8) !SwitchSaveNoticeApp {
         return .{
@@ -15858,6 +15894,10 @@ const SwitchSaveNoticeApp = struct {
         record: bool,
         class: transcript_runtime.RawEntryClass,
     ) !void {
+        if (self.fail_welcome and class == .welcome) {
+            self.fail_welcome = false;
+            return error.InjectedWelcomeFailure;
+        }
         try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, text, record, class);
     }
 
@@ -16050,6 +16090,122 @@ test "a save failure whose notice no frame painted yet shows once after a switch
     try std.testing.expectEqual(@as(usize, 1), countTranscriptSaveFailureNotices(&app.shell));
 
     try Runtime(SwitchSaveNoticeApp).newSession(&app, app.agent());
+    try std.testing.expectEqual(@as(usize, 1), countTranscriptSaveFailureNotices(&app.shell));
+    try std.testing.expect(app.agent().session_persistence.switch_deferred_save_failure == null);
+}
+
+fn countVisibleSaveFailureNotices(shell: *const transcript_runtime.TranscriptRuntime) usize {
+    var count: usize = 0;
+    for (shell.notebook.entries.items) |entry| {
+        switch (entry) {
+            .semantic_notice => |notice| {
+                if (!notice.inline_hidden and std.mem.find(u8, notice.body, "Couldn't save this turn") != null) count += 1;
+            },
+            else => {},
+        }
+    }
+    return count;
+}
+
+fn initSwitchSaveNoticeTestApp(app: *SwitchSaveNoticeApp) !void {
+    try configureTestPreferences(app);
+    try Runtime(SwitchSaveNoticeApp).initializePersistence(app, app.agent(), true);
+    try Runtime(SwitchSaveNoticeApp).beginFresh(app, app.agent(), .later, null);
+    Runtime(SwitchSaveNoticeApp).enableSessionStores(app, app.agent());
+}
+
+test "a painted save-failure notice is not written again after Ctrl+L and /new" {
+    const alloc = std.testing.allocator;
+    const app_callbacks = @import("app_callbacks.zig");
+    const app_render_runtime = @import("app_render_runtime.zig");
+    const RowProvenance = @import("../../ui/render_engine/transcript_blocks.zig").RowProvenance;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try SwitchSaveNoticeApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try initSwitchSaveNoticeTestApp(&app);
+
+    const finished = app_callbacks.Bindings(SwitchSaveNoticeApp).finishPromptPresentation(&app, .{ .save_failure = error.FileTooBig });
+    try std.testing.expect(finished == .committed);
+    const written = app.agent().session_persistence.written_save_failure orelse return error.TestExpectedWrittenNotice;
+    // A committed frame paints the notice.
+    const painted = [_]RowProvenance{
+        .{ .row = 1, .source = .{ .entry = .{ .entry_id = written.entry_id, .entry_class = .system_notice } } },
+    };
+    Runtime(SwitchSaveNoticeApp).forgetPaintedSaveFailure(app.agent(), &painted);
+
+    // Ctrl+L resets the screen, so the committed rows no longer show the
+    // notice; /new must still not write it again.
+    try std.testing.expect(try app_render_runtime.Runtime(SwitchSaveNoticeApp).resetVisualEpoch(&app, .ctrl_l));
+    try std.testing.expectEqual(@as(usize, 0), countVisibleSaveFailureNotices(&app.shell));
+    try Runtime(SwitchSaveNoticeApp).newSession(&app, app.agent());
+    try std.testing.expectEqual(@as(usize, 0), countTranscriptSaveFailureNotices(&app.shell));
+}
+
+test "an unpainted save-failure notice shows again after Ctrl+L, once" {
+    const alloc = std.testing.allocator;
+    const app_callbacks = @import("app_callbacks.zig");
+    const app_render_runtime = @import("app_render_runtime.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try SwitchSaveNoticeApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try initSwitchSaveNoticeTestApp(&app);
+
+    const finished = app_callbacks.Bindings(SwitchSaveNoticeApp).finishPromptPresentation(&app, .{ .save_failure = error.FileTooBig });
+    try std.testing.expect(finished == .committed);
+    try std.testing.expectEqual(@as(usize, 1), countVisibleSaveFailureNotices(&app.shell));
+
+    // No frame painted the notice before Ctrl+L hid it.
+    try std.testing.expect(try app_render_runtime.Runtime(SwitchSaveNoticeApp).resetVisualEpoch(&app, .ctrl_l));
+    try std.testing.expectEqual(@as(usize, 1), countVisibleSaveFailureNotices(&app.shell));
+
+    // Still unpainted, so /new carries it once.
+    try Runtime(SwitchSaveNoticeApp).newSession(&app, app.agent());
+    try std.testing.expectEqual(@as(usize, 1), countTranscriptSaveFailureNotices(&app.shell));
+}
+
+test "a fresh switch that fails after it cleared the transcript still shows the held save failure" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try SwitchSaveNoticeApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try initSwitchSaveNoticeTestApp(&app);
+
+    const turn: types.HistoryTurn = .{ .assistant = .{
+        .user = .{ .text = @constCast("prompt one") },
+        .assistant = @constCast("answer one\n"),
+    } };
+    try app.agent().session_persistence.v2.?.commitTurn(turn, types.ConversationLanguage.default());
+    try app.pacer.enqueue(app.alloc, "answer one\n");
+    var deferred = @import("../../ui/assistant/pacer.zig").DeferredPresentation.fromFinishedPrompt(.{ .turn = turn });
+    deferred.save_failure = error.FileTooBig;
+    try std.testing.expect(app.pacer.deferFinish(deferred));
+
+    app.fail_welcome = true;
+    try std.testing.expectError(error.InjectedWelcomeFailure, Runtime(SwitchSaveNoticeApp).newSession(&app, app.agent()));
     try std.testing.expectEqual(@as(usize, 1), countTranscriptSaveFailureNotices(&app.shell));
     try std.testing.expect(app.agent().session_persistence.switch_deferred_save_failure == null);
 }
