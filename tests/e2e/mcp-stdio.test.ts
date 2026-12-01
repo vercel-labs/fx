@@ -6306,6 +6306,68 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     expect(readFileSync(join(root.workspace, "second.json"), "utf8").trimEnd().endsWith("BRIDGE_TAIL:hello")).toBe(true);
   }, 90_000);
 
+  test("a subagent's later turn follows the command its first turn started, and the command's call runs", async () => {
+    const root = bridgeRoot("bridge-subagent-second-turn");
+    const call = `"${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"hello"}'`;
+    // The file go is written in the subagent's second turn, after its first
+    // turn's run call has returned and that turn has ended.
+    const childCommand = `${call} > first.json; while [ ! -f go ]; do sleep 0.1; done; ${call} > second.json 2> second.err; echo "second_exit=$?"`;
+    let childSessionId = "";
+    let interactOutput = "";
+    const activeGateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes("BRIDGE_PARENT_TASK")) {
+        const reports = body.split("Subagent report").length - 1;
+        if (reports >= 2) return fakeGatewayFinalText("BRIDGE_PARENT_DONE");
+        if (reports === 1 && body.includes('"toolCallId":"second_message"')) return fakeGatewayFinalText("BRIDGE_PARENT_WAIT_AGAIN");
+        if (reports === 1) {
+          return fakeGatewayToolCall("second_message", "subagent", {
+            request: { action: "message", agent: "bridge", message: "BRIDGE_CHILD_SECOND_TURN" },
+          });
+        }
+        if (body.includes('"toolCallId":"create_bridge_child"')) return fakeGatewayFinalText("BRIDGE_PARENT_WAIT");
+        return fakeGatewayToolCall("create_bridge_child", "subagent", {
+          request: { action: "message", agent: "bridge", message: "BRIDGE_CHILD_FIRST_TURN" },
+        });
+      }
+      if (body.includes('"toolCallId":"child_interact"')) {
+        interactOutput = shellOutput(toolResultText(body, "child_interact"));
+        return fakeGatewayFinalText("BRIDGE_CHILD_SECOND_DONE");
+      }
+      if (body.includes("BRIDGE_CHILD_SECOND_TURN")) {
+        writeFileSync(join(root.workspace, "go"), "");
+        await waitForFileText(traceLogFor(root), WAITING_CALL_TRACE, 10_000);
+        return fakeGatewayToolCall("child_interact", "shell", {
+          action: "interact",
+          session_id: childSessionId,
+          yield_time_ms: 30_000,
+        });
+      }
+      if (body.includes('"toolCallId":"child_run"')) {
+        childSessionId = String(JSON.parse(toolResultText(body, "child_run")).session_id);
+        return fakeGatewayFinalText("BRIDGE_CHILD_FIRST_DONE");
+      }
+      if (body.includes("BRIDGE_CHILD_FIRST_TURN")) {
+        return fakeGatewayToolCall("child_run", "shell", { action: "run", command: childCommand, yield_time_ms: 1000 });
+      }
+      return fakeGatewayFinalText("unexpected bridge subagent request");
+    }, {
+      classifierDecision: "clear",
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+    });
+    gateway = activeGateway;
+    const result = await runFx(["ask", "--json", "--full-access", "BRIDGE_PARENT_TASK"], {
+      cwd: root.workspace,
+      // A call the second turn's interact cannot follow gives up fast and exits 3.
+      env: { ...withCallTrace(root, activeGateway), FX_TEST_MCP_CALL_FOLLOW_WAIT_MS: "5000" },
+      timeoutMs: 90_000,
+    });
+    expect(result.code).toBe(0);
+    expect(fileText(traceLogFor(root))).not.toContain("a shell call of another agent does not follow");
+    expect(interactOutput).toContain("second_exit=0");
+    expect(readFileSync(join(root.workspace, "second.json"), "utf8").trimEnd().endsWith("BRIDGE_TAIL:hello")).toBe(true);
+    expect(toolCalls(root)).toHaveLength(2);
+  }, 120_000);
+
   test("a parent's interact on a subagent's command does not lend the parent's access to its calls", async () => {
     const root = bridgeRoot("bridge-parent-steal-subagent");
     mkdirSync(join(root.home, ".fx", "agents", "limited"), { recursive: true });
