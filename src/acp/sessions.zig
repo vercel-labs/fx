@@ -443,15 +443,15 @@ pub fn handleNewSession(state: *server.ServerState, alloc: Allocator, msg: *json
             server.legacyUrlCompletionSink(state),
         );
     }
-    defer mcp_preparation.deinit(alloc);
-    switch (mcp_preparation) {
+    defer if (state.cfg.allowsAcpMcp()) mcp_preparation.deinit(alloc);
+    if (state.cfg.allowsAcpMcp()) switch (mcp_preparation) {
         .none, .host => {},
         .failed => |message| return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,
             .message = message,
         }),
-    }
-    const session_host = mcp_preparation.takeHost();
+    };
+    const session_host = if (state.cfg.allowsAcpMcp()) mcp_preparation.takeHost() else null;
     var session_host_owned = true;
     defer if (state.cfg.allowsAcpMcp() and session_host_owned) if (session_host) |h| h.destroy();
     const v2_store = server.sessionsStore(state) orelse return state.writer.writeError(alloc, msg.id, .{
@@ -838,15 +838,15 @@ fn handleRestoreSession(
             server.legacyUrlCompletionSink(state),
         );
     }
-    defer mcp_preparation.deinit(alloc);
-    switch (mcp_preparation) {
+    defer if (state.cfg.allowsAcpMcp()) mcp_preparation.deinit(alloc);
+    if (state.cfg.allowsAcpMcp()) switch (mcp_preparation) {
         .none, .host => {},
         .failed => |message| return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,
             .message = message,
         }),
-    }
-    const session_host = mcp_preparation.takeHost();
+    };
+    const session_host = if (state.cfg.allowsAcpMcp()) mcp_preparation.takeHost() else null;
     var session_host_owned = true;
     defer if (state.cfg.allowsAcpMcp() and session_host_owned) if (session_host) |h| h.destroy();
 
