@@ -747,6 +747,7 @@ test "FXC-2539: redirect normalization returns OutOfMemory at every allocation i
     var current = try normalize(alloc, "https://example.com/a/b/page");
     defer current.deinit(alloc);
 
+    var saw_oom = false;
     var saw_non_oom = false;
     var fail_index: usize = 0;
     while (fail_index < 256) : (fail_index += 1) {
@@ -761,7 +762,9 @@ test "FXC-2539: redirect normalization returns OutOfMemory at every allocation i
             break;
         }
         try std.testing.expectError(error.OutOfMemory, result);
+        saw_oom = true;
     }
+    try std.testing.expect(saw_oom);
     try std.testing.expect(saw_non_oom);
 }
 

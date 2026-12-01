@@ -955,7 +955,14 @@ test("fx sessions repairs an entry that a lost index write left behind (D107)", 
     const id: string = JSON.parse(created.stdout).session_id;
     const indexPath = join(storeRoot(fixture.home), "index.jsonl");
     const afterFirstTurn = readFileSync(indexPath);
+    // The close wrote the log's own stamp, not a zero one, so the first
+    // listing has nothing to repair and writes nothing, which is what a
+    // read-only profile needs too (D107).
+    const closedEntry = afterFirstTurn.toString().split("\n").filter(Boolean).at(-1)!;
+    expect(closedEntry).toContain('"op":"put"');
+    expect(closedEntry).not.toContain('"log":0,');
     const firstListing = JSON.parse((await command(fixture, gateway, ["sessions", "--json"])).stdout);
+    expect(readFileSync(indexPath).toString()).toBe(afterFirstTurn.toString());
     const firstRow = firstListing.sessions.find((session: any) => session.id === id);
     expect(firstRow.history_len).toBe(1);
 

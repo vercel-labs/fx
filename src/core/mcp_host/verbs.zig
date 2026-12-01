@@ -23,7 +23,7 @@ const login_words = @import("login_words.zig");
 const runtime_mod = @import("runtime.zig");
 const mcp = @import("../../mcp/mcp.zig");
 const mcp_call_client = @import("mcp_call_client.zig");
-const ui_terminal = @import("../../ui/terminal/terminal.zig");
+const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const login_flow = @import("../auth/login_flow.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const Host = @import("host.zig").Host;
@@ -1412,8 +1412,8 @@ fn readPasted(arena: Allocator, line: *std.ArrayList(u8)) !?[]const u8 {
 /// Whether a paste read that failed, or ended, means the terminal hung up. End of
 /// file is no read error, so only the hang-up check decides it.
 fn pasteReadGone(fd: std.posix.fd_t, err: anyerror) bool {
-    if (err == error.EndOfStream) return ui_terminal.terminalInputGone(fd);
-    return ui_terminal.terminalGone(fd, err);
+    if (err == error.EndOfStream) return terminal_hangup.terminalInputGone(fd);
+    return terminal_hangup.terminalGone(fd, err);
 }
 
 /// Reads what waits on `fd` and takes a complete line from it. Test seam for the read, the hang-up check, and the wait.

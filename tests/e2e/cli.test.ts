@@ -9253,62 +9253,64 @@ describe("cli: completion", () => {
   }, TIMEOUT);
 });
 
-describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx login team picker on a revoked terminal", () => {
-  function startTeamPickerIssuer(armPath: string) {
-    const server = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      fetch(request) {
-        const url = new URL(request.url);
-        const issuer = `http://127.0.0.1:${server.port}`;
-        if (url.pathname === "/.well-known/openid-configuration") {
-          return Response.json({
-            issuer,
-            device_authorization_endpoint: `${issuer}/oauth/device`,
-            token_endpoint: `${issuer}/oauth/token`,
-            revocation_endpoint: `${issuer}/oauth/revoke`,
-          });
-        }
-        if (url.pathname === "/oauth/device") {
-          return Response.json({
-            device_code: "picker-device-code",
-            user_code: "TEST-1234",
-            verification_uri: `${issuer}/device`,
-            verification_uri_complete: `${issuer}/device?code=TEST-1234`,
-            expires_in: 300,
-            interval: 1,
-          });
-        }
-        if (url.pathname === "/oauth/token") {
-          return Response.json({
-            access_token: "picker-login-token",
-            refresh_token: "picker-refresh-token",
-            expires_in: 3600,
-            scope: "openid offline_access use:ai-gateway",
-            token_type: "Bearer",
-          });
-        }
-        if (url.pathname === "/v2/teams") {
-          // The terminal fails from here on: the picker's read gets EIO, as a revoked terminal's does.
-          writeFileSync(armPath, "");
-          return Response.json({
-            teams: [
-              { id: "team_alpha", slug: "alpha", name: "Alpha" },
-              { id: "team_beta", slug: "beta", name: "Beta" },
-            ],
-          });
-        }
-        return new Response("not found", { status: 404 });
-      },
-    });
-    return {
-      issuerUrl: `http://127.0.0.1:${server.port}`,
-      stop() {
-        server.stop(true);
-      },
-    };
-  }
+type PickerTeam = { id: string; slug: string; name: string };
 
+const PICKER_TEAMS: PickerTeam[] = [
+  { id: "team_alpha", slug: "alpha", name: "Alpha" },
+  { id: "team_beta", slug: "beta", name: "Beta" },
+];
+
+/// Answers a Vercel sign-in and its team list with `teams`. `onTeams` runs as fx asks for the list, before the list is sent.
+function startTeamPickerIssuer(teams: PickerTeam[], onTeams: () => void) {
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      const url = new URL(request.url);
+      const issuer = `http://127.0.0.1:${server.port}`;
+      if (url.pathname === "/.well-known/openid-configuration") {
+        return Response.json({
+          issuer,
+          device_authorization_endpoint: `${issuer}/oauth/device`,
+          token_endpoint: `${issuer}/oauth/token`,
+          revocation_endpoint: `${issuer}/oauth/revoke`,
+        });
+      }
+      if (url.pathname === "/oauth/device") {
+        return Response.json({
+          device_code: "picker-device-code",
+          user_code: "TEST-1234",
+          verification_uri: `${issuer}/device`,
+          verification_uri_complete: `${issuer}/device?code=TEST-1234`,
+          expires_in: 300,
+          interval: 1,
+        });
+      }
+      if (url.pathname === "/oauth/token") {
+        return Response.json({
+          access_token: "picker-login-token",
+          refresh_token: "picker-refresh-token",
+          expires_in: 3600,
+          scope: "openid offline_access use:ai-gateway",
+          token_type: "Bearer",
+        });
+      }
+      if (url.pathname === "/v2/teams") {
+        onTeams();
+        return Response.json({ teams });
+      }
+      return new Response("not found", { status: 404 });
+    },
+  });
+  return {
+    issuerUrl: `http://127.0.0.1:${server.port}`,
+    stop() {
+      server.stop(true);
+    },
+  };
+}
+
+describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx login team picker on a revoked terminal", () => {
   test("fx login on a revoked terminal with its output piped ends quietly with 129 and saves no team", async () => {
     const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-login-picker-eio-")));
     const dir = join(home, "pty");
@@ -9320,7 +9322,8 @@ describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx login t
     const arm = join(dir, "stdin-eio.arm");
     const record = join(dir, "stdin-eio.record");
     const errPath = join(dir, "fx.stderr");
-    const issuer = startTeamPickerIssuer(arm);
+    // The terminal fails from here on: the picker's read gets EIO, as a revoked terminal's does.
+    const issuer = startTeamPickerIssuer(PICKER_TEAMS, () => writeFileSync(arm, ""));
     // A holder keeps the terminal open, as a shell does, so fx's stdin stays a live terminal until the shim fails it.
     mkdirSync(join(dir, "holder"));
     const holder = await PtySession.launch({ bin: "/bin/sleep", args: ["600"], env: {}, cwd: home, dir: join(dir, "holder") });
@@ -9366,6 +9369,190 @@ describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx login t
       clearTimeout(timer);
       await holder.dispose();
       issuer.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 60_000);
+});
+
+describe("fx login team picker on a hung-up terminal", () => {
+  function startLoginGateway() {
+    return startFakeGateway([], {
+      models: () => [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }],
+    });
+  }
+
+  function loginEnv(home: string, issuerUrl: string, gatewayBaseUrl: string): Record<string, string> {
+    return {
+      HOME: home,
+      FX_HOME: join(home, ".fx"),
+      PATH: "/usr/bin:/bin",
+      TERM: "xterm-256color",
+      FX_SOUND: "0",
+      FX_AUTO_UPGRADE: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_NO_OPEN_BROWSER: "1",
+      FX_OAUTH_CLIENT_ID: "test-client",
+      FX_TEST_OAUTH_ISSUER_URL: issuerUrl,
+      FX_GATEWAY_BASE_URL: gatewayBaseUrl,
+    };
+  }
+
+  /// Runs `fx login vercel` with stdin on a terminal that hangs up as fx asks for the team list. Stdout and stderr go to files.
+  async function loginWithHungUpStdin(home: string, teams: PickerTeam[], gatewayBaseUrl: string) {
+    const outPath = join(home, "fx.stdout");
+    const errPath = join(home, "fx.stderr");
+    const terminal = new Bun.Terminal({ cols: 100, rows: 30, data() {} });
+    let hungUp = false;
+    const issuer = startTeamPickerIssuer(teams, () => {
+      hungUp = true;
+      terminal.close();
+    });
+    const fx = Bun.spawn(["/bin/sh", "-c", 'exec "$1" login vercel 1>"$2" 2>"$3"', "sh", FX_BIN, outPath, errPath], {
+      cwd: home,
+      env: loginEnv(home, issuer.issuerUrl, gatewayBaseUrl),
+      terminal,
+      timeout: 45_000,
+      killSignal: "SIGKILL",
+    });
+    try {
+      const code = await fx.exited;
+      return { code, stdout: readFileSync(outPath, "utf8"), stderr: readFileSync(errPath, "utf8") };
+    } finally {
+      if (!hungUp) terminal.close();
+      issuer.stop();
+    }
+  }
+
+  test("fx login vercel with two teams and stdin on a terminal that hangs up at the team list ends quietly with 129 and shows no team list", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-login-hangup-stdin-")));
+    const gateway = startLoginGateway();
+    try {
+      const result = await loginWithHungUpStdin(home, PICKER_TEAMS, gateway.baseUrl);
+      expect({ code: result.code, stderr: result.stderr }).toEqual({ code: 129, stderr: "" });
+      expect(result.stdout).not.toContain("Select a Vercel team");
+      expect(result.stdout).not.toContain("Team [");
+      expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+    } finally {
+      gateway.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("fx login vercel with one team and stdin on a terminal that hangs up at the team list keeps main's outcome", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-login-hangup-one-team-")));
+    const gateway = startLoginGateway();
+    try {
+      const result = await loginWithHungUpStdin(home, [PICKER_TEAMS[0]], gateway.baseUrl);
+      expect({ code: result.code, stderr: result.stderr }).toEqual({ code: 0, stderr: "" });
+      expect(result.stdout).not.toContain("Select a Vercel team");
+      expect(JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8")).team_id).toBe("team_alpha");
+    } finally {
+      gateway.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("fx login vercel with two teams and stdin and stdout on a terminal that hangs up at the team list ends quietly with 129", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-login-hangup-pty-")));
+    const dir = join(home, "pty");
+    mkdirSync(dir);
+    const gateway = startLoginGateway();
+    let pty: PtySession | null = null;
+    // fx asks for the teams once the sign-in is done, so the hang-up comes right before the team choice.
+    const issuer = startTeamPickerIssuer(PICKER_TEAMS, () => {
+      if (!pty) throw new Error("fx asked for the teams before its terminal was open");
+      pty.hangUp();
+    });
+    try {
+      pty = await PtySession.launch({ bin: FX_BIN, args: ["login", "vercel"], env: loginEnv(home, issuer.issuerUrl, gateway.baseUrl), cwd: home, dir });
+      expect(await pty.waitForExit(45_000)).toEqual({ code: 129, signal: null });
+      expect(pty.stderr()).toBe("");
+      expect(pty.output()).not.toContain("Select a Vercel team");
+      expect(pty.output()).not.toContain("Team [");
+      expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+    } finally {
+      await pty?.dispose();
+      issuer.stop();
+      gateway.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("fx login vercel with two teams, its answer on stdin, and stdout hung up at the team list ends quietly with 129", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-login-hangup-output-")));
+    const gateway = startLoginGateway();
+    const answer = join(home, "answer.txt");
+    const errPath = join(home, "fx.stderr");
+    writeFileSync(answer, "2\n");
+    const terminal = new Bun.Terminal({ cols: 100, rows: 30, data() {} });
+    let hungUp = false;
+    const issuer = startTeamPickerIssuer(PICKER_TEAMS, () => {
+      hungUp = true;
+      terminal.close();
+    });
+    const fx = Bun.spawn(["/bin/sh", "-c", 'exec "$1" login vercel 0<"$2" 2>"$3"', "sh", FX_BIN, answer, errPath], {
+      cwd: home,
+      env: loginEnv(home, issuer.issuerUrl, gateway.baseUrl),
+      terminal,
+      timeout: 45_000,
+      killSignal: "SIGKILL",
+    });
+    try {
+      expect(await fx.exited).toBe(129);
+      expect(readFileSync(errPath, "utf8")).toBe("");
+      expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+    } finally {
+      if (!hungUp) terminal.close();
+      issuer.stop();
+      gateway.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("fx login vercel with two teams and a piped answer of 2 saves the second team", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-login-picker-pipe-")));
+    const gateway = startLoginGateway();
+    const issuer = startTeamPickerIssuer(PICKER_TEAMS, () => {});
+    try {
+      const fx = Bun.spawn([FX_BIN, "login", "vercel"], {
+        cwd: home,
+        env: loginEnv(home, issuer.issuerUrl, gateway.baseUrl),
+        stdin: new Response("2\n"),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, code] = await Promise.all([new Response(fx.stdout).text(), new Response(fx.stderr).text(), fx.exited]);
+      expect(stderr).toBe("");
+      expect(stdout).toContain("Team [1]: ");
+      expect(code).toBe(0);
+      expect(JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8")).team_id).toBe("team_beta");
+    } finally {
+      issuer.stop();
+      gateway.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("fx login vercel with one team saves it without a team picker", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-login-one-team-")));
+    const gateway = startLoginGateway();
+    const issuer = startTeamPickerIssuer([PICKER_TEAMS[0]], () => {});
+    try {
+      const fx = Bun.spawn([FX_BIN, "login", "vercel"], {
+        cwd: home,
+        env: loginEnv(home, issuer.issuerUrl, gateway.baseUrl),
+        stdin: new Response(""),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, code] = await Promise.all([new Response(fx.stdout).text(), new Response(fx.stderr).text(), fx.exited]);
+      expect(stderr).toBe("");
+      expect(stdout).not.toContain("Select a Vercel team");
+      expect(code).toBe(0);
+      expect(JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8")).team_id).toBe("team_alpha");
+    } finally {
+      issuer.stop();
+      gateway.stop();
       rmSync(home, { recursive: true, force: true });
     }
   }, 60_000);
