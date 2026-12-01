@@ -147,14 +147,18 @@ pub fn merge(
         effective[index] = .{};
         switch (result.result) {
             .failure => |failure| {
-                const what = try builder.failureWhat(failure);
                 // fx cancelled the hook, so it did not fail: the cancel already shows where it happened.
-                if (failure.kind != .cancelled) {
-                    try builder.addFormatted(.failure, result.hook_id, "{s} failed: {s}", .{ result.hook_id, what });
-                }
-                if (result.on_failure == .block and caps.deny) {
-                    const reason = try builder.format("{s} failed and is set to block on failure: {s}", .{ result.hook_id, what });
-                    effective[index] = .{ .decision = .deny, .reason = reason };
+                const notes_failure = failure.kind != .cancelled;
+                const blocks = result.on_failure == .block and caps.deny;
+                if (notes_failure or blocks) {
+                    const what = try builder.failureWhat(failure);
+                    if (notes_failure) {
+                        try builder.addFormatted(.failure, result.hook_id, "{s} failed: {s}", .{ result.hook_id, what });
+                    }
+                    if (blocks) {
+                        const reason = try builder.format("{s} failed and is set to block on failure: {s}", .{ result.hook_id, what });
+                        effective[index] = .{ .decision = .deny, .reason = reason };
+                    }
                 }
             },
             .answer => |given| {
