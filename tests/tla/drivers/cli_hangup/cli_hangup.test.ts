@@ -223,7 +223,8 @@ async function runPty(opts: {
   needle?: string;
   input?: string;
   onPtyClosed?: () => void;
-}): Promise<{ status: number; stderr: string }> {
+  captureStdout?: boolean;
+}): Promise<{ status: number; stderr: string; stdout?: string }> {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tla-cli-hangup-")));
   const stderrPath = join(root, "stderr.log");
   const proc = Bun.spawn(
@@ -251,7 +252,9 @@ async function runPty(opts: {
     const exitCode = await proc.exited;
     const helperErr = await new Response(proc.stderr).text();
     if (exitCode !== 0) throw new Error(`pty driver failed (${exitCode}): ${helperErr}`);
-    return JSON.parse(lines[lines.length - 1]!);
+    const observed = JSON.parse(lines[lines.length - 1]!);
+    if (opts.captureStdout) observed.stdout = existsSync(`${stderrPath}.stdout`) ? readFileSync(`${stderrPath}.stdout`, "utf8") : "";
+    return observed;
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -981,6 +984,28 @@ describe.skipIf(!PYTHON)("browser flows on a hung-up stdin", () => {
     }
   }, 30_000);
 
+  test("fx slack install with stdin on a hung-up pty and an unreachable origin ends quietly before its config request", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-browser-hung-slack-closed-")));
+    const home = join(root, "home");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    const browser = fakeBrowserLauncher(root);
+    const closed = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("") });
+    const origin = `http://127.0.0.1:${closed.port}`;
+    closed.stop(true);
+    try {
+      const observed = await runPty({
+        mode: "immediate_hung_in",
+        argv: ["slack", "install"],
+        cwd: root,
+        env: browserFlowEnv(home, browser.dir, { FX_TEST_SLACK_ORIGIN: origin }),
+      });
+      expect(observed).toEqual({ status: 129, stderr: "" });
+      expect(existsSync(browser.opened)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
   test("fx slack install with stdin on a closed pipe still opens its browser", async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-browser-pipe-slack-")));
     const home = join(root, "home");
@@ -1015,6 +1040,53 @@ describe.skipIf(!PYTHON)("browser flows on a hung-up stdin", () => {
       const observed = await runPty({ mode: "immediate_hung_in", argv: ["mcp", "login", "fixture"], cwd: root, env });
       expect(observed).toEqual({ status: 129, stderr: "" });
       expect(existsSync(browser.opened)).toBe(false);
+    } finally {
+      server.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("fx mcp login with stdin on /dev/null and stdout on a hung-up pty ends quietly and opens no browser", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-browser-hung-out-mcp-")));
+    const home = join(root, "home");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    const browser = fakeBrowserLauncher(root);
+    const server = mcpOAuthServer();
+    writeMcpConfig(home, server.url);
+    try {
+      const observed = await runPty({
+        mode: "immediate_hung_out",
+        argv: ["mcp", "login", "fixture"],
+        cwd: root,
+        env: browserFlowEnv(home, browser.dir, { DISPLAY: ":0" }),
+      });
+      expect(observed).toEqual({ status: 129, stderr: "" });
+      expect(existsSync(browser.opened)).toBe(false);
+    } finally {
+      server.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("fx mcp add of a server that needs a login, with stdin on a hung-up pty, ends quietly, keeps the server, and opens no browser", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-browser-hung-add-")));
+    const home = join(root, "home");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    const browser = fakeBrowserLauncher(root);
+    const server = mcpOAuthServer();
+    try {
+      const observed = await runPty({
+        mode: "immediate_hung_in",
+        argv: ["mcp", "add", "fixture", server.url],
+        cwd: root,
+        env: browserFlowEnv(home, browser.dir, { DISPLAY: ":0" }),
+        captureStdout: true,
+      });
+      expect(observed.status).toBe(129);
+      expect(observed.stderr).toBe("");
+      expect(observed.stdout).not.toContain("needs a login");
+      expect(existsSync(browser.opened)).toBe(false);
+      expect(readFileSync(join(home, ".fx", "mcp.json"), "utf8")).toContain("fixture");
     } finally {
       server.stop();
       rmSync(root, { recursive: true, force: true });
