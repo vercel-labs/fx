@@ -4709,6 +4709,7 @@ const CoordinatorTestApp = struct {
     model_cache: model_cache_runtime.Runtime = model_cache_runtime.Runtime.init(std.testing.allocator, "/v1/models"),
     model_cache_loading: bool = false,
     fast_mode: bool = false,
+    hidden_fast_mode: bool = false,
     statusline_context: bool = false,
     intrinsic_fast_model: ?[]const u8 = null,
     gateway_metadata_model: ?[]const u8 = null,
@@ -4779,6 +4780,11 @@ const CoordinatorTestApp = struct {
 
     fn isModelCacheFailed(_: *CoordinatorTestApp) bool {
         return false;
+    }
+
+    /// The screen's agent keeps `fast_mode`; any other agent keeps `hidden_fast_mode`, as the app's slots do.
+    pub fn fastModeOf(self: *const CoordinatorTestApp, who: *const @FieldType(CoordinatorTestApp, "main_agent")) bool {
+        return if (who == &self.main_agent) self.fast_mode else self.hidden_fast_mode;
     }
 
     pub fn resolvedModelCapabilities(self: *CoordinatorTestApp, model: []const u8) model_capabilities.Capabilities {
@@ -5433,6 +5439,35 @@ test "core.app_render_runtime hides an effort a listed model does not offer whil
     // The listed model offers no levels, so the catalog's reload is not a reason to show the chosen one.
     try std.testing.expect(!ctx.model_supports_effort);
     try std.testing.expectEqual(types.ReasoningEffort.auto, ctx.effort);
+}
+
+test "core.app_render_runtime footer fast indicator follows the agent in context, not the screen's fast mode" {
+    const alloc = std.testing.allocator;
+    var app = CoordinatorTestApp{
+        .alloc = alloc,
+        .shell = .{},
+        .statusline_context = true,
+    };
+    defer app.deinit();
+    try app.selected_model.appendSlice(alloc, "anthropic/claude-opus-4.8");
+    app.fast_mode = false;
+    app.hidden_fast_mode = true;
+    // A second agent of the screen's type that is not on screen. It shares the
+    // screen agent's buffers, so it is never deinitialised.
+    var hidden = app.main_agent;
+
+    var upgrade_status_buf: [64]u8 = undefined;
+    var waiting_note_buf: [128]u8 = undefined;
+    const steering: SteeringProjection = .{};
+    const ctx = Runtime(CoordinatorTestApp).footerContext(
+        &app,
+        &hidden,
+        &upgrade_status_buf,
+        &waiting_note_buf,
+        0,
+        &steering,
+    );
+    try std.testing.expect(ctx.fast_indicator_active);
 }
 
 test "core.app_render_runtime reads the active model's capabilities once for the footer" {

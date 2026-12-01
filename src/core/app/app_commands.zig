@@ -2324,7 +2324,7 @@ pub fn settingsCatalogSnapshotFrom(app: anytype, screen_capabilities: ?model_cap
     var snapshot: settings_catalog.Snapshot = .{};
     if (comptime provider_runtime.supported(App)) snapshot.model = provider_runtime.model(app);
     if (comptime agents.hasAgentField(App, "effort")) snapshot.effort = agents.screenAgentOf(app).effort.displayLabel();
-    if (comptime @hasField(App, "fast_mode")) snapshot.fast_mode = app.fast_mode;
+    if (comptime @hasField(App, "fast_mode")) snapshot.fast_mode = session_commands.Commands(App).fastModeOf(app, agents.screenAgentOf(app));
     if (comptime agents.hasAgentField(App, "worker") and
         @hasField(@TypeOf(agents.screenAgentOf(app).worker), "agent_turn_settings"))
     {
@@ -2525,7 +2525,7 @@ fn applySessionTitlesNow(app: anytype, enabled: bool) !void {
 }
 
 fn applyFastSettingNow(app: anytype, enabled: bool) !void {
-    if (enabled != app.fast_mode) try session_commands.Commands(@TypeOf(app.*)).applyFastChange(app, agents.screenAgentOf(app), enabled);
+    if (enabled != session_commands.Commands(@TypeOf(app.*)).fastModeOf(app, agents.screenAgentOf(app))) try session_commands.Commands(@TypeOf(app.*)).applyFastChange(app, agents.screenAgentOf(app), enabled);
 }
 
 fn applyUltrafastSettingNow(app: anytype, enabled: bool) !void {
