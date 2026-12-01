@@ -11,7 +11,7 @@ const oauth = @import("oauth.zig");
 const oauth_transport = @import("oauth_transport.zig");
 const secret = @import("secret.zig");
 const subscription_logout = @import("subscription_logout.zig");
-const ui_terminal = @import("../../ui/terminal/terminal.zig");
+const terminal_hangup = @import("../shared/terminal_hangup.zig");
 
 const Allocator = std.mem.Allocator;
 const FormBody = oauth.FormBody;
@@ -405,12 +405,12 @@ const StdinManualCodeReader = struct {
             .revents = 0,
         }};
         const ready = std.posix.poll(&fds, 0) catch |err| {
-            if (ui_terminal.terminalGone(fd, err)) return error.TerminalHungUp;
+            if (terminal_hangup.terminalGone(fd, err)) return error.TerminalHungUp;
             return err;
         };
         if (ready == 0) return null;
         if ((fds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0 and
-            ui_terminal.terminalInputGone(fd))
+            terminal_hangup.terminalInputGone(fd))
         {
             return error.TerminalHungUp;
         }
@@ -420,11 +420,11 @@ const StdinManualCodeReader = struct {
         var chunk: [512]u8 = undefined;
         defer @memset(&chunk, 0);
         const read_len = std.posix.read(fd, &chunk) catch |err| {
-            if (ui_terminal.terminalGone(fd, err)) return error.TerminalHungUp;
+            if (terminal_hangup.terminalGone(fd, err)) return error.TerminalHungUp;
             return err;
         };
         if (read_len == 0) {
-            if (ui_terminal.terminalInputGone(fd)) return error.TerminalHungUp;
+            if (terminal_hangup.terminalInputGone(fd)) return error.TerminalHungUp;
             self.closed = true;
             return if (self.len == 0) null else self.buffer[0..self.len];
         }
@@ -913,7 +913,7 @@ fn queryValueAlloc(alloc: Allocator, query: []const u8, key: []const u8) ![]u8 {
 fn writeStdout(text: []const u8) !void {
     std.Io.File.stdout().writeStreamingAll(io_mod.getIo(), text) catch |err| {
         if (err == error.BrokenPipe) return error.OutputReaderGone;
-        if (ui_terminal.terminalGone(std.posix.STDOUT_FILENO, err)) return error.TerminalHungUp;
+        if (terminal_hangup.terminalGone(std.posix.STDOUT_FILENO, err)) return error.TerminalHungUp;
         return err;
     };
 }
@@ -1457,10 +1457,10 @@ test "a Grok refresh's account lookup is never cut off by a cancel" {
 }
 
 test "Grok StdinManualCodeReader returns TerminalHungUp on a closed TestPty" {
-    const shell_runtime = @import("../../ui/shell_runtime.zig");
-    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
-    const pty = try shell_runtime.TestPty.open();
+    const pty = try test_pty.TestPty.open();
     var master: ?std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
     defer if (master) |f| f.close(io_mod.getIo());
     const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };

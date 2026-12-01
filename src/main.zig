@@ -36,8 +36,9 @@ const model_cache_runtime = @import("core/app/model_cache_runtime.zig");
 const personal_shortcut_runtime = @import("core/app/personal_shortcut_runtime.zig");
 const usage = @import("usage/usage.zig");
 const usage_host = @import("core/app/usage_host.zig");
-const credits_lookup = @import("core/app/credits_lookup.zig");
-const token_pass_check = @import("core/app/token_pass_check.zig");
+const credits_lookup = @import("core/gateway/credits_lookup.zig");
+const token_pass_check = @import("core/gateway/token_pass_check.zig");
+const token_pass_runtime = @import("core/app/token_pass_runtime.zig");
 const app_auth_runtime = @import("core/app/app_auth_runtime.zig");
 const app_host_config_runtime = @import("core/app/app_host_config_runtime.zig");
 const app_entry_runtime = @import("core/app/app_entry_runtime.zig");
@@ -57,7 +58,7 @@ const app_process_runtime = @import("core/app/app_process_runtime.zig");
 const managed_execution = @import("core/execution/managed_execution.zig");
 const prompt_history_runtime = @import("core/app/prompt_history_runtime.zig");
 const app_agent_runtime = @import("core/app/app_agent_runtime.zig");
-const app_runtime_setup = @import("core/app/app_runtime_setup.zig");
+const skill_loading = @import("core/skills/skill_loading.zig");
 const app_render_runtime = @import("core/app/app_render_runtime.zig");
 const app_session_runtime = @import("core/app/app_session_runtime.zig");
 const app_upgrade_runtime = @import("core/app/app_upgrade_runtime.zig");
@@ -426,7 +427,7 @@ const App = struct {
     const Self = @This();
     const AgentAppRuntime = app_agent_runtime.Runtime(Self);
     const AuthAppRuntime = app_auth_runtime.Runtime(Self);
-    const TokenPassCheckRuntime = token_pass_check.Runtime(Self);
+    const TokenPassCheckRuntime = token_pass_runtime.Runtime(Self);
     const HostConfigAppRuntime = app_host_config_runtime.Runtime(Self);
     const BootstrapAppRuntime = app_bootstrap_runtime.Runtime(Self);
     const ProfileAppRuntime = app_profile_runtime.Runtime(Self);
@@ -2500,7 +2501,7 @@ const App = struct {
     }
 
     pub fn requestSkillsRefresh(self: *App) !u64 {
-        const home = try app_runtime_setup.resolveSkillsHome(std.heap.c_allocator);
+        const home = try skill_loading.resolveSkillsHome(std.heap.c_allocator);
         defer if (home) |value| std.heap.c_allocator.free(value);
         return self.skills.requestRefresh(
             std.heap.c_allocator,
@@ -6070,6 +6071,7 @@ test {
     _ = @import("usage/usage.zig");
     _ = credits_lookup;
     _ = token_pass_check;
+    _ = token_pass_runtime;
     _ = @import("core/app/app_entry_runtime.zig");
     _ = @import("core/app/app_input_runtime.zig");
     _ = input_submit_runtime;
@@ -6082,9 +6084,9 @@ test {
     _ = @import("ui/footer/surface_frame.zig");
     _ = @import("ui/footer/paint_plan.zig");
     _ = @import("ui/render_request.zig");
-    _ = @import("core/app/app_runtime_setup.zig");
+    _ = @import("core/skills/skill_loading.zig");
     _ = @import("core/app/app_session_runtime.zig");
-    _ = @import("core/app/session_persistence.zig");
+    _ = @import("core/session/session_persistence.zig");
     _ = @import("core/app/app_upgrade_runtime.zig");
     _ = @import("core/app/app_worker_runtime.zig");
     _ = @import("ui/event_loop.zig");

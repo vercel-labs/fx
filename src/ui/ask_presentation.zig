@@ -7,12 +7,14 @@ const render_engine = @import("render_engine.zig");
 const render_request = @import("render_request.zig");
 const shared_theme = @import("../core/shared/theme.zig");
 const shell_runtime = @import("shell_runtime.zig");
+const test_pty = @import("../core/shared/test_pty.zig");
 const shimmer_runtime = @import("transcript/shimmer_runtime.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const transcript_painter = @import("transcript/painter.zig");
 const transcript_runtime = @import("transcript/runtime.zig");
 const ui_render = @import("render.zig");
 const ui_terminal = @import("terminal/terminal.zig");
+const terminal_hangup = @import("../core/shared/terminal_hangup.zig");
 
 const Allocator = std.mem.Allocator;
 const Metrics = types.Metrics;
@@ -47,7 +49,7 @@ pub const Runtime = struct {
         no_color: bool,
     ) !Runtime {
         const raw_layout = ui_terminal.queryLayout(std.posix.STDOUT_FILENO, 0) catch |err| {
-            if (ui_terminal.terminalInputGone(std.posix.STDOUT_FILENO)) return error.TerminalHungUp;
+            if (terminal_hangup.terminalInputGone(std.posix.STDOUT_FILENO)) return error.TerminalHungUp;
             return err;
         };
         const layout = zeroFooterLayout(raw_layout);
@@ -424,7 +426,7 @@ pub const Runtime = struct {
 
     fn writeTerminalBytes(self: *Runtime, bytes: []const u8) !void {
         self.shell.stdout_file.writeStreamingAll(io_mod.getIo(), bytes) catch |err| {
-            if (ui_terminal.terminalGone(self.shell.stdout_file.handle, err)) return error.TerminalHungUp;
+            if (terminal_hangup.terminalGone(self.shell.stdout_file.handle, err)) return error.TerminalHungUp;
             return err;
         };
         self.metrics.ansi_bytes += bytes.len;
@@ -1089,9 +1091,9 @@ fn pushFromWorker(runtime: *Runtime, pushed: *std.atomic.Value(bool)) void {
 }
 
 test "ask presentation maps closed TestPty EIO to TerminalHungUp and keeps open-file errors" {
-    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
     const alloc = std.testing.allocator;
-    const pty = try shell_runtime.TestPty.open();
+    const pty = try test_pty.TestPty.open();
     var master: ?std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
     defer if (master) |file| file.close(io_mod.getIo());
     const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
@@ -1124,5 +1126,5 @@ test "ask presentation maps closed TestPty EIO to TerminalHungUp and keeps open-
     defer tmp.cleanup();
     var file = try tmp.dir.createFile(std.testing.io, "readonly.txt", .{ .read = true });
     defer file.close(io_mod.getIo());
-    try std.testing.expect(!ui_terminal.terminalGone(file.handle, error.InputOutput));
+    try std.testing.expect(!terminal_hangup.terminalGone(file.handle, error.InputOutput));
 }

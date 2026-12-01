@@ -102,13 +102,11 @@ test {
     _ = @import("core/app/app_process_runtime.zig");
     _ = @import("core/app/app_profile_runtime.zig");
     _ = @import("core/app/app_render_runtime.zig");
-    _ = @import("core/app/app_runtime_setup.zig");
     _ = @import("core/app/app_session_runtime.zig");
     _ = @import("core/app/app_upgrade_runtime.zig");
     _ = @import("core/app/app_worker_runtime.zig");
     _ = @import("core/app/app_workspace_runtime.zig");
     _ = @import("core/app/crash_panic.zig");
-    _ = @import("core/app/credits_lookup.zig");
     _ = @import("core/app/host_record.zig");
     _ = @import("core/app/input_approval_runtime.zig");
     _ = @import("core/app/input_completion_runtime.zig");
@@ -121,9 +119,8 @@ test {
     _ = @import("core/app/prompt_history_runtime.zig");
     _ = @import("core/app/provider_picker_runtime.zig");
     _ = @import("core/app/provider_runtime.zig");
-    _ = @import("core/app/session_persistence.zig");
     _ = @import("core/app/terminal_clipboard_runtime.zig");
-    _ = @import("core/app/token_pass_check.zig");
+    _ = @import("core/app/token_pass_runtime.zig");
     _ = @import("core/app/trace_report.zig");
     _ = @import("core/app/usage_host.zig");
     _ = @import("core/auth/api_key_validator.zig");
@@ -198,6 +195,7 @@ test {
     _ = @import("core/config/settings_keys.zig");
     _ = @import("core/config/settings_schema.zig");
     _ = @import("core/config/settings_store.zig");
+    _ = @import("core/config/startup_state.zig");
     _ = @import("core/config/tool_placement.zig");
     _ = @import("core/execution/command_contract.zig");
     _ = @import("core/execution/command_environment.zig");
@@ -218,11 +216,13 @@ test {
     _ = @import("core/flight_recorder/reader.zig");
     _ = @import("core/flight_recorder/segment.zig");
     _ = @import("core/flight_recorder/writer.zig");
+    _ = @import("core/gateway/credits_lookup.zig");
     _ = @import("core/gateway/gateway_provider.zig");
     _ = @import("core/gateway/model_catalog.zig");
     _ = @import("core/gateway/model_catalog_metadata.zig");
     _ = @import("core/gateway/provider_set.zig");
     _ = @import("core/gateway/token_pass.zig");
+    _ = @import("core/gateway/token_pass_check.zig");
     _ = @import("core/gateway/token_pass_memory.zig");
     _ = @import("core/gateway/token_pass_team.zig");
     _ = @import("core/github/git_context.zig");
@@ -442,12 +442,14 @@ test {
     _ = @import("core/session/session_layout.zig");
     _ = @import("core/session/session_log.zig");
     _ = @import("core/session/session_migration.zig");
+    _ = @import("core/session/session_persistence.zig");
     _ = @import("core/session/session_projection.zig");
     _ = @import("core/session/session_relationship_index_codec.zig");
     _ = @import("core/session/session_replay.zig");
     _ = @import("core/session/session_store.zig");
     _ = @import("core/session/session_summary_codec.zig");
     _ = @import("core/session/session_title_generation.zig");
+    _ = @import("core/session/submission_state.zig");
     _ = @import("core/session/usage_menu.zig");
     _ = @import("core/session/v1_conversion.zig");
     _ = @import("core/session/web_fetch_artifacts.zig");
@@ -493,6 +495,7 @@ test {
     _ = @import("core/shared/self_exe.zig");
     _ = @import("core/shared/sort_utils.zig");
     _ = @import("core/shared/terminal_env.zig");
+    _ = @import("core/shared/terminal_hangup.zig");
     _ = @import("core/shared/testing_allocator.zig");
     _ = @import("core/shared/testing_event.zig");
     _ = @import("core/shared/testing_listener.zig");
@@ -513,6 +516,7 @@ test {
     _ = @import("core/shortcuts/shortcut_map.zig");
     _ = @import("core/skills/skill_contract.zig");
     _ = @import("core/skills/skill_invocation.zig");
+    _ = @import("core/skills/skill_loading.zig");
     _ = @import("core/skills/skill_runtime.zig");
     _ = @import("core/slack/install.zig");
     _ = @import("core/slash_commands/command_router.zig");
@@ -528,6 +532,7 @@ test {
     _ = @import("core/subagent/live_metrics.zig");
     _ = @import("core/subagent/managed_owner.zig");
     _ = @import("core/subagent/model_contract.zig");
+    _ = @import("core/subagent/model_score.zig");
     _ = @import("core/subagent/refusal.zig");
     _ = @import("core/subagent/reports.zig");
     _ = @import("core/subagent/start_test_controls.zig");

@@ -25,7 +25,7 @@ const safe_git = @import("../shell_command/safe_git.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
-const app_runtime_setup = @import("../app/app_runtime_setup.zig");
+const skill_loading = @import("../skills/skill_loading.zig");
 const hook_verbs = @import("hook_verbs.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 
@@ -783,7 +783,7 @@ fn appendEnvChecks(
 
 /// Skill files that skill discovery skips, with their paths.
 fn appendSkillChecks(checks: *std.ArrayList(Check), alloc: Allocator, workspace_root: []const u8, root_policy: skill_contract.RootPolicy) !void {
-    var loaded = try app_runtime_setup.loadSkills(alloc, workspace_root, root_policy);
+    var loaded = try skill_loading.loadSkills(alloc, workspace_root, root_policy);
     defer loaded.deinit(alloc);
     for (loaded.diagnostics) |diagnostic| try appendSkillDiagnosticCheck(checks, alloc, diagnostic);
 }
