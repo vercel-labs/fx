@@ -102,6 +102,7 @@ pub fn run(alloc: Allocator, action: Action, transport: transport_mod.Provider, 
         var state_buf: [43]u8 = undefined;
         const state = std.base64.url_safe_no_pad.Encoder.encode(&state_buf, &entropy);
         const start_url = try alloc.print("{s}/api/slack/install?state={s}&challenge={s}&port={d}", .{ origin, state, challenge, listener.socket.address.getPort() });
+        // Checked before the message, so a hung-up terminal ends quietly with no output and no browser.
         try failIfTerminalsHungUp();
         try writeProgress("Authorize the workspace installation in your browser. Keep fx running.\n");
         if (io.getenv("FX_NO_OPEN_BROWSER") != null or !try opener.open(alloc, start_url)) {

@@ -390,11 +390,14 @@ for (const [label, refusal, requests] of boundCases) test(`a compaction request 
 // summary, and on the Gateway after a request that showed a retry
 // (tests/tla/compaction/CompactionCancel.tla NothingSentAfterCancel and
 // RecoveryNeverFailsOnCancel).
-type FollowUpCancelCase = { label: string; provider: "custom" | "gateway"; retried: boolean; prompt: string; window?: number };
+// `cutReply`: the first attempt writes part of its reply and loses its
+// connection, in place of a 503; the turn keeps that text when it ends.
+type FollowUpCancelCase = { label: string; provider: "custom" | "gateway"; retried: boolean; prompt: string; window?: number; cutReply?: string };
 const followUpCancelCases: FollowUpCancelCase[] = [
   { label: "on a custom connection", provider: "custom", retried: false, prompt: "CANCEL_IN_FOLLOW_UP go on." },
   { label: "on a custom connection whose request would not fit after the summary", provider: "custom", retried: false, prompt: "CANCEL_IN_FOLLOW_UP " + "z".repeat(70_000), window: 16_000 },
   { label: "on the Gateway after the request showed a retry", provider: "gateway", retried: true, prompt: "CANCEL_IN_FOLLOW_UP go on." },
+  { label: "on the Gateway after an attempt wrote part of its reply and was cut off", provider: "gateway", retried: true, prompt: "CANCEL_IN_FOLLOW_UP go on.", cutReply: "PARTIAL_BEFORE_THE_CUT" },
 ];
 for (const testCase of followUpCancelCases) test(`a cancel during the compaction's follow-up ends the turn as interrupted with nothing sent ${testCase.label}`, async () => {
   const longReply = "alpha beta gamma ".repeat(14_000);
@@ -427,6 +430,7 @@ for (const testCase of followUpCancelCases) test(`a cancel during the compaction
     // The request fails once, which shows its retry, and is then refused
     // for its size, so the compaction follows them.
     seen.beforeNotes += 1;
+    if (seen.beforeNotes === 1 && testCase.cutReply) return fakeGatewaySse([{ type: "text-delta", id: "cut_1", delta: testCase.cutReply }]);
     if (seen.beforeNotes === 1) return new Response(JSON.stringify({ error: { message: "upstream unavailable" } }), { status: 503, headers: { "content-type": "application/json", "retry-after": "0" } });
     return Response.json({ error: { type: "invalid_request_error", code: "context_length_exceeded", message: "maximum context length exceeded" } }, { status: 400 });
   };
@@ -498,6 +502,8 @@ for (const testCase of followUpCancelCases) test(`a cancel during the compaction
     const statuses = turnLines.filter((line) => line.kind === "item" && line.type === "model_recovery").map((line) => line.data?.state);
     if (testCase.retried) expect(statuses.length).toBeGreaterThan(0);
     expect(statuses).not.toContain("failed");
+    // The text the cut attempt wrote is saved with the turn.
+    if (testCase.cutReply) expect(turnLines.some((line) => line.kind === "item" && line.type !== "model_call" && JSON.stringify(line).includes(testCase.cutReply!))).toBe(true);
   } finally {
     close();
   }

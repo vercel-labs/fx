@@ -4,6 +4,7 @@ import unittest
 import hashlib
 import json
 import os
+import shlex
 import subprocess
 import tempfile
 import textwrap
@@ -289,7 +290,8 @@ class WorkflowContractTests(unittest.TestCase):
             ("llvm-linux", "X86", None, None),
             ("hyperfine-linux", "ARM", None, None),
         ):
-            with self.subTest(step=step_id, arch=arch), tempfile.TemporaryDirectory() as tmp:
+            # A space in every path catches a missing quote in the steps and in these stubs.
+            with self.subTest(step=step_id, arch=arch), tempfile.TemporaryDirectory(prefix="pgso setup ") as tmp:
                 root = pathlib.Path(tmp)
                 stubs = root / "bin"
                 stubs.mkdir()
@@ -299,12 +301,14 @@ class WorkflowContractTests(unittest.TestCase):
                 # sha256sum; Hyperfine goes through scripts/download-verified.sh.
                 workspace = root / "workspace"
                 (workspace / "scripts").mkdir(parents=True)
+                log = shlex.quote(str(calls))
                 for path, body in (
                     (stubs / "sudo", "exit 0"),
-                    (stubs / "curl", f'echo "curl $*" >> {calls}'),
-                    (stubs / "sha256sum", f'echo "sha256sum $(cat)" >> {calls}; exit 1'),
+                    (stubs / "curl", f'echo "curl $*" >> {log}'),
+                    (stubs / "sha256sum", f'echo "sha256sum $(cat)" >> {log}; exit 1'),
+                    # One line for each argument, so a split or joined argument shows.
                     (workspace / "scripts" / "download-verified.sh",
-                     f'echo "download-verified.sh $*" >> {calls}; exit 1'),
+                     f'printf "%s\\n" download-verified.sh "$@" >> {log}; exit 1'),
                 ):
                     path.write_text(f"#!/bin/sh\n{body}\n")
                     path.chmod(0o755)
@@ -325,8 +329,9 @@ class WorkflowContractTests(unittest.TestCase):
                 elif step_id.startswith("hyperfine"):
                     archive = f"{tmp}/{url.rsplit('/', 1)[1]}"
                     self.assertEqual(
-                        f"download-verified.sh https://github.com/sharkdp/hyperfine/releases/download/{url} {digest} {archive}\n",
-                        recorded,
+                        ["download-verified.sh",
+                         f"https://github.com/sharkdp/hyperfine/releases/download/{url}", digest, archive],
+                        recorded.splitlines(),
                     )
                 else:
                     self.assertIn(f"/releases/download/{url} ", recorded)

@@ -33,6 +33,7 @@ const tool_mcp_runtime = @import("../../core/tooling/tool_mcp_runtime.zig");
 const tool_result_limits = @import("../../core/tooling/tool_result_limits.zig");
 const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
+const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
 const result_commit = @import("../../core/tooling/result_commit.zig");
 const result_store = @import("../../core/session/result_store.zig");
 const session_child_store = @import("../../core/session/session_child_store.zig");
@@ -883,11 +884,16 @@ fn callRun(
     const placed_ctx = approved_run.ctx;
     // A run never places away from this machine on WASM (A4), so it has no reason line there.
     const reason_line = if (comptime host_target.is_wasm) null else try sandbox_runner.reasonLine(request_arena, approved_run.reason, @tagName(placed_ctx.placement));
+    const timeout_ms = if (input.timeout_ms) |value|
+        std.math.cast(usize, value) orelse return unavailable(ctx)
+    else
+        ctx.command_timeout_ms;
     var execution_id_buffer: [64]u8 = undefined;
     const execution_id = runtime.generatedId(&execution_id_buffer) catch |err|
         return runtimeFailure(ctx, err);
-    // While this call runs, its command can reach the session's MCP tools
-    // with `fx mcp call`, as this agent (`mcp_call_bridge.zig`).
+    // While its command runs, it can reach the session's MCP tools with
+    // `fx mcp call`, as this agent (`mcp_call_bridge.zig`). This call serves
+    // those requests while it waits, and a later `interact` once it returns.
     const bridge_registration: ?*mcp_call_bridge.Registration = if (comptime mcp_call_bridge.supported) registration: {
         const capability = ctx.mcp_call_capability orelse break :registration null;
         break :registration mcp_call_bridge.register(capability) catch |err| {
@@ -895,7 +901,7 @@ fn callRun(
             break :registration null;
         };
     } else null;
-    defer if (comptime mcp_call_bridge.supported) if (bridge_registration) |registration| mcp_call_bridge.unregister(registration);
+    defer if (comptime mcp_call_bridge.supported) if (bridge_registration) |registration| mcp_call_bridge.unfollow(registration, if (isCancelled(ctx)) .cancelled else .returned);
     var prepared = runtime.startCaptured(ctx.allocator, .{
         .execution_id = execution_id,
         .command = command,
@@ -905,11 +911,9 @@ fn callRun(
         .sandbox = placed_ctx.sandbox,
         .extra_environment = if (bridge_registration) |registration| registration.environment() else &.{},
         .yield_hold = if (bridge_registration) |registration| &registration.hold else null,
+        .end_notice = if (comptime mcp_call_bridge.supported) (if (bridge_registration) |registration| bridgeEndNotice(registration) else null) else null,
         .max_output_bytes = ctx.max_command_output_bytes,
-        .timeout_ms = if (input.timeout_ms) |value|
-            std.math.cast(usize, value) orelse return unavailable(ctx)
-        else
-            ctx.command_timeout_ms,
+        .timeout_ms = timeout_ms,
         .command_artifact_dir = ctx.command_artifact_dir,
         .replay_capability = ctx.session_child_capability,
         .output_chunk_lifecycle_id = ctx.output_chunk_lifecycle_id,
@@ -1036,6 +1040,17 @@ fn joinedNotice(alloc: Allocator, lines: []const ?[]const u8) Allocator.Error!?[
     return try out.toOwnedSlice();
 }
 
+/// Tells the bridge when a command that can use `fx mcp call` ends, so its
+/// token ends with it rather than with the shell call that started it.
+fn bridgeEndNotice(registration: *const mcp_call_bridge.Registration) managed_execution.EndNotice {
+    return .{ .id = mcp_call_bridge.commandId(registration), .notify = mcp_call_bridge.commandEnded };
+}
+
+fn isCancelled(ctx: tool_dispatch.DispatchContext) bool {
+    const flag = ctx.cancel_flag orelse return false;
+    return flag.load(.seq_cst);
+}
+
 fn commandCalledBridge(registration: ?*mcp_call_bridge.Registration) bool {
     if (comptime !mcp_call_bridge.supported) return false;
     const live = registration orelse return false;
@@ -1068,8 +1083,7 @@ fn withJsonStringField(
 const steering_notice = "New steering arrived, so this call returned while the command keeps running. " ++
     "Read the steering first. The session stays yours: use interact with this session_id to follow it, or stop to end it.";
 
-const mcp_call_notice = "This command used fx mcp call, and this call returned while it still runs, so its later fx mcp call commands exit 3. If it still needs them, stop it. " ++
-    mcp_call_capability.short_checks_advice;
+const mcp_call_notice = "This command used fx mcp call and still runs. Its later fx mcp call commands wait until a shell call checks on it: call shell interact with this session_id within 2 minutes to let them run.";
 
 fn steerYieldRequested(ctx: tool_dispatch.DispatchContext) bool {
     const flag = ctx.tool_yield_flag orelse return false;
@@ -1656,15 +1670,29 @@ fn callInteract(
         return callTtyInteract(ctx, input, yield_time_ms);
     }
     if (chars.len != 0) return runtimeFailure(ctx, error.InvalidBackend);
+    // While this call waits, it serves the command's `fx mcp call` requests,
+    // which wait when no shell call follows the command.
+    const follower: ?*mcp_call_bridge.Registration = if (comptime mcp_call_bridge.supported) follow: {
+        const capability = ctx.mcp_call_capability orelse break :follow null;
+        const id = runtime.endNoticeId(session_id) orelse break :follow null;
+        break :follow mcp_call_bridge.follow(id, capability);
+    } else null;
+    defer if (comptime mcp_call_bridge.supported) if (follower) |registration| mcp_call_bridge.unfollow(registration, if (isCancelled(ctx)) .cancelled else .returned);
     var prepared = runtime.waitOrYield(
         ctx.allocator,
         session_id,
         yield_time_ms,
         ctx.cancel_flag,
         ctx.tool_yield_flag,
+        if (follower) |registration| &registration.hold else null,
     ) catch |err| return runtimeFailure(ctx, err);
     defer prepared.deinit(ctx.allocator);
-    return finishPrepared(withoutSteeringYield(ctx, yield_time_ms), runtime, &prepared, .command);
+    const result = try finishPrepared(withoutSteeringYield(ctx, yield_time_ms), runtime, &prepared, .command);
+    if (!mcpCallNoticeDue(prepared.snapshot.state, commandCalledBridge(follower))) return result;
+    return attachResultField(ctx.allocator, result, "mcp_call_notice", mcp_call_notice) catch |err| {
+        result.deinit(ctx.allocator);
+        return err;
+    };
 }
 
 /// A monitor's command is the monitor tool's: a read or a stop here would take
@@ -1793,7 +1821,7 @@ fn placeRunStart(
 
 const SetupIntentLoad = union(enum) {
     ok: sandbox_runner.SetupIntent,
-    refused: []const u8,
+    refused: model_context_encoding.ModelAndDisplay,
 };
 
 fn loadSetupIntent(
@@ -1833,10 +1861,7 @@ fn remoteSetupRefusal(
     if (!policy.needsVercelDestination(ctx.workspace_root, command, runner)) return null;
     const intent = switch (try loadSetupIntent(ctx.allocator, arena, policy.fx_home, ctx.workspace_root)) {
         .ok => |found| found,
-        .refused => |text| {
-            tool_admission.traceRefusal("remote_setup", text);
-            return text;
-        },
+        .refused => |texts| return try recordSetupRefusal(ctx, texts),
     };
     var no_cancel = std.atomic.Value(bool).init(false);
     const setup_call = sandbox_runner.remoteCall(
@@ -1850,13 +1875,25 @@ fn remoteSetupRefusal(
         ctx.cancel_flag orelse &no_cancel,
     );
     const refusal = switch (try policy.ensureRemote(setup_call)) {
-        .ready => null,
+        .ready => return null,
         .canceled => return error.Cancelled,
         .hung_up => return error.TerminalHungUp,
-        .refused => |text| text,
+        .refused => |texts| texts,
     };
-    if (refusal) |text| tool_admission.traceRefusal("remote_setup", text);
-    return refusal;
+    return try recordSetupRefusal(ctx, refusal);
+}
+
+/// Traces a remote setup refusal and records its display text for the person.
+/// Returns the model text, which the run's failure carries.
+fn recordSetupRefusal(
+    ctx: tool_dispatch.DispatchContext,
+    texts: model_context_encoding.ModelAndDisplay,
+) tool_dispatch.DispatchError![]const u8 {
+    tool_admission.traceRefusal("remote_setup", texts.model);
+    if (texts.display) |plain| {
+        tool_dispatch.recordFailureDisplayOutput(ctx, try ctx.allocator.dupe(u8, plain));
+    }
+    return texts.model;
 }
 
 /// Refuses a tty run that the sandbox rules place in a sandbox, and every run
@@ -4400,7 +4437,7 @@ test "a command returned for steering tells the model it still runs" {
     try std.testing.expect(steerYieldRequested(.{ .allocator = alloc, .tool_yield_flag = &flag }));
 }
 
-test "a run result tells the model a running command's fx mcp calls stop" {
+test "a run result tells the model a running command's fx mcp calls wait for interact" {
     const alloc = std.testing.allocator;
     const body = try alloc.dupe(u8, "{\"state\":\"running\",\"session_id\":\"shell-2\"}");
     const updated = try attachResultField(alloc, .{ .success = body }, "mcp_call_notice", mcp_call_notice);
@@ -4408,10 +4445,13 @@ test "a run result tells the model a running command's fx mcp calls stop" {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, updated.success, .{});
     defer parsed.deinit();
     try std.testing.expectEqualStrings("shell-2", parsed.value.object.get("session_id").?.string);
-    try std.testing.expectEqualStrings(mcp_call_notice, parsed.value.object.get("mcp_call_notice").?.string);
+    const notice = parsed.value.object.get("mcp_call_notice").?.string;
+    try std.testing.expectEqualStrings(mcp_call_notice, notice);
+    try std.testing.expect(std.mem.find(u8, notice, "shell interact") != null);
+    try std.testing.expect(std.mem.find(u8, notice, "2 minutes") != null);
 }
 
-test "only a running command that used fx mcp call gets the notice" {
+test "only a running command that used fx mcp call gets the interact notice" {
     const State = managed_execution.SnapshotState;
     try std.testing.expect(mcpCallNoticeDue(.running, true));
     try std.testing.expect(!mcpCallNoticeDue(.running, false));

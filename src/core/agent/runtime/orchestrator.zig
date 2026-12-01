@@ -787,6 +787,57 @@ fn reset_recovery_after_immediate_steering(
     tool_evidence.* = .none;
 }
 
+/// How a step that saw the cancel ended.
+const CancelledStep = enum {
+    /// Steering that set the flag joined the turn; the caller starts the
+    /// next step.
+    steered,
+    /// The turn was saved as interrupted; the caller returns.
+    interrupted,
+};
+
+/// The resend a step's request planned after a failed attempt.
+const PlannedResend = struct {
+    strategy: *?resend_strategy.Strategy,
+    cause: *types.ModelRecoveryCause,
+    tool_evidence: *resend_strategy.ToolEvidence,
+};
+
+/// Ends a step that saw the cancel, once it stopped its request and settled
+/// its calls. `partial_assistant` is the text the step's request wrote,
+/// in this attempt or an earlier one cut off before it. Steering that set
+/// the flag joins the turn after that text, and the step it starts is the
+/// person's new request, so the planned resend is dropped; with no steering,
+/// the turn is saved as interrupted with that text. Every cancel inside a
+/// step's request ends here, so none of them drops the text or keeps the
+/// resend.
+fn endCancelledStep(
+    deps: *const AgentRuntimeDeps,
+    finalization: *TurnFinalizationGuard,
+    job: QueuedPrompt,
+    arena: Allocator,
+    turn_id: u64,
+    partial_assistant: []const u8,
+    resend: PlannedResend,
+    within_turn_suffix: *std.ArrayList(ChatMessage),
+    completed_tool_names: [][]u8,
+    interrupted_persisted: *bool,
+    step_ctx: TraceContext,
+    stop_state: *CommonStopState,
+    finish_trace: *PromptFinishTrace,
+) !CancelledStep {
+    if (try append_immediate_steering_after_cancel(deps, arena, within_turn_suffix, turn_id, partial_assistant)) {
+        reset_recovery_after_immediate_steering(resend.strategy, resend.cause, resend.tool_evidence);
+        if (partial_assistant.len > 0) {
+            try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
+        }
+        return .steered;
+    }
+    try persistCancelledTurn(deps, finalization, job, partial_assistant, completed_tool_names, interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
+    finish_trace.finish("interrupted");
+    return .interrupted;
+}
+
 /// shell, subagent, and read_tool_result are advertised with top-level
 /// arguments. Every step except a required vision call, which offers no other
 /// tool, unwraps an exact {"request":{...}} a model sends out of habit and
@@ -9791,18 +9842,36 @@ fn processQueuedPromptLoop(
             // (`tests/tla/compaction/CompactionCancel.tla`
             // NothingSentAfterCancel and RecoveryNeverFailsOnCancel).
             if (config.cancel_flag.load(.seq_cst)) {
-                if (try append_immediate_steering_after_cancel(
-                    deps,
-                    arena,
-                    &within_turn_suffix,
-                    turn_id,
-                    "",
-                )) continue :agent_steps_loop;
                 runtime_telemetry.traceCancelObserved(step_ctx, false);
                 try request_recovery.cancel();
-                try persistCancelledTurn(deps, finalization, job, "", completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
-                finish_trace.finish("interrupted");
-                return;
+                try stream_ctx.provisional_statuses.finishTrackedCancelled(
+                    deps,
+                    stream_ctx.alloc,
+                    arena,
+                    turn_id,
+                );
+                // An earlier attempt of this request can have written part of
+                // a reply before it was cut off (`beginRecoveryAttempt`).
+                const partial_assistant = stream_ctx.interruption_source_or("");
+                try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
+                switch (try endCancelledStep(
+                    deps,
+                    finalization,
+                    job,
+                    arena,
+                    turn_id,
+                    partial_assistant,
+                    .{ .strategy = &recovery_strategy, .cause = &recovery_cause, .tool_evidence = &preserved_tool_evidence },
+                    &within_turn_suffix,
+                    completed_tool_names.items,
+                    &interrupted_persisted,
+                    step_ctx,
+                    stop_state,
+                    &finish_trace,
+                )) {
+                    .steered => continue :agent_steps_loop,
+                    .interrupted => return,
+                }
             }
             google_sign_in_required = false;
             if (reset_stream_for_next_attempt) {
@@ -10751,26 +10820,24 @@ fn processQueuedPromptLoop(
                     try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
                     // The stopped call's line goes after what text it wrote.
                     if (cancel_requested) noteModelCall(deps, finalization, model_call_record.ofError(job.provider.label(), gateway_model, .turn, gateway_wait_started_ms, thrown_at_ms, true, err));
-                    if (try append_immediate_steering_after_cancel(
+                    switch (try endCancelledStep(
                         deps,
+                        finalization,
+                        job,
                         arena,
-                        &within_turn_suffix,
                         turn_id,
                         interruption_source,
+                        .{ .strategy = &recovery_strategy, .cause = &recovery_cause, .tool_evidence = &preserved_tool_evidence },
+                        &within_turn_suffix,
+                        completed_tool_names.items,
+                        &interrupted_persisted,
+                        step_ctx,
+                        stop_state,
+                        &finish_trace,
                     )) {
-                        reset_recovery_after_immediate_steering(
-                            &recovery_strategy,
-                            &recovery_cause,
-                            &preserved_tool_evidence,
-                        );
-                        if (interruption_source.len > 0) {
-                            try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
-                        }
-                        continue :agent_steps_loop;
+                        .steered => continue :agent_steps_loop,
+                        .interrupted => return,
                     }
-                    try persistCancelledTurn(deps, finalization, job, interruption_source, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
-                    finish_trace.finish("interrupted");
-                    return;
                 }
                 if (will_auto_retry and !request_recovery.budgetExhausted()) {
                     preserved_tool_evidence = failure_tool_evidence;
@@ -11344,26 +11411,24 @@ fn processQueuedPromptLoop(
                 const interruption_source = stream_ctx.interruption_source_or(
                     attempt_completion.content orelse "",
                 );
-                if (try append_immediate_steering_after_cancel(
+                switch (try endCancelledStep(
                     deps,
+                    finalization,
+                    job,
                     arena,
-                    &within_turn_suffix,
                     turn_id,
                     interruption_source,
+                    .{ .strategy = &recovery_strategy, .cause = &recovery_cause, .tool_evidence = &preserved_tool_evidence },
+                    &within_turn_suffix,
+                    completed_tool_names.items,
+                    &interrupted_persisted,
+                    step_ctx,
+                    stop_state,
+                    &finish_trace,
                 )) {
-                    reset_recovery_after_immediate_steering(
-                        &recovery_strategy,
-                        &recovery_cause,
-                        &preserved_tool_evidence,
-                    );
-                    if (interruption_source.len > 0) {
-                        try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
-                    }
-                    continue :agent_steps_loop;
+                    .steered => continue :agent_steps_loop,
+                    .interrupted => return,
                 }
-                try persistCancelledTurn(deps, finalization, job, interruption_source, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
-                finish_trace.finish("interrupted");
-                return;
             }
 
             const attempt_disposition = settled_disposition;
@@ -11659,26 +11724,24 @@ fn processQueuedPromptLoop(
                         attempt_completion.tool_calls,
                         advertised_dynamic_tool_names,
                     );
-                    if (try append_immediate_steering_after_cancel(
+                    switch (try endCancelledStep(
                         deps,
+                        finalization,
+                        job,
                         arena,
-                        &within_turn_suffix,
                         turn_id,
                         partial_assistant,
+                        .{ .strategy = &recovery_strategy, .cause = &recovery_cause, .tool_evidence = &preserved_tool_evidence },
+                        &within_turn_suffix,
+                        completed_tool_names.items,
+                        &interrupted_persisted,
+                        step_ctx,
+                        stop_state,
+                        &finish_trace,
                     )) {
-                        reset_recovery_after_immediate_steering(
-                            &recovery_strategy,
-                            &recovery_cause,
-                            &preserved_tool_evidence,
-                        );
-                        if (partial_assistant.len > 0) {
-                            try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
-                        }
-                        continue :agent_steps_loop;
+                        .steered => continue :agent_steps_loop,
+                        .interrupted => return,
                     }
-                    try persistCancelledTurn(deps, finalization, job, partial_assistant, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
-                    finish_trace.finish("interrupted");
-                    return;
                 }
             }
             if (streamSucceeded(stream_result) and attempt_disposition == .provider_failure) {
