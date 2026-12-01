@@ -259,14 +259,16 @@ async function setupMultilinePromptHistory(active: TmuxSession): Promise<void> {
   await active.sendKeys("Enter");
   // Both replies say "history prompt complete", so the second reply is the one
   // drawn after the newer prompt.
-  await active.waitForPane(
-    (pane) =>
+  await active.waitForPane((pane) => {
+    const newerBottom = pane.lastIndexOf("newer bottom");
+    return (
       gateway?.requests.length === 2 &&
-      pane.lastIndexOf("history prompt complete") > pane.lastIndexOf("newer bottom") &&
+      newerBottom >= 0 &&
+      pane.lastIndexOf("history prompt complete") > newerBottom &&
       pane.includes("┃") &&
-      turnSettled(pane),
-    READY_TIMEOUT,
-  );
+      turnSettled(pane)
+    );
+  }, READY_TIMEOUT);
 }
 
 async function waitForActiveFooter(

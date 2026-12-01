@@ -3720,7 +3720,7 @@ fn readPidInfo(
     buffer: []u8,
 ) error{ ProcessNotFound, ProcessIdentityUnavailable }!void {
     const read = Libproc.pidInfo(pid, flavor, buffer);
-    if (read.len == 0) return switch (read.errno) {
+    if (read.len <= 0) return switch (read.errno) {
         .SRCH => error.ProcessNotFound,
         else => error.ProcessIdentityUnavailable,
     };
@@ -3919,15 +3919,17 @@ test "a proc_pidinfo read that fails another way or comes back short cannot be r
 const ErrnoLibproc = struct {
     var errno: c_int = 0;
     var code_after_call: ?c_int = null;
+    var len_after_call: c_int = 0;
 
     fn reset() void {
         errno = 0;
         code_after_call = null;
+        len_after_call = 0;
     }
 
     fn call(_: std.posix.pid_t, _: c_int, _: u64, _: []u8) c_int {
         if (code_after_call) |code| errno = code;
-        return 0;
+        return len_after_call;
     }
 
     fn clearErrno() void {
@@ -3949,6 +3951,25 @@ test "a proc_pidinfo zero return does not read an errno left by an earlier call"
     ErrnoLibproc.reset();
     ErrnoLibproc.errno = @backingInt(std.c.E.SRCH);
     var buffer: [8]u8 = undefined;
+    try std.testing.expectError(
+        error.ProcessIdentityUnavailable,
+        readPidInfo(ErrnoScriptedLibproc, 7, 3, &buffer),
+    );
+}
+
+test "FXC-2431: a proc_pidinfo negative return reads its errno, so ESRCH means the process is gone" {
+    ErrnoLibproc.reset();
+    ErrnoLibproc.len_after_call = -1;
+    ErrnoLibproc.code_after_call = @backingInt(std.c.E.SRCH);
+    var buffer: [8]u8 = undefined;
+    try std.testing.expectError(
+        error.ProcessNotFound,
+        readPidInfo(ErrnoScriptedLibproc, 7, 3, &buffer),
+    );
+
+    ErrnoLibproc.reset();
+    ErrnoLibproc.len_after_call = -1;
+    ErrnoLibproc.code_after_call = @backingInt(std.c.E.PERM);
     try std.testing.expectError(
         error.ProcessIdentityUnavailable,
         readPidInfo(ErrnoScriptedLibproc, 7, 3, &buffer),
