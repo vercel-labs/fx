@@ -5,13 +5,13 @@ const json_depth = @import("../../core/shared/json_depth.zig");
 const testing_listener = @import("../../core/shared/testing_listener.zig");
 
 pub const Kind = enum { language, evaluation, other };
-const models_path = "/v1/models";
+const models_prefix = "/v1/models/";
 
-/// Fixed-capacity in-process cache of `(catalog_url, model) -> ?Kind` (R3.7).
-/// Only successful parsed catalog responses are stored; transient network,
-/// HTTP, and malformed-body failures are never cached.
-const max_cache_entries: usize = 32;
-const max_cached_url_bytes: usize = 256;
+/// Fixed-capacity in-process cache of `(model_url, model) -> ?Kind` (R3.7).
+/// Only definitive lookups (200 parsed model object or 404 not found) are
+/// stored; transient network, 5xx, and malformed-body errors are never cached.
+const max_cache_entries: usize = 8;
+const max_cached_url_bytes: usize = 384;
 const max_cached_model_bytes: usize = 128;
 
 const CacheEntry = struct {
@@ -78,7 +78,22 @@ pub fn clearCache() void {
     cache_next_evict = 0;
 }
 
-fn catalogUrl(endpoint: []const u8, out: []u8) ?[]const u8 {
+fn isSafeModelPath(model: []const u8) bool {
+    if (model.len == 0 or model.len > max_cached_model_bytes) return false;
+    var segments = std.mem.splitScalar(u8, model, '/');
+    while (segments.next()) |segment| {
+        if (segment.len == 0) return false;
+        if (std.mem.eql(u8, segment, ".") or std.mem.eql(u8, segment, "..")) return false;
+        for (segment) |c| {
+            const allowed = std.ascii.isAlphanumeric(c) or c == '.' or c == '_' or c == '-' or c == ':';
+            if (!allowed) return false;
+        }
+    }
+    return true;
+}
+
+fn modelUrl(endpoint: []const u8, model: []const u8, out: []u8) ?[]const u8 {
+    if (!isSafeModelPath(model)) return null;
     const uri = std.Uri.parse(endpoint) catch return null;
     if (uri.query != null or uri.fragment != null or uri.user != null or uri.password != null) return null;
     for ([_][]const u8{ "/v4/ai/language-model", "/v4/ai/evaluation-model" }) |suffix| {
@@ -87,7 +102,7 @@ fn catalogUrl(endpoint: []const u8, out: []u8) ?[]const u8 {
         if (!client.isTrustedGenerationOrigin(origin)) return null;
         const parsed = std.Uri.parse(origin) catch return null;
         if (!parsed.path.isEmpty()) return null;
-        return std.mem.print(out, "{s}{s}", .{ origin, models_path }) catch null;
+        return std.mem.print(out, "{s}{s}{s}", .{ origin, models_prefix, model }) catch null;
     }
     return null;
 }
@@ -95,77 +110,109 @@ fn catalogUrl(endpoint: []const u8, out: []u8) ?[]const u8 {
 pub fn lookup(alloc: std.mem.Allocator, endpoint: []const u8, model: []const u8, cancel: *std.atomic.Value(bool), deadline: std.Io.Clock.Timestamp) !?Kind {
     if (cancel.load(.seq_cst)) return error.Cancelled;
     var buf: [4096]u8 = undefined;
-    const url = catalogUrl(endpoint, &buf) orelse return error.UntrustedCatalogOrigin;
+    const url = modelUrl(endpoint, model, &buf) orelse return error.UntrustedCatalogOrigin;
     if (getCached(url, model)) |hit| return hit.kind;
     const response = try client.fetchPublicReviewCatalog(alloc, url, cancel, deadline);
     switch (response) {
-        .http_status => return error.CatalogUnavailable,
+        .http_status => |status| {
+            if (status == .not_found) {
+                putCached(url, model, null);
+                return null;
+            }
+            return error.CatalogUnavailable;
+        },
         .success => |body| {
             defer alloc.free(body);
-            const kind = try parseKind(alloc, body, model);
+            const kind = try parseModelKind(alloc, body, model);
             putCached(url, model, kind);
             return kind;
         },
     }
 }
 
-fn parseKind(alloc: std.mem.Allocator, body: []const u8, model: []const u8) !?Kind {
+fn parseModelKind(alloc: std.mem.Allocator, body: []const u8, model: []const u8) !Kind {
     if (json_depth.exceeds(body)) return error.MalformedCatalog;
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.MalformedCatalog;
-    const rows = parsed.value.object.get("data") orelse return error.MalformedCatalog;
-    if (rows != .array) return error.MalformedCatalog;
-    var found: ?Kind = null;
-    for (rows.array.items) |row| {
-        if (row != .object) return error.MalformedCatalog;
-        const id = row.object.get("id") orelse return error.MalformedCatalog;
-        if (id != .string) return error.MalformedCatalog;
-        if (!std.mem.eql(u8, id.string, model)) continue;
-        if (found != null) return error.MalformedCatalog;
-        const kind = row.object.get("type") orelse return error.MalformedCatalog;
-        if (kind != .string) return error.MalformedCatalog;
-        found = std.meta.stringToEnum(Kind, kind.string) orelse .other;
-    }
-    return found;
+    const id = parsed.value.object.get("id") orelse return error.MalformedCatalog;
+    if (id != .string or !std.mem.eql(u8, id.string, model)) return error.MalformedCatalog;
+    const kind = parsed.value.object.get("type") orelse return error.MalformedCatalog;
+    if (kind != .string) return error.MalformedCatalog;
+    return std.meta.stringToEnum(Kind, kind.string) orelse .other;
 }
 
-test "review catalog matches only a unique exact ID and declared model type" {
-    const body = "{\"data\":[{\"id\":\"future/judge\",\"type\":\"evaluation\"},{\"id\":\"future/faux-decisions\",\"type\":\"language\"},{\"id\":\"future/image\",\"type\":\"image\"}]}";
+test "review catalog parses exact single-model metadata and rejects mismatches" {
     const alloc = std.testing.allocator;
-    try std.testing.expectEqual(Kind.evaluation, (try parseKind(alloc, body, "future/judge")).?);
-    try std.testing.expectEqual(Kind.language, (try parseKind(alloc, body, "future/faux-decisions")).?);
-    try std.testing.expectEqual(Kind.other, (try parseKind(alloc, body, "future/image")).?);
-    try std.testing.expectEqual(null, try parseKind(alloc, body, "other/unknown-decisions"));
-    for ([_][]const u8{ "{}", "{\"data\":[{\"id\":\"x\"}]}", "{\"data\":[{\"id\":\"x\",\"type\":false}]}", "{\"data\":[{\"id\":\"x\",\"type\":\"language\"},{\"id\":\"x\",\"type\":\"evaluation\"}]}" }) |bad| try std.testing.expectError(error.MalformedCatalog, parseKind(alloc, bad, "x"));
+    try std.testing.expectEqual(
+        Kind.evaluation,
+        try parseModelKind(alloc, "{\"id\":\"future/judge\",\"type\":\"evaluation\"}", "future/judge"),
+    );
+    try std.testing.expectEqual(
+        Kind.language,
+        try parseModelKind(alloc, "{\"id\":\"future/faux-decisions\",\"type\":\"language\"}", "future/faux-decisions"),
+    );
+    try std.testing.expectEqual(
+        Kind.other,
+        try parseModelKind(alloc, "{\"id\":\"future/image\",\"type\":\"image\"}", "future/image"),
+    );
+    for ([_][]const u8{
+        "{}",
+        "{\"id\":\"future/other\",\"type\":\"evaluation\"}",
+        "{\"id\":\"x\"}",
+        "{\"id\":\"x\",\"type\":false}",
+        "[]",
+    }) |bad| try std.testing.expectError(error.MalformedCatalog, parseModelKind(alloc, bad, "x"));
 }
 
 fn fuzzCatalog(_: void, smith: *std.testing.Smith) !void {
     var buf: [4096]u8 = undefined;
     const body = buf[0..smith.slice(&buf)];
-    const result = parseKind(std.testing.allocator, body, "future/judge") catch |err| {
+    const result = parseModelKind(std.testing.allocator, body, "future/judge") catch |err| {
         if (err == error.OutOfMemory) return err;
         return;
     };
     const padded = try std.testing.allocator.print(" {s}\n", .{body});
     defer std.testing.allocator.free(padded);
-    try std.testing.expectEqual(result, try parseKind(std.testing.allocator, padded, "future/judge"));
+    try std.testing.expectEqual(result, try parseModelKind(std.testing.allocator, padded, "future/judge"));
 }
 
 test "review catalog parses fuzzed model metadata without inferring a type" {
     try std.testing.fuzz({}, fuzzCatalog, .{
-        .corpus = &(@import("fuzz_seed").slices(.{ "{}", "{\"data\":[{\"id\":\"future/judge\",\"type\":\"evaluation\"}]}" }) ++ @import("fuzz_corpus").review_model_catalog.*),
+        .corpus = &(@import("fuzz_seed").slices(.{ "{}", "{\"id\":\"future/judge\",\"type\":\"evaluation\"}" }) ++ @import("fuzz_corpus").review_model_catalog.*),
     });
 }
 
-test "review catalog stays on the selected Gateway origin" {
+test "review catalog stays on the selected Gateway origin and rejects unsafe model paths" {
     var buf: [256]u8 = undefined;
-    try std.testing.expectEqualStrings("https://ai-gateway.vercel.sh/v1/models", catalogUrl("https://ai-gateway.vercel.sh/v4/ai/language-model", &buf).?);
-    try std.testing.expectEqualStrings("http://127.0.0.1:9000/v1/models", catalogUrl("http://127.0.0.1:9000/v4/ai/evaluation-model", &buf).?);
-    for ([_][]const u8{ "https://example.org/v4/ai/evaluation-model", "https://ai-gateway.vercel.sh.example.org/v4/ai/language-model", "http://user@localhost:9000/v4/ai/language-model", "http://localhost:9000/custom/v4/ai/language-model", "http://localhost:9000/?path=/v4/ai/evaluation-model" }) |url| try std.testing.expectEqual(null, catalogUrl(url, &buf));
+    try std.testing.expectEqualStrings(
+        "https://ai-gateway.vercel.sh/v1/models/openai/gpt-6-luna-decisions",
+        modelUrl("https://ai-gateway.vercel.sh/v4/ai/language-model", "openai/gpt-6-luna-decisions", &buf).?,
+    );
+    try std.testing.expectEqualStrings(
+        "http://127.0.0.1:9000/v1/models/baseten/bison-1",
+        modelUrl("http://127.0.0.1:9000/v4/ai/evaluation-model", "baseten/bison-1", &buf).?,
+    );
+    for ([_][]const u8{
+        "https://example.org/v4/ai/evaluation-model",
+        "https://ai-gateway.vercel.sh.example.org/v4/ai/language-model",
+        "http://user@localhost:9000/v4/ai/language-model",
+        "http://localhost:9000/custom/v4/ai/language-model",
+        "http://localhost:9000/?path=/v4/ai/evaluation-model",
+    }) |url| try std.testing.expectEqual(null, modelUrl(url, "openai/gpt-6-luna-decisions", &buf));
+    for ([_][]const u8{
+        "",
+        "/leading/slash",
+        "trailing/slash/",
+        "a//b",
+        "../escape",
+        "openai/gpt?x=1",
+        "openai/gpt#frag",
+        "openai/gpt%2f",
+    }) |bad_model| try std.testing.expectEqual(null, modelUrl("https://ai-gateway.vercel.sh/v4/ai/evaluation-model", bad_model, &buf));
 }
 
-test "review catalog caches successful lookups and never caches fetch failures" {
+test "review catalog caches 200 and 404 lookups and never caches 500 failures" {
     clearCache();
     defer clearCache();
 
@@ -255,7 +302,7 @@ test "review catalog caches successful lookups and never caches fetch failures" 
 
     var ok_server = try FakeCatalogServer.init(
         "200 OK",
-        "{\"data\":[{\"id\":\"openai/gpt-6-luna-decisions\",\"type\":\"evaluation\"}]}",
+        "{\"id\":\"openai/gpt-6-luna-decisions\",\"type\":\"evaluation\"}",
     );
     defer ok_server.deinit();
     try ok_server.start();
@@ -275,7 +322,21 @@ test "review catalog caches successful lookups and never caches fetch failures" 
     );
     try std.testing.expectEqual(@as(usize, 1), ok_server.requests.load(.seq_cst));
 
-    // HTTP failures are never cached.
+    // 404 is definitive (absent) and cached as null.
+    var not_found_server = try FakeCatalogServer.init("404 Not Found", "{\"error\":\"not found\"}");
+    defer not_found_server.deinit();
+    try not_found_server.start();
+    try std.testing.expectEqual(
+        @as(?Kind, null),
+        try lookup(std.testing.allocator, not_found_server.endpoint, "openai/missing-model", &cancel, deadline),
+    );
+    try std.testing.expectEqual(
+        @as(?Kind, null),
+        try lookup(std.testing.allocator, not_found_server.endpoint, "openai/missing-model", &cancel, deadline),
+    );
+    try std.testing.expectEqual(@as(usize, 1), not_found_server.requests.load(.seq_cst));
+
+    // 500 failures are never cached.
     var err_server = try FakeCatalogServer.init("500 Internal Server Error", "boom");
     defer err_server.deinit();
     try err_server.start();

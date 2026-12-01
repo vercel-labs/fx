@@ -621,6 +621,9 @@ function startFakeGateway(
           data: [{ id: OUTER_MODEL, type: "language", tags: ["tool-use"] }],
         });
       }
+      if (req.method === "GET" && url.pathname === "/v1/models/test/choice-reviewer") {
+        return Response.json({ id: "test/choice-reviewer", type: "evaluation" });
+      }
       if (req.method === "GET" && url.pathname === "/v1/models") {
         return Response.json({ data: [{ id: "test/choice-reviewer", type: "evaluation" }] });
       }

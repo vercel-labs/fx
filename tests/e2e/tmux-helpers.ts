@@ -603,7 +603,14 @@ function serveFakeGateway(
     port: 0,
     idleTimeout: 0,
     async fetch(req) {
-      if (req.method === "GET" && new URL(req.url).pathname === "/v1/models" && options.publicModels) {
+      const pathname = new URL(req.url).pathname;
+      if (req.method === "GET" && options.publicModels && pathname.startsWith("/v1/models/")) {
+        publicModelRequests.push({ headers: new Headers(req.headers), url: req.url });
+        const modelId = pathname.slice("/v1/models/".length);
+        const match = options.publicModels.find((entry) => entry.id === modelId);
+        return match ? Response.json(match) : new Response("not found", { status: 404 });
+      }
+      if (req.method === "GET" && pathname === "/v1/models" && options.publicModels) {
         publicModelRequests.push({ headers: new Headers(req.headers), url: req.url });
         return Response.json({ data: options.publicModels });
       }
