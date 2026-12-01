@@ -3965,7 +3965,9 @@ const App = struct {
     /// ↓, Ctrl+X, and `/agents`: opens the agent list in place of any other
     /// footer menu or panel.
     pub fn openAgentsMenu(self: *App) !void {
-        InputAppRuntime.closeSessionMenu(self, self.screenAgent());
+        // The list may show another instance, and a hidden one is never
+        // polled, so the session picker closes too
+        // (`tests/tla/session_picker/SessionOpen.tla` SwitchAway).
         app_commands.Handlers(App).closeFooterMenus(self);
         try AgentsAppRuntime.openMenu(self);
     }
@@ -12958,12 +12960,13 @@ test "a typed /help query never becomes the draft when a card's model picker or 
 
 test "a typed query menu's query never becomes the draft when a card's model picker or the agent list replaces it" {
     const alloc = std.testing.allocator;
-    const Menu = enum { settings, command_skills, model, mcp, session_picker };
+    // `dollar_skills` is a `$` mention list: its query is part of the
+    // draft, so the draft keeps it. Every other menu searches with the
+    // composer, so its query, pasted blocks included, is cleared.
+    const Menu = enum { settings, command_skills, model, mcp, session_picker, dollar_skills };
     const Opener = enum { card_model_picker, agent_list };
-    for ([_]Menu{ .settings, .command_skills, .model, .mcp, .session_picker }) |menu| {
+    for ([_]Menu{ .settings, .command_skills, .model, .mcp, .session_picker, .dollar_skills }) |menu| {
         for ([_]Opener{ .card_model_picker, .agent_list }) |opener| {
-            // The agent list does not open over the session picker.
-            if (menu == .session_picker and opener == .agent_list) continue;
             var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
             defer sink.close(io_mod.getIo());
             var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
@@ -12975,31 +12978,39 @@ test "a typed query menu's query never becomes the draft when a card's model pic
             const refuser = try addTestChildAgent(&app, "refuser-id");
             refuser.name = try alloc.dupe(u8, "refuser");
             // A typed command opened the menu over an empty composer, and
-            // "sound" is its search query.
+            // "sound" is its search query, with a pasted block in it.
+            const query = if (menu == .dollar_skills) "use $so" else "sound";
             switch (menu) {
                 .settings => app.input_runtime.settings_menu.open(),
-                .command_skills => {
+                .command_skills, .dollar_skills => {
                     app.skills.menu.active = true;
-                    app.skills.menu.origin = .command;
+                    app.skills.menu.origin = if (menu == .dollar_skills) .dollar else .command;
                 },
                 .model => app.model_cache.menu.active = true,
                 .mcp => app.mcp.openHostMenu(),
                 .session_picker => app.main_agent.session_persistence.session_picker.active = true,
             }
-            try app.input_runtime.textReplacementState().replace(alloc, "sound");
+            try app.input_runtime.textReplacementState().replace(alloc, query);
+            try app.input_runtime.entities.pasted_blocks.append(alloc, .{ .id = 1, .text = try alloc.dupe(u8, "pasted"), .line_count = 1 });
+            const kept = menu == .dollar_skills;
 
             switch (opener) {
                 .card_model_picker => {
                     try app.openModelPickerFor(&refuser.agent);
-                    try std.testing.expectEqualStrings("", app.input_runtime.card_model_picker_draft.?.edit.input.items);
+                    try std.testing.expectEqualStrings(if (kept) query else "", app.input_runtime.card_model_picker_draft.?.edit.input.items);
                 },
                 .agent_list => {
                     try app.openAgentsMenu();
                     try std.testing.expect(App.AgentsAppRuntime.closeMenu(&app));
-                    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
-                    try std.testing.expect(!app.mcp.hostMenuActive());
+                    try std.testing.expectEqualStrings(if (kept) query else "", app.input_runtime.edit_state.input.items);
+                    try std.testing.expectEqual(@as(usize, if (kept) 1 else 0), app.input_runtime.entities.pasted_blocks.items.len);
                 },
             }
+            try std.testing.expect(!app.mcp.hostMenuActive());
+            try std.testing.expect(!app.main_agent.session_persistence.session_picker.active);
+            try std.testing.expect(!app.input_runtime.settings_menu.active);
+            try std.testing.expect(!app.model_cache.menu.active);
+            try std.testing.expect(!app.skills.menu.active);
         }
     }
 }
