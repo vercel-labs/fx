@@ -6432,6 +6432,10 @@ fn fuzzCommandEnvironmentEvidence(_: void, smith: *std.testing.Smith) anyerror!v
     try expectCommandEnvironmentEvidence(std.testing.allocator, environment);
 }
 
+test "every saved input of the command_environment_evidence fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").command_environment_evidence);
+}
+
 test "command environment evidence keeps its lines on fuzzed shells" {
     try std.testing.fuzz({}, fuzzCommandEnvironmentEvidence, .{
         .corpus = &(@import("fuzz_seed").slices(.{
@@ -6446,8 +6450,4 @@ test "command environment evidence keeps its lines on fuzzed shells" {
             "\x00/\xff\xfe/zsh",
         }) ++ @import("fuzz_corpus").command_environment_evidence.*),
     });
-}
-
-test "every saved input of the command_environment_evidence fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").command_environment_evidence);
 }
