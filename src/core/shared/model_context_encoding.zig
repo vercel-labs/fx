@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("text_utils.zig");
 
 /// Encodes untrusted dynamic metadata once at its final model-markup boundary; source-owned instruction bodies remain raw within their own limits.
 pub fn writeScalar(writer: *std.Io.Writer, value: []const u8) std.Io.Writer.Error!void {
@@ -129,11 +130,14 @@ pub const ModelAndDisplay = struct {
     }
 };
 
+/// A `Scalar` argument as the person sees it: quotes stay as written, and
+/// control bytes and invalid UTF-8 become visible escapes, as `terminalSafe`
+/// writes them. ACP and the TUI show this text as it is.
 const PlainScalar = struct {
     value: []const u8,
 
     pub fn format(self: PlainScalar, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-        try writer.writeAll(self.value);
+        try writer.print("{f}", .{text_utils.terminalSafe(self.value)});
     }
 };
 
@@ -157,8 +161,11 @@ fn plainArgs(args: anytype) PlainArgsType(@TypeOf(args)) {
 }
 
 /// Formats `fmt` once with `Scalar` encoding for the model and once with the
-/// unencoded `Scalar` values for human display. `display` is null when both
-/// produce identical bytes. Caller owns the allocated slices.
+/// `Scalar` values as `terminalSafe` writes them for human display. `display`
+/// is null when both produce identical bytes. Every outside value must be a
+/// `Scalar` argument: a plain `{s}` argument is written as it is to both texts,
+/// so it may only be fixed text or an error name. Caller owns the allocated
+/// slices.
 pub fn formatModelAndDisplay(
     alloc: std.mem.Allocator,
     comptime fmt: []const u8,
@@ -416,4 +423,14 @@ test "formatModelAndDisplay returns null display when scalar matches plain and p
     defer quoted.deinit(alloc);
     try std.testing.expectEqualStrings("Path not found: nowhere&quot;dir (literal &quot;)", quoted.model);
     try std.testing.expectEqualStrings("Path not found: nowhere\"dir (literal &quot;)", quoted.display.?);
+}
+
+test "FXC-2596: formatModelAndDisplay display writes control bytes as visible escapes and keeps quotes" {
+    const alloc = std.testing.allocator;
+
+    const texts = try formatModelAndDisplay(alloc, "Path {f}", .{scalar("a\x1b]0;x\x07\n\"b")});
+    defer texts.deinit(alloc);
+    try std.testing.expectEqualStrings("Path a&#x1b;]0;x&#x07;&#x0a;&quot;b", texts.model);
+    try std.testing.expectEqualStrings("Path a\\x1b]0;x\\x07\\x0a\"b", texts.display.?);
+    try std.testing.expect(std.mem.findScalar(u8, texts.display.?, 0x1b) == null);
 }

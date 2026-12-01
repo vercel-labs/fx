@@ -3168,8 +3168,12 @@ fn refusalTexts(
     display_args: anytype,
 ) Allocator.Error!model_context_encoding.ModelAndDisplay {
     const model = try arena.print(fmt, model_args);
+    errdefer arena.free(model);
     const display = try arena.print(fmt, display_args);
-    if (std.mem.eql(u8, model, display)) return .{ .model = model, .display = null };
+    if (std.mem.eql(u8, model, display)) {
+        arena.free(display);
+        return .{ .model = model, .display = null };
+    }
     return .{ .model = model, .display = display };
 }
 
@@ -11744,6 +11748,38 @@ test "remote runner cwd refusal encodes control bytes and quotes in workspace_ro
         try arena.print("{s}a remote run needs a cwd inside the workspace {s}.", .{ refusal_prefix, plain_repo }),
         plain_refusal,
     );
+}
+
+test "FXC-2596: remote cwd refusal display writes control bytes in workspace_root as visible escapes" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx_home = try sandboxTestHome(arena, tmp.dir, true);
+    const config = try arena.print("{{\"provider\":[\"{s}/fake-cli\"]}}", .{fx_home});
+    const policy = try loadSandboxTestPolicy(std.testing.allocator, tmp.dir, fx_home, config);
+    defer policy.destroy();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "bad\x1b[31m\x07\n\"ws");
+    try tmp.dir.createDirPath(io_mod.getIo(), "outside");
+    const bad_repo = try io_mod.dirRealpathAlloc(arena, tmp.dir, "bad\x1b[31m\x07\n\"ws");
+    const outside = try io_mod.dirRealpathAlloc(arena, tmp.dir, "outside");
+
+    const texts = (try shellRunRefusalTexts(
+        arena,
+        policy,
+        bad_repo,
+        "ls",
+        .{ .runner = .remote, .cwd = outside },
+        true,
+    )) orelse return error.TestExpectedRefusal;
+    const display = texts.display orelse return error.TestExpectedDisplay;
+    try std.testing.expect(std.mem.findScalar(u8, display, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, display, 0x07) == null);
+    try std.testing.expect(std.mem.findScalar(u8, display, '\n') == null);
+    try std.testing.expect(std.mem.find(u8, display, "bad\\x1b[31m\\x07\\x0a\"ws.") != null);
+    try std.testing.expect(std.mem.find(u8, texts.model, "bad&#x1b;[31m&#x07;&#x0a;&quot;ws.") != null);
 }
 
 test "2090_U1: workspace reveal-once in auto mode fails closed and reviews or prompts after disk change" {

@@ -17,6 +17,7 @@ const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
 
 const testing = std.testing;
@@ -172,7 +173,8 @@ pub const Result = union(enum) {
     canceled,
     /// The terminal hung up at the setup's prompt. Nothing was written, and the caller ends its turn.
     hung_up,
-    refused: []const u8,
+    /// The model text and the display text, both allocated in the call's arena.
+    refused: model_context_encoding.ModelAndDisplay,
 };
 
 const user_step = "user";
@@ -433,8 +435,8 @@ fn recordMark(host: *Host, call: Call, state: setup.State) std.mem.Allocator.Err
 fn discoverEvent(host: *Host, call: Call, token: vercel.Token, owner: setup.Owner) std.mem.Allocator.Error!setup.Event {
     const link = linkFor(host, call, token);
     _ = io_mod.realpathAlloc(call.arena, call.workspace_root) catch |err| {
-        const message = try workspaceRefusalText(call.arena, call.workspace_root, err);
-        return .{ .discover_refused = .{ .workspace_unresolved = message } };
+        const detail = try workspaceDetail(call.arena, call.workspace_root, err);
+        return .{ .discover_refused = .{ .workspace_unresolved = detail } };
     };
 
     const effective = try effectiveDestination(host, call.arena, call.intent, tokenHash(token));
@@ -715,89 +717,128 @@ fn copySchema(arena: std.mem.Allocator) std.mem.Allocator.Error!std.json.Value {
     });
 }
 
-fn refusalText(arena: std.mem.Allocator, fx_bin: []const u8, refusal: setup.Refusal) std.mem.Allocator.Error![]const u8 {
+fn refusalText(arena: std.mem.Allocator, fx_bin: []const u8, refusal: setup.Refusal) std.mem.Allocator.Error!model_context_encoding.ModelAndDisplay {
     const bin = try fxCommandWord(arena, fx_bin);
     return switch (refusal) {
-        .no_login => e5_text,
-        .login_expired => e6_text,
-        .sub_agent => e10_text,
-        .no_channel => e7_text,
-        .declined => e8_text,
-        .no_answer => e15_text,
-        .config_changed => e14_text,
-        .config_invalid => |text| arena.print("{s}{s}{s}", .{ e4_prefix, text, e4_suffix }),
-        .workspace_unresolved => |text| text,
+        .no_login => fixedText(arena, e5_text),
+        .login_expired => fixedText(arena, e6_text),
+        .sub_agent => fixedText(arena, e10_text),
+        .no_channel => fixedText(arena, e7_text),
+        .declined => fixedText(arena, e8_text),
+        .no_answer => fixedText(arena, e15_text),
+        .config_changed => fixedText(arena, e14_text),
+        .config_invalid => |text| model_context_encoding.formatModelAndDisplay(
+            arena,
+            "{s}{f}{s}",
+            .{ e4_prefix, model_context_encoding.scalar(text), e4_suffix },
+        ),
+        .workspace_unresolved => |detail| refusalWithDetail(arena, detail),
         .no_team => |missing| noTeamText(arena, fx_bin, missing),
-        .project_not_found => |missing| arena.print(
-            "fx did not run this command: Vercel project `{f}` (from `{s}`) was not found on team `{f}`. Ask the person for a project name and run `{s} config set {s} <name>`.",
-            .{ text_utils.terminalSafe(missing.name), project_setting_key, text_utils.terminalSafe(missing.team.slug), bin, project_setting_key },
+        .project_not_found => |missing| model_context_encoding.formatModelAndDisplay(
+            arena,
+            "fx did not run this command: Vercel project `{f}` (from `{s}`) was not found on team `{f}`. Ask the person for a project name and run `{f} config set {s} <name>`.",
+            .{
+                model_context_encoding.scalar(missing.name),
+                project_setting_key,
+                model_context_encoding.scalar(missing.team.slug),
+                model_context_encoding.scalar(bin),
+                project_setting_key,
+            },
         ),
         .project_create_failed => |failure| projectCreateFailedText(arena, fx_bin, failure),
         .setup_failed => |failure| failureText(arena, failure),
     };
 }
 
-fn noTeamText(arena: std.mem.Allocator, fx_bin: []const u8, missing: setup.TeamMissing) std.mem.Allocator.Error![]const u8 {
+/// A refusal with fixed text. Nothing outside is in it, so both texts are the same.
+fn fixedText(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error!model_context_encoding.ModelAndDisplay {
+    return .{ .model = try arena.dupe(u8, text) };
+}
+
+/// A refusal whose one outside value is `detail`, encoded for the model and shown plain.
+fn refusalWithDetail(arena: std.mem.Allocator, detail: []const u8) std.mem.Allocator.Error!model_context_encoding.ModelAndDisplay {
+    return model_context_encoding.formatModelAndDisplay(
+        arena,
+        "fx did not run this command: {f}",
+        .{model_context_encoding.scalar(detail)},
+    );
+}
+
+fn noTeamText(arena: std.mem.Allocator, fx_bin: []const u8, missing: setup.TeamMissing) std.mem.Allocator.Error!model_context_encoding.ModelAndDisplay {
     const bin = try fxCommandWord(arena, fx_bin);
     var slugs: std.Io.Writer.Allocating = .init(arena);
     const limit = @min(missing.available.len, vercel.max_team_hints);
     for (missing.available[0..limit], 0..) |team, index| {
         if (index > 0) slugs.writer.writeAll(", ") catch return error.OutOfMemory;
-        slugs.writer.print("{f}", .{text_utils.terminalSafe(team.slug)}) catch return error.OutOfMemory;
+        slugs.writer.writeAll(team.slug) catch return error.OutOfMemory;
     }
+    const listed = model_context_encoding.scalar(slugs.written());
     if (missing.setting_slug) |slug| {
         if (limit > 0) {
-            return arena.print(
-                "fx did not run this command: Vercel team `{f}` (from `{s}`) was not found. Available teams: {s}. Ask the person which one to use and run `{s} config set {s} <slug>`.",
-                .{ text_utils.terminalSafe(slug), team_setting_key, slugs.written(), bin, team_setting_key },
+            return model_context_encoding.formatModelAndDisplay(
+                arena,
+                "fx did not run this command: Vercel team `{f}` (from `{s}`) was not found. Available teams: {f}. Ask the person which one to use and run `{f} config set {s} <slug>`.",
+                .{ model_context_encoding.scalar(slug), team_setting_key, listed, model_context_encoding.scalar(bin), team_setting_key },
             );
         }
-        return arena.print(
-            "fx did not run this command: Vercel team `{f}` (from `{s}`) was not found, and no teams were listed for this login. Ask the person which team slug to use and run `{s} config set {s} <slug>`.",
-            .{ text_utils.terminalSafe(slug), team_setting_key, bin, team_setting_key },
+        return model_context_encoding.formatModelAndDisplay(
+            arena,
+            "fx did not run this command: Vercel team `{f}` (from `{s}`) was not found, and no teams were listed for this login. Ask the person which team slug to use and run `{f} config set {s} <slug>`.",
+            .{ model_context_encoding.scalar(slug), team_setting_key, model_context_encoding.scalar(bin), team_setting_key },
         );
     }
     if (limit > 0) {
-        return arena.print(
-            "fx did not run this command: no Vercel team is selected. Available teams: {s}. Ask the person which one to use and run `{s} config set {s} <slug>`.",
-            .{ slugs.written(), bin, team_setting_key },
+        return model_context_encoding.formatModelAndDisplay(
+            arena,
+            "fx did not run this command: no Vercel team is selected. Available teams: {f}. Ask the person which one to use and run `{f} config set {s} <slug>`.",
+            .{ listed, model_context_encoding.scalar(bin), team_setting_key },
         );
     }
-    return arena.print(
-        "fx did not run this command: no Vercel team was found for this login. Ask the person which team slug to use and run `{s} config set {s} <slug>`.",
-        .{ bin, team_setting_key },
+    return model_context_encoding.formatModelAndDisplay(
+        arena,
+        "fx did not run this command: no Vercel team was found for this login. Ask the person which team slug to use and run `{f} config set {s} <slug>`.",
+        .{ model_context_encoding.scalar(bin), team_setting_key },
     );
 }
 
-fn projectCreateFailedText(arena: std.mem.Allocator, fx_bin: []const u8, failure: vercel.Failure) std.mem.Allocator.Error![]const u8 {
+fn projectCreateFailedText(arena: std.mem.Allocator, fx_bin: []const u8, failure: vercel.Failure) std.mem.Allocator.Error!model_context_encoding.ModelAndDisplay {
     const bin = try fxCommandWord(arena, fx_bin);
     var buffer: [256]u8 = undefined;
     const detail: []const u8 = switch (failure.reason) {
         .status => |code| std.mem.print(&buffer, "HTTP {d}", .{code}) catch "HTTP error",
         else => vercel.describe(&buffer, failure),
     };
-    return arena.print(
-        "fx did not run this command: could not create project `{s}` ({s}). Ask the person for a project name and run `{s} config set {s} <name>`.",
-        .{ vercel.sandbox_project_name, detail, bin, project_setting_key },
+    return model_context_encoding.formatModelAndDisplay(
+        arena,
+        "fx did not run this command: could not create project `{s}` ({f}). Ask the person for a project name and run `{f} config set {s} <name>`.",
+        .{
+            vercel.sandbox_project_name,
+            model_context_encoding.scalar(detail),
+            model_context_encoding.scalar(bin),
+            project_setting_key,
+        },
     );
 }
 
-pub fn settingsErrorText(arena: std.mem.Allocator, settings_path: []const u8, err: anyerror) std.mem.Allocator.Error![]const u8 {
-    return arena.print(
+pub fn settingsErrorText(arena: std.mem.Allocator, settings_path: []const u8, err: anyerror) std.mem.Allocator.Error!model_context_encoding.ModelAndDisplay {
+    return model_context_encoding.formatModelAndDisplay(
+        arena,
         "fx did not run this command: could not read settings {f} ({s}). Fix it and try again.",
-        .{ text_utils.terminalSafe(settings_path), @errorName(err) },
+        .{ model_context_encoding.scalar(settings_path), @errorName(err) },
     );
 }
 
-fn workspaceRefusalText(arena: std.mem.Allocator, workspace_root: []const u8, err: anyerror) std.mem.Allocator.Error![]const u8 {
+/// The raw detail of an unresolved workspace folder, for `refusalWithDetail`.
+fn workspaceDetail(arena: std.mem.Allocator, workspace_root: []const u8, err: anyerror) std.mem.Allocator.Error![]const u8 {
     if (err == error.OutOfMemory) return error.OutOfMemory;
-    return arena.print(
-        "fx did not run this command: the workspace folder {f} could not be resolved: {s}",
-        .{ text_utils.terminalSafe(workspace_root), @errorName(err) },
-    );
+    return arena.print("the workspace folder {s} could not be resolved: {s}", .{ workspace_root, @errorName(err) });
 }
 
-fn failureText(arena: std.mem.Allocator, failure: setup.StepFailure) std.mem.Allocator.Error![]const u8 {
+fn workspaceRefusalText(arena: std.mem.Allocator, workspace_root: []const u8, err: anyerror) std.mem.Allocator.Error!model_context_encoding.ModelAndDisplay {
+    return refusalWithDetail(arena, try workspaceDetail(arena, workspace_root, err));
+}
+
+fn failureText(arena: std.mem.Allocator, failure: setup.StepFailure) std.mem.Allocator.Error!model_context_encoding.ModelAndDisplay {
     var buffer: [256]u8 = undefined;
     const detail: []const u8 = switch (failure.reason) {
         .api => |reason| vercel.describe(&buffer, .{ .step = failure.step, .reason = reason }),
@@ -806,7 +847,7 @@ fn failureText(arena: std.mem.Allocator, failure: setup.StepFailure) std.mem.All
         .write_lock_busy => try arena.print("{s}: config lock busy", .{failure.step}),
         .prompt_failed => try arena.print("{s}: the question could not be shown or answered", .{failure.step}),
     };
-    return arena.print("{s}{s}", .{ e9_prefix, detail });
+    return model_context_encoding.formatModelAndDisplay(arena, "{s}{f}", .{ e9_prefix, model_context_encoding.scalar(detail) });
 }
 
 fn apiFailure(host: *const Host, arena: std.mem.Allocator, failure: vercel.Failure) std.mem.Allocator.Error!Result {
@@ -1088,7 +1129,7 @@ const Runner = struct {
 
 fn expectRefused(result: Result, expected: []const u8) !void {
     switch (result) {
-        .refused => |text| try testing.expectEqualStrings(expected, text),
+        .refused => |texts| try testing.expectEqualStrings(expected, texts.model),
         else => return error.TestUnexpectedResult,
     }
 }
@@ -1159,7 +1200,8 @@ test "no team found refuses with up to 10 team slugs and fx config set fix" {
     const res = try env.run(a, env.repo_a, "session-a", 5);
     const bin_cmd = try a.print("{s} config set " ++ team_setting_key ++ " <slug>", .{runningBinaryPath(a)});
     switch (res) {
-        .refused => |text| {
+        .refused => |texts| {
+            const text = texts.model;
             try testing.expect(std.mem.find(u8, text, "acme") != null);
             try testing.expect(std.mem.find(u8, text, "beta") != null);
             try testing.expect(std.mem.find(u8, text, bin_cmd) != null);
@@ -1186,7 +1228,8 @@ test "explicit project exists uses it; missing explicit project refuses with pro
     const missing = try env_missing.runWithIntent(a, env_missing.repo_a, .{ .project = "missing-proj" }, "session-a", 5);
     const bin_cmd = try a.print("{s} config set " ++ project_setting_key ++ " <name>", .{runningBinaryPath(a)});
     switch (missing) {
-        .refused => |text| {
+        .refused => |texts| {
+            const text = texts.model;
             try testing.expect(std.mem.find(u8, text, "missing-proj") != null);
             try testing.expect(std.mem.find(u8, text, bin_cmd) != null);
         },
@@ -1221,7 +1264,8 @@ test "fx-sandbox create failure refuses with HTTP status and project fix, writes
     const res = try env.run(a, env.repo_a, "session-a", 5);
     const bin_cmd = try a.print("{s} config set " ++ project_setting_key ++ " <name>", .{runningBinaryPath(a)});
     switch (res) {
-        .refused => |text| {
+        .refused => |texts| {
+            const text = texts.model;
             try testing.expect(std.mem.find(u8, text, "HTTP 500") != null);
             try testing.expect(std.mem.find(u8, text, bin_cmd) != null);
         },
@@ -1535,16 +1579,16 @@ test "refusal text builders use the provided fx binary path and runningBinaryPat
     try testing.expect(std.Io.Dir.path.isAbsolute(running));
 
     const custom = "/opt/custom/bin/fx";
-    const team_msg = try noTeamText(a, custom, .{});
+    const team_msg = (try noTeamText(a, custom, .{})).model;
     try testing.expect(std.mem.find(u8, team_msg, "/opt/custom/bin/fx config set " ++ team_setting_key ++ " <slug>") != null);
 
-    const proj_msg = try refusalText(a, custom, .{ .project_not_found = .{
+    const proj_msg = (try refusalText(a, custom, .{ .project_not_found = .{
         .team = .{ .id = "team_1", .slug = "acme", .name = "Acme" },
         .name = "web",
-    } });
+    } })).model;
     try testing.expect(std.mem.find(u8, proj_msg, "/opt/custom/bin/fx config set " ++ project_setting_key ++ " <name>") != null);
 
-    const create_msg = try projectCreateFailedText(a, custom, .{ .step = "create project", .reason = .{ .status = 403 } });
+    const create_msg = (try projectCreateFailedText(a, custom, .{ .step = "create project", .reason = .{ .status = 403 } })).model;
     try testing.expect(std.mem.find(u8, create_msg, "/opt/custom/bin/fx config set " ++ project_setting_key ++ " <name>") != null);
 }
 
@@ -1557,9 +1601,92 @@ test "the fx command word quotes a path a shell would split, and keeps a plain p
     try testing.expectEqualStrings("'/Users/example/My Tools/fx'", try fxCommandWord(a, "/Users/example/My Tools/fx"));
     try testing.expectEqualStrings("fx", try fxCommandWord(a, ""));
 
-    const proj_msg = try refusalText(a, "/Users/example/My Tools/fx", .{ .project_not_found = .{
+    const proj_msg = (try refusalText(a, "/Users/example/My Tools/fx", .{ .project_not_found = .{
         .team = .{ .id = "team_1", .slug = "acme", .name = "Acme" },
         .name = "web",
-    } });
+    } })).model;
     try testing.expect(std.mem.find(u8, proj_msg, "`'/Users/example/My Tools/fx' config set " ++ project_setting_key ++ " <name>`") != null);
+}
+
+test "FXC-2596: config_invalid refusal encodes the diagnostic for the model and escapes control bytes for display" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const texts = try refusalText(a, "/opt/custom/bin/fx", .{ .config_invalid = "rules[0] \"bad\x1b]0;x\x07\n\"" });
+    try testing.expectEqualStrings(
+        "fx did not run this command: rules[0] &quot;bad&#x1b;]0;x&#x07;&#x0a;&quot; Fix ~/.fx/sandbox/config.json, or turn off experimental.sandbox_execution.",
+        texts.model,
+    );
+    try testing.expectEqualStrings(
+        "fx did not run this command: rules[0] \"bad\\x1b]0;x\\x07\\x0a\" Fix ~/.fx/sandbox/config.json, or turn off experimental.sandbox_execution.",
+        texts.display.?,
+    );
+}
+
+test "FXC-2596: project_not_found refusal encodes the project and team for the model and escapes them for display" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const texts = try refusalText(a, "/opt/custom/bin/fx", .{ .project_not_found = .{
+        .team = .{ .id = "team_1", .slug = "ac\x1bme\"", .name = "Acme" },
+        .name = "we\x07b\n\"",
+    } });
+    try testing.expect(std.mem.find(u8, texts.model, "Vercel project `we&#x07;b&#x0a;&quot;` (from") != null);
+    try testing.expect(std.mem.find(u8, texts.model, "found on team `ac&#x1b;me&quot;`") != null);
+    const display = texts.display.?;
+    try testing.expect(std.mem.find(u8, display, "Vercel project `we\\x07b\\x0a\"` (from") != null);
+    try testing.expect(std.mem.find(u8, display, "found on team `ac\\x1bme\"`") != null);
+    try testing.expect(std.mem.findScalar(u8, display, 0x1b) == null);
+}
+
+test "FXC-2596: no-team refusal encodes the setting and listed slugs for the model and escapes them for display" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const teams = [_]vercel.Team{.{ .id = "team_1", .slug = "a\x07\"", .name = "A" }};
+    const texts = try noTeamText(a, "/opt/custom/bin/fx", .{ .setting_slug = "bad\x1b\"", .available = &teams });
+    try testing.expect(std.mem.find(u8, texts.model, "Vercel team `bad&#x1b;&quot;`") != null);
+    try testing.expect(std.mem.find(u8, texts.model, "Available teams: a&#x07;&quot;.") != null);
+    const display = texts.display.?;
+    try testing.expect(std.mem.find(u8, display, "Vercel team `bad\\x1b\"`") != null);
+    try testing.expect(std.mem.find(u8, display, "Available teams: a\\x07\".") != null);
+}
+
+test "FXC-2596: workspace and settings refusals encode the outside values for the model and escape them for display" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const detail = try a.dupe(u8, "the workspace folder /w\x1b\"x could not be resolved: FileNotFound");
+    const workspace = try refusalText(a, "/opt/custom/bin/fx", .{ .workspace_unresolved = detail });
+    try testing.expectEqualStrings(
+        "fx did not run this command: the workspace folder /w&#x1b;&quot;x could not be resolved: FileNotFound",
+        workspace.model,
+    );
+    try testing.expectEqualStrings(
+        "fx did not run this command: the workspace folder /w\\x1b\"x could not be resolved: FileNotFound",
+        workspace.display.?,
+    );
+
+    const settings = try settingsErrorText(a, "/home/a\x1b\"/settings.json", error.FileNotFound);
+    try testing.expectEqualStrings(
+        "fx did not run this command: could not read settings /home/a&#x1b;&quot;/settings.json (FileNotFound). Fix it and try again.",
+        settings.model,
+    );
+    try testing.expectEqualStrings(
+        "fx did not run this command: could not read settings /home/a\\x1b\"/settings.json (FileNotFound). Fix it and try again.",
+        settings.display.?,
+    );
+}
+
+test "FXC-2596: a refusal whose outside values are plain has no display text" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const texts = try refusalText(a, "/opt/custom/bin/fx", .{ .config_invalid = "rules[0] unknown runner" });
+    try testing.expect(texts.display == null);
 }
