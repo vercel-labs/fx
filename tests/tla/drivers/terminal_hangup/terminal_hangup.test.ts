@@ -383,7 +383,7 @@ print(json.dumps({"exitCode": rc, "signal": sig}))
 // macOS 15 revokes a terminal so that it polls readable and every read fails
 // with EIO. Linux cannot revoke a PTY, so this state runs only on macOS: the
 // paste-wait case is in tests/e2e/mcp-auth.test.ts, and the rule is pinned by
-// the goneFromEvidence tests in src/ui/terminal/terminal.zig.
+// the goneFromEvidence tests in src/core/shared/terminal_hangup.zig.
 const READABLE_REVOKED_REASON = "macOS 15 readable-only revoke cannot be forced on a Linux PTY; covered by the macOS e2e test and goneFromEvidence unit tests";
 
 // Explicit reason for model states that require an unimplemented FX_TEST_*

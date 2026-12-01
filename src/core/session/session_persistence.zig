@@ -1,7 +1,7 @@
 //! An agent's session state: its open session and store, the picker and
 //! fork menu over its sessions, and what its session commands have pending.
 //! The agents folder holds one per agent, so this file imports nothing from
-//! the screen; `app_session_runtime.zig` runs it.
+//! the screen; `src/core/app/app_session_runtime.zig` runs it.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -12,17 +12,17 @@ const runtime_profile = @import("../hosts/runtime_profile.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const io_mod = @import("../shared/io.zig");
 const list_window = @import("../shared/list_window.zig");
-const session_catalog = @import("../session/session_catalog.zig");
-const session_codec = @import("../session/session_codec.zig");
-const js_host_session_store = @import("../session/js_host_session_store.zig");
-const session_title_generation = @import("../session/session_title_generation.zig");
+const session_catalog = @import("session_catalog.zig");
+const session_codec = @import("session_codec.zig");
+const js_host_session_store = @import("js_host_session_store.zig");
+const session_title_generation = @import("session_title_generation.zig");
 const session_open_test_controls = @import("session_open_test_controls.zig");
-const session_adapter = @import("../session/session_adapter.zig");
+const session_adapter = @import("session_adapter.zig");
 const tool_call_identities = @import("../mcp/tool_call_identities.zig");
 const turn_capture = @import("../workspace/turn_capture.zig");
-const session_store = @import("../session/session_store.zig");
-const session_catalog_cache = @import("../session/session_catalog_cache.zig");
-const session_summary_codec = @import("../session/session_summary_codec.zig");
+const session_store = @import("session_store.zig");
+const session_catalog_cache = @import("session_catalog_cache.zig");
+const session_summary_codec = @import("session_summary_codec.zig");
 const subagent_tool_host = @import("../subagent/tool_host.zig");
 const subagent_child_state = @import("../subagent/child_state.zig");
 const text_utils = @import("../shared/text_utils.zig");
