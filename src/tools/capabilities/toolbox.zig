@@ -958,7 +958,7 @@ const BallastFixture = struct {
     const glob_definition = "{\"type\":\"function\",\"name\":\"glob_files\",\"description\":\"Find files.\",\"inputSchema\":{\"type\":\"object\"}}";
     var unused: u8 = 0;
     const runner: tool_dispatch.ToolboxRun = .{ .context = &unused, .explain_fn = explain, .describe_fn = describe, .search_fn = searchBuiltins };
-    const mcp: mcp_call_capability.Capability = .{ .context = &unused, .authorize_fn = authorize, .call_fn = callTool, .lookup_fn = lookup };
+    const mcp: mcp_call_capability.Capability = .{ .context = &unused, .agent = 0, .authorize_fn = authorize, .call_fn = callTool, .lookup_fn = lookup };
 
     fn fill(arena: Allocator) Allocator.Error!void {
         @memset(try arena.alloc(u8, ballast_bytes), 'b');
