@@ -12,7 +12,7 @@ const host_target = @import("../core/hosts/target.zig");
 /// Whether a second connection can exist. A second connection comes only through the
 /// leader socket, which is served exactly where this holds: the same condition as
 /// `leader_supported` in `server.zig`. WebAssembly has no socket and one connection.
-pub const follow_supported = !host_target.is_wasm and (builtin.os.tag == .macos or builtin.os.tag == .linux);
+pub const follow_supported = !host_target.is_wasm and (builtin.target.os.tag == .macos or builtin.target.os.tag == .linux);
 
 /// The id of one connection of this process. Where `follow_supported` is false there
 /// is one connection and nothing is shared, so the id is zero-size.

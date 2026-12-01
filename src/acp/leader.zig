@@ -249,7 +249,7 @@ fn removeSocketFiles(io: std.Io, socket_path: []const u8, folder_path: []const u
 fn configureConnection(fd: posix.socket_t) SocketOptionError!void {
     const limit = posix.timeval{ .sec = max_write_wait_ms / 1000, .usec = 0 };
     try setSocketOption(fd, posix.SO.SNDTIMEO, std.mem.asBytes(&limit));
-    if (comptime builtin.os.tag == .macos) {
+    if (comptime builtin.target.os.tag == .macos) {
         const on: c_int = 1;
         try setSocketOption(fd, posix.SO.NOSIGPIPE, std.mem.asBytes(&on));
     }

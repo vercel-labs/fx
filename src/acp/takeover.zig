@@ -258,7 +258,7 @@ fn folderKeepReason(err: anyerror) KeepReason {
 /// The owner of an open folder. Linux reads it with `statx`, which the std Io
 /// layer also uses; other systems read `fstat` from libc.
 fn folderOwner(dir: std.Io.Dir) ?std.c.uid_t {
-    if (comptime builtin.os.tag == .linux) {
+    if (comptime builtin.target.os.tag == .linux) {
         var statx: std.os.linux.Statx = undefined;
         const rc = std.os.linux.statx(dir.handle, "", std.os.linux.AT.EMPTY_PATH, .{ .UID = true }, &statx);
         if (std.os.linux.errno(rc) != .SUCCESS) return null;
@@ -360,7 +360,7 @@ const BusyListener = struct {
                 .alive => |fd| try busy.held.append(testing.allocator, fd),
                 .busy => return busy,
                 // macOS refuses a connect to a full queue instead of reporting it busy.
-                .dead => if (builtin.os.tag != .linux and busy.held.items.len > 0) return busy else return error.TestListenerNotBusy,
+                .dead => if (builtin.target.os.tag != .linux and busy.held.items.len > 0) return busy else return error.TestListenerNotBusy,
                 .unknown => return error.TestListenerNotBusy,
             }
         }
@@ -432,7 +432,7 @@ test "a socket whose queue stays full is unknown after probe_timeout_ms on Linux
     const started_ms = io_mod.awakeMilliTimestamp();
     const probe = probeSocket(io, leader.socket);
     const elapsed_ms = io_mod.awakeMilliTimestamp() - started_ms;
-    if (builtin.os.tag == .linux) {
+    if (builtin.target.os.tag == .linux) {
         try testing.expectEqual(Probe.unknown, probe);
         try testing.expect(elapsed_ms >= probe_timeout_ms);
     } else {
@@ -508,7 +508,7 @@ test "a socket whose queue stays full keeps its folder (dead pid on Linux, live 
     var busy = try BusyListener.start(io, leader.socket);
     defer busy.stop(io);
     // On macOS a full queue reads as refused, which is dead, so only a live pid keeps this folder.
-    const pid: i64 = if (builtin.os.tag == .linux) no_process_pid else @intCast(std.c.getpid());
+    const pid: i64 = if (builtin.target.os.tag == .linux) no_process_pid else @intCast(std.c.getpid());
     const line = try leader_mod.recordBytes(testing.allocator, leader.socket, pid);
     defer testing.allocator.free(line);
 

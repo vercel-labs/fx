@@ -28,7 +28,7 @@ pub const ReplayMessageIdBuffer = [46]u8;
 /// its place among that turn's replayed messages, so every load gives a
 /// saved message the same id.
 pub fn writeReplayMessageId(storage: *ReplayMessageIdBuffer, turn: u64, index: usize) []const u8 {
-    return std.fmt.bufPrint(storage, "turn-{d}-{d}", .{ turn, index }) catch unreachable;
+    return std.mem.print(storage, "turn-{d}-{d}", .{ turn, index }) catch unreachable;
 }
 
 pub const protocol_version: u32 = 1;

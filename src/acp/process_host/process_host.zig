@@ -28,7 +28,7 @@ const Allocator = std.mem.Allocator;
 /// Whether this build can serve a leader socket: native hosts with Unix sockets,
 /// the same macOS and Linux set as `host.zig`'s terminal support. WASM has no
 /// sockets, so it never gets a leader.
-pub const leader_supported = !host_target.is_wasm and (builtin.os.tag == .macos or builtin.os.tag == .linux);
+pub const leader_supported = !host_target.is_wasm and (builtin.target.os.tag == .macos or builtin.target.os.tag == .linux);
 
 pub const SessionTable = session_table.SessionTable;
 
