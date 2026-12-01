@@ -3647,16 +3647,6 @@ fn shellResolutionFailureMessageTexts(
     ) };
 }
 
-pub fn permissionTargetResolutionFailureMessage(
-    arena: Allocator,
-    call: ToolCall,
-    err: anyerror,
-) !?[]const u8 {
-    const texts = (try permissionTargetResolutionFailureMessageTexts(arena, call, err)) orelse return null;
-    if (texts.display) |d| arena.free(d);
-    return texts.model;
-}
-
 pub fn permissionTargetResolutionFailureMessageTexts(
     arena: Allocator,
     call: ToolCall,
@@ -3879,11 +3869,11 @@ test "permission target resolution reports a missing home" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const failure = (try permissionTargetResolutionFailureMessage(
+    const failure = (try permissionTargetResolutionFailureMessageTexts(
         arena,
         .{ .id = "read_missing_home", .name = "read_file", .arguments_json = "{\"path\":\"~/missing\"}" },
         error.HomeNotSet,
-    )).?;
+    )).?.model;
     try std.testing.expect(std.mem.find(u8, failure, "HomeNotSet") != null);
     try std.testing.expect(std.mem.find(u8, failure, "~/missing") != null);
 }
@@ -3897,7 +3887,7 @@ test "permission target failures name the unresolved path without hiding runtime
         .name = "grep_files",
         .arguments_json = "{\"pattern\":\"x\",\"path\":\"missing/dir\"}",
     };
-    const not_found = (try permissionTargetResolutionFailureMessage(arena, call, error.FileNotFound)).?;
+    const not_found = (try permissionTargetResolutionFailureMessageTexts(arena, call, error.FileNotFound)).?.model;
     try std.testing.expectEqualStrings("Path not found: missing/dir", not_found);
 
     const arm_cases = [_]struct { err: anyerror, expected: []const u8 }{
@@ -3909,7 +3899,7 @@ test "permission target failures name the unresolved path without hiding runtime
         .{ .err = error.NameTooLong, .expected = "Cannot resolve path \"missing/dir\": NameTooLong" },
     };
     for (arm_cases) |case| {
-        const failure = (try permissionTargetResolutionFailureMessage(arena, call, case.err)) orelse return error.TestExpectedToolFailure;
+        const failure = ((try permissionTargetResolutionFailureMessageTexts(arena, call, case.err)) orelse return error.TestExpectedToolFailure).model;
         try std.testing.expectEqualStrings(case.expected, failure);
     }
 
@@ -3918,7 +3908,7 @@ test "permission target failures name the unresolved path without hiding runtime
         .name = "run_command",
         .arguments_json = "{\"command\":\"ls\",\"cwd\":\"gone/dir\"}",
     };
-    const cwd_failure = (try permissionTargetResolutionFailureMessage(arena, command_call, error.FileNotFound)).?;
+    const cwd_failure = (try permissionTargetResolutionFailureMessageTexts(arena, command_call, error.FileNotFound)).?.model;
     try std.testing.expectEqualStrings("Path not found: gone/dir", cwd_failure);
 
     const mixed_command_call: ToolCall = .{
@@ -3926,7 +3916,7 @@ test "permission target failures name the unresolved path without hiding runtime
         .name = "shell",
         .arguments_json = "{\"command\":\"ls\",\"path\":\"decoy\",\"cwd\":\"gone/dir\"}",
     };
-    const mixed_command_failure = (try permissionTargetResolutionFailureMessage(arena, mixed_command_call, error.FileNotFound)).?;
+    const mixed_command_failure = (try permissionTargetResolutionFailureMessageTexts(arena, mixed_command_call, error.FileNotFound)).?.model;
     try std.testing.expectEqualStrings("Path not found: gone/dir", mixed_command_failure);
 
     const mixed_file_call: ToolCall = .{
@@ -3934,15 +3924,15 @@ test "permission target failures name the unresolved path without hiding runtime
         .name = "read_file",
         .arguments_json = "{\"path\":\"missing/dir\",\"cwd\":\"decoy\"}",
     };
-    const mixed_file_failure = (try permissionTargetResolutionFailureMessage(arena, mixed_file_call, error.FileNotFound)).?;
+    const mixed_file_failure = (try permissionTargetResolutionFailureMessageTexts(arena, mixed_file_call, error.FileNotFound)).?.model;
     try std.testing.expectEqualStrings("Path not found: missing/dir", mixed_file_failure);
 
     const no_path_call: ToolCall = .{ .id = "no_path", .name = "grep_files", .arguments_json = "{\"pattern\":\"x\"}" };
-    const bare_failure = (try permissionTargetResolutionFailureMessage(arena, no_path_call, error.FileNotFound)).?;
+    const bare_failure = (try permissionTargetResolutionFailureMessageTexts(arena, no_path_call, error.FileNotFound)).?.model;
     try std.testing.expectEqualStrings("Path not found", bare_failure);
 
     for ([_]anyerror{ error.OutOfMemory, error.Cancelled, error.HostAuthorityUnavailable }) |err| {
-        try std.testing.expectEqual(null, try permissionTargetResolutionFailureMessage(arena, call, err));
+        try std.testing.expect((try permissionTargetResolutionFailureMessageTexts(arena, call, err)) == null);
     }
 }
 
@@ -3977,8 +3967,8 @@ test "permission target resolution failures encode control bytes in model paths"
         .{ .call = cmd_call, .err = error.WorkspaceUnavailable, .expected = "Cannot resolve path \"/nonexistent_eb47_dir/x&#x1b;]0;rd&#x07;\": WorkspaceUnavailable" },
     };
     for (cases) |case| {
-        const failure = (try permissionTargetResolutionFailureMessage(arena, case.call, case.err)) orelse
-            return error.TestExpectedToolFailure;
+        const failure = ((try permissionTargetResolutionFailureMessageTexts(arena, case.call, case.err)) orelse
+            return error.TestExpectedToolFailure).model;
         try std.testing.expect(std.mem.findScalar(u8, failure, 0x1b) == null);
         try std.testing.expect(std.mem.findScalar(u8, failure, 0x07) == null);
         try std.testing.expectEqualStrings(case.expected, failure);
@@ -3995,10 +3985,10 @@ test "permission target resolution failures encode ampersand in model paths" {
         .name = "read_file",
         .arguments_json = "{\"path\":\"/nonexistent_dir/R&D/x\"}",
     };
-    const not_found = (try permissionTargetResolutionFailureMessage(arena, file_call, error.FileNotFound)).?;
+    const not_found = (try permissionTargetResolutionFailureMessageTexts(arena, file_call, error.FileNotFound)).?.model;
     try std.testing.expectEqualStrings("Path not found: /nonexistent_dir/R&amp;D/x", not_found);
 
-    const sym_loop = (try permissionTargetResolutionFailureMessage(arena, file_call, error.SymLinkLoop)).?;
+    const sym_loop = (try permissionTargetResolutionFailureMessageTexts(arena, file_call, error.SymLinkLoop)).?.model;
     try std.testing.expectEqualStrings("Cannot resolve path \"/nonexistent_dir/R&amp;D/x\": SymLinkLoop", sym_loop);
 }
 
@@ -4013,13 +4003,13 @@ test "permission target resolution failure unwraps nested request paths and enco
         .arguments_json = "{\"request\":{\"action\":\"run\",\"command\":\"ls\",\"cwd\":\"/nonexistent_eb47_dir/x\\u001b]0;rd\\u0007\\n\"}}",
     };
 
-    const not_found = (try permissionTargetResolutionFailureMessage(arena, nested_cmd_call, error.FileNotFound)).?;
+    const not_found = (try permissionTargetResolutionFailureMessageTexts(arena, nested_cmd_call, error.FileNotFound)).?.model;
     try std.testing.expect(std.mem.findScalar(u8, not_found, 0x1b) == null);
     try std.testing.expect(std.mem.findScalar(u8, not_found, 0x07) == null);
     try std.testing.expect(std.mem.findScalar(u8, not_found, '\n') == null);
     try std.testing.expectEqualStrings("Path not found: /nonexistent_eb47_dir/x&#x1b;]0;rd&#x07;&#x0a;", not_found);
 
-    const sym_loop = (try permissionTargetResolutionFailureMessage(arena, nested_cmd_call, error.SymLinkLoop)).?;
+    const sym_loop = (try permissionTargetResolutionFailureMessageTexts(arena, nested_cmd_call, error.SymLinkLoop)).?.model;
     try std.testing.expectEqualStrings(
         "Cannot resolve path \"/nonexistent_eb47_dir/x&#x1b;]0;rd&#x07;&#x0a;\": SymLinkLoop",
         sym_loop,
@@ -4037,7 +4027,7 @@ test "permission target resolution and outcome report unsupported tty shell to t
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"echo hi\",\"tty\":true,\"shell\":{\"kind\":\"executable\",\"path\":\"/nonexistent_eb47_shell\"}}",
     };
-    const with_path = (try permissionTargetResolutionFailureMessage(arena, unsupported_call, error.UnsupportedShell)).?;
+    const with_path = (try permissionTargetResolutionFailureMessageTexts(arena, unsupported_call, error.UnsupportedShell)).?.model;
     try std.testing.expectEqualStrings(
         "Unsupported shell \"/nonexistent_eb47_shell\"; supported shells: bash, zsh",
         with_path,
@@ -4048,7 +4038,7 @@ test "permission target resolution and outcome report unsupported tty shell to t
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"echo hi\",\"tty\":true}",
     };
-    const bare_msg = (try permissionTargetResolutionFailureMessage(arena, bare_shell_call, error.UnsupportedShell)).?;
+    const bare_msg = (try permissionTargetResolutionFailureMessageTexts(arena, bare_shell_call, error.UnsupportedShell)).?.model;
     try std.testing.expectEqualStrings(
         "Unsupported shell; supported shells: bash, zsh",
         bare_msg,
@@ -4071,7 +4061,7 @@ test "permission target resolution and outcome report unsupported tty shell to t
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"echo hi\",\"tty\":true,\"shell\":{\"kind\":\"executable\",\"path\":\"/bin/sh\\u001b]0;owned\\u0007\"}}",
     };
-    const esc_msg = (try permissionTargetResolutionFailureMessage(arena, esc_call, error.UnsupportedShell)).?;
+    const esc_msg = (try permissionTargetResolutionFailureMessageTexts(arena, esc_call, error.UnsupportedShell)).?.model;
     try std.testing.expect(std.mem.findScalar(u8, esc_msg, 0x1b) == null);
     try std.testing.expectEqualStrings(
         "Unsupported shell \"/bin/sh&#x1b;]0;owned&#x07;\"; supported shells: bash, zsh",
@@ -4083,7 +4073,7 @@ test "permission target resolution and outcome report unsupported tty shell to t
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"echo hi\",\"tty\":true,\"shell\":{\"kind\":\"executable\",\"path\":\"bin/zsh\"}}",
     };
-    const relative_msg = (try permissionTargetResolutionFailureMessage(arena, relative_call, error.RelativeShellPath)).?;
+    const relative_msg = (try permissionTargetResolutionFailureMessageTexts(arena, relative_call, error.RelativeShellPath)).?.model;
     try std.testing.expectEqualStrings(
         "Shell path must be absolute \"bin/zsh\"; supported shells: bash, zsh",
         relative_msg,
@@ -4099,7 +4089,7 @@ test "permission target resolution and outcome report unsupported tty shell to t
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"echo hi\",\"tty\":true,\"shell\":{\"kind\":\"executable\",\"path\":\"\"}}",
     };
-    const empty_shell_msg = (try permissionTargetResolutionFailureMessage(arena, empty_shell_call, error.RelativeShellPath)).?;
+    const empty_shell_msg = (try permissionTargetResolutionFailureMessageTexts(arena, empty_shell_call, error.RelativeShellPath)).?.model;
     try std.testing.expectEqualStrings(
         "Shell path must be absolute; supported shells: bash, zsh",
         empty_shell_msg,
@@ -4115,7 +4105,7 @@ test "permission target resolution and outcome report unsupported tty shell to t
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"echo hi\",\"tty\":true,\"shell\":{\"kind\":\"user_login\"}}",
     };
-    const missing_login_msg = (try permissionTargetResolutionFailureMessage(arena, missing_login_call, error.MissingLoginShell)).?;
+    const missing_login_msg = (try permissionTargetResolutionFailureMessageTexts(arena, missing_login_call, error.MissingLoginShell)).?.model;
     try std.testing.expectEqualStrings(
         "Missing login shell; supported shells: bash, zsh",
         missing_login_msg,

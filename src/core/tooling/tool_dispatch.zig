@@ -656,15 +656,9 @@ pub fn failureWithScalar(
     return .{ .failure = pair.model };
 }
 
-/// Formats the model-facing output for an unsupported tool call. Only a call
-/// to `bash` when no `bash` tool is registered and a visible shell tool exists
-/// adds a hint naming that shell tool.
-pub fn unsupportedToolOutput(alloc: Allocator, registry: Registry, name: []const u8) Allocator.Error![]u8 {
-    const texts = try unsupportedToolOutputTexts(alloc, registry, name);
-    if (texts.display) |d| alloc.free(d);
-    return texts.model;
-}
-
+/// Formats the model-facing and plain display text for an unsupported tool
+/// call. Only a call to `bash` when no `bash` tool is registered and a visible
+/// shell tool exists adds a hint naming that shell tool.
 pub fn unsupportedToolOutputTexts(
     alloc: Allocator,
     registry: Registry,
@@ -1790,8 +1784,10 @@ test "terminal tool capability facts follow the host support matrix" {
     }
 }
 
-test "unsupportedToolOutput hints only bash using the visible shell tool name" {
-    const alloc = std.testing.allocator;
+test "unsupportedToolOutputTexts hints only bash using the visible shell tool name" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
     var shell_tool = mock_tool;
     shell_tool.name = "shell";
     shell_tool.executor_kind = .terminal;
@@ -1808,24 +1804,19 @@ test "unsupportedToolOutput hints only bash using the visible shell tool name" {
     const with_bash = Registry{ .tools = &.{ shell_tool, bash_tool } };
     const without_shell = Registry{ .tools = &.{ mock_tool, hidden_shell } };
 
-    const hinted = try unsupportedToolOutput(alloc, with_shell, "bash");
-    defer alloc.free(hinted);
+    const hinted = (try unsupportedToolOutputTexts(arena, with_shell, "bash")).model;
     try std.testing.expectEqualStrings("Unsupported tool: bash. Use shell instead.", hinted);
 
-    const renamed = try unsupportedToolOutput(alloc, with_renamed_shell, "bash");
-    defer alloc.free(renamed);
+    const renamed = (try unsupportedToolOutputTexts(arena, with_renamed_shell, "bash")).model;
     try std.testing.expectEqualStrings("Unsupported tool: bash. Use terminal instead.", renamed);
 
-    const placeholder = try unsupportedToolOutput(alloc, with_shell, "bash_placeholder");
-    defer alloc.free(placeholder);
+    const placeholder = (try unsupportedToolOutputTexts(arena, with_shell, "bash_placeholder")).model;
     try std.testing.expectEqualStrings("Unsupported tool: bash_placeholder", placeholder);
 
-    const has_bash = try unsupportedToolOutput(alloc, with_bash, "bash");
-    defer alloc.free(has_bash);
+    const has_bash = (try unsupportedToolOutputTexts(arena, with_bash, "bash")).model;
     try std.testing.expectEqualStrings("Unsupported tool: bash", has_bash);
 
-    const no_shell = try unsupportedToolOutput(alloc, without_shell, "bash");
-    defer alloc.free(no_shell);
+    const no_shell = (try unsupportedToolOutputTexts(arena, without_shell, "bash")).model;
     try std.testing.expectEqualStrings("Unsupported tool: bash", no_shell);
 }
 
