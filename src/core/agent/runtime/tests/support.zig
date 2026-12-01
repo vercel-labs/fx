@@ -276,8 +276,13 @@ pub const FakeGateway = struct {
     /// returns `error.Cancelled` once the cancel is set.
     build_sees_cancel: bool = true,
     /// The person cancels once, while the first request after this many
-    /// requests is built; the Gateway's build then sees the cancel.
+    /// requests is built; the Gateway's build then sees the cancel, unless
+    /// `build_sees_cancel` is false.
     cancel_build_after_requests: ?usize = null,
+    /// The person cancels once, during the first build whose body holds this
+    /// text, such as the rebuild that leaves an image out; that build sees
+    /// the cancel.
+    cancel_at_build_with: ?[]const u8 = null,
 
     pub fn init(alloc: Allocator, completions: []const FakeCompletion) FakeGateway {
         return .{ .alloc = alloc, .completions = completions };
@@ -303,7 +308,7 @@ pub const FakeGateway = struct {
         result.context = self;
         result.stream_fn = fakeGatewayStream;
         if (!self.build_sees_cancel) result.build_request_fn = buildIgnoringCancel;
-        if (self.cancel_build_after_requests != null) result.build_request_fn = buildCancelling;
+        if (self.cancel_build_after_requests != null or self.cancel_at_build_with != null) result.build_request_fn = buildCancelling;
         return result;
     }
 
@@ -313,7 +318,17 @@ pub const FakeGateway = struct {
             self.cancel_build_after_requests = null;
             request.budget.?.cancel_flag.?.store(true, .seq_cst);
         };
-        return builtin_gateway.buildAgentRequest(alloc, request);
+        const body = if (self.build_sees_cancel)
+            try builtin_gateway.buildAgentRequest(alloc, request)
+        else
+            try buildIgnoringCancel(raw, alloc, request);
+        if (self.cancel_at_build_with) |text| if (std.mem.find(u8, body, text) != null) {
+            self.cancel_at_build_with = null;
+            request.budget.?.cancel_flag.?.store(true, .seq_cst);
+            alloc.free(body);
+            return error.Cancelled;
+        };
+        return body;
     }
 
     fn buildIgnoringCancel(_: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.RequestData) anyerror![]u8 {

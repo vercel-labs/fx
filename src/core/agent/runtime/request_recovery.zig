@@ -380,6 +380,22 @@ pub const RequestRecovery = struct {
         debug_trace.eventf("recovery", "reopened", self.trace_ctx, "reason=restart_cancelled", .{});
     }
 
+    /// The restart this request's turn stopped for was cancelled, and the
+    /// turn ends with it: the request opens again as it was before
+    /// `closeForYield`, without saving its send's record again, so `cancel`
+    /// then ends it as any other request and clears what it shows. Called on
+    /// the request's own thread.
+    pub fn reopenToCancel(self: *RequestRecovery) void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const before = self.before_yield orelse return;
+        self.before_yield = null;
+        self.state = before.state;
+        self.record = before.record;
+        self.closed = false;
+    }
+
     /// Whether this request's record is in the session log, so a turn
     /// stopped before its send can be resumed from it after a restart.
     /// False on hosts that keep no record. Called on the request's own
