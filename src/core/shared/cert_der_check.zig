@@ -384,9 +384,7 @@ test "certificateFits accepts only DER that std parses without a panic, for fuzz
     });
 }
 
-// Only `src/fuzz_targets.zig` runs this file's tests, so the name starts with the fuzz test's name, which is the
-// filter `zig build fuzz` selects them by.
-test "certificateFits accepts only DER that std parses without a panic, for fuzzed bytes: every saved input starts with the length of the bytes it holds" {
+test "every saved input of the cert_der_check fuzz target starts with the length of the bytes it holds" {
     try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").cert_der_check);
 }
 
