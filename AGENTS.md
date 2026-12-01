@@ -6,7 +6,7 @@ Instructions for AI coding agents working with this codebase.
 
 Read `RULES.md` before any change, and cite its IDs. It wins over this file. Do not edit it unless @fazxes asks.
 
-Design from first principles (R6.6): start from what must be true for the person, not from the code that is there today.
+Build and think from first principles. See R6.6.
 
 ## Declaring Work Ready
 
