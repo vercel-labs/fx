@@ -1263,6 +1263,8 @@ test "with NO_COLOR the card draws no fill even with the message background on" 
     defer grid.deinit();
     try expectUnfilledRow(&grid, 1);
     try expectUnfilledRow(&grid, 2);
+    try std.testing.expectEqual(@as(u21, '┃'), grid.cellAt(1, 1).?.codepoint);
+    try std.testing.expect(grid.cellAt(1, 3).?.style.flags.bold);
 }
 
 test "user card fill runs from the column after the rail to the right edge" {

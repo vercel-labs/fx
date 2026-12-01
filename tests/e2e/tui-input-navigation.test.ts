@@ -1885,18 +1885,8 @@ async function startRailSession(
   return active;
 }
 
-async function waitForSettingsValue(key: string, value: boolean): Promise<void> {
-  const path = join(testHome!, ".fx", "settings.json");
-  const deadline = Date.now() + READY_TIMEOUT;
-  while (Date.now() < deadline) {
-    try {
-      if (JSON.parse(readFileSync(path, "utf8"))[key] === value) return;
-    } catch {
-      // The file appears with the first saved change.
-    }
-    await Bun.sleep(25);
-  }
-  throw new Error(`Timed out waiting for ${key}=${value} in settings.json`);
+function settingsValue(key: string): unknown {
+  return JSON.parse(readFileSync(join(testHome!, ".fx", "settings.json"), "utf8"))[key];
 }
 
 async function changeMessageBackground(active: TmuxSession, key: "Left" | "Right"): Promise<void> {
@@ -1907,8 +1897,12 @@ async function changeMessageBackground(active: TmuxSession, key: "Left" | "Right
     (pane) => pane.includes("Message background") && !pane.includes("Status line context"),
     READY_TIMEOUT,
   );
+  const saved = "message background: saved";
+  const notices = (await active.capturePane()).split(saved).length;
   await active.sendKeys(key);
-  await waitForSettingsValue("message_background", key === "Right");
+  // fx writes the file before it shows that it saved it.
+  await active.waitForPane((pane) => pane.split(saved).length > notices, READY_TIMEOUT);
+  expect(settingsValue("message_background")).toBe(key === "Right");
   await active.sendKeys("Escape");
   await active.waitForPane(
     (pane) => hasEmptyComposer(pane) && !pane.includes("←→ change"),
