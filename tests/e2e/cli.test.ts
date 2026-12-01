@@ -1157,7 +1157,7 @@ describe("cli: closed terminal", () => {
     async () => {
       const home = createIsolatedTestHome();
       try {
-        for (const argv of [["login", "--api-key"]]) {
+        for (const argv of [["login", "--api-key"], ["login", "google", "--api-key"]]) {
           const result = await runInPty({
             mode: "separate_err",
             argv,
@@ -1165,12 +1165,58 @@ describe("cli: closed terminal", () => {
             needle: "input hidden",
             // macOS gives the pty a controlling terminal, as a real window does, so the Keychain prompt stays on it; FXC-451 tracks the hang-up without SIGHUP.
             controllingTerminal: process.platform === "darwin",
-            env: { HOME: home, TERM: "xterm-256color", FX_SOUND: "0", FX_AUTO_UPGRADE: "0" },
+            env: {
+              HOME: home,
+              TERM: "xterm-256color",
+              FX_SOUND: "0",
+              FX_AUTO_UPGRADE: "0",
+              ...(argv.includes("google") ? { FX_DISABLE_KEYCHAIN: "1" } : {}),
+            },
           });
           const afterPrompt = result.stderr.split("input hidden): ").slice(1).join("");
           expect({ status: result.status, afterPrompt }, argv.join(" ")).toEqual({ status: 129, afterPrompt: "" });
         }
       } finally {
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx login google with stdin closed exits 129 with empty stderr without hanging",
+    async () => {
+      const home = createIsolatedTestHome();
+      const google = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch() {
+          return new Response("not found", { status: 404 });
+        },
+      });
+      try {
+        const result = await runInPty({
+          mode: "wait_needle",
+          argv: ["login", "google"],
+          cwd: home,
+          needle: "Paste the full callback URL",
+          env: {
+            HOME: home,
+            TERM: "xterm-256color",
+            FX_SOUND: "0",
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_NO_OPEN_BROWSER: "1",
+            FX_TEST_GOOGLE_AUTH_URL: `http://127.0.0.1:${google.port}/o/oauth2/v2/auth`,
+            FX_TEST_GOOGLE_TOKEN_URL: `http://127.0.0.1:${google.port}/token`,
+            FX_TEST_GOOGLE_REVOKE_URL: `http://127.0.0.1:${google.port}/revoke`,
+            FX_TEST_GOOGLE_CLIENT_ID: "test-client-id",
+            FX_TEST_GOOGLE_CLIENT_SECRET: "test-client-secret",
+          },
+        });
+        expect(result).toEqual({ status: 129, stderr: "" });
+      } finally {
+        google.stop(true);
         cleanupIsolatedTestHome(home);
       }
     },
@@ -9287,6 +9333,42 @@ describe("fx login Token Pass status", () => {
       expect(teams.code).toBe(0);
       expect(teams.stdout).toContain("Vercel Token Pass is active ($79.93 remaining).\n");
       expect(teams.stdout).not.toContain("Get $150 of tokens");
+    } finally {
+      gateway.stop();
+      issuer.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
+  test("fx teams says when it switches new chats back to AI Gateway and stays quiet when it does not", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-teams-switch-")));
+    const issuer = startCliLoginIssuer({ id: "team_sw", slug: "sw-team", name: "Switch Team" });
+    const gateway = startFakeGateway([]);
+    const env = {
+      ...NO_GATEWAY_AUTH,
+      HOME: home,
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_NO_OPEN_BROWSER: "1",
+      FX_OAUTH_CLIENT_ID: "test-client",
+      FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+    };
+    try {
+      const login = await runFx(["login"], { env });
+      expect(login.code).toBe(0);
+      const settingsPath = join(home, ".fx", "settings.json");
+      const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
+      settings.provider = "google";
+      writeFileSync(settingsPath, JSON.stringify(settings) + "\n", { mode: 0o600 });
+
+      const switched = await runFx(["teams"], { env });
+      expect(switched.code).toBe(0);
+      expect(switched.stdout).toContain("New chats now use Vercel AI Gateway with ");
+      expect(switched.stdout).toContain("To go back, run fx provider google.\n");
+
+      const again = await runFx(["teams"], { env });
+      expect(again.code).toBe(0);
+      expect(again.stdout).not.toContain("New chats now use");
     } finally {
       gateway.stop();
       issuer.stop();

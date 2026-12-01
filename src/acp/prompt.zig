@@ -3,6 +3,7 @@ const observation = @import("../core/agent/runtime/observation.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const skill_contract = @import("../core/skills/skill_contract.zig");
 const std_builtin = @import("builtin");
+const continuation = @import("../core/continuation/continuation.zig");
 const command_admission = @import("../core/permissions/command_admission.zig");
 const auth_runtime = @import("../core/auth/auth_runtime.zig");
 const credentials = @import("../core/auth/credentials.zig");
@@ -205,6 +206,13 @@ fn promptExecutionFailure(err: anyerror) anyerror!TerminalOutcome {
 /// it would lose it (`tests/tla/recovery/Resume.tla` Relaunch).
 fn yieldedTurnStop(err: anyerror) ?TerminalOutcome {
     return if (err == error.TurnYielded) .{ .stop_reason = .yielded } else null;
+}
+
+fn noInterruptedTurn() TerminalOutcome {
+    return .{ .rpc_error = .{
+        .code = ErrorCode.invalid_params,
+        .message = "No interrupted turn to resume",
+    } };
 }
 
 /// Sent to the client when the content filter blocked a reply and every
@@ -481,6 +489,10 @@ const AcpContext = struct {
     /// The request ended on fx's content-filter status: the filter blocked
     /// the reply and every resend of it.
     content_filter_blocked: bool = false,
+    /// A turn of this request, not a compacted summary, reached the session's
+    /// history, so a native resume's taken copy of the stopped turn is no
+    /// longer the only one in memory.
+    history_committed: bool = false,
     auto_classifier: permission_auto_classifier.Classifier =
         permission_auto_classifier.Classifier.disabled(),
     /// Mode and permission policy captured at prompt dispatch so mid-turn
@@ -1849,6 +1861,20 @@ pub fn handlePromptWithInputId(
 
     var recovery_checkpoint: ?session_codec.RecoveryCheckpoint = null;
     defer if (recovery_checkpoint) |*checkpoint| checkpoint.deinit(alloc);
+    var continued_turn: ?continuation.Stop = null;
+    var recovery_resume: ?types.RecoveryResume = null;
+    // A native resume takes its turn out of the history until the continued
+    // turn reaches it. An error, or a turn whose save fails, puts the turn
+    // back and drops the continuation's base, so the next prompt still reads
+    // the stopped turn.
+    var native_taken: ?session_runtime.SessionRuntime.TakenTurn = null;
+    defer if (comptime server.has_v2_session_store) {
+        if (native_taken) |taken| {
+            session.session_rt.returnNewestTurn(taken);
+            session.v2.?.setContinuesYielded(null);
+            debug_trace.logf("session", "event=acp_resume_turn_returned reason=continued_turn_not_in_history", .{});
+        }
+    };
     if (session.journal) |*journal| {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
@@ -1857,12 +1883,7 @@ pub fn handlePromptWithInputId(
     if (prompt_input.continue_recovery and session.journal != null) {
         // A journaled libfx session resumes the turn its journal left open.
         const journal = &session.journal.?;
-        const pending = journal.pending_resume orelse return .{
-            .rpc_error = .{
-                .code = ErrorCode.invalid_params,
-                .message = "No interrupted turn to resume",
-            },
-        };
+        const pending = journal.pending_resume orelse return noInterruptedTurn();
         // Inputs the crashed turn accepted and never placed go to the model
         // with the resume, and its first progress places them.
         const inputs = journal.takePendingInputs();
@@ -1890,6 +1911,31 @@ pub fn handlePromptWithInputId(
                 .call_ids = prompt_input.rerun_call_ids,
             }, ctx.observer);
         };
+    } else if (server.has_v2_session_store and prompt_input.continue_recovery and session.v2 != null) {
+        // A native session continues the turn its log left open, as the same turn.
+        const v2 = session.v2.?;
+        const found = (try v2.interruptedRequest()) orelse return noInterruptedTurn();
+        if (prompt_input.rerun_call_ids.len > 0) {
+            // A native log has no journal to answer a rerun from, so the ids are dropped.
+            debug_trace.logf("session", "event=acp_resume_rerun_ignored count={d} reason=native_log_has_no_journal", .{prompt_input.rerun_call_ids.len});
+        }
+        native_taken = session.session_rt.takeNewestTurn() orelse return noInterruptedTurn();
+        const entry = switch (native_taken.?.turn) {
+            .interrupted => |value| value,
+            else => return noInterruptedTurn(),
+        };
+        recovery_checkpoint = try session_codec.stoppedTurnCheckpoint(
+            alloc,
+            entry,
+            session.provider,
+            session.model,
+            if (found.yielded) .yielded else .interrupted,
+        );
+        // The log holds the turn's own pieces; the continuation writes only the notice.
+        v2.setContinuesYielded(&entry.execution);
+        continued_turn = if (found.yielded) .yielded else .interrupted;
+        // No age is passed, so a turn of any age continues at once.
+        recovery_resume = .{ .record = found.record, .stale = false };
     } else if (prompt_input.continue_recovery) {
         return .{
             .rpc_error = .{
@@ -2002,6 +2048,8 @@ pub fn handlePromptWithInputId(
             .omission_summary = prompt_input.omission_summary,
         },
         .recovery_checkpoint = recovery_checkpoint,
+        .continuation = continued_turn,
+        .recovery_resume = recovery_resume,
         // An ACP client keeps what the turn sent before it stopped; an engine
         // in a new process says it holds none of it.
         .recovery_source_already_presented = recovery_checkpoint != null and !prompt_input.fresh_output,
@@ -2050,6 +2098,18 @@ pub fn handlePromptWithInputId(
     // the prompt's now, however it ended. The agent's own count stays as it
     // is: a checkpoint saves it.
     usage_total.add(session.session_rt.agent.turn_usage);
+    // The continued turn now holds the stopped turn's work in the history. A
+    // yielded turn stays open in the log, where its resume reads it. Any other
+    // end leaves the taken copy for the deferred return to put back.
+    if (comptime server.has_v2_session_store) {
+        if (native_taken) |taken| {
+            const yielded = if (first_turn) |_| false else |err| err == error.TurnYielded;
+            if (ctx.history_committed or yielded) {
+                types.freeHistoryTurn(state.alloc, taken.turn);
+                native_taken = null;
+            }
+        }
+    }
     first_turn catch |err| {
         if (yieldedTurnStop(err)) |stop| {
             prompt_input.retainImageSnapshots();
@@ -3868,6 +3928,7 @@ fn propagateHistoryTurn(raw_ctx: *anyopaque, turn: HistoryTurn) !void {
             ctx.current_prompt_input,
             ctx.state.alloc,
         );
+        if (std.meta.activeTag(turn) != .compacted_summary) ctx.history_committed = true;
     }
 }
 
@@ -4269,6 +4330,20 @@ fn sessionChildCapability(session: *server.ActiveSessionState) ?*session_child_s
     return v2.childCapability() catch null;
 }
 
+/// With `FX_TEST_ACP_COMMIT_FAIL=<n>`, the first n turn commits of a saved
+/// session in the process fail as a full disk fails them
+/// (`tests/e2e/acp.test.ts`, "ACP continueRecovery whose save fails keeps the
+/// stopped turn for the next prompt"). Only tests set it, so the libfx
+/// artifacts leave it out.
+var test_commit_failures = std.atomic.Value(u32).init(0);
+
+fn testCommitFails() bool {
+    if (comptime !server.has_v2_session_store or @import("build_options").libfx) return false;
+    const raw = io_mod.getenv("FX_TEST_ACP_COMMIT_FAIL") orelse return false;
+    const limit = std.fmt.parseInt(u32, raw, 10) catch return false;
+    return test_commit_failures.fetchAdd(1, .seq_cst) < limit;
+}
+
 /// `hand_back_alloc`, set when the running turn ends, owns its queued
 /// steering, which is handed back first.
 fn persistAcpHistoryTurn(
@@ -4304,6 +4379,7 @@ fn persistAcpHistoryTurn(
         return;
     }
     if (session.v2) |v2| {
+        if (testCommitFails()) return error.NoSpaceLeft;
         try v2.prepareTurn(&prepared);
         const capture_token = session.turn_capture.token();
         const committed = if (capture_token) |token|

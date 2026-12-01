@@ -12,11 +12,13 @@ set -euo pipefail
 
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
+# shellcheck source=scripts/zig-imports.sh
+source scripts/zig-imports.sh
 
 folder="src/core/continuation"
 
 reaching_in="$({
-  git grep --untracked -n -E '@import\("[^"]*continuation/[a-z_]+\.zig"\)' -- src ":(exclude)$folder" || true
+  zig_imports --untracked -- src ":(exclude)$folder" | grep -E '@import\("[^"]*continuation/[a-z_]+\.zig"\)' || true
 } | grep -v 'continuation/continuation\.zig")' || true)"
 if [[ -n "$reaching_in" ]]; then
   printf 'Only %s/continuation.zig may be imported from outside the continuation module:\n%s\n' "$folder" "$reaching_in" >&2
@@ -31,7 +33,7 @@ while IFS= read -r line; do
   if [[ ! "$target" =~ $allowed ]]; then
     reaching_out+="$line"$'\n'
   fi
-done < <(git grep --untracked -n -o -E '@import\("[^"]+"\)' -- "$folder" || true)
+done < <(zig_imports --untracked -- "$folder")
 if [[ -n "$reaching_out" ]]; then
   printf 'The continuation module may import only std and its own files:\n%s' "$reaching_out" >&2
   exit 1

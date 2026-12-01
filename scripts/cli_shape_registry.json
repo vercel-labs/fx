@@ -125,6 +125,10 @@
       "job": "diagnostics",
       "stability": "stable"
     },
+    "FX_TEST_ACP_COMMIT_FAIL": {
+      "job": "test",
+      "stability": "internal"
+    },
     "FX_TEST_ACP_PERMISSION_READY": {
       "job": "test",
       "stability": "internal"
@@ -310,6 +314,10 @@
       "stability": "internal"
     },
     "FX_TEST_SHELL_PARITY_ALL_SHELLS": {
+      "job": "test",
+      "stability": "internal"
+    },
+    "FX_TEST_MONITOR_GAP_MS": {
       "job": "test",
       "stability": "internal"
     },

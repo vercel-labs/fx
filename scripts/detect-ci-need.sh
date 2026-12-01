@@ -3,14 +3,15 @@
 #
 # Usage: detect-ci-need.sh <base-revision> <head-revision>
 #
-# libfx: the durable-session model check in the SDK (Bun + N-API/WASM) job
-# model-checks tests/tla/sdk/ and drives libfx along its state graphs, which
-# takes about 40 minutes. A pull request runs it only when it touches code
-# libfx owns: sdk/, the SDK models in tests/tla/sdk/, their drivers in
-# tests/tla/drivers/*.mjs and tests/tla/drivers/sdk/, the shared driver code
-# in tests/tla/drivers/lib/, the shared TLC code in tests/tla/lib/, the
-# Node-API and WebAssembly core entry points, src/acp/, src/core/hosts/, or
-# src/core/session_manager/.
+# libfx: the SDK durable model check, four parts that run
+# scripts/sdk-model-check.sh side by side, model-checks tests/tla/sdk/ and
+# drives libfx along its state graphs, which takes about 45 minutes in all. A
+# pull request runs it only when it touches code libfx owns: sdk/, the SDK
+# models in tests/tla/sdk/, their drivers in tests/tla/drivers/*.mjs and
+# tests/tla/drivers/sdk/, the shared driver code in tests/tla/drivers/lib/,
+# the shared TLC code in tests/tla/lib/, the Node-API and WebAssembly core
+# entry points, src/acp/, src/core/hosts/, src/core/session_manager/, or
+# scripts/sdk-model-check.sh.
 #
 # mcp: the TLA+ MCP jobs, the engine models and driver and the host models and
 # drivers (three parts of one job: the SignIn model, the other models, and the
@@ -179,8 +180,8 @@ while IFS= read -r -d '' path; do
       require_all "$path: build configuration changed" ;;
     sdk/*)
       require_libfx "$path: libfx SDK changed" ;;
-    tests/tla/sdk/*)
-      require_libfx "$path: libfx model changed" ;;
+    tests/tla/sdk/* | scripts/sdk-model-check.sh)
+      require_libfx "$path: libfx model or its check changed" ;;
     # Before the libfx drivers: in a case pattern * also matches /, so the
     # *.mjs pattern below would take these folders' .mjs files too.
     tests/tla/drivers/mcp/* | tests/tla/drivers/mcp_host/*)

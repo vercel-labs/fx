@@ -8,13 +8,15 @@ set -euo pipefail
 
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
+# shellcheck source=scripts/zig-imports.sh
+source scripts/zig-imports.sh
 
 folder="src/core/compactor"
 
 # src/unit_test_files.zig imports every file with tests for the unit test
 # shards; it is a generated, test-only list, not a dependency.
 reaching_in="$({
-  git grep -n -E '@import\("[^"]*compactor/[a-z_]+\.zig"\)' -- src ":(exclude)$folder" ":(exclude)src/unit_test_files.zig" || true
+  zig_imports -- src ":(exclude)$folder" ":(exclude)src/unit_test_files.zig" | grep -E '@import\("[^"]*compactor/[a-z_]+\.zig"\)' || true
 } | grep -v 'compactor/compactor\.zig")' || true)"
 if [[ -n "$reaching_in" ]]; then
   printf 'Only %s/compactor.zig may be imported from outside the compactor:\n%s\n' "$folder" "$reaching_in" >&2
@@ -29,7 +31,7 @@ while IFS= read -r line; do
   if [[ ! "$target" =~ $allowed ]]; then
     reaching_out+="$line"$'\n'
   fi
-done < <(git grep -n -o -E '@import\("\.\./[^"]+"\)' -- "$folder" || true)
+done < <(zig_imports -- "$folder" | grep -E '@import\("\.\./[^"]+"\)$' || true)
 if [[ -n "$reaching_out" ]]; then
   printf 'The compactor may import only shared basics; hand anything else in through its API:\n%s' "$reaching_out" >&2
   exit 1

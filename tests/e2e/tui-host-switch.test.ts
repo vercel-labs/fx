@@ -21,6 +21,7 @@ import {
 } from "./tmux-helpers";
 import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
+import { parseCompleteJsonlLines } from "./saved-sessions";
 
 // Switching between main and its subagents through the agent list, in one fx
 // process: ↓ on an empty composer or Ctrl+X opens it, moving through it shows
@@ -240,21 +241,14 @@ async function waitForPaneTitle(session: TmuxSession, done: (title: string) => b
   throw new Error(`pane title never matched; last saw ${JSON.stringify(title)}`);
 }
 
-// The complete lines of a session log's text. What follows the last newline is a line fx is still appending, so a
-// test that reads the log while fx runs leaves it out. (`logLines` in saved-sessions.ts reads a log the same way, but
-// it parses every line and refuses a superseded one, which these readers do not.)
-function completeLogLines(text: string): string[] {
-  return text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean);
-}
-
-// Every child line in the profile's saved session logs.
+// Every child line in the profile's saved session logs: the records whose kind starts with `child_`.
 function childLogLines(home: string): Array<{ kind?: string; work_id?: string; data?: { by?: string } }> {
   const sessions = join(home, ".fx", "sessions", "v2");
   if (!existsSync(sessions)) return [];
   return readdirSync(sessions).flatMap((id) => {
     const log = join(sessions, id, "log.jsonl");
     if (!existsSync(log)) return [];
-    return completeLogLines(readFileSync(log, "utf8")).filter((line) => line.includes('"child_')).map((line) => JSON.parse(line));
+    return parseCompleteJsonlLines<{ kind?: string; work_id?: string; data?: { by?: string } }>(readFileSync(log, "utf8")).filter((line) => line.kind?.startsWith("child_") === true);
   });
 }
 
@@ -372,7 +366,7 @@ function mainSessionLog(home: string): Array<{ kind?: string; type?: string; tur
   for (const id of readdirSync(sessions)) {
     const log = join(sessions, id, "log.jsonl");
     if (!existsSync(log)) continue;
-    const lines = completeLogLines(readFileSync(log, "utf8")).map((line) => JSON.parse(line));
+    const lines = parseCompleteJsonlLines<{ kind?: string; type?: string; turn?: number; data?: { text?: string } }>(readFileSync(log, "utf8"));
     if (lines.some((line) => line.kind === "child_spawned")) return lines;
   }
   return [];

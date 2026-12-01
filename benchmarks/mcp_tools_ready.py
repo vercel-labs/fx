@@ -44,9 +44,10 @@ def summarize(values):
 
 
 def owner_pids_for(fx_home):
-    # The owner runs as `fx --fx-internal-mcp-owner <fx_home>`. Match the flag and
-    # the whole path together, because the path can hold spaces.
-    marker = f"--fx-internal-mcp-owner {os.fspath(fx_home)}"
+    # The owner runs as `fx --fx-internal-mcp-owner <fx_home>` and takes no later
+    # argument, so its command line ends with the flag and the whole path. The path
+    # can hold spaces.
+    marker = f"--fx-internal-mcp-owner {os.fsdecode(fx_home)}"
     ps = subprocess.run(["ps", "-ww", "-eo", "pid=,args="], capture_output=True, text=True)
     if ps.returncode != 0:
         return []
@@ -63,7 +64,7 @@ def owner_pids_for(fx_home):
         if pid == self_pid:
             continue
         args = parts[1]
-        if args.endswith(" " + marker) or f" {marker} " in args:
+        if args.endswith(" " + marker):
             pids.append(pid)
     return pids
 

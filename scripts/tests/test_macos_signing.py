@@ -14,6 +14,7 @@ import unittest
 from scripts.tests.workflow_text import (
     WORKFLOW_SUFFIXES,
     has_line,
+    top_level_block,
     workflow_job,
     workflow_job_span,
     workflow_step,
@@ -735,6 +736,9 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         ):
             with self.subTest(job=name):
                 self.assertEqual(expected, workflow_job(workflow, name))
+        with self.subTest(job="no jobs: block"):
+            with self.assertRaises(AssertionError):
+                workflow_job("on:\n  one:\n    types: [published]\n", "one")
         with self.subTest(job="missing"):
             with self.assertRaises(AssertionError):
                 workflow_job(workflow, "four")
@@ -1017,7 +1021,7 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
                 self.assertIn("evidence-retention-days: 90", caller)
                 assert_pgso_caller_passes_only_google_client_secret(self, caller)
                 workflow = workflow_path.read_text(encoding="utf-8")
-                triggers = workflow.split("\njobs:\n", 1)[0]
+                triggers = top_level_block(workflow, "on")
                 self.assertIn("  workflow_call:\n", triggers)
                 self.assertIn("value: ${{ jobs.aggregate.outputs.artifact-id }}", triggers)
                 self.assertIn("artifact-id: ${{ steps.upload.outputs.artifact-id }}", workflow)
