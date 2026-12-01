@@ -78,6 +78,7 @@ test {
     _ = @import("core/shared/display_width.zig");
     _ = @import("core/shared/fuzzy_match.zig");
     _ = @import("core/shared/gateway_error_format.zig");
+    _ = @import("core/shared/net_proxy.zig");
     _ = @import("core/shared/text_utils.zig");
     _ = @import("core/shared/types.zig");
     _ = @import("core/workspace/network_metrics.zig");

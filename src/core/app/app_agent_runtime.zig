@@ -370,7 +370,9 @@ pub fn Runtime(comptime App: type) type {
                 if (run.startedByParent()) ctx.permission_prompter = turn.permissionPrompter();
             }
             ctx.interactive = false;
-            ctx.ask_user_questions = true;
+            // Its questions go to its parent, never to the user
+            // (`tests/tla/subagent/QuestionRoute.tla` NoChildAsksUser).
+            ctx.questions_go_to_parent = true;
             ctx.provider = run.admission.provider;
             ctx.model = run.admission.model;
             if (comptime @hasDecl(App, "providerSet")) {
@@ -1562,8 +1564,9 @@ pub fn Runtime(comptime App: type) type {
                 deps.pushHookNotice(.warning, notice) catch |err| {
                     debug_trace.logf("hooks", "compaction block notice dropped: {s}", .{@errorName(err)});
                 };
-                // Settled as a compaction with nothing to do, the same as when the compactor finds nothing.
-                agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op });
+                // The hook's notice above already says why, so the activity shows no row of its own
+                // instead of "No context to compact.", which is false when the history has turns to compact.
+                agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op, .stopped_by_hook = true });
                 return;
             }
             // Raw turns fx's own summary kept with reasoning this route binds

@@ -284,7 +284,6 @@ pub const MarkdownProcessor = struct {
         };
         errdefer copy.deinit(alloc);
         try copy.line_buf.appendSlice(alloc, self.line_buf.items);
-        try copy.safe_line.appendSlice(alloc, self.safe_line.items);
         try copy.pending_top_level_line.appendSlice(alloc, self.pending_top_level_line.items);
         try copy.pipe_buf.appendSlice(alloc, self.pipe_buf.items);
         try copy.code_buf.appendSlice(alloc, self.code_buf.items);
@@ -968,7 +967,8 @@ fn completeOpenTableHeader(alloc: Allocator, preview: *MarkdownProcessor, result
     preview.safe_line.clearRetainingCapacity();
     try text_utils.appendTerminalSafeText(alloc, &preview.safe_line, preview.line_buf.items);
     const open = preview.safe_line.items;
-    if (!startsWithPipe(open) or bp.isSeparatorLine(open)) return;
+    std.debug.assert(startsWithPipe(open));
+    if (bp.isSeparatorLine(open)) return;
     const columns = tableColumnCount(open);
     if (!try wouldFormTable(alloc, preview, columns)) return;
     try preview.pipe_buf.appendSlice(alloc, open);
@@ -5191,10 +5191,33 @@ test "footnote definitions stay held and preview with their body" {
     try expectNoRawMarks(plain);
 }
 
+test "a held line and its terminal-safe copy agree on a leading pipe, whatever bytes lead" {
+    const alloc = std.testing.allocator;
+    var safe: std.ArrayList(u8) = .empty;
+    defer safe.deinit(alloc);
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(alloc);
+    const leads = [_][]const u8{ "", " ", "\t", " \t", "\r", "\x1b[31m", "\x1b]0;t\x07", "\xc2\x9b", "\xff", "\xef\xbb\xbf", "\xc2\xa0", "\xe2\x80\x8b" };
+    for (leads) |lead| {
+        for (0..256) |byte| {
+            raw.clearRetainingCapacity();
+            try raw.appendSlice(alloc, lead);
+            try raw.append(alloc, @intCast(byte));
+            try raw.appendSlice(alloc, "| a | b");
+            safe.clearRetainingCapacity();
+            try text_utils.appendTerminalSafeText(alloc, &safe, raw.items);
+            try std.testing.expectEqual(startsWithPipe(raw.items), startsWithPipe(safe.items));
+        }
+    }
+}
+
+// No lone "\r": a held header split before its "\n" still previews an
+// escaped carriage return that the commit drops (FXC-2391).
 const fuzz_preview_pieces = [_][]const u8{
-    "**",        "*",     "~~",   "`",      "[",   "](", ")",       "|",
-    "| --- |\n", "\n",    " ",    "- ",     "1. ", "> ", "# ",      "[^a]: ",
-    "[^a]",      "```\n", "word", "\u{e9}", "\\",  "_",  "| a |\n",
+    "**",                                 "*",     "~~",       "`",      "[",   "](", ")",       "|",
+    "| --- |\n",                          "\n",    " ",        "- ",     "1. ", "> ", "# ",      "[^a]: ",
+    "[^a]",                               "```\n", "word",     "\u{e9}", "\\",  "_",  "| a |\n", "\x1b[31m",
+    "\x1b]8;;https://example.test\x1b\\", "\x07",  "\xc2\x9b", "\xff",
 };
 
 fn fuzzProvisionalPreviews(_: void, smith: *std.testing.Smith) !void {

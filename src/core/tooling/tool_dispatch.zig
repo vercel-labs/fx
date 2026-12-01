@@ -323,6 +323,9 @@ pub const DispatchContext = struct {
     vision_provider: ?VisionProvider = null,
     host_tool_provider: ?HostToolProvider = null,
     ask_question_ctx: ?*anyopaque = null,
+    /// A subagent's context: `ask_user_question` sends its questions to its
+    /// parent through `subagent_provider`, never to the user.
+    questions_go_to_parent: bool = false,
     observer: ?*observation.Observer = null,
     ask_question_batch: ?AskQuestionBatchFn = null,
     tool_capabilities: ToolCapabilities = .{},

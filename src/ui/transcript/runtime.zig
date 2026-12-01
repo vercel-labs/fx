@@ -323,7 +323,7 @@ const FlowBoundaries = struct {
     start: ?FlowBoundary = null,
     end: ?FlowBoundary = null,
 
-    fn deinit(self: *FlowBoundaries, alloc: Allocator) void {
+    pub fn deinit(self: *FlowBoundaries, alloc: Allocator) void {
         if (self.replay) |*boundary| boundary.deinit(alloc);
         if (self.start) |*boundary| boundary.deinit(alloc);
         if (self.end) |*boundary| boundary.deinit(alloc);
@@ -369,12 +369,31 @@ const FlowBoundaries = struct {
     }
 };
 
+/// A stable anchor's flow and presentation states, set aside by a terminal
+/// reset. A reset redraws the screen but leaves the flow's bytes as they
+/// were, so the next stable commit keeps each state whose bytes still match
+/// instead of feeding the whole flow through the terminal engine again
+/// (`src/ui/resize_tests.zig` "a footer close reset keeps the presentation
+/// states whose bytes are unchanged"). Every commit frees what is left.
+const ResetKeptFlow = struct {
+    flow: []u8,
+    boundaries: FlowBoundaries,
+
+    fn deinit(self: *ResetKeptFlow, alloc: Allocator) void {
+        self.boundaries.deinit(alloc);
+        if (self.flow.len > 0) alloc.free(self.flow);
+        self.* = undefined;
+    }
+};
+
 /// The flow boundaries a new stable anchor over `flow` keeps, moved out of
-/// their owner: this frame's own, or the previous anchor's while `flow` still
-/// starts with the bytes they were computed from.
+/// their owner: this frame's own, the previous anchor's, or after a reset
+/// the ones it set aside, while `flow` still starts with the bytes they were
+/// computed from.
 fn takeCommittedFlowBoundaries(
     transition: *TranscriptTransition,
     previous: *TranscriptCommitState,
+    reset_kept: *?ResetKeptFlow,
     flow: []const u8,
 ) FlowBoundaries {
     var kept: FlowBoundaries = .{};
@@ -382,19 +401,25 @@ fn takeCommittedFlowBoundaries(
         kept = transition.flow_boundaries;
         transition.flow_boundaries = .{};
     }
-    // The slots this frame did not fill keep the previous anchor's states.
+    // The slots this frame did not fill keep the earlier states.
     switch (previous.*) {
-        .stable => |*anchor| {
-            const old = &anchor.flow_boundaries;
-            if (kept.replay == null) moveFlowBoundaryIfHeld(&old.replay, &kept.replay, flow, anchor.flow);
-            if (kept.start == null and kept.end == null) {
-                moveFlowBoundaryIfHeld(&old.start, &kept.start, flow, anchor.flow);
-                moveFlowBoundaryIfHeld(&old.end, &kept.end, flow, anchor.flow);
-            }
+        .stable => |*anchor| moveHeldFlowBoundaries(&anchor.flow_boundaries, anchor.flow, &kept, flow),
+        .invalid, .recovering => if (reset_kept.*) |*set_aside| {
+            moveHeldFlowBoundaries(&set_aside.boundaries, set_aside.flow, &kept, flow);
         },
-        .invalid, .recovering => {},
     }
     return kept;
+}
+
+/// Moves the states in `old` into the slots of `kept` this frame left
+/// empty, each while `flow` still starts with the bytes of `old_flow` it was
+/// computed from.
+fn moveHeldFlowBoundaries(old: *FlowBoundaries, old_flow: []const u8, kept: *FlowBoundaries, flow: []const u8) void {
+    if (kept.replay == null) moveFlowBoundaryIfHeld(&old.replay, &kept.replay, flow, old_flow);
+    if (kept.start == null and kept.end == null) {
+        moveFlowBoundaryIfHeld(&old.start, &kept.start, flow, old_flow);
+        moveFlowBoundaryIfHeld(&old.end, &kept.end, flow, old_flow);
+    }
 }
 
 /// Moves a kept state from `from` to `to` while `flow` still starts with the
@@ -405,6 +430,25 @@ fn moveFlowBoundaryIfHeld(from: *?FlowBoundary, to: *?FlowBoundary, flow: []cons
     if (end > flow.len or end > old_flow.len or !std.mem.eql(u8, flow[0..end], old_flow[0..end])) return;
     to.* = boundary;
     from.* = null;
+}
+
+/// Keeps each state in `boundaries` while `new_flow` still starts with the
+/// bytes of `old_flow` it was computed from, and frees the others. A rewrite
+/// that replaces only the tail, such as a replaced notice, keeps the states
+/// before it, so the next append resumes there instead of feeding the whole
+/// flow again (`retention rebase keeps the presentation states before a
+/// rewritten tail`).
+fn keepFlowBoundariesHeld(alloc: Allocator, boundaries: *FlowBoundaries, old_flow: []const u8, new_flow: []const u8) void {
+    inline for (.{ "replay", "start", "end" }) |name| {
+        if (@field(boundaries.*, name)) |*boundary| {
+            const end = boundary.offset;
+            const held = end <= new_flow.len and end <= old_flow.len and std.mem.eql(u8, new_flow[0..end], old_flow[0..end]);
+            if (!held) {
+                boundary.deinit(alloc);
+                @field(boundaries.*, name) = null;
+            }
+        }
+    }
 }
 
 fn committedProjectionVisualOffset(anchor: CommittedTranscriptAnchor) u32 {
@@ -583,6 +627,49 @@ test "retention rebase carries stable and recovering source boundaries" {
             },
         }
     }
+}
+
+test "retention rebase keeps the presentation states before a rewritten tail" {
+    // A rewrite that replaces only the last entry, as replacing a notice
+    // does, leaves the bytes before it unchanged, so the states computed
+    // there still hold and the next append resumes from one of them.
+    const alloc = testing_allocator.no_resize;
+    var before = try source_preparation.prepareIndexedFullTranscriptWindowSourceInterruptible(alloc, try alloc.dupe(u8, "a\nb\nc\nnotice one"), 80, null);
+    defer before.deinit(alloc);
+    var after = try source_preparation.prepareIndexedFullTranscriptWindowSourceInterruptible(alloc, try alloc.dupe(u8, "a\nb\nc\nnotice two, longer"), 80, null);
+    defer after.deinit(alloc);
+    var provenance: [4]transcript_blocks.LineProvenance = undefined;
+    for (&provenance, 0..) |*line, index| line.* = .{ .entry = .{ .entry_id = @intCast(index + 1), .entry_class = .unknown_raw } };
+    before.line_provenance = try alloc.dupe(transcript_blocks.LineProvenance, &provenance);
+    after.line_provenance = try alloc.dupe(transcript_blocks.LineProvenance, &provenance);
+    var mapping = try source_preparation.RetentionRebase.init(alloc, &before, &after);
+    defer mapping.deinit(alloc);
+    var runtime = TranscriptRuntime{ .detached_commit_alloc = alloc };
+    defer runtime.deinit(alloc);
+    runtime.layout.cols = 80;
+    runtime.transcript_commit_state = .{ .stable = .{
+        .flow = try alloc.dupe(u8, before.bytes),
+        .visual_offset = 0,
+        .history_visual_offset = 0,
+        .total_visual_rows = 4,
+        .selection = .{ .start_line = 0, .top_row = 1, .bottom_row = 4, .partial_skip_rows = 0, .line_count = 4 },
+        .cursor_row = 4,
+        .cursor_col = 11,
+        .occupied_last_row = 4,
+        .occupied_last_row_blank = false,
+        .layout_id = 1,
+        .flow_boundaries = .{
+            .start = .{ .offset = 6, .cols = 80, .resume_bytes = try alloc.dupe(u8, "\x1b[1m"), .cursor_col = 1, .pending_wrap = false },
+            .end = .{ .offset = before.bytes.len, .cols = 80, .resume_bytes = try alloc.dupe(u8, "\x1b[1m"), .cursor_col = 11, .pending_wrap = false },
+        },
+    } };
+    try runtime.rebaseRetainedTranscript(alloc, mapping, .{});
+    const anchor = runtime.transcript_commit_state.stable;
+    try std.testing.expectEqualStrings(after.bytes, anchor.flow);
+    try std.testing.expectEqual(@as(?usize, 6), if (anchor.flow_boundaries.start) |kept| kept.offset else null);
+    try std.testing.expectEqualStrings("\x1b[1m", anchor.flow_boundaries.start.?.resume_bytes);
+    // The state at the old end described bytes the rewrite replaced.
+    try std.testing.expect(anchor.flow_boundaries.end == null);
 }
 
 test "retention rebase recovery rejects the removed entry partial-row endpoint" {
@@ -5427,6 +5514,7 @@ const transcript_slot_fields = [_][:0]const u8{
     "cursor_row",
     "cursor_col",
     "transcript_commit_state",
+    "reset_kept_flow",
     "publication_projection_invalid",
     "transcript_band_dirty",
     "has_painted_transcript",
@@ -5626,6 +5714,8 @@ pub const TranscriptRuntime = struct {
     /// A reprint skipped while a surface opens is owed to the next plain composer frame.
     footer_close_reset_owed: bool = false,
     transcript_commit_state: TranscriptCommitState = .invalid,
+    /// What the last terminal reset set aside for the next commit.
+    reset_kept_flow: ?ResetKeptFlow = null,
     /// A partial scroll may have moved rows into terminal history already.
     /// No ordinary repaint may run until the remaining rows are committed.
     pending_session_scrollback_handoff: ?struct {
@@ -5870,6 +5960,7 @@ pub const TranscriptRuntime = struct {
         for (self.notebook.entries.items) |*entry| entry.deinit(alloc);
         self.notebook.entries.deinit(alloc);
         self.transcript_commit_state.deinit(alloc);
+        self.dropResetKeptFlow(alloc);
         self.footer_viewport.deinit(alloc);
         self.ui_observer.deinit(alloc);
         const shown_entries = self.assistant_tail.items.len;
@@ -9629,7 +9720,21 @@ pub const TranscriptRuntime = struct {
             std.debug.assert(self.transcript_commit_state == .invalid);
             return;
         };
+        self.dropResetKeptFlow(alloc);
+        switch (self.transcript_commit_state) {
+            .stable => |*anchor| if (!anchor.flow_boundaries.isEmpty()) {
+                self.reset_kept_flow = .{ .flow = anchor.flow, .boundaries = anchor.flow_boundaries };
+                anchor.flow = &.{};
+                anchor.flow_boundaries = .{};
+            },
+            .invalid, .recovering => {},
+        }
         self.transcript_commit_state.deinit(alloc);
+    }
+
+    fn dropResetKeptFlow(self: *TranscriptRuntime, alloc: Allocator) void {
+        if (self.reset_kept_flow) |*set_aside| set_aside.deinit(alloc);
+        self.reset_kept_flow = null;
     }
 
     pub fn committedRetentionIdentity(self: *const TranscriptRuntime) ?source_preparation.RetentionIdentity {
@@ -9708,9 +9813,9 @@ pub const TranscriptRuntime = struct {
                 const new_start = mapping.retained.byteAtVisualOffset(mapped_history);
                 anchor.flow_materialized = anchor.flow_materialized and std.mem.eql(u8, mapping.before.bytes[old_start..], mapping.retained.bytes[new_start..]);
                 if (!anchor.flow_materialized) anchor.normal_buffer_recovery_pending = true;
+                keepFlowBoundariesHeld(alloc, &anchor.flow_boundaries, anchor.flow, retained_flow);
                 alloc.free(anchor.flow);
                 anchor.flow = retained_flow;
-                anchor.flow_boundaries.deinit(alloc);
                 anchor.retention_identity.deinit(alloc);
                 anchor.retention_identity = identity;
                 anchor.visual_offset = mapping.visual(anchor.visual_offset);
@@ -12018,7 +12123,7 @@ pub const TranscriptRuntime = struct {
         };
         if (plan.reset_terminal) {
             const replay_padding_rows = target_layout.terminal_rows -| target.cursor_row;
-            document_append_bytes = try transcript_painter.prepareResetReplayDocument(
+            const replay = try transcript_painter.prepareResetReplayDocumentWithSkip(
                 self,
                 alloc,
                 target_flow,
@@ -12026,12 +12131,15 @@ pub const TranscriptRuntime = struct {
                 prepared.sourceVisualRows(),
                 prepared.transcript_ends_with_newline,
                 replay_padding_rows,
+                target_layout.terminal_rows,
             );
+            document_append_bytes = replay.bytes;
             document_append = .{
-                .bytes = document_append_bytes,
+                .bytes = replay.document(),
                 .start_row = 1,
                 .start_col = 1,
                 .reset_replay = true,
+                .skip = replay.skip,
             };
             debug_trace.logf(
                 "scroll",
@@ -12413,6 +12521,7 @@ pub const TranscriptRuntime = struct {
             var previous_state = self.transcript_commit_state;
             self.transcript_commit_state = .invalid;
             previous_state.deinit(alloc);
+            self.dropResetKeptFlow(alloc);
             self.markTranscriptDirty();
         } else if (commit.stable) {
             var previous_cache: std.ArrayList(u8) = .empty;
@@ -12470,7 +12579,7 @@ pub const TranscriptRuntime = struct {
                 .normal_buffer_recovery_pending = transition.normal_buffer_recovery_pending and
                     (transition.retention_identity.publication_entries.len == 0 or transition.history_catchup_pending or transition.history_visual_offset < transition.visual_offset),
                 .history_catchup_pending = transition.history_catchup_pending,
-                .flow_boundaries = takeCommittedFlowBoundaries(transition, &previous_state, stable_flow),
+                .flow_boundaries = takeCommittedFlowBoundaries(transition, &previous_state, &self.reset_kept_flow, stable_flow),
             } };
             transition.row_provenance = &.{};
             transition.retention_identity = .{};
@@ -12531,6 +12640,7 @@ pub const TranscriptRuntime = struct {
             if (target_has_content) self.unpainted_resume_hold = false;
 
             previous_state.deinit(alloc);
+            self.dropResetKeptFlow(alloc);
             previous_cache.deinit(alloc);
             debug_trace.logf(
                 "scroll",
@@ -12639,6 +12749,7 @@ pub const TranscriptRuntime = struct {
             transition.row_provenance = &.{};
             transition.retention_identity = .{};
             previous_state.deinit(alloc);
+            self.dropResetKeptFlow(alloc);
             if (commit.complete and
                 !transition.recovery_projection_deferred and
                 (commit.remaining_resize_reflow_rows > 0 or commit.remaining_semantic_rows > 0))
