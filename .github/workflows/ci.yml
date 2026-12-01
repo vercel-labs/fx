@@ -144,6 +144,9 @@ jobs:
       - name: Audit public surface
         run: ./scripts/check-public-surface.sh
 
+      - name: Test the public surface audit
+        run: python3 -m unittest scripts.tests.test_check_public_surface
+
       - name: Check compactor boundary
         run: ./scripts/check-compactor-boundary.sh
 
