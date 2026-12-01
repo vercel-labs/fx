@@ -1490,6 +1490,8 @@ test "a legacy URL-mode answer that runs out of memory reports it, sends no canc
         } else |_| {}
         if (client.cancel_frames != 0) cancelled_runs += 1;
         if (state.pending_outbound.count() != 0) wrong += 1;
+        // Every run ends its legacy URL entry: a failed one never keeps it, and a finished one answered with a cancel.
+        if (state.pending_legacy_urls.items.len != 0) wrong += 1;
         // The outbound table and the legacy URL entries grew with the failing
         // allocator, so they are freed with it, before the arena is restored.
         state.pending_outbound.deinit(fail_once.allocator());
@@ -1653,7 +1655,9 @@ test "a tool call announce that runs out of memory reports it and writes no fram
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // A subagent's call takes the titled path (567), and any other call the plain one (576).
+    // A subagent's call takes the titled path, and any other call the plain one. The titled
+    // text goes into the caller's arena, which serves it from a chunk it already holds, so
+    // this sweep never fails that write (FXC-2368).
     const calls = [_]ToolCall{
         .{ .id = "subagent:research:call_1", .name = "read_file", .arguments_json = "{\"path\":\"README.md\"}" },
         .{ .id = "provider_call_7", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"ls\"}" },
