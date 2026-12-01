@@ -709,7 +709,7 @@ pub fn Runtime(comptime App: type) type {
 
             const visible_model = pending_model orelse provider_runtime.modelOf(app, agent);
             const visible_capabilities = model_capabilities.resolveForApp(App, app, visible_model);
-            const active_capabilities_pending = pending_model == null and app.isModelCacheLoading();
+            const active_capabilities_pending = pending_model == null and visible_capabilities.catalog_loading and !visible_capabilities.catalog_listed;
             const model_supports_fast = visible_capabilities.supports_fast_mode;
             const model_supports_effort = visible_capabilities.reasoning_efforts.len > 0 or
                 (active_capabilities_pending and !agent.effort.isDefault());
@@ -4604,16 +4604,19 @@ const CoordinatorTestApp = struct {
     pub fn resolvedModelCapabilities(self: *CoordinatorTestApp, model: []const u8) model_capabilities.Capabilities {
         var fallback = model_capabilities.Capabilities{
             .context_window = 1_000_000,
+            .catalog_loading = self.model_cache_loading,
         };
         if (self.intrinsic_fast_model) |intrinsic_model| {
             fallback.intrinsic_fast = std.mem.eql(u8, intrinsic_model, model);
         }
         if (self.gateway_metadata_model) |metadata_model| {
             if (std.mem.eql(u8, metadata_model, model)) {
-                return model_capabilities.mergeCapabilities(
+                var merged = model_capabilities.mergeCapabilities(
                     fallback,
                     self.gateway_metadata,
                 );
+                merged.catalog_loading = self.model_cache_loading;
+                return merged;
             }
         }
         return fallback;
