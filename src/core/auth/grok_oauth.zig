@@ -364,6 +364,7 @@ pub fn runLogin(
     try writeStdout(authorization_url);
     try writeStdout("\n\nWaiting for browser authorization...\n");
     try writeStdout("Paste the code shown by xAI and press enter if the browser doesn't return.\n");
+    if (ui_terminal.terminalHungUp(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
     if (io_mod.getenv("FX_NO_OPEN_BROWSER") == null) {
         _ = url_opener.open(alloc, authorization_url) catch false;
     }
