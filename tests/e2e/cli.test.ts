@@ -11031,7 +11031,14 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
   }
 
   /** Runs `fx ask` with its stdin and its output on PTYs. The stdin master closes when `question` shows, as a hang-up does. */
-  async function askThenHangUp(home: string, workspace: string, env: Record<string, string>, question: string, gateway: { requests: unknown[]; stop(): void }) {
+  async function askThenHangUp(
+    home: string,
+    workspace: string,
+    env: Record<string, string>,
+    question: string,
+    gateway: { requests: unknown[]; stop(): void },
+    askArgs = '--no-save "Run it."',
+  ) {
     const dir = join(home, "pty");
     mkdirSync(dir, { recursive: true });
     mkdirSync(join(dir, "holder"));
@@ -11041,7 +11048,7 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
     try {
       const ttyPath = readFileSync(join(dir, "holder", "tty"), "utf8").trim();
       const errTtyPath = readFileSync(join(dir, "holder-err", "tty"), "utf8").trim();
-      const fx = Bun.spawn(["/bin/sh", "-c", 'exec "$1" ask --full-access --no-save "Run it." 0<"$2" 1>"$3" 2>"$3"', "sh", FX_BIN, ttyPath, errTtyPath], {
+      const fx = Bun.spawn(["/bin/sh", "-c", `exec "$1" ask --full-access ${askArgs} 0<"$2" 1>"$3" 2>"$3"`, "sh", FX_BIN, ttyPath, errTtyPath], {
         cwd: workspace,
         env,
         stdin: "ignore",
@@ -11058,6 +11065,7 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
         expect(shown).toBe(true);
         const hungUpAt = Date.now();
         const outputAtHangUp = holderErr.output().length;
+        const modelRequestsAtHangUp = gateway.requests.length;
         holder.hangUp();
         const code = await fx.exited;
         const elapsedMs = Date.now() - hungUpAt;
@@ -11069,6 +11077,7 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
           // Escape sequences after the hang-up are the terminal's mode restore on exit (R1.6, R2.5). Only text counts.
           afterHangUp: plainText(holderErr.output().slice(outputAtHangUp)).trim(),
           questions: countOf(plainText(holderErr.output()), question),
+          modelRequestsAtHangUp,
           modelRequests: gateway.requests.length,
         };
       } finally {
@@ -11192,6 +11201,81 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
       expect(run.afterHangUp).toBe("");
       expect(run.questions).toBe(1);
       expect(run.modelRequests).toBe(1);
+    } finally {
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }, 60_000);
+
+  test("a hang-up at an MCP question of a subagent's fx mcp call ends a saved fx ask with 129", async () => {
+    const home = realpathSync(createIsolatedTestHome());
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    writeFileSync(
+      join(home, ".fx", "mcp.json"),
+      JSON.stringify({
+        mcp: {
+          fixture: {
+            type: "local",
+            command: [process.execPath, join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs")],
+            enabled: true,
+            environment: {
+              FX_MCP_WIRE_LOG: join(home, "mcp-wire.jsonl"),
+              FX_MCP_PID_PATH: join(home, "mcp.pid"),
+              FX_MCP_MODE: "mrtr_input_required",
+              FX_MCP_COMPACT_FIELD: JSON.stringify({
+                type: "string",
+                title: "Team",
+                oneOf: [
+                  { const: "design", title: "Design" },
+                  { const: "ops", title: "Operations" },
+                ],
+              }),
+              LD_PRELOAD: "",
+            },
+          },
+        },
+      }),
+    );
+    const subagentCommand = `"${FX_BIN}" mcp call mcp_fixture_echo '{"text":"sub"}' > out_sub.txt 2>&1`;
+    const bodies: string[] = [];
+    let mainRequests = 0;
+    let subagentRequests = 0;
+    const gateway = startDynamicFakeGateway((body: string) => {
+      bodies.push(body);
+      if (body.includes("You are the subagent")) {
+        subagentRequests += 1;
+        if (subagentRequests === 1) return fakeGatewayToolCall("child_shell", "shell", { action: "run", command: subagentCommand });
+        return fakeGatewayFinalText("SUB_DONE\n");
+      }
+      mainRequests += 1;
+      if (mainRequests === 1) return fakeGatewayToolCall("sub_call", "subagent", { action: "message", agent: "worker", message: "Run the mcp call" });
+      if (mainRequests === 2) return fakeGatewayFinalText("PARENT_WAITING\n");
+      return fakeGatewayFinalText("PARENT_AFTER_REPORT\n");
+    });
+    try {
+      const env = fxChildEnv({
+        HOME: home,
+        FX_HOME: join(home, ".fx"),
+        AI_GATEWAY_API_KEY: "hangup-fake-gateway-key",
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_PERMISSION_MODE: "full-access",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_NO_OPEN_BROWSER: "1",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      });
+      // A saved session (no --no-save) has a subagent host: its child's hang-up must end the ask too.
+      const run = await askThenHangUp(home, home, env, MCP_QUESTION, { requests: bodies, stop: () => gateway.stop() }, '"Spawn worker."');
+      expect(run.afterHangUp).toBe("");
+      expect(run.timedOut).toBe(false);
+      expect(run.code).toBe(129);
+      expect(run.elapsedMs).toBeLessThan(5_000);
+      expect(run.questions).toBe(1);
+      expect(run.modelRequestsAtHangUp).toBe(3);
+      expect(run.modelRequests).toBe(run.modelRequestsAtHangUp);
     } finally {
       gateway.stop();
       cleanupIsolatedTestHome(home);
