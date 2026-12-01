@@ -23,16 +23,27 @@ LABEL_WORKFLOW_LABELS = {
 }
 
 
+def _type_word(item: str) -> str:
+    """One `types:` item, such as `labeled` or `'ready_for_review'`."""
+    word = item.strip()
+    if len(word) >= 2 and word[0] == word[-1] and word[0] in "'\"":
+        word = word[1:-1]
+    if not re.fullmatch(r"[a-z_]+", word):
+        raise AssertionError(f"types item is not a plain word: {item.strip()!r}")
+    return word
+
+
 def _types_value(rest: str, following: list[str]) -> set[str]:
     """The types of a `types:` key at 4-space indent: a flow list on its line,
     or a block sequence below it. YAML lets the sequence's `-` sit at the key's
     own indent or deeper, and every item must share the first item's indent. A
-    block sequence with no item raises, so a trigger cannot hide its types."""
+    block sequence with no item raises, so a trigger cannot hide its types.
+    Each type is a plain word, quoted or not; an anchor, alias, or tag raises."""
     rest = re.sub(r"\s+#.*$", "", rest).strip()
     if rest.startswith("["):
         if not rest.endswith("]"):
             raise AssertionError(f"types list is not closed: {rest!r}")
-        return {item.strip().strip("'\"") for item in rest[1:-1].split(",") if item.strip()}
+        return {_type_word(item) for item in rest[1:-1].split(",") if item.strip()}
     if rest:
         raise AssertionError(f"types must be a list, got {rest!r}")
     items: set[str] = set()
@@ -47,10 +58,7 @@ def _types_value(rest: str, following: list[str]) -> set[str]:
             item_indent = len(item.group(1))
         elif len(item.group(1)) != item_indent:
             raise AssertionError(f"types item is not at its list's indent: {line!r}")
-        value = re.sub(r"\s+#.*$", "", item.group(2) or "").strip().strip("'\"")
-        if not value:
-            raise AssertionError(f"types item is empty: {line!r}")
-        items.add(value)
+        items.add(_type_word(re.sub(r"\s+#.*$", "", item.group(2) or "")))
     if not items:
         raise AssertionError("types: lists no types")
     return items
@@ -86,6 +94,9 @@ def _workflow_triggers(text: str) -> dict[str, set[str]]:
             raise AssertionError(f"on: triggers must sit at 2-space indent: {line!r}")
         if indent < 4 or (first_setting and indent != 4):
             raise AssertionError(f"on: {current} settings must sit at 4-space indent: {line!r}")
+        if indent == 4 and not re.match(r"    (?:[A-Za-z_][A-Za-z0-9_-]*:|-)(?:[ \t]|$)", line):
+            # A quoted or spaced key, such as `"types":`, would hide its value.
+            raise AssertionError(f"on: {current} setting must be a plain key or a list item: {line!r}")
         first_setting = False
         if line.startswith("    types:"):
             triggers[current] = _types_value(line[len("    types:") :], lines[index + 1 :])
@@ -132,6 +143,20 @@ def _job_if(body: str, job: str) -> str | None:
             raise AssertionError(f"{job} if: has lines after its quoted value: {continued!r}")
         return value[1:-1]
     return " ".join([part for part in [re.sub(r"\s+#.*$", "", value)] if part] + continued)
+
+
+def _label_workflow_jobs(text: str, name: str) -> dict[str, str]:
+    """`workflow_jobs`, after a check that every line at 2-space indent in
+    `jobs:` is a plain `  id:` header and no line sits at 1 or 3 spaces. An
+    anchored, aliased, quoted, or flow-mapping job would join the job above it
+    or drop out, so it raises."""
+    for line in top_level_block(text, "jobs").splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent in (1, 3) or (indent == 2 and not re.fullmatch(r"  [A-Za-z0-9_-]+:[ \t]*(?:#.*)?", line)):
+            raise AssertionError(f"{name}: job header is not a plain id: {line!r}")
+    return workflow_jobs(text)
 
 
 def _label_event_cases(label: str) -> dict[str, dict[str, object]]:
@@ -870,7 +895,7 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
                 problems.append(f"{name} is label-triggered but not in LABEL_WORKFLOW_LABELS")
                 continue
             cases = _label_event_cases(label)
-            for job_id, body in workflow_jobs(texts[name]).items():
+            for job_id, body in _label_workflow_jobs(texts[name], name).items():
                 if re.search(r"(?m)^    needs:", body):
                     raise AssertionError(f"{name} {job_id}: needs: is not modeled")
                 condition = _job_if(body, f"{name} {job_id}")
@@ -1081,6 +1106,50 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
         ):
             with self.subTest(bad=bad), self.assertRaises(AssertionError):
                 _job_if(bad, "j")
+
+    def test_f2_label_guard_refuses_job_headers_it_cannot_split(self) -> None:
+        # An anchored, aliased, quoted, or flow-mapping job would join the job
+        # above it, or drop out, so the guard of another job stood for it.
+        guarded = (
+            "    runs-on: ubuntu-latest\n"
+            "    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'\n"
+        )
+        for jobs in (
+            "  model: &base_job\n    runs-on: ubuntu-latest\n  driver:\n" + guarded,
+            "  model:\n" + guarded + "  alt-model: *base_job\n",
+            "  model:\n" + guarded + '  "evil":\n    runs-on: ubuntu-latest\n',
+            "  model:\n" + guarded + "  'evil':\n    runs-on: ubuntu-latest\n",
+            "  model:\n" + guarded + "  evil: {runs-on: ubuntu-latest}\n",
+            "  model:\n" + guarded + "  evil :\n    runs-on: ubuntu-latest\n",
+            "  model:\n" + guarded + "   evil:\n    runs-on: ubuntu-latest\n",
+        ):
+            text = self.LABEL_FIXTURE_HEAD.split("jobs:\n")[0] + "jobs:\n" + jobs
+            with self.subTest(jobs=jobs), self.assertRaises(AssertionError):
+                self._problems_with("tla-mods.yml", text)
+
+    def test_f2_label_guard_refuses_a_types_key_or_item_it_cannot_read(self) -> None:
+        # A quoted or spaced types key, or an anchored type, read as no types
+        # or as the wrong type, so a label workflow dropped out of the check.
+        for bad in (
+            'on:\n  pull_request:\n    "types": [labeled]\n',
+            "on:\n  pull_request:\n    'types': [labeled]\n",
+            "on:\n  pull_request:\n    types : [labeled]\n",
+            "on:\n  pull_request:\n    {types: [labeled]}\n",
+            "on:\n  pull_request:\n    types:\n      - &l labeled\n",
+            "on:\n  pull_request:\n    types: [opened, &l labeled]\n",
+            "on:\n  pull_request:\n    types: [opened, *l]\n",
+            "on:\n  pull_request:\n    types: &t [labeled]\n",
+            "on:\n  pull_request:\n    types:\n      - !!str labeled\n",
+        ):
+            with self.subTest(bad=bad), self.assertRaises(AssertionError):
+                _workflow_triggers(bad)
+        self.assertEqual(
+            {"pull_request": {"ready_for_review", "labeled"}, "schedule": set()},
+            _workflow_triggers(
+                "on:\n  pull_request:\n    types: ['ready_for_review', \"labeled\"]\n"
+                "    branches:\n    - main\n  schedule:\n    - cron: '0 3 * * *'\n"
+            ),
+        )
 
     def test_f2_label_guard_fails_loudly_on_needs_duplicate_if_and_stale_allowlist(self) -> None:
         texts = self._label_workflow_texts()
