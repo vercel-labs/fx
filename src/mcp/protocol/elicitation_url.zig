@@ -22,6 +22,7 @@ pub fn classify(url: []const u8) Verdict {
     if (url.len == 0) return .unreadable;
     if (hasSpaceOrControl(url)) return .unreadable;
     if (bracketedAuthorityIsBad(url)) return .unreadable;
+    if (authorityPortIsBad(url)) return .unreadable;
     const uri = std.Uri.parse(url) catch return .unreadable;
     if (uri.user != null or uri.password != null) return .unreadable;
     var buffer: [std.Io.net.HostName.max_len]u8 = undefined;
@@ -31,7 +32,7 @@ pub fn classify(url: []const u8) Verdict {
 }
 
 /// Whether the authority starts with `[` and is not an IPv6 literal that only a port follows: no `]`, an empty `[]`, or
-/// after the first `]` anything but a port, which is `:` and then a number that fits 16 bits (`discovery.parseUrl`'s rule). A
+/// after the first `]` anything but a port, which is `:` and then digits that fit 16 bits (`discovery.parseUrl`'s rule). A
 /// no-break space, a second `]` and a `:` with no port are among them. `std.Uri.parse` accepts them; a browser and the
 /// old engine rule do not. The engine's HTTP client reads its URLs by it too (`io/http.zig` `parseUrl`). The engine
 /// imports only `std`, so core and the gateway have their own copy in `core/shared/url_authority.zig`;
@@ -60,10 +61,30 @@ pub fn hasSpaceOrControl(url: []const u8) bool {
     return false;
 }
 
-/// A port as `discovery.parseUrl` reads one, so the two never differ: what `std.fmt.parseInt` takes as a `u16`.
+/// Whether `text` is one or more ASCII digits: `std.fmt.parseInt` also takes a sign and separators, which no port has.
+/// `discovery.parseUrl` reads its port by this too, so the two never differ.
+pub fn portDigits(text: []const u8) bool {
+    if (text.len == 0) return false;
+    for (text) |byte| if (!std.ascii.isDigit(byte)) return false;
+    return true;
+}
+
+/// A port as `discovery.parseUrl` reads one: digits that fit a `u16`.
 fn isPort(digits: []const u8) bool {
+    if (!portDigits(digits)) return false;
     _ = std.fmt.parseInt(u16, digits, 10) catch return false;
     return true;
+}
+
+/// Whether `url` writes its port with anything but digits, for a host that is not bracketed: `https://x.test:+80/x`
+/// and `https://x.test:8_0/x` read as a URL to `std.Uri.parse`, and `discovery.parseUrl` refuses them.
+fn authorityPortIsBad(url: []const u8) bool {
+    const separator = std.mem.find(u8, url, "://") orelse return false;
+    const after = url[separator + 3 ..];
+    const authority = after[0 .. std.mem.findAny(u8, after, "/?#") orelse after.len];
+    if (authority.len == 0 or authority[0] == '[') return false;
+    const colon = std.mem.findScalarLast(u8, authority, ':') orelse return false;
+    return !portDigits(authority[colon + 1 ..]);
 }
 
 /// The host of `url` as it is shown to the person, null when `url` has none. For a URL `classify` calls `ok`. The
@@ -108,6 +129,11 @@ test "the verdict of every class of URL" {
         .{ .url = "https://example.test/x\n", .want = .unreadable },
         .{ .url = "https://example.test:99999/x", .want = .unreadable },
         .{ .url = "https://example.test:/x", .want = .unreadable },
+        // A port is digits: `std.Uri.parse` takes a sign and a separator, and
+        // `discovery.parseUrl` does not.
+        .{ .url = "https://example.test:+80/x", .want = .unreadable },
+        .{ .url = "https://example.test:8_0/x", .want = .unreadable },
+        .{ .url = "https://example.test:443/x", .want = .ok },
         .{ .url = "http://[::1]:8080/x", .want = .ok },
         .{ .url = "http://[::2]/x", .want = .unsafe },
         .{ .url = "https://[::1/x", .want = .unreadable },
