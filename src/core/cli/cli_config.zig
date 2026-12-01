@@ -447,11 +447,8 @@ pub fn formatWriteProblem(alloc: Allocator, key: []const u8, value: ?[]const u8,
     };
 }
 
-/// The longest reserved explanation: a chord name plus the chord module's reason.
-const max_reserved_message_bytes = 256;
-
 fn formatReserved(alloc: Allocator, key: []const u8, via: []const u8, entry: shortcut_rules.Reserved) ![]u8 {
-    var buffer: [max_reserved_message_bytes]u8 = undefined;
+    var buffer: [shortcut_rules.max_reason_bytes]u8 = undefined;
     const why = entry.chord.reservedMessage(&buffer) orelse "that key is reserved for fx";
     return alloc.print("can't change {f} with {s}; {s}", .{ text_utils.terminalSafe(key), via, why });
 }

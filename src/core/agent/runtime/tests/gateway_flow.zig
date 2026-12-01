@@ -35,6 +35,7 @@ const cache_warmer = @import("../cache_warmer.zig");
 
 const test_support = @import("support.zig");
 const text_utils = @import("../../../shared/text_utils.zig");
+const recovery = @import("../../../recovery/recovery.zig");
 
 const Allocator = std.mem.Allocator;
 const HistoryTurn = types.HistoryTurn;
@@ -7009,6 +7010,197 @@ test "processQueuedPrompt keeps a failure fx does not send again as a final erro
     try std.testing.expectEqual(@as(usize, 1), live.len);
     try std.testing.expectEqual(types.ModelCallOutcome.failed, live[0].outcome);
     try std.testing.expectEqual(@as(?u32, null), live[0].next_try);
+}
+
+/// The turn's saved call records, from its last history entry.
+fn savedModelCalls(hooks: *const FakeAgentRuntimeDeps) []const types.ModelCallRecord {
+    return switch (hooks.history_turns.items[hooks.history_turns.items.len - 1]) {
+        .assistant => |turn| turn.execution.model_calls,
+        .interrupted => |turn| turn.execution.model_calls,
+        else => &.{},
+    };
+}
+
+/// A resume shows each call as fx showed it live: the same records, each
+/// failed one with the same next try, and the same try that recovered.
+fn expectReplayMatchesLive(hooks: *const FakeAgentRuntimeDeps) !void {
+    const live = hooks.model_calls.items;
+    const saved = savedModelCalls(hooks);
+    try std.testing.expectEqual(live.len, saved.len);
+    for (live, saved, 0..) |shown, kept, index| {
+        try std.testing.expectEqual(shown.outcome, kept.outcome);
+        try std.testing.expectEqual(@as(?u32, null), kept.next_try);
+        try std.testing.expectEqual(shown.next_try, full_transcript_metadata.savedNextTry(saved, index));
+        try std.testing.expectEqual(shown.recovered_on_try, kept.recovered_on_try);
+    }
+}
+
+test "processQueuedPrompt shows a blocked or cut reply as a failed try, and only a call that answered recovers" {
+    const alloc = std.testing.allocator;
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .finish_reason = .content_filter, .provider_failure_detail = "content_filter: filtered" },
+        // Some text, then the stream ends without its finish.
+        .{ .chunks = &.{"Partial "}, .omit_finish = true },
+        .{ .content = "Recovered answer" },
+    });
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    const live = hooks.model_calls.items;
+    try std.testing.expectEqual(@as(usize, 3), live.len);
+    try std.testing.expectEqual(types.ModelCallOutcome.failed, live[0].outcome);
+    try std.testing.expectEqualStrings("content_filter", live[0].failure.?);
+    try std.testing.expectEqual(@as(?u32, 2), live[0].next_try);
+    try std.testing.expectEqual(@as(?u32, null), live[0].recovered_on_try);
+    try std.testing.expectEqual(types.ModelCallOutcome.failed, live[1].outcome);
+    try std.testing.expectEqualStrings("interrupted", live[1].failure.?);
+    try std.testing.expectEqual(@as(?u32, 3), live[1].next_try);
+    try std.testing.expectEqual(@as(?u32, null), live[1].recovered_on_try);
+    try std.testing.expectEqual(types.ModelCallOutcome.completed, live[2].outcome);
+    try std.testing.expectEqual(@as(?u32, 3), live[2].recovered_on_try);
+    try expectReplayMatchesLive(&hooks);
+}
+
+test "processQueuedPrompt keeps the block fx stops resending as an error, and recovers nothing" {
+    const alloc = std.testing.allocator;
+    const blocked: FakeCompletion = .{ .finish_reason = .content_filter, .provider_failure_detail = "content_filter: filtered" };
+    var gateway = FakeGateway.init(alloc, &.{ blocked, blocked, blocked, blocked });
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    // Esc when fx asks the user to rephrase.
+    hooks.cancel_on_need_user = &fixture.cancel_flag;
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    const live = hooks.model_calls.items;
+    try std.testing.expectEqual(@as(usize, 4), live.len);
+    for (live, [_]?u32{ 2, 3, 4, null }) |record, next_try| {
+        try std.testing.expectEqual(types.ModelCallOutcome.failed, record.outcome);
+        try std.testing.expectEqual(next_try, record.next_try);
+        try std.testing.expectEqual(@as(?u32, null), record.recovered_on_try);
+    }
+    try expectReplayMatchesLive(&hooks);
+}
+
+test "processQueuedPrompt counts a resumed request's tries from the try that was cut off" {
+    const alloc = std.testing.allocator;
+    // The record a request leaves while its first try is on the wire, as
+    // fx dies.
+    var first: recovery.State = .{};
+    const on_the_wire = recovery.step(&first, .{ .start = .{} }, 1_000).save.?;
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .status = .service_unavailable, .retry_after_seconds = 1 },
+        .{ .content = "Recovered after the crash" },
+    });
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.recovery_resume = .{ .record = on_the_wire };
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    // The resume is try 2, so the 503 is retried as try 3, as the status
+    // row says, and try 3 is the one that recovered.
+    try expectAnyModuleStatus(&hooks, .retrying, "Gateway error · retrying (try 3)");
+    const live = hooks.model_calls.items;
+    try std.testing.expectEqual(@as(usize, 2), live.len);
+    try std.testing.expectEqual(@as(?u32, 3), live[0].next_try);
+    try std.testing.expectEqual(@as(?u32, 3), live[1].recovered_on_try);
+    try expectReplayMatchesLive(&hooks);
+}
+
+test "processQueuedPrompt keeps the retry of a failed call whose resend is cancelled on the wire" {
+    const alloc = std.testing.allocator;
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .status = .service_unavailable, .retry_after_seconds = 1 },
+        .{ .cancel_during_tool_stream = true },
+    });
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    const live = hooks.model_calls.items;
+    try std.testing.expectEqual(@as(usize, 2), live.len);
+    try std.testing.expectEqual(@as(?u32, 2), live[0].next_try);
+    try std.testing.expectEqual(types.ModelCallOutcome.cancelled, live[1].outcome);
+    try expectReplayMatchesLive(&hooks);
+}
+
+test "processQueuedPrompt shows a failed call as an error when Esc ends the wait before its resend" {
+    const alloc = std.testing.allocator;
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .status = .service_unavailable, .retry_after_seconds = 4 },
+        .{ .content = "must not send" },
+    });
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    hooks.cancel_on_auto_retry_status = &fixture.cancel_flag;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    // fx never sent try 2, so the row names no try, live and after a resume.
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
+    const live = hooks.model_calls.items;
+    try std.testing.expectEqual(@as(usize, 1), live.len);
+    try std.testing.expectEqual(@as(?u32, null), live[0].next_try);
+    try expectReplayMatchesLive(&hooks);
+}
+
+test "processQueuedPrompt shows a failure fx compacts and sends again inside a retry as an error, live and after a resume" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(result_dir);
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.tool_result_dir = result_dir;
+    var turns: FollowUpCancel = .{};
+    turns.init();
+    var job = fixture.job();
+    job.history = &turns.history;
+    // fx retries the 503 as try 2; try 2 is too long, so fx compacts, in
+    // two notes requests, and sends it again inside try 2, which answers.
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .status = .service_unavailable, .retry_after_seconds = 1 },
+        size_refusal,
+        .{ .content = "Facts:\nF1 (T1): the build ran" },
+        .{ .content = "Facts:\nF2 (T1): the build ran" },
+        .{ .content = "Answered after the compaction" },
+    });
+    defer gateway.deinit();
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    const live = hooks.model_calls.items;
+    try std.testing.expectEqual(@as(usize, 5), live.len);
+    try std.testing.expectEqual(@as(?u32, 2), live[0].next_try);
+    try std.testing.expectEqual(types.ModelCallOutcome.failed, live[1].outcome);
+    try std.testing.expectEqual(@as(?u32, null), live[1].next_try);
+    try std.testing.expectEqual(types.ModelCallPurpose.compaction, live[2].purpose);
+    try std.testing.expectEqual(types.ModelCallPurpose.compaction, live[3].purpose);
+    try std.testing.expectEqual(types.ModelCallOutcome.completed, live[4].outcome);
+    try std.testing.expectEqual(@as(?u32, 2), live[4].recovered_on_try);
+    try std.testing.expectEqual(@as(?u32, null), live[4].resent_as_try);
+    try expectReplayMatchesLive(&hooks);
 }
 
 test "processQueuedPrompt waits out a 503 Retry-After, capped at 30 seconds" {

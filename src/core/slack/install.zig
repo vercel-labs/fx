@@ -70,6 +70,8 @@ pub fn run(alloc: Allocator, action: Action, transport: transport_mod.Provider, 
         if (!std.mem.eql(u8, value.bridge_origin, origin)) return error.SlackInstallationOriginMismatch;
     }
     if (action == .refresh and previous == null) return error.SlackInstallationMissing;
+    // Checked before the config request, so a hung-up terminal ends the install with no request.
+    if (action == .install) try failIfTerminalsHungUp();
     const config_url = try alloc.print("{s}/api/slack/install/config", .{origin});
     const config = (try json_decode.parseFromSlice(Config, alloc, try request(alloc, transport, .get, config_url, null, null), .{ .allocate = .alloc_always })).value;
     try validate_config(config);

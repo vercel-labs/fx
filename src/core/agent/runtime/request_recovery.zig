@@ -97,11 +97,12 @@ const SignInRenewed = struct {
     check: *const fn (ctx: *anyopaque) bool,
 };
 
-/// Told after each failure which try fx makes on its own next, or null when
-/// it makes none: the turn loop names it on the failed call's Ctrl+O line.
+/// Told after each failure whether fx sends the request again on its own:
+/// when it does not, the turn loop shows the failed call's Ctrl+O line as a
+/// final error at once.
 pub const FailureNoted = struct {
     ctx: *anyopaque,
-    noted: *const fn (ctx: *anyopaque, next_try: ?u16) void,
+    noted: *const fn (ctx: *anyopaque, retries_on_its_own: bool) void,
 };
 
 pub const RequestRecovery = struct {
@@ -149,10 +150,13 @@ pub const RequestRecovery = struct {
     responded: bool = false,
     /// The host's status line holds a module status right now.
     host_showing: bool = false,
-    /// The latest send is one the module made on its own after a failure:
-    /// at the end of a wait, or at once for a blocked or refused reply. A
-    /// sign-in wait's own resend is not: the request still waits for the user.
-    own_resend: bool = false,
+    /// The try number of the module's latest send when it made that send on
+    /// its own after a failure: at the end of a wait, or at once for a
+    /// blocked or refused reply. Null for any other send, including a
+    /// sign-in wait's own resend, since the request still waits for the
+    /// user. The turn loop's next send takes it (`takeOwnResendTry`), so a
+    /// resend of fx's own inside it, such as after a compaction, is none.
+    own_resend_try: ?u16 = null,
     /// The kind of this request's last failed send (`failed`), reported with every status after it.
     last_failure: ?Failure.Kind = null,
     /// The kind and attempt of the last status saved in the session log.
@@ -419,7 +423,7 @@ pub const RequestRecovery = struct {
         // loop reports a compacted send's failure again at once
         // (`orchestrator.zig` waitForUser), and the hook hears that answer.
         if (send) |planned| if (planned.compact_first) return send;
-        if (self.failure_noted) |hook| hook.noted(hook.ctx, self.nextAutomaticTry());
+        if (self.failure_noted) |hook| hook.noted(hook.ctx, self.nextAutomaticTry() != null);
         return send;
     }
 
@@ -606,15 +610,37 @@ pub const RequestRecovery = struct {
         return self.unnamed_os_errors >= max_unnamed_os_errors;
     }
 
-    /// The try number of the latest send when the module made it on its
-    /// own after a failure, and null when it was the first send, the user's
-    /// answer, or a resume. A call's record keeps it, so a replay can tell a
-    /// failure fx retried from one the user sent again.
+    /// The try number of the module's latest send while no send of the
+    /// turn loop has taken it (`own_resend_try`).
     pub fn ownResendTry(self: *RequestRecovery) ?u16 {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        return if (self.own_resend) self.attempts else null;
+        return self.own_resend_try;
+    }
+
+    /// For a send the turn loop makes now: its try number when it is the
+    /// module's own resend after a failure, and null when it is the first
+    /// send, the user's answer, a resume, or a resend of fx's own inside the
+    /// module's send. A call's record keeps it, so a replay can tell a
+    /// failure fx retried from one it did not.
+    pub fn takeOwnResendTry(self: *RequestRecovery) ?u16 {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const taken = self.own_resend_try;
+        self.own_resend_try = null;
+        return taken;
+    }
+
+    /// The try number of the request's latest send, counted across the fx
+    /// processes it ran in, as the status line names it
+    /// (`recovery.currentTry`). `attempt` counts this process's sends only.
+    pub fn tryNumber(self: *RequestRecovery) u16 {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return recovery.currentTry(&self.state);
     }
 
     pub fn attempt(self: *RequestRecovery) u16 {
@@ -759,12 +785,10 @@ pub const RequestRecovery = struct {
             self.attempts +|= 1;
             self.send = send;
             self.responded = false;
-            // The same answer the failed call's live line had from the hook,
-            // so a replay shows what fx showed (`failure_noted`).
-            self.own_resend = switch (value) {
-                .tick, .failed => true,
-                else => false,
-            } and recovery.nextAutomaticTry(&self.state) != null;
+            self.own_resend_try = switch (value) {
+                .tick, .failed => recovery.nextAutomaticTry(&self.state),
+                else => null,
+            };
         }
         if (plan.send != null or plan.status != null or plan.finish != null) {
             debug_trace.eventf("recovery", "step", self.trace_ctx, "event={s} now_ms={d} attempt={d} send={s} no_fast={} no_effort_updates={} status={s} finish={s}", .{
@@ -1383,7 +1407,7 @@ test "a silent resend keeps its retry status on the host through a minute of tic
     try std.testing.expectEqualStrings("Connection lost · retrying (try 2)", shown.text.slice());
 }
 
-test "a failure tells its hook which try fx makes on its own next" {
+test "a failure tells its hook whether fx sends the request again on its own" {
     var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
     defer fake.deinit();
     const deps = fake.deps();
@@ -1391,11 +1415,11 @@ test "a failure tells its hook which try fx makes on its own next" {
     var request = RequestRecovery.init(&deps, &cancel_flag, .{});
     defer request.deinit();
     const Hook = struct {
-        tries: [4]?u16 = @splat(null),
+        answers: [4]bool = @splat(false),
         count: usize = 0,
-        fn noted(raw: *anyopaque, next_try: ?u16) void {
+        fn noted(raw: *anyopaque, retries_on_its_own: bool) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            self.tries[self.count] = next_try;
+            self.answers[self.count] = retries_on_its_own;
             self.count += 1;
         }
     };
@@ -1411,9 +1435,7 @@ test "a failure tells its hook which try fx makes on its own next" {
     _ = try request.failed(.{ .kind = .quota });
 
     try std.testing.expectEqual(@as(usize, 3), hook.count);
-    try std.testing.expectEqual(@as(?u16, 2), hook.tries[0]);
-    try std.testing.expectEqual(@as(?u16, 3), hook.tries[1]);
-    try std.testing.expectEqual(@as(?u16, null), hook.tries[2]);
+    try std.testing.expectEqualSlices(bool, &.{ true, true, false }, hook.answers[0..3]);
 }
 
 test "a too long request's hook hears only the answer after the repeated report" {
@@ -1425,11 +1447,11 @@ test "a too long request's hook hears only the answer after the repeated report"
     defer request.deinit();
     const Hook = struct {
         count: usize = 0,
-        next_try: ?u16 = 99,
-        fn noted(raw: *anyopaque, next_try: ?u16) void {
+        retries_on_its_own: bool = true,
+        fn noted(raw: *anyopaque, retries_on_its_own: bool) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.count += 1;
-            self.next_try = next_try;
+            self.retries_on_its_own = retries_on_its_own;
         }
     };
     var hook: Hook = .{};
@@ -1441,10 +1463,10 @@ test "a too long request's hook hears only the answer after the repeated report"
     // The compacted request is still too long, so the user is asked.
     try std.testing.expect(try request.failed(.{ .kind = .too_long }) == null);
     try std.testing.expectEqual(@as(usize, 1), hook.count);
-    try std.testing.expectEqual(@as(?u16, null), hook.next_try);
+    try std.testing.expect(!hook.retries_on_its_own);
 }
 
-test "only a send the module makes on its own after a failure counts as its own resend" {
+test "only a send the module makes on its own after a failure counts as its own resend, once" {
     var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
     defer fake.deinit();
     const deps = fake.deps();
@@ -1453,20 +1475,48 @@ test "only a send the module makes on its own after a failure counts as its own 
     defer request.deinit();
 
     _ = try request.start(false, null);
-    try std.testing.expectEqual(@as(?u16, null), request.ownResendTry());
+    try std.testing.expectEqual(@as(?u16, null), request.takeOwnResendTry());
     _ = try request.failed(.{ .kind = .dropped });
     _ = (try request.waitForSend()).?;
     try std.testing.expectEqual(@as(?u16, 2), request.ownResendTry());
+    try std.testing.expectEqual(@as(?u16, 2), request.takeOwnResendTry());
+    // A send fx makes inside the module's send, such as after a compaction,
+    // finds it taken.
+    try std.testing.expectEqual(@as(?u16, null), request.takeOwnResendTry());
+    // A blocked reply goes again at once, on fx's own.
+    try std.testing.expect(try request.failed(.{ .kind = .content_filter }) != null);
+    try std.testing.expectEqual(@as(?u16, 3), request.takeOwnResendTry());
     // The user's answer sends it again, which is no resend of fx's own.
     _ = try request.failed(.{ .kind = .rejected });
     _ = (try request.userContinue()).?;
-    try std.testing.expectEqual(@as(?u16, null), request.ownResendTry());
+    try std.testing.expectEqual(@as(?u16, null), request.takeOwnResendTry());
     // Nor is the resend a wait for a sign-in makes on its own: the request
     // still waits for the user, as its status line says.
     _ = try request.failed(.{ .kind = .sign_in });
     _ = request.virtual_now_ms.fetchAdd(181_000, .seq_cst);
     try std.testing.expect(try request.event(.tick) != null);
-    try std.testing.expectEqual(@as(?u16, null), request.ownResendTry());
+    try std.testing.expectEqual(@as(?u16, null), request.takeOwnResendTry());
+}
+
+test "a resumed request names its tries from the try that was cut off" {
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var first: recovery.State = .{};
+    const on_the_wire = recovery.step(&first, .{ .start = .{} }, 1_000).save.?;
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    defer request.deinit();
+
+    // The resume is try 2 and no retry of fx's own; this process made one send.
+    try std.testing.expect(try request.start(false, .{ .record = on_the_wire }) != null);
+    try std.testing.expectEqual(@as(u16, 2), request.tryNumber());
+    try std.testing.expectEqual(@as(u16, 1), request.attempt());
+    try std.testing.expectEqual(@as(?u16, null), request.takeOwnResendTry());
+    _ = try request.failed(.{ .kind = .server });
+    _ = (try request.waitForSend()).?;
+    try std.testing.expectEqual(@as(u16, 3), request.tryNumber());
+    try std.testing.expectEqual(@as(?u16, 3), request.takeOwnResendTry());
 }
 
 test "a failure past the retry budget makes no try of its own" {
@@ -1478,10 +1528,10 @@ test "a failure past the retry budget makes no try of its own" {
     request.retry_budget_ms = recovery.min_test_retry_budget_ms;
     defer request.deinit();
     const Hook = struct {
-        next_try: ?u16 = 99,
-        fn noted(raw: *anyopaque, next_try: ?u16) void {
+        retries_on_its_own: bool = true,
+        fn noted(raw: *anyopaque, retries_on_its_own: bool) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            self.next_try = next_try;
+            self.retries_on_its_own = retries_on_its_own;
         }
     };
     var hook: Hook = .{};
@@ -1490,7 +1540,7 @@ test "a failure past the retry budget makes no try of its own" {
     _ = try request.start(false, null);
     _ = try request.failed(.{ .kind = .server, .retry_after_ms = 1_000 });
     try std.testing.expect(request.budgetExhausted());
-    try std.testing.expectEqual(@as(?u16, null), hook.next_try);
+    try std.testing.expect(!hook.retries_on_its_own);
 }
 
 test "start tells the host a new request begins" {
