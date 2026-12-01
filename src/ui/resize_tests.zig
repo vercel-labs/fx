@@ -7197,6 +7197,55 @@ test "a footer close reset paints the same with and without kept presentation st
     try expectRowPrefix(&kept, kept.shell.committed_frame_layout.footer_area.top - 1, "line 25");
 }
 
+test "a footer close reset of a long transcript feeds its replay through the checking grids once" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 100, 20, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try h.shell.initViewport(&h.metrics, 1);
+    var transcript: std.ArrayList(u8) = .empty;
+    defer transcript.deinit(alloc);
+    for (0..200) |index| try transcript.print(alloc, "line {d:0>3} \x1b[1mbold\x1b[0m text\n", .{index});
+    try h.shell.writeTranscript(alloc, &h.metrics, transcript.items, true);
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+
+    try input.edit_state.input.appendSlice(alloc, "/");
+    input.edit_state.cursor = input.edit_state.input.items.len;
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+    try h.shell.writeTranscript(alloc, &h.metrics, "line 200 last\n", true);
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+
+    const close_offset = try h.file.length(io_mod.getIo());
+    try std.testing.expect(input.deletionState(null).delete(alloc, .character_left, .clear));
+    h.frame_redraw = true;
+    const fed_before = vt_emulator.test_fed_bytes;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    const fed = vt_emulator.test_fed_bytes - fed_before;
+    try h.flush();
+    const close_bytes = try readEmittedSince(&h, close_offset);
+    defer alloc.free(close_bytes);
+
+    // The close resets the terminal and replays all 201 lines, as before.
+    try std.testing.expect(std.mem.find(u8, close_bytes, "\x1b[3J") != null);
+    try std.testing.expect(std.mem.find(u8, close_bytes, "line 000") != null);
+    try expectRowPrefix(&h, h.shell.committed_frame_layout.footer_area.top - 1, "line 200 last");
+    // Only the replay document itself is fed whole; the grids that check the
+    // frame skip the rows it scrolls off a screen with no scrollback.
+    if (fed >= 2 * close_bytes.len) {
+        std.debug.print("close frame fed {d} bytes for a {d}-byte frame\n", .{ fed, close_bytes.len });
+        return error.TestUnexpectedResult;
+    }
+}
+
 test "a slash picker replaced by a smaller footer surface writes no scrollback clear" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 100, 20, 4);
