@@ -70,7 +70,7 @@ Every root `tests/e2e/*.test.ts` file needs these entries in the same change, an
 1. A positive integer weight in `tests/e2e/ci-shard-weights.json`: the file's run time on CI in seconds, rounded. CI splits the files into eight shards by weight.
 2. Exactly one classification in `scripts/pgso/corpus.json`: a training scenario, a verification scenario, or an intentional exclusion with its reason. The repository `AGENTS.md` explains how to choose.
 3. An entry in `tests/e2e/macos-platform-tests.json` when the file branches on `process.platform` or `platform()` being `darwin` or `linux`.
-4. A positive integer weight in `tests/e2e/macos-shard-weights.json`, in measured macOS seconds, when the file is listed in `tests/e2e/macos-platform-tests.json`.
+4. A positive integer weight in `tests/e2e/macos-shard-weights.json`, in measured macOS seconds, when the file is listed in `tests/e2e/macos-platform-tests.json`. A file too long to run twice inside one macOS shard's time limit also sets `"parts"`, such as `"parts": 2`: CI then runs its tests in that many parts, split by a hash of each test's name, and the file imports `describe`, `expect`, and `test` from `./e2e-part` instead of `bun:test`.
 
 CI runs each file in its own Bun process and tmux server through `tests/e2e/ci-run-files.sh` and retries a failure once. A file that passes only on retry is reported as a warning: treat it as a race to fix, not a pass.
 
