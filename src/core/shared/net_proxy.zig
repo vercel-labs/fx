@@ -78,6 +78,7 @@ const Parsed = union(enum) {
 /// reads it. Only the scheme and the host and credentials that std needs are
 /// kept, and no part of the URL is ever traced.
 fn parseInto(route: *Route, value: []const u8) Parsed {
+    if (value.len > max_proxy_url_bytes) return .invalid;
     var url_buf: [max_proxy_url_bytes]u8 = undefined;
     const url = if (std.mem.find(u8, value, "://") != null)
         value
@@ -141,13 +142,21 @@ fn loadRoute(route: *Route, lookup: Lookup, names: []const []const u8) void {
     }
 }
 
+/// How many bytes of the NO_PROXY value `list` fit in `limit` bytes as whole
+/// entries. A cut inside an entry would make a new one: `corp.example.com`
+/// cut to `corp.ex` sends every host under `corp.ex` direct.
+fn wholeEntriesLen(list: []const u8, limit: usize) usize {
+    if (list.len <= limit) return list.len;
+    return std.mem.findScalarLast(u8, list[0 .. limit + 1], ',') orelse 0;
+}
+
 /// Reads the proxy variables into `settings`. Pure apart from `lookup`.
 pub fn loadFrom(target: *Settings, lookup: Lookup) void {
     loadRoute(&target.http, lookup, &http_names);
     loadRoute(&target.https, lookup, &https_names);
     target.no_proxy_len = 0;
     if (firstSet(lookup, &no_proxy_names)) |found| {
-        const kept = @min(found.value.len, target.no_proxy_buf.len);
+        const kept = wholeEntriesLen(found.value, target.no_proxy_buf.len);
         @memcpy(target.no_proxy_buf[0..kept], found.value[0..kept]);
         target.no_proxy_len = kept;
         if (kept < found.value.len) {
@@ -359,6 +368,16 @@ const max_reply_head_bytes = 8192;
 /// head and not one byte past it, and hands the socket to std, which runs TLS
 /// to `host` on it and checks its certificate as on a direct connection.
 fn tunnel(client: *std.http.Client, route: *const Route, host: HostName, port: u16) ConnectError!*Connection {
+    return tunnelWithin(client, route, host, port, connect_reply_timeout);
+}
+
+/// How long fx waits for a proxy to answer its CONNECT. A proxy that takes
+/// the connection and never answers fails the tunnel after this, as a
+/// network error that the caller may retry.
+const connect_reply_timeout: std.Io.Duration = .fromSeconds(30);
+
+/// `tunnel`, waiting at most `reply_timeout` for the CONNECT reply.
+fn tunnelWithin(client: *std.http.Client, route: *const Route, host: HostName, port: u16, reply_timeout: std.Io.Duration) ConnectError!*Connection {
     const io = client.io;
     if (try client.connection_pool.findConnection(io, .{ .host = host, .port = port, .protocol = .tls })) |pooled| return pooled;
     if (comptime !net_connect.tunnels_supported) {
@@ -372,24 +391,20 @@ fn tunnel(client: *std.http.Client, route: *const Route, host: HostName, port: u
     var handed_off = false;
     defer if (!handed_off) stream.close(io);
 
-    var write_buf: [512]u8 = undefined;
-    var writer = stream.writer(io, &write_buf);
-    writeConnect(&writer.interface, host.bytes, port, proxy.authorization) catch {
-        traceTunnel(proxy, host, port, "send_failed", null);
-        return error.ProxyConnectFailed;
-    };
-    // One byte at a time, so the read stops at the end of the head and every
-    // later byte stays on the socket for TLS.
-    var read_buf: [1]u8 = undefined;
-    var reader = stream.reader(io, &read_buf);
-    var head_buf: [max_reply_head_bytes]u8 = undefined;
-    const head = readReplyHead(&reader.interface, &head_buf) catch |err| {
-        traceTunnel(proxy, host, port, @errorName(err), null);
-        return error.ProxyConnectFailed;
-    };
-    const status = replyStatus(head) orelse {
-        traceTunnel(proxy, host, port, "malformed_reply", null);
-        return error.ProxyConnectFailed;
+    const status = exchangeConnect(io, stream, host.bytes, port, proxy.authorization, reply_timeout) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        error.SendFailed => {
+            traceTunnel(proxy, host, port, "send_failed", null);
+            return error.ProxyConnectFailed;
+        },
+        error.MalformedReply => {
+            traceTunnel(proxy, host, port, "malformed_reply", null);
+            return error.ProxyConnectFailed;
+        },
+        else => {
+            traceTunnel(proxy, host, port, @errorName(err), null);
+            return error.ProxyConnectFailed;
+        },
     };
     switch (status) {
         200...299 => {},
@@ -444,14 +459,76 @@ fn writeConnect(w: *std.Io.Writer, host: []const u8, port: u16, authorization: ?
     try w.flush();
 }
 
-const ReadHeadError = error{ ReplyHeadTooLong, ProxyClosed, ReadFailed };
+const ExchangeError = error{ SendFailed, MalformedReply } || ReadHeadError;
+
+/// Sends CONNECT for `host:port` on `stream` and returns the status of the
+/// proxy's reply. std's socket reads have no deadline, so each read first
+/// waits for a byte in `ByteWait`: the exchange fails `timeout` after it
+/// starts, and ends with `error.Canceled` soon after its task is canceled.
+fn exchangeConnect(
+    io: std.Io,
+    stream: std.Io.net.Stream,
+    host: []const u8,
+    port: u16,
+    authorization: ?[]const u8,
+    timeout: std.Io.Duration,
+) ExchangeError!u16 {
+    const wait: ByteWait = .{ .io = io, .fd = stream.socket.handle, .started = .now(io, .awake), .timeout = timeout };
+    // A new connection's send buffer is empty, and the head is far smaller,
+    // so this write does not wait on the proxy.
+    var write_buf: [512]u8 = undefined;
+    var writer = stream.writer(io, &write_buf);
+    writeConnect(&writer.interface, host, port, authorization) catch {
+        if (writer.err) |err| if (err == error.Canceled) return error.Canceled;
+        return error.SendFailed;
+    };
+    // One byte at a time, so the read stops at the end of the head and every
+    // later byte stays on the socket for TLS.
+    var read_buf: [1]u8 = undefined;
+    var reader = stream.reader(io, &read_buf);
+    var head_buf: [max_reply_head_bytes]u8 = undefined;
+    const head = readReplyHead(&reader.interface, &head_buf, wait) catch |err| {
+        if (reader.err) |read_err| if (read_err == error.Canceled) return error.Canceled;
+        return err;
+    };
+    return replyStatus(head) orelse error.MalformedReply;
+}
+
+/// Waits until the proxy's socket has a byte to read, in slices of
+/// `net_connect.cancel_check_ms` with a cancel check after each.
+const ByteWait = struct {
+    io: std.Io,
+    fd: std.posix.fd_t,
+    started: std.Io.Clock.Timestamp,
+    timeout: std.Io.Duration,
+
+    const Error = error{ ReplyTimedOut, ReadFailed } || std.Io.Cancelable;
+
+    fn wait(w: ByteWait) Error!void {
+        const timeout_ms = w.timeout.toMilliseconds();
+        while (true) {
+            try w.io.checkCancel();
+            const waited_ms = w.started.untilNow(w.io).raw.toMilliseconds();
+            if (waited_ms >= timeout_ms) return error.ReplyTimedOut;
+            const slice_ms = @min(net_connect.cancel_check_ms, timeout_ms - waited_ms);
+            var fds = [_]std.posix.pollfd{.{ .fd = w.fd, .events = std.posix.POLL.IN, .revents = 0 }};
+            // A hang-up or error also wakes poll; the read after it fails.
+            const ready = std.posix.poll(&fds, @intCast(slice_ms)) catch return error.ReadFailed;
+            if (ready > 0) return;
+        }
+    }
+};
+
+const ReadHeadError = error{ ReplyHeadTooLong, ProxyClosed, ReadFailed } || ByteWait.Error;
 
 /// Reads a reply head into `buf` up to and including its blank line, and
-/// nothing after it.
-fn readReplyHead(r: *std.Io.Reader, buf: []u8) ReadHeadError![]const u8 {
+/// nothing after it. With `wait`, each byte waits there first, so the read
+/// ends by its deadline; a reader that never blocks needs none.
+fn readReplyHead(r: *std.Io.Reader, buf: []u8, wait: ?ByteWait) ReadHeadError![]const u8 {
     var len: usize = 0;
     while (true) {
         if (len == buf.len) return error.ReplyHeadTooLong;
+        if (r.bufferedLen() == 0) if (wait) |w| try w.wait();
         buf[len] = r.takeByte() catch |err| return switch (err) {
             error.EndOfStream => error.ProxyClosed,
             error.ReadFailed => error.ReadFailed,
@@ -586,6 +663,27 @@ test "NO_PROXY: CIDR and port entries match nothing, and * matches every host" {
     try std.testing.expect(!bypasses(null, "example.com"));
 }
 
+test "NO_PROXY: a value past its limit keeps only whole entries" {
+    try std.testing.expectEqual(@as(usize, 3), wholeEntriesLen("abc", 5));
+    try std.testing.expectEqual(@as(usize, 5), wholeEntriesLen("ab,cd,ef", 5));
+    try std.testing.expectEqual(@as(usize, 2), wholeEntriesLen("ab,cdef", 5));
+    try std.testing.expectEqual(@as(usize, 0), wholeEntriesLen("abcdef", 5));
+
+    // The limit falls inside `internal.corp.example.com`. Cut there, the
+    // entry would read `internal.co` and send every host under it direct.
+    var value: [max_no_proxy_bytes + 64]u8 = undefined;
+    const filler_len = max_no_proxy_bytes - 12;
+    @memset(value[0..filler_len], 'a');
+    const tail = ",internal.corp.example.com,10.0.0.0/8";
+    @memcpy(value[filler_len..][0..tail.len], tail);
+    const pairs = [_][2][]const u8{.{ "NO_PROXY", value[0 .. filler_len + tail.len] }};
+    FakeEnv.pairs = &pairs;
+    var s: Settings = .{};
+    loadFrom(&s, FakeEnv.get);
+    try std.testing.expectEqual(filler_len, s.no_proxy_len);
+    try std.testing.expect(!bypasses(noProxy(&s), "build.internal.co"));
+}
+
 test "loopback hosts go direct with or without NO_PROXY" {
     try std.testing.expect(bypasses(null, "localhost"));
     try std.testing.expect(bypasses("example.com", "LocalHost"));
@@ -626,6 +724,83 @@ test "CONNECT head: credentials go only in Proxy-Authorization, and none are sen
     try std.testing.expectEqualStrings("CONNECT api.example.com:8443 HTTP/1.1\r\nHost: api.example.com:8443\r\n\r\n", w.buffered());
 }
 
+test "proxy URL: one longer than max_proxy_url_bytes is not used" {
+    var url: [max_proxy_url_bytes + 1]u8 = @splat('a');
+    const prefix = "http://127.0.0.1:9/";
+    @memcpy(url[0..prefix.len], prefix);
+    for ([_]usize{ max_proxy_url_bytes, max_proxy_url_bytes + 1 }, [_]bool{ true, false }) |len, used| {
+        const pairs = [_][2][]const u8{.{ "HTTPS_PROXY", url[0..len] }};
+        FakeEnv.pairs = &pairs;
+        var s: Settings = .{};
+        loadFrom(&s, FakeEnv.get);
+        try std.testing.expectEqual(used, s.https.set);
+    }
+}
+
+/// A route to a proxy on `port` that has no password.
+fn testRoute(port: u16) Route {
+    var route: Route = .{ .set = true };
+    route.proxy = .{ .protocol = .plain, .host = .{ .bytes = "127.0.0.1" }, .port = port, .authorization = null, .supports_connect = false };
+    return route;
+}
+
+/// A client whose trusted roots count as loaded, for tunnels that end
+/// before TLS.
+fn testClient() std.http.Client {
+    var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    client.now = std.Io.Clock.real.now(std.testing.io);
+    return client;
+}
+
+test "a proxy that takes the connection and never answers CONNECT fails the tunnel by its deadline" {
+    if (comptime !net_connect.tunnels_supported) return error.SkipZigTest;
+    const io = std.testing.io;
+    // Nothing accepts on this listener, but the kernel still completes each
+    // connection to it: a proxy that says nothing.
+    var address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try address.listen(io, .{});
+    defer server.deinit(io);
+    const route = testRoute(server.socket.address.getPort());
+    var client = testClient();
+    defer client.deinit();
+
+    const timeout_ms = 200;
+    const started = std.Io.Clock.Timestamp.now(io, .awake);
+    try std.testing.expectError(error.ProxyConnectFailed, tunnelWithin(&client, &route, .{ .bytes = "model.test" }, 443, .fromMilliseconds(timeout_ms)));
+    const waited_ms = started.untilNow(io).raw.toMilliseconds();
+    try std.testing.expect(waited_ms >= timeout_ms);
+    try std.testing.expect(waited_ms < timeout_ms + 2_000);
+}
+
+fn tunnelToModelTest(client: *std.http.Client, route: *const Route) ConnectError!*Connection {
+    return tunnel(client, route, .{ .bytes = "model.test" }, 443);
+}
+
+test "a cancel ends a tunnel that waits for the CONNECT reply, as a cancel" {
+    if (comptime !net_connect.tunnels_supported) return error.SkipZigTest;
+    const io = std.testing.io;
+    var address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try address.listen(io, .{});
+    defer server.deinit(io);
+    const route = testRoute(server.socket.address.getPort());
+    var client = testClient();
+    defer client.deinit();
+
+    var task = try io.concurrent(tunnelToModelTest, .{ &client, &route });
+    const stream = try server.accept(io);
+    defer stream.close(io);
+    // Once the whole CONNECT head is here, the tunnel waits for the reply.
+    var in: [512]u8 = undefined;
+    var r = stream.reader(io, &in);
+    while (true) {
+        const line = try r.interface.takeDelimiterInclusive('\n');
+        if (std.mem.eql(u8, line, "\r\n")) break;
+    }
+    const started = std.Io.Clock.Timestamp.now(io, .awake);
+    try std.testing.expectError(error.Canceled, task.cancel(io));
+    try std.testing.expect(started.untilNow(io).raw.toMilliseconds() < 1_000);
+}
+
 test "CONNECT head: an IPv6 target is bracketed" {
     var buf: [128]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
@@ -636,7 +811,7 @@ test "CONNECT head: an IPv6 target is bracketed" {
 test "CONNECT reply: the head is read up to its blank line and the next bytes stay unread" {
     var r: std.Io.Reader = .fixed("HTTP/1.1 200 Connection established\r\nVia: p\r\n\r\n\x16\x03\x01rest");
     var buf: [max_reply_head_bytes]u8 = undefined;
-    const head = try readReplyHead(&r, &buf);
+    const head = try readReplyHead(&r, &buf, null);
     try std.testing.expectEqualStrings("HTTP/1.1 200 Connection established\r\nVia: p\r\n\r\n", head);
     try std.testing.expectEqualStrings("\x16\x03\x01rest", r.buffered());
 }
@@ -645,10 +820,10 @@ test "CONNECT reply: a head with no blank line within the limit, or a closed con
     var long: [64]u8 = @splat('a');
     var r: std.Io.Reader = .fixed(&long);
     var small: [32]u8 = undefined;
-    try std.testing.expectError(error.ReplyHeadTooLong, readReplyHead(&r, &small));
+    try std.testing.expectError(error.ReplyHeadTooLong, readReplyHead(&r, &small, null));
     var closed: std.Io.Reader = .fixed("HTTP/1.1 200 OK\r\n");
     var buf: [64]u8 = undefined;
-    try std.testing.expectError(error.ProxyClosed, readReplyHead(&closed, &buf));
+    try std.testing.expectError(error.ProxyClosed, readReplyHead(&closed, &buf, null));
 }
 
 test "CONNECT reply: the status code is read from the status line only" {
