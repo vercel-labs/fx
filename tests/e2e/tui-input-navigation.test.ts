@@ -227,9 +227,20 @@ function expectFilledAfterRail(row: string, width: number): void {
   const filled = backgroundColumns(row, width);
   expect(filled[0]).toBe(false);
   expect(filled.slice(1, width).every(Boolean)).toBe(true);
-  // The fill and the text end at the same column: no character sits in the
-  // column the fill leaves clear.
-  expect([...stripAnsi(row).trimEnd()].length).toBeLessThan(width);
+  // The text may reach the last column, which the fill covers too.
+  expect([...stripAnsi(row).trimEnd()].length).toBeLessThanOrEqual(width);
+}
+
+// The rows of the sent prompt that starts with `marker`, from its first row
+// to the row before the blank one after it.
+function sentPromptRows(rows: string[], marker: string): string[] {
+  const start = rows.findIndex((row) => stripAnsi(row).startsWith(`┃ ${marker}`));
+  expect(start).toBeGreaterThanOrEqual(0);
+  const prompt: string[] = [];
+  for (let index = start; index < rows.length && stripAnsi(rows[index]!).startsWith("┃ "); index += 1) {
+    prompt.push(rows[index]!);
+  }
+  return prompt;
 }
 
 test("selected slash row ignores the welcome header help hint", () => {
@@ -1968,34 +1979,44 @@ tmuxTest(
 tmuxTest(
   "message_background in settings.json fills sent prompts from the column after the rail to the last column, wrapped and after a resize",
   async () => {
-    const active = await startRailSession("message-background", ["FILLED_REPLY_OK"], {
+    const active = await startRailSession("message-background", ["FILLED_REPLY_OK", "FULL_ROW_REPLY_OK"], {
       message_background: true,
     });
     const prompt = "FILLED_PROMPT " + "the quick brown fox jumps over the lazy dog ".repeat(3).trim();
     await typeLiteral(active, prompt);
     await active.sendKeys("Enter");
-    await active.waitForText("FILLED_REPLY_OK", 20_000);
+    await active.waitForReplyAndTurnEnd("FILLED_REPLY_OK", 20_000);
+    // The rail, its space, and 78 characters: at 80 columns the last
+    // character is in the last column.
+    const fullRowPrompt = "FULL_ROW_PROMPT " + "x".repeat(62);
+    await typeLiteral(active, fullRowPrompt);
+    await active.sendKeys("Enter");
+    await active.waitForReplyAndTurnEnd("FULL_ROW_REPLY_OK", 20_000);
 
     for (const width of [80, 50]) {
       if (width !== 80) {
         await active.resizeWindow(width, 24);
-        await active.waitForPane((pane) => pane.includes("FILLED_REPLY_OK"), READY_TIMEOUT);
+        await active.waitForPane((pane) => pane.includes("FULL_ROW_REPLY_OK"), READY_TIMEOUT);
       }
       const escapes = await active.capturePaneEscapes();
       const rows = escapes.split("\n");
-      const start = rows.findIndex((row) => stripAnsi(row).startsWith("┃ FILLED_PROMPT"));
-      expect(start).toBeGreaterThanOrEqual(0);
-      let count = 0;
-      for (let index = start; index < rows.length && stripAnsi(rows[index]!).startsWith("┃ "); index += 1) {
-        expectFilledAfterRail(rows[index]!, width);
-        count += 1;
+      // Every sent-prompt row on screen, above the composer, is filled. At 50
+      // columns the first prompt's top rows can scroll above the screen.
+      const composerIndex = rows.findLastIndex((row) => isComposerLine(stripAnsi(row)));
+      expect(composerIndex).toBeGreaterThanOrEqual(0);
+      const sentRows = rows.slice(0, composerIndex).filter((row) => stripAnsi(row).startsWith("┃ "));
+      for (const row of sentRows) expectFilledAfterRail(row, width);
+      const fullRows = sentPromptRows(rows, "FULL_ROW_PROMPT");
+      if (width === 80) {
+        expect(sentPromptRows(rows, "FILLED_PROMPT").length).toBeGreaterThan(1);
+        expect(fullRows.length).toBe(1);
+        expect(stripAnsi(fullRows[0]!).trimEnd()).toBe(`┃ ${fullRowPrompt}`);
+      } else {
+        // The full row wraps on the narrower screen.
+        expect(fullRows.length).toBeGreaterThan(1);
       }
-      // The prompt wraps at both widths.
-      expect(count).toBeGreaterThan(1);
       // The composer has no fill.
-      const composer = rows.findLast((row) => isComposerLine(stripAnsi(row)));
-      expect(composer).toBeDefined();
-      expect(rowHasBackgroundSgr(composer!)).toBe(false);
+      expect(rowHasBackgroundSgr(rows[composerIndex]!)).toBe(false);
     }
 
     // A resumed session draws the saved prompt the same way.
@@ -2017,22 +2038,15 @@ tmuxTest(
       height: 24,
     });
     session = resumed;
-    await resumed.waitForText("FILLED_PROMPT", 20_000);
+    await resumed.waitForText("FULL_ROW_PROMPT", 20_000);
     const resumedRows = (await resumed.capturePaneEscapes()).split("\n");
-    const resumedStart = resumedRows.findIndex((row) =>
-      stripAnsi(row).startsWith("┃ FILLED_PROMPT"),
-    );
-    expect(resumedStart).toBeGreaterThanOrEqual(0);
-    let resumedCount = 0;
-    for (
-      let index = resumedStart;
-      index < resumedRows.length && stripAnsi(resumedRows[index]!).startsWith("┃ ");
-      index += 1
-    ) {
-      expectFilledAfterRail(resumedRows[index]!, 80);
-      resumedCount += 1;
-    }
-    expect(resumedCount).toBeGreaterThan(1);
+    const resumedPrompt = sentPromptRows(resumedRows, "FILLED_PROMPT");
+    for (const row of resumedPrompt) expectFilledAfterRail(row, 80);
+    expect(resumedPrompt.length).toBeGreaterThan(1);
+    const resumedFull = sentPromptRows(resumedRows, "FULL_ROW_PROMPT");
+    expect(resumedFull.length).toBe(1);
+    expectFilledAfterRail(resumedFull[0]!, 80);
+    expect(stripAnsi(resumedFull[0]!).trimEnd()).toBe(`┃ ${fullRowPrompt}`);
     await resumed.sendText("/quit");
   },
   60_000,
