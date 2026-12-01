@@ -4637,6 +4637,59 @@ tmuxTest(
 );
 
 tmuxTest(
+  "a Codex sign-in that opens over Ctrl+P gives the draft back, and the next key is kept",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-signin-over-ctrl-p-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const tracePath = join(home, "trace.log");
+    let refreshArrived!: () => void;
+    const arrived = new Promise<void>((resolve) => {
+      refreshArrived = resolve;
+    });
+    let releaseRefresh!: () => void;
+    const released = new Promise<void>((resolve) => {
+      releaseRefresh = resolve;
+    });
+    gateway = startFakeGateway([]);
+    chatgptOauth = startFakeChatGptOAuth({
+      rejectRefresh: true,
+      beforeRefreshResponse: async () => {
+        refreshArrived();
+        await released;
+      },
+    });
+    writeSeededChatGptLogin(home, chatgptOauth.accessToken, Date.now() - 60_000);
+    session = await startFx(home, stderrPath, gateway, undefined, tracePath, {
+      ...chatgptOauth.env,
+      FX_TRACE_SCOPES: "input,auth",
+    });
+    await session.waitForComposer(TIMEOUT);
+
+    // The switch's refresh waits, so its sign-in opens later, on its own.
+    await session.sendText("/provider codex");
+    await arrived;
+    await session.sendLiteral("keep my draft");
+    await session.waitForText("keep my draft", TIMEOUT);
+    await session.sendKeys("C-p");
+    await session.waitForPane((pane) => !pane.includes("keep my draft") && pane.includes("Models"), TIMEOUT);
+    await session.sendLiteral("gpt");
+    await session.waitForPane((pane) => pane.split("\n").some((line) => line.trim() === "┃ gpt"), TIMEOUT);
+    releaseRefresh();
+    await waitForTrace(tracePath, "menu closed and its query cleared reason=auth_picker_opened menu=model query_bytes=3");
+
+    // The sign-in ends with no key pressed in fx.
+    await completeDisplayedCodexLogin(session, chatgptOauth);
+    await session.waitForPane((pane) => !pane.includes("Authorize with Codex") && pane.includes("keep my draft"), TIMEOUT);
+    await session.sendLiteral("x");
+    await session.waitForText("keep my draftx", TIMEOUT);
+    expect(readFileSync(tracePath, "utf8")).not.toContain("discarding borrowed composer");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+tmuxTest(
   "a rejected Grok refresh retires the session without using Gateway credentials",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-grok-rejected-refresh-"));
