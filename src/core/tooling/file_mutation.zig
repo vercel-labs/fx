@@ -1548,9 +1548,6 @@ fn verifyAndReadPreimage(
             return .{ .semantic_failure = "file mutation preparation failed: unable to read the approved preimage" };
         },
     };
-    if (content.len > max_content_bytes) {
-        return .{ .semantic_failure = file_too_large_message };
-    }
 
     var content_hasher = std.crypto.hash.sha2.Sha256.init(.{});
     content_hasher.update(content);

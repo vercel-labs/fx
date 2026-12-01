@@ -2525,9 +2525,9 @@ pub fn finishGatedSetting(app: anytype, taken: *app_hook_gate_runtime.Taken) !vo
         const effort = change.effort orelse return error.MissingPickedEffort;
         const target = session_commands.Commands(@TypeOf(app.*)).modelChoiceTarget(app) orelse agents.screenAgentOf(app);
         if (change.setting == .effort) {
-            return session_commands.Commands(@TypeOf(app.*)).continuePickedModel(app, target, pick, effort);
+            return session_commands.Commands(@TypeOf(app.*)).continuePickedModel(app, target, pick, effort, null);
         }
-        return session_commands.Commands(@TypeOf(app.*)).startPickedModel(app, target, pick, effort);
+        return session_commands.Commands(@TypeOf(app.*)).startPickedModel(app, target, pick, effort, null);
     }
     try applySettingFromGate(app, change);
 }

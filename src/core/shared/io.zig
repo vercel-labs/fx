@@ -1551,8 +1551,8 @@ pub fn copyFileAtomic(alloc: std.mem.Allocator, source_path: []const u8, dest_pa
         var transfer_buf: [64 * 1024]u8 = undefined;
         while (true) {
             const n = try reader.interface.readSliceShort(&transfer_buf);
-            if (n == 0) break;
             try dest.writeStreamingAll(zio, transfer_buf[0..n]);
+            if (n < transfer_buf.len) break;
         }
         try dest.sync(zio);
     }
