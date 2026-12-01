@@ -1317,8 +1317,8 @@ fn hashNamed(parent: std.Io.Dir, name: []const u8) ![64]u8 {
     var chunk: [io_buffer_bytes]u8 = undefined;
     while (true) {
         const count = try reader.interface.readSliceShort(&chunk);
-        if (count == 0) break;
         hasher.update(chunk[0..count]);
+        if (count < chunk.len) break;
     }
     var digest: [Sha256.digest_length]u8 = undefined;
     hasher.final(&digest);
@@ -1326,6 +1326,25 @@ fn hashNamed(parent: std.Io.Dir, name: []const u8) ![64]u8 {
 }
 
 const testing = std.testing;
+
+test "FXC-2597: hashNamed hashes a file at each read chunk edge" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data = try testing.allocator.alloc(u8, io_buffer_bytes + 1);
+    defer testing.allocator.free(data);
+    @memset(data, 'z');
+    const sizes = [_]usize{ 0, io_buffer_bytes - 1, io_buffer_bytes, io_buffer_bytes + 1 };
+    for (sizes) |size| {
+        try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "edge.bin", .data = data[0..size] });
+        var hasher = Sha256.init(.{});
+        hasher.update(data[0..size]);
+        var digest: [Sha256.digest_length]u8 = undefined;
+        hasher.final(&digest);
+        const expected = std.fmt.bytesToHex(digest, .lower);
+        const got = try hashNamed(tmp.dir, "edge.bin");
+        try testing.expectEqualStrings(&expected, &got);
+    }
+}
 
 test "the bring-back script is pinned byte for byte (V9)" {
     try testing.expectEqualStrings(
