@@ -146,7 +146,7 @@ test "a waiter traces lock waiting once for a real wait and never for a try-lock
     defer tmp.cleanup();
     var dir: io_mod.VerifiedDir = .{ .dir = try tmp.dir.openDir(testing.io, ".", .{ .iterate = true }) };
     defer dir.close();
-    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", alloc);
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(root);
 
     var held = try acquire(&dir, "test.lock", io_mod.awakeMilliTimestamp(), 0, .{}, "locktest", "held");
@@ -167,9 +167,7 @@ test "a waiter traces lock waiting once for a real wait and never for a try-lock
         debug_trace.shutdown();
         var file = try std.Io.Dir.openFileAbsolute(testing.io, trace_path, .{});
         defer file.close(testing.io);
-        var read_buf: [4096]u8 = undefined;
-        var reader = file.reader(testing.io, &read_buf);
-        const trace = try reader.interface.allocRemaining(alloc, .limited(64 * 1024));
+        const trace = try io_mod.readFileToEnd(alloc, &file, 64 * 1024);
         defer alloc.free(trace);
         try testing.expectEqual(case.waiting_lines, std.mem.count(u8, trace, "waiter lock waiting"));
         try testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "waiter lock given up"));

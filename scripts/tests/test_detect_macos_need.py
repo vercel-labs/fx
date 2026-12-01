@@ -502,6 +502,7 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
             "run_id": "9006",
             "head_repo": None,
             "repository": "vercel-labs/fx",
+            "state": None,
         },
         {
             "name": "merge_group",
@@ -513,6 +514,7 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
             "run_id": "9009",
             "head_repo": None,
             "repository": "vercel-labs/fx",
+            "state": None,
         },
     )
 
@@ -1220,6 +1222,19 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
             text = "on:\n  pull_request:\n    types: [labeled]\njobs:\n  model:\n" + guarded + f"    {key}\n"
             with self.subTest(key=key), self.assertRaises(AssertionError):
                 self._problems_with("tla-mods.yml", text)
+
+    def test_cases_give_non_pr_events_no_pull_request(self) -> None:
+        # FXC-2594: a push, a manual dispatch, or a merge queue run has no pull
+        # request, so its state, number, and head repository are null, as in
+        # GitHub Actions; the evaluator would read a missing state as open.
+        for case in self.CASES:
+            if case["event_name"] == "pull_request":
+                continue
+            with self.subTest(case=case["name"]):
+                self.assertIn("state", case)
+                self.assertIsNone(case["state"])
+                self.assertIsNone(case["pr_number"])
+                self.assertIsNone(case["head_repo"])
 
     def test_g_eval_gha_value_discards_dead_branch_always_in_parens_and_args(self) -> None:
         opened = self.CASES[0]
