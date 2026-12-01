@@ -168,26 +168,19 @@ fn groupedFirstLine(window_start: usize, token_pass_rows: usize, match_count: us
     return @min(line, (match_count + group_heading_rows) -| body_rows);
 }
 
+/// The menu holds the rows the whole catalog takes with nothing typed and
+/// every provider shown, so neither a query nor a provider tab moves the
+/// composer. Every narrower view is laid out inside those rows.
 pub fn menuRowCount(projection: ModelMenuProjection, _: u16, max_rows: u16) u16 {
-    return @max(ModelMenuLayout.build(projection, max_rows).row_count, stableRowCount(projection, max_rows));
+    var whole = projection;
+    whole.query = "";
+    whole.provider_index = @backingInt(model_cache_runtime.ModelProviderFilter.all);
+    return ModelMenuLayout.build(whole, max_rows).row_count;
 }
 
-/// The rows the menu holds for every model of the catalog, so typing a
-/// query never shrinks it under the composer.
-fn stableRowCount(projection: ModelMenuProjection, row_budget: u16) u16 {
-    if (row_budget <= header_rows + roomy_top_gap_rows) return 0;
-    const first_item_row = header_rows + roomy_top_gap_rows;
-    const item_budget = row_budget - first_item_row;
-    var unfiltered = projection;
-    unfiltered.query = "";
-    const headings: usize = if (tokenPassLeadCount(unfiltered, unfiltered.filteredItemCount()) != null) group_heading_rows else 0;
-    const body: u16 = @intCast(@min(projection.items.len + headings, item_budget, max_visible_items));
-    const show_status = loadedCatalogStatusText(projection.catalog_state) != null and item_budget - body >= status_gap_rows + 1;
-    return first_item_row + body + @intFromBool(show_status) * (status_gap_rows + 1);
-}
-
+/// The models navigation pages by: those the drawn menu shows.
 pub fn visibleNavigationItemsForBudget(projection: ModelMenuProjection, row_budget: u16) u16 {
-    return ModelMenuLayout.build(projection, row_budget).visible_items;
+    return ModelMenuLayout.build(projection, menuRowCount(projection, 0, row_budget)).visible_items;
 }
 
 pub inline fn composeModelMenuRow(
@@ -818,6 +811,53 @@ test "model menu places catalog note after an item gap and preserves the heading
     var status = try composeModelMenuRow(alloc, projection, 5, 120, rows);
     defer status.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, status.items, "Note: Gateway catalog is authenticated with an API key") != null);
+}
+
+test "model menu holds its height while a query or a provider tab narrows it" {
+    const alloc = std.testing.allocator;
+    // Nineteen models fill a 22-row budget, so the catalog note has no room;
+    // a query that leaves fewer models must not grow the menu to show it.
+    var items: [19]model_cache_runtime.ModelMenuItem = undefined;
+    var ids: [19][24]u8 = undefined;
+    for (&items, &ids, 0..) |*item, *id, index| {
+        item.* = .{
+            .id = try std.mem.print(id, "{s}/model-{d:0>2}", .{ if (index < 4) "anthropic" else "openai", index }),
+            .provider = if (index < 4) "anthropic" else "openai",
+            .capabilities = .{},
+            .token_pass = index < 2,
+        };
+    }
+    var projection: ModelMenuProjection = .{
+        .active = true,
+        .load_state = .ready,
+        .items = &items,
+        .catalog_state = .{ .access_level = .authenticated, .source = .ai_gateway_api_key },
+    };
+    const budget: u16 = 22;
+    const full = menuRowCount(projection, 120, budget);
+    try std.testing.expectEqual(@as(u16, 21), full);
+    for ([_][]const u8{ "model-1", "model-0", "zzz" }) |query| {
+        projection.query = query;
+        try std.testing.expectEqual(full, menuRowCount(projection, 120, budget));
+    }
+
+    // A Token Pass team groups the whole list under two headings; a single
+    // provider's tab keeps those rows instead of shrinking under the composer.
+    projection.query = "";
+    projection.token_pass = true;
+    const grouped = menuRowCount(projection, 120, 40);
+    projection.provider_index = @backingInt(model_cache_runtime.ModelProviderFilter.anthropic);
+    try std.testing.expectEqual(grouped, menuRowCount(projection, 120, 40));
+    for (0..grouped) |index| {
+        var row = try composeModelMenuRow(alloc, projection, @intCast(index), 120, grouped);
+        row.deinit(alloc);
+    }
+    try std.testing.expectEqual(@as(u16, 4), visibleNavigationItemsForBudget(projection, 40));
+
+    // A catalog that has not loaded keeps the state row's height.
+    projection.load_state = .failed;
+    projection.provider_index = 0;
+    try std.testing.expectEqual(@as(u16, 3), menuRowCount(projection, 120, 40));
 }
 
 test "configured model menu identifies profile settings without Gateway sign-in" {
