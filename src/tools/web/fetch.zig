@@ -177,8 +177,10 @@ const OutputView = struct {
 };
 
 fn fetchConvertedOutcome(ctx: tool_dispatch.DispatchContext, url: []const u8, transport: http_fetch.Transport) tool_dispatch.DispatchError!FetchOutcome {
-    var target = url_policy.normalize(ctx.allocator, url) catch |err| {
-        return .{ .failure = try fetchFailureBody(ctx.allocator, err, url) };
+    var target = url_policy.normalize(ctx.allocator, url) catch |err| switch (err) {
+        // `url_policy.normalize` uses `std.Io.Writer.Allocating`, which reports OOM as `WriteFailed`.
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+        else => return .{ .failure = try fetchFailureBody(ctx.allocator, err, url) },
     };
     defer target.deinit(ctx.allocator);
 
@@ -645,6 +647,59 @@ test "web_fetch requires only url and rejects unknown fields" {
     try expectDecodeFailure("{\"prompt\":\"extract\"}", "web_fetch field \"prompt\" is not allowed");
     try expectDecodeFailure("{\"url\":\"https://example.com\",\"prompt\":\"extract\"}", "web_fetch field \"prompt\" is not allowed");
     try expectDecodeFailure("{\"url\":\"https://example.com\",\"extra\":true}", "web_fetch field \"extra\" is not allowed");
+}
+
+test "FXC-2450: fetchConvertedOutcome returns OutOfMemory when URL normalization runs out of memory" {
+    const alloc = std.testing.allocator;
+    var transport = MockTransport{};
+    defer transport.deinit(alloc);
+
+    // Only the first allocation fails, and it is inside url_policy.normalize.
+    // FailingAllocator would also fail the failure body that the bug builds.
+    const FailFirst = struct {
+        backing: Allocator,
+        calls: usize = 0,
+        induced: bool = false,
+
+        fn allocator(self: *@This()) Allocator {
+            return .{ .ptr = self, .vtable = &.{ .alloc = allocFn, .resize = resizeFn, .remap = remapFn, .free = freeFn } };
+        }
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            if (self.calls == 1) {
+                self.induced = true;
+                return null;
+            }
+            return self.backing.rawAlloc(len, alignment, ret_addr);
+        }
+        fn resizeFn(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawResize(mem, alignment, new_len, ret_addr);
+        }
+        fn remapFn(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawRemap(mem, alignment, new_len, ret_addr);
+        }
+        fn freeFn(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(mem, alignment, ret_addr);
+        }
+    };
+    var fail_first = FailFirst{ .backing = alloc };
+    try std.testing.expectError(
+        error.OutOfMemory,
+        fetchConvertedOutcome(.{ .allocator = fail_first.allocator() }, "https://example.com/docs", transport.transport()),
+    );
+    try std.testing.expect(fail_first.induced);
+
+    const outcome = try fetchConvertedOutcome(.{ .allocator = alloc }, "ftp://example.com", transport.transport());
+    const body = switch (outcome) {
+        .failure => |value| value,
+        .success => return error.TestUnexpectedResult,
+    };
+    defer alloc.free(body);
+    try std.testing.expect(std.mem.find(u8, body, "UnsupportedScheme") != null);
 }
 
 test "web_fetch validates known public HTTP URLs only" {

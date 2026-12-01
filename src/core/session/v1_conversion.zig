@@ -781,7 +781,7 @@ pub fn readMember(gpa: Allocator, store: *session_store.Store, locked: *Locked, 
         // A legacy snapshot: v1's older reader reads it whole.
         .too_large => try readOlderFormat(a, store, locked, &member, problem),
         .bytes => |bytes| {
-            if (!(std.json.validate(a, bytes) catch false)) return problem.set("session.json is not valid JSON", .{});
+            if (!(try std.json.validate(a, bytes))) return problem.set("session.json is not valid JSON", .{});
             if (try isConversationMetadata(a, bytes)) {
                 try readConversation(a, locked, bytes, &member, problem, rules);
             } else try readOlderFormat(a, store, locked, &member, problem);
@@ -967,7 +967,7 @@ const FrameReader = struct {
             error.OutOfMemory => return err,
             error.InvalidConversationFrame => return reader.problem.set("events.jsonl line {d} {s}", .{
                 reader.line,
-                if (std.json.validate(reader.arena, std.mem.trimEnd(u8, bytes, "\n")) catch false) "is not a valid event" else "is not valid JSON",
+                if (try std.json.validate(reader.arena, std.mem.trimEnd(u8, bytes, "\n"))) "is not a valid event" else "is not valid JSON",
             }),
         };
         if (envelope.seq != reader.last_seq + 1) return reader.problem.set("events.jsonl line {d} is out of order", .{reader.line});
@@ -1598,6 +1598,40 @@ test "FXC-2254: kindOf, parentOf, and isConversationMetadata return OutOfMemory 
         ),
     );
     try std.testing.expect(meta_failing.has_induced_failure);
+}
+
+test "FXC-2450: FrameReader.frame returns OutOfMemory when event validation runs out of memory" {
+    const alloc = testing_allocator.no_resize;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var problem: Problem = .{};
+    var dir: io_mod.VerifiedDir = undefined;
+    // Deep nesting makes std.json.validate allocate its bitstack. The line
+    // never closes, so it is not valid JSON.
+    const line = "{\"pad\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1";
+
+    var saw_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 128) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(arena.allocator(), .{ .fail_index = fail_index });
+        var reader = FrameReader{
+            .arena = failing.allocator(),
+            .dir = &dir,
+            .id = "v1oomframe1",
+            .problem = &problem,
+            .builder = undefined,
+            .line = 1,
+        };
+        const res = reader.frame(line);
+        if (!failing.has_induced_failure) {
+            try std.testing.expectError(error.InvalidSessionFormat, res);
+            try std.testing.expectEqualStrings("events.jsonl line 1 is not valid JSON", problem.text());
+            break;
+        }
+        try std.testing.expectError(error.OutOfMemory, res);
+        saw_oom = true;
+    }
+    try std.testing.expect(saw_oom);
 }
 
 /// Fails only the allocation at `target`, so a later allocation cannot hide
