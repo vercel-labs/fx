@@ -321,6 +321,7 @@ scenario("a crashed session opened from the /resume picker tells the agent which
 for (const [name, settings, listed] of [
   ["with the experiment off", { tool_placement: { monitor: "toolbox" } }, false],
   ["with the shell tool denied", { ...ON, tool_placement: { monitor: "toolbox" }, permission: { shell: "deny" } }, false],
+  ["with the monitor tool denied", { ...ON, tool_placement: { monitor: "toolbox" }, permission: { monitor: "deny" } }, false],
   ["with the experiment on", { ...ON, tool_placement: { monitor: "toolbox" } }, true],
 ] as const) {
   test.skipIf(!tmuxAvailable())(`toolbox placement lists the monitor tool only where it is offered: ${name}`, async () => {
@@ -341,7 +342,7 @@ for (const [name, settings, listed] of [
       await shell.session.sendText("Say hello.");
       await shell.session.waitForText("HELLO_TOOLBOX", 30_000);
       const menu = toolboxMenu(profile);
-      if ("permission" in settings) expect(offeredTools(profile)).not.toContain("shell");
+      if ((settings as { permission?: Record<string, string> }).permission?.shell) expect(offeredTools(profile)).not.toContain("shell");
       // The menu is there, with the default tool behind it, so a missing
       // monitor line is a real absence.
       expect(menu).toContain("- install_skill:");
@@ -350,9 +351,7 @@ for (const [name, settings, listed] of [
       // Open gives its definition and run lists the monitors only where the
       // tool is offered.
       expect(toolResult(profile, "open_monitor").includes("Watch something that takes time")).toBe(listed);
-      // A run is judged by the bash and terminal keys; a rule keyed shell
-      // does not reach it yet (FXC-2496), so that case checks no run.
-      if (!("permission" in settings)) expect(toolResult(profile, "run_monitor").includes("No monitors")).toBe(listed);
+      expect(toolResult(profile, "run_monitor").includes("No monitors")).toBe(listed);
       passed = true;
     } finally {
       await profile.close(!passed);
