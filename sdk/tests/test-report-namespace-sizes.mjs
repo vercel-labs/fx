@@ -220,6 +220,19 @@ test("a WASM LEB128 number longer than 10 bytes is refused", () => {
   assertRefuses(run(file, "eleven-byte-uleb.wasm", { timeoutMs: LOOP_TIMEOUT_MS }), "a LEB128 number at byte 9 runs past 10 bytes");
 });
 
+test("a table64 import whose maximum is larger than a safe integer is skipped, and the module is reported", () => {
+  // One table import: module "m", field "t", funcref, table64 limits with a
+  // maximum of 2^64 - 1 in 10 bytes. The report skips limits without using them.
+  const maxU64 = [...new Array(9).fill(0xff), 0x01];
+  const tableImport = [1, ...wasmName("m"), ...wasmName("t"), 1, 0x70, 0x05, 0x00, ...maxU64];
+  const module = wasm(["core.agent.run"]);
+  const file = Buffer.concat([module.subarray(0, WASM_HEADER.length), Buffer.from(wasmSection(2, tableImport)), module.subarray(WASM_HEADER.length)]);
+  assertReports(run(file, "table64-import.wasm", { timeoutMs: LOOP_TIMEOUT_MS }), [
+    "Total code: 3 bytes in 1 functions.",
+    "| `core.agent` | 3 | 100.0% | 1 |",
+  ]);
+});
+
 test("a sectionless ELF64 is refused with the no-.symtab message", () => {
   // No section header table: e_shoff, e_shentsize, and e_shnum are all 0.
   const file = Buffer.alloc(ELF_HEADER_BYTES);

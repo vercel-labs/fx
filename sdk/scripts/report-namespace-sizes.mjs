@@ -119,6 +119,17 @@ class ByteCursor {
     return value;
   }
 
+  // Skips a LEB128 number the report does not use, such as a table64 or
+  // memory64 limit, which may be larger than a safe integer.
+  skipUleb128() {
+    const start = this.offset;
+    for (let read = 1; this.readByte() & 0x80; read++) {
+      if (read === WASM_MAX_LEB128_BYTES) {
+        throw new Error(`a LEB128 number at byte ${start} runs past ${WASM_MAX_LEB128_BYTES} bytes`);
+      }
+    }
+  }
+
   readName() {
     const length = this.readUleb128();
     this.requireBytes(length);
@@ -173,8 +184,8 @@ function readWasmSections(bytes) {
 
 function skipLimits(cursor) {
   const flags = cursor.readByte();
-  cursor.readUleb128();
-  if (flags & WASM_LIMITS_HAS_MAX) cursor.readUleb128();
+  cursor.skipUleb128();
+  if (flags & WASM_LIMITS_HAS_MAX) cursor.skipUleb128();
 }
 
 function skipImportDescriptor(cursor, kind) {
