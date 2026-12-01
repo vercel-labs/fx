@@ -4623,6 +4623,8 @@ test "ACP profileMcpServers loads mod MCP servers and clash notes through shared
 }
 
 test "FXC-2245: ACP history replay uses display_output when present and falls back to output" {
+    const new_output = "Path not found: nowhere&quot;dir";
+    const old_output = "Path not found: old&quot;dir";
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4645,18 +4647,18 @@ test "FXC-2245: ACP history replay uses display_output when present and falls ba
             .tool_call_id = @constCast("call_new"),
             .tool_name = @constCast("read_file"),
             .status = .failure,
-            .output = @constCast("Path not found: nowhere&quot;dir"),
+            .output = @constCast(new_output),
             .display_output = @constCast("Path not found: nowhere\"dir"),
-            .output_bytes = 31,
-            .stored_output_bytes = 31,
+            .output_bytes = new_output.len,
+            .stored_output_bytes = new_output.len,
         },
         .{
             .tool_call_id = @constCast("call_old"),
             .tool_name = @constCast("read_file"),
             .status = .failure,
-            .output = @constCast("Path not found: old&quot;dir"),
-            .output_bytes = 27,
-            .stored_output_bytes = 27,
+            .output = @constCast(old_output),
+            .output_bytes = old_output.len,
+            .stored_output_bytes = old_output.len,
         },
     };
     var steps = [_]types.ToolExecutionStep{.{
