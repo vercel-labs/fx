@@ -22,10 +22,13 @@ JOB_HEADER = re.compile(r"^  ([A-Za-z0-9_-]+):[ \t]*(?:#.*)?\n", re.MULTILINE)
 
 
 def workflow_files(folder: pathlib.Path = WORKFLOWS) -> list[pathlib.Path]:
-    """Every workflow GitHub runs from `folder`: its *.yml and *.yaml files.
-    A directory with such a name is not a workflow."""
+    """Every workflow GitHub runs from `folder`: its *.yml and *.yaml regular
+    files. A directory or a link with such a name is not a workflow."""
     return sorted(
-        path for suffix in WORKFLOW_SUFFIXES for path in folder.glob(f"*{suffix}") if path.is_file()
+        path
+        for suffix in WORKFLOW_SUFFIXES
+        for path in folder.glob(f"*{suffix}")
+        if path.is_file() and not path.is_symlink()
     )
 
 

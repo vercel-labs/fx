@@ -60,6 +60,8 @@ class WorkflowFilesTests(unittest.TestCase):
                 (folder / name).write_text("", encoding="utf-8")
             (folder / "x.yml").mkdir()
             (folder / "y.yaml").mkdir()
+            # A link is not a regular file, even when it points at one.
+            (folder / "z.yml").symlink_to(folder / "a.yml")
             self.assertEqual(["a.yml", "b.yaml"], [path.name for path in workflow_files(folder)])
 
     def test_the_real_folder_has_workflows(self) -> None:

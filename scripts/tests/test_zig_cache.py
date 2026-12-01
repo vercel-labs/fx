@@ -119,6 +119,8 @@ ON_PUSH = "on:\n  push:\n    branches: [main]\n  pull_request:\njobs:\n"
 class ZigCacheTests(unittest.TestCase):
     def test_every_job_restores_a_cache_main_saves(self) -> None:
         workflows = {path.name: path.read_text(encoding="utf-8") for path in workflow_files()}
+        # An empty read would pass with nothing checked.
+        self.assertIn("ci.yml", workflows)
         self.assertEqual([], zig_cache_problems(workflows))
 
     def test_a_key_main_saves_passes(self) -> None:

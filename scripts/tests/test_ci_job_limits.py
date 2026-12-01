@@ -126,6 +126,19 @@ class CiJobLimitTests(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     unlimited_jobs(workflow)
 
+    def test_the_time_limit_rule_lives_in_one_place(self) -> None:
+        # problems() takes its time limits from unlimited_jobs(), so a check
+        # of its own cannot come back with another rule: it would let a "²"
+        # limit raise, or flag a reusable workflow call.
+        workflow = (
+            "on:\n  pull_request:\njobs:\n"
+            "  build:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 30\n    steps:\n      - run: make\n"
+            "  odd:\n    runs-on: ubuntu-24.04\n    timeout-minutes: \u00b2\n    steps:\n      - run: make\n"
+            "  call:\n    uses: ./.github/workflows/other.yml\n"
+        )
+        self.assertEqual(["odd"], unlimited_jobs(workflow))
+        self.assertEqual(["odd has no timeout-minutes"], problems(workflow))
+
     def test_a_reusable_workflow_call_needs_no_time_limit(self) -> None:
         workflow = "on: push\njobs:\n  gate:\n    uses: ./.github/workflows/ci.yml\n  run:\n    runs-on: ubuntu-24.04\n    steps: []\n"
         self.assertEqual(["run"], unlimited_jobs(workflow))
