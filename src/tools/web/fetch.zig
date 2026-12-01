@@ -390,7 +390,6 @@ fn convertSuccess(alloc: Allocator, success: http_fetch.Success) !ConvertedFetch
     classification.mime_type = &.{};
     errdefer alloc.free(mime_type);
     const final_url = try alloc.dupe(u8, success.final_url);
-    errdefer alloc.free(final_url);
     return .{
         .final_url = final_url,
         .status = success.status,
@@ -692,6 +691,7 @@ test "FXC-2450: fetchConvertedOutcome returns OutOfMemory when URL normalization
 test "FXC-2539: web_fetch transport failure path returns OutOfMemory at every allocation index" {
     const alloc = testing_allocator.no_resize;
 
+    var saw_oom = false;
     var saw_non_oom = false;
     var fail_index: usize = 0;
     while (fail_index < 256) : (fail_index += 1) {
@@ -704,7 +704,9 @@ test "FXC-2539: web_fetch transport failure path returns OutOfMemory at every al
             saw_non_oom = true;
             break;
         }
+        saw_oom = true;
     }
+    try std.testing.expect(saw_oom);
     try std.testing.expect(saw_non_oom);
 
     // A socket's WriteFailed is a failed fetch, not out of memory, and keeps its failure body.
