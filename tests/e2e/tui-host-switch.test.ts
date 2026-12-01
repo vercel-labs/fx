@@ -8053,6 +8053,88 @@ describe("a subagent's wait shows in the view the person is on", () => {
     TIMEOUT,
   );
 
+  // Main and the subagent run different models. The subagent's refused request
+  // raises the wait card, and its "Change model" picker marks the subagent's
+  // model, not main's, so Enter at once retries the subagent on its own model.
+  async function changeModelAnchorsOnSubagent(agent: string, childModel: string, models: Array<{ id: string; type: "language"; tags: string[] }>) {
+    const marker = `WAIT_ANCHOR_${agent.toUpperCase()}`;
+    const plain = (line: string) => line.replace(/\x1b\[[0-9;]*m/g, "");
+    let childCalls = 0;
+    await withFx(
+      async (body) => {
+        if (!isMainRequest(body)) {
+          childCalls += 1;
+          if (childCalls === 1) return refused();
+          return text(`child_anchor_${agent}`, `${marker}_DONE`);
+        }
+        if (!body.includes(`"main_${agent}"`)) {
+          return toolCall(`main_${agent}`, "subagent", { request: { action: "message", agent, model: childModel, message: marker } });
+        }
+        return text(`main_${agent}_done`, `${marker}_MAIN_DONE`);
+      },
+      async (session, context) => {
+        await session.sendText(`SWITCH_USER ${marker}_TASK`);
+        await session.waitForText(`${marker}_MAIN_DONE`, 30_000);
+        const card = await session.waitForPane(
+          (pane) => pane.includes(`${agent}: The provider rejected this request`) && pane.includes("Change model"),
+          30_000,
+        );
+        await session.sendKeys(cardDigit(card, "Change model"));
+        await session.waitForPane((pane) => composerContains(pane, "/model") && pane.includes(childModel), 15_000);
+        const picker = (await session.capturePaneEscapes()).split("\n");
+        const childRow = picker.find((line) => plain(line).includes(childModel));
+        expect(childRow?.includes("\x1b[1m")).toBe(true);
+        const mainRow = picker.find((line) => plain(line).trim() === FAKE_GATEWAY_MODEL);
+        expect(mainRow).toBeDefined();
+        expect(mainRow?.includes("\x1b[1m")).toBe(false);
+        await session.sendKeys("Enter");
+        const childRequests = () => context.requests.filter((request) => request.body.includes(marker) && !isMainRequest(request.body));
+        await until(`${agent}'s retry`, () => childRequests().length >= 2, 30_000);
+        expect(childRequests()[1]?.headers.get("ai-language-model-id")).toBe(childModel);
+        await session.sendText("/quit");
+        expect(await session.waitForSessionEnd(15_000)).toBe(true);
+        const status = session.paneStatus();
+        expect(status.dead).toBe(true);
+        expect(status.status).toBe(0);
+        expect(readFileSync(context.stderrPath!, "utf8")).toBe("");
+      },
+      undefined,
+      false,
+      {},
+      { models },
+      "",
+      true,
+    );
+  }
+
+  test(
+    "wait card: Change model opens on the subagent's model, and Enter at once retries the subagent on it",
+    async () => {
+      await changeModelAnchorsOnSubagent("lister", "openai/gpt-5-mini", [
+        { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+        { id: "openai/gpt-5-mini", type: "language", tags: ["tool-use"] },
+        { id: "openai/gpt-5-alt", type: "language", tags: ["tool-use"] },
+      ]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "wait card: Change model opens on the subagent's model when it is past the first 32 models",
+    async () => {
+      await changeModelAnchorsOnSubagent("tailer", "zzz/hidden-tail-model", [
+        { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+        ...Array.from({ length: 34 }, (_, index) => ({
+          id: `test/filler-${String(index).padStart(2, "0")}`,
+          type: "language" as const,
+          tags: ["tool-use"],
+        })),
+        { id: "zzz/hidden-tail-model", type: "language", tags: ["tool-use"] },
+      ]);
+    },
+    TIMEOUT,
+  );
+
   test(
     "S2c: a model picked for one wait does not decide a later request, and the subagent's latest choice wins",
     async () => {
