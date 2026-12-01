@@ -1051,6 +1051,8 @@ test "user card fill tints the terminal background in truecolor" {
         .{ .light = false, .bg = .{ .r = 30, .g = 30, .b = 30 }, .truecolor = true, .fill = .{ .rgb = .{ .r = 48, .g = 48, .b = 48 } } },
         .{ .light = false, .bg = .{ .r = 20, .g = 80, .b = 140 }, .truecolor = true, .fill = .{ .rgb = .{ .r = 38, .g = 94, .b = 149 } } },
         .{ .light = true, .bg = .{ .r = 255, .g = 255, .b = 255 }, .truecolor = true, .fill = .{ .rgb = .{ .r = 242, .g = 242, .b = 242 } } },
+        // One, two, and three digit channels.
+        .{ .light = true, .bg = .{ .r = 0, .g = 12, .b = 200 }, .truecolor = true, .fill = .{ .rgb = .{ .r = 0, .g = 11, .b = 190 } } },
         // A terminal without truecolor keeps the fixed gray even when it
         // answered the background query.
         .{ .light = false, .bg = .{ .r = 30, .g = 30, .b = 30 }, .truecolor = false, .fill = dark_fill_256 },
