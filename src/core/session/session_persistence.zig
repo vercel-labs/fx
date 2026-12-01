@@ -1774,6 +1774,10 @@ pub const Persistence = struct {
     /// What the session `/new` replaces had saved, read just before that
     /// session closes; the new session starts with it.
     next_session_preferences: ?session_codec.DurableSessionPreferences = null,
+    /// Counts the conversations this agent has begun: an instance's first,
+    /// then each `/new` or `/clear`, saved or not. Monitors follow it, so a
+    /// new conversation that saves no session still ends the old one's.
+    conversation: u64 = 0,
     fast_mode_model_bound: bool = false,
     /// `experimental.workspace_capture`, from startup.
     workspace_capture: bool = false,
@@ -1847,7 +1851,7 @@ pub const Persistence = struct {
     /// in a static release-binary template.
     pub fn initInto(storage: *Persistence) void {
         comptime {
-            if (@typeInfo(Persistence).@"struct".field_names.len != 44) {
+            if (@typeInfo(Persistence).@"struct".field_names.len != 45) {
                 @compileError("update Persistence.initInto for the changed field set");
             }
         }
@@ -1858,6 +1862,7 @@ pub const Persistence = struct {
         storage.workspace_preferences = null;
         storage.session_preferences = null;
         storage.next_session_preferences = null;
+        storage.conversation = 0;
         storage.fast_mode_model_bound = false;
         storage.workspace_capture = false;
         storage.turn_capture = .{};
