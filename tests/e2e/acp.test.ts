@@ -37,7 +37,7 @@ import { LineQueue } from "./line-queue";
 import { RAW_ANSWER, RAW_KEYS, RAW_STATE, expectRawRetry, rawLinesAt, rawRequests } from "./mcp-raw-rounds";
 import { expectPermissionModeContext } from "./permission-mode-context";
 import { paddedPng, pngPixelSize, solidPng } from "./fixtures/image-encoding";
-import { childLines, childWork, copyV1Fixture, logLines, parseCompleteJsonlLines, savedSessionIds, savedText, sessionDir } from "./saved-sessions";
+import { childLines, childWork, copyV1Fixture, logLines, logLinesWithCopies, parseCompleteJsonlLines, savedSessionIds, savedText, sessionDir } from "./saved-sessions";
 import { bearer, rotateFxLogin, startFakeIssuer, storedFxLoginToken, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import { ignoresFileModes } from "./file-modes";
 import {
@@ -12175,6 +12175,60 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "ACP asks the person when the safety reviewer refuses the request, and says why",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-auto-review-unavailable-");
+      try {
+        const target = join(root.external, "unavailable.txt");
+        writeFileSync(target, "before");
+        const reviewerRefuses = () => new Response(
+          JSON.stringify({ error: { message: "unauthorized" } }),
+          { status: 401, headers: { "content-type": "application/json" } },
+        );
+        const gateway = startFakeGateway([
+          fileToolCall("write_review_unavailable", target, "FX_ACP_PERSON_ALLOWED"),
+          finalText("ACP person allowed the write"),
+        ], { classifierResponses: [reviewerRefuses, reviewerRefuses] });
+        try {
+          client = await AcpClient.create({
+            cwd: root.workspace,
+            env: fakeGatewayEnv(root, gateway),
+          });
+          client.setPermissionOption("allow_once");
+          await startAutoSession(client);
+          const result = await runPrompt(
+            client,
+            `Use only the write_file tool to overwrite ${target}.`,
+            TIMEOUT,
+          );
+          expect(JSON.stringify(result)).toContain("ACP person allowed the write");
+          const asked = result.messages.filter(
+            (message: any) => message.method === "session/request_permission",
+          );
+          expect(asked).toHaveLength(1);
+          // A 401 is not sent again; the person sees why fx asks.
+          expect(asked[0].params.toolCall.content).toEqual([{
+            type: "content",
+            content: {
+              type: "text",
+              text: "Safety review unavailable: the reviewer refused the request (HTTP 401). Allow or reject this action yourself.",
+            },
+          }]);
+          expect(readFileSync(target, "utf-8")).toBe("FX_ACP_PERSON_ALLOWED");
+          expect(gateway.classifierRequests).toHaveLength(1);
+          expect(client.stderr).toBe("");
+        } finally {
+          gateway.stop();
+        }
+      } finally {
+        await client?.close();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "ACP automatic ask returns to the agent before requesting permission",
     async () => {
       const acceptedRoot = createIsolatedRoot("fx-acp-auto-file-accepted-");
@@ -15233,6 +15287,66 @@ describe("acp: model-independent", () => {
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP: [Image #1] in main's message to its subagent on a turn its report started names the saved image",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-subagent-image-later-");
+      const imageData = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9WlXYX0AAAAASUVORK5CYII=";
+      const childBodies: string[] = [];
+      let sentImage = false;
+      let lookedAt = "";
+      let childLooked!: () => void;
+      const looked = new Promise<void>((resolve) => (childLooked = resolve));
+      const route = (body: string) => {
+        if (!body.includes('"name":"subagent"')) {
+          childBodies.push(body);
+          if (body.includes("ACP_LOOK")) {
+            lookedAt = body;
+            childLooked();
+          }
+          return finalText(childBodies.length === 1 ? "ACP_CHILD_REPORT" : "ACP_CHILD_SAW");
+        }
+        // A turn's step after its own subagent call ends that turn.
+        if (body.includes('"acp_later"') || (body.includes('"acp_delegate"') && !acpLatestUserIsReport(body))) return finalText("ACP_PARENT_OK");
+        // The child's report starts main's next turn, which sends the image on.
+        if (acpLatestUserIsReport(body) && !sentImage) {
+          sentImage = true;
+          return fakeGatewayToolCall("acp_later", "subagent", { request: { action: "message", agent: "polish", message: "ACP_LOOK at [Image #1]." } });
+        }
+        if (acpLatestUserIsReport(body)) return finalText("ACP_PARENT_DONE");
+        return fakeGatewayToolCall("acp_delegate", "subagent", { request: { action: "message", agent: "polish", message: "ACP_TASK no image yet." } });
+      };
+      const gateway = startDynamicFakeGateway(route, {
+        models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["vision", "file-input", "tool-use"] }],
+      });
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: fakeGatewayEnv(root, gateway),
+        });
+        const sessionId = await startAutoSession(client, true);
+        const result = await runPromptBlocks(client, [
+          { type: "text", text: "Have a subagent look at [Image #1] later." },
+          { type: "image", data: imageData, mimeType: "image/png" },
+        ], TIMEOUT);
+        expect(result.promptResult.result.stopReason).toBe("end_turn");
+        // The report starts main's next turn after this prompt ends; the test's
+        // timeout bounds the wait.
+        await looked;
+        const blob = join(sessionDir(root.home, sessionId), "blobs", createHash("sha256").update(Buffer.from(imageData, "base64")).digest("hex"));
+        expect(lookedAt.includes("ACP_LOOK at [Image #1 (image/png) is saved at "), "the subagent's message names the saved image").toBe(true);
+        expect(lookedAt.includes(blob), "the note names the session's blob").toBe(true);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        client = undefined;
         gateway.stop();
         rmSync(root.root, { recursive: true, force: true });
       }
@@ -19709,6 +19823,72 @@ test("ACP answers a failed first request with refusal and leaves the prompt out 
   expect(run.requests[1]).not.toContain("This prompt fails.");
 }, 45000);
 
+test("ACP drops a refused first request from a native session log: the turn is superseded, not closed, and a reload or the next prompt does not hold it", async () => {
+  // A gateway 401 ends the first prompt with refusal. ACP keeps that turn out of
+  // the history, so the session log must supersede it when the process exits.
+  // A turn that stays open would close as interrupted and come back on reload.
+  const root = createIsolatedRoot("fx-acp-refused-v2-");
+  let calls = 0;
+  const gateway = startDynamicFakeGateway(() => {
+    calls += 1;
+    if (calls === 1) {
+      return new Response(JSON.stringify({ error: { message: "expired" } }), {
+        status: 401,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return finalText("Fresh start.");
+  });
+  const env = fakeGatewayEnv(root, gateway);
+  let sessionId = "";
+  try {
+    const first = await AcpClient.create({ cwd: root.workspace, env });
+    try {
+      await first.request("initialize", { protocolVersion: 1 }, 1);
+      const created = await first.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+      if (created.error) throw new Error(JSON.stringify(created));
+      sessionId = created.result.sessionId;
+      await first.request("session/set_mode", { modeId: "full-access" }, 3);
+      sendPrompt(first, 10, "This prompt fails.");
+      const refused = await readUntilResponses(first, [10]);
+      expect(refused.responses.get(10)!.result.stopReason).toBe("refusal");
+      first.endStdin();
+      expect(await first.waitForExit()).toBe(0);
+      expect(first.stderr).toBe("");
+    } finally {
+      await first.close();
+    }
+
+    const ends = logLinesWithCopies(root.home, sessionId).filter((line) =>
+      line.kind === "turn_interrupted" || line.type === "superseded"
+    );
+    expect(ends.filter((line) => line.kind === "turn_interrupted").map((line) => line.reason)).toEqual(["failed"]);
+    expect(ends.filter((line) => line.type === "superseded")).toHaveLength(1);
+
+    const reloaded = await AcpClient.create({ cwd: root.workspace, env });
+    try {
+      await reloaded.request("initialize", { protocolVersion: 1 }, 1);
+      const loaded = await reloaded.request("session/load", { sessionId, cwd: root.workspace, mcpServers: [] }, 2) as any;
+      if (loaded.error) throw new Error(JSON.stringify(loaded));
+      expect(reloaded.rawLines.some((line) => line.includes("This prompt fails."))).toBe(false);
+
+      await reloaded.request("session/set_mode", { modeId: "full-access" }, 3);
+      sendPrompt(reloaded, 10, "Next question.");
+      const next = await readUntilResponses(reloaded, [10]);
+      expect(next.responses.get(10)!.result.stopReason).toBe("end_turn");
+      const nextBodies = gateway.requests.map((request) => request.body).filter((body) => body.includes("Next question."));
+      expect(nextBodies.length).toBeGreaterThan(0);
+      for (const body of nextBodies) expect(body).not.toContain("This prompt fails.");
+      expect(reloaded.stderr).toBe("");
+    } finally {
+      await reloaded.close();
+    }
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 60000);
+
 test("ACP answers a rejected stream inside a tool call with a JSON-RPC error and leaves the prompt out of the next request", async () => {
   // The provider starts a tool call, then rejects the request with a code a
   // resend cannot fix. The turn ends on that error, and fx keeps no part of it.
@@ -19813,3 +19993,93 @@ test("ACP ends a kept failed turn, a failed request after a tool step, with end_
   });
   await expectKeptFailedTurn([fakeShellRun("tool_1", "echo one"), badRequest], ["tool_1"]);
 }, 45000);
+
+test(
+  "FXC-2245: ACP live tool_call_update and session/load replay show plain failure text while model and tool_result stay unchanged",
+  async () => {
+    const root = createIsolatedRoot("fx-acp-fxc2245-");
+    let step = 0;
+    const gateway = startDynamicFakeGateway(() => {
+      step += 1;
+      if (step === 1) {
+        return fakeGatewayToolCall("call_glob_quote", "glob_files", { pattern: "*", path: 'nowhere"dir' });
+      }
+      return finalText("FXC2245_ACP_DONE");
+    });
+
+    let client: AcpClient | undefined;
+    let reloaded: AcpClient | undefined;
+    try {
+      client = await AcpClient.create({
+        cwd: root.workspace,
+        env: fakeGatewayEnv(root, gateway),
+      });
+      const sessionId = await startAutoSession(client);
+
+      const live = await runPrompt(client, 'Search nowhere"dir for files.', TIMEOUT);
+      expect(live.promptResult.result.stopReason).toBe("end_turn");
+
+      const liveUpdates = live.messages
+        .filter((n: any) => n.params?.update?.sessionUpdate === "tool_call_update" && n.params?.update?.toolCallId === "call_glob_quote")
+        .map((n: any) => JSON.stringify(n.params.update));
+      expect(liveUpdates.some((u: string) => u.includes('Path not found: nowhere\\"dir'))).toBe(true);
+      expect(liveUpdates.some((u: string) => u.includes("nowhere&quot;dir"))).toBe(false);
+
+      // Model still sees scalar-encoded failure text byte for byte.
+      expect(gateway.requests.length).toBeGreaterThanOrEqual(2);
+      expect(gateway.requests[1]!.body).toContain("Path not found: nowhere&quot;dir");
+      expect(gateway.requests[1]!.body).not.toContain('Path not found: nowhere\\"dir');
+
+      client.endStdin();
+      expect(await client.waitForExit()).toBe(0);
+      client = undefined;
+
+      // Saved tool_result piece keeps main's exact bytes (no display_output field);
+      // tool_display_output item is written beside it.
+      const logPath = join(root.home, ".fx", "sessions", "v2", sessionId, "log.jsonl");
+      const logBytes = readFileSync(logPath, "utf8");
+      const toolResultLines = logBytes.split("\n").filter((l) => l.includes('"type":"tool_result"'));
+      expect(toolResultLines.length).toBeGreaterThanOrEqual(1);
+      for (const line of toolResultLines) {
+        expect(line).not.toContain('"display_output":');
+      }
+      expect(logBytes).toContain('"type":"tool_display_output"');
+
+      // ACP session/load replays plain text as well.
+      reloaded = await AcpClient.create({
+        cwd: root.workspace,
+        env: fakeGatewayEnv(root, gateway),
+      });
+      await reloaded.request("initialize", { protocolVersion: 1 }, 10);
+      reloaded.send({
+        jsonrpc: "2.0",
+        id: 11,
+        method: "session/load",
+        params: { sessionId, mcpServers: [] },
+      });
+      const replayedMessages: any[] = [];
+      let loaded: any = null;
+      const deadline = Date.now() + TIMEOUT;
+      while (Date.now() < deadline) {
+        const msg = await reloaded.readLine(Math.min(30_000, Math.max(1_000, deadline - Date.now()))) as any;
+        if (msg.id === 11 && (msg.result !== undefined || msg.error !== undefined)) {
+          loaded = msg;
+          break;
+        }
+        replayedMessages.push(msg);
+      }
+      expect(loaded?.error).toBeUndefined();
+      const replayedUpdates = replayedMessages
+        .filter((n: any) => n.params?.update?.sessionUpdate === "tool_call_update" && n.params?.update?.toolCallId === "call_glob_quote")
+        .map((n: any) => JSON.stringify(n.params.update));
+      expect(replayedUpdates.some((u: string) => u.includes('Path not found: nowhere\\"dir'))).toBe(true);
+      expect(replayedUpdates.some((u: string) => u.includes("nowhere&quot;dir"))).toBe(false);
+    } finally {
+      await client?.close();
+      await reloaded?.close();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT,
+);

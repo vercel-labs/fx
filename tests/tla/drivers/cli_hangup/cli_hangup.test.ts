@@ -1,7 +1,7 @@
 // Spec-to-code driver for tests/tla/cli_hangup/CliHangup.tla (design-a.cfg).
 //
 // Runs TLC to dump the reachable state graph of design-a.cfg, drives real
-// CLI commands (`fx ask`, `fx replay`, `fx status`, `fx login`, `fx teams`)
+// CLI commands (`fx ask`, `fx replay`, `fx status`, `fx login`, `fx teams`, `fx slack install`)
 // through non-controlling PTYs (`os.setsid()` without TIOCSCTTY so SIGHUP is
 // not delivered) and fake servers, and checks that every state key in TLC's
 // graph is either observed by a run or explicitly listed in UNREACHED_STATES.
@@ -10,10 +10,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseValue } from "../graph.mjs";
-import { binary, targetHelpers, testEnvironment } from "../lib/context";
+import { binary, targetHelpers, targetModule, testEnvironment } from "../lib/context";
 import { TLA_ROOT, outDir, runTlc } from "../lib/tlc";
 
 const { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, fakeGatewaySse, startDynamicFakeGateway } = await targetHelpers();
+const { startFakeIssuer } = await targetModule("fx-login-fakes.ts");
 const PYTHON = Bun.which("python3");
 
 type ModelState = {
@@ -143,7 +144,7 @@ const PTY_DRIVER = [
   "            if needle:",
   "                if needle in buf:",
   "                    os.close(master)",
-  "                    if mode == 'ask_stream':",
+  "                    if mode in ('ask_stream', 'wait_needle'):",
   "                        sys.stdout.write('PTY_CLOSED\\n')",
   "                        sys.stdout.flush()",
   "                    break",
@@ -425,6 +426,46 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
       }
     }
 
+    // 3c. Open -> hung_up stdin_prompt (catch=false) via fx slack install: the
+    // browser wait ends quietly (FXC-2568). Its progress lines reach stderr before
+    // the wait, so this case pins only the exit; slack-install.test.ts pins the lines.
+    {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-slack-")));
+      const home = join(root, "home");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      const slackConfig = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(request) {
+          if (new URL(request.url).pathname !== "/api/slack/install/config") return new Response("Not found", { status: 404 });
+          return Response.json({ client_id: "123.456", app_id: "AFX", team_id: "TVERCEL", scope: "app_mentions:read", redirect_uri: "https://fx.sh/api/slack/oauth/callback" });
+        },
+      });
+      try {
+        mark({ termState: "open", phase: "stdin_prompt", errKind: "none", errOnOpenTerm: false, hasCatch: false, outcome: "running", msgPrinted: "none" });
+        const closedSlack = await runPty({
+          mode: "wait_needle",
+          argv: ["slack", "install"],
+          cwd: root,
+          needle: "Open on this computer",
+          env: {
+            HOME: home,
+            FX_SOUND: "0",
+            FX_NO_OPEN_BROWSER: "1",
+            FX_TEST_SLACK_ORIGIN: `http://127.0.0.1:${slackConfig.port}`,
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_AUTO_UPGRADE: "0",
+            FX_TEST_SKIP_ONBOARDING: "1",
+          },
+        });
+        expect(closedSlack.status).toBe(129);
+        mark({ termState: "hung_up", phase: "done", errKind: "TerminalHungUp", errOnOpenTerm: false, hasCatch: false, outcome: "quiet_129", msgPrinted: "none" });
+      } finally {
+        slackConfig.stop(true);
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+
     // 3b. A bare fx login on a terminal that hung up before it started ends
     // quietly before its provider question, without starting the Vercel sign-in.
     // Linux reports such a pty as not a terminal, which must not read as a pipe.
@@ -527,6 +568,10 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
 
         const closedAdd = await runPty({ mode: "immediate", argv: ["mod", "add", newSource], cwd: root, env: { HOME: home } });
         expect(closedAdd).toEqual({ status: 129, stderr: "" });
+        // With stderr on the same hung-up terminal, a `--yes` install must end before it installs anything.
+        const closedYesAdd = await runPty({ mode: "immediate_hung_err", argv: ["mod", "add", "--yes", newSource], cwd: root, env: { HOME: home } });
+        expect(closedYesAdd).toEqual({ status: 129, stderr: "" });
+        expect(existsSync(join(home, ".fx", "mods", "plain"))).toBe(false);
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
@@ -687,5 +732,108 @@ describe.skipIf(!PYTHON)("CliHangup permission prompt on a hung-up terminal", ()
       expect(stderr).toContain("fx ask: permission required for tool execution in noninteractive mode");
       expect(existsSync(join(workspace, "probe_perm_test"))).toBe(false);
     });
+  }, 30_000);
+});
+
+// A browser launcher on PATH records each call, so a test can tell whether a sign-in opened one.
+function fakeBrowserLauncher(root: string): { dir: string; opened: string } {
+  const dir = join(root, "bin");
+  const opened = join(root, "opened.log");
+  mkdirSync(dir, { recursive: true });
+  for (const name of ["open", "xdg-open"]) {
+    writeFileSync(join(dir, name), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${opened}'\n`, { mode: 0o755 });
+  }
+  return { dir, opened };
+}
+
+const HUNG_UP_STDIN_SIGN_INS: Array<{ name: string; argv: string[]; env: (issuer: string) => Record<string, string> }> = [
+  {
+    name: "codex",
+    argv: ["login", "codex"],
+    env: (issuer) => ({ FX_TEST_CHATGPT_ISSUER_URL: issuer, FX_TEST_CHATGPT_TOKEN_URL: `${issuer}/oauth/token` }),
+  },
+  {
+    name: "grok",
+    argv: ["login", "grok"],
+    env: (issuer) => ({ FX_TEST_GROK_ISSUER_URL: issuer, FX_TEST_GROK_TOKEN_URL: `${issuer}/oauth/token` }),
+  },
+  {
+    name: "google",
+    argv: ["login", "google"],
+    env: (issuer) => ({
+      FX_TEST_GOOGLE_AUTH_URL: `${issuer}/authorize`,
+      FX_TEST_GOOGLE_TOKEN_URL: `${issuer}/oauth/token`,
+      FX_TEST_GOOGLE_CLIENT_ID: "test-client-id",
+      FX_TEST_GOOGLE_CLIENT_SECRET: "test-client-secret",
+    }),
+  },
+];
+
+describe.skipIf(!PYTHON)("sign-in on a hung-up stdin", () => {
+  for (const signIn of HUNG_UP_STDIN_SIGN_INS) {
+    test(`fx login ${signIn.name} with stdin hung up and stdout live ends quietly and opens no browser`, async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-login-hung-in-${signIn.name}-`)));
+      const home = join(root, "home");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      const browser = fakeBrowserLauncher(root);
+      const issuer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch() {
+          const base = `http://127.0.0.1:${issuer.port}`;
+          return Response.json({
+            issuer: base,
+            authorization_endpoint: `${base}/authorize`,
+            token_endpoint: `${base}/oauth/token`,
+            revocation_endpoint: `${base}/oauth/revoke`,
+          });
+        },
+      });
+      try {
+        const observed = await runPty({
+          mode: "immediate_hung_in",
+          argv: signIn.argv,
+          cwd: root,
+          env: {
+            HOME: home,
+            PATH: `${browser.dir}:${process.env.PATH ?? ""}`,
+            ...signIn.env(`http://127.0.0.1:${issuer.port}`),
+          },
+        });
+        expect(observed).toEqual({ status: 129, stderr: "" });
+        expect(existsSync(browser.opened)).toBe(false);
+      } finally {
+        issuer.stop(true);
+        rmSync(root, { recursive: true, force: true });
+      }
+    }, 30_000);
+  }
+});
+
+describe.skipIf(!PYTHON)("fx login vercel wait on a live pty", () => {
+  test("closing the terminal during Waiting for authentication exits 129 quietly within about 1 s", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-login-vercel-wait-")));
+    const home = join(root, "home");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    const issuer = startFakeIssuer({ pendingDeviceSignIn: true });
+    let ptyClosedAt = 0;
+    try {
+      const observed = await runPty({
+        mode: "wait_needle",
+        argv: ["login", "vercel"],
+        cwd: root,
+        needle: "Waiting for authentication",
+        env: { HOME: home, FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl },
+        onPtyClosed: () => {
+          ptyClosedAt = performance.now();
+        },
+      });
+      const exitedAfterMs = performance.now() - ptyClosedAt;
+      expect(observed).toEqual({ status: 129, stderr: "" });
+      expect(exitedAfterMs).toBeLessThan(1500);
+    } finally {
+      issuer.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
   }, 30_000);
 });

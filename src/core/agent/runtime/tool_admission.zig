@@ -33,7 +33,7 @@ const ToolExecutionResult = runtime_tool_contracts.ToolExecutionResult;
 const TerminalValidationDigest = [std.crypto.hash.sha2.Sha256.digest_length]u8;
 const PermissionActionId = [std.crypto.hash.sha2.Sha256.digest_length]u8;
 const max_turn_review_holds: usize = 64;
-const max_turn_unavailable_attempts: usize = 64;
+const max_turn_unavailable_reviews: usize = 64;
 const max_consecutive_malformed_argument_batches: usize = 3;
 
 const CachedReviewHold = struct {
@@ -49,10 +49,12 @@ const CachedReviewHold = struct {
 
 pub const TurnReviewCache = struct {
     holds: std.ArrayList(CachedReviewHold) = .empty,
-    /// Exact actions that already spent one unavailable reviewer attempt this
-    /// turn. This is an I/O budget, not a cached security decision.
-    unavailable_attempts: std.ArrayList(PermissionActionId) = .empty,
-    unavailable_budget_exhausted: bool = false,
+    /// Unavailable reviews this turn. An unavailable review is no security
+    /// judgment, and a reviewer that was down can be back, so the same
+    /// action may be reviewed again later in the turn. Each one spent I/O,
+    /// so the turn stops reviewing after `max_turn_unavailable_reviews`
+    /// (`tests/tla/auto_classifier/ReviewWait.tla` ReviewsAgain, TurnBounded).
+    unavailable_reviews: usize = 0,
 
     pub fn deinit(self: *TurnReviewCache, alloc: Allocator) void {
         for (self.holds.items) |entry| switch (entry.detail) {
@@ -60,7 +62,6 @@ pub const TurnReviewCache = struct {
             .evidence_incomplete => {},
         };
         self.holds.deinit(alloc);
-        self.unavailable_attempts.deinit(alloc);
         self.* = .{};
     }
 
@@ -75,15 +76,7 @@ pub const TurnReviewCache = struct {
             .review_caution, .review_evidence_incomplete => {},
             .review_unavailable => {
                 if (outcome.auto_review_failure == null) return;
-                if (self.unavailable_budget_exhausted) return;
-                const exact_id = permissionActionId(call);
-                for (self.unavailable_attempts.items) |entry| {
-                    if (std.mem.eql(u8, &entry, &exact_id)) return;
-                }
-                if (self.unavailable_attempts.items.len == max_turn_unavailable_attempts) return;
-                try self.unavailable_attempts.append(alloc, exact_id);
-                self.unavailable_budget_exhausted =
-                    self.unavailable_attempts.items.len == max_turn_unavailable_attempts;
+                if (self.unavailable_reviews < max_turn_unavailable_reviews) self.unavailable_reviews += 1;
                 return;
             },
             .user_denied, .auto_denied, .policy_denied, .permission_required => return,
@@ -116,13 +109,9 @@ pub const TurnReviewCache = struct {
         }
     }
 
-    pub fn reviewAttemptAvailable(self: *const TurnReviewCache, call: ToolCall) bool {
-        if (self.unavailable_budget_exhausted) return false;
-        const exact_id = permissionActionId(call);
-        for (self.unavailable_attempts.items) |entry| {
-            if (std.mem.eql(u8, &entry, &exact_id)) return false;
-        }
-        return true;
+    /// Whether the turn may still send an action to the reviewer.
+    pub fn reviewAttemptAvailable(self: *const TurnReviewCache) bool {
+        return self.unavailable_reviews < max_turn_unavailable_reviews;
     }
 
     pub fn cached(
@@ -149,6 +138,33 @@ pub const TurnReviewCache = struct {
             };
         }
         return null;
+    }
+};
+
+/// Shows on the host's status line that a safety review waits to try again
+/// (`permission_auto_classifier.WaitStatus`), where a model request's
+/// recovery shows its own waits. The review runs on the turn's thread.
+pub const ReviewWaitLine = struct {
+    deps: *const AgentRuntimeDeps,
+
+    pub fn status(self: *ReviewWaitLine) permission_auto_classifier.WaitStatus {
+        return .{ .context = self, .show_fn = show, .clear_fn = clear };
+    }
+
+    fn show(raw: *anyopaque, text: []const u8, try_number: usize) void {
+        const self: *ReviewWaitLine = @ptrCast(@alignCast(raw));
+        var line: types.RouteRecoveryStatus = .{ .kind = .waiting, .attempt = try_number };
+        const len = @min(text.len, line.text.bytes.len);
+        @memcpy(line.text.bytes[0..len], text[0..len]);
+        line.text.len = @intCast(len);
+        self.deps.push_route_recovery_status(self.deps.ctx, line) catch |err|
+            debug_trace.logf("permission", "event=auto_review_wait_status_dropped try={d} err={s}", .{ try_number, @errorName(err) });
+    }
+
+    fn clear(raw: *anyopaque) void {
+        const self: *ReviewWaitLine = @ptrCast(@alignCast(raw));
+        self.deps.push_event(self.deps.ctx, .clear_route_recovery_status) catch |err|
+            debug_trace.logf("permission", "event=auto_review_wait_status_clear_dropped err={s}", .{@errorName(err)});
     }
 };
 
@@ -713,15 +729,11 @@ test "turn review cache reuses only exact deterministic holds" {
         .name = wrapped.name,
         .arguments_json = wrapped.arguments_json,
     };
+    // An unavailable review is not kept: the same action is reviewed again.
     try std.testing.expect(cache.cached(repeated_unavailable) == null);
-    try std.testing.expect(!cache.reviewAttemptAvailable(repeated_unavailable));
-    try std.testing.expect(cache.reviewAttemptAvailable(.{
-        .id = "changed-unavailable",
-        .name = wrapped.name,
-        .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\"}",
-    }));
+    try std.testing.expect(cache.reviewAttemptAvailable());
     try std.testing.expectEqual(@as(usize, 1), cache.holds.items.len);
-    try std.testing.expectEqual(@as(usize, 1), cache.unavailable_attempts.items.len);
+    try std.testing.expectEqual(@as(usize, 1), cache.unavailable_reviews);
 
     const incomplete = ToolCall{
         .id = "incomplete",
@@ -782,40 +794,34 @@ test "turn review cache reuses only exact deterministic holds" {
     }) == null);
 }
 
-test "turn review cache closes after the unavailable transport budget" {
+test "the same action is reviewed again after an unavailable review until the turn's budget ends" {
     const alloc = std.testing.allocator;
     var cache: TurnReviewCache = .{};
     defer cache.deinit(alloc);
 
-    var arguments_buffer: [128]u8 = undefined;
-    for (0..max_turn_unavailable_attempts) |index| {
-        const arguments = try std.mem.print(
-            &arguments_buffer,
-            "{{\"action\":\"run\",\"command\":\"unknown-{d}\"}}",
-            .{index},
-        );
-        const call = ToolCall{
-            .id = "unavailable",
-            .name = "shell",
-            .arguments_json = arguments,
-        };
-        try std.testing.expect(cache.reviewAttemptAvailable(call));
+    const call = ToolCall{
+        .id = "unavailable",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"npm publish\"}",
+    };
+    for (0..max_turn_unavailable_reviews) |_| {
+        try std.testing.expect(cache.reviewAttemptAvailable());
+        try std.testing.expect(cache.cached(call) == null);
         try cache.remember(alloc, call, .{
             .decision = .deny,
             .denial_reason = .review_unavailable,
-            .auto_review_failure = .transport_timed_out,
+            .auto_review_failure = .transport_transient,
         });
     }
-
-    try std.testing.expectEqual(
-        max_turn_unavailable_attempts,
-        cache.unavailable_attempts.items.len,
-    );
-    try std.testing.expect(!cache.reviewAttemptAvailable(.{
-        .id = "after-budget",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\"}",
-    }));
+    try std.testing.expectEqual(max_turn_unavailable_reviews, cache.unavailable_reviews);
+    try std.testing.expect(!cache.reviewAttemptAvailable());
+    // A spent budget's own holds count no further.
+    try cache.remember(alloc, call, .{
+        .decision = .deny,
+        .denial_reason = .review_unavailable,
+        .auto_review_failure = .turn_review_budget_exhausted,
+    });
+    try std.testing.expectEqual(max_turn_unavailable_reviews, cache.unavailable_reviews);
 }
 
 /// Human denials retained only for the current agent turn. Entries use the
@@ -1017,9 +1023,9 @@ fn permissionErrorOutcome(
     target_class: []const u8,
     ctx: TraceContext,
 ) anyerror!command_admission.PermissionOutcome {
-    if (try tooling_tool_admission.permissionTargetResolutionFailureMessage(arena, call, err)) |failure| {
+    if (try tooling_tool_admission.permissionTargetResolutionFailureMessageTexts(arena, call, err)) |failure| {
         debug_trace.eventf("permission", "permission_target_resolution_error", ctx, "call_id={s} tool_name={s} permission_mode={s} err={s} outside_workspace={s} approval_source=tool_layer", .{ call.id, call.name, @tagName(mode), @errorName(err), target_class });
-        return .{ .tool_failure = failure };
+        return .{ .tool_failure = failure.model, .display_output = failure.display };
     }
     debug_trace.eventf("permission", "permission_error", ctx, "call_id={s} tool_name={s} permission_mode={s} err={s} outside_workspace={s}", .{ call.id, call.name, @tagName(mode), @errorName(err), target_class });
     return err;
@@ -1172,11 +1178,22 @@ pub fn appendOnceFileMutationExecutionGrants(
             file_auth.policy_targets,
             shell_epoch,
         )
-    else if (file_auth.grant_offer) |offer|
-        offer.grants
-    else
-        return;
+    else if (file_auth.grant_offer) |offer| blk: {
+        debug_trace.logf(
+            "permission",
+            "event=file_once_grants_fallback tool_name={s} exact_grants=0 offer_grants={d} reason=no_exact_grants_recorded",
+            .{ fileMutationToolName(file_auth.input), offer.grants.len },
+        );
+        break :blk offer.grants;
+    } else return;
     try appendFrozenFileMutationGrants(arena, grants, once_grants);
+}
+
+fn fileMutationToolName(input: file_mutation_contract.FileMutationInput) []const u8 {
+    return switch (input) {
+        .write => "write_file",
+        .edit => "edit_file",
+    };
 }
 
 fn propagateGrant(hooks: *const AgentRuntimeDeps, grant: PermissionGrant) !void {
@@ -1189,10 +1206,14 @@ fn propagateGrant(hooks: *const AgentRuntimeDeps, grant: PermissionGrant) !void 
 }
 
 pub fn registeredToolValidationFailure(hooks: *const AgentRuntimeDeps, arena: Allocator, call: ToolCall) !?ToolExecutionResult {
-    return switch (try toolCallValidation(hooks, arena, call)) {
-        .not_registered => null,
-        .valid => null,
-        .failure => |reason| .{ .model_output = reason, .status = .failure },
+    const texts = try toolCallValidationTexts(hooks, arena, call);
+    return switch (texts.result) {
+        .not_registered, .valid => null,
+        .failure => |reason| .{
+            .model_output = reason,
+            .display_output = texts.display_output,
+            .status = .failure,
+        },
     };
 }
 
@@ -1201,9 +1222,21 @@ pub fn toolCallValidation(
     arena: Allocator,
     call: ToolCall,
 ) !runtime_tool_contracts.ToolCallValidationResult {
-    if (call.provider_result != null) return .{ .valid = .{} };
-    const validate = hooks.validate_tool_call orelse return .{ .valid = .{} };
-    return validate(hooks.ctx, arena, call);
+    const texts = try toolCallValidationTexts(hooks, arena, call);
+    return texts.result;
+}
+
+pub fn toolCallValidationTexts(
+    hooks: *const AgentRuntimeDeps,
+    arena: Allocator,
+    call: ToolCall,
+) !runtime_tool_contracts.ToolCallValidationTexts {
+    if (call.provider_result != null) return .{ .result = .{ .valid = .{} } };
+    if (hooks.validate_tool_call_texts) |validate_texts| {
+        return validate_texts(hooks.ctx, arena, call);
+    }
+    const validate = hooks.validate_tool_call orelse return .{ .result = .{ .valid = .{} } };
+    return .{ .result = try validate(hooks.ctx, arena, call) };
 }
 
 pub fn toolAvailabilityFailure(hooks: *const AgentRuntimeDeps, arena: Allocator, call: ToolCall) !?ToolExecutionResult {
@@ -1218,10 +1251,11 @@ pub noinline fn recordRejectedToolCall(
     arena: Allocator,
     call: ToolCall,
     model_output: []const u8,
+    display_output: ?[]const u8,
     command_result_json: ?[]const u8,
 ) !void {
     const record = deps.record_tool_call_rejected orelse return;
-    try record(deps.ctx, arena, call, model_output, command_result_json);
+    try record(deps.ctx, arena, call, model_output, display_output, command_result_json);
 }
 
 /// Records a call that failed the tool's own preflight or content checks
@@ -1232,10 +1266,11 @@ pub noinline fn recordFailedToolCall(
     arena: Allocator,
     call: ToolCall,
     model_output: []const u8,
+    display_output: ?[]const u8,
     command_result_json: ?[]const u8,
 ) !void {
     const record = deps.record_tool_call_failed orelse return;
-    try record(deps.ctx, arena, call, model_output, command_result_json);
+    try record(deps.ctx, arena, call, model_output, display_output, command_result_json);
 }
 
 test "turn file mutation denial follows canonical action rather than call identity" {
@@ -1435,9 +1470,19 @@ test "FXC-2336_U2: an equality-disclosure once with no recorded grants falls bac
         .rule = .none,
         .session_grant_allowed = false,
     }};
-    // The fallback reads only the policy targets and the approval fields, never the input.
+    // The folder offer is set, so the test fails if the offer branch runs before the equality-disclosure fallback.
+    var folder_grant_tool = "edit".*;
+    var folder_grant_target = "/workspace/**".*;
+    const folder_grants = [_]PermissionGrant{.{
+        .shell_epoch = 0,
+        .tool_name = &folder_grant_tool,
+        .target_path = &folder_grant_target,
+    }};
     const file_auth: file_mutation_contract.FileExecutionAuthorization = .{
-        .input = undefined,
+        .input = .{ .write = .{
+            .path = @constCast(@as([]const u8, target_path)),
+            .content = @constCast(&[_]u8{}),
+        } },
         .policy_targets = .{
             .canonical_target_path = target_path,
             .anchor = .{
@@ -1450,6 +1495,7 @@ test "FXC-2336_U2: an equality-disclosure once with no recorded grants falls bac
             .items = &items,
             .prompt_required = true,
         },
+        .grant_offer = .{ .grants = &folder_grants, .scope = .workspace_files },
         .read_disclosure_required = true,
         .approval_intent = .equality_disclosure,
     };

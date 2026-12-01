@@ -12,7 +12,6 @@
 
 const std = @import("std");
 const manifest = @import("manifest.zig");
-const io_mod = @import("../shared/io.zig");
 pub const pins = @import("pins.zig");
 
 pub const default_lock_deadline_ms: u64 = 2_000;
@@ -420,7 +419,7 @@ pub fn readRecord(alloc: std.mem.Allocator, store: Store, name: []const u8) !?[]
     };
     defer record_file.close(io);
 
-    return try readBoundedRecord(alloc, &record_file);
+    return try readBoundedRecord(alloc, io, &record_file);
 }
 
 fn openWrittenTestFile(dir: std.Io.Dir, name: []const u8, bytes: []const u8) !std.Io.File {
@@ -434,7 +433,7 @@ test "FXC-2444: readBoundedRecord reads a Linux /proc file that reports size 0" 
     if (comptime @import("builtin").target.os.tag != .linux) return error.SkipZigTest;
     var file = try std.Io.Dir.openFileAbsolute(std.testing.io, "/proc/self/status", .{});
     defer file.close(std.testing.io);
-    const bytes = try readBoundedRecord(std.testing.allocator, &file);
+    const bytes = try readBoundedRecord(std.testing.allocator, std.testing.io, &file);
     defer std.testing.allocator.free(bytes);
     try std.testing.expect(std.mem.startsWith(u8, bytes, "Name:"));
 }
@@ -447,7 +446,7 @@ test "FXC-2444: readBoundedRecord accepts exactly max_record_bytes and rejects o
     @memset(exact, 'r');
     var exact_file = try openWrittenTestFile(tmp.dir, "exact.json", exact);
     defer exact_file.close(std.testing.io);
-    const bytes = try readBoundedRecord(std.testing.allocator, &exact_file);
+    const bytes = try readBoundedRecord(std.testing.allocator, std.testing.io, &exact_file);
     defer std.testing.allocator.free(bytes);
     try std.testing.expectEqual(max_record_bytes, bytes.len);
 
@@ -458,7 +457,7 @@ test "FXC-2444: readBoundedRecord accepts exactly max_record_bytes and rejects o
     defer over_file.close(std.testing.io);
     try std.testing.expectError(
         error.RecordTooLarge,
-        readBoundedRecord(std.testing.allocator, &over_file),
+        readBoundedRecord(std.testing.allocator, std.testing.io, &over_file),
     );
 }
 
@@ -466,13 +465,13 @@ test "FXC-2444: readBoundedManifest reads a Linux /proc file that reports size 0
     if (comptime @import("builtin").target.os.tag != .linux) return error.SkipZigTest;
     var file = try std.Io.Dir.openFileAbsolute(std.testing.io, "/proc/self/status", .{});
     defer file.close(std.testing.io);
-    const bytes = try readBoundedManifest(std.testing.allocator, &file);
+    const bytes = try readBoundedManifest(std.testing.allocator, std.testing.io, &file);
     defer std.testing.allocator.free(bytes);
     try std.testing.expect(std.mem.startsWith(u8, bytes, "Name:"));
 }
 
-fn readBoundedRecord(alloc: std.mem.Allocator, file: *std.Io.File) ![]u8 {
-    return io_mod.readFileToEnd(alloc, file, max_record_bytes + 1) catch |err| switch (err) {
+fn readBoundedRecord(alloc: std.mem.Allocator, io: std.Io, file: *std.Io.File) ![]u8 {
+    return readBoundedFile(alloc, io, file, max_record_bytes + 1) catch |err| switch (err) {
         error.StreamTooLong => return error.RecordTooLarge,
         else => return err,
     };
@@ -881,7 +880,7 @@ fn copyAndValidateSource(
     defer scratch_state.deinit();
     const scratch = scratch_state.allocator();
 
-    const bytes = readBoundedManifest(scratch, &mf_file) catch |err| switch (err) {
+    const bytes = readBoundedManifest(scratch, io, &mf_file) catch |err| switch (err) {
         error.StreamTooLong => return .bad_manifest,
         else => return err,
     };
@@ -953,11 +952,11 @@ fn treeDigestInner(alloc: std.mem.Allocator, io: std.Io, dir_path: []const u8) !
         var file_bytes: u64 = 0;
         while (true) {
             const n = reader.interface.readSliceShort(&transfer_buf) catch return null;
-            if (n == 0) break;
             total_bytes += n;
             if (total_bytes > max_copy_bytes) return null;
             file_bytes += n;
             hasher.update(transfer_buf[0..n]);
+            if (n < transfer_buf.len) break;
         }
         if (file_bytes != size_u64) return null;
     }
@@ -1106,10 +1105,10 @@ fn copySingleFile(
     var transfer_buf: [copy_chunk_bytes]u8 = undefined;
     while (true) {
         const n = try reader.interface.readSliceShort(&transfer_buf);
-        if (n == 0) break;
         counters.bytes += n;
         if (counters.bytes > max_copy_bytes) return .too_large;
         try dest_file.writeStreamingAll(io, transfer_buf[0..n]);
+        if (n < transfer_buf.len) break;
     }
     return null;
 }
@@ -1301,7 +1300,7 @@ pub fn readManifestFromDir(
     const mf_stat = mf_file.stat(io) catch return .{ .problem = .unreadable_manifest };
     if (mf_stat.kind != .file) return .{ .problem = .not_regular_file };
 
-    const bytes = readBoundedManifest(arena, &mf_file) catch |err| switch (err) {
+    const bytes = readBoundedManifest(arena, io, &mf_file) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.StreamTooLong => return .{ .problem = .too_large },
         else => return .{ .problem = .unreadable_manifest },
@@ -1361,8 +1360,38 @@ fn inspectLinkedMod(
     } };
 }
 
-fn readBoundedManifest(alloc: std.mem.Allocator, file: *std.Io.File) ![]u8 {
-    return io_mod.readFileToEnd(alloc, file, manifest.max_bytes + 1);
+fn readBoundedManifest(alloc: std.mem.Allocator, io: std.Io, file: *std.Io.File) ![]u8 {
+    return readBoundedFile(alloc, io, file, manifest.max_bytes + 1);
+}
+
+/// Bytes that `readBoundedFile` asks for in one step, which is also the size
+/// of its file reader's buffer.
+const bounded_read_chunk_bytes: usize = 8192;
+
+/// Reads all of `file` into memory, owned by `alloc`. A file of `max_bytes` or
+/// more bytes is `error.StreamTooLong`. This is `readFileToEnd` from
+/// `src/core/shared/io.zig`, kept here because this module imports only `std`
+/// and its own folder's `pins.zig` and `manifest.zig`, so the TLA+ labs can
+/// build it standalone (`scripts/check-mods-store-boundary.sh`). It reads with
+/// `readSliceShort`, not `appendRemaining`, which overflows when the file
+/// grows during the read, and it reads a Linux /proc file that reports size 0.
+/// A short step means the stream ended, so the loop stops there.
+fn readBoundedFile(alloc: std.mem.Allocator, io: std.Io, file: *std.Io.File, max_bytes: usize) ![]u8 {
+    var read_buf: [bounded_read_chunk_bytes]u8 = undefined;
+    var r = file.reader(io, &read_buf);
+    var content: std.ArrayList(u8) = .empty;
+    defer content.deinit(alloc);
+    while (true) {
+        const remaining = max_bytes - content.items.len;
+        if (remaining == 0) return error.StreamTooLong;
+        const grow_by = @min(remaining, bounded_read_chunk_bytes);
+        try content.ensureUnusedCapacity(alloc, grow_by);
+        const dest = content.unusedCapacitySlice()[0..grow_by];
+        const n = try r.interface.readSliceShort(dest);
+        content.items.len += n;
+        if (n < grow_by) break;
+    }
+    return content.toOwnedSlice(alloc);
 }
 
 fn entryKindNoFollow(dir: std.Io.Dir, io: std.Io, name: []const u8) !?std.Io.File.Kind {

@@ -46,6 +46,10 @@ const credentials = @import("../core/auth/credentials.zig");
 const model_provider = @import("../core/config/model_provider.zig");
 const mode_registry = @import("../core/modes/mode_registry.zig");
 const types = @import("../core/shared/types.zig");
+const testing_allocator = @import("../core/shared/testing_allocator.zig");
+const fake_server = @import("../core/mcp_host/fake_server.zig");
+const mcp_runtime = @import("../core/mcp_host/runtime.zig");
+const builtin_tools = @import("../builtins/tools.zig");
 const context_contract = @import("../core/workspace/context_contract.zig");
 const test_builtin_gateway = if (builtin.is_test)
     @import("../builtins/gateway.zig")
@@ -1965,7 +1969,7 @@ fn planToolCallFrame(
     // when the session made the call; it is never guessed from the exposed
     // name.
     const mcp_identity = if (registry.lookup(shown.name) == null)
-        (if (session_host) |h| h.catalog.toolIdentity(arena, shown.name) catch null else null) orelse
+        (if (session_host) |h| try h.catalog.toolIdentity(arena, shown.name) else null) orelse
             if (identities) |record| try record.lookup(arena, shown.name) else null
     else
         null;
@@ -1993,11 +1997,14 @@ fn planToolCallFrame(
         // Result content follows the same unmasked tool-update content
         // contract as the live path; only arguments are masked for display
         // (redactToolArgumentsJson).
-        .content_text = if (result) |r| if (r.output.len > 0)
-            try tool_call_presentation.shellUpdateContentText(arena, call.name, r.output) orelse
-                tool_call_presentation.toolUpdateContentText(r.status == .failure, r.output)
-        else
-            null else null,
+        .content_text = if (result) |r| blk: {
+            const content = if (r.status == .failure) (r.display_output orelse r.output) else r.output;
+            break :blk if (content.len > 0)
+                try tool_call_presentation.shellUpdateContentText(arena, call.name, content) orelse
+                    tool_call_presentation.toolUpdateContentText(r.status == .failure, content)
+            else
+                null;
+        } else null,
     };
 }
 
@@ -4617,4 +4624,105 @@ test "ACP profileMcpServers loads mod MCP servers and clash notes through shared
     try std.testing.expect(configs.mod_pins != null);
     try std.testing.expectEqual(@as(usize, 1), configs.notes.len);
     try std.testing.expect(std.mem.find(u8, configs.notes[0], "alpha, beta") != null);
+}
+
+test "FXC-2427: an MCP identity lookup that runs out of memory fails the session replay" {
+    var fixture: fake_server.Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = fixture.server }};
+    var runtime: mcp_runtime.Runtime = undefined;
+    try runtime.start(std.testing.allocator, std.testing.io, &configs, &fixture.inherited, fixture.options());
+    defer runtime.deinit();
+    var mcp: mcp_host.Host = undefined;
+    try mcp.catalog.init(std.testing.allocator, std.testing.io, &runtime, .{});
+    defer mcp.catalog.deinit();
+    try std.testing.expect(mcp.catalog.hasTool("mcp_fake_echo", .unrestricted));
+    {
+        var check = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer check.deinit();
+        try std.testing.expect((try mcp.catalog.toolIdentity(check.allocator(), "mcp_fake_echo")) != null);
+    }
+
+    var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
+    defer sources.deinit(std.testing.allocator);
+    const replay_sources: ReplaySources = .{
+        .alloc = std.testing.allocator,
+        .workspace_root = "/tmp/workspace",
+        .sources = &sources,
+    };
+    const call: types.ToolCall = .{ .id = "call_1", .name = "mcp_fake_echo", .arguments_json = "{}" };
+
+    // Each allocation in turn fails, once. An out-of-memory error that the
+    // replay swallows shows up as a success after the induced failure.
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var backing = std.heap.ArenaAllocator.init(testing_allocator.no_resize);
+        defer backing.deinit();
+        var once: testing_allocator.OneShotFailure = .{ .child = backing.allocator(), .fail_index = fail_index };
+        if (planToolCallFrame(once.allocator(), builtin_tools.registry, &mcp, null, replay_sources, call, null)) |_| {
+            if (once.induced) {
+                const swallowed: anyerror = error.SwallowedOutOfMemory;
+                try std.testing.expectEqual(@as(anyerror, error.OutOfMemory), swallowed);
+            }
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
+}
+
+test "FXC-2245: ACP history replay uses display_output when present and falls back to output" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "fxc2245-replay.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    var state = try initAcpSessionTestState(arena, workspace, capture);
+    defer state.deinit();
+
+    var calls = [_]types.ToolCall{
+        .{ .id = "call_new", .name = "read_file", .arguments_json = "{\"path\":\"nowhere\\\"dir\"}" },
+        .{ .id = "call_old", .name = "read_file", .arguments_json = "{\"path\":\"old\\\"dir\"}" },
+    };
+    var results = [_]types.PersistedToolResult{
+        .{
+            .tool_call_id = @constCast("call_new"),
+            .tool_name = @constCast("read_file"),
+            .status = .failure,
+            .output = @constCast("Path not found: nowhere&quot;dir"),
+            .display_output = @constCast("Path not found: nowhere\"dir"),
+            .output_bytes = 31,
+            .stored_output_bytes = 31,
+        },
+        .{
+            .tool_call_id = @constCast("call_old"),
+            .tool_name = @constCast("read_file"),
+            .status = .failure,
+            .output = @constCast("Path not found: old&quot;dir"),
+            .output_bytes = 27,
+            .stored_output_bytes = 27,
+        },
+    };
+    var steps = [_]types.ToolExecutionStep{.{
+        .tool_calls = calls[0..],
+        .tool_results = results[0..],
+    }};
+    try sendTestHistoryTurn(&state, arena, "session-fxc2245", .{ .assistant = .{
+        .user = .{ .text = @constCast("replay failures") },
+        .assistant = @constCast("Done."),
+        .execution = .{ .tool_steps = steps[0..] },
+    } });
+
+    const captured = try readCaptured(&capture, alloc);
+    defer alloc.free(captured);
+
+    try std.testing.expect(std.mem.find(u8, captured, "Path not found: nowhere\\\"dir") != null);
+    try std.testing.expect(std.mem.find(u8, captured, "nowhere&quot;dir") == null);
+    try std.testing.expect(std.mem.find(u8, captured, "Path not found: old&quot;dir") != null);
 }

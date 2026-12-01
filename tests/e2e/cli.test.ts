@@ -39,8 +39,9 @@ import {
   startFakeGateway,
   tokenPassCatalog,
 } from "./tmux-helpers";
-import { onlySessionId, savedSession, savedText, sessionDir } from "./saved-sessions";
+import { onlySessionId, rewriteLogLines, savedSession, savedText, sessionDir } from "./saved-sessions";
 import { PtySession } from "./pty-session";
+import { startFakeIssuer } from "./fx-login-fakes";
 import { startRemoteSetupFixture } from "./remote-setup-fixture";
 import {
   codexBreakdownBody,
@@ -848,7 +849,9 @@ describe("cli: closed output pipe", () => {
 describe("cli: closed terminal", () => {
   const PTY_HELPER = [
     "import fcntl, json, os, pty, select, signal, struct, subprocess, sys, termios, time",
-    "ctty = sys.argv[1].endswith('+ctty')",
+    "flags = sys.argv[1].split('+')[1:]",
+    "ctty = 'ctty' in flags",
+    "devnull_stdin = 'devnull_stdin' in flags",
     "mode = sys.argv[1].split('+')[0]",
     "fx_bin = sys.argv[2]",
     "cwd = sys.argv[3]",
@@ -865,6 +868,10 @@ describe("cli: closed terminal", () => {
     "    os.setsid()",
     "    if ctty: fcntl.ioctl(slave, termios.TIOCSCTTY, 0)",
     "    os.dup2(slave, 0)",
+    "    if devnull_stdin:",
+    "        null_fd = os.open('/dev/null', os.O_RDONLY)",
+    "        os.dup2(null_fd, 0)",
+    "        if null_fd > 2: os.close(null_fd)",
     "    os.dup2(slave, 1)",
     "    if err_slave is not None:",
     "        os.dup2(err_slave, 2)",
@@ -963,6 +970,8 @@ describe("cli: closed terminal", () => {
     needle?: string;
     onPtyClosed?: () => void;
     controllingTerminal?: boolean;
+    /** Gives fx /dev/null as stdin, so only stdout is the terminal that hangs up. */
+    stdinDevNull?: boolean;
   }): Promise<{ status: number; stderr: string }> {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-pty-")));
     const stderrPath = join(root, "stderr.log");
@@ -975,7 +984,11 @@ describe("cli: closed terminal", () => {
         "python3",
         "-c",
         PTY_HELPER,
-        opts.controllingTerminal ? `${opts.mode}+ctty` : opts.mode,
+        [
+          opts.mode,
+          ...(opts.controllingTerminal ? ["ctty"] : []),
+          ...(opts.stdinDevNull ? ["devnull_stdin"] : []),
+        ].join("+"),
         FX_BIN,
         opts.cwd,
         stderrPath,
@@ -1315,6 +1328,117 @@ describe("cli: closed terminal", () => {
         expect(result).toEqual({ status: 129, stderr: "" });
       } finally {
         issuer.stop(true);
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "FXC-2532: fx login vercel with the terminal closed while it waits for authentication exits 129 with empty stderr",
+    async () => {
+      const home = createIsolatedTestHome();
+      const issuer = startFakeIssuer({ pendingDeviceSignIn: true });
+      try {
+        const result = await runInPty({
+          mode: "wait_needle",
+          argv: ["login", "vercel"],
+          cwd: home,
+          needle: "Waiting for authentication",
+          env: {
+            HOME: home,
+            TERM: "xterm-256color",
+            FX_SOUND: "0",
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_NO_OPEN_BROWSER: "1",
+            FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+          },
+        });
+        expect(result).toEqual({ status: 129, stderr: "" });
+      } finally {
+        issuer.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "FXC-2532: fx login google with stdin at end of file and the terminal closed while it waits exits 129 with empty stderr",
+    async () => {
+      const home = createIsolatedTestHome();
+      const google = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch() {
+          return new Response("not found", { status: 404 });
+        },
+      });
+      try {
+        const result = await runInPty({
+          mode: "wait_needle",
+          argv: ["login", "google"],
+          cwd: home,
+          needle: "Paste the full callback URL",
+          stdinDevNull: true,
+          env: {
+            HOME: home,
+            TERM: "xterm-256color",
+            FX_SOUND: "0",
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_NO_OPEN_BROWSER: "1",
+            FX_TEST_GOOGLE_AUTH_URL: `http://127.0.0.1:${google.port}/o/oauth2/v2/auth`,
+            FX_TEST_GOOGLE_TOKEN_URL: `http://127.0.0.1:${google.port}/token`,
+            FX_TEST_GOOGLE_REVOKE_URL: `http://127.0.0.1:${google.port}/revoke`,
+            FX_TEST_GOOGLE_CLIENT_ID: "test-client-id",
+            FX_TEST_GOOGLE_CLIENT_SECRET: "test-client-secret",
+          },
+        });
+        expect(result).toEqual({ status: 129, stderr: "" });
+      } finally {
+        google.stop(true);
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "FXC-2532: fx login grok with stdin at end of file and the terminal closed while it waits exits 129 with empty stderr",
+    async () => {
+      const home = createIsolatedTestHome();
+      const grokIssuer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch() {
+          return Response.json({
+            authorization_endpoint: `http://127.0.0.1:${grokIssuer.port}/authorize`,
+            token_endpoint: `http://127.0.0.1:${grokIssuer.port}/token`,
+          });
+        },
+      });
+      try {
+        const result = await runInPty({
+          mode: "wait_needle",
+          argv: ["login", "grok"],
+          cwd: home,
+          needle: "Paste the code",
+          stdinDevNull: true,
+          env: {
+            HOME: home,
+            TERM: "xterm-256color",
+            FX_SOUND: "0",
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_NO_OPEN_BROWSER: "1",
+            FX_TEST_GROK_ISSUER_URL: `http://127.0.0.1:${grokIssuer.port}`,
+          },
+        });
+        expect(result).toEqual({ status: 129, stderr: "" });
+      } finally {
+        grokIssuer.stop(true);
         cleanupIsolatedTestHome(home);
       }
     },
@@ -3157,6 +3281,92 @@ describe("cli: resumed token calibration", () => {
         // does not calibrate the request after it.
         expect(firstPriorInputTokens(resumed.trace), resumed.trace).toBe("null");
       });
+    },
+    60_000,
+  );
+
+  // An fx from before the compaction count saved its estimates without one.
+  // Each count is blanked in place, since the log's lines keep their length.
+  function saveAsOlderFx(home: string, id: string) {
+    const counted = /("request_estimate":\{[^}]*?),"compaction_count":(\d+)/g;
+    expect(readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8")).toMatch(counted);
+    rewriteLogLines(home, id, (head) => head.replace(counted, (_match, estimate: string, count: string) => estimate + " ".repeat(`,"compaction_count":${count}`.length)));
+    expect(readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8")).not.toMatch(counted);
+  }
+
+  test(
+    "fx ask --resume calibrates from a call an older fx saved in a turn after the compaction",
+    async () => {
+      const home = createIsolatedTestHome();
+      let phase: "long" | "turn" | "next" | "resume" = "long";
+      let turnRequests = 0;
+      const gateway = startDynamicFakeGateway((_body) => {
+        if (phase === "long") return answer(longReply);
+        if (phase === "next") return answer("NEXT_TURN_REPLY", 888);
+        if (phase === "resume") return answer("RESUMED_REPLY", 500);
+        turnRequests += 1;
+        return turnRequests === 1 ? readNote(170_000) : answer("AFTER_COMPACTION_REPLY", 777);
+      }, calibrationModels);
+      const ask = tracedAsk(home, gateway);
+      try {
+        const first = await ask(80, [], "CALIBRATION_LONG Write the long reply.");
+        expect(first.code, first.stderr).toBe(0);
+        const sessionId = (JSON.parse(first.stdout) as { session_id: string }).session_id;
+        phase = "turn";
+        const turn = await ask(80, ["--resume", sessionId], "CALIBRATION_TOOL Read note.txt, then reply.");
+        expect(turn.code, turn.stderr).toBe(0);
+        expect(turn.trace).toMatch(/event=committed .*removed_turns=1\b/);
+        phase = "next";
+        const next = await ask(80, ["--resume", sessionId], "CALIBRATION_NEXT Reply briefly.");
+        expect(next.code, next.stderr).toBe(0);
+        saveAsOlderFx(home, sessionId);
+        phase = "resume";
+        const resumed = await ask(80, ["--resume", sessionId], "CALIBRATION_RESUMED Go on.");
+        expect(resumed.code, resumed.stderr).toBe(0);
+        // The newest turn came after the compaction, which did not keep it.
+        expect(firstPriorInputTokens(resumed.trace), resumed.trace).toBe("888");
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    60_000,
+  );
+
+  test(
+    "fx ask --resume takes no calibration from a turn an older fx saved that the compaction kept",
+    async () => {
+      const home = createIsolatedTestHome();
+      let phase: "long" | "kept" | "refuse" | "after" = "long";
+      const gateway = startDynamicFakeGateway((_body) => {
+        if (phase === "long") return answer(longReply);
+        if (phase === "kept") return answer("KEPT_TURN_REPLY", 60_000);
+        if (phase === "refuse") return refused();
+        return answer("AFTER_REPLY", 500);
+      }, calibrationModels);
+      const ask = tracedAsk(home, gateway);
+      try {
+        const first = await ask(80, [], "CALIBRATION_LONG Write the long reply.");
+        expect(first.code, first.stderr).toBe(0);
+        const sessionId = (JSON.parse(first.stdout) as { session_id: string }).session_id;
+        phase = "kept";
+        const kept = await ask(80, ["--resume", sessionId], "CALIBRATION_KEPT Reply briefly.");
+        expect(kept.code, kept.stderr).toBe(0);
+        phase = "refuse";
+        const failed = await ask(25, ["--resume", sessionId], "CALIBRATION_REFUSED Go on.");
+        expect(failed.code, failed.stderr).not.toBe(0);
+        expect(failed.trace).toMatch(/event=committed .*removed_turns=1\b/);
+        saveAsOlderFx(home, sessionId);
+        phase = "after";
+        const resumed = await ask(80, ["--resume", sessionId], "CALIBRATION_AFTER Go on.");
+        expect(resumed.code, resumed.stderr).toBe(0);
+        expect(gateway.requests.at(-1)!.body).toContain("KEPT_TURN_REPLY");
+        // The kept turn was measured before the compaction.
+        expect(firstPriorInputTokens(resumed.trace), resumed.trace).toBe("null");
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
     },
     60_000,
   );
@@ -11702,7 +11912,16 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
       expect(run.questions).toBe(1);
       expect(run.modelRequests).toBe(run.modelRequestsAtHangUp);
       const trace = readFileSync(traceLog, "utf8");
-      expect(trace).toContain("reason=terminal_hung_up");
+      // One tree stop, with a fixed format. Whether main had taken the asker's report depends on timing, so either
+      // value can show; `src/core/cli/cli_ask.zig` "a hang-up closes the subagent tree and traces whether a queued
+      // prompt was dropped" pins both.
+      const treeStops = trace.split("\n").filter((line) => line.includes("closed the subagent tree"));
+      expect(treeStops).toHaveLength(1);
+      expect(treeStops[0]).toMatch(/\[cli_ask\] terminal hung up: closed the subagent tree, queued_prompt_dropped=(true|false) reason=terminal_hung_up$/);
+      // The trace names what was dropped, never the words of a prompt.
+      expect(trace).not.toContain("Spawn the ticker and the asker");
+      expect(trace).not.toContain("RUN_TICK");
+      expect(trace).not.toContain("RUN_ASK");
       // The teardown joins the subagents while the presenter they push to is still alive.
       expect(trace).not.toContain("the presentation was freed before the ask's subagents were joined");
     } finally {

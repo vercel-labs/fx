@@ -554,8 +554,12 @@ fn replyStatus(head: []const u8) ?u16 {
     var parts = std.mem.tokenizeScalar(u8, line, ' ');
     _ = parts.next();
     const code = parts.next() orelse return null;
+    // Three digits make a status, and a status starts at 100: `099`, `+20`,
+    // and `2_0` are three bytes that are not one.
     if (code.len != 3) return null;
-    return std.fmt.parseInt(u16, code, 10) catch null;
+    for (code) |byte| if (!std.ascii.isDigit(byte)) return null;
+    const status = std.fmt.parseInt(u16, code, 10) catch return null;
+    return if (status >= 100) status else null;
 }
 
 const FakeEnv = struct {
@@ -1056,6 +1060,12 @@ test "CONNECT reply: the status code is read from the status line only" {
     try std.testing.expectEqual(@as(?u16, null), replyStatus("SSH-2.0-OpenSSH\r\n\r\n"));
     try std.testing.expectEqual(@as(?u16, null), replyStatus("HTTP/1.1 2000 OK\r\n\r\n"));
     try std.testing.expectEqual(@as(?u16, null), replyStatus("HTTP/1.1 abc\r\n\r\n"));
+    // Three bytes that are not a status code: a leading zero below 100, a sign,
+    // and a separator.
+    try std.testing.expectEqual(@as(?u16, null), replyStatus("HTTP/1.1 099 Continue\r\n\r\n"));
+    try std.testing.expectEqual(@as(?u16, null), replyStatus("HTTP/1.1 000 Continue\r\n\r\n"));
+    try std.testing.expectEqual(@as(?u16, null), replyStatus("HTTP/1.1 +20 OK\r\n\r\n"));
+    try std.testing.expectEqual(@as(?u16, null), replyStatus("HTTP/1.1 2_0 OK\r\n\r\n"));
 }
 
 test "ignored proxy note: names the variable and scheme, never the URL or credentials" {

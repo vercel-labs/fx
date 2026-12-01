@@ -7246,6 +7246,52 @@ test "a footer close reset of a long transcript feeds its replay through the che
     }
 }
 
+test "a footer close reset of a transcript with background colors leaves the shadow equal to the terminal" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 100, 20, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try h.shell.initViewport(&h.metrics, 1);
+    var transcript: std.ArrayList(u8) = .empty;
+    defer transcript.deinit(alloc);
+    // A background that crosses a line end, and one that wraps, so the rows
+    // a scroll reveals are erased with a color.
+    for (0..120) |index| switch (index % 3) {
+        0 => try transcript.print(alloc, "\x1b[48;5;236mline {d:0>3} gray\nstill gray\x1b[0m\n", .{index}),
+        1 => try transcript.print(alloc, "\x1b[44m{d:0>3} blue that wraps past the right edge of the screen, blue that wraps past the right edge of the screen\x1b[0m\n", .{index}),
+        else => try transcript.print(alloc, "plain {d:0>3}\n", .{index}),
+    };
+    try h.shell.writeTranscript(alloc, &h.metrics, transcript.items, true);
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+
+    try input.edit_state.input.appendSlice(alloc, "/");
+    input.edit_state.cursor = input.edit_state.input.items.len;
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+    try h.shell.writeTranscript(alloc, &h.metrics, "\x1b[48;5;236mlast gray\nrow\x1b[0m\n", true);
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+    try std.testing.expect(h.shell.shadow_vt.?.sameVisibleState(h.vt));
+
+    const close_offset = try h.file.length(io_mod.getIo());
+    try std.testing.expect(input.deletionState(null).delete(alloc, .character_left, .clear));
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+    const close_bytes = try readEmittedSince(&h, close_offset);
+    defer alloc.free(close_bytes);
+
+    try std.testing.expect(std.mem.find(u8, close_bytes, "\x1b[3J") != null);
+    try std.testing.expect(h.shell.shadow_vt.?.sameVisibleState(h.vt));
+}
+
 test "a slash picker replaced by a smaller footer surface writes no scrollback clear" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 100, 20, 4);
@@ -9209,6 +9255,70 @@ test "settled resize with rows-only change resets terminal scrollback" {
     try std.testing.expectEqual(@as(u16, 1), h.shell.owned_top_row);
     try std.testing.expectEqual(@as(u16, 1), h.shell.viewport_top_row);
     try std.testing.expect(std.mem.find(u8, emitted, "\x1b[3J") != null);
+}
+
+test "with NO_COLOR a resize that replays sent messages writes no color to the terminal" {
+    const alloc = std.testing.allocator;
+    ui_render.initTheme(false, null);
+    ui_render.setMessageBackground(true);
+    vt_emulator.colors_enabled = false;
+    defer {
+        vt_emulator.colors_enabled = true;
+        ui_render.setMessageBackground(false);
+    }
+    var h = try Harness.init(alloc, 80, 12, 4);
+    defer h.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+    for ([_][]const u8{ "NOCOLOR_P1", "NOCOLOR_P2" }, 0..) |prompt, index| {
+        _ = try h.shell.writeUserPromptCard(alloc, &h.metrics, .{ .text = @constCast(prompt), .images = &.{} }, index > 0, &.{});
+        try h.shell.writeTranscript(alloc, &h.metrics, "answer line\nanswer line\nanswer line\n", true);
+    }
+    try h.renderTranscriptFrame();
+    try h.flush();
+    const before_resize = try h.file.length(io_mod.getIo());
+    try h.driveResize(60, 12, 4, true);
+
+    const all = try readEmittedSince(&h, 0);
+    defer alloc.free(all);
+    // No SGR sequence that sets a color, before or after the resize.
+    var index: usize = 0;
+    while (std.mem.findPos(u8, all, index, "\x1b[")) |start| {
+        var end = start + 2;
+        while (end < all.len and ((all[end] >= '0' and all[end] <= '9') or all[end] == ';' or all[end] == ':')) end += 1;
+        if (end < all.len and all[end] == 'm') {
+            var params = std.mem.splitAny(u8, all[start + 2 .. end], ";:");
+            while (params.next()) |param| {
+                const value = std.fmt.parseUnsigned(u16, param, 10) catch 0;
+                const is_color = (value >= 30 and value <= 49) or (value >= 90 and value <= 107) or value == 58;
+                if (is_color) {
+                    std.debug.print("color SGR reached the terminal: {f}\n", .{std.ascii.hexEscape(all[start .. end + 1], .lower)});
+                    return error.TestUnexpectedColor;
+                }
+            }
+        }
+        index = start + 2;
+    }
+
+    // A terminal with colors shows the replay with none.
+    const replay = try readEmittedSince(&h, before_resize);
+    defer alloc.free(replay);
+    vt_emulator.colors_enabled = true;
+    var screen = try Grid.init(alloc, 60, 12);
+    defer screen.deinit();
+    try screen.feed(replay);
+    vt_emulator.colors_enabled = false;
+    var row: u16 = 1;
+    var found: usize = 0;
+    while (row <= screen.rows) : (row += 1) {
+        if (screen.cellAt(row, 1).?.codepoint == '┃') found += 1;
+        var col: u16 = 1;
+        while (col <= screen.cols) : (col += 1) {
+            const cell = screen.cellAt(row, col).?;
+            try std.testing.expect(cell.style.bg.eql(.default));
+            try std.testing.expect(cell.style.fg.eql(.default));
+        }
+    }
+    try std.testing.expect(found > 0);
 }
 
 test "theme reset retints fx entries and replays the retained transcript once" {

@@ -28,6 +28,7 @@ const model_capabilities = @import("../config/model_capabilities.zig");
 const editor_state = @import("../input/editor_state.zig");
 const settings_catalog = @import("../config/settings_catalog.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const pasted_blocks = @import("../input/pasted_blocks.zig");
 const feedback_runtime = @import("../feedback/runtime.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const workspace_commands = @import("../workspace/workspace_commands.zig");
@@ -52,6 +53,8 @@ const usage_host = @import("usage_host.zig");
 const types = @import("../shared/types.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
+const ui_render = @import("../../ui/render.zig");
+const app_render_runtime = @import("app_render_runtime.zig");
 const hook_verbs = @import("../cli/hook_verbs.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
 const test_builtin_skills = if (@import("builtin").is_test)
@@ -1487,15 +1490,45 @@ pub fn Handlers(comptime App: type) type {
         }
 
         /// Closes every footer menu and panel, so another can open in its place.
+        /// A typed command's menu searches with the composer, so its query is
+        /// cleared and never kept as the draft that the next menu sets aside.
         pub fn closeFooterMenus(app: *App) void {
             // The session picker is a footer menu too, and its open is dropped
             // with it (`tests/tla/session_picker/SessionOpen.tla` SwitchAway).
             if (comptime @hasDecl(App, "closeSessionMenu")) app.closeSessionMenu(agents.screenAgentOf(app));
-            if (comptime @hasField(App, "skills")) app.skills.closeMenu();
-            if (comptime @hasField(App, "model_cache")) app.model_cache.closeMenu();
+            var query_menu: ?[]const u8 = null;
+            if (comptime @hasField(App, "skills")) {
+                if (app.skills.menu.active and app.skills.menu.origin == .command) query_menu = "skills";
+                app.skills.closeMenu();
+            }
+            if (comptime @hasField(App, "model_cache")) {
+                if (app.model_cache.menu.active) query_menu = "model";
+                app.model_cache.closeMenu();
+            }
             closeHelpMenuIfPresent(app);
+            if (app.input_runtime.settings_menu.active) query_menu = "settings";
             app.input_runtime.settings_menu.close();
+            if (comptime @hasField(App, "mcp") and
+                @hasDecl(@TypeOf(app.mcp), "hostMenuActive") and
+                @hasDecl(@TypeOf(app.mcp), "closeHostMenu"))
+            {
+                if (app.mcp.hostMenuActive()) {
+                    app.mcp.closeHostMenu();
+                    query_menu = "mcp";
+                }
+            }
+            if (query_menu) |menu| clearClosedMenuQuery(app, "menu_replaced", menu);
             closeInlineCommandMenusIfPresent(app);
+        }
+
+        /// Clears the composer that a closed menu searched with, so its query
+        /// is never kept as the draft. Only for menus that a typed command
+        /// opens over an empty composer and that set no draft aside: no
+        /// shortcut opens them over a draft (`command_router.chordCommandRoute`).
+        pub fn clearClosedMenuQuery(app: *App, reason: []const u8, menu: []const u8) void {
+            debug_trace.logf("input", "menu closed and its query cleared reason={s} menu={s} query_bytes={d}", .{ reason, menu, app.input_runtime.edit_state.input.items.len });
+            app.input_runtime.inputResetState().clearCurrent(app.alloc);
+            pasted_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
         }
 
         fn closeInlineCommandMenusIfPresent(app: *App) void {
@@ -2249,6 +2282,12 @@ fn applySoundLevelNow(app: anytype, level: SoundLevel) !void {
 }
 
 pub fn settingsCatalogSnapshot(app: anytype) settings_catalog.Snapshot {
+    return settingsCatalogSnapshotFrom(app, null);
+}
+
+/// The settings snapshot. `screen_capabilities` is the screen model's capabilities when the caller already read them, or
+/// null to read them here.
+pub fn settingsCatalogSnapshotFrom(app: anytype, screen_capabilities: ?model_capabilities.Capabilities) settings_catalog.Snapshot {
     const App = @TypeOf(app.*);
     var snapshot: settings_catalog.Snapshot = .{};
     if (comptime provider_runtime.supported(App)) snapshot.model = provider_runtime.model(app);
@@ -2260,7 +2299,7 @@ pub fn settingsCatalogSnapshot(app: anytype) settings_catalog.Snapshot {
         snapshot.ultrafast_mode = agents.screenAgentOf(app).worker.agent_turn_settings.ultrafast_mode;
     }
     if (comptime @hasDecl(App, "resolvedModelCapabilities") and provider_runtime.supported(App)) {
-        const capabilities = app.resolvedModelCapabilities(provider_runtime.model(app));
+        const capabilities = screen_capabilities orelse app.resolvedModelCapabilities(provider_runtime.model(app));
         snapshot.reasoning_efforts = capabilities.reasoning_efforts;
         snapshot.supports_fast_mode = capabilities.supports_fast_mode;
         snapshot.supports_ultrafast_mode = capabilities.supports_ultrafast_mode;
@@ -2274,6 +2313,7 @@ pub fn settingsCatalogSnapshot(app: anytype) settings_catalog.Snapshot {
     if (comptime @hasField(App, "shell") and @hasField(@TypeOf(app.shell), "collapse_tool_calls")) {
         snapshot.collapse_tool_calls = app.shell.collapse_tool_calls;
     }
+    snapshot.message_background = ui_render.messageBackgroundEnabled();
     if (comptime @hasField(App, "statusline_context")) snapshot.statusline_context = app.statusline_context;
     if (comptime @hasField(App, "statusline_session")) snapshot.statusline_session = app.statusline_session;
     if (comptime @hasField(App, "session_title_generation")) snapshot.session_titles = app.session_title_generation;
@@ -2341,6 +2381,11 @@ pub fn applySettingsCatalogChange(app: anytype, change: settings_catalog.Change)
             const enabled = parseOnOff(change.value) orelse return error.InvalidSettingsCatalogValue;
             if (enabled != app.shell.collapse_tool_calls and try holdOnOffSetting(app, change.setting, enabled)) return;
             try applyCollapseToolCallsNow(app, enabled);
+        },
+        .message_background => {
+            const enabled = parseOnOff(change.value) orelse return error.InvalidSettingsCatalogValue;
+            if (enabled != ui_render.messageBackgroundEnabled() and try holdOnOffSetting(app, change.setting, enabled)) return;
+            try applyMessageBackgroundNow(app, enabled);
         },
         .slash_menu_categories => {
             const enabled = parseOnOff(change.value) orelse return error.InvalidSettingsCatalogValue;
@@ -2415,6 +2460,15 @@ fn applyCollapseToolCallsNow(app: anytype, enabled: bool) !void {
     try persistUserPreferences(app, "collapse tool calls", .{ .collapse_tool_calls = enabled }, runtime_changed);
 }
 
+fn applyMessageBackgroundNow(app: anytype, enabled: bool) !void {
+    const runtime_changed = enabled != ui_render.messageBackgroundEnabled();
+    if (runtime_changed) {
+        ui_render.setMessageBackground(enabled);
+        try app_render_runtime.Runtime(@TypeOf(app.*)).redrawTranscriptsInNewStyles(app, "message_background_changed");
+    }
+    try persistUserPreferences(app, "message background", .{ .message_background = enabled }, runtime_changed);
+}
+
 fn applySlashMenuCategoriesNow(app: anytype, enabled: bool) !void {
     const runtime_changed = enabled != app.input_runtime.slash_menu_categories;
     if (runtime_changed) {
@@ -2474,9 +2528,9 @@ pub fn finishGatedSetting(app: anytype, taken: *app_hook_gate_runtime.Taken) !vo
         const effort = change.effort orelse return error.MissingPickedEffort;
         const target = session_commands.Commands(@TypeOf(app.*)).modelChoiceTarget(app) orelse agents.screenAgentOf(app);
         if (change.setting == .effort) {
-            return session_commands.Commands(@TypeOf(app.*)).continuePickedModel(app, target, pick, effort);
+            return session_commands.Commands(@TypeOf(app.*)).continuePickedModel(app, target, pick, effort, null);
         }
-        return session_commands.Commands(@TypeOf(app.*)).startPickedModel(app, target, pick, effort);
+        return session_commands.Commands(@TypeOf(app.*)).startPickedModel(app, target, pick, effort, null);
     }
     try applySettingFromGate(app, change);
 }
@@ -2492,6 +2546,7 @@ fn applySettingFromGate(app: anytype, change: app_hook_gate_runtime.SettingChang
         ),
         .sound_level => try applySoundLevelNow(app, parseSoundLevel(change.value) orelse return error.InvalidSettingsCatalogValue),
         .collapse_tool_calls => try applyCollapseToolCallsNow(app, try onOffValue(change.value)),
+        .message_background => try applyMessageBackgroundNow(app, try onOffValue(change.value)),
         .slash_menu_categories => try applySlashMenuCategoriesNow(app, try onOffValue(change.value)),
         .session_titles => try applySessionTitlesNow(app, try onOffValue(change.value)),
         .rex_session_rename => try applyRexSessionRenameNow(app, try onOffValue(change.value)),
