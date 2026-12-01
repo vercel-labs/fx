@@ -288,7 +288,7 @@ pub fn compact(alloc: Allocator, work: Allocator, request: Request) !?Result {
     trace.info(trace_ctx, .provider_start, "model={s} turns={d} earlier={} store={}", .{ caller.model, turns.len, chosen_fx.earlier != null, request.records != null });
     // `work`, so the summary gives its working memory back as it goes
     // instead of keeping it in this result.
-    var summary = try summarize.compact(work, .{
+    var summary = summarize.compact(work, .{
         .model = caller.model,
         .earlier = earlier,
         .turns = turns,
@@ -299,7 +299,10 @@ pub fn compact(alloc: Allocator, work: Allocator, request: Request) !?Result {
         .max_text_tokens = request.size.compactedTokens(chosen_fx.kept_used),
         .counter = if (counts) &counter else null,
         .instructions = request.instructions,
-    }, summarizer.model(), request.records);
+    }, summarizer.model(), request.records) catch |err| {
+        if (err == error.Cancelled) trace.log(false, "compaction cancelled; dropping its summary work requests_sent={d}", .{summarizer.summaries});
+        return err;
+    };
     defer summary.deinit();
     trace.info(trace_ctx, .provider_completed, "model={s} summaries={d} shown_turns={d} turns={d} tools={d} entries={d} used={d} text_bytes={d} fallback={s}", .{ caller.model, summarizer.summaries, summary.compacted.turns.len, summary.compacted.turn_count, summary.compacted.tool_count, summary.compacted.entries.len, summary.compacted.used.len, summary.text.len, summarizer.fallback_used orelse "none" });
     var payload = summary.compacted;
