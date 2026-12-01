@@ -314,7 +314,7 @@ pub fn tokenFailure(a: Allocator, status: u16, raw: []const u8) Allocator.Error!
     var f: [4]?[]const u8 = .{ null, null, null, null };
     const json = if (wire.objectFields(raw, &.{ "error", "error_description", "token_type", "access_token" }, &f)) true else |_| false;
     if (!json) f = .{ null, null, null, null };
-    if (f[0]) |raw_code| if (try wire.decodeString(a, raw_code)) |code| if (printable(code)) {
+    if (f[0]) |raw_code| if (try wire.decodeString(a, raw_code)) |code| if (code.len != 0 and printable(code)) {
         const text = if (f[1]) |v| try wire.decodeString(a, v) else null;
         return if (text) |t| a.print("{s}: {s}", .{ code, t }) else a.dupe(u8, code);
     };
@@ -345,6 +345,10 @@ const longest_refusal = blk: {
     for (refresh_refusals) |refusal| longest = @max(longest, refusal.len);
     break :blk longest;
 };
+/// The longest written form of that code: every byte as a six-byte escape, plus the two quotes.
+const longest_written_refusal = longest_refusal * 6 + 2;
+/// Room to decode any code up to `longest_written_refusal`, which is more than its decoded form needs.
+const refusal_buffer_len = 4 * longest_written_refusal;
 
 /// A refresh the token endpoint refused for good: its HTTP status and the
 /// error it named. `code` is one of `refresh_refusals`, never the server's
@@ -363,8 +367,8 @@ pub fn refreshRefusal(status: u16, raw: []const u8) ?Refusal {
     wire.objectFields(raw, &.{"error"}, &f) catch return null;
     // The code may be written with escapes: decoded into a small stack buffer, since a longer one is none of them.
     const written = f[0] orelse return null;
-    if (written.len > longest_refusal * 6 + 2) return null;
-    var buffer: [512]u8 = undefined;
+    if (written.len > longest_written_refusal) return null;
+    var buffer: [refusal_buffer_len]u8 = undefined;
     var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
     const code = (wire.decodeString(fixed.allocator(), written) catch return null) orelse return null;
     for (refresh_refusals) |refusal| if (std.mem.eql(u8, code, refusal)) return .{ .status = status, .code = refusal };
@@ -712,6 +716,43 @@ test "a refusal is seen up to the longest code written as escapes, and not past 
     try testing.expect(refreshRefusal(400, try a.print("{{\"error\":{s}}}", .{past})) == null);
 }
 
+/// Decodes a written code the way `refreshRefusal` does, into a buffer of its size: a decode that does not fit fails.
+fn decodeInRefusalBuffer(written: []const u8) !void {
+    var buffer: [refusal_buffer_len]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+    try testing.expect((try wire.decodeString(fixed.allocator(), written)) != null);
+}
+
+test "refreshRefusal's buffer decodes every code written up to its cut-off" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for (2..longest_written_refusal + 1) |len| {
+        var written: std.Io.Writer.Allocating = .init(a);
+        try written.writer.writeByte('"');
+        for (0..(len - 2) / 6) |_| try written.writer.writeAll("\\u0061");
+        for (0..(len - 2) % 6) |_| try written.writer.writeByte('a');
+        try written.writer.writeByte('"');
+        try testing.expectEqual(len, written.written().len);
+        try decodeInRefusalBuffer(written.written());
+    }
+    // One escape and plain bytes for the rest decode to the most bytes at the cut-off, so the buffer must hold them.
+    var mixed: std.Io.Writer.Allocating = .init(a);
+    try mixed.writer.writeAll("\"\\u0061");
+    for (0..longest_written_refusal - 8) |_| try mixed.writer.writeByte('a');
+    try mixed.writer.writeByte('"');
+    try testing.expectEqual(longest_written_refusal, mixed.written().len);
+    try decodeInRefusalBuffer(mixed.written());
+    for ([_][]const u8{ "\\n", "\\\\" }) |escape| {
+        var full: std.Io.Writer.Allocating = .init(a);
+        try full.writer.writeByte('"');
+        for (0..(longest_written_refusal - 2) / escape.len) |_| try full.writer.writeAll(escape);
+        try full.writer.writeByte('"');
+        try testing.expectEqual(longest_written_refusal, full.written().len);
+        try decodeInRefusalBuffer(full.written());
+    }
+}
+
 test "an error code, and a registration's method, written with JSON escapes are read as they spell" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -759,6 +800,18 @@ test "a token answer whose access_token is not a string says so, and only a miss
     // An escaped one is a string, and the characters rule still applies to what it spells.
     try testing.expectEqualStrings("its token has characters OAuth doesn't allow", try tokenFailure(a, 200, "{\"access_token\":\"a\\u0007b\",\"token_type\":\"Bearer\"}"));
     try testing.expectEqualStrings("its token response has no access_token", try tokenFailure(a, 200, "{\"access_token\":\"\",\"token_type\":\"Bearer\"}"));
+}
+
+test "an empty error code is no code to show, at any status" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings("its token endpoint answered HTTP 400", try tokenFailure(a, 400, "{\"error\":\"\",\"error_description\":\"empty code desc\"}"));
+    try testing.expectEqualStrings("its token endpoint answered HTTP 400", try tokenFailure(a, 400, "{\"error\":\"\"}"));
+    // At 200 an empty code is as if there were none, so the words are those of an answer with no error field.
+    try testing.expectEqualStrings("its token response has no token_type", try tokenFailure(a, 200, "{}"));
+    try testing.expectEqualStrings("its token response has no token_type", try tokenFailure(a, 200, "{\"error\":\"\"}"));
+    try testing.expectEqualStrings("its token response has no token_type", try tokenFailure(a, 200, "{\"error\":\"\",\"error_description\":\"d\"}"));
 }
 
 test "scope sets as bits, with offline_access added once" {

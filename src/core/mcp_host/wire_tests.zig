@@ -1127,7 +1127,9 @@ fn fuzzOauthAnswers(_: void, smith: *testing.Smith) anyerror!void {
     const words = try oauth.tokenFailure(a, status, body);
     // Every phrase of fx's own starts with "its "; anything else is the server's code, up to its description.
     if (!std.mem.startsWith(u8, words, "its ")) {
-        for (words[0 .. std.mem.find(u8, words, ": ") orelse words.len]) |byte| try testing.expect(byte >= 0x20 and byte != 0x7f);
+        const code_part = words[0 .. std.mem.find(u8, words, ": ") orelse words.len];
+        try testing.expect(code_part.len != 0);
+        for (code_part) |byte| try testing.expect(byte >= 0x20 and byte != 0x7f);
     }
     const refusal = oauth.refreshRefusal(status, body) orelse return;
     try testing.expectEqual(status, refusal.status);
