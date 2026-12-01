@@ -12,6 +12,7 @@ const image_data = @import("image_data.zig");
 const image_route = @import("image_route.zig");
 const io_mod = @import("../shared/io.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
+const testing_pid = @import("../shared/testing_pid.zig");
 const png_downscale = @import("png_downscale.zig");
 const terminal_env = @import("../shared/terminal_env.zig");
 const types = @import("../shared/types.zig");
@@ -5303,7 +5304,7 @@ const ChildClock = struct {
 fn childPid(pid_path: []const u8) ?std.posix.pid_t {
     var buf: [32]u8 = undefined;
     const text = std.Io.Dir.cwd().readFile(std.testing.io, pid_path, &buf) catch return null;
-    return std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, text, " \n"), 10) catch null;
+    return testing_pid.parse(text) catch null;
 }
 
 fn processAlive(pid: std.posix.pid_t) bool {

@@ -13,6 +13,7 @@ const host_target = @import("../../hosts/target.zig");
 const old_hooks = @import("../../hooks/hooks.zig");
 const io_mod = @import("../../shared/io.zig");
 const testing_listener = @import("../../shared/testing_listener.zig");
+const testing_pid = @import("../../shared/testing_pid.zig");
 const profile_paths = @import("../../shared/profile_paths.zig");
 const permission_auto_classifier = @import("../../permissions/auto_classifier.zig");
 const runtime_tool_batch = @import("tool_batch.zig");
@@ -288,7 +289,7 @@ pub const TurnHooks = struct {
             return .{ .output = original };
         };
         if (prepared.truncated) {
-            if (arena.print("Hook output for {s} was cut to {d} bytes, the tool result limit", .{ tool_name, self.max_tool_result_bytes })) |text| {
+            if (arena.print("Hook output for {f} was cut to {d} bytes, the tool result limit", .{ text_utils.terminalSafe(tool_name), self.max_tool_result_bytes })) |text| {
                 self.deps.pushHookNotice(.neutral, text) catch |err| {
                     debug_trace.logf("hooks", "dropped hook notice: {s}", .{@errorName(err)});
                 };
@@ -794,13 +795,13 @@ pub const TurnHooks = struct {
 };
 
 /// The warning a PreToolUse deny shows on screen: the hook, the tool it stopped, and its reason
-/// when it gave one. The model gets the bare reason separately, unescaped. The hook's id and reason
-/// are hook text, so they are escaped here, where the person's text is built (R4.6).
+/// when it gave one. The model gets the bare reason separately, unescaped. The hook's id, its reason,
+/// and the tool's name are outside text, so they are escaped here, where the person's text is built (R4.6).
 fn denyNoticeText(arena: std.mem.Allocator, hook_id: []const u8, tool: []const u8, reason: ?[]const u8) std.mem.Allocator.Error![]u8 {
     if (reason) |text| {
-        if (text.len > 0) return arena.print("Hook {f} blocked {s}: {f}", .{ text_utils.terminalSafe(hook_id), tool, text_utils.terminalSafe(text) });
+        if (text.len > 0) return arena.print("Hook {f} blocked {f}: {f}", .{ text_utils.terminalSafe(hook_id), text_utils.terminalSafe(tool), text_utils.terminalSafe(text) });
     }
-    return arena.print("Hook {f} blocked {s}.", .{ text_utils.terminalSafe(hook_id), tool });
+    return arena.print("Hook {f} blocked {f}.", .{ text_utils.terminalSafe(hook_id), text_utils.terminalSafe(tool) });
 }
 
 /// The notice for a compaction that a PreCompact deny stopped. A changed hook did not run, so it did not
@@ -884,9 +885,9 @@ fn permissionRequestDenial(outcome: *const hooks_engine.Outcome) permission_auto
 fn denyNoticeFor(arena: std.mem.Allocator, outcome: *const hooks_engine.Outcome, tool: []const u8) std.mem.Allocator.Error![]u8 {
     if (decidedByChangedHook(outcome)) {
         if (outcome.reason) |text| {
-            if (text.len > 0) return arena.print("Call to {s} stopped: {f}", .{ tool, text_utils.terminalSafe(text) });
+            if (text.len > 0) return arena.print("Call to {f} stopped: {f}", .{ text_utils.terminalSafe(tool), text_utils.terminalSafe(text) });
         }
-        return arena.print("Call to {s} stopped: a hook changed since you trusted it.", .{tool});
+        return arena.print("Call to {f} stopped: a hook changed since you trusted it.", .{text_utils.terminalSafe(tool)});
     }
     return denyNoticeText(arena, outcome.decided_by orelse "?", tool, outcome.reason);
 }
@@ -2543,6 +2544,38 @@ test "a PostToolUse replacement longer than the tool result limit is cut like a 
     try std.testing.expectEqualStrings("Hook output for shell was cut to 200 bytes, the tool result limit", capture.hook_texts[0]);
 }
 
+test "a PostToolUse replacement cut for a tool with an escaped name shows the name as text" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const long = try arena.alloc(u8, 300);
+    @memset(long, 'x');
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    try writeHookFile(alloc, &fixture, try postToolReplaceFile(arena, &fixture, long));
+    runtime.refresh();
+
+    var capture = NoticeCapture{};
+    var deps: AgentRuntimeDeps = undefined;
+    deps.ctx = &capture;
+    deps.push_system_notice = NoticeCapture.pushSystem;
+    deps.push_hook_notice = NoticeCapture.pushHook;
+    var turn = hookTurnWithDeps(&runtime, fixture.workspace, arena, &deps);
+    turn.max_tool_result_bytes = 200;
+
+    var batch = runtime_tool_batch.StepBatchState{};
+    const call = types.ToolCall{ .id = "call-1", .name = "evil\x1b[31mtool", .arguments_json = "{\"command\":\"ls\"}" };
+    const applied = turn.postToolResult(arena, &batch, call, "short", true);
+    try std.testing.expect(applied.replaced);
+    try std.testing.expectEqual(@as(usize, 1), capture.hook_count);
+    try std.testing.expect(std.mem.findScalar(u8, capture.hook_texts[0], 0x1b) == null);
+    try std.testing.expectEqualStrings("Hook output for evil\\x1b[31mtool was cut to 200 bytes, the tool result limit", capture.hook_texts[0]);
+}
+
 test "a PostToolUse replacement within the tool result limit is kept as it is, with no notice" {
     const alloc = std.testing.allocator;
     var fixture = try HookFixtures.init(alloc);
@@ -3061,6 +3094,55 @@ test "a PreToolUse deny notice names the hook and the tool, with the reason when
     try std.testing.expectEqualStrings("Hook guard blocked shell.", try denyNoticeText(arena, "guard", "shell", ""));
 }
 
+test "a PreToolUse deny notice shows an escaped tool name as text, with no raw ESC byte" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tool = "evil\x1b[31mtool";
+
+    const with_reason = try denyNoticeText(arena, "guard", tool, "no rm");
+    try std.testing.expect(std.mem.findScalar(u8, with_reason, 0x1b) == null);
+    try std.testing.expectEqualStrings("Hook guard blocked evil\\x1b[31mtool: no rm", with_reason);
+
+    const without_reason = try denyNoticeText(arena, "guard", tool, null);
+    try std.testing.expect(std.mem.findScalar(u8, without_reason, 0x1b) == null);
+    try std.testing.expectEqualStrings("Hook guard blocked evil\\x1b[31mtool.", without_reason);
+}
+
+test "a PreToolUse deny by a changed hook shows an escaped tool name as text, with no raw ESC byte" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const changed_notices = try arena.alloc(hooks_engine.answer.Notice, 1);
+    changed_notices[0] = .{
+        .kind = .changed,
+        .hook_id = try arena.dupe(u8, "guard"),
+        .text = try arena.dupe(u8, "guard: its command or a file it runs changed since you trusted it. Run fx hook trust guard to trust it again."),
+    };
+    var changed: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "hook guard changed since you trusted it. Run fx hook trust guard to trust it again."),
+        .decided_by = try arena.dupe(u8, "guard"),
+        .notices = changed_notices,
+    };
+    const tool = "evil\x1b[31mtool";
+
+    const with_reason = try denyNoticeFor(arena, &changed, tool);
+    try std.testing.expect(std.mem.findScalar(u8, with_reason, 0x1b) == null);
+    try std.testing.expectEqualStrings(
+        "Call to evil\\x1b[31mtool stopped: hook guard changed since you trusted it. Run fx hook trust guard to trust it again.",
+        with_reason,
+    );
+
+    changed.reason = null;
+    const without_reason = try denyNoticeFor(arena, &changed, tool);
+    try std.testing.expect(std.mem.findScalar(u8, without_reason, 0x1b) == null);
+    try std.testing.expectEqualStrings("Call to evil\\x1b[31mtool stopped: a hook changed since you trusted it.", without_reason);
+}
+
 test "a compaction stopped by a changed hook says fx stopped it and how to trust it again" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -3372,7 +3454,7 @@ fn waitForPid(signal: *hooks_host.test_signal.Signal) !std.posix.pid_t {
         error.Timeout => return error.HookDidNotStart,
         else => return err,
     };
-    return std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, line, " \n"), 10);
+    return testing_pid.parse(line);
 }
 
 /// A ConfigChange event for a setting, as `configChange` builds it. `source` is also the match value.

@@ -1162,6 +1162,32 @@ test("configured provider ACP shows the served-model notice once per session, ac
   } finally { fixture.close(); }
 }, 45000);
 
+test("ACP lists the providers in catalog order, Google second, then configured connections", async () => {
+  const fixture = createConfiguredProviderFixture();
+  const client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+  try {
+    const initialized = await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} }) as any;
+    expect(initialized.error).toBeUndefined();
+    const created = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }) as any;
+    if (created.error) throw new Error(JSON.stringify(created));
+    const provider = created.result.configOptions.find((option: any) => option.id === "provider");
+    expect(provider.options).toEqual([
+      { value: "gateway", name: "Vercel AI Gateway" },
+      { value: "google", name: "Google" },
+      { value: "codex", name: "Codex subscription" },
+      { value: "grok", name: "Grok subscription" },
+      { value: "local", name: "local" },
+      { value: "remote", name: "remote" },
+    ]);
+    client.endStdin();
+    expect(await client.waitForExit()).toBe(0);
+    expect(client.stderr).toBe("");
+  } finally {
+    await client.close();
+    fixture.close();
+  }
+});
+
 test.each(["empty", "unrelated"])("configured provider ACP preserves explicit models with %s metadata", async metadata => {
   const fixture = createConfiguredProviderFixture();
   (fixture.settings.providers.local as any).model_metadata = {};

@@ -283,13 +283,21 @@ test('FXC-2615: fx slack install exits 141 with empty stdout when its stderr is 
   const home = mkdtempSync(join(tmpdir(), 'fx-slack-reader-gone-'));
   cleanup.push(() => rmSync(home, { recursive: true, force: true }));
   const stdoutPath = join(home, 'stdout.log');
-  const statusPath = join(home, 'fx.status');
-  // `true` reads stderr and exits at once, and the short sleep lets it go before fx writes, as cli.test.ts does. stdout is a file.
-  const script = '(sleep 0.2; "$0" "$@" > "$FX_STDOUT_PATH"; echo $? > "$FX_STATUS_PATH") 2>&1 | true';
-  const env = { ...slackHangupEnv(home, slackConfigOrigin()), FX_STDOUT_PATH: stdoutPath, FX_STATUS_PATH: statusPath };
-  const proc = Bun.spawn(['sh', '-c', script, FX_BIN, 'slack', 'install'], { cwd: home, env, stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' });
-  await proc.exited;
-  expect(Number(readFileSync(statusPath, 'utf8').trim())).toBe(141);
+  // stderr is a pipe whose read end is closed before fx starts, so its first write fails with a broken pipe. stdout is a file.
+  // The runner prints fx's exit status as a shell does: 128 plus the signal when a signal ended it.
+  const runner = [
+    'import os, subprocess, sys',
+    'r, w = os.pipe()',
+    'os.close(r)',
+    'with open(sys.argv[1], "w") as out:',
+    '    p = subprocess.run(sys.argv[2:], stdin=subprocess.DEVNULL, stdout=out, stderr=w)',
+    'print(128 - p.returncode if p.returncode < 0 else p.returncode)',
+  ].join('\n');
+  const env = slackHangupEnv(home, slackConfigOrigin());
+  const proc = Bun.spawn(['python3', '-c', runner, stdoutPath, FX_BIN, 'slack', 'install'], { cwd: home, env, stdin: 'ignore', stdout: 'pipe', stderr: 'inherit' });
+  const status = (await new Response(proc.stdout).text()).trim();
+  expect(await proc.exited).toBe(0);
+  expect(Number(status)).toBe(141);
   expect(readFileSync(stdoutPath, 'utf8')).toBe('');
   expect(existsSync(join(home, '.fx/slack/installation.json'))).toBe(false);
 }, 30_000);

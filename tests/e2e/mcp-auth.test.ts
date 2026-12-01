@@ -1514,6 +1514,42 @@ describe("MCP login", () => {
     expect(login.stderr).toBe("Couldn't sign in to fixture: it didn't accept the sign-in (invalid_grant).\n");
   }, 60_000);
 
+  test("fx mcp login shows the error code alone when its description is a tab", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { codeExchangeAnswer: { status: 400, body: '{"error":"invalid_grant","error_description":"\\t"}' } });
+    const root = createRoot(auth);
+    const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(login.code).toBe(1);
+    expect(login.stderr).toBe("Couldn't sign in to fixture: it didn't accept the sign-in (invalid_grant).\n");
+  }, 60_000);
+
+  test("fx mcp login shows the error code alone when its description is a CRLF", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { codeExchangeAnswer: { status: 400, body: '{"error":"invalid_grant","error_description":"\\r\\n"}' } });
+    const root = createRoot(auth);
+    const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(login.code).toBe(1);
+    expect(login.stderr).toBe("Couldn't sign in to fixture: it didn't accept the sign-in (invalid_grant).\n");
+  }, 60_000);
+
+  test("fx mcp login shows the error code alone when its description is a vertical tab", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { codeExchangeAnswer: { status: 400, body: '{"error":"invalid_grant","error_description":"\\u000b"}' } });
+    const root = createRoot(auth);
+    const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(login.code).toBe(1);
+    expect(login.stderr).toBe("Couldn't sign in to fixture: it didn't accept the sign-in (invalid_grant).\n");
+  }, 60_000);
+
+  test("fx mcp login shows the error code alone when its description is a dot", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { codeExchangeAnswer: { status: 400, body: '{"error":"invalid_grant","error_description":"."}' } });
+    const root = createRoot(auth);
+    const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(login.code).toBe(1);
+    expect(login.stderr).toBe("Couldn't sign in to fixture: it didn't accept the sign-in (invalid_grant).\n");
+  }, 60_000);
+
   // The description is the server's own text and is not checked for control bytes where it is read; the sign-in's
   // words escape it where they are printed.
   test("fx mcp login prints a control byte in the error description escaped, never raw", async () => {
@@ -2804,11 +2840,18 @@ describe("MCP login", () => {
     expect(auth.tokenExchanges).toBe(0);
   }, 40_000);
 
-  test("fx mcp login names the sign-in page's error when its description is empty or blank", async () => {
+  test("fx mcp login names the sign-in page's error, and its description only when it has words", async () => {
     upstream = startModernMcpHttpFixture("json");
     auth = startAuthFixture(upstream.url);
     const root = createRoot(auth, true, "http", auth.url, false);
-    for (const description of ["", "  "]) {
+    for (const [description, shown] of [
+      ["", "access_denied"],
+      ["  ", "access_denied"],
+      ["\t", "access_denied"],
+      ["\x0b", "access_denied"],
+      [".", "access_denied"],
+      ["User denied access", "User denied access"],
+    ] as const) {
       const child = Bun.spawn([FX_BIN, "mcp", "login", "--no-browser", "fixture"], {
         cwd: root.workspace,
         env: Object.fromEntries(Object.entries(fxChildEnv(v2Env(root))).filter(([, v]) => v !== undefined)) as Record<string, string>,
@@ -2830,7 +2873,7 @@ describe("MCP login", () => {
         if (done) break;
       }
       expect(await child.exited).toBe(1);
-      expect(await new Response(child.stderr).text()).toBe("Couldn't sign in to fixture: the sign-in page returned an error (access_denied).\n");
+      expect(await new Response(child.stderr).text()).toBe(`Couldn't sign in to fixture: the sign-in page returned an error (${shown}).\n`);
       expect(auth.tokenExchanges).toBe(0);
     }
   }, 60_000);

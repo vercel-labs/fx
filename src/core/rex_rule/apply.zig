@@ -5,6 +5,7 @@
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const testing_fifo = @import("../shared/testing_fifo.zig");
 const plan = @import("plan.zig");
 const records = @import("records.zig");
 
@@ -61,7 +62,8 @@ fn runInArena(a: std.mem.Allocator, rex: Rex, paths: Paths, pid: u32, setting_on
     const files = try Files.init(a, paths);
     _ = try std.Io.Dir.cwd().createDirPathStatus(io, paths.state_dir, private_dir_mode);
 
-    var lock_file = try std.Io.Dir.cwd().createFile(io, files.lock_path, .{ .truncate = false, .permissions = private_file_mode });
+    // A FIFO or another non-regular lock file fails with DurablePathUnsafe at once; run() traces it as skipped.
+    var lock_file = try io_mod.openRegularFileForAppendAbsolute(files.lock_path, .follow);
     defer lock_file.close(io);
     const locked = try lock_file.tryLock(io, .exclusive);
     if (!locked) return traced(.skipped, "lock busy");
@@ -1315,6 +1317,52 @@ test "rex apply: a held lock skips the run" {
     try expectFile(a, init, original_text);
     try testing.expect(!fileExists(fx_lua));
     try testing.expectEqual(@as(usize, 0), rex_state.reload_calls);
+}
+
+test "FXC-2664: a FIFO lock file skips the run at once, and the run never waits for a reader" {
+    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    const a = fx.alloc();
+    const p = fx.paths;
+    const init = try pathIn(a, p.config_dir, init_name);
+    const lock_path = try pathIn(a, p.state_dir, lock_name);
+    try makeDir(p.config_dir);
+    try makeDir(p.state_dir);
+    try writeTestFile(init, original_text);
+    const lock_z = try a.dupeSentinel(u8, lock_path, 0);
+    try testing_fifo.makeFifo(lock_z.ptr);
+    var guard: testing_fifo.ReaderGuard = .{};
+    try guard.start(lock_z.ptr);
+    defer guard.finish();
+    var rex_state: FakeRex = .{ .pid = test_pid, .before = .no_rule, .after = .trusted };
+
+    const outcome = run(a, rex_state.rex(), p, test_pid, true);
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try testing.expectEqual(Outcome.skipped, outcome);
+    try expectFile(a, init, original_text);
+    try testing.expectEqual(@as(usize, 0), rex_state.reload_calls);
+}
+
+test "FXC-2664: a regular lock file is created with mode 0600 and released after the run" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    const a = fx.alloc();
+    const p = fx.paths;
+    const init = try pathIn(a, p.config_dir, init_name);
+    const lock_path = try pathIn(a, p.state_dir, lock_name);
+    try makeDir(p.config_dir);
+    try makeDir(p.state_dir);
+    try writeTestFile(init, original_text);
+    var rex_state: FakeRex = .{ .pid = test_pid, .before = .trusted, .after = .trusted };
+
+    try testing.expectEqual(Outcome.skipped, run(a, rex_state.rex(), p, test_pid, true));
+    const stat = try std.Io.Dir.cwd().statFile(io_mod.getIo(), lock_path, .{});
+    try testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
+    var lock_file = try std.Io.Dir.cwd().openFile(io_mod.getIo(), lock_path, .{});
+    defer lock_file.close(io_mod.getIo());
+    try testing.expect(try lock_file.tryLock(io_mod.getIo(), .exclusive));
+    lock_file.unlock(io_mod.getIo());
 }
 
 test "rex apply: a trusted record skips the run" {

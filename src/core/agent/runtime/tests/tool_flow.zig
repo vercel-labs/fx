@@ -68,6 +68,7 @@ const prepareToolCallForLifecycle = runtime_lifecycle.prepareToolCallForLifecycl
 const expectBodyContains = test_support.expectBodyContains;
 const expectBodyNotContains = test_support.expectBodyNotContains;
 const expectBodyContainsInOrder = test_support.expectBodyContainsInOrder;
+const expectSingleTerminalOutcome = test_support.expectSingleTerminalOutcome;
 const countText = test_support.countText;
 const countNeedle = test_support.countNeedle;
 const readTraceFile = test_support.readTraceFile;
@@ -909,6 +910,88 @@ test "a held turn cancelled by steering sends the steering in the same turn" {
     var yield_flag = std.atomic.Value(bool).init(true);
     var config = fixture.config();
     config.yield_flag = &yield_flag;
+    hooks.restart_hold_end = .cancelled;
+    hooks.restart_yield_flag = &yield_flag;
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try expectBodyContainsInOrder(&gateway, 1, &.{ "search output", "user_steering", "STEER_WHILE_HELD" });
+    try std.testing.expectEqual(@as(usize, 1), hooks.restart_holds);
+    try std.testing.expectEqual(@as(usize, 0), hooks.interrupted_history_count);
+    try std.testing.expectEqualStrings("final", hooks.finish_assistant_text.?);
+}
+
+test "a held turn that is cancelled keeps the reply text an attempt wrote before it was cut off" {
+    const alloc = std.testing.allocator;
+    const partial = [_][]const u8{"PARTIAL_BEFORE_HOLD"};
+    const steering = [_][]const u8{"STEER_WHILE_HELD"};
+    for ([_]bool{ false, true }) |steered| {
+        // The restart is asked for while the first attempt writes part of
+        // its reply and loses its connection, so the resend stops for it,
+        // and the person cancels the hold, or steering does.
+        var yield_flag = std.atomic.Value(bool).init(false);
+        const completions = [_]FakeCompletion{
+            .{ .chunks = &partial, .stream_error_after_chunks = error.ReadFailed, .set_before_answer = &yield_flag },
+            .{ .chunks = &.{"STEERED_DONE"}, .content = "STEERED_DONE" },
+        };
+        var gateway = FakeGateway.init(alloc, if (steered) &completions else completions[0..1]);
+        defer gateway.deinit();
+        var fixture = PromptFixture{};
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_recovery_record = true;
+        if (steered) {
+            hooks.immediate_steering_messages = &steering;
+            hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+        }
+        var config = fixture.config();
+        config.yield_flag = &yield_flag;
+        hooks.restart_hold_end = .cancelled;
+        hooks.restart_yield_flag = &yield_flag;
+
+        try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+        try std.testing.expectEqual(@as(usize, 1), hooks.restart_holds);
+        if (steered) {
+            try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+            try expectBodyContainsInOrder(&gateway, 1, &.{ "PARTIAL_BEFORE_HOLD", "STEER_WHILE_HELD" });
+            try test_support.expectNewlineBeforeText(&hooks, "STEERED_DONE");
+            try std.testing.expectEqualStrings("STEERED_DONE", hooks.finish_assistant_text.?);
+        } else {
+            try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+            const cancelled = hooks.history_turns.items[hooks.history_turns.items.len - 1];
+            try std.testing.expect(cancelled == .interrupted);
+            try std.testing.expectEqualStrings("PARTIAL_BEFORE_HOLD", cancelled.interrupted.assistant orelse "");
+            try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
+        }
+    }
+}
+
+test "a held turn cancelled by steering sends its request in the last step" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{toolCall("call_search", "web_search", "{\"query\":\"current news\"}")};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "final" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var fixture = PromptFixture{};
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.enable_recovery_record = true;
+    hooks.exec_plans = &.{.{ .result = .{ .model_output = "search output" } }};
+    const steering = [_][]const u8{"STEER_WHILE_HELD"};
+    hooks.immediate_steering_messages = &steering;
+    hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+    // Set before the turn starts: the first request still goes out.
+    var yield_flag = std.atomic.Value(bool).init(true);
+    var config = fixture.config();
+    config.yield_flag = &yield_flag;
+    // The yield happens at the second step's request, which is the last step:
+    // the held request that the steer joins must not spend a step.
+    config.agent_step_limit = 2;
     hooks.restart_hold_end = .cancelled;
     hooks.restart_yield_flag = &yield_flag;
 
@@ -2578,21 +2661,6 @@ fn expectLifecycleCallIds(
     }
 }
 
-fn expectSingleTerminalOutcome(
-    events: []const types.ToolLifecycleEvent,
-    call_id: []const u8,
-    expected_kind: types.ToolOutcomeKind,
-) !void {
-    var matches: usize = 0;
-    for (events) |event| {
-        if (event != .terminal) continue;
-        const terminal = event.terminal;
-        if (!std.mem.eql(u8, terminal.id.call_id, call_id)) continue;
-        matches += 1;
-        try std.testing.expectEqual(expected_kind, terminal.outcome.kind);
-    }
-    try std.testing.expectEqual(@as(usize, 1), matches);
-}
 test "processQueuedPrompt runs no call of a cut reply whose calls fail identity admission and asks again" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{
@@ -12377,4 +12445,55 @@ test "FXC-2613: a sequential review hold longer than max_tool_result_bytes is cu
     try std.testing.expect(saved.review_feedback);
     try std.testing.expect(saved.output.len <= config.max_tool_result_bytes);
     try std.testing.expectEqualStrings(shown, saved.output);
+}
+
+test "FXC-2629: a sequential review hold stored behind a handle is a bounded preview marked as review feedback" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(result_dir);
+    // The reviewer keeps at most 240 bytes of a rationale. Each ESC byte is
+    // six characters once the held JSON escapes it, so the held text passes
+    // 1024 bytes.
+    const rationale = try alloc.alloc(u8, 240);
+    defer alloc.free(rationale);
+    @memset(rationale, 0x1b);
+    const reviews = [_]?permission_auto_classifier.Result{.{
+        .risk = .high,
+        .decision = .caution,
+        .rationale = rationale,
+    }};
+    const calls = [_]ToolCall{toolCall("call_review", "run_command", "{\"command\":\"touch blocked\"}")};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "Done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.permission_decisions = &.{.deny};
+    hooks.permission_denial_reasons = &.{.review_caution};
+    hooks.permission_auto_review_results = &reviews;
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.max_tool_result_bytes = 1024;
+    config.tool_result_dir = result_dir;
+    var job = fixture.job();
+    job.permission_mode = .auto;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hooks.rejected_shown.items.len);
+    const shown = hooks.rejected_shown.items[0];
+    try std.testing.expect(std.mem.find(u8, shown, "<tool_result_preview") != null);
+    try std.testing.expect(std.mem.findScalar(u8, shown, 0x1b) == null);
+    const saved = savedResultFor(&hooks, "call_review").?;
+    try std.testing.expect(saved.review_feedback);
+    try std.testing.expect(saved.truncated);
+    try std.testing.expect(saved.output_handle != null);
+    try std.testing.expect(std.mem.find(u8, saved.output, "<tool_result_preview") != null);
+    try std.testing.expect(std.mem.findScalar(u8, saved.output, 0x1b) == null);
 }

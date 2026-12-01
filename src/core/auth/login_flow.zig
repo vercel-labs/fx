@@ -838,6 +838,8 @@ pub fn runLogin(
     transport: oauth_transport.Provider,
     url_opener: host.UrlOpener,
 ) !void {
+    // A hung-up terminal ends the sign-in before any request or address (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    try failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
     var prepared = try prepareLogin(alloc, transport);
     defer prepared.deinit(alloc);
 
@@ -3145,8 +3147,10 @@ test "FXC-2595: a login poll reads process stdin for Enter only when the CLI ask
 
 test "FXC-2615: an unavailable Enter wait sleeps its timeout before it reports no Enter" {
     const started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
-    try std.testing.expect(!(try unavailableWaitForEnter(null, 20)));
-    try std.testing.expect(elapsedAwakeMs(started) >= 20);
+    try std.testing.expect(!(try unavailableWaitForEnter(null, 25)));
+    // The sleep runs on the real clock and this reads the awake clock in whole
+    // milliseconds, so the check leaves a margin. An instant return gives 0.
+    try std.testing.expect(elapsedAwakeMs(started) >= 15);
 }
 
 test "FXC-2532: failIfTerminalHungUp reports a hang-up only on a checked descriptor that hung up" {

@@ -3104,6 +3104,24 @@ test "a provisional row keeps its call's arguments once they are whole, while th
     try std.testing.expectEqual(@as(usize, 1), runtime.notebook.tool_details.items.len);
 }
 
+test "a provider's search that streamed in and completed no longer streams, and one cancelled while it streamed still does" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{};
+    defer runtime.deinit(alloc);
+    const arguments_json = "{\"query\":\"zig 0.17\",\"include_domains\":[\"github.com\"]}";
+    // A provider runs its own search, so the call goes from its streamed
+    // arguments to its result with no start of fx's own.
+    const done = types.ToolLifecycleId{ .turn_id = 7, .call_id = "provider-search" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{ .id = done, .tool_name = "exa_search", .activity_kind = .read, .arguments_json = arguments_json } });
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{ .id = done, .outcome = .{ .kind = .completed, .summary = "Searched zig 0.17" }, .result = "{\"results\":[]}" } });
+    try std.testing.expect(!runtime.toolDetailForEntry(runtime.toolActivityRecord(done).?.entry_id).?.streaming);
+
+    const cancelled = types.ToolLifecycleId{ .turn_id = 7, .call_id = "streaming-read" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{ .id = cancelled, .tool_name = "read_tool_result", .activity_kind = .read, .arguments_json = "{\"handle\":\"result-1111.txt\"}" } });
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{ .id = cancelled, .outcome = .{ .kind = .cancelled, .summary = "Cancelled" } } });
+    try std.testing.expect(runtime.toolDetailForEntry(runtime.toolActivityRecord(cancelled).?.entry_id).?.streaming);
+}
+
 test "nonzero command remains Ran in the current compact projection" {
     const alloc = std.testing.allocator;
     var runtime = TranscriptRuntime{ .layout = .{
@@ -7819,6 +7837,10 @@ pub const TranscriptRuntime = struct {
         const detail = self.toolDetailPtr(entry_id).?;
         detail.activity_kind = activity_kind;
         detail.outcome = outcome;
+        // A call that completed had its whole arguments, even a provider's
+        // own search, which ends with no start of fx's own to say so. One
+        // cancelled while they streamed in keeps what came.
+        if (outcome == .completed) detail.streaming = false;
         detail.fallback_disposition = null;
         if (pending.result) |owned| {
             if (detail.result) |old| alloc.free(old);

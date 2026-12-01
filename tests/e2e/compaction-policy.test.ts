@@ -480,9 +480,9 @@ for (const testCase of followUpCancelCases) test(`a cancel during the compaction
     const turn = ask(testCase.retried ? 80 : 10, ["--resume", id], testCase.prompt);
     const deadline = Date.now() + 30_000;
     while (seen.followUp === 0 && Date.now() < deadline) await Bun.sleep(20);
+    // The server holds the whole follow-up it received, so fx waits for
+    // its reply, and the cancel comes during that wait.
     expect(seen.followUp).toBe(1);
-    // fx reads the held request's stream by now.
-    await Bun.sleep(200);
     turn.kill("SIGINT");
     const stderr = await new Response(turn.stderr).text();
     expect(await turn.exited, stderr).toBe(130);

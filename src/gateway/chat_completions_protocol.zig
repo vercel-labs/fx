@@ -864,11 +864,25 @@ pub const Reducer = struct {
 
     fn accept_usage(self: *Reducer, value: std.json.Value, final: bool) Error!void {
         const fields = try object(value);
-        const incoming = types.Usage{
+        var incoming = types.Usage{
             .input_tokens = try token_count(fields, "prompt_tokens"),
             .output_tokens = try token_count(fields, "completion_tokens"),
         };
         const incoming_total = try token_count(fields, "total_tokens");
+        // A model that thinks before it answers, such as Gemini on Google's and
+        // Vertex's OpenAI-compatible endpoints, counts its thinking in
+        // total_tokens but not in completion_tokens. Those tokens are output
+        // the server left out, so a chunk whose total is more than its prompt
+        // and completion makes the rest output, and reasoning unless it counts
+        // reasoning itself. A total below them is still refused below.
+        var uncounted_reasoning: ?u64 = null;
+        if (incoming.input_tokens) |input| if (incoming.output_tokens) |output| if (incoming_total) |tokens| {
+            const counted = std.math.add(u64, input, output) catch return error.InvalidChunk;
+            if (tokens > counted) {
+                incoming.output_tokens = tokens - input;
+                uncounted_reasoning = tokens - counted;
+            }
+        };
         var usage = types.Usage{
             .input_tokens = incoming.input_tokens orelse self.usage.input_tokens,
             .output_tokens = incoming.output_tokens orelse self.usage.output_tokens,
@@ -877,7 +891,7 @@ pub const Reducer = struct {
         // more tokens, so one that is malformed or larger than its count is
         // left out and the reply stands.
         usage.cache_read_tokens = detail_count(fields, "prompt_tokens_details", "cached_tokens", usage.input_tokens) orelse self.usage.cache_read_tokens;
-        usage.reasoning_tokens = detail_count(fields, "completion_tokens_details", "reasoning_tokens", usage.output_tokens) orelse self.usage.reasoning_tokens;
+        usage.reasoning_tokens = detail_count(fields, "completion_tokens_details", "reasoning_tokens", usage.output_tokens) orelse uncounted_reasoning orelse self.usage.reasoning_tokens;
         const total = incoming_total orelse self.usage_total;
         var final_fields = self.usage_final_fields;
         if (final) {
@@ -1759,12 +1773,60 @@ test "chat completions progress totals constrain current assertions rather than 
     try std.testing.expectEqual(@as(?u64, 2), result.completed.completion.usage.output_tokens);
 }
 
+// A model that thinks before it answers, such as Gemini on Google's and
+// Vertex's OpenAI-compatible endpoints, counts its thinking in total_tokens
+// but not in completion_tokens.
+test "chat completions usage counts the total's tokens beyond prompt and completion as output and reasoning" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { usage: []const u8, output: u64, reasoning: ?u64 }{
+        // Google's form: one thought token is only in the total.
+        .{ .usage = "{\"prompt_tokens\":3,\"completion_tokens\":1,\"total_tokens\":5}", .output = 2, .reasoning = 1 },
+        .{ .usage = "{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":14}", .output = 4, .reasoning = 1 },
+        // A chunk that counts its reasoning keeps that count.
+        .{ .usage = "{\"prompt_tokens\":10,\"completion_tokens\":3,\"completion_tokens_details\":{\"reasoning_tokens\":5},\"total_tokens\":20}", .output = 10, .reasoning = 5 },
+        // A total that matches its parts is unchanged.
+        .{ .usage = "{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":13}", .output = 3, .reasoning = null },
+    };
+    for (cases) |case| {
+        var reducer = try Reducer.init(alloc, test_request(), .{});
+        defer reducer.deinit();
+        try test_accept(&reducer, test_text);
+        const terminal = try alloc.print("{{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{s}}}", .{case.usage});
+        defer alloc.free(terminal);
+        var result = try test_finish(&reducer, terminal);
+        defer result.deinit(alloc);
+        const usage = result.completed.completion.usage;
+        try std.testing.expectEqualStrings("hello", result.completed.completion.content.?);
+        try std.testing.expect(usage.input_tokens != null);
+        try std.testing.expectEqual(@as(?u64, case.output), usage.output_tokens);
+        try std.testing.expectEqual(case.reasoning, usage.reasoning_tokens);
+    }
+
+    // The same usage again in a trailer agrees with itself.
+    var repeated = try Reducer.init(alloc, test_request(), .{});
+    defer repeated.deinit();
+    try test_accept(&repeated, test_text);
+    try test_usage_snapshot(&repeated, "{\"prompt_tokens\":3,\"completion_tokens\":1,\"total_tokens\":5}");
+    try test_accept(&repeated, test_stop);
+    try test_usage_snapshot(&repeated, "{\"prompt_tokens\":3,\"completion_tokens\":1,\"total_tokens\":5}");
+    try test_accept(&repeated, "[DONE]");
+    var result = try repeated.finish(false);
+    defer result.deinit(alloc);
+    try std.testing.expectEqual(@as(?u64, 2), result.completed.completion.usage.output_tokens);
+    try std.testing.expectEqual(@as(?u64, 1), result.completed.completion.usage.reasoning_tokens);
+
+    // A total below its prompt and completion is still refused.
+    var below = try Reducer.init(alloc, test_request(), .{});
+    defer below.deinit();
+    try test_accept(&below, test_text);
+    try std.testing.expectError(error.InvalidChunk, test_usage_snapshot(&below, "{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":12}"));
+}
+
 test "chat completions partial usage rejects conflicts against merged observations" {
     const alloc = std.testing.allocator;
     for ([_]struct { first: []const u8, next: []const u8, final: bool = false, failure: Error }{
         .{ .first = "{\"prompt_tokens\":10}", .next = "{\"completion_tokens\":3,\"total_tokens\":12}", .failure = error.InvalidChunk },
         .{ .first = "{\"total_tokens\":13}", .next = "{\"prompt_tokens\":10,\"completion_tokens\":2}", .failure = error.InvalidChunk },
-        .{ .first = "{\"prompt_tokens\":10}", .next = "{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":14}", .failure = error.InvalidChunk },
         .{ .first = "{\"prompt_tokens\":10}", .next = "{\"completion_tokens\":3,\"total_tokens\":14}", .final = true, .failure = error.InvalidChunk },
         .{ .first = "{\"prompt_tokens\":10,\"total_tokens\":13}", .next = "{\"completion_tokens\":2}", .final = true, .failure = error.InvalidChunk },
         .{ .first = "{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":13}", .next = "{\"prompt_tokens\":10,\"completion_tokens\":4,\"total_tokens\":14}", .final = true, .failure = error.ConflictingIdentity },
@@ -2316,7 +2378,8 @@ test "chat completions repeated terminal choices reject invalid or conflicting u
     const cases = [_]struct { usage: []const u8, seed_usage: bool = false, expected: Error = error.InvalidChunk }{
         .{ .usage = "{\"prompt_tokens\":-1}" },
         .{ .usage = "{\"prompt_tokens\":1.5}" },
-        .{ .usage = "{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":3}" },
+        // A total below its prompt and completion.
+        .{ .usage = "{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":1}" },
         .{ .usage = "{\"prompt_tokens\":2,\"completion_tokens\":1,\"total_tokens\":3}", .seed_usage = true, .expected = error.ConflictingIdentity },
     };
     for (cases) |case| {
@@ -2499,7 +2562,7 @@ test "chat completions usage trailers preserve observations" {
     for ([_][]const u8{
         "{\"choices\":[],\"usage\":{\"prompt_tokens\":-1}}",
         "{\"choices\":[],\"usage\":{\"completion_tokens\":1.5}}",
-        "{\"choices\":[],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":3,\"total_tokens\":8}}",
+        "{\"choices\":[],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":3,\"total_tokens\":4}}",
     }) |invalid| {
         var bad = try Reducer.init(alloc, test_request(), .{});
         defer bad.deinit();

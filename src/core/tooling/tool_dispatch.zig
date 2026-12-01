@@ -38,6 +38,7 @@ const workspace_access = @import("../workspace/workspace_access.zig");
 const terminal_client_runtime = @import("../terminal/client.zig");
 const terminal_contracts = @import("../terminal/contracts.zig");
 const tool_args = @import("tool_args.zig");
+const tool_presentation = @import("tool_presentation.zig");
 const result_commit = @import("result_commit.zig");
 
 const Allocator = std.mem.Allocator;
@@ -523,9 +524,8 @@ pub const ToolboxRun = struct {
     context: *anyopaque,
     /// Why `tool` can't run through toolbox: toolbox itself, a host's own
     /// tool, or nothing toolbox can find, and for an MCP tool its server's
-    /// state. Allocated in `arena`.
-    explain_fn: *const fn (context: *anyopaque, arena: Allocator, tool: []const u8) anyerror![]const u8,
-    explain_texts_fn: ?*const fn (context: *anyopaque, arena: Allocator, tool: []const u8) anyerror!model_context_encoding.ModelAndDisplay = null,
+    /// state. The model text and display text are allocated in `arena`.
+    explain_texts_fn: *const fn (context: *anyopaque, arena: Allocator, tool: []const u8) anyerror!model_context_encoding.ModelAndDisplay,
     /// What `toolbox {open}` gives a tool `run` can run. Null when there is
     /// no such built-in or MCP tool.
     describe_fn: *const fn (context: *anyopaque, arena: Allocator, tool: []const u8) anyerror!?ToolboxDescription,
@@ -537,13 +537,8 @@ pub const ToolboxRun = struct {
         return self.describe_fn(self.context, arena, tool);
     }
 
-    pub fn explain(self: ToolboxRun, arena: Allocator, tool: []const u8) anyerror![]const u8 {
-        return self.explain_fn(self.context, arena, tool);
-    }
-
     pub fn explainTexts(self: ToolboxRun, arena: Allocator, tool: []const u8) anyerror!model_context_encoding.ModelAndDisplay {
-        if (self.explain_texts_fn) |func| return func(self.context, arena, tool);
-        return .{ .model = try arena.dupe(u8, try self.explain(arena, tool)) };
+        return self.explain_texts_fn(self.context, arena, tool);
     }
 
     pub fn searchBuiltins(self: ToolboxRun, arena: Allocator, query: *const lexical_relevance.PreparedQuery) anyerror![]const ToolboxMatch {
@@ -791,12 +786,15 @@ pub fn toolCallPresentation(
     return presentationForArgs(tool.*, args);
 }
 
+/// What a call does, live and when a saved session replays it. A provider
+/// runs its own web search, such as `exa_search`, which fx does not hold,
+/// and the search only reads.
 pub fn toolActivityKindForCall(
     registry: Registry,
     call: core_types.ToolCall,
 ) core_types.ToolActivityKind {
     const presentation = toolCallPresentation(registry, call) orelse
-        return unregisteredActivityKind(call.name);
+        return if (tool_presentation.isProviderSearchAlias(call.name)) .read else unregisteredActivityKind(call.name);
     return presentation.activity_kind;
 }
 
@@ -1421,6 +1419,23 @@ test "Registry.lookup returns hit and miss" {
 
     try std.testing.expect(registry.lookup("mock_tool") != null);
     try std.testing.expect(registry.lookup("missing") == null);
+}
+
+test "a saved call to a provider's own web search reads as a read, as it does live" {
+    const registry = Registry{ .tools = &.{mock_tool} };
+    const Case = struct { name: []const u8, kind: core_types.ToolActivityKind };
+    const cases = [_]Case{
+        .{ .name = "exa_search", .kind = .read },
+        .{ .name = "perplexity_search", .kind = .read },
+        .{ .name = "parallel_search", .kind = .read },
+        // Other names fx does not hold keep their kinds.
+        .{ .name = "mcp_github_search_code", .kind = .mcp },
+        .{ .name = "retired_tool", .kind = .command },
+    };
+    for (cases) |case| {
+        const call = core_types.ToolCall{ .id = "call_1", .name = case.name, .arguments_json = "{\"query\":\"zig 0.17\"}" };
+        try std.testing.expectEqual(case.kind, toolActivityKindForCall(registry, call));
+    }
 }
 
 test "classifyProgressLabel preserves registered order and label boundaries" {

@@ -31,10 +31,12 @@ const tool_dispatch = @import("../../../tooling/tool_dispatch.zig");
 const model_tool_schema = @import("../../../tooling/model_tool_schema.zig");
 const prompt_context = @import("../prompt_context.zig");
 const runtime_orchestrator = @import("../orchestrator.zig");
+const runtime_observation = @import("../observation.zig");
 const cache_warmer = @import("../cache_warmer.zig");
 
 const test_support = @import("support.zig");
 const text_utils = @import("../../../shared/text_utils.zig");
+const recovery = @import("../../../recovery/recovery.zig");
 
 const Allocator = std.mem.Allocator;
 const HistoryTurn = types.HistoryTurn;
@@ -57,6 +59,8 @@ const runFakePrompt = test_support.runFakePrompt;
 const expectBodyContains = test_support.expectBodyContains;
 const expectBodyNotContains = test_support.expectBodyNotContains;
 const expectBodyContainsInOrder = test_support.expectBodyContainsInOrder;
+const expectSingleTerminalOutcome = test_support.expectSingleTerminalOutcome;
+const expectNewlineBeforeText = test_support.expectNewlineBeforeText;
 const expectGatewayPromptFinalUserText = test_support.expectGatewayPromptFinalUserText;
 const countPromptEntryText = test_support.countPromptEntryText;
 const countText = test_support.countText;
@@ -5225,6 +5229,10 @@ test "a cancel during an overflow compaction's follow-up ends a request that sho
 /// conversation and sends the request again.
 const size_refusal: FakeCompletion = .{ .status = .bad_request, .err_body = "{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"maximum context length exceeded\"}}" };
 
+/// The reply to steering, streamed so its text follows what the turn
+/// showed before it.
+const steered_reply: FakeCompletion = .{ .chunks = &.{"STEERED_DONE"}, .content = "STEERED_DONE" };
+
 test "a cancel at the next attempt keeps the reply text an attempt wrote before it was cut off" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -5241,7 +5249,7 @@ test "a cancel at the next attempt keeps the reply text an attempt wrote before 
         size_refusal,
         .{ .content = "Facts:\nF1 (T1): the build ran" },
         .{ .cancel_before_output = true },
-        .{ .content = "STEERED_DONE" },
+        steered_reply,
     };
     for ([_]bool{ false, true }) |steered| {
         var hooks = FakeAgentRuntimeDeps.init(alloc);
@@ -5264,9 +5272,11 @@ test "a cancel at the next attempt keeps the reply text an attempt wrote before 
         try runFakePrompt(&gateway, &hooks, config, job);
 
         if (steered) {
-            // The steering joins the turn after the text the cut attempt wrote.
+            // The steering joins the turn after the text the cut attempt
+            // wrote, and a newline ends that text on screen.
             try std.testing.expectEqual(@as(usize, 5), gateway.request_bodies.items.len);
             try expectBodyContainsInOrder(&gateway, 4, &.{ "PARTIAL_BEFORE_DROP", "STEER_AFTER_COMPACTION" });
+            try expectNewlineBeforeText(&hooks, "STEERED_DONE");
             try std.testing.expectEqualStrings("STEERED_DONE", hooks.finish_assistant_text.?);
         } else {
             try std.testing.expectEqual(@as(usize, 4), gateway.request_bodies.items.len);
@@ -5284,7 +5294,12 @@ test "steering at the next attempt drops the resend that a cut-off tool start as
     defer tmp.cleanup();
     const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(result_dir);
-    const starts = [_]ToolCall{toolCall("provider_publish_1", "provider_publish", "{}")};
+    // The read's row is shown while it waits to start; the provider's tool
+    // has none.
+    const starts = [_]ToolCall{
+        toolCall("provider_publish_1", "provider_publish", "{}"),
+        toolCall("cut_read_1", "read_file", "{\"path\":\"notes.md\"}"),
+    };
     const steering = [_][]const u8{"STEER_AFTER_COMPACTION"};
     var hooks = FakeAgentRuntimeDeps.init(alloc);
     defer hooks.deinit();
@@ -5321,6 +5336,222 @@ test "steering at the next attempt drops the resend that a cut-off tool start as
     try expectBodyContains(&gateway, 4, "STEER_AFTER_COMPACTION");
     try expectBodyNotContains(&gateway, 4, "\"toolChoice\":{\"type\":\"none\"}");
     try expectBodyNotContains(&gateway, 4, "Reconcile the available tool evidence above");
+    // The cut-off read's row ends as cancelled, once.
+    try expectSingleTerminalOutcome(hooks.lifecycle_events.items, "cut_read_1", .cancelled);
+    try std.testing.expectEqualStrings("STEERED_DONE", hooks.finish_assistant_text.?);
+}
+
+/// Runs a turn whose first attempt writes `PARTIAL_BEFORE_DROP` and loses its
+/// connection, and that the person, or steering, then cancels as
+/// `completions` say. Steering adds `STEER_AFTER_CUT`; the turn's last
+/// request answers it with `STEERED_DONE`.
+fn runCutAttemptCancel(
+    result_dir: []const u8,
+    hooks: *FakeAgentRuntimeDeps,
+    gateway: *FakeGateway,
+    fixture: *PromptFixture,
+    steered: bool,
+) !void {
+    const steering = [_][]const u8{"STEER_AFTER_CUT"};
+    var config = fixture.config();
+    config.tool_result_dir = result_dir;
+    if (steered) {
+        hooks.immediate_steering_messages = &steering;
+        hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+    }
+    var turns: FollowUpCancel = .{};
+    turns.init();
+    var job = fixture.job();
+    job.prompt = @constCast("CUT_ATTEMPT_PROMPT");
+    job.history = &turns.history;
+    try runFakePrompt(gateway, hooks, config, job);
+}
+
+/// With steering, it joins the turn after the cut attempt's text, which a
+/// newline ends on screen: request `joined` shows the turn that way, and
+/// the turn's last request, number `steered_requests`, sends the steering.
+/// With none, the turn ends after `requests` requests, saved as
+/// interrupted, from `origin`, with that text.
+fn expectCutAttemptKept(
+    hooks: *const FakeAgentRuntimeDeps,
+    gateway: *const FakeGateway,
+    steered: bool,
+    requests: usize,
+    joined: usize,
+    steered_requests: usize,
+    origin: types.CancellationOrigin,
+) !void {
+    if (steered) {
+        try std.testing.expectEqual(steered_requests, gateway.request_bodies.items.len);
+        try expectBodyContainsInOrder(gateway, joined, &.{ "PARTIAL_BEFORE_DROP", "STEER_AFTER_CUT" });
+        try expectBodyContains(gateway, steered_requests - 1, "STEER_AFTER_CUT");
+        try expectNewlineBeforeText(hooks, "STEERED_DONE");
+        try std.testing.expectEqualStrings("STEERED_DONE", hooks.finish_assistant_text.?);
+        return;
+    }
+    try std.testing.expectEqual(requests, gateway.request_bodies.items.len);
+    const cancelled = hooks.history_turns.items[hooks.history_turns.items.len - 1];
+    try std.testing.expect(cancelled == .interrupted);
+    try std.testing.expectEqualStrings("CUT_ATTEMPT_PROMPT", cancelled.interrupted.user.text);
+    try std.testing.expectEqualStrings("PARTIAL_BEFORE_DROP", cancelled.interrupted.assistant orelse "");
+    try std.testing.expectEqual(origin, cancelled.interrupted.cancellation_origin);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
+    for (hooks.saved_route_recovery_statuses.items) |status| try std.testing.expect(status.kind != .failed);
+}
+
+const cut_attempt: FakeCompletion = .{ .chunks = &.{"PARTIAL_BEFORE_DROP"}, .stream_error_after_chunks = error.ReadFailed };
+
+test "a cancelled compaction keeps the reply text an attempt wrote before it was cut off" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(result_dir);
+    // The resend is refused for its size, and the cancel stops the summary
+    // of the compaction after it. Steering joins in the same step, whose
+    // next pass compacts again: the earlier turns, then the turn in
+    // progress, which now holds the cut text and the steering, before it
+    // sends the steered request.
+    const completions = [_]FakeCompletion{
+        cut_attempt,
+        size_refusal,
+        .{ .cancel_before_output = true },
+        .{ .content = "Turn 1\nIn between: Ran make.\nT1: make ran\n\nFacts:\nF1 (T1): the build ran" },
+        .{ .content = "Turn in progress\nIn between: Wrote part of a reply before its connection dropped." },
+        steered_reply,
+    };
+    for ([_]bool{ false, true }) |steered| {
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        var gateway = FakeGateway.init(alloc, if (steered) &completions else completions[0..3]);
+        defer gateway.deinit();
+
+        try runCutAttemptCancel(result_dir, &hooks, &gateway, &fixture, steered);
+
+        try expectCutAttemptKept(&hooks, &gateway, steered, 3, 4, 6, .compaction);
+    }
+}
+
+test "a cancel that a resend's build sees keeps the reply text an attempt wrote before it was cut off" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(result_dir);
+    const completions = [_]FakeCompletion{ cut_attempt, steered_reply };
+    for ([_]bool{ false, true }) |steered| {
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        var gateway = FakeGateway.init(alloc, if (steered) &completions else completions[0..1]);
+        defer gateway.deinit();
+        // The cancel comes while the resend is built.
+        gateway.cancel_build_after_requests = 1;
+
+        try runCutAttemptCancel(result_dir, &hooks, &gateway, &fixture, steered);
+
+        try expectCutAttemptKept(&hooks, &gateway, steered, 1, 1, 2, .turn);
+    }
+}
+
+/// The request a previous fx left unfinished, after it wrote `assistant` and
+/// with the tool evidence `tool_state`.
+fn resumedCheckpoint(job: QueuedPrompt, assistant: []const u8, tool_state: session_codec.RecoveryToolState) session_codec.RecoveryCheckpoint {
+    return .{
+        .turn_id = job.turn_id,
+        .user = .{ .text = job.prompt },
+        .assistant_source = @constCast(assistant),
+        .cause = .network_interrupted,
+        .action = .retrying_request,
+        .tool_state = tool_state,
+        .authority = .{ .provider = .gateway, .model = job.model },
+        .requested_fast_mode = false,
+        .fast_mode = false,
+        .max_provider_attempts = 3,
+        .consumed_provider_attempts = 0,
+    };
+}
+
+test "a cancel while a resumed request asks before it resends keeps the text its earlier run wrote" {
+    const alloc = std.testing.allocator;
+    const steering = [_][]const u8{"STEER_WHILE_ASKED"};
+    const completions = [_]FakeCompletion{.{ .content = "STEERED_DONE" }};
+    for ([_]bool{ false, true }) |steered| {
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        // The resume is a day old, so the request asks first, and the
+        // person cancels at the question, or steering does.
+        hooks.cancel_on_need_user = &fixture.cancel_flag;
+        if (steered) {
+            hooks.immediate_steering_messages = &steering;
+            hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+        }
+        var job = fixture.job();
+        job.recovery_resume = .{ .stale = true };
+        job.recovery_checkpoint = resumedCheckpoint(job, "RESUMED_PARTIAL", .none);
+        var gateway = FakeGateway.init(alloc, if (steered) &completions else completions[0..0]);
+        defer gateway.deinit();
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+        if (steered) {
+            try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+            try expectBodyContainsInOrder(&gateway, 0, &.{ "RESUMED_PARTIAL", "STEER_WHILE_ASKED" });
+            try std.testing.expectEqualStrings("STEERED_DONE", hooks.finish_assistant_text.?);
+        } else {
+            try std.testing.expectEqual(@as(usize, 0), gateway.request_bodies.items.len);
+            const cancelled = hooks.history_turns.items[hooks.history_turns.items.len - 1];
+            try std.testing.expect(cancelled == .interrupted);
+            try std.testing.expectEqualStrings("RESUMED_PARTIAL", cancelled.interrupted.assistant orelse "");
+            try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
+        }
+    }
+}
+
+/// A host's instrumentation that sets the cancel as the first step starts,
+/// as steering sent just then does.
+const CancelAtFirstStep = struct {
+    cancel: *std.atomic.Value(bool),
+    fired: bool = false,
+
+    fn emit(raw: *anyopaque, step: usize, event: runtime_observation.Event) void {
+        const self: *CancelAtFirstStep = @ptrCast(@alignCast(raw));
+        if (event != .step_start or step != 1 or self.fired) return;
+        self.fired = true;
+        self.cancel.store(true, .seq_cst);
+    }
+};
+
+test "steering at a step's start drops the resend that a resumed turn planned" {
+    const alloc = std.testing.allocator;
+    const steering = [_][]const u8{"STEER_AT_STEP_START"};
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    hooks.immediate_steering_messages = &steering;
+    hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+    var at_first_step: CancelAtFirstStep = .{ .cancel = &fixture.cancel_flag };
+    var observer: runtime_observation.Observer = .{ .sink = .{ .context = &at_first_step, .emit_fn = CancelAtFirstStep.emit } };
+    hooks.observer = &observer;
+    var job = fixture.job();
+    // The earlier run's tool start is uncertain, so its resend would
+    // reconcile it with no tools.
+    job.recovery_checkpoint = resumedCheckpoint(job, "", .uncertain);
+    const completions = [_]FakeCompletion{.{ .content = "STEERED_DONE" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try std.testing.expect(at_first_step.fired);
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    // The steering is the person's new request: the step it starts sends
+    // tools and no reconciliation.
+    try expectBodyContains(&gateway, 0, "STEER_AT_STEP_START");
+    try expectBodyNotContains(&gateway, 0, "\"toolChoice\":{\"type\":\"none\"}");
+    try expectBodyNotContains(&gateway, 0, "Reconcile the available tool evidence above");
     try std.testing.expectEqualStrings("STEERED_DONE", hooks.finish_assistant_text.?);
 }
 
@@ -7009,6 +7240,197 @@ test "processQueuedPrompt keeps a failure fx does not send again as a final erro
     try std.testing.expectEqual(@as(usize, 1), live.len);
     try std.testing.expectEqual(types.ModelCallOutcome.failed, live[0].outcome);
     try std.testing.expectEqual(@as(?u32, null), live[0].next_try);
+}
+
+/// The turn's saved call records, from its last history entry.
+fn savedModelCalls(hooks: *const FakeAgentRuntimeDeps) []const types.ModelCallRecord {
+    return switch (hooks.history_turns.items[hooks.history_turns.items.len - 1]) {
+        .assistant => |turn| turn.execution.model_calls,
+        .interrupted => |turn| turn.execution.model_calls,
+        else => &.{},
+    };
+}
+
+/// A resume shows each call as fx showed it live: the same records, each
+/// failed one with the same next try, and the same try that recovered.
+fn expectReplayMatchesLive(hooks: *const FakeAgentRuntimeDeps) !void {
+    const live = hooks.model_calls.items;
+    const saved = savedModelCalls(hooks);
+    try std.testing.expectEqual(live.len, saved.len);
+    for (live, saved, 0..) |shown, kept, index| {
+        try std.testing.expectEqual(shown.outcome, kept.outcome);
+        try std.testing.expectEqual(@as(?u32, null), kept.next_try);
+        try std.testing.expectEqual(shown.next_try, full_transcript_metadata.savedNextTry(saved, index));
+        try std.testing.expectEqual(shown.recovered_on_try, kept.recovered_on_try);
+    }
+}
+
+test "processQueuedPrompt shows a blocked or cut reply as a failed try, and only a call that answered recovers" {
+    const alloc = std.testing.allocator;
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .finish_reason = .content_filter, .provider_failure_detail = "content_filter: filtered" },
+        // Some text, then the stream ends without its finish.
+        .{ .chunks = &.{"Partial "}, .omit_finish = true },
+        .{ .content = "Recovered answer" },
+    });
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    const live = hooks.model_calls.items;
+    try std.testing.expectEqual(@as(usize, 3), live.len);
+    try std.testing.expectEqual(types.ModelCallOutcome.failed, live[0].outcome);
+    try std.testing.expectEqualStrings("content_filter", live[0].failure.?);
+    try std.testing.expectEqual(@as(?u32, 2), live[0].next_try);
+    try std.testing.expectEqual(@as(?u32, null), live[0].recovered_on_try);
+    try std.testing.expectEqual(types.ModelCallOutcome.failed, live[1].outcome);
+    try std.testing.expectEqualStrings("interrupted", live[1].failure.?);
+    try std.testing.expectEqual(@as(?u32, 3), live[1].next_try);
+    try std.testing.expectEqual(@as(?u32, null), live[1].recovered_on_try);
+    try std.testing.expectEqual(types.ModelCallOutcome.completed, live[2].outcome);
+    try std.testing.expectEqual(@as(?u32, 3), live[2].recovered_on_try);
+    try expectReplayMatchesLive(&hooks);
+}
+
+test "processQueuedPrompt keeps the block fx stops resending as an error, and recovers nothing" {
+    const alloc = std.testing.allocator;
+    const blocked: FakeCompletion = .{ .finish_reason = .content_filter, .provider_failure_detail = "content_filter: filtered" };
+    var gateway = FakeGateway.init(alloc, &.{ blocked, blocked, blocked, blocked });
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    // Esc when fx asks the user to rephrase.
+    hooks.cancel_on_need_user = &fixture.cancel_flag;
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    const live = hooks.model_calls.items;
+    try std.testing.expectEqual(@as(usize, 4), live.len);
+    for (live, [_]?u32{ 2, 3, 4, null }) |record, next_try| {
+        try std.testing.expectEqual(types.ModelCallOutcome.failed, record.outcome);
+        try std.testing.expectEqual(next_try, record.next_try);
+        try std.testing.expectEqual(@as(?u32, null), record.recovered_on_try);
+    }
+    try expectReplayMatchesLive(&hooks);
+}
+
+test "processQueuedPrompt counts a resumed request's tries from the try that was cut off" {
+    const alloc = std.testing.allocator;
+    // The record a request leaves while its first try is on the wire, as
+    // fx dies.
+    var first: recovery.State = .{};
+    const on_the_wire = recovery.step(&first, .{ .start = .{} }, 1_000).save.?;
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .status = .service_unavailable, .retry_after_seconds = 1 },
+        .{ .content = "Recovered after the crash" },
+    });
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.recovery_resume = .{ .record = on_the_wire };
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    // The resume is try 2, so the 503 is retried as try 3, as the status
+    // row says, and try 3 is the one that recovered.
+    try expectAnyModuleStatus(&hooks, .retrying, "Gateway error · retrying (try 3)");
+    const live = hooks.model_calls.items;
+    try std.testing.expectEqual(@as(usize, 2), live.len);
+    try std.testing.expectEqual(@as(?u32, 3), live[0].next_try);
+    try std.testing.expectEqual(@as(?u32, 3), live[1].recovered_on_try);
+    try expectReplayMatchesLive(&hooks);
+}
+
+test "processQueuedPrompt keeps the retry of a failed call whose resend is cancelled on the wire" {
+    const alloc = std.testing.allocator;
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .status = .service_unavailable, .retry_after_seconds = 1 },
+        .{ .cancel_during_tool_stream = true },
+    });
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    const live = hooks.model_calls.items;
+    try std.testing.expectEqual(@as(usize, 2), live.len);
+    try std.testing.expectEqual(@as(?u32, 2), live[0].next_try);
+    try std.testing.expectEqual(types.ModelCallOutcome.cancelled, live[1].outcome);
+    try expectReplayMatchesLive(&hooks);
+}
+
+test "processQueuedPrompt shows a failed call as an error when Esc ends the wait before its resend" {
+    const alloc = std.testing.allocator;
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .status = .service_unavailable, .retry_after_seconds = 4 },
+        .{ .content = "must not send" },
+    });
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    hooks.cancel_on_auto_retry_status = &fixture.cancel_flag;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    // fx never sent try 2, so the row names no try, live and after a resume.
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
+    const live = hooks.model_calls.items;
+    try std.testing.expectEqual(@as(usize, 1), live.len);
+    try std.testing.expectEqual(@as(?u32, null), live[0].next_try);
+    try expectReplayMatchesLive(&hooks);
+}
+
+test "processQueuedPrompt shows a failure fx compacts and sends again inside a retry as an error, live and after a resume" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(result_dir);
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.tool_result_dir = result_dir;
+    var turns: FollowUpCancel = .{};
+    turns.init();
+    var job = fixture.job();
+    job.history = &turns.history;
+    // fx retries the 503 as try 2; try 2 is too long, so fx compacts, in
+    // two notes requests, and sends it again inside try 2, which answers.
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .status = .service_unavailable, .retry_after_seconds = 1 },
+        size_refusal,
+        .{ .content = "Facts:\nF1 (T1): the build ran" },
+        .{ .content = "Facts:\nF2 (T1): the build ran" },
+        .{ .content = "Answered after the compaction" },
+    });
+    defer gateway.deinit();
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    const live = hooks.model_calls.items;
+    try std.testing.expectEqual(@as(usize, 5), live.len);
+    try std.testing.expectEqual(@as(?u32, 2), live[0].next_try);
+    try std.testing.expectEqual(types.ModelCallOutcome.failed, live[1].outcome);
+    try std.testing.expectEqual(@as(?u32, null), live[1].next_try);
+    try std.testing.expectEqual(types.ModelCallPurpose.compaction, live[2].purpose);
+    try std.testing.expectEqual(types.ModelCallPurpose.compaction, live[3].purpose);
+    try std.testing.expectEqual(types.ModelCallOutcome.completed, live[4].outcome);
+    try std.testing.expectEqual(@as(?u32, 2), live[4].recovered_on_try);
+    try std.testing.expectEqual(@as(?u32, null), live[4].resent_as_try);
+    try expectReplayMatchesLive(&hooks);
 }
 
 test "processQueuedPrompt waits out a 503 Retry-After, capped at 30 seconds" {

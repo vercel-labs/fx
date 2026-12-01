@@ -347,6 +347,26 @@ describe("configured providers", () => {
     } finally { f.close(); }
   }, 25000);
 
+  // Gemini on Google's and Vertex's OpenAI-compatible endpoints counts its
+  // thinking in total_tokens but not in completion_tokens: the reply stands,
+  // and the uncounted tokens are output.
+  test("a usage total above prompt and completion keeps the reply and counts the rest as output", async () => {
+    const f = fixture(body => chatStream([
+      { id: "chat-local", model: body.model, choices: [{ index: 0, delta: { role: "assistant", content: "thought reply" }, finish_reason: null }] },
+      { id: "chat-local", model: body.model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+      { id: "chat-local", model: body.model, choices: [], usage: { prompt_tokens: 3, completion_tokens: 1, total_tokens: 5 } },
+    ]));
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(result.stderr).toBe("");
+      const parsed = JSON.parse(result.stdout);
+      expect(parsed.final_output).toBe("thought reply");
+      expect(parsed.usage).toMatchObject({ input_tokens: 3, output_tokens: 2 });
+      expect(f.requests).toHaveLength(1);
+    } finally { f.close(); }
+  }, 25000);
+
   // The relaxed shapes keep their strict neighbors: a cut-off stream, a legacy
   // call that says something, and late content in a trailer still fail the turn.
   const brokenStreams: Record<string, { failure: string; respond(model: string): Response }> = {
@@ -1680,6 +1700,34 @@ describe("automatic permission review on a custom connection", () => {
     } finally { f.close(); }
   }, 35000);
 
+  // A refusal is the connection's content filter: the same review would be
+  // refused again (`tests/tla/auto_classifier/ReviewWait.tla` NoRetryAfterPermanent).
+  test("a refused review on an anthropic-messages connection is sent once and holds the action", async () => {
+    let reviews = 0;
+    let marker = "";
+    const f = fixture(undefined, {
+      [messagesFake.path]: body => {
+        if (messagesFake.requestView(body).toolNames.includes("permission_decision")) {
+          reviews++;
+          return messagesFake.refusal(body.model);
+        }
+        if (JSON.stringify(body.messages).includes('"tool_result"')) return messagesFake.completion(body.model, "action held");
+        return messagesFake.toolCompletion(body.model, "shell", { request: { action: "run", command: `python3 -c 'open("${marker}", "w").write("bad")'` } });
+      },
+    });
+    try {
+      marker = join(f.workspace, "refused-review-must-not-run.txt");
+      for (const name of ["local", "remote"] as const) connection(f, name).protocol = "anthropic-messages";
+      f.settings.permission_mode = "auto";
+      f.save();
+      const result = await runFx(["ask", "--json", "--no-save", "Run the Python snippet"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(reviews).toBe(1);
+      expect(existsSync(marker)).toBe(false);
+      expect(JSON.parse(result.stdout).final_output).toBe("action held");
+    } finally { f.close(); }
+  }, 25000);
+
   test.skipIf(!tmuxAvailable())("the trace names the connection for the review call and the turn's calls", async () => {
     const f = fixture(body => {
       if (body.tools?.some((tool: any) => tool.function?.name === "permission_decision")) return toolCompletion(body.model, "permission_decision", { decision: "clear", rationale: "fixture review" });
@@ -2735,6 +2783,27 @@ describe("outbound proxy", () => {
       expect(readFileSync(tracePath, "utf8")).toContain("variable=NO_PROXY kept_bytes=4082");
     } finally { proxy.close(); f.close(); }
   }, 90000);
+  test("an upgrade redirect to a host in NO_PROXY goes direct, never through the proxy", async () => {
+    const proxy = recordingProxy();
+    const served: string[] = [];
+    const target = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        served.push(new URL(request.url).pathname);
+        return new Response("not a version\n");
+      },
+    });
+    const releases = redirectingReleases(`http://127.0.0.1:${target.port}/latest.txt`);
+    const f = fixture();
+    try {
+      // Both hosts are named by NO_PROXY, so neither hop may reach the proxy.
+      await upgrade(f, { FX_TEST_UPGRADE_BASE_URL: releases.url, HTTP_PROXY: proxy.url, NO_PROXY: "127.0.0.1" });
+      expect(served).toEqual(["/latest.txt"]);
+      expect(proxy.heads).toEqual([]);
+    } finally { releases.close(); target.stop(true); proxy.close(); f.close(); }
+  }, 60000);
+
 
   test("a proxy password reaches no stdout, stderr, or trace line", async () => {
     const proxy = recordingProxy();
@@ -3046,6 +3115,26 @@ describe("served model on openai-chat-completions", () => {
       expect(result.stderr).not.toContain("but the server answered with");
     } finally { f.close(); }
   });
+
+  // A saved run writes its call record with the model ID, up to the 1024-byte model ID bound.
+  test.each([300, 1024])("a saved run with a %d-byte model ID saves its session and resumes it", async length => {
+    const longModel = `local-${"m".repeat(length - "local-".length)}`;
+    const f = fixture(body => completion(body.model, "local reply"));
+    try {
+      f.settings.models.local = longModel;
+      (f.settings.providers.local.model_metadata as Record<string, unknown>)[longModel] = { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true };
+      f.save();
+      const first = await runFx(["ask", "--json", "say hello"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      if (first.code !== 0) throw new Error(first.stdout + first.stderr);
+      expect(longModel).toHaveLength(length);
+      const session = JSON.parse(first.stdout).session_id;
+      expect(session.length).toBeGreaterThan(0);
+      const second = await runFx(["ask", "--json", "--resume", session, "continue"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      if (second.code !== 0) throw new Error(second.stdout + second.stderr);
+      expect(f.requests).toHaveLength(2);
+      expect(f.requests[1].body.model).toBe(longModel);
+    } finally { f.close(); }
+  }, 60000);
 
   // The JSON names the model of the run's last model call only.
   test.each([

@@ -406,12 +406,6 @@ fn providerDisablesTool(capabilities: provider_set.Bundle.Capabilities, name: []
         !capabilities.vision_fallback;
 }
 
-pub fn validateToolCall(ctx: Context, arena: Allocator, call: ToolCall) !tool_contracts.ToolCallValidationResult {
-    const texts = try validateToolCallTexts(ctx, arena, call);
-    if (texts.display_output) |d| arena.free(d);
-    return texts.result;
-}
-
 pub fn validateToolCallTexts(ctx: Context, arena: Allocator, call: ToolCall) !tool_contracts.ToolCallValidationTexts {
     if (providerDisablesTool(ctx.provider_capabilities, call.name)) {
         return .{ .result = .{ .failure = try arena.dupe(u8, "Unsupported tool: vision") } };
@@ -1061,13 +1055,23 @@ const McpCallBridgeState = struct {
     fn capability(self: *McpCallBridgeState) mcp_call_capability.Capability {
         return .{
             .context = @ptrCast(self),
-            .agent = self.runtime.lifecycle_scope.subagent_id orelse 0,
+            .agent = bridgeAgent(self.runtime.lifecycle_scope),
             .authorize_fn = authorizeBridgeCall,
             .call_fn = runBridgeCall,
             .lookup_fn = lookupBridge,
         };
     }
 };
+
+/// The agent a bridge capability names: empty for the main agent, else the
+/// subagent's child session id, which stays the same on each of its turns,
+/// while `subagent_id` is new each turn. A subagent's scope always names its
+/// child (`agent_adapter.zig`, `app_agent_runtime.zig` `lifecycleContext`);
+/// one that does not is still never the main agent.
+fn bridgeAgent(scope: hooks.Scope) []const u8 {
+    if (scope.kind != .subagent) return "";
+    return scope.session_id orelse "subagent";
+}
 
 /// Checks a bridge call as the agent's own call of an MCP tool it never
 /// selected: the tool must resolve for this agent, and the call then meets
@@ -1235,7 +1239,6 @@ const ToolboxRunState = struct {
     fn capability(self: *ToolboxRunState) tool_dispatch.ToolboxRun {
         return .{
             .context = @ptrCast(self),
-            .explain_fn = explainToolboxRun,
             .explain_texts_fn = explainToolboxRunTexts,
             .describe_fn = describeToolboxTool,
             .search_fn = searchToolboxBuiltins,
@@ -1295,12 +1298,6 @@ fn searchToolboxBuiltins(raw: *anyopaque, arena: Allocator, query: *const lexica
 /// Why `toolbox {run}` didn't run `tool`. The agent loop runs every tool a
 /// run can carry as its own direct call of it, so what reaches here is
 /// toolbox itself, a host's own tool, or one fx can't find or can't use now.
-fn explainToolboxRun(raw: *anyopaque, arena: Allocator, tool: []const u8) anyerror![]const u8 {
-    const texts = try explainToolboxRunTexts(raw, arena, tool);
-    if (texts.display) |d| arena.free(d);
-    return texts.model;
-}
-
 fn explainToolboxRunTexts(raw: *anyopaque, arena: Allocator, tool: []const u8) anyerror!model_context_encoding.ModelAndDisplay {
     const state: *ToolboxRunState = @ptrCast(@alignCast(raw));
     const ctx = state.runtime;
@@ -1550,6 +1547,29 @@ test "a bridge call asks for the result as the server sent it, not the model's v
     const outcome = try callBridgeTool(runtime.context(), arena, "call-1", "mcp_fs_read", "{}", .{}, &cancel);
     try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, outcome.status);
     try std.testing.expectEqual(@as(?tool_mcp_runtime.ResultView, .as_sent), seen);
+}
+
+test "a subagent's bridge capability names the same agent on each of its turns, and never its parent or another subagent" {
+    var runtime = TestRuntime{};
+    defer runtime.deinit(std.testing.allocator);
+    const workspace = runtime.workspace_root;
+    var first_turn = McpCallBridgeState{ .runtime = runtime.context() };
+    first_turn.runtime.lifecycle_scope = .{ .kind = .subagent, .workspace_root = workspace, .session_id = "child-a", .subagent_id = 1 };
+    var later_turn = first_turn;
+    later_turn.runtime.lifecycle_scope.subagent_id = 2;
+    var other = first_turn;
+    other.runtime.lifecycle_scope.session_id = "child-b";
+    var parent = McpCallBridgeState{ .runtime = runtime.context() };
+    parent.runtime.lifecycle_scope = .{ .kind = .ask, .workspace_root = workspace, .session_id = "parent" };
+
+    try std.testing.expectEqualStrings(first_turn.capability().agent, later_turn.capability().agent);
+    try std.testing.expect(!std.mem.eql(u8, first_turn.capability().agent, other.capability().agent));
+    try std.testing.expect(!std.mem.eql(u8, first_turn.capability().agent, parent.capability().agent));
+    try std.testing.expectEqualStrings("", parent.capability().agent);
+    // A subagent scope without its child id is still not the main agent.
+    var unnamed = first_turn;
+    unnamed.runtime.lifecycle_scope.session_id = null;
+    try std.testing.expect(!std.mem.eql(u8, unnamed.capability().agent, parent.capability().agent));
 }
 
 /// The bridge's messages carry the tool name a command typed. They go to the
@@ -4186,7 +4206,7 @@ test "tool runtime validates and executes only tools from supplied registry" {
     };
     try std.testing.expectEqual(
         tool_contracts.ToolCallValidationResult.not_registered,
-        try validateToolCall(empty_rt.context(), arena, call),
+        (try validateToolCallTexts(empty_rt.context(), arena, call)).result,
     );
 
     const missing = try executeToolCall(empty_rt.context(), arena, call);
@@ -4196,7 +4216,7 @@ test "tool runtime validates and executes only tools from supplied registry" {
     const read_only_registry = tool_dispatch.Registry{ .tools = &.{test_builtin_tools.read_file} };
     var read_rt = TestRuntime{ .tool_registry = read_only_registry };
     defer read_rt.deinit(alloc);
-    try std.testing.expect((try validateToolCall(read_rt.context(), arena, call)) == .valid);
+    try std.testing.expect(((try validateToolCallTexts(read_rt.context(), arena, call)).result) == .valid);
 }
 
 test "removed tool names are not callable" {
@@ -4774,7 +4794,7 @@ test "stateful install_skill execution uses its supplied registry entry" {
     }
 }
 
-test "validateToolCall rejects malformed registered input without claiming unknown calls" {
+test "validateToolCallTexts rejects malformed registered input without claiming unknown calls" {
     const alloc = std.testing.allocator;
     var rt = TestRuntime{};
     defer rt.deinit(alloc);
@@ -4782,34 +4802,34 @@ test "validateToolCall rejects malformed registered input without claiming unkno
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const invalid = try validateToolCall(rt.context(), arena, .{
+    const invalid = (try validateToolCallTexts(rt.context(), arena, .{
         .id = "fetch",
         .name = "web_fetch",
         .arguments_json = "{\"url\":1}",
-    });
+    })).result;
     try std.testing.expectEqualStrings("web_fetch field \"url\" must be a string", invalid.failure);
 
-    try std.testing.expectEqual(tool_contracts.ToolCallValidationResult.not_registered, try validateToolCall(rt.context(), arena, .{
+    try std.testing.expectEqual(tool_contracts.ToolCallValidationResult.not_registered, (try validateToolCallTexts(rt.context(), arena, .{
         .id = "dynamic",
         .name = "dynamic_tool",
         .arguments_json = "{}",
-    }));
+    })).result);
 }
 
-test "validateToolCall preserves the registered captured command host" {
+test "validateToolCallTexts preserves the registered captured command host" {
     var rt = TestRuntime{ .tool_registry = test_browser_workspace_tools.registry };
     defer rt.deinit(std.testing.allocator);
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
 
-    try std.testing.expect((try validateToolCall(rt.context(), arena_state.allocator(), .{
+    try std.testing.expect(((try validateToolCallTexts(rt.context(), arena_state.allocator(), .{
         .id = "workspace-terminal",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"printf ok\"}",
-    })) == .valid);
+    })).result) == .valid);
 }
 
-test "validateToolCall rejects selected MCP arguments through runtime capability" {
+test "validateToolCallTexts rejects selected MCP arguments through runtime capability" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -4822,19 +4842,19 @@ test "validateToolCall rejects selected MCP arguments through runtime capability
     };
     defer rt.deinit(alloc);
 
-    const invalid = try validateToolCall(rt.context(), arena_state.allocator(), .{
+    const invalid = (try validateToolCallTexts(rt.context(), arena_state.allocator(), .{
         .id = "mcp-invalid",
         .name = "mcp_fs_read",
         .arguments_json = "{\"path\":7}",
-    });
+    })).result;
     try std.testing.expect(invalid == .failure);
     try std.testing.expectEqualStrings("path must be a string", invalid.failure);
 
-    const valid = try validateToolCall(rt.context(), arena_state.allocator(), .{
+    const valid = (try validateToolCallTexts(rt.context(), arena_state.allocator(), .{
         .id = "mcp-valid",
         .name = "mcp_fs_read",
         .arguments_json = "{\"path\":\"README.md\"}",
-    });
+    })).result;
     switch (valid) {
         .valid => |witness| try std.testing.expectEqual(
             @as(?u64, 41),
@@ -4860,7 +4880,7 @@ test "checkToolAvailability rejects missing web_search runtime without catalog o
     try std.testing.expectEqualStrings(tool_dispatch.web_search_unavailable_message, reason);
 }
 
-test "validateToolCall rejects invalid private web_search before backend invocation" {
+test "validateToolCallTexts rejects invalid private web_search before backend invocation" {
     const alloc = std.testing.allocator;
     var backend = WebSearchBackendFixture{};
     var rt = TestRuntime{
@@ -4871,11 +4891,11 @@ test "validateToolCall rejects invalid private web_search before backend invocat
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
 
-    const invalid = try validateToolCall(rt.context(), arena_state.allocator(), .{
+    const invalid = (try validateToolCallTexts(rt.context(), arena_state.allocator(), .{
         .id = "search",
         .name = "web_search",
         .arguments_json = "{\"query\":\"x\"}",
-    });
+    })).result;
 
     try std.testing.expectEqualStrings("web_search field \"query\" must contain at least two characters", invalid.failure);
     try std.testing.expectEqual(@as(usize, 0), backend.calls);
@@ -4942,11 +4962,11 @@ test "invalid web_search emits no searching status" {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
 
-    const invalid = try validateToolCall(rt.context(), arena_state.allocator(), .{
+    const invalid = (try validateToolCallTexts(rt.context(), arena_state.allocator(), .{
         .id = "call_search",
         .name = "web_search",
         .arguments_json = "{\"query\":\"x\"}",
-    });
+    })).result;
 
     try std.testing.expectEqualStrings("web_search field \"query\" must contain at least two characters", invalid.failure);
     try std.testing.expectEqual(@as(usize, 0), progress.searching_count);

@@ -1030,23 +1030,6 @@ pub fn Runtime(comptime App: type) type {
             );
         }
 
-        pub fn validateToolCall(
-            app: *App,
-            agent: *AppAgent,
-            arena: Allocator,
-            call: ToolCall,
-            ignored_list_entries: []const []const u8,
-            max_list_entries: usize,
-            max_read_file_bytes: usize,
-            max_read_file_lines: usize,
-            max_read_file_line_len: usize,
-            max_command_output_bytes: usize,
-            gateway_retry_count: usize,
-            gateway_chat_url: []const u8,
-        ) !agent_runtime.ToolCallValidationResult {
-            return tool_runtime.validateToolCall(toolContext(app, agent, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), arena, call);
-        }
-
         pub fn validateToolCallTexts(
             app: *App,
             agent: *AppAgent,
@@ -2572,8 +2555,8 @@ const FakeApp = struct {
         return Runtime(FakeApp).requestPreparedFileMutationPermissionSync(self, self.agent(), arena, call, prepared, review_turn, permission_mode, local_grants, live_authority, advertised_dynamic_tool_names, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
     }
 
-    pub fn validateToolCall(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationResult {
-        return Runtime(FakeApp).validateToolCall(self, self.agent(), arena, call, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
+    pub fn validateToolCallTexts(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationTexts {
+        return Runtime(FakeApp).validateToolCallTexts(self, self.agent(), arena, call, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
     }
 
     pub fn checkToolAvailability(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall) !?[]const u8 {
@@ -2851,9 +2834,9 @@ test "an approval in the instance's list never makes a tool that main's turn doe
 
     // What the turn offers decides, and the list of approvals does not enter
     // into it: a merged approval skips a prompt, and grants no tool.
-    try std.testing.expect((try app.validateToolCall({}, arena, call)) == .not_registered);
+    try std.testing.expect((try app.validateToolCallTexts({}, arena, call)).result == .not_registered);
     try app.permission_engine.allow(alloc, "mcp_unoffered", "anything", 0);
-    try std.testing.expect((try app.validateToolCall({}, arena, call)) == .not_registered);
+    try std.testing.expect((try app.validateToolCallTexts({}, arena, call)).result == .not_registered);
 }
 
 test "app agent runtime builds tool context from app state and MCP callbacks" {
@@ -3061,11 +3044,11 @@ test "app prompt projection configures web search then blocks native execution" 
         try std.testing.expectEqualStrings("stale-key", live.api_key);
     }
 
-    const validation = try app.validateToolCall(app.agent(), arena, .{
+    const validation = (try app.validateToolCallTexts(app.agent(), arena, .{
         .id = "search",
         .name = "web_search",
         .arguments_json = "{\"query\":\"x\"}",
-    });
+    })).result;
     try std.testing.expectEqualStrings("web_search field \"query\" must contain at least two characters", validation.failure);
     // The projection and the check configure nothing: the app's sign-in is not
     // borrowed, so the runtime keeps what it was last given
