@@ -1771,11 +1771,16 @@ const table_closing_punctuation = ",.;:)]}!?";
 
 /// Cuts `prefix`, the part of a word that fits, after its last path mark, or
 /// inside the word when it has none. When that cut would leave only closing
-/// punctuation for the next line, it cuts at the mark before, or one unit early.
+/// punctuation for the next line, it cuts before the word's last other unit
+/// instead, at a mark when one comes before it, so the punctuation goes with it.
 fn tableTokenCut(text: []const u8, prefix: []const u8) []const u8 {
     var after_mark: ?usize = null;
-    var before_mark: ?usize = null;
-    var last_unit_start: usize = 0;
+    // The last unit that is not closing punctuation and comes after another
+    // such unit, so a cut before it keeps a letter on this line, and the last
+    // mark cut at or before it.
+    var word_end_start: ?usize = null;
+    var mark_before_word_end: ?usize = null;
+    var seen_word_unit = false;
     var unit_count: usize = 0;
     var index: usize = 0;
     while (index < prefix.len) {
@@ -1787,25 +1792,26 @@ fn tableTokenCut(text: []const u8, prefix: []const u8) []const u8 {
             }
         }
         const unit = display_width.displayUnitAt(prefix, index);
+        const ascii = unit.byte_len == 1;
         if (unit.cell_width > 0) {
-            last_unit_start = index;
             unit_count += 1;
+            const closing = ascii and std.mem.findScalar(u8, table_closing_punctuation, prefix[index]) != null;
+            if (!closing) {
+                if (seen_word_unit) {
+                    word_end_start = index;
+                    mark_before_word_end = after_mark;
+                }
+                seen_word_unit = true;
+            }
         }
-        const is_mark = unit.byte_len == 1 and std.mem.findScalar(u8, table_token_break_marks, prefix[index]) != null;
+        const is_mark = ascii and std.mem.findScalar(u8, table_token_break_marks, prefix[index]) != null;
         index += unit.byte_len;
         // A mark that starts the word, as in `/usr` or `-v`, is not a break.
-        if (is_mark and unit_count > 1) {
-            before_mark = after_mark;
-            after_mark = index;
-        }
+        if (is_mark and unit_count > 1) after_mark = index;
     }
     const cut = after_mark orelse prefix.len;
     if (!onlyClosingPunctuation(text[cut..])) return text[0..cut];
-    // The cut would leave only closing punctuation, as in `tools/` then `,`.
-    if (after_mark != null) {
-        if (before_mark) |earlier| return text[0..earlier];
-    }
-    if (unit_count > 1) return text[0..last_unit_start];
+    if (word_end_start) |start| return text[0 .. mark_before_word_end orelse start];
     return text[0..cut];
 }
 
@@ -6034,6 +6040,10 @@ test "wrapTableCell keeps closing punctuation with its word" {
     // The last mark ends the line, so the cut moves to the mark before it.
     try expectTableCellLines("src/board-agent/app/agent/tools/,", 32, &.{ "src/board-agent/app/agent/", "tools/," });
     try expectTableCellLines("ls/,", 3, &.{ "ls", "/," });
+    // A cut between two closing marks moves before the word's last letter.
+    try expectTableCellLines("xxZ;]", 4, &.{ "xx", "Z;]" });
+    try expectTableCellLines("a-,)", 3, &.{ "a", "-,)" });
+    try expectTableCellLines("abcdefghijklmno),", 16, &.{ "abcdefghijklmn", "o)," });
 }
 
 const path_column_table_source =
