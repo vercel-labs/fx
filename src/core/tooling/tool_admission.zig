@@ -3093,7 +3093,7 @@ pub fn shellRunRefusalTexts(
     const active = sandbox orelse return null;
     var refusal: sandbox_policy.Refusal = .{};
     const placed = placeShellCommand(sandbox, arena, workspace_root, command, native, fields.runner, &refusal) catch |err| {
-        return .{ .model = try arena.dupe(u8, try placeErrorText(arena, active, err, refusal, fields.tty)) };
+        return try placeErrorText(arena, active, err, refusal, fields.tty);
     };
     if (placed.placement == .local) return null;
     if (fields.shell) return .{ .model = try arena.dupe(u8, "shell applies only to local runs") };
@@ -3110,40 +3110,67 @@ pub fn shellRunRefusalTexts(
     return null;
 }
 
-/// The refusal text for a placement error from `sandbox`. A terminal cannot
-/// run in a sandbox, so a tty command that cannot be placed gets that reason.
+/// The refusal for a placement error from `sandbox`: `.model` for the model,
+/// `.display` for the person when the outside values hold characters that
+/// the model text encodes. A terminal cannot run in a sandbox, so a tty command
+/// that cannot be placed gets that reason.
 pub fn placeErrorText(
     arena: Allocator,
     sandbox: *const sandbox_policy.Policy,
     err: sandbox_policy.PlaceError,
     refusal: sandbox_policy.Refusal,
     tty: bool,
-) Allocator.Error![]const u8 {
+) Allocator.Error!model_context_encoding.ModelAndDisplay {
     switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.SandboxConfigInvalid => return try arena.print(
-            "{s}{s}{s}",
-            .{ refusal_prefix, sandbox.message(), invalid_config_suffix },
+        error.SandboxConfigInvalid => return try refusalTexts(
+            arena,
+            "{s}{f}{s}",
+            .{ refusal_prefix, model_context_encoding.scalar(sandbox.message()), invalid_config_suffix },
+            .{ refusal_prefix, text_utils.terminalSafe(sandbox.message()), invalid_config_suffix },
         ),
-        error.SandboxLoginMissing => return sandbox_policy.login_missing_text,
-        error.SandboxRunnerNotPrepared => return runner_not_prepared_text,
-        error.RemoteRunnerUnavailable => return refusal_prefix ++ "remote runners are not available in this host.",
-        error.SandboxWorkspaceUnresolved => return try arena.print(
-            "{s}the workspace folder {f} could not be resolved: {s}",
-            .{ refusal_prefix, text_utils.terminalSafe(refusal.path), refusal.detail },
+        error.SandboxLoginMissing => return .{ .model = try arena.dupe(u8, sandbox_policy.login_missing_text) },
+        error.SandboxRunnerNotPrepared => return .{ .model = try arena.dupe(u8, runner_not_prepared_text) },
+        error.RemoteRunnerUnavailable => return .{ .model = try arena.dupe(u8, refusal_prefix ++ "remote runners are not available in this host.") },
+        error.SandboxWorkspaceUnresolved => return try refusalTexts(
+            arena,
+            "{s}the workspace folder {f} could not be resolved: {f}",
+            .{ refusal_prefix, model_context_encoding.scalar(refusal.path), model_context_encoding.scalar(refusal.detail) },
+            .{ refusal_prefix, text_utils.terminalSafe(refusal.path), text_utils.terminalSafe(refusal.detail) },
         ),
-        error.SandboxStateUnavailable => return try arena.print(
-            "{s}the sandbox state folder {f} could not be created: {s}",
-            .{ refusal_prefix, text_utils.terminalSafe(refusal.path), refusal.detail },
+        error.SandboxStateUnavailable => return try refusalTexts(
+            arena,
+            "{s}the sandbox state folder {f} could not be created: {f}",
+            .{ refusal_prefix, model_context_encoding.scalar(refusal.path), model_context_encoding.scalar(refusal.detail) },
+            .{ refusal_prefix, text_utils.terminalSafe(refusal.path), text_utils.terminalSafe(refusal.detail) },
         ),
         error.SandboxProviderUnavailable => {
-            if (tty) return refusal_prefix ++ tty_sandbox_reason;
-            return try arena.print(
-                "{s}the sandbox provider cannot be used: {s}",
-                .{ refusal_prefix, if (refusal.reason.len > 0) refusal.reason else sandbox.message() },
+            if (tty) return .{ .model = try arena.dupe(u8, refusal_prefix ++ tty_sandbox_reason) };
+            const reason = if (refusal.reason.len > 0) refusal.reason else sandbox.message();
+            return try refusalTexts(
+                arena,
+                "{s}the sandbox provider cannot be used: {f}",
+                .{ refusal_prefix, model_context_encoding.scalar(reason) },
+                .{ refusal_prefix, text_utils.terminalSafe(reason) },
             );
         },
     }
+}
+
+/// A refusal's two texts: the model's, with each outside value encoded as a
+/// scalar, and the person's, with quotes as written and control bytes as
+/// visible escapes, since the TUI and ACP show it as it is. The display text is
+/// null when the two match.
+fn refusalTexts(
+    arena: Allocator,
+    comptime fmt: []const u8,
+    model_args: anytype,
+    display_args: anytype,
+) Allocator.Error!model_context_encoding.ModelAndDisplay {
+    const model = try arena.print(fmt, model_args);
+    const display = try arena.print(fmt, display_args);
+    if (std.mem.eql(u8, model, display)) return .{ .model = model, .display = null };
+    return .{ .model = model, .display = display };
 }
 
 /// A placement the policy gives now, with the reason the request did not decide it.
@@ -10073,21 +10100,283 @@ test "every placement error gives a refusal text that names its reason" {
         },
     };
     inline for (cases) |case| {
-        const text = try placeErrorText(arena, unavailable, case.err, case.refusal, false);
+        const text = (try placeErrorText(arena, unavailable, case.err, case.refusal, false)).model;
         try std.testing.expect(text.len > 0);
         try std.testing.expect(std.mem.find(u8, text, case.must_contain) != null);
     }
-    const e16 = try placeErrorText(arena, unavailable, error.SandboxWorkspaceUnresolved, .{ .path = "/Users/example/work", .detail = "FileNotFound" }, false);
+    const e16 = (try placeErrorText(arena, unavailable, error.SandboxWorkspaceUnresolved, .{ .path = "/Users/example/work", .detail = "FileNotFound" }, false)).model;
     try std.testing.expectEqualStrings("fx did not run this command: the workspace folder /Users/example/work could not be resolved: FileNotFound", e16);
-    const e18 = try placeErrorText(arena, unavailable, error.SandboxRunnerNotPrepared, .{}, false);
+    const e18 = (try placeErrorText(arena, unavailable, error.SandboxRunnerNotPrepared, .{}, false)).model;
     try std.testing.expectEqualStrings(
         "fx did not run this command: remote setup did not prepare the built-in runner for this run. Run it again.",
         e18,
     );
     const invalid = try loadSandboxTestPolicy(std.testing.allocator, tmp.dir, fx_home, "{");
     defer invalid.destroy();
-    const invalid_text = try placeErrorText(arena, invalid, error.SandboxConfigInvalid, .{}, false);
+    const invalid_text = (try placeErrorText(arena, invalid, error.SandboxConfigInvalid, .{}, false)).model;
     try std.testing.expect(std.mem.find(u8, invalid_text, "Fix ~/.fx/sandbox/config.json") != null);
+}
+
+test "FXC-2113: placeErrorText encodes SandboxConfigInvalid path and diagnostic" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const bad_home_rel = "bad\x1b[31m\x07\n\"cfg";
+    try tmp.dir.createDirPath(io_mod.getIo(), bad_home_rel ++ "/sandbox");
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = bad_home_rel ++ "/sandbox/config.json",
+        .data = "{\"rules\":[{\"command\":\"ls\",\"runner\":\"sandbox\"}]}",
+    });
+    const bad_home = try io_mod.dirRealpathAlloc(arena, tmp.dir, bad_home_rel);
+    const invalid = try sandbox_policy.load(std.testing.allocator, bad_home, "/Users/example", null);
+    defer invalid.destroy();
+
+    const text = (try placeErrorText(arena, invalid, error.SandboxConfigInvalid, .{}, false)).model;
+    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, 0x1b));
+    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, 0x07));
+    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, '\n'));
+    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, '"'));
+    try std.testing.expect(std.mem.find(u8, text, "bad&#x1b;[31m&#x07;&#x0a;&quot;cfg/sandbox/config.json: rules[0].runner: unknown runner &quot;sandbox&quot;") != null);
+    try std.testing.expect(std.mem.endsWith(u8, text, invalid_config_suffix));
+}
+
+test "FXC-2113: placeErrorText encodes SandboxProviderUnavailable provider name" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx_home = try sandboxTestHome(arena, tmp.dir, false);
+    const unavailable = try loadSandboxTestPolicy(
+        std.testing.allocator,
+        tmp.dir,
+        fx_home,
+        "{\"provider\":[\"/no/such/bad\\u001b[31m\\u0007\\n\\\"prov\"],\"rules\":[{\"command\":\"ls\",\"runner\":\"remote\"}]}",
+    );
+    defer unavailable.destroy();
+
+    const text = (try shellRunRefusal(arena, unavailable, "/Users/example", "ls", .{}, true)) orelse return error.TestExpectedRefusal;
+    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, 0x1b));
+    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, 0x07));
+    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, '\n'));
+    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, '"'));
+    try std.testing.expect(std.mem.find(u8, text, "the sandbox provider cannot be used: the provider /no/such/bad&#x1b;[31m&#x07;&#x0a;&quot;prov is not an executable file") != null);
+
+    const direct = (try placeErrorText(
+        arena,
+        unavailable,
+        error.SandboxProviderUnavailable,
+        .{ .reason = "provider bad\x1b[31m\x07\n\"reason" },
+        false,
+    )).model;
+    try std.testing.expectEqualStrings(
+        "fx did not run this command: the sandbox provider cannot be used: provider bad&#x1b;[31m&#x07;&#x0a;&quot;reason",
+        direct,
+    );
+}
+
+test "FXC-2113: placeErrorText encodes SandboxWorkspaceUnresolved path" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx_home = try sandboxTestHome(arena, tmp.dir, false);
+    const policy = try loadSandboxTestPolicy(std.testing.allocator, tmp.dir, fx_home, "{\"provider\":[\"/no/such/fx-provider\"]}");
+    defer policy.destroy();
+
+    const text = (try placeErrorText(
+        arena,
+        policy,
+        error.SandboxWorkspaceUnresolved,
+        .{ .path = "/Users/example/bad\x1b[31m\x07\n\"ws", .detail = "FileNotFound" },
+        false,
+    )).model;
+    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, 0x1b));
+    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, 0x07));
+    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, '\n'));
+    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, '"'));
+    try std.testing.expectEqualStrings(
+        "fx did not run this command: the workspace folder /Users/example/bad&#x1b;[31m&#x07;&#x0a;&quot;ws could not be resolved: FileNotFound",
+        text,
+    );
+}
+
+test "FXC-2113: placeErrorText encodes SandboxStateUnavailable path" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx_home = try sandboxTestHome(arena, tmp.dir, false);
+    const policy = try loadSandboxTestPolicy(std.testing.allocator, tmp.dir, fx_home, "{\"provider\":[\"/no/such/fx-provider\"]}");
+    defer policy.destroy();
+
+    const text = (try placeErrorText(
+        arena,
+        policy,
+        error.SandboxStateUnavailable,
+        .{ .path = "/Users/example/bad\x1b[31m\x07\n\"state", .detail = "NotDir" },
+        false,
+    )).model;
+    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, 0x1b));
+    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, 0x07));
+    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, '\n'));
+    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, '"'));
+    try std.testing.expectEqualStrings(
+        "fx did not run this command: the sandbox state folder /Users/example/bad&#x1b;[31m&#x07;&#x0a;&quot;state could not be created: NotDir",
+        text,
+    );
+}
+
+const builtin_remote_config = "{\"grace_ms\":2000,\"remote\":{\"backend\":\"vercel\",\"team_id\":\"team_1\",\"team_slug\":\"acme\",\"project_id\":\"prj_1\",\"project_name\":\"repo\",\"user_id\":\"usr_1\",\"confirmed_at\":\"2026-11-21T10:00:00Z\"}}";
+
+/// A policy with its built-in remote destination set, as remote setup leaves
+/// it, so a remote run reaches the workspace and state folder checks (E16, E17).
+fn builtinRemotePolicy(alloc: Allocator, dir: std.Io.Dir, config_sub_path: []const u8, fx_home: []const u8) !*sandbox_policy.Policy {
+    try dir.writeFile(io_mod.getIo(), .{ .sub_path = config_sub_path, .data = builtin_remote_config });
+    const policy = try sandbox_policy.load(alloc, fx_home, "/Users/example", "/usr/bin:/bin");
+    errdefer policy.destroy();
+    try policy.provisionBuiltin();
+    try policy.remote.setDestination(.{
+        .team_id = "team_1",
+        .team_slug = "acme",
+        .project_id = "prj_1",
+        .project_name = "repo",
+        .user_id = "usr_1",
+    });
+    return policy;
+}
+
+/// Checks a refusal with an outside value: the model text holds no raw control
+/// byte or quote, and the display text holds `plain` as the person wrote it.
+/// The model text is encoded, and the display text shows `plain` with its quotes
+/// as written and its control bytes as visible escapes. ACP sends the display
+/// text as it is (`src/acp/prompt.zig` `recordToolCallFailed`), so it must be
+/// safe on a terminal.
+fn expectPlainDisplay(texts: model_context_encoding.ModelAndDisplay, plain: []const u8) !void {
+    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, texts.model, 0x1b));
+    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, texts.model, 0x07));
+    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, texts.model, '\n'));
+    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, texts.model, '"'));
+    const display = texts.display orelse return error.TestExpectedDisplay;
+    var safe_buf: [1024]u8 = undefined;
+    const safe = try std.mem.print(&safe_buf, "{f}", .{text_utils.terminalSafe(plain)});
+    try std.testing.expect(std.mem.find(u8, display, safe) != null);
+    try std.testing.expect(text_utils.isTerminalSafe(display));
+    if (std.mem.findScalar(u8, plain, '"') != null) try std.testing.expect(std.mem.findScalar(u8, display, '"') != null);
+    try std.testing.expect(std.mem.find(u8, display, "&quot;") == null);
+    try std.testing.expect(std.mem.find(u8, display, "&#x") == null);
+}
+
+test "FXC-2113: SandboxConfigInvalid refusal keeps the plain config path for display" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const bad_home_rel = "bad\x1b[31m\x07\n\"cfg";
+    try tmp.dir.createDirPath(io_mod.getIo(), bad_home_rel ++ "/sandbox");
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = bad_home_rel ++ "/sandbox/config.json",
+        .data = "{\"rules\":[{\"command\":\"ls\",\"runner\":\"sandbox\"}]}",
+    });
+    const bad_home = try io_mod.dirRealpathAlloc(arena, tmp.dir, bad_home_rel);
+    const invalid = try sandbox_policy.load(std.testing.allocator, bad_home, "/Users/example", null);
+    defer invalid.destroy();
+
+    const texts = (try shellRunRefusalTexts(arena, invalid, "/Users/example", "ls", .{}, true)) orelse return error.TestExpectedRefusal;
+    try std.testing.expect(std.mem.find(u8, texts.model, "bad&#x1b;[31m&#x07;&#x0a;&quot;cfg/sandbox/config.json") != null);
+    try expectPlainDisplay(texts, "bad\x1b[31m\x07\n\"cfg/sandbox/config.json");
+}
+
+test "FXC-2113: SandboxProviderUnavailable refusal keeps the plain provider name for display" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx_home = try sandboxTestHome(arena, tmp.dir, false);
+    const unavailable = try loadSandboxTestPolicy(
+        std.testing.allocator,
+        tmp.dir,
+        fx_home,
+        "{\"provider\":[\"/no/such/bad\\u001b[31m\\u0007\\n\\\"prov\"],\"rules\":[{\"command\":\"ls\",\"runner\":\"remote\"}]}",
+    );
+    defer unavailable.destroy();
+
+    const texts = (try shellRunRefusalTexts(arena, unavailable, "/Users/example", "ls", .{}, true)) orelse return error.TestExpectedRefusal;
+    try std.testing.expect(std.mem.find(u8, texts.model, "the provider /no/such/bad&#x1b;[31m&#x07;&#x0a;&quot;prov is not an executable file") != null);
+    try expectPlainDisplay(texts, "the provider /no/such/bad\x1b[31m\x07\n\"prov is not an executable file");
+}
+
+test "FXC-2113: SandboxWorkspaceUnresolved refusal keeps the plain folder for display" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx_home = try sandboxTestHome(arena, tmp.dir, false);
+    const policy = try builtinRemotePolicy(std.testing.allocator, tmp.dir, "fxhome/sandbox/config.json", fx_home);
+    defer policy.destroy();
+
+    const texts = (try shellRunRefusalTexts(arena, policy, "/Users/example/bad\x1b[31m\x07\n\"ws", "zig build test", .{ .runner = .remote }, true)) orelse return error.TestExpectedRefusal;
+    try std.testing.expectEqualStrings(
+        "fx did not run this command: the workspace folder /Users/example/bad&#x1b;[31m&#x07;&#x0a;&quot;ws could not be resolved: FileNotFound",
+        texts.model,
+    );
+    try expectPlainDisplay(texts, "the workspace folder /Users/example/bad\x1b[31m\x07\n\"ws could not be resolved: FileNotFound");
+}
+
+test "FXC-2113: SandboxStateUnavailable refusal keeps the plain state folder for display" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const home_rel = "home\x1b[31m\x07\n\"state";
+    try tmp.dir.createDirPath(io_mod.getIo(), home_rel ++ "/sandbox/state");
+    const fx_home = try io_mod.dirRealpathAlloc(arena, tmp.dir, home_rel);
+    const policy = try builtinRemotePolicy(std.testing.allocator, tmp.dir, home_rel ++ "/sandbox/config.json", fx_home);
+    defer policy.destroy();
+    try tmp.dir.createDirPath(io_mod.getIo(), "repo");
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, "repo");
+    const key = try sandbox_policy.repoKey(arena, "usr_1", root);
+    // A regular file where the keyed folder must go makes its creation fail.
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = try arena.print("{s}/sandbox/state/{s}", .{ home_rel, key }), .data = "not a folder" });
+    const state_path = try std.Io.Dir.path.join(arena, &.{ fx_home, "sandbox", "state", key });
+
+    const texts = (try shellRunRefusalTexts(arena, policy, root, "zig build test", .{ .runner = .remote }, true)) orelse return error.TestExpectedRefusal;
+    const encoded_path = try model_context_encoding.scalarAlloc(arena, state_path);
+    try std.testing.expect(std.mem.find(u8, texts.model, encoded_path) != null);
+    try expectPlainDisplay(texts, state_path);
+}
+
+test "FXC-2113: a sandbox refusal with a clean outside value has no display text" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx_home = try sandboxTestHome(arena, tmp.dir, false);
+    const unavailable = try loadSandboxTestPolicy(
+        std.testing.allocator,
+        tmp.dir,
+        fx_home,
+        "{\"provider\":[\"/no/such/fx-provider\"],\"rules\":[{\"command\":\"ls\",\"runner\":\"remote\"}]}",
+    );
+    defer unavailable.destroy();
+    const provider_texts = (try shellRunRefusalTexts(arena, unavailable, "/Users/example", "ls", .{}, true)) orelse return error.TestExpectedRefusal;
+    try std.testing.expect(std.mem.find(u8, provider_texts.model, "/no/such/fx-provider is not an executable file") != null);
+    try std.testing.expect(provider_texts.display == null);
+
+    const policy = try builtinRemotePolicy(std.testing.allocator, tmp.dir, "fxhome/sandbox/config.json", fx_home);
+    defer policy.destroy();
+    const workspace_texts = (try shellRunRefusalTexts(arena, policy, "/Users/example/work", "zig build test", .{ .runner = .remote }, true)) orelse return error.TestExpectedRefusal;
+    try std.testing.expect(std.mem.find(u8, workspace_texts.model, "the workspace folder /Users/example/work could not be resolved") != null);
+    try std.testing.expect(workspace_texts.display == null);
 }
 
 fn shellRunCall(arena: Allocator, command: []const u8, tty: bool) !ToolCall {
@@ -10329,7 +10618,7 @@ test "an invalid sandbox config refuses a local shell run with its diagnostic" {
     const outcome = try requestPermissionOutcome(input, arena, try shellRunCall(arena, "ls", false), .ask, &.{});
     const text = outcome.tool_failure orelse return error.TestExpectedRefusal;
     try std.testing.expect(std.mem.startsWith(u8, text, refusal_prefix));
-    try std.testing.expect(std.mem.find(u8, text, "rules[0].runner: unknown runner \"sandbox\"") != null);
+    try std.testing.expect(std.mem.find(u8, text, "rules[0].runner: unknown runner &quot;sandbox&quot;") != null);
     try std.testing.expect(std.mem.endsWith(
         u8,
         text,
@@ -11427,12 +11716,6 @@ test "remote runner cwd refusal encodes control bytes and quotes in workspace_ro
     const bad_repo = try io_mod.dirRealpathAlloc(arena, tmp.dir, "bad\x1b[31m\x07\n\"ws");
     const plain_repo = try io_mod.dirRealpathAlloc(arena, tmp.dir, "plain-ws");
     const outside = try io_mod.dirRealpathAlloc(arena, tmp.dir, "outside");
-
-    var worker: WorkerRuntime = .{};
-    defer worker.deinit(std.testing.allocator);
-    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
-    input.sandbox_policy = policy;
-    input.workspace_root = bad_repo;
 
     const encoded_refusal = (try shellRunRefusal(
         arena,
