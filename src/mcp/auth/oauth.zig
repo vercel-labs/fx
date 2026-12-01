@@ -736,10 +736,10 @@ test "refreshRefusal's buffer decodes every code written up to its cut-off" {
         try testing.expectEqual(len, written.written().len);
         try decodeInRefusalBuffer(written.written());
     }
-    // One escape and plain bytes for the rest decode to the most bytes at the cut-off, so the buffer must hold them.
+    // One short escape and plain bytes for the rest decode to the most bytes at the cut-off, so the buffer must hold them.
     var mixed: std.Io.Writer.Allocating = .init(a);
-    try mixed.writer.writeAll("\"\\u0061");
-    for (0..longest_written_refusal - 8) |_| try mixed.writer.writeByte('a');
+    try mixed.writer.writeAll("\"\\\\");
+    for (0..longest_written_refusal - 4) |_| try mixed.writer.writeByte('a');
     try mixed.writer.writeByte('"');
     try testing.expectEqual(longest_written_refusal, mixed.written().len);
     try decodeInRefusalBuffer(mixed.written());
