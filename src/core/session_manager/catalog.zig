@@ -348,29 +348,28 @@ pub const Catalog = struct {
         errdefer index.deinit();
         cat.lock.baseline_bytes.store(index.liveBytes(bytes.len), .monotonic);
         if (index.damaged_lines > 0) {
-            cat.rewriteDamaged(&index, write_allowed) catch |err| switch (err) {
+            cat.rewriteDamaged(&index) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 // The fold already dropped the damaged lines, so the listing
-                // is right without the rewrite; a store that will not take it
-                // is a stale index, not a failed command (R3.1, D107).
-                else => diag.report(cat.env.diagnostics, .{ .kind = .index_stale, .session_id = "" }),
+                // is right without the rewrite; a store that will not take it,
+                // whether its lock is held or its folder read-only, is a stale
+                // index, not a failed command (R3.1, D107). Either way the
+                // refusal stands for the whole pass, so no later write in it
+                // waits out the lock again (R2.3).
+                else => {
+                    write_allowed.* = false;
+                    diag.report(cat.env.diagnostics, .{ .kind = .index_stale, .session_id = "" });
+                },
             };
         }
         return index;
     }
 
     /// Drops the folded index's damaged lines from the file, under its lock.
-    fn rewriteDamaged(cat: Catalog, index: *Index, write_allowed: *bool) Error!void {
-        if (!write_allowed.*) return error.Busy;
+    fn rewriteDamaged(cat: Catalog, index: *Index) Error!void {
         const lock = try cat.acquireIndexLock();
         defer cat.releaseIndexLock(lock);
-        cat.writeFresh(index) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                write_allowed.* = false;
-                return err;
-            },
-        };
+        try cat.writeFresh(index);
         diag.report(cat.env.diagnostics, .{ .kind = .index_healed, .session_id = "", .count = index.damaged_lines });
         index.damaged_lines = 0;
     }
@@ -1426,7 +1425,7 @@ const catalog_model_tests = struct {
         try log_mod.appendFramed(gpa, &damaged, "{\"op\":\"put\",\"id\":\"abc\",\"role\":\"root\",\"host\":\"app\",\"workspace\":\"/w\",\"created\":1,\"updated\":2,\"turns\":1,\"opened\":[0,0,0,0,0]");
         // One flipped byte in the checksum: the fold drops this line and the
         // index is rewritten to be rid of it.
-        damaged.items[damaged.items.len - 3] ^= 1;
+        damaged.items[damaged.items.len - 4] ^= 1;
         const index_path = "sessions/v2/index.jsonl";
         const good = try tmp.dir.readFileAlloc(io, index_path, gpa, .limited(1 << 20));
         defer gpa.free(good);
