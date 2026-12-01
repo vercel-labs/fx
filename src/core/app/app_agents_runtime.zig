@@ -3399,7 +3399,6 @@ pub fn Runtime(comptime App: type) type {
             if (searching) putDraftBack(app);
             leaving.draft = composer_stash.State.capture(app.input_runtime.composerStashView());
             app.shell.swapSlot(&leaving.transcript);
-            TranscriptRuntime.slotLeftScreen(&leaving.transcript);
             std.mem.swap(AssistantPacer, &app.pacer, &leaving.pacer);
             std.mem.swap(bool, &app.fast_mode, &leaving.fast_mode);
             app.shell.swapSlot(&arriving.transcript);
@@ -4017,17 +4016,6 @@ pub fn Runtime(comptime App: type) type {
             try buildView(app, agent, history);
             child.view_built = true;
             debug_trace.eventf("host", "agent_view_rebuilt", .{}, "agent={s} turns={d}", .{ child.id, history.len });
-            releaseHiddenResumeFlow(app, child, "hidden_first_run");
-        }
-
-        /// Releases a child's frozen resume flow when it is not on screen, so its first
-        /// show paints its entries. Runs inside `visit`, where `app.shell` holds the child's
-        /// slot: a hidden child writes its next turn there, and the frozen flow misses those rows.
-        pub fn releaseHiddenResumeFlow(app: *App, child: *ChildAgent, reason: []const u8) void {
-            if (app.agent_on_screen != child) {
-                const released = app.shell.releaseUnpaintedResumeSource(app.alloc);
-                if (released > 0) debug_trace.logf("host", "resume flow released before first show agent={s} bytes={d} reason={s}", .{ child.id, released, reason });
-            }
         }
 
         fn startInContext(start: Start, app: *App, agent: *agents.Agent) anyerror!void {

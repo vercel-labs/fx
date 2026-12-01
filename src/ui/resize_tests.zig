@@ -543,7 +543,6 @@ const TestFrameSolveContext = struct {
             );
             const scroll_facts = try self.h.shell.prepareTranscriptScrollFactsForFrame(
                 self.h.alloc,
-                self.source,
                 &self.prepared.*.?,
                 self.footer_reservation_changed,
                 self.replay_displaced_footer_history,
@@ -843,7 +842,6 @@ fn resolveAndSealTranscriptTransitionForTest(
 ) !transcript_runtime.TranscriptTransition {
     const scroll_facts = try shell.prepareTranscriptScrollFactsForFrame(
         alloc,
-        source,
         prepared,
         false,
         false,
@@ -10296,7 +10294,7 @@ test "append pending wrap repeated recorded continuations retain every old margi
     }
 }
 
-test "append pending wrap bounded resume publishes each soft wrapped row once" {
+test "an installed flow of soft wrapped rows with a pending wrap writes each row once" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 8, 8, 4);
     defer h.deinit();
@@ -10316,12 +10314,16 @@ test "append pending wrap bounded resume publishes each soft wrapped row once" {
             try expected.append(alloc, '\n');
         }
     }
-    h.shell.notebook.pending_resume_source = try h.shell.prepareFullTranscriptViewportSource(alloc, try alloc.dupe(u8, flow.items));
+    _ = try h.shell.appendRawTranscriptEntryClassified(alloc, flow.items, .unknown_raw);
+    var installed = try h.shell.prepareTranscriptSource(alloc, null);
+    errdefer installed.deinit(alloc);
+    try installed.ensureLineIndex(alloc);
+    h.shell.adoptInstalledFlowSource(alloc, installed);
     var frames: usize = 0;
     while (frames < 10) : (frames += 1) {
         try h.renderTranscriptFrame();
         try capturePhysicalFrame(&h, &probe);
-        if (h.shell.transcriptCommitDiagnostic().state == .stable) break;
+        if (h.shell.transcriptCommitDiagnostic().state == .stable and !h.shell.historyCatchupPending()) break;
     }
     try std.testing.expect(frames > 0 and frames < 10);
     try std.testing.expectEqualStrings(expected.items, probe.history.items);
@@ -11429,7 +11431,7 @@ fn expectGridJoinedContains(h: *Harness, needle: []const u8) !void {
     return error.TestExpectedGridText;
 }
 
-test "tall recovering resumed transcript holds pending restore until handoff, then renders notice and composer" {
+test "a tall resumed transcript holds pending restore until its first frame commits, then renders notice and composer" {
     const alloc = std.testing.allocator;
     const app_session_runtime = @import("../core/app/app_session_runtime.zig");
     const restore_test_controls = @import("../core/app/restore_test_controls.zig");
@@ -11497,7 +11499,7 @@ test "tall recovering resumed transcript holds pending restore until handoff, th
         }
         try projection.finalize();
         projection.install(&h.shell);
-        try std.testing.expect(h.shell.notebook.pending_resume_source != null);
+        try std.testing.expect(h.shell.installed_flow_unwritten);
 
         const reopened = try session_adapter.Session.resumeSession(alloc, &store, .{ .id = sid }, ws, .app);
         var vt_app = VtRestoreApp{
@@ -11522,19 +11524,23 @@ test "tall recovering resumed transcript holds pending restore until handoff, th
         var approval = approval_prompt.ApprovalPrompt{};
         defer approval.deinit(alloc);
 
-        // Paint frame 1 so the transcript enters `.recovering` and `.first_frame` clears.
+        // Start and await the background scan before the first frame: the
+        // restore waits while the installed flow has no committed frame.
+        try vt_app.agent().session_persistence.pending_input_restore.startQueued();
+        restore_test_controls.awaitRunning(&vt_app.agent().session_persistence.pending_input_restore);
+        try app_session_runtime.Runtime(VtRestoreApp).pollPendingInputRestore(&vt_app, vt_app.agent());
+        try std.testing.expectEqualStrings("", vt_app.input_runtime.edit_state.input.items);
+
+        // Frame 1 paints the live view and commits stable, owing the history.
         std.mem.swap(TranscriptRuntime, &h.shell, &vt_app.shell);
         try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, defaultFooterContext(&vt_app.input_runtime));
         std.mem.swap(TranscriptRuntime, &h.shell, &vt_app.shell);
         try h.flush();
         try std.testing.expectEqual(
-            transcript_runtime.TranscriptCommitDiagnosticState.recovering,
+            transcript_runtime.TranscriptCommitDiagnosticState.stable,
             vt_app.shell.transcriptCommitDiagnostic().state,
         );
-
-        // Start and await the background scan while still recovering.
-        try vt_app.agent().session_persistence.pending_input_restore.startQueued();
-        restore_test_controls.awaitRunning(&vt_app.agent().session_persistence.pending_input_restore);
+        try std.testing.expect(!vt_app.shell.installed_flow_unwritten);
 
         var settled = false;
         var frame: usize = 0;
@@ -11546,7 +11552,7 @@ test "tall recovering resumed transcript holds pending restore until handoff, th
             try render_result;
             try h.flush();
 
-            const handoff_pending = vt_app.shell.pendingResumeFlow().len > 0 or
+            const handoff_pending = vt_app.shell.installed_flow_unwritten or
                 vt_app.shell.transcriptCommitDiagnostic().state == .recovering;
             if (handoff_pending) {
                 try std.testing.expectEqualStrings("", vt_app.input_runtime.edit_state.input.items);

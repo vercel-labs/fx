@@ -264,7 +264,6 @@ pub fn Runtime(comptime App: type) type {
 
         fn resumeInContext(resumed: ResumeInContext, app: *App, agent: *agents.Agent) anyerror!void {
             try SessionRuntime.resumeSessionById(app, agent, resumed.session_id);
-            AgentsRuntime.releaseHiddenResumeFlow(app, resumed.child, "hidden_resumed_instance");
         }
 
         fn launchWith(app: *App, profile_name: ?[]const u8, resume_id: ?[]const u8) !*ChildAgent {

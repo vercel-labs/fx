@@ -143,6 +143,7 @@
     {"name": "verify-tui-render-replay", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-render-replay.test.ts"], "test_file": "tui-render-replay.test.ts"},
     {"name": "verify-tui-resume", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-resume.test.ts"], "test_file": "tui-resume.test.ts", "timeout_seconds": 3000},
     {"name": "verify-tui-resume-open", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-resume-open.test.ts"], "test_file": "tui-resume-open.test.ts"},
+    {"name": "verify-tui-resume-history-fill", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-resume-history-fill.test.ts"], "test_file": "tui-resume-history-fill.test.ts"},
     {"name": "verify-tui-program-resume", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-program-resume.test.ts"], "test_file": "tui-program-resume.test.ts"},
     {"name": "verify-tui-rex-resume-rule", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-rex-resume-rule.test.ts"], "test_file": "tui-rex-resume-rule.test.ts"},
     {"name": "verify-tui-rex-session-rename", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-rex-session-rename.test.ts"], "test_file": "tui-rex-session-rename.test.ts"},

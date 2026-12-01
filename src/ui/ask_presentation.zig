@@ -532,7 +532,6 @@ const SolveContext = struct {
         const paint = &self.prepared.*.?;
         const scroll_facts = try self.runtime.shell.prepareTranscriptScrollFactsForFrame(
             self.runtime.alloc,
-            self.source,
             paint,
             false,
             false,

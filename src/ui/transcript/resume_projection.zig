@@ -412,21 +412,22 @@ pub const ResumeProjection = struct {
             &self.runtime,
             self.alloc,
         );
+        const retention_changed = try self.runtime.pruneOrphanedCommandStateAndReport(self.alloc);
+        // The installed transcript's first frames paint from this source, so
+        // the history is prepared once, from the entries it is cached under
+        // (`TranscriptRuntime.adoptInstalledFlowSource`).
         var source = try source_preparation.prepareTranscriptSource(
             &self.runtime,
             self.alloc,
             null,
         );
-        const full_flow = source.bytes;
-        source.bytes = &.{};
-        source.deinit(self.alloc);
-        self.publication_source = try source_preparation.prepareFullTranscriptViewportSource(
-            &self.runtime,
-            self.alloc,
-            full_flow,
-        );
+        source.ensureLineIndex(self.alloc) catch |err| {
+            source.deinit(self.alloc);
+            return err;
+        };
+        // From here `deinit` frees it with the projection.
+        self.publication_source = source;
 
-        const retention_changed = try self.runtime.pruneOrphanedCommandStateAndReport(self.alloc);
         if (!retention_changed) {
             self.runtime.notebook.transcript.clearRetainingCapacity();
             self.runtime.notebook.replaceable_last_line = false;
@@ -450,7 +451,6 @@ pub const ResumeProjection = struct {
     pub fn install(self: *ResumeProjection, target: *TranscriptRuntime) void {
         std.debug.assert(self.finalized);
         std.debug.assert(!self.consumed);
-        std.debug.assert(target.notebook.pending_resume_source == null);
 
         std.mem.swap(@TypeOf(target.notebook.entries), &target.notebook.entries, &self.runtime.notebook.entries);
         std.mem.swap(@TypeOf(target.notebook.tool_details), &target.notebook.tool_details, &self.runtime.notebook.tool_details);
@@ -474,11 +474,12 @@ pub const ResumeProjection = struct {
         target.notebook.replaceable_last_line = self.runtime.notebook.replaceable_last_line;
         target.replaceable_row = self.runtime.replaceable_row;
         target.notebook.replaceable_start = self.runtime.notebook.replaceable_start;
-        target.notebook.pending_resume_source = self.publication_source;
+        const installed = self.publication_source.?;
         self.publication_source = null;
         target.recomputeCursorFromTranscript();
-        target.reconcileDetachedInstallSource(target.pendingResumeFlow());
+        target.reconcileDetachedInstallSource(installed.bytes);
         target.markTranscriptDirty();
+        target.adoptInstalledFlowSource(self.alloc, installed);
 
         self.consumed = true;
         self.runtime.deinit(self.alloc);
@@ -503,14 +504,11 @@ pub const ResumeProjection = struct {
     pub fn intoRuntime(self: *ResumeProjection) TranscriptRuntime {
         std.debug.assert(self.finalized);
         std.debug.assert(!self.consumed);
-        std.debug.assert(self.runtime.notebook.pending_resume_source == null);
-
-        self.runtime.notebook.pending_resume_source = self.publication_source;
+        const installed = self.publication_source.?;
         self.publication_source = null;
-        self.runtime.reconcileDetachedInstallSource(
-            self.runtime.pendingResumeFlow(),
-        );
+        self.runtime.reconcileDetachedInstallSource(installed.bytes);
         self.runtime.markTranscriptDirty();
+        self.runtime.adoptInstalledFlowSource(self.alloc, installed);
 
         self.consumed = true;
         return self.runtime;
@@ -592,7 +590,7 @@ test "resume projection hands Ctrl+O an older cycle whole, without a screen sour
     try std.testing.expectEqual(@as(usize, 12), archived.notebook.entries.items.len);
     try std.testing.expect(projection.publication_source == null);
     try std.testing.expectEqual(@as(usize, 0), archived.notebook.transcript.items.len);
-    try std.testing.expect(archived.notebook.pending_resume_source == null);
+    try std.testing.expect(!archived.installed_flow_unwritten);
 }
 
 test "empty resume projection keeps layout without source conversation" {
@@ -623,7 +621,7 @@ test "empty resume projection keeps layout without source conversation" {
     try std.testing.expectEqual(@as(usize, 1), source.notebook.entries.items.len);
 }
 
-test "resume projection installs complete publication and retained continuation together" {
+test "resume projection installs the source its entries prepare, and owes every row" {
     const alloc = std.testing.allocator;
     var source: TranscriptRuntime = .{};
     source.layout = .{
@@ -651,12 +649,15 @@ test "resume projection installs complete publication and retained continuation 
     try projection.finalize();
     projection.install(&target);
 
-    try std.testing.expect(std.mem.find(u8, target.pendingResumeFlow(), "publication marker 0") != null);
-    try std.testing.expect(std.mem.find(u8, target.pendingResumeFlow(), "publication marker 11") != null);
+    try std.testing.expect(target.installed_flow_unwritten);
+    var installed = try target.cachedTranscriptSource(alloc);
+    defer installed.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, installed.bytes, "publication marker 0") != null);
+    try std.testing.expect(std.mem.find(u8, installed.bytes, "publication marker 11") != null);
     try std.testing.expectEqual(@as(usize, 12), target.notebook.entries.items.len);
     var prepared = try target.prepareTranscriptSource(alloc, null);
     defer prepared.deinit(alloc);
-    try std.testing.expectEqualStrings(target.pendingResumeFlow(), prepared.bytes);
+    try std.testing.expectEqualStrings(installed.bytes, prepared.bytes);
 }
 
 test "resume projection transfers a complete standalone runtime" {
@@ -681,11 +682,10 @@ test "resume projection transfers a complete standalone runtime" {
     var runtime = projection.intoRuntime();
     defer runtime.deinit(alloc);
     try std.testing.expectEqual(source.layout.cols, runtime.layout.cols);
-    try std.testing.expect(std.mem.find(
-        u8,
-        runtime.pendingResumeFlow(),
-        "standalone child",
-    ) != null);
+    try std.testing.expect(runtime.installed_flow_unwritten);
+    var installed = try runtime.cachedTranscriptSource(alloc);
+    defer installed.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, installed.bytes, "standalone child") != null);
 }
 
 test "resume projection transfers standalone full diff sidecars" {
@@ -736,11 +736,9 @@ test "resume projection transfers standalone full diff sidecars" {
         "complete diff\n",
         pending.items[0].full.?.content,
     );
-    try std.testing.expect(std.mem.find(
-        u8,
-        runtime.pendingResumeFlow(),
-        diff.diff_block_start_prefix,
-    ) != null);
+    var installed = try runtime.cachedTranscriptSource(alloc);
+    defer installed.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, installed.bytes, diff.diff_block_start_prefix) != null);
 }
 
 test "resume projection uses its explicit timestamp for command output" {

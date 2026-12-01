@@ -111,6 +111,9 @@ fn commitStableFrame(alloc: Allocator, runtime: *TranscriptRuntime) !void {
         .occupied_last_row_blank = prepared.selection.last_visible_row_blank,
         .layout_id = 1,
     } };
+    // Like a real stable commit, the first one ends the installed flow's
+    // unwritten state.
+    runtime.installed_flow_unwritten = false;
 }
 
 /// A frame the terminal accepted without scrolling.
@@ -131,12 +134,10 @@ fn committedFrameResult() render_engine.terminal_diff.FrameCommitResult {
 /// How many of a frame's rows the terminal history holds after it.
 const ReleasedRows = enum { none, all };
 
-/// A frame that paints the runtime's entries. It paints `resume_flow`, the
-/// pending resume source it borrows, or with null the entries' own flow.
+/// A frame that paints the runtime's entries.
 fn transcriptFrame(
     alloc: Allocator,
     runtime: *TranscriptRuntime,
-    resume_flow: ?[]u8,
     released: ReleasedRows,
 ) !runtime_mod.TranscriptTransition {
     var metrics: types.Metrics = .{};
@@ -170,11 +171,6 @@ fn transcriptFrame(
         .trace_transcript_frame = false,
         .trace_visible_rows = 1,
     };
-    if (resume_flow) |bytes| {
-        transition.target_flow = bytes;
-        transition.target_flow_owned = false;
-        return transition;
-    }
     transition.target_flow = try alloc.dupe(u8, flow.bytes);
     errdefer alloc.free(transition.target_flow);
     transition.retention_identity = try source_preparation.RetentionIdentity.capture(runtime, alloc, &flow);
@@ -1230,16 +1226,11 @@ test "a resume that brings back the cycle before the newest compaction keeps it 
     var metrics: types.Metrics = .{};
     try runtime.enableTranscriptWindow(alloc, true);
     try runTurn(alloc, &runtime, &metrics, "BEFORE_COMPACT", "ANSWER\n");
-    runtime.notebook.pending_resume_source = try source_preparation.prepareFullTranscriptViewportSource(
-        &runtime,
-        alloc,
-        try alloc.dupe(u8, runtime.notebook.transcript.items),
-    );
+    // The resume installed the entries; none of their rows is written yet.
+    runtime.installed_flow_unwritten = true;
     try runtime.transcriptWindowResumed(alloc, true);
     try std.testing.expect(!runtime.transcriptWindowHoldsPreviousCycle());
     try std.testing.expect(holds(&runtime, "BEFORE_COMPACT"));
-    if (runtime.notebook.pending_resume_source) |*source| source.deinit(alloc);
-    runtime.notebook.pending_resume_source = null;
     try commitStableFrame(alloc, &runtime);
     const anchor = &runtime.transcript_commit_state.stable;
     anchor.history_visual_offset = anchor.total_visual_rows;
@@ -1263,19 +1254,14 @@ test "a resume from the session picker keeps the cycle before the newest compact
     var metrics: types.Metrics = .{};
     try runtime.enableTranscriptWindow(alloc, true);
     try runTurn(alloc, &runtime, &metrics, "BEFORE_COMPACT", "ANSWER\n");
-    runtime.notebook.pending_resume_source = try source_preparation.prepareFullTranscriptViewportSource(
-        &runtime,
-        alloc,
-        try alloc.dupe(u8, runtime.notebook.transcript.items),
-    );
+    // The resume installed the entries; none of their rows is written yet.
+    runtime.installed_flow_unwritten = true;
     try runtime.transcriptWindowResumed(alloc, true);
     try runTurn(alloc, &runtime, &metrics, "AFTER_RESUME", "REPLY\n");
     try std.testing.expect(!runtime.transcriptWindowHoldsPreviousCycle());
     try runtime.transcriptWindowScreenCleared(alloc);
     try std.testing.expect(holds(&runtime, "BEFORE_COMPACT"));
     try expectWindowMatchesEntries(&runtime);
-    if (runtime.notebook.pending_resume_source) |*source| source.deinit(alloc);
-    runtime.notebook.pending_resume_source = null;
     try commitStableFrame(alloc, &runtime);
     try runtime.syncTranscriptWindow(alloc);
     try std.testing.expect(holds(&runtime, "BEFORE_COMPACT"));
@@ -1293,23 +1279,20 @@ test "a resumed transcript keeps the rows it painted across later turns and repa
     var metrics: types.Metrics = .{};
     try runtime.enableTranscriptWindow(alloc, true);
     try runTurn(alloc, &runtime, &metrics, "BEFORE_COMPACT", "ANSWER\n");
-    runtime.notebook.pending_resume_source = try source_preparation.prepareFullTranscriptViewportSource(
-        &runtime,
-        alloc,
-        try alloc.dupe(u8, runtime.notebook.transcript.items),
-    );
+    // The resume installed the entries; none of their rows is written yet.
+    runtime.installed_flow_unwritten = true;
     try runtime.transcriptWindowResumed(alloc, true);
 
-    var handoff = try transcriptFrame(alloc, &runtime, runtime.notebook.pending_resume_source.?.bytes, .none);
+    var handoff = try transcriptFrame(alloc, &runtime, .none);
     defer handoff.deinit(alloc);
     runtime.consumeTranscriptTransition(alloc, &handoff, committedFrameResult());
-    try std.testing.expectEqual(@as(usize, 0), runtime.pendingResumeFlow().len);
+    try std.testing.expect(!runtime.installed_flow_unwritten);
     try std.testing.expect(runtime.transcript_commit_state == .stable);
     try runTurn(alloc, &runtime, &metrics, "AFTER_RESUME", "REPLY\n");
     try std.testing.expect(!runtime.transcriptWindowHoldsPreviousCycle());
     try std.testing.expect(holds(&runtime, "BEFORE_COMPACT"));
 
-    var repaint = try transcriptFrame(alloc, &runtime, null, .all);
+    var repaint = try transcriptFrame(alloc, &runtime, .all);
     defer repaint.deinit(alloc);
     runtime.consumeTranscriptTransition(alloc, &repaint, committedFrameResult());
     try std.testing.expect(runtime.transcript_commit_state == .stable);
@@ -1325,20 +1308,16 @@ test "a resumed transcript that leaves the screen keeps its current-session entr
     var metrics: types.Metrics = .{};
     try runtime.enableTranscriptWindow(alloc, true);
     try runTurn(alloc, &runtime, &metrics, "BEFORE_COMPACT", "ANSWER\n");
-    runtime.notebook.pending_resume_source = try source_preparation.prepareFullTranscriptViewportSource(
-        &runtime,
-        alloc,
-        try alloc.dupe(u8, runtime.notebook.transcript.items),
-    );
+    // The resume installed the entries; none of their rows is written yet.
+    runtime.installed_flow_unwritten = true;
     try runtime.transcriptWindowResumed(alloc, true);
-    var handoff = try transcriptFrame(alloc, &runtime, runtime.notebook.pending_resume_source.?.bytes, .none);
+    var handoff = try transcriptFrame(alloc, &runtime, .none);
     defer handoff.deinit(alloc);
     runtime.consumeTranscriptTransition(alloc, &handoff, committedFrameResult());
 
     var hidden: runtime_mod.TranscriptSlot = .{};
     defer TranscriptRuntime.deinitSlot(&hidden, alloc);
     runtime.swapSlot(&hidden);
-    TranscriptRuntime.slotLeftScreen(&hidden);
     runtime.swapSlot(&hidden);
     try runTurn(alloc, &runtime, &metrics, "HIDDEN_TURN", "REPLY\n");
     try std.testing.expect(holds(&runtime, "BEFORE_COMPACT"));
@@ -1346,36 +1325,30 @@ test "a resumed transcript that leaves the screen keeps its current-session entr
     try expectWindowMatchesEntries(&runtime);
 }
 
-test "a resumed transcript released before its first paint keeps its entries across paint and later turns" {
+test "a hidden resumed transcript that gets a turn before its first paint keeps its entries across paint and later turns" {
     const alloc = std.testing.allocator;
     var runtime = testRuntime(alloc);
     defer runtime.deinit(alloc);
     var metrics: types.Metrics = .{};
     try runtime.enableTranscriptWindow(alloc, true);
     try runTurn(alloc, &runtime, &metrics, "BEFORE_COMPACT", "ANSWER\n");
-    runtime.notebook.pending_resume_source = try source_preparation.prepareFullTranscriptViewportSource(
-        &runtime,
-        alloc,
-        try alloc.dupe(u8, runtime.notebook.transcript.items),
-    );
+    // The resume installed the entries; none of their rows is written yet.
+    runtime.installed_flow_unwritten = true;
     try runtime.transcriptWindowResumed(alloc, true);
 
-    try std.testing.expect(runtime.releaseUnpaintedResumeSource(alloc) > 0);
-    try std.testing.expect(runtime.notebook.pending_resume_source == null);
-    try std.testing.expect(runtime.unpainted_resume_hold);
-
     try runTurn(alloc, &runtime, &metrics, "HIDDEN_TURN", "REPLY\n");
+    try std.testing.expect(runtime.installed_flow_unwritten);
     try std.testing.expect(holds(&runtime, "BEFORE_COMPACT"));
     try std.testing.expect(holds(&runtime, "HIDDEN_TURN"));
 
     try runtime.transcriptWindowScreenCleared(alloc);
     try std.testing.expect(holds(&runtime, "BEFORE_COMPACT"));
 
-    var first_paint = try transcriptFrame(alloc, &runtime, null, .all);
+    var first_paint = try transcriptFrame(alloc, &runtime, .all);
     defer first_paint.deinit(alloc);
     runtime.consumeTranscriptTransition(alloc, &first_paint, committedFrameResult());
     try std.testing.expect(runtime.transcript_commit_state == .stable);
-    try std.testing.expect(!runtime.unpainted_resume_hold);
+    try std.testing.expect(!runtime.installed_flow_unwritten);
 
     try runtime.syncTranscriptWindow(alloc);
     try std.testing.expect(holds(&runtime, "BEFORE_COMPACT"));
@@ -1386,33 +1359,29 @@ test "a resumed transcript released before its first paint keeps its entries acr
     try expectWindowMatchesEntries(&runtime);
 }
 
-test "a resumed transcript released before its first paint keeps its entries through a visual epoch reset" {
+test "a hidden resumed transcript that gets a turn before its first paint keeps its entries through a visual epoch reset" {
     const alloc = std.testing.allocator;
     var runtime = testRuntime(alloc);
     defer runtime.deinit(alloc);
     var metrics: types.Metrics = .{};
     try runtime.enableTranscriptWindow(alloc, true);
     try runTurn(alloc, &runtime, &metrics, "BEFORE_COMPACT", "ANSWER\n");
-    runtime.notebook.pending_resume_source = try source_preparation.prepareFullTranscriptViewportSource(
-        &runtime,
-        alloc,
-        try alloc.dupe(u8, runtime.notebook.transcript.items),
-    );
+    // The resume installed the entries; none of their rows is written yet.
+    runtime.installed_flow_unwritten = true;
     try runtime.transcriptWindowResumed(alloc, true);
 
-    try std.testing.expect(runtime.releaseUnpaintedResumeSource(alloc) > 0);
     try runTurn(alloc, &runtime, &metrics, "HIDDEN_TURN", "REPLY\n");
     try std.testing.expect(holds(&runtime, "BEFORE_COMPACT"));
 
     try runtime.resetVisualEpoch(alloc, "welcome\n");
-    try std.testing.expect(runtime.unpainted_resume_hold);
+    try std.testing.expect(runtime.installed_flow_unwritten);
     try runtime.syncTranscriptWindow(alloc);
     try std.testing.expect(holds(&runtime, "BEFORE_COMPACT"));
 
-    var first_paint = try transcriptFrame(alloc, &runtime, null, .all);
+    var first_paint = try transcriptFrame(alloc, &runtime, .all);
     defer first_paint.deinit(alloc);
     runtime.consumeTranscriptTransition(alloc, &first_paint, committedFrameResult());
-    try std.testing.expect(!runtime.unpainted_resume_hold);
+    try std.testing.expect(!runtime.installed_flow_unwritten);
     try runtime.syncTranscriptWindow(alloc);
     try std.testing.expect(holds(&runtime, "BEFORE_COMPACT"));
     try expectWindowMatchesEntries(&runtime);
