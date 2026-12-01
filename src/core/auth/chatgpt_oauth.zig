@@ -13,7 +13,7 @@ const oauth_transport = @import("oauth_transport.zig");
 const secret = @import("secret.zig");
 const subscription_logout = @import("subscription_logout.zig");
 const types = @import("../shared/types.zig");
-const ui_terminal = @import("../../ui/terminal/terminal.zig");
+const terminal_hangup = @import("../shared/terminal_hangup.zig");
 
 const Allocator = std.mem.Allocator;
 const FormBody = oauth.FormBody;
@@ -341,7 +341,7 @@ pub fn runLogin(
     try writeStdout("Open this URL to sign in with Codex:\n");
     try writeStdout(authorization_url);
     try writeStdout("\n\nWaiting for browser authorization...\n");
-    if (ui_terminal.terminalHungUp(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
+    if (terminal_hangup.terminalHungUp(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
     if (io_mod.getenv("FX_NO_OPEN_BROWSER") == null) {
         _ = url_opener.open(alloc, authorization_url) catch false;
     }
@@ -766,7 +766,7 @@ fn queryValueAlloc(alloc: Allocator, query: []const u8, key: []const u8) ![]u8 {
 fn writeStdout(text: []const u8) !void {
     std.Io.File.stdout().writeStreamingAll(io_mod.getIo(), text) catch |err| {
         if (err == error.BrokenPipe) return error.OutputReaderGone;
-        if (ui_terminal.terminalGone(std.posix.STDOUT_FILENO, err)) return error.TerminalHungUp;
+        if (terminal_hangup.terminalGone(std.posix.STDOUT_FILENO, err)) return error.TerminalHungUp;
         return err;
     };
 }

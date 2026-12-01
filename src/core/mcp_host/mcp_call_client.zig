@@ -16,8 +16,8 @@
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
-const ui_terminal = @import("../../ui/terminal/terminal.zig");
 const capability_mod = @import("../tooling/mcp_call_capability.zig");
 const mcp_call = @import("mcp_call.zig");
 const wire = @import("mcp_call_wire.zig");
@@ -101,11 +101,11 @@ fn readStdinArguments(arena: Allocator, file: std.Io.File) ![]const u8 {
     const text = io_mod.readFileToEndWithReaderErr(arena, &stdin_file, wire.max_request_bytes + 1, &reader_err) catch |e| switch (e) {
         error.StreamTooLong => return e,
         else => {
-            if (ui_terminal.lineReadGone(file.handle, e, reader_err)) return error.TerminalHungUp;
+            if (terminal_hangup.lineReadGone(file.handle, e, reader_err)) return error.TerminalHungUp;
             return e;
         },
     };
-    if (text.len == 0 and ui_terminal.terminalInputGone(file.handle)) return error.TerminalHungUp;
+    if (text.len == 0 and terminal_hangup.terminalInputGone(file.handle)) return error.TerminalHungUp;
     return text;
 }
 
@@ -172,10 +172,10 @@ test "fx mcp call reads stdin from a pipe as the arguments, and an empty pipe as
 }
 
 test "fx mcp call stdin on a revoked terminal is a hang-up, not a read error" {
-    const shell_runtime = @import("../../ui/shell_runtime.zig");
-    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
-    const pty = try shell_runtime.TestPty.open();
+    const pty = try test_pty.TestPty.open();
     var master: ?std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
     defer if (master) |file| file.close(io_mod.getIo());
     const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
