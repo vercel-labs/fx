@@ -8283,13 +8283,9 @@ fn activeCredentialLease(
     } };
 }
 
-fn reviewFeedbackMemory(reason: types.ToolPermissionDenialReason, output: []const u8) ?types.ToolResultMemory {
+fn reviewFeedbackMemory(reason: types.ToolPermissionDenialReason) ?types.ToolResultMemory {
     return switch (reason) {
-        .review_caution, .review_evidence_incomplete, .review_unavailable => .{
-            .review_feedback = true,
-            .output_bytes = output.len,
-            .stored_output_bytes = output.len,
-        },
+        .review_caution, .review_evidence_incomplete, .review_unavailable => .{ .review_feedback = true },
         .user_denied, .auto_denied, .policy_denied, .permission_required => null,
     };
 }
@@ -13310,7 +13306,7 @@ fn processQueuedPromptLoop(
                         precomputed_results[group_index] = .{
                             .status = .failure,
                             .model_output = denied_output,
-                            .tool_result_memory = reviewFeedbackMemory(reason, denied_output),
+                            .tool_result_memory = reviewFeedbackMemory(reason),
                         };
                         if (hook_retry) try runtime_tool_batch.appendToolNotice(
                             arena,
@@ -14579,7 +14575,7 @@ fn processQueuedPromptLoop(
                 const prepared_denial = try runtime_tool_batch.prepareParallelResult(arena, config, tool_call, .{
                     .status = .failure,
                     .model_output = denied_output,
-                    .tool_result_memory = reviewFeedbackMemory(reason, denied_output),
+                    .tool_result_memory = reviewFeedbackMemory(reason),
                 });
                 try runtime_tool_batch.appendToolResultContent(
                     arena,

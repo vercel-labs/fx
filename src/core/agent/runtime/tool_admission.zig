@@ -1217,15 +1217,6 @@ pub fn registeredToolValidationFailure(hooks: *const AgentRuntimeDeps, arena: Al
     };
 }
 
-pub fn toolCallValidation(
-    hooks: *const AgentRuntimeDeps,
-    arena: Allocator,
-    call: ToolCall,
-) !runtime_tool_contracts.ToolCallValidationResult {
-    const texts = try toolCallValidationTexts(hooks, arena, call);
-    return texts.result;
-}
-
 pub fn toolCallValidationTexts(
     hooks: *const AgentRuntimeDeps,
     arena: Allocator,

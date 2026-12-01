@@ -864,7 +864,7 @@ fn snapshotMcpDefinition(raw: *anyopaque, arena: Allocator, name: []const u8, kn
 
 fn validateToolCall(raw: *anyopaque, arena: Allocator, call: types.ToolCall) !agent_runtime.ToolCallValidationResult {
     const context: *Context = @ptrCast(@alignCast(raw));
-    return tool_runtime.validateToolCall(context.toolContext(), arena, call);
+    return (try tool_runtime.validateToolCallTexts(context.toolContext(), arena, call)).result;
 }
 
 fn validateToolCallTexts(raw: *anyopaque, arena: Allocator, call: types.ToolCall) !agent_runtime.ToolCallValidationTexts {
