@@ -27,7 +27,8 @@ jobs:
     name: TLA+ fx mcp call model
     if: >-
       github.event_name != 'pull_request' ||
-      (contains(github.event.pull_request.labels.*.name, 'ci:tla-mcp-call') &&
+      (github.event.pull_request.state == 'open' &&
+      contains(github.event.pull_request.labels.*.name, 'ci:tla-mcp-call') &&
       (github.event.action != 'labeled' || github.event.label.name == 'ci:tla-mcp-call'))
     runs-on: ubuntu-24.04
     timeout-minutes: 40
