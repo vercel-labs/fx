@@ -3138,16 +3138,28 @@ pub const Session = struct {
         self.traceDroppedCapturesOf(null, reason);
     }
 
+    const DroppedCaptures = struct { held: usize, written: usize };
+
+    /// Counts the captures a drop discards: token `turn`'s only, or every
+    /// token's when null.
+    fn droppedCaptureCounts(self: *const Session, turn: ?u64) DroppedCaptures {
+        var counts: DroppedCaptures = .{ .held = 0, .written = 0 };
+        for (self.captures.items) |capture| {
+            if (turn) |token| if (capture.turn != token) continue;
+            if (capture.written) counts.written += 1 else counts.held += 1;
+        }
+        return counts;
+    }
+
+    /// Traces `counts` for a drop, when it discards any capture.
+    fn logDroppedCaptures(self: *const Session, reason: []const u8, counts: DroppedCaptures) void {
+        if (counts.held + counts.written > 0) debug_trace.logf("session", "event=sessions_v2_workspace_captures_dropped session={s} reason={s} held={d} written={d}", .{ self.id(), reason, counts.held, counts.written });
+    }
+
     /// `traceDroppedCaptures` for token `turn`'s captures only, or every
     /// token's when null.
     fn traceDroppedCapturesOf(self: *const Session, turn: ?u64, reason: []const u8) void {
-        var held: usize = 0;
-        var written: usize = 0;
-        for (self.captures.items) |capture| {
-            if (turn) |token| if (capture.turn != token) continue;
-            if (capture.written) written += 1 else held += 1;
-        }
-        if (held + written > 0) debug_trace.logf("session", "event=sessions_v2_workspace_captures_dropped session={s} reason={s} held={d} written={d}", .{ self.id(), reason, held, written });
+        self.logDroppedCaptures(reason, self.droppedCaptureCounts(turn));
     }
 
     /// Saves a call a command made through `fx mcp call` in the open turn,
@@ -3982,9 +3994,11 @@ pub const Session = struct {
         defer self.mutex.unlock(io_mod.getIo());
         if (!self.turn_open) return;
         const token = self.turn_token;
+        // The supersede marks the open turn's captures as not written, so they are counted first.
+        const dropped = self.droppedCaptureCounts(token);
         try self.supersedeOpenTurn(reason);
         if (token != 0) {
-            self.traceDroppedCapturesOf(token, "dropped_turn");
+            self.logDroppedCaptures("dropped_turn", dropped);
             self.clearCapturesOf(token);
             if (self.capture_turn == token) self.capture_turn = 0;
             if (self.ended_turn == token) self.ended_turn = 0;
@@ -12420,6 +12434,34 @@ test "a dropped open turn discards its held workspace captures, so the next turn
         "item turn_end",
         "turn_committed",
     }, newestTurn(lines));
+}
+
+test "a dropped open turn traces the captures it wrote and the ones it held" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    const trace_path = try testing.allocator.print("{s}/trace.log", .{t.home});
+    defer testing.allocator.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(testing.allocator, trace_path, "session");
+
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    // The start capture is written when its turn opens, and the end capture is held.
+    const dropped = s.beginCaptureTurn();
+    try testing.expect(!try s.saveWorkspaceCapture(dropped, capture_start_a, .start));
+    try s.beginTurn();
+    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    try testing.expect(!try s.saveWorkspaceCapture(dropped, capture_end_a, .end));
+    try s.dropOpenTurn("dropped_failure");
+
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(testing.allocator, &trace_file, 64 * 1024);
+    defer testing.allocator.free(trace);
+    try testing.expect(std.mem.find(u8, trace, "reason=dropped_turn held=1 written=1\n") != null);
 }
 
 /// The restored history of session `s` as JSON, in `a`.

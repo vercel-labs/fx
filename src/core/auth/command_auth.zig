@@ -1016,6 +1016,9 @@ test "a waiter woken after another request's refusal runs the helper again inste
     };
 
     var r2: Worker = .{ .conn = conn };
+    // Registered before the thread starts, so a failed check below still
+    // frees the lease the worker got.
+    defer if (r2.lease) |*lease| lease.deinit(std.testing.allocator);
     var waiters_before_wake: u16 = 0;
     {
         const thread = try std.Thread.spawn(.{}, Worker.run, .{&r2});
@@ -1052,8 +1055,7 @@ test "a waiter woken after another request's refusal runs the helper again inste
     }
     try std.testing.expectEqual(@as(u16, 2), waiters_before_wake);
     try std.testing.expectEqual(@as(?TokenError, null), r2.err);
-    var lease = r2.lease.?;
-    defer lease.deinit(std.testing.allocator);
+    const lease = r2.lease.?;
     try std.testing.expectEqualStrings("t1", lease.token);
     try std.testing.expectEqual(@as(command_token.Gen, 2), lease.gen);
     try expectCounter(tmp.dir, "1");
@@ -1150,6 +1152,9 @@ test "a woken waiter re-plans instead of taking a token marked expired" {
     };
 
     var r2: Worker = .{ .conn = conn };
+    // Registered before the thread starts, so a failed check below still
+    // frees the lease the worker got.
+    defer if (r2.lease) |*lease| lease.deinit(std.testing.allocator);
     var waiters_before_wake: u16 = 0;
     {
         const thread = try std.Thread.spawn(.{}, Worker.run, .{&r2});
@@ -1185,8 +1190,7 @@ test "a woken waiter re-plans instead of taking a token marked expired" {
     }
     try std.testing.expectEqual(@as(u16, 2), waiters_before_wake);
     try std.testing.expectEqual(@as(?TokenError, null), r2.err);
-    var lease = r2.lease.?;
-    defer lease.deinit(std.testing.allocator);
+    const lease = r2.lease.?;
     try std.testing.expectEqualStrings("t1", lease.token);
     try std.testing.expectEqual(@as(command_token.Gen, 2), lease.gen);
 }

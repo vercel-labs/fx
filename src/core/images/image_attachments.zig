@@ -772,6 +772,7 @@ fn streamSourceToFile(
         hasher.update(transfer_buffer[0..n]);
         try destination.writeStreamingAll(io_mod.getIo(), transfer_buffer[0..n]);
         written += n;
+        if (n < transfer_buffer.len) break;
     }
     try budget.check();
     try destination.sync(io_mod.getIo());
@@ -1518,6 +1519,11 @@ pub fn loadVerifiedSnapshot(
         if (n > max_image_bytes - bytes.items.len) return error.ImageTooLarge;
         try bytes.appendSlice(alloc, transfer_buf[0..n]);
         hasher.update(transfer_buf[0..n]);
+        if (n < transfer_buf.len) {
+            // The loop top's budget check would run before the read that shows the end; this check takes its place.
+            try budget.check();
+            break;
+        }
     }
     var actual: [Sha256.digest_length]u8 = undefined;
     hasher.final(&actual);
@@ -1575,6 +1581,7 @@ fn verifySnapshotFileErr(
         }
         total_read += n;
         hasher.update(transfer_buf[0..n]);
+        if (n < transfer_buf.len) break;
     }
     var actual: [Sha256.digest_length]u8 = undefined;
     hasher.final(&actual);
@@ -2914,6 +2921,51 @@ test "expandPlaceholdersWithBadges maps cursor through badge expansion" {
         defer out.deinit();
         const r = try expandPlaceholdersWithBadges(alloc, &out.writer, "[Image #1]X", &images, 11);
         try std.testing.expectEqual(@as(?usize, out.written().len), r.cursor_out);
+    }
+}
+
+test "FXC-2597: streamSourceToFile and verifySnapshotFileErr read each transfer chunk edge" {
+    const alloc = std.testing.allocator;
+    const png_magic = "\x89PNG\r\n\x1a\n";
+    const media_type = detectMediaTypeFromBytes(png_magic) orelse return error.TestUnexpectedResult;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "empty.png", .data = "" });
+    var empty = try tmp.dir.openFile(io_mod.getIo(), "empty.png", .{});
+    defer empty.close(io_mod.getIo());
+    try std.testing.expectError(
+        error.UnsupportedImageType,
+        streamSourceToFile(&empty, tmp.dir, "empty-snapshot.tmp", transfer_buffer_bytes * 3, .{}),
+    );
+
+    const bytes = try alloc.alloc(u8, transfer_buffer_bytes + 1);
+    defer alloc.free(bytes);
+    @memset(bytes, 'p');
+    @memcpy(bytes[0..png_magic.len], png_magic);
+    const sizes = [_]usize{ transfer_buffer_bytes - 1, transfer_buffer_bytes, transfer_buffer_bytes + 1 };
+    for (sizes) |size| {
+        try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "source.png", .data = bytes[0..size] });
+        var source = try tmp.dir.openFile(io_mod.getIo(), "source.png", .{});
+        defer source.close(io_mod.getIo());
+        const dest_name = try alloc.print("snapshot-{d}.tmp", .{size});
+        defer alloc.free(dest_name);
+        const metadata = try streamSourceToFile(&source, tmp.dir, dest_name, transfer_buffer_bytes * 3, .{});
+        try std.testing.expectEqual(size, metadata.size_bytes);
+        try std.testing.expectEqualStrings(media_type, metadata.media_type);
+
+        var hasher = Sha256.init(.{});
+        hasher.update(bytes[0..size]);
+        var digest: [Sha256.digest_length]u8 = undefined;
+        hasher.final(&digest);
+        const expected_hex = std.fmt.bytesToHex(digest, .lower);
+        try std.testing.expectEqualStrings(&expected_hex, metadata.digest_hex[0..]);
+
+        const dest_path = try std.Io.Dir.path.join(alloc, &.{ root, dest_name });
+        defer alloc.free(dest_path);
+        try verifySnapshotFileErr(dest_path, &expected_hex, media_type);
     }
 }
 

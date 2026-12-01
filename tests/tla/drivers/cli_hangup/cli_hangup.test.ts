@@ -70,13 +70,19 @@ const PTY_DRIVER = [
   "    err_master, err_slave = pty.openpty()",
   "def preexec():",
   "    os.setsid()",
-  "    if mode == 'immediate_null_in':",
+  "    if mode in ('immediate_null_in', 'immediate_hung_out', 'immediate_file_out'):",
   "        null_in = os.open('/dev/null', os.O_RDONLY)",
   "        os.dup2(null_in, 0)",
   "        os.close(null_in)",
+  "    elif mode == 'immediate_closed_pipe_in':",
+  "        pipe_r, pipe_w = os.pipe()",
+  "        os.close(pipe_w)",
+  "        os.dup2(pipe_r, 0)",
+  "        os.close(pipe_r)",
   "    else:",
   "        os.dup2(slave, 0)",
-  "    os.dup2(os.open(stderr_path + '.stdout', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600) if mode == 'immediate_hung_in' else slave, 1)",
+  "    file_stdout = mode in ('immediate_hung_in', 'immediate_closed_pipe_in', 'immediate_file_out')",
+  "    os.dup2(os.open(stderr_path + '.stdout', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600) if file_stdout else slave, 1)",
   "    if err_slave is not None:",
   "        os.dup2(err_slave, 2)",
   "    else:",
@@ -204,6 +210,9 @@ async function runPty(opts: {
     | "immediate_null_in"
     | "immediate_hung_err"
     | "immediate_hung_in"
+    | "immediate_hung_out"
+    | "immediate_closed_pipe_in"
+    | "immediate_file_out"
     | "open"
     | "ask_stream"
     | "wait_needle"
@@ -873,6 +882,205 @@ describe.skipIf(!PYTHON)("fx login vercel wait on a live pty", () => {
       issuer.stop();
       rmSync(root, { recursive: true, force: true });
     }
+  }, 30_000);
+});
+
+// The install config `fx slack install` reads from its origin before its browser step.
+function slackInstallOrigin(): { origin: string; stop: () => void } {
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      if (new URL(request.url).pathname !== "/api/slack/install/config") return new Response("", { status: 404 });
+      return Response.json({
+        client_id: "123.456",
+        app_id: "AFX",
+        team_id: "TVERCEL",
+        scope: "app_mentions:read",
+        redirect_uri: "https://fx.sh/api/slack/oauth/callback",
+      });
+    },
+  });
+  return { origin: `http://127.0.0.1:${server.port}`, stop: () => server.stop(true) };
+}
+
+// An HTTP MCP server that asks for a sign-in, with the OAuth metadata that lets `fx mcp login` build
+// its authorize URL. The URL reaches the PATH launcher, so a test can tell a browser call happened.
+function mcpOAuthServer(): { url: string; stop: () => void } {
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      const origin = `http://127.0.0.1:${server.port}`;
+      const { pathname } = new URL(request.url);
+      if (pathname === "/.well-known/oauth-protected-resource/mcp") {
+        return Response.json({ resource: `${origin}/mcp`, authorization_servers: [origin], scopes_supported: ["tools.read"] });
+      }
+      if (pathname === "/.well-known/oauth-authorization-server") {
+        return Response.json({
+          issuer: origin,
+          authorization_endpoint: `${origin}/authorize`,
+          token_endpoint: `${origin}/token`,
+          response_types_supported: ["code"],
+          grant_types_supported: ["authorization_code", "refresh_token"],
+          token_endpoint_auth_methods_supported: ["none"],
+          code_challenge_methods_supported: ["S256"],
+        });
+      }
+      return new Response("", {
+        status: 401,
+        headers: { "www-authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp", scope="tools.read"` },
+      });
+    },
+  });
+  return { url: `http://127.0.0.1:${server.port}/mcp`, stop: () => server.stop(true) };
+}
+
+// The server as a configured HTTP MCP server with a client id, so `fx mcp login` needs no registration.
+function writeMcpConfig(home: string, url: string) {
+  writeFileSync(
+    join(home, ".fx", "mcp.json"),
+    JSON.stringify({
+      mcp: { fixture: { type: "http", url, oauth: { client_id: "fx-mcp-hangup-test", scopes: ["tools.read"] }, startup_timeout_ms: 5000 } },
+    }),
+  );
+}
+
+// The environment of a browser flow: the PATH launcher stands in for the browser.
+function browserFlowEnv(home: string, browserDir: string, extra: Record<string, string>): Record<string, string> {
+  return {
+    HOME: home,
+    PATH: `${browserDir}:${process.env.PATH ?? ""}`,
+    FX_DISABLE_KEYCHAIN: "1",
+    FX_AUTO_UPGRADE: "0",
+    FX_TEST_SKIP_ONBOARDING: "1",
+    FX_SOUND: "0",
+    ...extra,
+  };
+}
+
+describe.skipIf(!PYTHON)("browser flows on a hung-up stdin", () => {
+  test("fx slack install with stdin on a hung-up pty and live output ends quietly and opens no browser", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-browser-hung-slack-")));
+    const home = join(root, "home");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    const browser = fakeBrowserLauncher(root);
+    const origin = slackInstallOrigin();
+    try {
+      const observed = await runPty({
+        mode: "immediate_hung_in",
+        argv: ["slack", "install"],
+        cwd: root,
+        env: browserFlowEnv(home, browser.dir, { FX_TEST_SLACK_ORIGIN: origin.origin }),
+      });
+      expect(observed).toEqual({ status: 129, stderr: "" });
+      expect(existsSync(browser.opened)).toBe(false);
+    } finally {
+      origin.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("fx slack install with stdin on a closed pipe still opens its browser", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-browser-pipe-slack-")));
+    const home = join(root, "home");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    const browser = fakeBrowserLauncher(root);
+    const origin = slackInstallOrigin();
+    try {
+      const observed = await runPty({
+        mode: "immediate_closed_pipe_in",
+        argv: ["slack", "install"],
+        cwd: root,
+        env: browserFlowEnv(home, browser.dir, { FX_TEST_SLACK_ORIGIN: origin.origin }),
+      });
+      expect(existsSync(browser.opened)).toBe(true);
+      expect(observed.status).not.toBe(129);
+    } finally {
+      origin.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("fx mcp login with stdin on a hung-up pty and a browser to open ends quietly and opens no browser", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-browser-hung-mcp-")));
+    const home = join(root, "home");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    const browser = fakeBrowserLauncher(root);
+    const server = mcpOAuthServer();
+    writeMcpConfig(home, server.url);
+    // DISPLAY lets fx open a browser on Linux, where a browser needs a display.
+    const env = browserFlowEnv(home, browser.dir, { DISPLAY: ":0" });
+    try {
+      const observed = await runPty({ mode: "immediate_hung_in", argv: ["mcp", "login", "fixture"], cwd: root, env });
+      expect(observed).toEqual({ status: 129, stderr: "" });
+      expect(existsSync(browser.opened)).toBe(false);
+    } finally {
+      server.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("fx mcp login with stdin on a closed pipe still opens its browser", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-browser-pipe-mcp-")));
+    const home = join(root, "home");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    const browser = fakeBrowserLauncher(root);
+    const server = mcpOAuthServer();
+    writeMcpConfig(home, server.url);
+    const env = browserFlowEnv(home, browser.dir, { DISPLAY: ":0" });
+    try {
+      const observed = await runPty({ mode: "immediate_closed_pipe_in", argv: ["mcp", "login", "fixture"], cwd: root, env });
+      expect(existsSync(browser.opened)).toBe(true);
+      expect(observed.status).not.toBe(129);
+    } finally {
+      server.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+});
+
+describe.skipIf(!PYTHON)("ask answer on a hung-up stdout", () => {
+  async function withAskGateway(run: (env: Record<string, string>, workspace: string) => Promise<void>) {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-ask-hung-out-")));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("Hi there."));
+    try {
+      await run(
+        {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "drv-key",
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_TEST_SKIP_ONBOARDING: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        },
+        workspace,
+      );
+    } finally {
+      gateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  test("fx ask --no-save hi with stdout on a pty that hung up before launch ends quietly with 129 and empty stderr", async () => {
+    await withAskGateway(async (env, workspace) => {
+      const observed = await runPty({ mode: "immediate_hung_out", argv: ["ask", "--no-save", "hi"], cwd: workspace, env });
+      expect(observed).toEqual({ status: 129, stderr: "" });
+    });
+  }, 30_000);
+
+  test("fx ask --no-save hi with stdout to a file still exits 0", async () => {
+    await withAskGateway(async (env, workspace) => {
+      const observed = await runPty({ mode: "immediate_file_out", argv: ["ask", "--no-save", "hi"], cwd: workspace, env });
+      expect(observed).toEqual({ status: 0, stderr: "" });
+    });
   }, 30_000);
 });
 

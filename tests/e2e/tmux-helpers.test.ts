@@ -128,7 +128,7 @@ tmuxTest("every wait on an ended session names its exit status and the last 2000
   const payload = join(dir, "payload");
   // 3000 bytes of three-byte characters and an 11-byte end, so the last 2000
   // bytes start on a character: 663 of them, then the end. A cut by
-  // characters would keep 1989 of them.
+  // characters would keep all 1000 of them.
   writeFileSync(payload, "€".repeat(1000) + "X_TAIL_END\n");
   const expectedTail = "€".repeat(663) + "X_TAIL_END\n";
   const waits: Record<string, (session: TmuxSession) => Promise<unknown>> = {
@@ -173,10 +173,36 @@ tmuxTest("a wait on a live session or a kept dead pane adds no ended-session not
       const message = await session.waitForPane(() => false, 200).then(() => "", (err: Error) => err.message);
       expect(message).toContain("Timed out waiting for pane predicate");
       expect(message).not.toContain("has ended");
+      const cursorMessage = await session.waitForCursor(() => false, 200).then(() => "", (err: Error) => err.message);
+      expect(cursorMessage).toContain("Timed out waiting for cursor predicate");
+      expect(cursorMessage).not.toContain("has ended");
     }
   } finally {
     await kept.kill();
     await live.kill();
+  }
+});
+
+// waitForCursor names an ended session in its timeout too, and a cursor read
+// that fails on a live session reaches the caller unchanged.
+tmuxTest("waitForCursor's timeout names an ended session, and a live session's read error passes through", async () => {
+  const ended = await TmuxSession.create({ cmd: "sh -c 'exit 7'", startupWaitMs: 0 });
+  const live = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0 });
+  try {
+    expect(await ended.waitForSessionEnd()).toBe(true);
+    // No time to read the cursor: the timeout itself must carry the note.
+    const timeoutMessage = await ended.waitForCursor(() => false, 0).then(() => "", (err: Error) => err.message);
+    expect(timeoutMessage).toContain("Timed out waiting for cursor predicate");
+    expect(timeoutMessage).toContain("The tmux session has ended; its program's exit status: 7.");
+
+    const readError = new Error("cursor read failed");
+    live.cursorPosition = () => {
+      throw readError;
+    };
+    expect(await live.waitForCursor(() => false, 200).then(() => null, (err: unknown) => err)).toBe(readError);
+  } finally {
+    await live.kill();
+    await ended.kill();
   }
 });
 

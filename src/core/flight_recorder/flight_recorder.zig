@@ -952,27 +952,26 @@ test "a switch paused before its next store still lets the recorder prepare the 
         .on_switch_gap_for_test = SwitchPause.holdFirstSwitch,
         .test_ctx = &pause,
     });
-    while (rec.inner.next.load(.acquire) == null) try std.Thread.yield();
-    // The first tick may still be finishing its seal and sync steps, so wait for it to end before the paused tick.
-    try waitForTicks(rec, 1);
+    // The recorder stops once, and the worker is let go and joined once,
+    // on every way out of these blocks.
+    const stats = blk: {
+        defer rec.stop();
+        while (rec.inner.next.load(.acquire) == null) try std.Thread.yield();
+        // The first tick may still be finishing its seal and sync steps, so wait for it to end before the paused tick.
+        try waitForTicks(rec, 1);
+        {
+            const worker = try std.Thread.spawn(.{}, EmitWorker.run, .{ rec, switch_pause_events });
+            defer worker.join();
+            defer pause.released.store(true, .release);
+            try waitForFlag(&pause.paused);
+            try tickAndWait(rec);
 
-    const worker = try std.Thread.spawn(.{}, EmitWorker.run, .{ rec, switch_pause_events });
-    errdefer {
-        pause.released.store(true, .release);
-        worker.join();
-        rec.stop();
-    }
-    try waitForFlag(&pause.paused);
-    try tickAndWait(rec);
-
-    const current = rec.inner.current.load(.acquire) orelse return error.NoCurrentSegment;
-    const next = rec.inner.next.load(.acquire) orelse return error.NoNextSegment;
-    try testing.expect(next != current);
-
-    pause.released.store(true, .release);
-    worker.join();
-    const stats = rec.stats();
-    rec.stop();
+            const current = rec.inner.current.load(.acquire) orelse return error.NoCurrentSegment;
+            const next = rec.inner.next.load(.acquire) orelse return error.NoNextSegment;
+            try testing.expect(next != current);
+        }
+        break :blk rec.stats();
+    };
 
     const totals = try totalSegments(tmp.dir);
     try testing.expectEqual(@as(u64, switch_pause_events), totals.frames + totals.dropped + stats.startup_dropped);
