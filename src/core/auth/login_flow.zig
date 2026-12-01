@@ -1351,7 +1351,14 @@ const BrowserOpenPrompt = struct {
     opened: bool = false,
 
     fn init(url: []const u8) !BrowserOpenPrompt {
-        const stdin_is_tty = try std.Io.File.stdin().isTty(io_mod.getIo());
+        return initFromStdin(url, std.Io.File.stdin());
+    }
+
+    /// A stdin that hung up ends the sign-in quietly before a browser can open
+    /// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    fn initFromStdin(url: []const u8, stdin: std.Io.File) !BrowserOpenPrompt {
+        if (ui_terminal.terminalHungUp(stdin.handle)) return error.TerminalHungUp;
+        const stdin_is_tty = try stdin.isTty(io_mod.getIo());
         return .{
             .url = url,
             .enabled = browserOpenEnabled(io_mod.getenv("FX_NO_OPEN_BROWSER") != null, stdin_is_tty, host.current()),
@@ -3392,6 +3399,18 @@ test "team picker on a pipe whose last choice has no newline reads that choice" 
     const index = try pickTeamFromLines(alloc, &teams, 0, reader_end, .{ .ctx = &out, .write = writeTeamOutputForTest });
     try std.testing.expectEqual(@as(usize, 1), index);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.buffered(), "Enter a team number"));
+}
+
+test "the browser open prompt ends with TerminalHungUp when stdin hung up, and not before" {
+    const shell_runtime = @import("../../ui/shell_runtime.zig");
+    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
+
+    const pty = try shell_runtime.TestPty.open();
+    defer _ = std.c.close(pty.slave);
+    const stdin_file = std.Io.File{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
+    _ = try BrowserOpenPrompt.initFromStdin("https://vercel.test/oauth/device", stdin_file);
+    _ = std.c.close(pty.master);
+    try std.testing.expectError(error.TerminalHungUp, BrowserOpenPrompt.initFromStdin("https://vercel.test/oauth/device", stdin_file));
 }
 
 test "login team picker readLineFromFile and readTeamPickerKeyFromFd return TerminalHungUp on a closed TestPty" {

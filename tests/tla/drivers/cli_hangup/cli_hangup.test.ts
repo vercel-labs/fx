@@ -75,14 +75,12 @@ const PTY_DRIVER = [
   "        os.close(null_in)",
   "    else:",
   "        os.dup2(slave, 0)",
-  "    os.dup2(slave, 1)",
+  "    os.dup2(os.open(stderr_path + '.stdout', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600) if mode == 'immediate_hung_in' else slave, 1)",
   "    if err_slave is not None:",
   "        os.dup2(err_slave, 2)",
-  "    elif mode == 'immediate_tty_err':",
-  "        os.dup2(slave, 2)",
   "    else:",
   "        err_fd = os.open(stderr_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)",
-  "        os.dup2(err_fd, 2)",
+  "        os.dup2(slave if mode == 'immediate_hung_err' else err_fd, 2)",
   "        if err_fd > 2: os.close(err_fd)",
   "    if slave > 2: os.close(slave)",
   "    if not mode.startswith('immediate'): os.close(master)",
@@ -90,7 +88,6 @@ const PTY_DRIVER = [
   "    if err_master is not None: os.close(err_master)",
   "if mode.startswith('immediate'):",
   "    os.close(master)",
-  "open(stderr_path, 'w').close()",
   "proc = subprocess.Popen([fx_bin] + argv, cwd=cwd, preexec_fn=preexec, close_fds=False)",
   "os.close(slave)",
   "if err_slave is not None: os.close(err_slave)",
@@ -201,7 +198,15 @@ async function loadGraphKeys(): Promise<Set<string>> {
 }
 
 async function runPty(opts: {
-  mode: "immediate" | "immediate_null_in" | "immediate_tty_err" | "open" | "ask_stream" | "wait_needle" | "separate_err";
+  mode:
+    | "immediate"
+    | "immediate_null_in"
+    | "immediate_hung_err"
+    | "immediate_hung_in"
+    | "open"
+    | "ask_stream"
+    | "wait_needle"
+    | "separate_err";
   argv: string[];
   cwd: string;
   env: Record<string, string>;
@@ -523,7 +528,7 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
         const closedAdd = await runPty({ mode: "immediate", argv: ["mod", "add", newSource], cwd: root, env: { HOME: home } });
         expect(closedAdd).toEqual({ status: 129, stderr: "" });
         // With stderr on the same hung-up terminal, a `--yes` install must end before it installs anything.
-        const closedYesAdd = await runPty({ mode: "immediate_tty_err", argv: ["mod", "add", "--yes", newSource], cwd: root, env: { HOME: home } });
+        const closedYesAdd = await runPty({ mode: "immediate_hung_err", argv: ["mod", "add", "--yes", newSource], cwd: root, env: { HOME: home } });
         expect(closedYesAdd).toEqual({ status: 129, stderr: "" });
         expect(existsSync(join(home, ".fx", "mods", "plain"))).toBe(false);
       } finally {
@@ -592,5 +597,99 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
     const stale = Object.keys(UNREACHED_STATES).filter((k) => !graphKeys.has(k) || covered.has(k));
     expect(unmapped).toEqual([]);
     expect(stale).toEqual([]);
+  }, 30_000);
+});
+
+// A tool call that needs permission, asked with --json --prompt-permissions.
+// A hung-up pty must end the run quietly (129) with no tool run, as it does
+// on macOS, where the pty still reads as a tty. A closed pipe on stdin has no
+// terminal to hang up, so it keeps the refusal and the exit 1 of the run.
+const PERMISSION_ASK_ARGV = [
+  "ask",
+  "--no-save",
+  "--json",
+  "--prompt-permissions",
+  "--permission-mode",
+  "ask",
+  "Create probe_perm_test.",
+];
+
+describe.skipIf(!PYTHON)("CliHangup permission prompt on a hung-up terminal", () => {
+  async function withPermissionGateway(run: (env: Record<string, string>, workspace: string) => Promise<void>) {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-perm-")));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    const gateway = startDynamicFakeGateway((body) => {
+      if (body.includes("drv_perm_call")) return fakeGatewayFinalText("Permission step done.");
+      return fakeGatewaySse([
+        {
+          type: "tool-call",
+          toolCallId: "drv_perm_call",
+          toolName: "shell",
+          input: { action: "run", command: "touch probe_perm_test" },
+        },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, usage: { inputTokens: { total: 2 }, outputTokens: { total: 10 } } },
+      ]);
+    });
+    try {
+      await run(
+        {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "drv-key",
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_TEST_SKIP_ONBOARDING: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        },
+        workspace,
+      );
+    } finally {
+      gateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  test("a permission prompt on a hung-up pty ends quietly with 129 and runs no tool", async () => {
+    await withPermissionGateway(async (env, workspace) => {
+      // stdin, stdout and stderr all sit on the pty that hung up, as in a real hang-up.
+      const observed = await runPty({ mode: "immediate_hung_err", argv: PERMISSION_ASK_ARGV, cwd: workspace, env });
+      expect(observed).toEqual({ status: 129, stderr: "" });
+      expect(existsSync(join(workspace, "probe_perm_test"))).toBe(false);
+    });
+  }, 30_000);
+
+  test("a permission prompt with stdin on a hung-up pty and live output ends with 129, no refusal, and runs no tool", async () => {
+    await withPermissionGateway(async (env, workspace) => {
+      const observed = await runPty({ mode: "immediate_hung_in", argv: PERMISSION_ASK_ARGV, cwd: workspace, env });
+      expect(observed.status).toBe(129);
+      expect(observed.stderr).not.toContain("fx ask:");
+      expect(existsSync(join(workspace, "probe_perm_test"))).toBe(false);
+    });
+  }, 30_000);
+
+  test("a permission prompt with stdin on a closed pipe keeps the refusal, exit 1, and runs no tool", async () => {
+    await withPermissionGateway(async (env, workspace) => {
+      const proc = Bun.spawn([binary, ...PERMISSION_ASK_ARGV], {
+        cwd: workspace,
+        env: testEnvironment(env),
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      proc.stdin.end();
+      const [, stderr, status] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      expect(status).toBe(1);
+      expect(stderr).toContain("fx ask: permission required for tool execution in noninteractive mode");
+      expect(existsSync(join(workspace, "probe_perm_test"))).toBe(false);
+    });
   }, 30_000);
 });
