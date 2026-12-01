@@ -568,9 +568,12 @@ test.skipIf(!tmuxAvailable())(
           yield_time_ms: 0,
         },
       }),
-      (body) => {
+      async (body) => {
         sessionId = findSessionId(JSON.parse(body)) ?? "";
         if (!sessionId) return new Response("missing session id", { status: 500 });
+        // The stop must reach a command that runs. With `yield_time_ms: 0` the run returns before the
+        // shell starts it, and a stop that comes first is answered as cancelled before execution.
+        await waitForFile(pidPath);
         return fakeGatewayToolCall("shell_stubborn_stop", "shell", {
           request: {
             action: "stop",
