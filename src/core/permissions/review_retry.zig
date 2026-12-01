@@ -173,12 +173,12 @@ pub const Retry = struct {
 };
 
 /// The longest wait line `statusText` writes.
-pub const max_status_bytes: usize = 64;
+pub const max_status_bytes: usize = 72;
 
 /// What fx shows while a review waits to send try `try_number`.
 pub fn statusText(buf: *[max_status_bytes]u8, try_number: usize) []const u8 {
     // The text and the largest number fit `max_status_bytes`.
-    return std.mem.print(buf, "Waiting for safety review (try {d})", .{try_number}) catch unreachable;
+    return std.mem.print(buf, "Waiting for safety review · retrying (try {d})", .{try_number}) catch unreachable;
 }
 
 const testing = std.testing;
@@ -308,6 +308,6 @@ test "the retry budget reads only test values up to two minutes" {
 
 test "the wait line names the try it waits for" {
     var buf: [max_status_bytes]u8 = undefined;
-    try testing.expectEqualStrings("Waiting for safety review (try 2)", statusText(&buf, 2));
+    try testing.expectEqualStrings("Waiting for safety review · retrying (try 2)", statusText(&buf, 2));
     try testing.expect(statusText(&buf, std.math.maxInt(usize)).len <= max_status_bytes);
 }

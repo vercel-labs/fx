@@ -2257,7 +2257,7 @@ describe("lean auto mode reliability", () => {
       expect(existsSync(marker)).toBe(true);
       expect(gateway.classifierRequests).toHaveLength(3);
       expect(gateway.requests).toHaveLength(3);
-      expect(result.stderr).toContain("Waiting for safety review (try 2)");
+      expect(result.stderr).toContain("Waiting for safety review · retrying (try 2)");
       expect(result.stderr).not.toContain(COMMAND_APPROVAL_PROMPT);
       expect(JSON.parse(result.stdout).output).toContain("The same action was reviewed again.");
       const trace = readFileSync(tracePath, "utf8");
@@ -3181,7 +3181,7 @@ describe("lean auto mode reliability", () => {
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText("Run the marker command.");
       // The 503's Retry-After keeps the wait on screen for three seconds.
-      await activeSession.waitForText("Waiting for safety review (try 2)", TIMEOUT);
+      await activeSession.waitForText("Waiting for safety review · retrying (try 2)", TIMEOUT);
       expect(existsSync(marker)).toBe(false);
       await activeSession.waitForReplyAndTurnEnd("retried review traced", TIMEOUT);
       expect(existsSync(marker)).toBe(true);
@@ -3230,7 +3230,7 @@ describe("lean auto mode reliability", () => {
       });
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText("Run the marker command.");
-      await activeSession.waitForText("Waiting for safety review (try 2)", TIMEOUT);
+      await activeSession.waitForText("Waiting for safety review · retrying (try 2)", TIMEOUT);
       // The first Esc arms the stop and the second, within a second, stops
       // the turn.
       await activeSession.sendKeys("Escape");

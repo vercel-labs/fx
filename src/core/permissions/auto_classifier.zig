@@ -4979,7 +4979,7 @@ test "a review that cannot reach its reviewer waits, shows the try it waits for,
     try std.testing.expectEqual(@as(usize, 3), fixture.sends);
     try std.testing.expectEqual(@as(usize, 2), fixture.shown_len);
     try std.testing.expectEqualSlices(usize, &.{ 2, 3 }, fixture.shown[0..2]);
-    try std.testing.expectEqualStrings("Waiting for safety review (try 3)", fixture.last_text[0..fixture.last_text_len]);
+    try std.testing.expectEqualStrings("Waiting for safety review · retrying (try 3)", fixture.last_text[0..fixture.last_text_len]);
     try std.testing.expectEqual(@as(usize, 1), fixture.cleared);
     // /trace names what failed on each send.
     const sends = log.slice();
