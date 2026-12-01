@@ -3763,6 +3763,56 @@ test "a GPT-6 session saved with bound turns kept after fx's summary writes a ne
     try expectSavedEffort(&hooks, "low", null);
 }
 
+test "steering while the hooks before a refold run keeps the refold, so the steered request starts with fx's new summary" {
+    const alloc = std.testing.allocator;
+    const model = "openai/gpt-6.1-sol";
+    const overrides = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 400_000, .reasoning_efforts = .fromSlice(&gpt6_efforts) } }};
+    const completions = [_]FakeCompletion{
+        .{ .content = "Turn in progress\nIn between: The person steered before the first request." },
+        steered_reply,
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    // Steering comes as the first request is built, by a build that does not
+    // look at the cancel, so the PreCompact hooks' check is the first to see
+    // it, as when it comes while they run.
+    gateway.build_sees_cancel = false;
+    gateway.cancel_build_after_requests = 0;
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.available_capability_overrides = &overrides;
+    hooks.capability_overrides = &overrides;
+    const steering = [_][]const u8{"STEER_BEFORE_REFOLD"};
+    var fixture = PromptFixture{};
+    hooks.immediate_steering_messages = &steering;
+    hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+    // An older fx's summary, then a raw turn it kept whose reasoning GPT-6
+    // binds, so the turn writes a new summary before its first request.
+    const replay: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = model }, .parts_json = "[]" };
+    var history = [_]HistoryTurn{
+        .{ .compacted_summary = .{ .summary = @constCast("fx-compactor-v1\n{\"earlier\":\"e\"}"), .removed_turn_count = 1, .compaction_count = 1, .kept_turns = 1 } },
+        .{ .assistant = .{
+            .user = .{ .text = @constCast("kept request") },
+            .assistant = @constCast("KEPT_BOUND_ANSWER"),
+            .provider_replay = replay,
+        } },
+    };
+    var job = fixture.job();
+    job.model = @constCast(model);
+    job.history = &history;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    // The steering joins the same step, which writes the new summary first,
+    // with notes on the turn in progress that now holds the steering. The
+    // request after it sends that summary and the steering, and no kept turn
+    // raw.
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try expectBodyContainsInOrder(&gateway, 1, &.{ "compacted_conversation", "STEER_BEFORE_REFOLD" });
+    try expectBodyNotContains(&gateway, 1, "\"role\":\"assistant\"");
+    try std.testing.expectEqualStrings("STEERED_DONE", hooks.finish_assistant_text.?);
+}
+
 /// Six finished GPT-6 turns that started the session at high, so a
 /// compaction has older turns to cut. The second asked for xhigh and saved
 /// its update, so the compacted part holds one update message.
@@ -5553,6 +5603,68 @@ test "steering at a step's start drops the resend that a resumed turn planned" {
     try expectBodyNotContains(&gateway, 0, "\"toolChoice\":{\"type\":\"none\"}");
     try expectBodyNotContains(&gateway, 0, "Reconcile the available tool evidence above");
     try std.testing.expectEqualStrings("STEERED_DONE", hooks.finish_assistant_text.?);
+}
+
+/// Runs a resumed turn whose earlier run left `checkpoint`, cancelled as
+/// its first step starts, by steering when `steered`.
+fn runStepStartCancel(hooks: *FakeAgentRuntimeDeps, gateway: *FakeGateway, fixture: *PromptFixture, checkpoint: session_codec.RecoveryCheckpoint, steered: bool) !void {
+    const steering = [_][]const u8{"STEER_AT_STEP_START"};
+    if (steered) {
+        hooks.immediate_steering_messages = &steering;
+        hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+    }
+    var at_first_step: CancelAtFirstStep = .{ .cancel = &fixture.cancel_flag };
+    var observer: runtime_observation.Observer = .{ .sink = .{ .context = &at_first_step, .emit_fn = CancelAtFirstStep.emit } };
+    hooks.observer = &observer;
+    defer hooks.observer = null;
+    var job = fixture.job();
+    job.recovery_checkpoint = checkpoint;
+    try runFakePrompt(gateway, hooks, fixture.config(), job);
+    try std.testing.expect(at_first_step.fired);
+}
+
+test "a cancel as a resumed turn's first step starts keeps the text its earlier run wrote" {
+    const alloc = std.testing.allocator;
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var gateway = FakeGateway.init(alloc, &.{});
+    defer gateway.deinit();
+
+    try runStepStartCancel(&hooks, &gateway, &fixture, resumedCheckpoint(fixture.job(), "RESUMED_PARTIAL", .none), false);
+
+    try std.testing.expectEqual(@as(usize, 0), gateway.request_bodies.items.len);
+    const cancelled = hooks.history_turns.items[hooks.history_turns.items.len - 1];
+    try std.testing.expect(cancelled == .interrupted);
+    try std.testing.expectEqualStrings("RESUMED_PARTIAL", cancelled.interrupted.assistant orelse "");
+    try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
+}
+
+test "steering as a resumed turn's first step starts follows the text its earlier run wrote, even a reply saved to deliver" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{steered_reply};
+    for ([_]types.ModelRecoveryAction{ .retrying_request, .delivering_response }) |action| {
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var checkpoint = resumedCheckpoint(fixture.job(), "EARLIER_RUN_TEXT", .none);
+        checkpoint.action = action;
+
+        try runStepStartCancel(&hooks, &gateway, &fixture, checkpoint, true);
+
+        // The steering is the person's new request after that text, so the
+        // saved reply is not delivered in its place, and nothing restarts.
+        try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+        try expectBodyContainsInOrder(&gateway, 0, &.{ "EARLIER_RUN_TEXT", "STEER_AT_STEP_START" });
+        try std.testing.expect(!test_support.textContains(&hooks, "Restarted the answer"));
+        // This host did not show that text yet, so it shows it before the
+        // newline that ends it.
+        try std.testing.expect(test_support.textContains(&hooks, "EARLIER_RUN_TEXT"));
+        try expectNewlineBeforeText(&hooks, "STEERED_DONE");
+        try std.testing.expectEqualStrings("STEERED_DONE", hooks.finish_assistant_text.?);
+    }
 }
 
 test "retained context automatic compaction archives oversized parallel results intact" {
@@ -10238,6 +10350,57 @@ test "processQueuedPrompt resumed reply retries a size rejection with fewer imag
     try expectBodyNotContains(&second_gateway, 1, "\"type\":\"file\"");
     try expectBodyContains(&second_gateway, 1, "not sent to keep the request under");
     try std.testing.expectEqualStrings("finished without the image", second_hooks.history_assistant_text.?);
+}
+
+test "a cancel while a resumed reply's resend is rebuilt without its image keeps the text its earlier run wrote" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const image_path = try writeTestImagePath(alloc, &tmp);
+    defer alloc.free(image_path);
+    const image = try testCapturedImage(alloc, &tmp, image_path, 1);
+    defer types.freeImageAttachment(alloc, image);
+    var images = [_]types.ImageAttachment{image};
+    const steering = [_][]const u8{"STEER_AFTER_IMAGE"};
+    // The resumed request is refused for its size, and the person, or
+    // steering, cancels while its resend is rebuilt without the image.
+    const completions = [_]FakeCompletion{
+        .{ .status = .payload_too_large, .err_body = "request entity too large" },
+        .{ .content = "STEERED_DONE" },
+    };
+    for ([_]bool{ false, true }) |steered| {
+        var gateway = FakeGateway.init(alloc, if (steered) &completions else completions[0..1]);
+        defer gateway.deinit();
+        gateway.cancel_at_build_with = "not sent to keep the request under";
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.default_model_capabilities = .{ .image_input_support = .native, .context_window = 1_000_000 };
+        var fixture = PromptFixture{};
+        if (steered) {
+            hooks.immediate_steering_messages = &steering;
+            hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+        }
+        var job = fixture.job();
+        job.prompt = @constCast("Describe the attached image.");
+        job.images = &images;
+        job.authorized_image_catalog = &images;
+        job.recovery_checkpoint = resumedCheckpoint(job, "RESUMED_PARTIAL", .none);
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+        try std.testing.expect(gateway.cancel_at_build_with == null);
+        if (steered) {
+            try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+            try expectBodyContainsInOrder(&gateway, 1, &.{ "RESUMED_PARTIAL", "STEER_AFTER_IMAGE" });
+            try std.testing.expectEqualStrings("STEERED_DONE", hooks.finish_assistant_text.?);
+        } else {
+            try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+            const cancelled = hooks.history_turns.items[hooks.history_turns.items.len - 1];
+            try std.testing.expect(cancelled == .interrupted);
+            try std.testing.expectEqualStrings("RESUMED_PARTIAL", cancelled.interrupted.assistant orelse "");
+            try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
+        }
+    }
 }
 
 test "processQueuedPrompt sends nothing when durable reservation fails" {
