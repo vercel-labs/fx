@@ -3088,6 +3088,7 @@ describe("effect-aware command permissions", () => {
       expect(turnCalls).toHaveLength(1);
       expect(turnCalls[0]).toMatchObject({
         kind: "gateway",
+        provider: "gateway",
         model: MODEL,
         generation_id: GENERATION_ID,
         served_by: "bedrock",

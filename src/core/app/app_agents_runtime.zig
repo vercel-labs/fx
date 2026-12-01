@@ -1103,6 +1103,39 @@ pub fn questionNoteReason(source: worker_runtime.QuestionPromptSource, sign_in: 
     };
 }
 
+const WorkerEventKind = std.meta.Tag(worker_runtime.WorkerEvent);
+
+/// Room for the kinds a trace line of dropped worker events names.
+const max_dropped_kinds_bytes = 256;
+
+/// The names of `kinds` in declaration order, joined by commas, in `buf`.
+/// A name that does not fit is left out, with every name after it.
+fn joinEventKinds(buf: []u8, kinds: std.EnumSet(WorkerEventKind)) []const u8 {
+    var len: usize = 0;
+    var it = kinds.iterator();
+    while (it.next()) |kind| {
+        const name = @tagName(kind);
+        const sep: []const u8 = if (len == 0) "" else ",";
+        if (len + sep.len + name.len > buf.len) break;
+        @memcpy(buf[len..][0..sep.len], sep);
+        len += sep.len;
+        @memcpy(buf[len..][0..name.len], name);
+        len += name.len;
+    }
+    return buf[0..len];
+}
+
+test "the dropped event kinds join in declaration order and leave out a name that does not fit" {
+    var kinds: std.EnumSet(WorkerEventKind) = .empty;
+    kinds.insert(.restore_failed_prompt);
+    kinds.insert(.append_agent_message);
+    var buf: [max_dropped_kinds_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("append_agent_message,restore_failed_prompt", joinEventKinds(&buf, kinds));
+    var small: ["append_agent_message,".len + 4]u8 = undefined;
+    try std.testing.expectEqualStrings("append_agent_message", joinEventKinds(&small, kinds));
+    try std.testing.expectEqualStrings("", joinEventKinds(&buf, .empty));
+}
+
 pub fn Runtime(comptime App: type) type {
     return struct {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
@@ -1188,7 +1221,9 @@ pub fn Runtime(comptime App: type) type {
         /// on screen. The agent on screen is handled in the loop's own context.
         /// While a scrollback handoff is pending, the hidden agents' work
         /// waits for a later pass: visiting swaps an agent's transcript onto
-        /// the screen, which the handoff's rows still own.
+        /// the screen, which the handoff's rows still own. A closed first
+        /// instance is never visited; the cues left in its queue are handed
+        /// on (`handOnClosedFirstCues`).
         pub fn tickChildren(
             app: *App,
             context: anytype,
@@ -1196,7 +1231,9 @@ pub fn Runtime(comptime App: type) type {
         ) !void {
             const handoff_pending = app.shell.sessionScrollbackHandoffPending();
             var deferred: usize = 0;
-            if (app.agent_on_screen != null and
+            if (!firstOpen(app)) {
+                handOnClosedFirstCues(app);
+            } else if (app.agent_on_screen != null and
                 (app.main_agent.worker.hasPendingEvents() or app.main_screen.pacer.hasPending() or
                     app.main_screen.pacer.hasTail() or approvalOutOfDate(&app.main_agent, false)))
             {
@@ -1212,6 +1249,41 @@ pub fn Runtime(comptime App: type) type {
                 try visit(app, child, context, body);
             }
             if (deferred > 0) debug_trace.eventf("host", "hidden_tick_deferred", .{}, "reason=scrollback_handoff_pending agents={d}", .{deferred});
+        }
+
+        /// The first instance's worker queue outlives it: every instance's
+        /// turn-end and attention cues go there
+        /// (`builtins/hooks/notifications.zig` `enqueue`). Once the first
+        /// instance has closed, this hands those cues to the notification
+        /// queue with the agent on screen in context, so a turn-end cue
+        /// waits for the reply on screen, as it does while the first
+        /// instance is open. Nothing else reaches a closed first instance's
+        /// queue; anything that does is dropped, and one trace line counts
+        /// the events and names their kinds.
+        fn handOnClosedFirstCues(app: *App) void {
+            if (!app.main_agent.worker.hasPendingEvents()) return;
+            // The queue's events are allocated as `enqueue` pushes them.
+            const alloc = std.heap.c_allocator;
+            var events = app.main_agent.worker.takeEvents();
+            defer events.deinit(alloc);
+            var dropped: usize = 0;
+            var dropped_kinds: std.EnumSet(WorkerEventKind) = .empty;
+            for (events.items) |event| {
+                switch (event) {
+                    .notification => |notification| if (comptime @hasDecl(App, "queueNotification")) app.queueNotification(notification),
+                    else => {
+                        dropped += 1;
+                        dropped_kinds.insert(std.meta.activeTag(event));
+                    },
+                }
+                worker_runtime.freeWorkerEvent(alloc, event);
+            }
+            if (dropped == 0) return;
+            var kinds_buf: [max_dropped_kinds_bytes]u8 = undefined;
+            debug_trace.eventf("host", "closed_first_event_dropped", .{}, "count={d} kinds={s} reason=first_instance_closed", .{
+                dropped,
+                joinEventKinds(&kinds_buf, dropped_kinds),
+            });
         }
 
         /// Rewrites every hidden agent's transcript and paced text from the
@@ -1236,7 +1308,8 @@ pub fn Runtime(comptime App: type) type {
                 }
             };
             const themes = Themes{ .from = from, .to = to };
-            if (app.agent_on_screen != null) {
+            // A closed first instance keeps its address and its slot, but its screen is never shown again.
+            if (app.agent_on_screen != null and firstOpen(app)) {
                 visitScreen(app, &app.main_agent, &app.main_screen, themes, Themes.retint) catch |err| {
                     debug_trace.logf("theme", "hidden_retint_failed agent=main err={s} kept=old_colors", .{@errorName(err)});
                 };
@@ -3356,13 +3429,14 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// The draft `agent` keeps while another agent is on screen, or null
-        /// for the agent on screen, whose draft is the live composer.
+        /// for the agent on screen, whose draft is the live composer, and
+        /// for a closed first instance, which keeps its address but no draft.
         pub fn hiddenDraftOf(app: *App, agent: *agents.Agent) ?*composer_stash.State {
             // `agent_on_screen`, not `screenAgentOf`: a visit puts a hidden
             // agent's transcript on the screen while it is handled.
             const on_screen: *agents.Agent = if (app.agent_on_screen) |child| &child.agent else &app.main_agent;
             if (agent == on_screen) return null;
-            if (agent == &app.main_agent) return &app.main_screen.draft;
+            if (agent == &app.main_agent) return if (firstOpen(app)) &app.main_screen.draft else null;
             for (app.child_agents.items) |child| {
                 if (&child.agent == agent) return &child.screen.draft;
             }

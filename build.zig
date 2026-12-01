@@ -257,6 +257,17 @@ pub fn build(b: *std.Build) void {
     );
     flight_recorder_lab_step.dependOn(&install_flight_recorder_lab.step);
 
+    const flight_recorder_lab_tests = b.addTest(.{
+        .root_module = flight_recorder_lab.root_module,
+    });
+    const run_flight_recorder_lab_tests = b.addRunArtifact(flight_recorder_lab_tests);
+    test_step.dependOn(&run_flight_recorder_lab_tests.step);
+    const test_flight_recorder_lab_step = b.step(
+        "test-flight-recorder-lab",
+        "Run the flight recorder lab tests",
+    );
+    test_flight_recorder_lab_step.dependOn(&run_flight_recorder_lab_tests.step);
+
     const run_bench = b.addRunArtifact(file_index_bench);
     run_bench.step.dependOn(&install_bench.step);
     run_bench.addPassthruArgs();
@@ -675,7 +686,7 @@ fn readGoogleOAuthClientSecret(b: *std.Build) []const u8 {
     const value = b.option(
         []const u8,
         "google-oauth-client-secret",
-        "fx's Google Desktop OAuth client secret, for Google AI Pro or Ultra plan sign-in",
+        "fx's Google Desktop OAuth client secret, for Google AI Ultra plan sign-in",
     ) orelse b.graph.environ_map.get("FX_GOOGLE_OAUTH_CLIENT_SECRET") orelse readGoogleOAuthClientSecretFile(b);
     return std.mem.trim(u8, value, " \t\r\n");
 }

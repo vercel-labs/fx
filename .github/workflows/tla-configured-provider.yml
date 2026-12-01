@@ -26,7 +26,8 @@ jobs:
     name: TLA+ custom model connections model
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (contains(github.event.pull_request.labels.*.name, 'ci:tla-configured-provider') &&
+      (github.event.pull_request.state == 'open' &&
+      contains(github.event.pull_request.labels.*.name, 'ci:tla-configured-provider') &&
       (github.event.action != 'labeled' || github.event.label.name == 'ci:tla-configured-provider'))
     runs-on: ubuntu-24.04
     timeout-minutes: 40

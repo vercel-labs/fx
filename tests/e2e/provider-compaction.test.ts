@@ -1448,6 +1448,79 @@ describe("provider compaction", () => {
     });
   }, 240_000);
 
+  for (const shape of ["after a covered tool step", "as its only step"] as const) {
+    test(`a session whose turn cut inside kept a signed reply without tool calls ${shape}, then was superseded and copied, writes a new summary first on resume, and Claude accepts the turn`, async () => {
+      // The same cut and copy as above, with the kept step a reply without
+      // tool calls, as steering or a Stop hook's continuation saves one.
+      // After a covered tool step, the copy holds only the reply; as the
+      // turn's only step before the cut, the cut covers nothing.
+      const sonnet = "anthropic/claude-sonnet-4.5", boundSonnet = "anthropic/claude-sonnet-4.6";
+      const models = [sonnet, boundSonnet].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
+      const steps = shape === "after a covered tool step" ? 2 : 1;
+      let secondTurnRequests = 0;
+      let checking = false;
+      const cutStep = (request: { body: Body }) => {
+        const turn = Number(lastUserText(request.body).match(/TURN (\d+)/)?.[1] ?? 0);
+        if (turn !== 2) return { kind: "final" as const, text: turn === 1 ? `Turn 1 done. ${OLDER_TEXT}` : `Turn ${turn} done.` };
+        secondTurnRequests += 1;
+        if (secondTurnRequests <= steps) return { kind: "tool" as const, text: `Step ${secondTurnRequests}.` };
+        if (secondTurnRequests === steps + 1) return { kind: "overflow" as const };
+        return { kind: "final" as const, text: "Turn 2 done." };
+      };
+      await withEmptySession(sonnet, { models, step: cutStep, checksSignatures: () => checking }, async (session, gateway) => {
+        const { root, home, cwd, env } = session;
+        const first = await ask(env, cwd, root, "t1", [], "TURN 1 Start the work.");
+        expect(first.code).toBe(0);
+        const sessionId: string = first.json.session_id;
+        expect((await ask(env, cwd, root, "t2", ["--resume", sessionId], "TURN 2 Work in steps.")).code).toBe(0);
+        const original = logLines(home, sessionId) as any[];
+        const compacted = original.find((line) => line.kind === "compacted");
+        const later = (line: any, turn: number) => {
+          const { crc: _crc, ...rest } = line;
+          return { ...rest, turn, ts: compacted.ts };
+        };
+        const rename = (line: any) => JSON.parse(renameReplies(JSON.stringify(line), sonnet, boundSonnet));
+        const before = original.filter((line) => line.turn === 2 && line.seq < compacted.seq && line.kind === "item");
+        const replies = before.filter((line) => line.type === "assistant");
+        expect(replies.length).toBe(steps);
+        // The last step before the cut loses its tool call and becomes the kept reply.
+        const { crc: _crc, ...keptReply } = replies[steps - 1];
+        const replay = keptReply.data.provider_replay;
+        const parts = JSON.parse(replay.parts_json).filter((part: { type: string }) => part.type !== "tool-call");
+        const standalone = { ...keptReply, data: { ...keptReply.data, provider_replay: { ...replay, parts_json: JSON.stringify(parts) }, standalone_response: true } };
+        const dropped = new Set(before.filter((line) => (line.type === "tool_call" || line.type === "tool_result") && line.seq > keptReply.seq).map((line) => line.seq));
+        const started = original.find((line) => line.turn === 2 && line.kind === "turn_started");
+        const user = original.find((line) => line.turn === 2 && line.type === "user");
+        const end = original.find((line) => line.turn === 2 && line.type === "turn_end");
+        const committed = original.find((line) => line.turn === 2 && line.kind === "turn_committed");
+        rebuildLog(home, sessionId, (line) => {
+          if (line.seq === keptReply.seq) return rename(standalone);
+          if (dropped.has(line.seq)) return null;
+          if (line.kind === "compacted") {
+            const data = { ...line.data, keep_from_turn: 2, keep_tool_steps: steps - 1 };
+            return [
+              rename({ ...line, data }),
+              { v: line.v, seq: 0, ts: line.ts, kind: "item", turn: 2, type: "superseded", data: {} },
+              { ...later(committed, 2), kind: "turn_interrupted", reason: "failed" },
+              later(started, 3),
+              rename(later(user, 3)),
+              rename(later(standalone, 3)),
+              rename(later(end, 3)),
+              later(committed, 3),
+            ];
+          }
+          return line.turn === 2 && line.seq > compacted.seq ? null : rename(line);
+        });
+        const rebuilt = logLinesWithCopies(home, sessionId) as any[];
+        expect(rebuilt.filter((line) => line.type === "superseded").length).toBe(1);
+        expect(rebuilt.filter((line) => line.turn === 3 && (line.type === "tool_call" || line.type === "tool_result")).length).toBe(0);
+        expect(rebuilt.some((line) => line.turn === 3 && line.seq !== keptReply.seq && JSON.stringify(line.data) === JSON.stringify(rename(standalone).data))).toBe(true);
+        checking = true;
+        await expectRefoldedResume(session, gateway, sessionId, boundSonnet, 4, true);
+      });
+    }, 240_000);
+  }
+
   test("a session whose turn yielded before the compaction and was continued in the copy format writes a new summary first on resume, and Claude accepts the turn", async () => {
     // The same yield as above; rebuilt as an older fx continued it after
     // the compaction: turn 3 opens with the `{}` marker and holds turn 2's

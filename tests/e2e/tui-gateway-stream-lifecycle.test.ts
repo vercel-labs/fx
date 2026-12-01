@@ -54,7 +54,7 @@ import {
   tmuxAvailable,
   turnSettled,
 } from "./tmux-helpers";
-import { childLines, childWork, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
+import { childLines, childWork, parseCompleteJsonlLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
 import { expectPermissionModeContext } from "./permission-mode-context";
 import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
 
@@ -85,6 +85,13 @@ for (const variant of ["joined", "stopped", "late"] as const) test.skipIf(!tmuxA
   };
   const receipts: Record<string, any> = {};
   let childCalls = 0, applied = false, followupDone = false, lateDone = false;
+  // The child's command must run until the test writes `release`. A child
+  // request that comes back from it before then means it yielded to the
+  // steering message.
+  let childYieldedEarly = false;
+  const noEarlyYield = () => {
+    if (childYieldedEarly) throw new Error("the child's command yielded before its release");
+  };
   const routeErrors: string[] = [];
   // The tool result the request ends with, when it ends with one.
   const currentResult = (request: any) => {
@@ -118,6 +125,7 @@ for (const variant of ["joined", "stopped", "late"] as const) test.skipIf(!tmuxA
           { type: "tool-call", toolCallId: "child-steering-shell", toolName: "shell", input: { request: { action: "run", command: "sh hold.sh", yield_time_ms: 30_000 } } },
           { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, usage: { inputTokens: { total: 12_000 }, outputTokens: { total: 10 } } },
         ]);
+        if (!existsSync(release)) childYieldedEarly = true;
         expect(raw).toContain("ORIGINAL_TOOL_DONE");
         if (variant === "joined") {
           // The joined message reaches the turn's next step as the parent's.
@@ -157,7 +165,8 @@ for (const variant of ["joined", "stopped", "late"] as const) test.skipIf(!tmuxA
     env: { HOME: home, AI_GATEWAY_API_KEY: "fake-child-steering", FX_DISABLE_KEYCHAIN: "1",
       FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_MODEL: MODEL, FX_PERMISSION_MODE: "full-access",
       FX_GATEWAY_BASE_URL: host.baseUrl, FX_GATEWAY_CHAT_URL: host.chatUrl, FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
-      FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "agent,worker,tool,subagent,permission,session,input,interrupt,mailbox" } };
+      FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "agent,worker,tool,subagent,permission,session,input,interrupt,mailbox",
+      FX_TEST_STEER_YIELD_GRACE_MS: STEER_HOLD_GRACE_MS } };
   session = await TmuxSession.create(options);
   let parentId = "";
   // The parent's newest record of its child's work; `outcome` stays null
@@ -185,6 +194,7 @@ for (const variant of ["joined", "stopped", "late"] as const) test.skipIf(!tmuxA
     await session.waitForStableComposer(TIMEOUT);
     await session.sendText("Send the child useful review feedback.");
     await session.waitForText("CHILD_FEEDBACK_ACKNOWLEDGED", TIMEOUT);
+    noEarlyYield();
     if (variant === "late") {
       expect(receipts["child-steering-feedback"]).toMatchObject({ ok: true });
       expect(receipts["child-steering-feedback"].result).toContain("Sent to reviewer");
@@ -196,6 +206,7 @@ for (const variant of ["joined", "stopped", "late"] as const) test.skipIf(!tmuxA
       expect(childCalls).toBe(1);
     }
     expect(childState().child).toBe(original.child);
+    noEarlyYield();
     if (variant === "stopped") {
       await session.waitForStableComposer(TIMEOUT);
       await session.sendText("Stop the child.");
@@ -204,8 +215,12 @@ for (const variant of ["joined", "stopped", "late"] as const) test.skipIf(!tmuxA
       expect(receipts["child-steering-stop"].result).toContain("Stopped reviewer");
       await session.waitForStableComposer(TIMEOUT);
       await session.sendText("FOLLOWUP_AFTER_STOP: continue the same child.");
-    } else if (variant === "joined") writeFileSync(release, "go");
+    } else if (variant === "joined") {
+      noEarlyYield();
+      writeFileSync(release, "go");
+    }
     await session.waitForReplyAndTurnEnd("CHILD_STEERING_ALL_DONE", TIMEOUT);
+    noEarlyYield();
     expect(applied).toBe(variant === "joined");
     expect(followupDone).toBe(variant !== "late");
     expect(lateDone).toBe(variant === "late");
@@ -10437,7 +10452,8 @@ async function startWarmingSession(
 const isPing = (request: WarmRequest) => JSON.parse(request.body).maxOutputTokens === 1;
 
 // The saved session's cache-read total: the largest `set usage` value in
-// its log, since each one holds the running totals.
+// its log, since each one holds the running totals. A line fx is still
+// appending is left out, so the total may be polled while fx runs.
 function savedCacheReadTotal(home: string): number {
   let total = 0;
   const visit = (dir: string) => {
@@ -10445,9 +10461,9 @@ function savedCacheReadTotal(home: string): number {
       const path = join(dir, entry.name);
       if (entry.isDirectory()) visit(path);
       else if (entry.name === "log.jsonl") {
-        for (const line of readFileSync(path, "utf8").split("\n")) {
-          if (!line.includes('"key":"usage"')) continue;
-          total = Math.max(total, JSON.parse(line).value?.cache_read_tokens ?? 0);
+        for (const line of parseCompleteJsonlLines<{ key?: string; value?: { cache_read_tokens?: number } }>(readFileSync(path, "utf8"))) {
+          if (line.key !== "usage") continue;
+          total = Math.max(total, line.value?.cache_read_tokens ?? 0);
         }
       }
     }
@@ -10455,6 +10471,27 @@ function savedCacheReadTotal(home: string): number {
   visit(join(home, ".fx", "sessions"));
   return total;
 }
+
+test("the saved cache-read total leaves out a line fx is still appending", () => {
+  const home = mkdtempSync(join(tmpdir(), "fx-cache-total-log-"));
+  try {
+    const folder = join(home, ".fx", "sessions", "v2", "ABCDEFGHIJKL");
+    mkdirSync(folder, { recursive: true });
+    const other = '{"v":1,"seq":1,"kind":"item","type":"user"}\n';
+    const usage = (cacheRead: number) => `{"v":1,"seq":2,"kind":"set","key":"usage","value":{"cache_read_tokens":${cacheRead}}}\n`;
+    // A whole log, as before.
+    writeFileSync(join(folder, "log.jsonl"), other + usage(1_000));
+    expect(savedCacheReadTotal(home)).toBe(1_000);
+    // The same log with the next line half written.
+    writeFileSync(join(folder, "log.jsonl"), other + usage(1_000) + '{"v":1,"seq":3,"kind":"set","key":"usage","val');
+    expect(savedCacheReadTotal(home)).toBe(1_000);
+    // A whole line with no newline yet is still being appended, so it is left out too.
+    writeFileSync(join(folder, "log.jsonl"), other + usage(1_000) + usage(2_000).trimEnd());
+    expect(savedCacheReadTotal(home)).toBe(1_000);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
 
 test.skipIf(!tmuxAvailable())("an idle Claude session pings its exact last request until the cap, and the next prompt saves their usage", async () => {
   const { home, trace, stderr, requests } = await startWarmingSession("idle");
@@ -10839,8 +10876,9 @@ function steeringGridProblem(grid: string[], needles: string[]): string | null {
   return null;
 }
 
+// The number of whole lines in the trace, which is the index of the next one.
 function traceLineCount(trace: string): number {
-  return existsSync(trace) ? readFileSync(trace, "utf8").split("\n").length : 0;
+  return existsSync(trace) ? readFileSync(trace, "utf8").split("\n").length - 1 : 0;
 }
 
 // Waits for the first trace line after line `after` that contains `needle`,
@@ -10904,9 +10942,11 @@ test.skipIf(!tmuxAvailable())("queued steering keeps every row above the thinkin
 
     // The first request runs a command that waits for the gate. The second,
     // which takes the first message, holds its reply while the queued cards
-    // wait above the thinking row.
+    // wait above the thinking row. It must not start before the gate: then
+    // the command yielded to steering while cards were still being queued.
     const held = heldFakeGatewayFinalText();
     let thinkingRequest = false;
+    let thinkingBeforeGate = false;
     let requests = 0;
     const host = startDynamicFakeGateway(async (raw) => {
       if (raw.includes("Generate a short title")) return fakeGatewayFinalText("title");
@@ -10917,6 +10957,7 @@ test.skipIf(!tmuxAvailable())("queued steering keeps every row above the thinkin
       }
       if (requests === 2) {
         thinkingRequest = true;
+        thinkingBeforeGate = !existsSync(gate);
         return held.response;
       }
       return fakeGatewayFinalText(`TURN_DONE_${requests}`);
@@ -10942,6 +10983,7 @@ test.skipIf(!tmuxAvailable())("queued steering keeps every row above the thinkin
         FX_DEBUG_RECORD_SILENT_BANNER: "1",
         FX_TRACE_LOG: trace,
         FX_TRACE_SCOPES: "frame_schedule,render",
+        FX_TEST_STEER_YIELD_GRACE_MS: STEER_HOLD_GRACE_MS,
       },
     });
     const sendSkillPrompt = async (label: string) => {
@@ -10960,13 +11002,19 @@ test.skipIf(!tmuxAvailable())("queued steering keeps every row above the thinkin
     const first = steer.firstSkill ? "SKILL_2" : "PLAIN_2";
     if (steer.firstSkill) await sendSkillPrompt(first);
     else await session.sendText(first);
-    await session.waitForPane((pane) => pane.includes(first) && hasEmptyComposer(pane), 10_000);
+    const turnWentOn = () => {
+      if (thinkingBeforeGate) throw new Error(`${steer.name}: the held request started before every card was queued`);
+    };
+    await session.waitForPane((pane) => thinkingBeforeGate || (pane.includes(first) && hasEmptyComposer(pane)), 10_000);
+    turnWentOn();
     for (const label of steer.queued) {
       await sendSkillPrompt(label);
-      await session.waitForPane((pane) => pane.includes(label.slice(0, 20)) && hasEmptyComposer(pane), 10_000);
+      await session.waitForPane((pane) => thinkingBeforeGate || (pane.includes(label.slice(0, 20)) && hasEmptyComposer(pane)), 10_000);
+      turnWentOn();
     }
     writeFileSync(gate, "");
     await waitForCondition(() => thinkingRequest, "the second request");
+    turnWentOn();
 
     // Each step waits until fx has drawn the frame for its action, then for
     // the rows to hold; a clipped card never does.
@@ -11013,10 +11061,11 @@ test.skipIf(!tmuxAvailable())("queued steering keeps every row above the thinkin
     const frames = replayTape(tape, ["--frames"])
       .split(/^--- frame \d+ .*$/m)
       .map((frame) => frame.split("\n").filter((line) => line.startsWith("|") && line.endsWith("|")).map((line) => line.slice(1, -1)));
-    const allShown = frames.findIndex((rows) => steeringGridProblem(rows, steer.needles) === null);
     const replied = frames.findIndex((rows) => rows.some((row) => row.includes("TURN_2_DONE")));
-    if (allShown < 0) problems.push(`${steer.name}: no recorded frame shows the queued cards`);
-    const heldFrames = allShown < 0 ? [] : frames.slice(allShown, replied < 0 ? frames.length : replied);
+    const beforeReply = replied < 0 ? frames : frames.slice(0, replied);
+    const allShown = beforeReply.findIndex((rows) => steeringGridProblem(rows, steer.needles) === null);
+    if (allShown < 0) problems.push(`${steer.name}: no recorded frame before the reply shows the queued cards`);
+    const heldFrames = allShown < 0 ? [] : beforeReply.slice(allShown);
     const bad = heldFrames.find((rows) => rows.some((row) => row.includes("Thinking")) && steeringGridProblem(rows, steer.needles) !== null);
     if (bad) problems.push(`${steer.name}: a recorded frame has ${steeringGridProblem(bad, steer.needles)}\n${bad.join("\n")}`);
     rmSync(root, { recursive: true, force: true });
@@ -11045,10 +11094,19 @@ test.skipIf(!tmuxAvailable())("a message submitted while a turn runs stays visib
     "---\nname: my-skill\ndescription: Skill fixture for visibility test.\n---\nSkill body.\n",
   );
 
+  // Each command must run until its gate opens. A request that comes before
+  // the gate means the command yielded to steering while prompts were still
+  // being queued.
+  let yieldedEarly: string | null = null;
+  const noEarlyYield = () => {
+    if (yieldedEarly) throw new Error(`${yieldedEarly} yielded before its gate opened`);
+  };
   let reqCount = 0;
   const host = startDynamicFakeGateway(async (raw) => {
     if (raw.includes("Generate a short title")) return fakeGatewayFinalText("title");
     reqCount += 1;
+    if (reqCount === 2 && !existsSync(gate1)) yieldedEarly ??= "shell_1";
+    if (reqCount === 3 && !existsSync(gate2)) yieldedEarly ??= "shell_2";
     if (reqCount === 1) {
       const cmd = `touch ${started1}; i=0; while [ ! -f ${gate1} ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; echo SHELL_1_DONE`;
       return fakeGatewayToolCall("shell_1", "shell", { action: "run", command: cmd });
@@ -11088,6 +11146,7 @@ test.skipIf(!tmuxAvailable())("a message submitted while a turn runs stays visib
       FX_RECORD: tape,
       FX_TRACE_LOG: trace,
       FX_TRACE_SCOPES: "worker,frame_schedule,input",
+      FX_TEST_STEER_YIELD_GRACE_MS: STEER_HOLD_GRACE_MS,
     },
   });
 
@@ -11097,7 +11156,9 @@ test.skipIf(!tmuxAvailable())("a message submitted while a turn runs stays visib
 
   const sendSkillPrompt = async (label: string) => {
     await session!.sendLiteralText("$my-skill");
-    await session!.waitForPane((pane) => pane.includes("my-skill"), 5_000);
+    // The skill's picker row shows only when the picker is open, so Enter
+    // takes the skill instead of submitting the bare `$my-skill` text.
+    await session!.waitForPane((pane) => /my-skill +fx · Global/.test(pane) && pane.includes("enter use"), 5_000);
     await session!.sendKeys("Enter");
     await session!.sendLiteralText(` ${label}`);
     await session!.sendKeys("Enter");
@@ -11106,28 +11167,34 @@ test.skipIf(!tmuxAvailable())("a message submitted while a turn runs stays visib
   // Queue two $my-skill prompts while shell_1 is running; once gate1 releases,
   // Turn 1 hands off to SKILL_2 while SKILL_3 remains .continuation behind it.
   await sendSkillPrompt("SKILL_2");
-  await session.waitForPane((pane) => pane.includes("SKILL_2") && hasEmptyComposer(pane), 10_000);
+  await session.waitForPane((pane) => yieldedEarly !== null || (pane.includes("SKILL_2") && hasEmptyComposer(pane)), 10_000);
+  noEarlyYield();
   await sendSkillPrompt("SKILL_3");
-  await session.waitForPane((pane) => pane.includes("SKILL_3") && hasEmptyComposer(pane), 10_000);
+  await session.waitForPane((pane) => yieldedEarly !== null || (pane.includes("SKILL_3") && hasEmptyComposer(pane)), 10_000);
+  noEarlyYield();
   writeFileSync(gate1, "");
 
   await waitForCondition(() => existsSync(started2), "shell_2 started");
+  noEarlyYield();
 
   // While shell_2 runs with SKILL_3 still waiting (.continuation -> older_waits),
   // submit another $my-skill prompt (admitted as .ordinary). It must be visible
   // immediately while shell_2 is still blocked on gate2, and stay visible on
   // every capture and every frame through TURN_4_VISIBLE_DONE.
   await sendSkillPrompt("FOURTH_ORDINARY");
-  await session.waitForPane((pane) => hasEmptyComposer(pane), 5_000);
+  await session.waitForPane((pane) => yieldedEarly !== null || hasEmptyComposer(pane), 5_000);
+  noEarlyYield();
 
   const visibleWhileBlocked = await session.capturePane();
   const seenBeforeGate2 = visibleWhileBlocked.includes("FOURTH_ORDINARY");
   writeFileSync(gate2, "");
 
+  // A request that came before gate2 opened was flagged when it arrived.
   await session.waitForPane(
-    (pane) => pane.includes("TURN_4_VISIBLE_DONE") && hasEmptyComposer(pane) && turnSettled(pane),
+    (pane) => yieldedEarly !== null || (pane.includes("TURN_4_VISIBLE_DONE") && hasEmptyComposer(pane) && turnSettled(pane)),
     TIMEOUT,
   );
+  noEarlyYield();
   expect(seenBeforeGate2).toBe(true);
 
   const fullScrollback = await session.captureFullScrollback();

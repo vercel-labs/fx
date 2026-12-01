@@ -8,6 +8,8 @@ import sys
 import tempfile
 import unittest
 
+from scripts.tests.workflow_text import comment_out, has_line, workflow_step
+
 from scripts.binary_size import (
     BinarySizeError,
     append_delta_table,
@@ -345,17 +347,13 @@ def checkout_fetches_full_history(workflow: str) -> bool:
 
 # The step gates the workflow tests check: the cache save on a push, the
 # base measurement, and the comparison.
+# The cache save step; its push gate keeps pull requests from saving.
+SAVE_STEP = "      - name: Save head binary\n"
 GATE_LINES = (
     "if: github.event_name == 'push'",
     "if: steps.base-cache.outputs.cache-hit == 'true' || steps.base-build.outputs.built == 'true'",
     "if: steps.base.outcome == 'success'",
 )
-
-
-def has_line(text: str, line: str) -> bool:
-    """Whether `line` is a whole YAML line of `text`, maybe with a comment
-    after it; a commented-out line does not count."""
-    return re.search(rf"(?m)^[ \t]*{re.escape(line)}(?:[ \t]+(?:#.*)?)?$", text) is not None
 
 
 def reads_contents(workflow: str) -> bool:
@@ -402,8 +400,7 @@ class BinarySizeWorkflowTests(unittest.TestCase):
             ],
             keys,
         )
-        save = self.workflow.index("uses: actions/cache/save@v4")
-        self.assertTrue(has_line(self.workflow[save - 200 : save], "if: github.event_name == 'push'"))
+        self.assertTrue(has_line(workflow_step(self.workflow, SAVE_STEP), GATE_LINES[0]))
 
     def test_main_saves_from_the_path_pull_requests_restore(self) -> None:
         # actions/cache folds the path list into the cache version, so a save
@@ -430,15 +427,12 @@ class BinarySizeWorkflowTests(unittest.TestCase):
             self.assertTrue(has_line(self.workflow, gate), gate)
 
     def test_a_commented_out_step_gate_is_not_a_gate(self) -> None:
-        save = self.workflow.index("uses: actions/cache/save@v4")
-        push_gate = self.workflow.rindex(GATE_LINES[0], 0, save)
-        broken = self.workflow[:push_gate] + "# " + self.workflow[push_gate:]
-        self.assertFalse(has_line(broken[save - 200 : save + 2], GATE_LINES[0]))
+        save_step = workflow_step(self.workflow, SAVE_STEP)
+        broken = self.workflow.replace(save_step, comment_out(save_step, GATE_LINES[0]), 1)
+        self.assertFalse(has_line(workflow_step(broken, SAVE_STEP), GATE_LINES[0]))
         for gate in GATE_LINES[1:]:
             with self.subTest(gate):
-                broken = re.sub(rf"(?m)^([ \t]+){re.escape(gate)}$", lambda m: f"{m.group(1)}# {gate}", self.workflow, count=1)
-                self.assertNotEqual(self.workflow, broken)
-                self.assertFalse(has_line(broken, gate))
+                self.assertFalse(has_line(comment_out(self.workflow, gate), gate))
 
     def test_the_full_history_check_sees_a_commented_out_depth(self) -> None:
         self.assertFalse(checkout_fetches_full_history(self.workflow.replace("fetch-depth: 0", "# fetch-depth: 0")))

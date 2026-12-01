@@ -5,11 +5,12 @@ import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, runFx } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx } from "../evals/eval-helpers";
 import { processAlive, processGroupAlive } from "./process-alive";
 import {
   type FakeGatewayResponse,
   fakeGatewayFinalText,
+  fakeGatewaySse,
   fakeGatewayToolCall,
   fakeShellRun,
   startDynamicFakeGateway,
@@ -117,13 +118,16 @@ async function launch(fixture: Fixture, responses: FakeGatewayResponse[]): Promi
 }
 
 // Starts fx on the screen against a gateway the test built, so a test can answer by request body. `extraEnv` adds
-// variables for one test, such as FX_TRACE_LOG, so the test can wait on a line fx writes.
+// variables for one test, such as FX_TRACE_LOG, so the test can wait on a line fx writes. `resume` starts fx on that
+// saved session, as `--resume` does.
 async function launchGateway(
   fixture: Fixture,
   gateway: ReturnType<typeof startFakeGateway>,
   extraEnv: Record<string, string> = {},
+  resume?: string,
 ): Promise<Shell> {
   const session = await TmuxSession.create({
+    cmd: resume ? `${FX_BIN} --resume ${resume}` : undefined,
     cwd: fixture.workspace,
     stderrPath: join(fixture.root, "stderr.log"),
     isolated: true,
@@ -994,6 +998,51 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
+// How long fx may take to end the processes of a SessionEnd hook that was still running when fx quit.
+const SESSION_END_GONE_MS = 10_000;
+
+test.skipIf(!tmuxAvailable())(
+  "/quit ends a SessionEnd hook that is still running in the background: its processes are gone when fx exits",
+  async () => {
+    const fixture = makeFixture();
+    const pidFile = join(fixture.workspace, "session-end-exit.pid");
+    const fifo = join(fixture.workspace, "session-end-exit.fifo");
+    makeFifo(fifo);
+    writeProjectHooks(
+      fixture,
+      eventHooks("SessionEnd", "end-sleepy", `exec 3> '${fifo}'; echo $$ > '${pidFile}'; exec sleep 30`),
+    );
+    await trust(fixture, "end-sleepy");
+    const { session } = await launch(fixture, [fakeGatewayFinalText("first answer")]);
+    await session.waitForText("full access ·", TIMEOUT);
+    // SessionEnd covers a session that had a turn in this process, so the test sends one first.
+    await session.sendText("first turn");
+    await session.waitForText("first answer", TIMEOUT);
+
+    // The reader must be open before the hook opens the FIFO's write end.
+    const hookGone = untilWritersGone(fifo);
+    await session.sendText("/new");
+    await untilChange(fixture.workspace, () => pidWritten(pidFile));
+    const pid = Number(readFileSync(pidFile, "utf8").trim());
+    try {
+      expect(processGroupAlive(pid)).toBe(true);
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      // Each process the hook started holds the FIFO open, so end of file means all have exited.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const bounded = new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), SESSION_END_GONE_MS);
+      });
+      const gone = await Promise.race([hookGone, bounded]);
+      clearTimeout(timer);
+      expect(gone).toBe(true);
+    } finally {
+      if (processGroupAlive(pid)) process.kill(-pid, "SIGKILL");
+    }
+  },
+  TEST_TIMEOUT,
+);
+
 test.skipIf(!tmuxAvailable())(
   "/statusline waits for a ConfigChange hook: the working line shows, typing still works, and the item changes when the hook allows",
   async () => {
@@ -1079,4 +1128,159 @@ test.skipIf(!tmuxAvailable())(
     expect(second.gateway.requests.some((request) => request.body.includes("no shell in tui children"))).toBe(true);
   },
   TEST_TIMEOUT * 2,
+);
+
+// Three seed turns of about 17 KB each: the newest stays in the kept suffix, so the older ones are what /compact
+// summarizes. The compaction activity test's failure seed uses the same shape.
+const COMPACT_SEED_TURNS = 3;
+const COMPACT_SEED_LINES = 400;
+const compactSeedReply = (turn: number) => `COMPACT_SEED_${turn}\n${"history alpha beta gamma delta sample line\n".repeat(COMPACT_SEED_LINES)}SEED_DONE_${turn}`;
+const COMPACT_SUMMARY = "Facts:\nF1: COMPACT_HANDOFF_5a1f: preserve COMPACT_SEED_1 and SEED_DONE_3; follow the latest user request.";
+// How long fx may take to write the hook marks once /compact has finished. A missing mark fails here, not at the test timeout.
+const COMPACT_HOOK_MARKS_MS = 10_000;
+
+test.skipIf(!tmuxAvailable())(
+  "/compact right after a resume runs the PreCompact and PostCompact hooks before any prompt",
+  async () => {
+    const fixture = makeFixture();
+    const sessionId = await seedCompactSession(fixture);
+
+    // Both hooks are trusted and in place before fx starts, and no prompt is sent in the resumed process.
+    const marks = join(fixture.workspace, "compact-hook-marks.log");
+    writeProjectHooks(fixture, {
+      hooks: {
+        PreCompact: [{ hooks: [{ type: "command", id: "pre-mark", command: `echo pre >> '${marks}'` }] }],
+        PostCompact: [{ hooks: [{ type: "command", id: "post-mark", command: `echo post >> '${marks}'` }] }],
+      },
+    });
+    await trust(fixture, "pre-mark");
+    await trust(fixture, "post-mark");
+    const gateway = startDynamicFakeGateway((raw) => {
+      const request = JSON.parse(raw);
+      const summary = request.toolChoice?.type === "none" && request.tools?.length === 0;
+      return fakeGatewayFinalText(summary ? COMPACT_SUMMARY : "UNEXPECTED_TURN");
+    }, { models: () => catalog });
+    const { session } = await launchGateway(fixture, gateway, {}, sessionId);
+    await session.waitForStableComposer(20_000);
+    await session.sendText("/compact");
+    await session.waitForText(/Context compacted \(/, TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+
+    const markLines = () => (existsSync(marks) ? readFileSync(marks, "utf8").split("\n").filter(Boolean) : []);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(false), COMPACT_HOOK_MARKS_MS);
+    });
+    const marked = await Promise.race([
+      untilChange(fixture.workspace, () => markLines().length >= 2).then(() => true),
+      deadline,
+    ]);
+    clearTimeout(timer);
+    expect(marked).toBe(true);
+    expect(markLines()).toEqual(["pre", "post"]);
+  },
+  TEST_TIMEOUT,
+);
+
+// Seeds a saved session with COMPACT_SEED_TURNS older turns, written by separate fx runs. Each turn reads a file first,
+// as the compaction activity test's seed does, and has no usage: the resumed fx scales its size estimates by the last
+// usage the session saved, and a small usage would hide the seed's size from /compact.
+async function seedCompactSession(fixture: Fixture): Promise<string> {
+  writeFileSync(join(fixture.workspace, "seed-notes.txt"), "seed notes\n");
+  let seedTurn = 1;
+  const seedGateway = startDynamicFakeGateway((raw) => raw.includes(`"seed-read-${seedTurn}"`)
+    ? fakeGatewaySse([
+      { type: "text-delta", id: "answer_1", delta: compactSeedReply(seedTurn) },
+      { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+    ])
+    : fakeGatewayToolCall(`seed-read-${seedTurn}`, "read_file", { path: "seed-notes.txt" }), { models: () => catalog });
+  let sessionId = "";
+  try {
+    for (seedTurn = 1; seedTurn <= COMPACT_SEED_TURNS; seedTurn++) {
+      const seed = await runFx(["ask", "--json", "--auto", ...(sessionId ? ["--resume", sessionId] : []), `Seed turn ${seedTurn}.`], {
+        cwd: fixture.workspace,
+        env: {
+          HOME: fixture.home,
+          AI_GATEWAY_API_KEY: "tui-hooks-key",
+          FX_MODEL: MODEL,
+          FX_GATEWAY_BASE_URL: seedGateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: seedGateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: seedGateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${seedGateway.baseUrl}/coding-agent/v1/models`,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_AUTO_UPGRADE: "0",
+        },
+        timeoutMs: TIMEOUT,
+      });
+      expect(seed.code).toBe(0);
+      sessionId ||= JSON.parse(seed.stdout).session_id as string;
+    }
+  } finally {
+    seedGateway.stop();
+  }
+  expect(sessionId).toBeTruthy();
+  return sessionId;
+}
+
+// How long Escape may take to stop a PreCompact hook of a manual /compact. The hook sleeps 30 seconds, and its timeout is 60.
+const COMPACT_HOOK_STOP_MS = 10_000;
+const COMPACT_CANCELLED = "Compaction cancelled. Try /compact again when ready.";
+
+test.skipIf(!tmuxAvailable())(
+  "Escape stops a hanging PreCompact hook of /compact, and the compaction does not run",
+  async () => {
+    const fixture = makeFixture();
+    const sessionId = await seedCompactSession(fixture);
+    const pidFile = join(fixture.workspace, "compact-pre.pid");
+    const fifo = join(fixture.workspace, "compact-pre.fifo");
+    const postMarks = join(fixture.workspace, "compact-post-marks.log");
+    makeFifo(fifo);
+    // The hook writes its pid, then sleeps: only Escape ends it before the sleep does.
+    writeProjectHooks(fixture, {
+      hooks: {
+        PreCompact: [{ hooks: [{ type: "command", id: "pre-hang", command: `exec 3> '${fifo}'; echo $$ > '${pidFile}'; exec sleep 30`, timeout: 60 }] }],
+        PostCompact: [{ hooks: [{ type: "command", id: "post-mark", command: `echo post >> '${postMarks}'` }] }],
+      },
+    });
+    await trust(fixture, "pre-hang");
+    await trust(fixture, "post-mark");
+    let summaryRequests = 0;
+    const gateway = startDynamicFakeGateway((raw) => {
+      const request = JSON.parse(raw);
+      const summary = request.toolChoice?.type === "none" && request.tools?.length === 0;
+      if (summary) summaryRequests++;
+      return fakeGatewayFinalText(summary ? COMPACT_SUMMARY : "UNEXPECTED_TURN");
+    }, { models: () => catalog });
+    let hookPid: number | undefined;
+    try {
+      const { session } = await launchGateway(fixture, gateway, {}, sessionId);
+      await session.waitForStableComposer(20_000);
+
+      // The reader must be open before the hook opens the FIFO's write end.
+      const hookGone = untilWritersGone(fifo);
+      await session.sendText("/compact");
+      await untilChange(fixture.workspace, () => pidWritten(pidFile));
+      hookPid = Number(readFileSync(pidFile, "utf8").trim());
+      expect(processGroupAlive(hookPid)).toBe(true);
+
+      await session.sendInterruptEscapePair(10_000);
+      // Each process the hook started holds the FIFO open, so end of file means all have exited.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const bounded = new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), COMPACT_HOOK_STOP_MS);
+      });
+      const stopped = await Promise.race([hookGone, bounded]);
+      clearTimeout(timer);
+      expect(stopped).toBe(true);
+
+      await session.waitForPane((pane) => pane.includes(COMPACT_CANCELLED), TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+      expect(await session.captureFullScrollbackEscapes()).not.toContain("Context compacted (");
+      expect(summaryRequests).toBe(0);
+      expect(existsSync(postMarks)).toBe(false);
+    } finally {
+      if (hookPid !== undefined && processGroupAlive(hookPid)) process.kill(-hookPid, "SIGKILL");
+    }
+  },
+  TEST_TIMEOUT,
 );

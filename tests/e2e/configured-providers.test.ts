@@ -11,6 +11,7 @@ import * as responsesFake from "./fixtures/responses";
 import { holdChildAnswer, logLines, rootSessionIds, savedText } from "./saved-sessions";
 import { TmuxSession, reviewedActionEvidence, tmuxAvailable } from "./tmux-helpers";
 import { collectFiles, installCommandHelper, ipv6LoopbackAvailable, waitForCondition } from "./fixtures/shared-helpers";
+import { waitForNewTraceReport } from "./trace-report";
 
 async function withReasoning(response: Response, ...deltas: Record<string, unknown>[]) {
   const prefix = deltas.map(delta => `data: ${JSON.stringify({ choices: [{ index: 0, delta }] })}\n\n`).join("");
@@ -1677,6 +1678,39 @@ describe("automatic permission review on a custom connection", () => {
       expect(review?.body.max_tokens).toBe(limit);
     } finally { f.close(); }
   }, 35000);
+
+  test.skipIf(!tmuxAvailable())("the trace names the connection for the review call and the turn's calls", async () => {
+    const f = fixture(body => {
+      if (body.tools?.some((tool: any) => tool.function?.name === "permission_decision")) return toolCompletion(body.model, "permission_decision", { decision: "clear", rationale: "fixture review" });
+      if (body.messages.some((message: any) => message.role === "tool")) return completion(body.model, "REVIEW_TRACE_DONE");
+      return toolCompletion(body.model, "shell", { request: { action: "run", command: "python3 -c 'print(42)'" } });
+    });
+    const stderrPath = join(f.home, "review-trace-stderr.log");
+    writeFileSync(stderrPath, "");
+    let tui: TmuxSession | null = null;
+    try {
+      f.settings.permission_mode = "auto";
+      connection(f).reviewer_model = "review-model";
+      f.save();
+      tui = await TmuxSession.create({ cmd: FX_BIN, cwd: f.workspace, env: { ...f.env, TMPDIR: f.home }, stderrPath, width: 120, height: 40 });
+      await tui.waitForComposer(30000);
+      await tui.sendText("Run the Python snippet");
+      await tui.waitForReplyAndTurnEnd("REVIEW_TRACE_DONE", 30000);
+      await tui.waitForComposer(30000);
+      await tui.sendText("/trace");
+      const report = await waitForNewTraceReport(f.home);
+      const calls = report.all("network_call");
+      expect(calls.some(call => call.model === "review-model")).toBe(true);
+      expect(calls.some(call => call.model === "local-model")).toBe(true);
+      for (const call of calls) expect(call).toMatchObject({ kind: "gateway", provider: "local" });
+      await tui.sendText("/quit");
+      expect(await tui.waitForSessionEnd()).toBe(true);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    } finally {
+      await tui?.kill();
+      f.close();
+    }
+  }, 45000);
 });
 
 // What a person reads when a custom connection's settings are wrong: the file,
@@ -1848,6 +1882,38 @@ function makePrivateCa(dir: string, san = "IP:127.0.0.1") {
   return { caPath: join(dir, "ca.pem"), cert: readFileSync(join(dir, "server.pem"), "utf8"), key: readFileSync(join(dir, "server.key"), "utf8") };
 }
 
+/** Like makePrivateCa, but the CA key is RSA, so the root's public key is RSA. */
+function makeRsaPrivateCa(dir: string) {
+  const run = (args: string[]) => {
+    const result = Bun.spawnSync(["openssl", ...args], { cwd: dir, stderr: "pipe" });
+    if (result.exitCode !== 0) throw new Error(`openssl ${args[0]} failed: ${result.stderr.toString()}`);
+  };
+  writeFileSync(join(dir, "san.cnf"), `subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\n`);
+  run(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-days", "2", "-subj", "/CN=fx e2e RSA private CA", "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-out", "ca.pem"]);
+  run(["req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", "server.key", "-subj", "/CN=127.0.0.1", "-out", "server.csr"]);
+  run(["x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-days", "2", "-extfile", "san.cnf", "-out", "server.pem"]);
+  return { caPath: join(dir, "ca.pem"), cert: readFileSync(join(dir, "server.pem"), "utf8"), key: readFileSync(join(dir, "server.key"), "utf8") };
+}
+
+/** Writes the CA at `caPath` to `damagedPath` with its 2048-bit modulus length changed from 0x0101 to 0x0200: the same size, past the end of the key. */
+function damageRsaModulusLength(caPath: string, damagedPath: string): string {
+  const der = Buffer.from(readFileSync(caPath, "utf8").replace(/-----[^-]+-----/g, "").replace(/\s+/g, ""), "base64");
+  const at = der.indexOf(Buffer.from([0x02, 0x82, 0x01, 0x01, 0x00]));
+  if (at < 0) throw new Error("the CA has no 257-byte RSA modulus");
+  der[at + 2] = 0x02;
+  der[at + 3] = 0x00;
+  const lines = der.toString("base64").match(/.{1,64}/g)?.join("\n") ?? "";
+  writeFileSync(damagedPath, `-----BEGIN CERTIFICATE-----\n${lines}\n-----END CERTIFICATE-----\n`);
+  return damagedPath;
+}
+
+/** Writes a PEM file of bad certificate blocks into `dir` and returns its path. */
+function writeBadPem(dir: string, text: string): string {
+  const path = join(dir, "bad.pem");
+  writeFileSync(path, text);
+  return path;
+}
+
 describe("custom connection behind a private CA", () => {
   test("reaches an HTTPS server only through the CA in SSL_CERT_FILE", async () => {
     const dir = mkdtempSync(join(tmpdir(), "fx-private-ca-"));
@@ -1888,6 +1954,10 @@ describe("custom connection behind a private CA", () => {
   test.each([
     ["is missing", (dir: string) => join(dir, "missing.pem")],
     ["holds no certificate", (dir: string) => { writeFileSync(join(dir, "notes.pem"), "not a certificate\n"); return join(dir, "notes.pem"); }],
+    ["holds an empty certificate block", (dir: string) => writeBadPem(dir, "-----BEGIN CERTIFICATE-----\n\n-----END CERTIFICATE-----\n")],
+    ["holds a certificate block of one byte", (dir: string) => writeBadPem(dir, "-----BEGIN CERTIFICATE-----\nMA==\n-----END CERTIFICATE-----\n")],
+    ["holds a good certificate and then a one-byte block", (dir: string) => writeBadPem(dir, readFileSync(join(dir, "ca.pem"), "utf8") + "-----BEGIN CERTIFICATE-----\nMA==\n-----END CERTIFICATE-----\n")],
+    ["holds a short DER certificate", (dir: string) => writeBadPem(dir, "-----BEGIN CERTIFICATE-----\nMAUwAwIBAQ==\n-----END CERTIFICATE-----\n")],
   ])("an SSL_CERT_FILE that %s fails the request once with its message", async (_what, makeFile) => {
     const dir = mkdtempSync(join(tmpdir(), "fx-bad-ca-"));
     const pki = makePrivateCa(dir);
@@ -1911,7 +1981,42 @@ describe("custom connection behind a private CA", () => {
       expect(run.timedOut).toBe(false);
       expect(run.code).toBe(1);
       expect(run.stderr).toContain("SSL_CERT_FILE is set but could not be read or has no certificate");
+      expect(run.stderr).not.toContain("panic");
       expect(run.stdout + run.stderr).not.toContain("retrying");
+      expect(served).toEqual([]);
+    } finally {
+      tls.stop(true);
+      f.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60000);
+
+  test("an SSL_CERT_FILE whose RSA root has a damaged modulus fails the request once with its message", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fx-rsa-ca-"));
+    const pki = makeRsaPrivateCa(dir);
+    const damaged = damageRsaModulusLength(pki.caPath, join(dir, "damaged.pem"));
+    const served: string[] = [];
+    const tls = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      tls: { cert: pki.cert, key: pki.key },
+      fetch(request) {
+        served.push(new URL(request.url).pathname);
+        return new Response("unexpected request", { status: 500 });
+      },
+    });
+    const f = fixture();
+    f.settings.providers.local.base_url = `https://127.0.0.1:${tls.port}/v1`;
+    f.save();
+    try {
+      // Before the fix, the handshake reads the damaged key and fx ends by a
+      // signal (SIGABRT, exit 134). After it, the file is refused at load.
+      const run = await runFx(["ask", "--no-save", "say hello"], { cwd: f.workspace, env: { ...f.env, SSL_CERT_FILE: damaged }, timeoutMs: 20000 });
+      expect(run.signal).toBeNull();
+      expect(run.timedOut).toBe(false);
+      expect(run.code).toBe(1);
+      expect(run.stderr).toContain("SSL_CERT_FILE is set but could not be read or has no certificate");
+      expect(run.stderr).not.toContain("panic");
       expect(served).toEqual([]);
     } finally {
       tls.stop(true);
@@ -2816,6 +2921,25 @@ describe("served model on openai-chat-completions", () => {
       if (result.code !== 0) throw new Error(result.stdout + result.stderr);
       expect(JSON.parse(result.stdout).served_model).toBe("local-model-mini");
       expect(occurrences(result.stderr, servedNotice("local-model", "local-model-mini"))).toBe(1);
+    } finally { f.close(); }
+  });
+
+  // A saved served model is cut to 256 bytes, but a model ID may be longer.
+  test("a reply that echoes a requested model ID longer than 256 bytes shows no notice and no served model", async () => {
+    const longModel = `local-${"m".repeat(294)}`;
+    const f = fixture(body => completion(body.model, "local reply"));
+    try {
+      f.settings.models.local = longModel;
+      (f.settings.providers.local.model_metadata as Record<string, unknown>)[longModel] = { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true };
+      f.save();
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: f.env });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(longModel).toHaveLength(300);
+      expect(f.requests[0].body.model).toBe(longModel);
+      const json = JSON.parse(result.stdout);
+      expect(json.model).toBe(longModel);
+      expect(json.served_model).toBeUndefined();
+      expect(result.stderr).not.toContain("but the server answered with");
     } finally { f.close(); }
   });
 

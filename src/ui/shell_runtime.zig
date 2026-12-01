@@ -142,9 +142,9 @@ pub const TerminalState = struct {
 
     pub fn ensureInteractive(self: TerminalState) !void {
         if (comptime builtin.target.os.tag == .wasi) return;
-        if (std.c.isatty(self.stdin_fd) == 0 or std.c.isatty(std.posix.STDOUT_FILENO) == 0) {
-            return error.NotATerminal;
-        }
+        // A terminal that hung up before startup ends the launch quietly
+        // (`tests/tla/terminal_hangup/TerminalHangup.tla` `GoneIsQuiet`).
+        try ui_terminal.requireTerminals(self.stdin_fd, std.posix.STDOUT_FILENO);
         // The session draws with cursor movement, which TERM=dumb lacks.
         if (terminal_env.dumbTerminal()) return error.DumbTerminal;
     }

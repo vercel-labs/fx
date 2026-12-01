@@ -536,6 +536,16 @@ fn credentialMatchesProvider(
     return model_provider.authorizesCredential(provider, source);
 }
 
+pub fn missingCredentialMessage(provider: model_provider.ProviderId) []const u8 {
+    return switch (provider) {
+        .gateway => credentials.missing_credential_message,
+        .codex => credentials.missing_chatgpt_credential_message,
+        .grok => credentials.missing_grok_credential_message,
+        .google => credentials.missing_google_credential_message,
+        .configured => "Configured provider authentication is unavailable",
+    };
+}
+
 fn credentialReadyAt(
     source: ?types.CredentialSource,
     token: []const u8,
@@ -1284,17 +1294,21 @@ pub fn runWithTransport(
         };
         defer alloc.free(line);
 
-        var msg = jsonrpc.parseMessage(alloc, line) catch |err| {
-            if (err == error.NestingTooDeep) {
-                answerTooDeepFrame(&state, alloc, line) catch break;
-                continue;
-            }
+        const frame = jsonrpc.parseFrame(alloc, line) catch |err| {
             const code = switch (err) {
                 error.ParseError => ErrorCode.parse_error,
                 else => ErrorCode.invalid_request,
             };
             state.writer.writeError(alloc, null, .{ .code = code, .message = "Parse error" }) catch break;
             continue;
+        };
+        var msg = switch (frame) {
+            .message => |message| message,
+            .too_deep => |too_deep| {
+                defer jsonrpc.freeTooDeep(alloc, too_deep);
+                answerTooDeepFrame(&state, alloc, too_deep, line.len) catch break;
+                continue;
+            },
         };
         defer jsonrpc.freeMessage(alloc, &msg);
 
@@ -1334,19 +1348,17 @@ fn endOfInput(state: *ServerState) void {
 /// an Invalid Request that keeps its id, so the client can match it. A
 /// notification gets no answer, since JSON-RPC 2.0 forbids a reply to one, and
 /// a trace line records it. A frame with no readable id gets a null id.
-fn answerTooDeepFrame(state: *ServerState, alloc: Allocator, line: []const u8) !void {
-    if (jsonrpc.refusedNotificationMethod(alloc, line)) |method| {
-        defer alloc.free(method);
-        const shown = method[0..@min(method.len, 64)];
-        debug_trace.logf("acp", "too-deep notification dropped method={s} bytes={d} reason=nests deeper than {d} levels", .{ shown, line.len, jsonrpc.max_value_depth });
-        return;
+fn answerTooDeepFrame(state: *ServerState, alloc: Allocator, too_deep: jsonrpc.TooDeep, frame_len: usize) !void {
+    switch (too_deep) {
+        .notification => |method| {
+            const shown = method[0..@min(method.len, 64)];
+            debug_trace.logf("acp", "too-deep notification dropped method={s} bytes={d} reason=nests deeper than {d} levels", .{ shown, frame_len, jsonrpc.max_value_depth });
+        },
+        .answer => |id| try state.writer.writeError(alloc, id, .{
+            .code = ErrorCode.invalid_request,
+            .message = "Frame nests too deeply",
+        }),
     }
-    const id = jsonrpc.requestIdOf(alloc, line);
-    defer if (id) |value| jsonrpc.freeRequestId(alloc, value);
-    try state.writer.writeError(alloc, id, .{
-        .code = ErrorCode.invalid_request,
-        .message = "Frame nests too deeply",
-    });
 }
 
 fn shouldRespondToMessage(msg: *const jsonrpc.Message) bool {
@@ -3960,12 +3972,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
             if (routed_credential == null) {
                 return state.writer.writeError(alloc, msg.id, .{
                     .code = ErrorCode.invalid_request,
-                    .message = if (state.provider == .codex)
-                        credentials.missing_chatgpt_credential_message
-                    else if (state.provider == .grok)
-                        credentials.missing_grok_credential_message
-                    else
-                        credentials.missing_credential_message,
+                    .message = missingCredentialMessage(state.provider),
                 });
             }
             break :routed &routed_credential.?;
@@ -3973,12 +3980,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         if (credential.token.len == 0 and credential.source != .configured) {
             return state.writer.writeError(alloc, msg.id, .{
                 .code = ErrorCode.invalid_request,
-                .message = if (state.provider == .codex)
-                    credentials.missing_chatgpt_credential_message
-                else if (state.provider == .grok)
-                    credentials.missing_grok_credential_message
-                else
-                    credentials.missing_credential_message,
+                .message = missingCredentialMessage(state.provider),
             });
         }
         adoptServerCredential(state, credential);
@@ -4372,7 +4374,7 @@ fn ultrafastOverrideRejection(
     capabilities: model_capabilities.Capabilities,
     model: []const u8,
 ) Allocator.Error!?[]u8 {
-    if (provider == .gateway and capabilities.supports_ultrafast_mode) return null;
+    if (model_capabilities.ultrafastSupported(capabilities, provider, model)) return null;
     return try alloc.print("Ultrafast mode is not available for model \"{s}\"", .{model});
 }
 
@@ -4384,6 +4386,10 @@ test "ultrafastOverrideRejection accepts only Gateway models with the catalog ca
     try std.testing.expect(std.mem.find(u8, rejection, "openai/model") != null);
     const unavailable = (try ultrafastOverrideRejection(alloc, .gateway, .{}, "openai/model")).?;
     defer alloc.free(unavailable);
+    // A catalog entry with the tier off the `openai/` route would fail every prompt.
+    const off_route = try ultrafastOverrideRejection(alloc, .gateway, .{ .supports_ultrafast_mode = true }, "partner/model");
+    defer if (off_route) |message| alloc.free(message);
+    try std.testing.expect(off_route != null);
 }
 
 test "ACP answers an ultrafast override without waiting out a model catalog that cannot connect" {
@@ -4661,12 +4667,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                 if (!selected) {
                     return state.writer.writeError(alloc, msg.id, .{
                         .code = ErrorCode.invalid_request,
-                        .message = if (session.provider == .codex)
-                            credentials.missing_chatgpt_credential_message
-                        else if (session.provider == .grok)
-                            credentials.missing_grok_credential_message
-                        else
-                            "Configured provider authentication is unavailable",
+                        .message = missingCredentialMessage(session.provider),
                     });
                 }
             }
@@ -4774,12 +4775,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                 break :credential prepared orelse
                     return state.writer.writeError(alloc, msg.id, .{
                         .code = ErrorCode.invalid_request,
-                        .message = if (target == .codex)
-                            credentials.missing_chatgpt_credential_message
-                        else if (target == .grok)
-                            credentials.missing_grok_credential_message
-                        else
-                            credentials.missing_credential_message,
+                        .message = missingCredentialMessage(target),
                     });
             };
             defer if (staged_credential) |*credential| credential.deinit(alloc);
@@ -5263,16 +5259,17 @@ const SessionSpeed = struct {
     ultrafast: bool,
 };
 
-/// Pure policy: the lanes a session keeps after switching to a model with
-/// `capabilities` under `provider`. Ultrafast is a Gateway-only lane.
+/// Pure policy: the lanes a session keeps after switching to `model` with
+/// `capabilities` under `provider`. Ultrafast follows `model_capabilities.ultrafastSupported`.
 fn speedSupportedBy(
     speed: SessionSpeed,
     provider: model_provider.ProviderId,
+    model: []const u8,
     capabilities: model_capabilities.Capabilities,
 ) SessionSpeed {
     return .{
         .fast = speed.fast and capabilities.supports_fast_mode,
-        .ultrafast = speed.ultrafast and provider == .gateway and capabilities.supports_ultrafast_mode,
+        .ultrafast = speed.ultrafast and model_capabilities.ultrafastSupported(capabilities, provider, model),
     };
 }
 
@@ -5282,12 +5279,15 @@ test "speedSupportedBy keeps only the lanes the new model offers" {
     const plain = model_capabilities.Capabilities{};
     const on: SessionSpeed = .{ .fast = true, .ultrafast = true };
 
-    try std.testing.expectEqual(on, speedSupportedBy(on, .gateway, both));
-    try std.testing.expectEqual(SessionSpeed{ .fast = true, .ultrafast = false }, speedSupportedBy(on, .gateway, fast_only));
-    try std.testing.expectEqual(SessionSpeed{ .fast = false, .ultrafast = false }, speedSupportedBy(on, .gateway, plain));
-    try std.testing.expectEqual(SessionSpeed{ .fast = true, .ultrafast = false }, speedSupportedBy(on, .codex, both));
+    const model = "openai/gpt-6-astra";
+    try std.testing.expectEqual(on, speedSupportedBy(on, .gateway, model, both));
+    try std.testing.expectEqual(SessionSpeed{ .fast = true, .ultrafast = false }, speedSupportedBy(on, .gateway, model, fast_only));
+    try std.testing.expectEqual(SessionSpeed{ .fast = false, .ultrafast = false }, speedSupportedBy(on, .gateway, model, plain));
+    try std.testing.expectEqual(SessionSpeed{ .fast = true, .ultrafast = false }, speedSupportedBy(on, .codex, model, both));
+    // A catalog entry with the tier off the `openai/` route keeps Fast but not Ultrafast.
+    try std.testing.expectEqual(SessionSpeed{ .fast = true, .ultrafast = false }, speedSupportedBy(on, .gateway, "partner/gpt-6-astra", both));
     const standard: SessionSpeed = .{ .fast = false, .ultrafast = false };
-    try std.testing.expectEqual(standard, speedSupportedBy(standard, .gateway, both));
+    try std.testing.expectEqual(standard, speedSupportedBy(standard, .gateway, model, both));
 }
 
 /// After a model or provider switch, turns off any lane the new model lacks,
@@ -5304,6 +5304,7 @@ fn dropUnsupportedSpeeds(
     const kept = speedSupportedBy(
         .{ .fast = session.fast_mode, .ultrafast = session.ultrafast_mode },
         session.provider,
+        session.model,
         activeSessionCapabilities(state, session),
     );
     if (session.ultrafast_mode and !kept.ultrafast) {
@@ -6937,4 +6938,88 @@ test "eb03: $/cancel_request traces unqueued steering cancellation" {
     const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
     defer alloc.free(trace);
     try std.testing.expect(std.mem.find(u8, trace, "event=cancel_steering_not_queued") != null);
+}
+
+test "ACP setConfigOption provider=google reports Google guidance when no credential exists" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    var env_map = std.process.Environ.Map.init(alloc);
+    defer env_map.deinit();
+    try env_map.put("HOME", home);
+    try env_map.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&env_map);
+    defer io_mod.resetEnvironForTest();
+
+    const Capture = struct {
+        buf: std.ArrayList(u8) = .empty,
+        alloc: Allocator,
+
+        fn write(raw: ?*anyopaque, frame: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try self.buf.appendSlice(self.alloc, frame);
+        }
+    };
+    var capture = Capture{ .alloc = alloc };
+    defer capture.buf.deinit(alloc);
+
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = undefined,
+        .writer = jsonrpc.Writer.initCallback(&capture, Capture.write),
+    };
+    const StubChatUrl = struct {
+        fn resolve(_: ?*anyopaque, fallback: []const u8) []const u8 {
+            return fallback;
+        }
+    };
+    state.cfg.auth_mode = .local;
+    state.cfg.credential_override = null;
+    state.cfg.minimal_kernel = false;
+    state.cfg.gateway_provider = .{
+        .oauth_transport = @import("../core/auth/oauth_transport.zig").unavailable_provider,
+        .chat_url = .{ .resolve_fn = StubChatUrl.resolve },
+    };
+    state.cfg.secret_store = @import("../core/hosts/native_secret_store.zig").provider;
+    state.active_session = .{
+        .session_id = try alloc.dupe(u8, "s-google-missing"),
+        .model = try alloc.dupe(u8, "openai/gpt-5"),
+        .mode = "default",
+        .workspace_root = home,
+        .api_key = &.{},
+        .agent_step_limit = 1,
+        .max_tool_result_bytes = 1024,
+        .fast_mode = false,
+        .effort = .auto,
+        .first_call_tool_choice = .auto,
+        .permission_mode = .ask,
+        .permission_rules = .{},
+        .session_rt = session_runtime.SessionRuntime.init(10),
+        .cancel_flag = std.atomic.Value(bool).init(false),
+        .pending_prompt_id = null,
+    };
+    defer destroyActiveSession(&state);
+
+    var msg = jsonrpc.Message{
+        .id = .{ .integer = 7 },
+        .method = "session/set_config_option",
+        .params_raw = "{\"sessionId\":\"s-google-missing\",\"configId\":\"provider\",\"value\":\"google\"}",
+    };
+    try handleSetConfigOption(&state, alloc, &msg);
+
+    try std.testing.expect(std.mem.find(u8, capture.buf.items, "fx login google") != null);
+    try std.testing.expect(std.mem.find(u8, capture.buf.items, "fx login google --api-key") != null);
+    try std.testing.expect(std.mem.find(u8, capture.buf.items, "GEMINI_API_KEY") != null);
+    try std.testing.expect(std.mem.find(u8, capture.buf.items, "Vercel AI Gateway") == null);
+}
+
+test "ACP missingCredentialMessage returns provider-specific guidance for every provider" {
+    try std.testing.expectEqualStrings(credentials.missing_credential_message, missingCredentialMessage(.gateway));
+    try std.testing.expectEqualStrings(credentials.missing_chatgpt_credential_message, missingCredentialMessage(.codex));
+    try std.testing.expectEqualStrings(credentials.missing_grok_credential_message, missingCredentialMessage(.grok));
+    try std.testing.expectEqualStrings(credentials.missing_google_credential_message, missingCredentialMessage(.google));
+    try std.testing.expectEqualStrings("Configured provider authentication is unavailable", missingCredentialMessage(.{ .configured = .{ .len = 0 } }));
 }
