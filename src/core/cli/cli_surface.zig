@@ -3652,6 +3652,7 @@ fn runModVerbs(alloc: Allocator, rest: []const [:0]const u8, deps: RunDeps) !Run
         .err = &err.interface,
         .surface = .cli,
         .home = home,
+        .err_hung_up = .{ .ctx = &err, .check = DepsWriter.hungUpProbe },
     }, args);
     // A stream that hung up ends the command as a hang-up, whatever the verb reported.
     if (out.hungUp() or err.hungUp()) return error.TerminalHungUp;
@@ -3742,6 +3743,12 @@ const DepsWriter = struct {
         return failure == error.TerminalHungUp;
     }
 
+    /// `hungUp` as a `verbs.HangUpProbe` check, for a verb that asks about this stream.
+    fn hungUpProbe(ctx: *const anyopaque) bool {
+        const self: *const DepsWriter = @ptrCast(@alignCast(ctx));
+        return self.hungUp();
+    }
+
     fn init(deps: RunDeps, stream: @FieldType(DepsWriter, "stream"), buffer: []u8) DepsWriter {
         return .{ .deps = deps, .stream = stream, .interface = .{ .vtable = &.{ .drain = drain }, .buffer = buffer } };
     }
@@ -3807,6 +3814,22 @@ test "a deps writer drops its bytes once the stream it is quiet after hung up" {
     try std.testing.expectError(error.WriteFailed, out.emit("listing"));
     try err.emit("fx mod: something went wrong\n");
     try std.testing.expectEqual(@as(usize, 6), recorder.bytes);
+    try std.testing.expect(err.failure == null);
+}
+
+test "a deps writer still writes its stream when the stream it is quiet after failed with a broken pipe" {
+    var recorder: StderrRecorder = .{};
+    var out_buffer: [64]u8 = undefined;
+    var err_buffer: [64]u8 = undefined;
+    const deps: RunDeps = .{ .write_stdout = writeStdoutBrokenPipe, .stderr_ctx = &recorder, .write_stderr = StderrRecorder.write };
+    var out: DepsWriter = .init(deps, .stdout, &out_buffer);
+    var err: DepsWriter = .init(deps, .stderr, &err_buffer);
+    err.quiet_after = &out;
+
+    try std.testing.expectError(error.WriteFailed, out.emit("listing"));
+    const message = "fx mod: something went wrong\n";
+    try err.emit(message);
+    try std.testing.expectEqual(message.len, recorder.bytes);
     try std.testing.expect(err.failure == null);
 }
 

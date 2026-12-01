@@ -567,6 +567,10 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
 
         const closedAdd = await runPty({ mode: "immediate", argv: ["mod", "add", newSource], cwd: root, env: { HOME: home } });
         expect(closedAdd).toEqual({ status: 129, stderr: "" });
+        // With stderr on the same hung-up terminal, a `--yes` install must end before it installs anything.
+        const closedYesAdd = await runPty({ mode: "immediate_hung_err", argv: ["mod", "add", "--yes", newSource], cwd: root, env: { HOME: home } });
+        expect(closedYesAdd).toEqual({ status: 129, stderr: "" });
+        expect(existsSync(join(home, ".fx", "mods", "plain"))).toBe(false);
       } finally {
         rmSync(root, { recursive: true, force: true });
       }

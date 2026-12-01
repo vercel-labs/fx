@@ -11,7 +11,7 @@ import { bearer, rotateFxLogin, startFakeIssuer, writeFxLogin } from "./fx-login
 process.env.FX_E2E_DISABLE_DOTENV = "1";
 const {
   FAKE_GATEWAY_MODEL, TmuxSession, fakeGatewayFinalText, fakeGatewaySse, fakeGatewayToolCall,
-  fakeShellRun, heldFakeGatewayFinalText, startDynamicFakeGateway,
+  fakeShellRun, heldFakeGatewayFinalText, shellQuote, startDynamicFakeGateway,
   hasEmptyComposer, tmuxAvailable,
   turnSettled,
 } = await import("./tmux-helpers");
@@ -64,10 +64,6 @@ function withoutCompactionCallLines(full: string): string {
 
 type Trigger = "manual" | "auto" | "overflow" | "ordinary";
 type Outcome = "success" | "cancel" | "empty" | "provider-error";
-
-function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, `'\\''`)}'`;
-}
 
 /// A session log's conversation: what a close or a reopen leaves as it was,
 /// since the store adds only its own `closed` and `snapshot` lines then.
@@ -1223,7 +1219,7 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
     let passed = false;
     try {
       terminal = await TmuxSession.create({
-        cmd: binary,
+        cmd: shellQuote(binary),
         cwd: workspace,
         isolated: true,
         env: {

@@ -136,6 +136,7 @@ const Writable = enum {
     fast_mode,
     max_agent_steps,
     max_tool_result_bytes,
+    message_background,
     @"prompt_history.enabled",
     provider_strict,
     rex_resume_rule,
@@ -255,6 +256,7 @@ pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSett
         .@"experimental.monitor" => patch.experimental_monitor = enabled,
         .@"experimental.sandbox_execution" => patch.experimental_sandbox_execution = enabled,
         .fast_mode => patch.fast_mode = enabled,
+        .message_background => patch.message_background = enabled,
         .@"prompt_history.enabled" => patch.prompt_history_enabled = enabled,
         .provider_strict => patch.provider_strict = enabled,
         .rex_resume_rule => patch.rex_resume_rule = enabled,
@@ -613,18 +615,18 @@ pub const Effective = union(enum) {
 /// The keys `fx config` reads from the resolved state instead of the files.
 /// A test checks that each plain key is here or in `files_only_keys`.
 pub const resolved_keys = [_][]const u8{
-    "auto_compact_percent",           "auto_upgrade",          "cache_warming",
-    "collapse_tool_calls",            "context",               "effort",
-    "experimental.hooks",             "experimental.monitor",  "experimental.sandbox_execution",
-    "experimental.workspace_capture", "fast_mode",             "first_call_tool_choice",
-    "max_agent_steps",                "max_tool_result_bytes", "permission_mode",
-    "prompt_history.enabled",         "provider",              "provider_order",
-    "provider_strict",                "review_model",          "rex_resume_rule",
-    "rex_session_rename",             "sandbox_project",       "sandbox_team",
-    "session_titles",                 "slash_menu_categories", "sound.attention_required",
-    "sound.max",                      "sound.turn_end",        "status_line.context",
-    "status_line.session",            "status_line.workspace", "theme",
-    "ultrafast_mode",                 "update_channel",
+    "auto_compact_percent",           "auto_upgrade",           "cache_warming",
+    "collapse_tool_calls",            "context",                "effort",
+    "experimental.hooks",             "experimental.monitor",   "experimental.sandbox_execution",
+    "experimental.workspace_capture", "fast_mode",              "first_call_tool_choice",
+    "max_agent_steps",                "max_tool_result_bytes",  "message_background",
+    "permission_mode",                "prompt_history.enabled", "provider",
+    "provider_order",                 "provider_strict",        "review_model",
+    "rex_resume_rule",                "rex_session_rename",     "sandbox_project",
+    "sandbox_team",                   "session_titles",         "slash_menu_categories",
+    "sound.attention_required",       "sound.max",              "sound.turn_end",
+    "status_line.context",            "status_line.session",    "status_line.workspace",
+    "theme",                          "ultrafast_mode",         "update_channel",
 };
 
 /// Keys `fx config` shows as the files set them: objects fx checks with its
@@ -679,6 +681,7 @@ pub fn effectiveValue(
     if (eql(u8, key, "session_titles")) return boolean(state.session_title_generation);
     if (eql(u8, key, "cache_warming")) return boolean(state.cache_warming);
     if (eql(u8, key, "rex_session_rename")) return boolean(state.rex_session_rename);
+    if (eql(u8, key, "message_background")) return boolean(state.message_background);
     if (eql(u8, key, "slash_menu_categories")) return boolean(state.slash_menu_categories);
     if (eql(u8, key, "sound.attention_required")) return boolean(state.notification_attention_required);
     if (eql(u8, key, "sound.max")) return boolean(state.notification_max);
