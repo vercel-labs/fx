@@ -53,6 +53,7 @@ import {
   type FakeGatewayResponse,
   tmuxAvailable,
   turnSettled,
+  shellQuote,
 } from "./tmux-helpers";
 import { childLines, childWork, parseCompleteJsonlLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
 import { expectPermissionModeContext } from "./permission-mode-context";
@@ -2373,7 +2374,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     gateway = queuedGateway;
 
     session = await TmuxSession.create({
-      cmd: `${FX_BIN} --model ${LAUNCH_MODEL} --effort high --fast`,
+      cmd: `${shellQuote(FX_BIN)} --model ${LAUNCH_MODEL} --effort high --fast`,
       cwd: workspace,
       width: 72,
       height: 24,
@@ -2414,7 +2415,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     // The first launch stored the configured model with Fast mode off; the
     // resume leg's flags must win over those stored preferences for this launch.
     session = await TmuxSession.create({
-      cmd: `${FX_BIN} --fast --effort low --model ${LAUNCH_MODEL} --resume last`,
+      cmd: `${shellQuote(FX_BIN)} --fast --effort low --model ${LAUNCH_MODEL} --resume last`,
       cwd: workspace,
       width: 72,
       height: 24,
@@ -3253,7 +3254,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       session = null;
       const resumedStderr = join(root!, "resumed-stderr.log");
       session = await TmuxSession.create({
-        cmd: `${FX_BIN} --resume last`,
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
         cwd: join(root!, "workspace"),
         width: 72,
         height: 24,
@@ -3899,7 +3900,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         session = null;
         const resumedStderr = join(root!, "resumed-stderr.log");
         session = await TmuxSession.create({
-          cmd: `${FX_BIN} --resume last`,
+          cmd: `${shellQuote(FX_BIN)} --resume last`,
           cwd: join(root!, "workspace"),
           width: 100,
           height: 32,
@@ -3972,7 +3973,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
             { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
           ]),
         ],
-        { cmd: `${blockSighup} ${FX_BIN}` },
+        { cmd: `${blockSighup} ${shellQuote(FX_BIN)}` },
       );
       writeFileSync(join(root!, "workspace", "before.txt"), "Completed read survives the hang-up.\n");
       await session!.sendText(prompt);
@@ -3984,7 +3985,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       const resumedStderr = join(root!, "resumed-stderr.log");
       session = await TmuxSession.create({
-        cmd: `${FX_BIN} --resume last`,
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
         cwd: join(root!, "workspace"),
         width: 100,
         height: 32,
@@ -4085,7 +4086,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         `python3 -c 'import signal, subprocess, sys; signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGHUP}); status = subprocess.run(sys.argv[2:]).returncode; open(sys.argv[1], "w").write(str(status))'`;
       const socketName = `fx-e2e-blocked-write-${process.pid}-${Date.now()}`;
       session = await TmuxSession.create({
-        cmd: `${wrapper} ${statusPath} ${FX_BIN}`,
+        cmd: `${wrapper} ${statusPath} ${shellQuote(FX_BIN)}`,
         cwd: workspace,
         width: 72,
         height: 24,
@@ -4137,7 +4138,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       const resumedStderr = join(root, "resumed-stderr.log");
       session = await TmuxSession.create({
-        cmd: `${FX_BIN} --resume last`,
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
         cwd: workspace,
         width: 100,
         height: 32,
@@ -4245,7 +4246,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const wrapper =
         `python3 -c 'import signal, subprocess, sys; signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGHUP}); status = subprocess.run(sys.argv[2:]).returncode; open(sys.argv[1], "w").write(str(status))'`;
       session = await TmuxSession.create({
-        cmd: `${wrapper} ${statusPath} ${FX_BIN}`,
+        cmd: `${wrapper} ${statusPath} ${shellQuote(FX_BIN)}`,
         cwd: workspace,
         width: 100,
         height: 32,
@@ -4401,7 +4402,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       session = null;
       const resumedStderrPath = join(root!, "resumed-stderr.log");
       session = await TmuxSession.create({
-        cmd: `${FX_BIN} --resume last`,
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
         cwd: join(root!, "workspace"),
         width: 72,
         height: 24,
@@ -4728,7 +4729,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         session = null;
         const resumedStderr = join(root!, "resumed-stderr.log");
         session = await TmuxSession.create({
-          cmd: `${FX_BIN} --resume last`,
+          cmd: `${shellQuote(FX_BIN)} --resume last`,
           cwd: join(root!, "workspace"),
           width: 72,
           height: 24,
@@ -8439,7 +8440,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       // A resume shows the row the live session ended with.
       const resumedStderr = join(root, "resumed-stderr.log");
-      session = await TmuxSession.create({ cmd: `${FX_BIN} --resume last`, cwd: workspace, width: 140, height: 35, stderrPath: resumedStderr, env });
+      session = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume last`, cwd: workspace, width: 140, height: 35, stderrPath: resumedStderr, env });
       await session.waitForComposer(TIMEOUT);
       await session.waitForText(finalText, TIMEOUT);
       const resumed = toolRows(await session.captureFullScrollback());
@@ -8574,7 +8575,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       // terminal clips each one at its end on its own line.
       for (const width of [140, 44]) {
         const resumedStderr = join(root, `resumed-${width}-stderr.log`);
-        session = await TmuxSession.create({ cmd: `${FX_BIN} --resume last`, cwd: workspace, width, height: 35, stderrPath: resumedStderr, env });
+        session = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume last`, cwd: workspace, width, height: 35, stderrPath: resumedStderr, env });
         await session.waitForComposer(TIMEOUT);
         await session.waitForText(finalText, TIMEOUT);
         expectRows(toolRows(await session.captureFullScrollback()), resumedHeader, width);
@@ -8676,7 +8677,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       // A resume shows the rows the live session ended with.
       const resumedStderr = join(root, "resumed-stderr.log");
-      session = await TmuxSession.create({ cmd: `${FX_BIN} --resume last`, cwd: workspace, width: 140, height: 35, stderrPath: resumedStderr, env });
+      session = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume last`, cwd: workspace, width: 140, height: 35, stderrPath: resumedStderr, env });
       await session.waitForComposer(TIMEOUT);
       await session.waitForText(finalText, TIMEOUT);
       expect(toolRows(await session.captureFullScrollback())).toEqual(live);
@@ -8783,7 +8784,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       // them after a resume, only the turn's own notice, and nothing names
       // the handle there either.
       const resumedStderr = join(root, "resumed-stderr.log");
-      session = await TmuxSession.create({ cmd: `${FX_BIN} --resume last`, cwd: workspace, width: 140, height: 35, stderrPath: resumedStderr, env });
+      session = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume last`, cwd: workspace, width: 140, height: 35, stderrPath: resumedStderr, env });
       await session.waitForComposer(TIMEOUT);
       await session.waitForText("Searching the notes.", TIMEOUT);
       const resumed = compactRows(await session.captureFullScrollback());
@@ -8929,7 +8930,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       gateway = tableGateway;
       const launchScript = [
         `i=1; while [ "$i" -le ${prefillMarkers.length} ]; do printf "PREFILL_HISTORY_ROW_%04d\\n" "$i"; i=$((i + 1)); done`,
-        `exec ${FX_BIN}`,
+        `exec ${shellQuote(FX_BIN)}`,
       ].join("; ");
       session = await TmuxSession.create({
         cmd: `/bin/sh -c '${launchScript}'`,
@@ -9461,7 +9462,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       session = null;
 
       session = await TmuxSession.create({
-        cmd: `${FX_BIN} --resume last`,
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
         cwd: workspace,
         width: 100,
         height: 30,
@@ -9898,7 +9899,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         await session.sendText("/quit");
         expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
         await session.kill();
-        session = await TmuxSession.create({ cmd: `${FX_BIN} --resume last`, cwd: workspace, env, width: 110, height: 35, stderrPath: join(root, "resumed-stderr.log") });
+        session = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume last`, cwd: workspace, env, width: 110, height: 35, stderrPath: join(root, "resumed-stderr.log") });
         await session.waitForText("ROW_REPORT_READ_3", TIMEOUT);
         const resumed = await session.captureFullScrollback();
         expect(resumed).toContain("● Started subagents, read a file");
@@ -10001,7 +10002,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
         await session.kill();
 
-        session = await TmuxSession.create({ cmd: `${FX_BIN} --resume last`, cwd: workspace, env, width: 110, height: 35, stderrPath: join(root, "resumed-stderr.log") });
+        session = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume last`, cwd: workspace, env, width: 110, height: 35, stderrPath: join(root, "resumed-stderr.log") });
         await session.waitForText("MAIN_SAW_JOINED_REPORT", TIMEOUT);
         await session.waitForText(row, TIMEOUT);
         const resumed = await session.captureFullScrollback();
@@ -10310,7 +10311,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       session = null;
 
       session = await TmuxSession.create({
-        cmd: `${FX_BIN} --resume last`,
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
         cwd: workspace,
         width: 120,
         height: 30,

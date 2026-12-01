@@ -9,7 +9,7 @@ import { completion, neverAnswers, stallsAfterFirstChunk, toolCompletion, create
 import * as messagesFake from "./fixtures/anthropic-messages";
 import * as responsesFake from "./fixtures/responses";
 import { holdChildAnswer, logLines, rootSessionIds, savedText } from "./saved-sessions";
-import { TmuxSession, reviewedActionEvidence, tmuxAvailable } from "./tmux-helpers";
+import { TmuxSession, reviewedActionEvidence, tmuxAvailable, shellQuote } from "./tmux-helpers";
 import { collectFiles, installCommandHelper, ipv6LoopbackAvailable, waitForCondition } from "./fixtures/shared-helpers";
 import { waitForNewTraceReport } from "./trace-report";
 
@@ -1692,7 +1692,7 @@ describe("automatic permission review on a custom connection", () => {
       f.settings.permission_mode = "auto";
       connection(f).reviewer_model = "review-model";
       f.save();
-      tui = await TmuxSession.create({ cmd: FX_BIN, cwd: f.workspace, env: { ...f.env, TMPDIR: f.home }, stderrPath, width: 120, height: 40 });
+      tui = await TmuxSession.create({ cmd: shellQuote(FX_BIN), cwd: f.workspace, env: { ...f.env, TMPDIR: f.home }, stderrPath, width: 120, height: 40 });
       await tui.waitForComposer(30000);
       await tui.sendText("Run the Python snippet");
       await tui.waitForReplyAndTurnEnd("REVIEW_TRACE_DONE", 30000);
