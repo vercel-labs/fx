@@ -15,10 +15,13 @@
 //! https://codeberg.org/ziglang/zig/issues/35294.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const io_mod = @import("io.zig");
+const signal_storm = @import("testing_signal_storm.zig");
 const debug_trace = @import("debug_trace.zig");
 const tls_roots = @import("tls_roots.zig");
 const net_connect = @import("net_connect.zig");
+const poll_once = @import("poll_once.zig");
 const ipv6_loopback = @import("ipv6_loopback.zig");
 
 const HostName = std.Io.net.HostName;
@@ -513,8 +516,12 @@ const ByteWait = struct {
             const slice_ms = @min(net_connect.cancel_check_ms, timeout_ms - waited_ms);
             var fds = [_]std.posix.pollfd{.{ .fd = w.fd, .events = std.posix.POLL.IN, .revents = 0 }};
             // A hang-up or error also wakes poll; the read after it fails.
-            const ready = std.posix.poll(&fds, @intCast(slice_ms)) catch return error.ReadFailed;
-            if (ready > 0) return;
+            // `pollOnce` hands a signal back, so a storm of them cannot hold
+            // this wait past its deadline (RULES.md R2.3).
+            switch (poll_once.pollOnce(&fds, slice_ms) catch return error.ReadFailed) {
+                .ready => return,
+                .timed_out, .interrupted => {},
+            }
         }
     }
 };
@@ -684,6 +691,20 @@ test "NO_PROXY: a value past its limit keeps only whole entries" {
     try std.testing.expect(!bypasses(noProxy(&s), "build.internal.co"));
 }
 
+test "NO_PROXY: a cut inside a port or a CIDR range keeps whole entries" {
+    // 8 bytes of `10.0.0.0/8` hold the address but not its range.
+    try std.testing.expectEqual(@as(usize, 0), wholeEntriesLen("10.0.0.0/8", 8));
+    try std.testing.expect(!bypasses("10.0.0.0/8", "10.1.2.3"));
+    // A cut inside `proxy.test:8080` keeps `proxy.test` as nothing at all: a
+    // port entry matches nothing, and the address alone is a different rule.
+    try std.testing.expectEqual(@as(usize, 0), wholeEntriesLen("proxy.test:8080", 10));
+    // A leading comma makes an empty first entry, and the entries after it stay whole.
+    try std.testing.expectEqual(@as(usize, 0), wholeEntriesLen(",first", 3));
+    try std.testing.expectEqual(@as(usize, 2), wholeEntriesLen(",a,b", 3));
+    try std.testing.expect(bypasses(",a", "a"));
+    try std.testing.expect(!bypasses(",a", "b"));
+}
+
 test "loopback hosts go direct with or without NO_PROXY" {
     try std.testing.expect(bypasses(null, "localhost"));
     try std.testing.expect(bypasses("example.com", "LocalHost"));
@@ -711,7 +732,131 @@ test "proxy URL: plain HTTP uses std's absolute-form request, never std's CONNEC
     try std.testing.expect(!route.proxy.supports_connect);
 }
 
-test "CONNECT head: credentials go only in Proxy-Authorization, and none are sent without them" {
+fn fuzzProxyUrl(_: void, smith: *std.testing.Smith) anyerror!void {
+    var buffer: [max_proxy_url_bytes + 64]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    const value = buffer[0..len];
+    var route: Route = .{};
+    switch (parseInto(&route, value)) {
+        .ok => {
+            // A URL that parses names a host and a plain proxy, and keeps its
+            // parts inside the route's own buffers.
+            try std.testing.expect(value.len <= max_proxy_url_bytes);
+            try std.testing.expect(route.proxy.host.bytes.len > 0);
+            try std.testing.expectEqual(Protocol.plain, route.proxy.protocol);
+            const host_start = @intFromPtr(&route.host_buf);
+            try std.testing.expect(@intFromPtr(route.proxy.host.bytes.ptr) >= host_start);
+            try std.testing.expect(@intFromPtr(route.proxy.host.bytes.ptr) + route.proxy.host.bytes.len <= host_start + route.host_buf.len);
+            if (route.proxy.authorization) |authorization| {
+                try std.testing.expect(std.mem.startsWith(u8, authorization, "Basic "));
+                const start = @intFromPtr(&route.authorization_buf);
+                try std.testing.expect(@intFromPtr(authorization.ptr) >= start);
+                try std.testing.expect(@intFromPtr(authorization.ptr) + authorization.len <= start + route.authorization_buf.len);
+            }
+        },
+        // A refused URL is the other allowed outcome.
+        .invalid => {},
+        .unsupported_scheme => |scheme| try std.testing.expect(scheme.len > 0),
+    }
+}
+
+test "a proxy URL parses into a route or is refused on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzProxyUrl, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "http://proxy.example.com:8080",
+            "socks5://user:p%40ss@proxy.example.com:1080",
+            "https://proxy.example.com:8443",
+            "http://[::1]:8080",
+            "proxy.example.com:3128",
+            "",
+            "http://",
+            "http://user:pa:ss@proxy.example.com:8080/",
+        }) ++ @import("fuzz_corpus").proxy_url.*),
+    });
+}
+
+fn fuzzProxyNoProxy(_: void, smith: *std.testing.Smith) anyerror!void {
+    var list_buffer: [max_no_proxy_bytes + 64]u8 = undefined;
+    const list_len: usize = @intCast(smith.slice(&list_buffer));
+    var host_buffer: [64]u8 = undefined;
+    const host_len: usize = @intCast(smith.slice(&host_buffer));
+    const list = list_buffer[0..list_len];
+    const host = host_buffer[0..host_len];
+
+    const kept = wholeEntriesLen(list, max_no_proxy_bytes);
+    // A value that fits is kept whole; one that does not is cut after a comma,
+    // never inside an entry: the comma itself is not kept.
+    try std.testing.expect(kept <= @min(list.len, max_no_proxy_bytes));
+    try std.testing.expect(kept == list.len or kept == 0 or list[kept] == ',');
+    // Cutting entries can only lose bypass rules, never add one.
+    if (bypasses(list[0..kept], host)) try std.testing.expect(bypasses(list, host));
+    // A host bypasses because it is loopback, because an entry names it or a
+    // parent domain of it, or because of `*`.
+    if (bypasses(list, host)) {
+        const trimmed = std.mem.trim(u8, host, "[]");
+        try std.testing.expect(isLoopback(trimmed) or namedBy(list, trimmed));
+    }
+}
+
+/// Whether `list` holds an entry that names `host`, as `bypasses` reads one:
+/// `*`, or the host itself or a parent domain of it.
+fn namedBy(list: []const u8, host: []const u8) bool {
+    var entries = std.mem.splitScalar(u8, list, ',');
+    while (entries.next()) |raw| {
+        const entry = std.mem.trim(u8, raw, " \t");
+        if (entry.len == 0) continue;
+        if (std.mem.eql(u8, entry, "*")) return true;
+        if (std.mem.findAny(u8, entry, "/:") != null) continue;
+        const domain = std.mem.trimStart(u8, entry, ".");
+        if (domain.len == 0) continue;
+        if (std.ascii.eqlIgnoreCase(host, domain)) return true;
+        if (host.len > domain.len and std.ascii.endsWithIgnoreCase(host, domain) and host[host.len - domain.len - 1] == '.') return true;
+    }
+    return false;
+}
+
+test "a NO_PROXY value cuts only at a comma and never adds a bypass on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzProxyNoProxy, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "example.com,.internal.example.com",
+            "localhost,127.0.0.1,::1",
+            "*",
+            "proxy.test:8080,10.0.0.0/8",
+            "",
+            ",,,",
+            ".example.com",
+        }) ++ @import("fuzz_corpus").proxy_no_proxy.*),
+    });
+}
+
+fn fuzzProxyConnectReply(_: void, smith: *std.testing.Smith) anyerror!void {
+    var buffer: [max_reply_head_bytes + 64]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    const bytes = buffer[0..len];
+    var reader: std.Io.Reader = .fixed(bytes);
+    var head_buffer: [256]u8 = undefined;
+    const head = readReplyHead(&reader, &head_buffer, null) catch return;
+    // A head that reads ends at its blank line, and nothing after it is read.
+    try std.testing.expect(std.mem.endsWith(u8, head, "\r\n\r\n"));
+    try std.testing.expectEqual(bytes.len - head.len, reader.bufferedLen());
+    // The status is either a three-digit code or nothing at all.
+    if (replyStatus(head)) |status| try std.testing.expect(status >= 100 and status <= 999);
+}
+
+test "a CONNECT reply head is read to its blank line or refused on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzProxyConnectReply, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "HTTP/1.1 200 Connection established\r\n\r\n",
+            "HTTP/1.0 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic\r\n\r\n\x16\x03\x01",
+            "HTTP/1.1 502\r\n\r\n",
+            "SSH-2.0-OpenSSH_9.0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\n",
+            "",
+        }) ++ @import("fuzz_corpus").proxy_connect_reply.*),
+    });
+}
+
+test "CONNECT head: the credentials go only in Proxy-Authorization, and none are sent without them" {
     var buf: [256]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try writeConnect(&w, "api.example.com", 443, "Basic dXNlcjpzZWNyZXQ=");
@@ -787,6 +932,7 @@ test "a cancel ends a tunnel that waits for the CONNECT reply, as a cancel" {
     defer client.deinit();
 
     var task = try io.concurrent(tunnelToModelTest, .{ &client, &route });
+    errdefer _ = task.cancel(io) catch {};
     const stream = try server.accept(io);
     defer stream.close(io);
     // Once the whole CONNECT head is here, the tunnel waits for the reply.
@@ -799,6 +945,83 @@ test "a cancel ends a tunnel that waits for the CONNECT reply, as a cancel" {
     const started = std.Io.Clock.Timestamp.now(io, .awake);
     try std.testing.expectError(error.Canceled, task.cancel(io));
     try std.testing.expect(started.untilNow(io).raw.toMilliseconds() < 1_000);
+}
+
+test "a storm of signals does not hold the CONNECT wait past its deadline" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const io = std.testing.io;
+    var ends: [2]std.posix.fd_t = undefined;
+    if (std.posix.errno(std.posix.system.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &ends)) != .SUCCESS) return error.TestUnexpectedResult;
+    defer for (ends) |fd| std.Io.Threaded.closeFd(fd);
+    const timeout_ms: i64 = 400;
+    const wait: ByteWait = .{ .io = io, .fd = ends[0], .started = .now(io, .awake), .timeout = .fromMilliseconds(timeout_ms) };
+    var storm: signal_storm.Storm = .{};
+    try storm.start();
+    defer storm.stop();
+    const started = std.Io.Clock.Timestamp.now(io, .awake);
+    try std.testing.expectError(error.ReplyTimedOut, wait.wait());
+    const waited_ms = started.untilNow(io).raw.toMilliseconds();
+    // The storm signals this thread every 50 ms, so a wait that restarted its
+    // slice on each signal would outlast the deadline by that much per signal.
+    try std.testing.expect(waited_ms >= timeout_ms);
+    try std.testing.expect(waited_ms < timeout_ms + 500);
+}
+
+/// Accepts one connection, reads the CONNECT head, and answers it one byte
+/// every `drip_ms`, so a deadline over the whole reply can be told from one
+/// over each byte. It must not move once started.
+const DripProxy = struct {
+    server: std.Io.net.Server,
+    serving: ?std.Io.Future(@typeInfo(@TypeOf(serveDrip)).@"fn".return_type.?) = null,
+    drip_ms: u32,
+
+    fn serveDrip(server: *std.Io.net.Server, drip_ms: u32) !void {
+        const stream = try server.accept(std.testing.io);
+        defer stream.close(std.testing.io);
+        var in: [512]u8 = undefined;
+        var r = stream.reader(std.testing.io, &in);
+        while (true) {
+            const line = try r.interface.takeDelimiterInclusive('\n');
+            if (std.mem.eql(u8, line, "\r\n")) break;
+        }
+        var out: [1]u8 = undefined;
+        var w = stream.writer(std.testing.io, &out);
+        for ("HTTP/1.1 200 Connection established\r\n\r\n") |byte| {
+            try w.interface.writeAll(&.{byte});
+            try w.interface.flush();
+            try std.testing.io.sleep(.fromMilliseconds(drip_ms), .awake);
+        }
+    }
+
+    fn start(d: *DripProxy, drip_ms: u32) !void {
+        var address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        d.* = .{ .server = try address.listen(std.testing.io, .{ .reuse_address = true }), .drip_ms = drip_ms };
+        d.serving = try std.testing.io.concurrent(serveDrip, .{ &d.server, drip_ms });
+    }
+
+    fn stop(d: *DripProxy) void {
+        if (d.serving) |*f| f.cancel(std.testing.io) catch {};
+        d.server.deinit(std.testing.io);
+    }
+};
+
+test "a CONNECT reply that drips in byte by byte ends at the deadline of the whole reply" {
+    if (comptime !net_connect.tunnels_supported) return error.SkipZigTest;
+    const io = std.testing.io;
+    var proxy: DripProxy = undefined;
+    try proxy.start(60);
+    defer proxy.stop();
+    const route = testRoute(proxy.server.socket.address.getPort());
+    var client = testClient();
+    defer client.deinit();
+
+    const timeout_ms = 200;
+    const started = std.Io.Clock.Timestamp.now(io, .awake);
+    try std.testing.expectError(error.ProxyConnectFailed, tunnelWithin(&client, &route, .{ .bytes = "model.test" }, 443, .fromMilliseconds(timeout_ms)));
+    const waited_ms = started.untilNow(io).raw.toMilliseconds();
+    try std.testing.expect(waited_ms >= timeout_ms);
+    // Each byte under its own deadline would take a whole minute.
+    try std.testing.expect(waited_ms < timeout_ms + 1_000);
 }
 
 test "CONNECT head: an IPv6 target is bracketed" {

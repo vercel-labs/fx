@@ -502,6 +502,12 @@ pub const Registry = struct {
         }
         if (self.session) |old| self.alloc.free(old);
         self.session = replacement;
+        // A restart note not yet posted belongs to the session that closed.
+        if (self.restart_note) |note| {
+            self.alloc.free(note);
+            self.restart_note = null;
+            debug_trace.logf("monitor", "event=restart_note_dropped reason=session_changed", .{});
+        }
         return .{ .departed = departed, .opened = true };
     }
 
@@ -635,6 +641,18 @@ test "the record is taken only when the monitors changed" {
     const none = (try registry.takeChange(std.testing.allocator)).?;
     defer std.testing.allocator.free(none);
     try std.testing.expectEqual(@as(usize, 0), none.len);
+}
+
+test "a restart note not yet posted is dropped when another session opens" {
+    var registry: Registry = .{ .alloc = std.testing.allocator };
+    defer registry.deinit();
+    _ = try registry.followSession("crashed");
+    registry.setRestartNote(try std.testing.allocator.dupe(u8, "the monitors of crashed ended"));
+    // The same session keeps it.
+    _ = try registry.followSession("crashed");
+    try std.testing.expect(registry.restart_note != null);
+    _ = try registry.followSession("other");
+    try std.testing.expect(registry.takeRestartNote(10_000) == null);
 }
 
 test "the restart note is kept once and replaced by a newer one" {

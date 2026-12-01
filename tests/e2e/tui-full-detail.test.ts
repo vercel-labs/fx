@@ -272,7 +272,7 @@ describe("Ctrl+O full detail", () => {
     }
   }, 120_000);
 
-  test.skipIf(!tmuxAvailable())("a failed model call shows as an error in the order it happened, with its details", async () => {
+  test.skipIf(!tmuxAvailable())("a failed model call fx sends again shows as retrying in the order it happened, with its details", async () => {
     const env = setup([rateLimited(), textReply("Recovered answer.", 90, 4, genId(7))]);
     let session: Session | undefined;
     try {
@@ -282,12 +282,14 @@ describe("Ctrl+O full detail", () => {
       expectNoClutter(rows);
       expectInOrder(rows, [
         ["┃ Try the flaky route"],
-        ["Error ·", "rate limited"],
+        ["rate limited · retrying (try 2)"],
         ["gateway", MODEL],
         ["Recovered answer."],
-        [MODEL, "in 90", "out 4", genId(7)],
+        [MODEL, "in 90", "out 4", "recovered on try 2", genId(7)],
         ["Turn ·"],
       ]);
+      // fx sent it again on its own, so the failure is no final error.
+      expect(rows.some((row) => row.includes("Error ·"))).toBe(false);
     } finally {
       await session?.kill();
       env.cleanup();
@@ -324,7 +326,8 @@ describe("Ctrl+O full detail", () => {
       await ask(session, "Try the broken route", "Second try worked.");
       const rows = await fullDetail(session);
       expectNoClutter(rows);
-      expectInOrder(rows, [["┃ Try the broken route"], ["Error ·"], ["gateway", MODEL], ["Second try worked."], [MODEL, "in 30", "out 3", genId(8)]]);
+      expectInOrder(rows, [["┃ Try the broken route"], ["retrying (try 2)"], ["gateway", MODEL], ["Second try worked."], [MODEL, "in 30", "out 3", "recovered on try 2", genId(8)]]);
+      expect(rows.some((row) => row.includes("Error ·"))).toBe(false);
     } finally {
       await session?.kill();
       env.cleanup();
