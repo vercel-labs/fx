@@ -1006,7 +1006,6 @@ pub fn Runtime(comptime App: type) type {
                     syncCatalogMenus(app, agent);
                     settleModelPickerDraft(app);
                 }
-                app.input_runtime.paste.noteDeliveryEnded(io_mod.milliTimestamp());
             }
         }
 
@@ -13160,9 +13159,12 @@ fn testSignInPickerOpen(app: *RoutingFakeApp, picker: TestSignInPicker) bool {
 }
 
 /// Runs the input clock past the point where a sign-in paste with no new
-/// read has stalled.
+/// bytes has stalled: the event loop's next pass sees the paste's last
+/// bytes, and a later pass finds none.
 fn passStalledSignInPaste(app: *RoutingFakeApp) !void {
-    try Runtime(RoutingFakeApp).expireTerminalInputGestures(app, app.agent(), io_mod.milliTimestamp() + 5_000);
+    const now = io_mod.milliTimestamp();
+    try Runtime(RoutingFakeApp).expireTerminalInputGestures(app, app.agent(), now);
+    try Runtime(RoutingFakeApp).expireTerminalInputGestures(app, app.agent(), now + 5_000);
 }
 
 test "app_input_runtime an Esc in a sign-in paste that never ends closes no picker, and a later card still takes typed keys" {
@@ -13225,6 +13227,25 @@ test "app_input_runtime a sign-in paste whose first read holds Ctrl+C answers no
         try feedRoutingBytes(&app, "\r");
         try std.testing.expectEqual(@as(usize, 1), app.wait_card_answers);
     }
+}
+
+test "app_input_runtime a long key-field paste whose reads come with no settle between them never stalls" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.auth.openApiKeyPicker(alloc);
+    const start = io_mod.milliTimestamp();
+    // The event loop settles a delivery only once no more input is ready,
+    // so a long paste's reads can run for seconds with no settle.
+    for ("\x1b[200~abc") |byte| try Runtime(RoutingFakeApp).handleByte(&app, byte, RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).expireTerminalInputGestures(&app, app.agent(), start + 700);
+    for ("def") |byte| try Runtime(RoutingFakeApp).handleByte(&app, byte, RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).expireTerminalInputGestures(&app, app.agent(), start + 1_400);
+    try std.testing.expect(app.input_runtime.paste.active());
+    try feedRoutingBytes(&app, "\x1b[201~");
+
+    try std.testing.expect(app.auth.apiKeyEntryActive());
+    try std.testing.expectEqual(@as(usize, 6), app.auth.pickerView().api_key_mask_count);
 }
 
 test "app_input_runtime control bytes in a key-field paste close nothing, and its text fills the field" {

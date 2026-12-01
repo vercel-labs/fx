@@ -6,6 +6,7 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
+const app_auth_runtime = @import("app_auth_runtime.zig");
 const app_input_runtime = @import("app_input_runtime.zig");
 const clipboard_protocol = @import("../../ui/terminal/clipboard_protocol.zig");
 const debug_trace = @import("../shared/debug_trace.zig");

@@ -144,18 +144,17 @@ pub const State = struct {
         self.seen_bytes_at_last = self.seen_bytes;
     }
 
-    /// Records that a delivery ended at `now_ms`. The event loop settles a
-    /// delivery on every pass, so only one that brought the paste new bytes
-    /// moves its clock.
-    pub fn noteDeliveryEnded(self: *State, now_ms: i64) void {
-        if (!self.active() or self.seen_bytes == self.seen_bytes_at_last) return;
-        self.noteStarted(now_ms);
-    }
-
-    /// Whether the open paste ends because no bytes came for too long.
-    pub fn stalled(self: *const State, now_ms: i64) bool {
+    /// Whether the open paste ends at `now_ms` because no bytes came for too
+    /// long. Each check that finds new bytes since the last one moves the
+    /// paste's clock to `now_ms`, so the clock follows the bytes however the
+    /// caller reads and settles them.
+    pub fn stalled(self: *State, now_ms: i64) bool {
         if (!self.active() or !endsWhenStalled(self.owner)) return false;
         if (self.boundary == .end_candidate) return false;
+        if (self.seen_bytes != self.seen_bytes_at_last) {
+            self.noteStarted(now_ms);
+            return false;
+        }
         return now_ms - self.last_bytes_ms >= sign_in_stall_ms;
     }
 
@@ -447,18 +446,23 @@ pub fn traceUnsupportedBytes(owner: Owner, carried_bytes: usize) void {
     );
 }
 
-test "a sign-in paste stalls when no delivery brings it bytes, however often deliveries end" {
+test "a sign-in paste stalls only after a second with no bytes, however its bytes are read" {
     var state: State = .{};
     defer state.deinit(std.testing.allocator);
-    state.begin(.auth_picker, 64);
+    state.begin(.auth_picker, 1 << 20);
     state.noteStarted(1_000);
-    try state.consumeByte(std.testing.allocator, 'a');
-    state.noteDeliveryEnded(1_100);
-    try std.testing.expect(!state.stalled(2_000));
-    // Empty deliveries, as each event loop pass settles one, move nothing.
-    state.noteDeliveryEnded(1_900);
-    state.noteDeliveryEnded(2_050);
-    try std.testing.expect(state.stalled(2_100));
+    // A long paste streams for three seconds with no settle between its
+    // reads; each check finds new bytes, so the paste never stalls.
+    var now: i64 = 1_000;
+    while (now < 4_000) : (now += 500) {
+        try state.consumeByte(std.testing.allocator, 'k');
+        try std.testing.expect(!state.stalled(now));
+    }
+    // The last bytes came at `now - 500`. Checks that find no new bytes
+    // move nothing, so the paste stalls a second after them.
+    try std.testing.expect(!state.stalled(now));
+    try std.testing.expect(!state.stalled(now + 499));
+    try std.testing.expect(state.stalled(now + 500));
 
     // A composer paste never ends on a stall.
     state.begin(.composer, 64);
