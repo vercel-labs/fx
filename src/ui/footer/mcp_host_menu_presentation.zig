@@ -137,9 +137,12 @@ fn hasTitleGap(p: Projection) bool {
 }
 
 /// A server's screen: its title and lines, the panel's height, made taller
-/// so a waiting sign-in's address is never cut off.
+/// so a waiting sign-in's address is never cut off. It counts every tool, so
+/// typing a tool filter never shrinks the panel.
 fn serverRows(p: Projection, r: menu.Row, width: u16) usize {
-    const l = p.screenLayout(r, width);
+    var unfiltered = p;
+    unfiltered.filter = "";
+    const l = unfiltered.screenLayout(r, width);
     return 1 + @min(l.lines(), menu.server_window + l.waiting);
 }
 
@@ -959,6 +962,29 @@ test "a server's screen: facts, choices with their commands, then tools" {
     // On a tool, Enter does nothing, so the hint doesn't offer it.
     p.state.cursor = 2;
     try testing.expectEqualStrings("↑↓ navigate     esc back", hintVariants(p)[0]);
+}
+
+test "a tool filter on a server's screen keeps the panel's height" {
+    var gh = testStatus("github", .ready);
+    gh.tools = 4;
+    const rows = [_]menu.Row{.{ .status = gh, .target = "https://h/mcp" }};
+    const tools = [_]menu.Tool{
+        .{ .name = "create_issue", .description = "" },
+        .{ .name = "search_code", .description = "" },
+        .{ .name = "list_issues", .description = "" },
+        .{ .name = "get_file", .description = "" },
+    };
+    var p: Projection = .{ .rows = &rows, .tools = .{ .ready = &tools } };
+    menu.open(&p.state);
+    _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+    const full = menuRowCount(p, 88, max_inline_rows);
+    for ([_][]const u8{ "issue", "get", "nothing-matches" }) |filter| {
+        p.filter = filter;
+        try testing.expectEqual(full, menuRowCount(p, 88, max_inline_rows));
+        const text = try render(p, 88);
+        defer testing.allocator.free(text);
+        try testing.expect(std.mem.find(u8, text, "create_issue") == null or std.mem.eql(u8, filter, "issue"));
+    }
 }
 
 test "a server's screen says what fx left out of its tool list, between its status and its protocol" {

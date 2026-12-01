@@ -1,7 +1,8 @@
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import {
+  appendFileSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -24,6 +25,7 @@ import {
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
+  shellQuote,
 } from "./tmux-helpers";
 
 const ENABLED = process.env.FX_TUI_PERFORMANCE === "1";
@@ -37,6 +39,10 @@ const BACKGROUND_WORK_BUDGETS_MS = { p50: 12, p90: 17, p95: 17 } as const;
 const EXTERNAL_REFRESH_BUDGETS_MS = { p50: 17, p90: 17, p95: 17 } as const;
 const ACTIVE_TURN_DESCRIPTOR_BUDGET = 7;
 const TIMEOUT = 60_000;
+const TAPE_FRAME_WAIT_TIMEOUT_MS = 100;
+// After the query, a frame repaints only the changed cells, so the marker is
+// the part of the new `↓ 139 more` row that differs from the row before it.
+const SKILLS_QUERY_TAPE_MARKER = "139 more";
 
 const LOCAL_MENU_ACTIONS = [
   { name: "helpOpen", command: "/help", marker: "[All]  General" },
@@ -134,14 +140,14 @@ function readCompleteTape(path: string): TapeFrame[] {
 }
 
 function stripTerminalEscapes(text: string): string {
-  return text.replace(/\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07/g, "");
+  return text.replace(/\x1b\[[0-9:;<=>?]*[ -\/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
 }
 
 function frameLatency(
   frames: readonly TapeFrame[],
   fromIndex: number,
   contentMarker?: string,
-): { firstPaint: number; contentReady: number } {
+): { firstPaint: number; contentReady: number } | undefined {
   const inputIndex = frames.findIndex((frame, index) =>
     index >= fromIndex && frame.kind === 2
   );
@@ -166,6 +172,8 @@ function frameLatency(
       return { firstPaint, contentReady: elapsed };
     }
   }
+  // A marker that is not on the tape yet is not a result: the caller re-reads.
+  if (contentMarker !== undefined) return undefined;
   if (firstPaint !== undefined && lastPaint !== undefined) {
     return { firstPaint, contentReady: lastPaint };
   }
@@ -184,17 +192,21 @@ async function measureAction(
   action();
   await waitReady();
   // fx writes each tape frame after handing the bytes to the terminal, and the
-  // default tape has no per-frame ready signal; bound the re-read to 100 ms.
-  const deadline = Date.now() + 100;
+  // default tape has no per-frame ready signal, so the re-read is bounded.
+  const deadline = Date.now() + TAPE_FRAME_WAIT_TIMEOUT_MS;
   let lastError: unknown;
   while (true) {
     try {
-      return frameLatency(readCompleteTape(tapePath), fromIndex, contentMarker);
+      const latency = frameLatency(readCompleteTape(tapePath), fromIndex, contentMarker);
+      if (latency !== undefined) return latency;
+      lastError = new Error(
+        `recording did not contain content-ready stdout after input; marker=${JSON.stringify(contentMarker)}`,
+      );
     } catch (error) {
       lastError = error;
-      if (Date.now() >= deadline) throw lastError;
-      await Bun.sleep(1);
     }
+    if (Date.now() >= deadline) throw lastError;
+    await Bun.sleep(1);
   }
 }
 
@@ -433,7 +445,7 @@ test.skipIf(!tmuxAvailable())(
     let session: TmuxSession | null = null;
     try {
       session = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: fixture.workspace,
         env: {
           HOME: fixture.home,
@@ -476,7 +488,7 @@ test.skipIf(!tmuxAvailable())(
     let active: TmuxSession | null = null;
     try {
       active = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: fixture.workspace,
         env: {
           HOME: undefined,
@@ -524,7 +536,7 @@ test.skipIf(!tmuxAvailable())(
     let active: TmuxSession | null = null;
     try {
       active = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: fixture.workspace,
         env: {
           HOME: fixture.home,
@@ -582,7 +594,7 @@ test.skipIf(!tmuxAvailable())(
     let active: TmuxSession | null = null;
     try {
       active = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: fixture.workspace,
         env: {
           HOME: linkedHome,
@@ -690,7 +702,7 @@ test.skipIf(!ENABLED || !tmuxAvailable())(
     let session: TmuxSession | null = null;
     try {
       session = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: fixture.workspace,
         env: {
           HOME: fixture.home,
@@ -798,6 +810,7 @@ test.skipIf(!ENABLED || !tmuxAvailable())(
           cycle + 1,
         );
         await session.sendLiteralText("/skills");
+        await session.waitForPane((pane) => composerContains(pane, "/skills"), TIMEOUT);
         const open = await measureAction(
           fixture.tapePath,
           () => session!.sendKeysImmediate(["Enter"]),
@@ -808,7 +821,7 @@ test.skipIf(!ENABLED || !tmuxAvailable())(
           fixture.tapePath,
           () => session!.sendLiteralImmediate("needle"),
           () => session!.waitForText("↓ 139 more", TIMEOUT),
-          "↓ 139 more",
+          SKILLS_QUERY_TAPE_MARKER,
         );
         session.sendKeysImmediate(["Escape"]);
         await session.waitForComposer(TIMEOUT);
@@ -864,7 +877,7 @@ test.skipIf(!ENABLED || !tmuxAvailable())(
               pane.includes("show available slash commands"),
             TIMEOUT,
           ),
-          "┃ /he",
+          "show available slash commands",
         );
         await closeSurface(session, "show available slash commands");
         if (cycle >= WARMUPS) {
@@ -884,7 +897,7 @@ test.skipIf(!ENABLED || !tmuxAvailable())(
           fixture.tapePath,
           () => session!.sendLiteralImmediate("needle"),
           () => session!.waitForText("↓ 139 more", TIMEOUT),
-          "↓ 139 more",
+          SKILLS_QUERY_TAPE_MARKER,
         );
         await closeSurface(session, "skills   < All >");
         if (cycle >= WARMUPS) {
@@ -907,6 +920,7 @@ test.skipIf(!ENABLED || !tmuxAvailable())(
       for (const action of LOCAL_MENU_ACTIONS) {
         for (let cycle = 0; cycle < WARMUPS + SAMPLES; cycle += 1) {
           await session.sendLiteralText(action.command);
+          await session.waitForPane((pane) => composerContains(pane, action.command), TIMEOUT);
           const before = await session.capturePane();
           const open = await measureAction(
             fixture.tapePath,
@@ -1064,7 +1078,7 @@ test.skipIf(!LIVE_ENABLED || !tmuxAvailable())(
     let session: TmuxSession | null = null;
     try {
       session = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: fixture.workspace,
         env: {
           HOME: fixture.home,
@@ -1114,3 +1128,133 @@ test.skipIf(!LIVE_ENABLED || !tmuxAvailable())(
   },
   180_000,
 );
+
+describe("tape helpers", () => {
+  function tapeFrames(rows: { kind: number; deltaMs: number; text: string }[]): TapeFrame[] {
+    return rows.map((row, offset) => ({
+      index: offset + 1,
+      deltaMs: row.deltaMs,
+      kind: row.kind,
+      payload: Buffer.from(row.text),
+    }));
+  }
+
+  test("stripTerminalEscapes removes CSI sequences with SGR, colons, private markers, and intermediates", () => {
+    expect(stripTerminalEscapes("\x1b[1;31mred\x1b[0m")).toBe("red");
+    expect(stripTerminalEscapes("\x1b[38:2::255:0:0m[All]")).toBe("[All]");
+    expect(stripTerminalEscapes("\x1b[>4;2m[All]")).toBe("[All]");
+    expect(stripTerminalEscapes("\x1b[0 q[All]")).toBe("[All]");
+  });
+
+  test("stripTerminalEscapes removes OSC sequences ended by BEL or by ST", () => {
+    expect(stripTerminalEscapes("\x1b]0;title\x07[All]")).toBe("[All]");
+    expect(stripTerminalEscapes("[All]\x1b]7501;state=idle\x1b\\")).toBe("[All]");
+  });
+
+  test("frameLatency reports a marker that is in the first paint", () => {
+    const frames = tapeFrames([
+      { kind: 2, deltaMs: 0, text: "/help" },
+      { kind: 1, deltaMs: 3, text: "[All]  General" },
+      { kind: 1, deltaMs: 9, text: "tail" },
+    ]);
+    expect(frameLatency(frames, 0, "[All]  General")).toEqual({ firstPaint: 3, contentReady: 3 });
+  });
+
+  test("frameLatency waits for a marker in a later paint and reports that paint's time", () => {
+    const partial = tapeFrames([
+      { kind: 2, deltaMs: 0, text: "/skills" },
+      { kind: 1, deltaMs: 2, text: "skills header" },
+    ]);
+    expect(frameLatency(partial, 0, "generation-skill-1")).toBeUndefined();
+
+    const complete = tapeFrames([
+      { kind: 2, deltaMs: 0, text: "/skills" },
+      { kind: 1, deltaMs: 2, text: "skills header" },
+      { kind: 1, deltaMs: 25, text: "generation-skill-1" },
+      { kind: 1, deltaMs: 10, text: "late tail" },
+    ]);
+    expect(frameLatency(complete, 0, "generation-skill-1")).toEqual({ firstPaint: 2, contentReady: 27 });
+  });
+
+  test("frameLatency matches a marker that an escape splits in the raw bytes", () => {
+    const frames = tapeFrames([
+      { kind: 2, deltaMs: 0, text: "/help" },
+      { kind: 1, deltaMs: 4, text: "[All]\x1b[38:2::255:0:0m  General" },
+      { kind: 1, deltaMs: 5, text: "tail" },
+    ]);
+    expect(frameLatency(frames, 0, "[All]  General")).toEqual({ firstPaint: 4, contentReady: 4 });
+  });
+
+  test("frameLatency returns no result when the marker never appears", () => {
+    const frames = tapeFrames([
+      { kind: 2, deltaMs: 0, text: "/help" },
+      { kind: 1, deltaMs: 2, text: "unrelated" },
+    ]);
+    expect(frameLatency(frames, 0, "MARKER_THAT_NEVER_APPEARS")).toBeUndefined();
+  });
+
+  function tapeHeader(): Buffer {
+    return Buffer.concat([
+      Buffer.from("FXTP\x01", "binary"),
+      Buffer.alloc(2 + 2 + 8),
+      Buffer.from([0]),
+    ]);
+  }
+
+  function tapeFrameBytes(kind: number, deltaMs: number, text: string): Buffer {
+    const payload = Buffer.from(text);
+    const head = Buffer.alloc(9);
+    head.writeInt32LE(deltaMs, 0);
+    head.writeUInt8(kind, 4);
+    head.writeUInt32LE(payload.length, 5);
+    return Buffer.concat([head, payload]);
+  }
+
+  test("measureAction returns the latency of a marker written late, after a half-written tail", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tape-helpers-"));
+    const tapePath = join(dir, "tape.fxtape");
+    let late: ReturnType<typeof setTimeout> | undefined;
+    try {
+      writeFileSync(tapePath, tapeHeader());
+      const marker = tapeFrameBytes(1, 3, "[All]  General");
+      const latency = await measureAction(
+        tapePath,
+        () => {
+          appendFileSync(tapePath, tapeFrameBytes(2, 0, "/help"));
+          appendFileSync(tapePath, tapeFrameBytes(1, 2, "skills header"));
+          appendFileSync(tapePath, marker.subarray(0, 12));
+          late = setTimeout(() => appendFileSync(tapePath, marker.subarray(12)), 5);
+        },
+        async () => {},
+        "[All]  General",
+      );
+      expect(latency).toEqual({ firstPaint: 2, contentReady: 5 });
+    } finally {
+      clearTimeout(late);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("measureAction throws naming the marker when the tape never gets it", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tape-helpers-"));
+    const tapePath = join(dir, "tape.fxtape");
+    try {
+      writeFileSync(tapePath, tapeHeader());
+      const started = Date.now();
+      await expect(
+        measureAction(
+          tapePath,
+          () => {
+            appendFileSync(tapePath, tapeFrameBytes(2, 0, "/help"));
+            appendFileSync(tapePath, tapeFrameBytes(1, 2, "unrelated"));
+          },
+          async () => {},
+          "MARKER_THAT_NEVER_APPEARS",
+        ),
+      ).rejects.toThrow("MARKER_THAT_NEVER_APPEARS");
+      expect(Date.now() - started).toBeGreaterThanOrEqual(TAPE_FRAME_WAIT_TIMEOUT_MS);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

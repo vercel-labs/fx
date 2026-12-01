@@ -794,13 +794,13 @@ test "activity surface painter blinks the live bullet with the thinking row" {
     // A retry status blinks its bullet in step with the thinking row, and
     // its text holds still.
     _ = try paintActivityIntoSurface(&hidden.surface, .{
-        .label = "• Gateway error · retrying · attempt 2",
+        .label = "• Gateway error · retrying (try 2)",
         .style = .live,
         .shimmer_pos = -render_request.animation_padding,
         .thinking_blink = false,
     });
     _ = try paintActivityIntoSurface(&visible.surface, .{
-        .label = "• Gateway error · retrying · attempt 2",
+        .label = "• Gateway error · retrying (try 2)",
         .style = .live,
         .shimmer_pos = 4,
         .thinking_blink = true,

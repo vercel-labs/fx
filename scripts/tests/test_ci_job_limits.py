@@ -1,26 +1,20 @@
-"""Checks two rules for every job in .github/workflows/ci.yml.
+"""Checks the job rules of the workflows in .github/workflows.
 
-Each job sets `timeout-minutes`, so a hung step stops long before GitHub's
-6-hour default. Each job that downloads the `fx-linux-x86_64` build runs on
-the same runner image as the `build` job that makes it, because that fx links
-the image's glibc.
+Every job that runs steps, in every workflow, sets `timeout-minutes`, so a
+hung step stops long before GitHub's 6-hour default. In ci.yml, each job that
+downloads the `fx-linux-x86_64` build runs on the same runner image as the
+`build` job that makes it, because that fx links the image's glibc.
 """
 
 from __future__ import annotations
 
 import fnmatch
-import pathlib
 import re
 import unittest
 
-CI = pathlib.Path(__file__).resolve().parents[2] / ".github" / "workflows" / "ci.yml"
+from scripts.tests.workflow_text import WORKFLOWS, workflow_files, workflow_jobs
 
-
-def jobs(workflow: str) -> dict[str, str]:
-    """Maps each job id to the text of its body."""
-    body = workflow.split("\njobs:\n", 1)[1]
-    parts = re.split(r"(?m)^  ([A-Za-z0-9_-]+):[ \t]*(?:#.*)?\n", body)
-    return dict(zip(parts[1::2], parts[2::2]))
+CI = WORKFLOWS / "ci.yml"
 
 
 def job_key(job: str, key: str) -> str | None:
@@ -44,17 +38,29 @@ def downloads_fx_build(job: str) -> bool:
 
 
 def problems(workflow: str) -> list[str]:
-    found = []
-    all_jobs = jobs(workflow)
+    found = [f"{name} has no timeout-minutes" for name in unlimited_jobs(workflow)]
+    all_jobs = workflow_jobs(workflow)
     build_image = job_key(all_jobs["build"], "runs-on")
     for name, job in all_jobs.items():
-        limit = job_key(job, "timeout-minutes")
-        if limit is None or not limit.isdigit() or int(limit) < 1:
-            found.append(f"{name} has no timeout-minutes")
         if name != "build" and downloads_fx_build(job):
             image = job_key(job, "runs-on")
             if image != build_image:
                 found.append(f"{name} downloads fx-linux-x86_64 on {image}, not on build's {build_image}")
+    return found
+
+
+def unlimited_jobs(workflow: str) -> list[str]:
+    """Every job of `workflow` that runs steps and has no time limit. A job
+    that calls a reusable workflow takes no `timeout-minutes`; its own
+    workflow's jobs carry the limits."""
+    found = []
+    for name, job in workflow_jobs(workflow).items():
+        if job_key(job, "uses") is not None:
+            continue
+        limit = job_key(job, "timeout-minutes")
+        # isdigit() alone also accepts digits such as "²" or "١٠".
+        if limit is None or not (limit.isascii() and limit.isdigit()) or int(limit) < 1:
+            found.append(name)
     return found
 
 
@@ -95,8 +101,50 @@ class CiJobLimitTests(unittest.TestCase):
                 broken = moved[:name] + written + moved[name + len(line) :]
                 self.assertIn("drivers downloads fx-linux-x86_64 on ubuntu-latest, not on build's ubuntu-24.04", problems(broken))
 
+    def test_every_job_in_every_workflow_has_a_time_limit(self) -> None:
+        self.assertGreater(len(workflow_files()), 10)
+        for path in workflow_files():
+            with self.subTest(path.name):
+                self.assertEqual([], unlimited_jobs(path.read_text(encoding="utf-8")))
+
+    def test_a_limit_that_is_not_a_positive_whole_number_is_found(self) -> None:
+        for limit in ("0", "-5", "1.5", "ten", "²", "١٠"):
+            with self.subTest(limit=limit):
+                workflow = f"on: push\njobs:\n  a:\n    runs-on: ubuntu-24.04\n    timeout-minutes: {limit}\n    steps: []\n"
+                self.assertEqual(["a"], unlimited_jobs(workflow))
+
+    def test_a_top_level_key_after_jobs_ends_the_last_job(self) -> None:
+        workflow = "on: push\njobs:\n  a:\n    runs-on: ubuntu-24.04\n    steps: []\nother:\n    timeout-minutes: 5\n"
+        self.assertEqual(["a"], unlimited_jobs(workflow))
+
+    def test_a_workflow_with_no_job_read_fails(self) -> None:
+        for workflow in (
+            "on: push\njobs:\n    a:\n        runs-on: ubuntu-24.04\n        steps: []\n",
+            "on: push\n",
+        ):
+            with self.subTest(workflow=workflow):
+                with self.assertRaises(AssertionError):
+                    unlimited_jobs(workflow)
+
+    def test_the_time_limit_rule_lives_in_one_place(self) -> None:
+        # problems() takes its time limits from unlimited_jobs(), so a check
+        # of its own cannot come back with another rule: it would let a "²"
+        # limit raise, or flag a reusable workflow call.
+        workflow = (
+            "on:\n  pull_request:\njobs:\n"
+            "  build:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 30\n    steps:\n      - run: make\n"
+            "  odd:\n    runs-on: ubuntu-24.04\n    timeout-minutes: \u00b2\n    steps:\n      - run: make\n"
+            "  call:\n    uses: ./.github/workflows/other.yml\n"
+        )
+        self.assertEqual(["odd"], unlimited_jobs(workflow))
+        self.assertEqual(["odd has no timeout-minutes"], problems(workflow))
+
+    def test_a_reusable_workflow_call_needs_no_time_limit(self) -> None:
+        workflow = "on: push\njobs:\n  gate:\n    uses: ./.github/workflows/ci.yml\n  run:\n    runs-on: ubuntu-24.04\n    steps: []\n"
+        self.assertEqual(["run"], unlimited_jobs(workflow))
+
     def test_the_build_job_still_makes_the_fx_build(self) -> None:
-        build = jobs(CI.read_text(encoding="utf-8"))["build"]
+        build = workflow_jobs(CI.read_text(encoding="utf-8"))["build"]
         self.assertRegex(build, r"(?m)^\s+name: fx-linux-x86_64[ \t]*$")
         self.assertEqual("ubuntu-24.04", job_key(build, "runs-on"))
 

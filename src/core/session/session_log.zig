@@ -16,6 +16,8 @@ const session_replay = @import("session_replay.zig");
 const result_store = @import("result_store.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
 const json_decode = @import("../shared/json_decode.zig");
+const json_depth = @import("../shared/json_depth.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const private_file_permissions = std.Io.File.Permissions.fromMode(0o600);
 
 const Allocator = std.mem.Allocator;
@@ -1408,11 +1410,12 @@ pub const ConversationTurnBuilder = struct {
         for (self.calls.items) |call| {
             if (std.mem.eql(u8, call.id, value.call_id)) return error.InvalidConversationFrame;
         }
+        const saved = types.savedArguments(value.arguments_json, value.argument_integrity);
         const call = try types.dupeToolCall(self.alloc, .{
             .id = value.call_id,
             .name = value.tool_name,
-            .arguments_json = value.arguments_json,
-            .argument_integrity = value.argument_integrity,
+            .arguments_json = saved.arguments_json,
+            .argument_integrity = saved.argument_integrity,
             .provisional_id = value.provisional_id,
             .provider_result = value.provider_result,
             .final_identity = value.final_identity,
@@ -1492,6 +1495,14 @@ pub const ConversationTurnBuilder = struct {
         const result = self.findResult(call_id) orelse return false;
         if (!std.mem.eql(u8, result.tool_name, "read_tool_result") or result.opened_record != null) return false;
         result.opened_record = try types.dupeOpenedRecord(self.alloc, record);
+        return true;
+    }
+
+    pub fn attachDisplayOutput(self: *ConversationTurnBuilder, call_id: []const u8, display_output: []const u8) !bool {
+        const result = self.findResult(call_id) orelse return false;
+        if (result.status != .failure or result.display_output != null) return false;
+        if (display_output.len == 0 or std.mem.eql(u8, display_output, result.output)) return false;
+        result.display_output = try self.alloc.dupe(u8, display_output);
         return true;
     }
 
@@ -1967,6 +1978,21 @@ test "a subagent start marks only the turn's subagent result it names (D101)" {
     try std.testing.expect(!results[1].subagent_started);
 }
 
+test "a saved tool call nested past the stringify limit loads as malformed JSON" {
+    const alloc = std.testing.allocator;
+    const at_limit = text_utils.repeat("[", json_depth.stringify_max_depth) ++ text_utils.repeat("]", json_depth.stringify_max_depth);
+    const past_limit = text_utils.repeat("[", json_depth.stringify_max_depth + 1) ++ text_utils.repeat("]", json_depth.stringify_max_depth + 1);
+    var builder = ConversationTurnBuilder.init(alloc);
+    defer builder.deinit();
+    try builder.begin(.{ .text = "question" });
+    try builder.appendToolCall(.{ .call_id = "past", .tool_name = "tool", .arguments_json = past_limit });
+    try builder.appendToolCall(.{ .call_id = "limit", .tool_name = "tool", .arguments_json = at_limit });
+    try std.testing.expectEqualStrings("{}", builder.calls.items[0].arguments_json);
+    try std.testing.expectEqual(types.ToolArgumentIntegrity.malformed_json, builder.calls.items[0].argument_integrity);
+    try std.testing.expectEqualStrings(at_limit, builder.calls.items[1].arguments_json);
+    try std.testing.expectEqual(types.ToolArgumentIntegrity.valid, builder.calls.items[1].argument_integrity);
+}
+
 test "reasoning-only checkpoint coverage and replay count the same completed unit" {
     const alloc = std.testing.allocator;
     const replay = types.ProviderReplay{ .source = .{ .provider = .gateway, .model = "test" }, .parts_json = "[{\"type\":\"reasoning\",\"text\":\"\"}]" };
@@ -2091,6 +2117,9 @@ fn dupeConversationToolResult(
         value.output_bytes orelse value.stored_bytes,
     ) orelse return error.ConversationSizeOverflow;
     const opened_record = try types.dupeOpenedRecord(alloc, value.opened_record);
+    errdefer types.freeOpenedRecord(alloc, opened_record);
+    const display_output = if (value.display_output) |d| try alloc.dupe(u8, d) else null;
+    errdefer if (display_output) |d| alloc.free(d);
     return .{
         .tool_call_id = call_id,
         .tool_name = tool_name,
@@ -2112,6 +2141,7 @@ fn dupeConversationToolResult(
         .terminal_action_presentation = value.terminal_action_presentation,
         .subagent_started = value.subagent_started,
         .opened_record = opened_record,
+        .display_output = display_output,
     };
 }
 
@@ -2135,6 +2165,7 @@ fn freeConversationToolResult(
         types.freeCommandOutputReplay(alloc, replay);
     }
     types.freeOpenedRecord(alloc, result.opened_record);
+    if (result.display_output) |d| alloc.free(d);
 }
 
 fn latestConversationCheckpointIndex(history: []const session.HistoryTurn) usize {

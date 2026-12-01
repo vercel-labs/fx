@@ -169,7 +169,9 @@ type PtyMode =
   | "alt_screen_close_no_sighup"
   | "turn_close_no_sighup"
   | "turn_close_with_sighup"
-  | "turn_sighup_direct";
+  | "turn_sighup_direct"
+  | "closed_before_launch"
+  | "closed_before_launch_zero_size";
 
 async function runPtyScenario(
   caseName: string,
@@ -220,7 +222,12 @@ use_ctty = mode in (
 )
 
 master, slave = pty.openpty()
-fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 100, 0, 0))
+rows, cols = (0, 0) if mode.endswith("_zero_size") else (32, 100)
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+if mode.startswith("closed_before_launch"):
+    # The terminal hangs up before fx starts.
+    os.close(master)
+    master = -1
 
 def preexec():
     # Use a new session without TIOCSCTTY for hup=false scenarios so the pty is
@@ -237,7 +244,8 @@ def preexec():
         os.close(err_fd)
     if slave > 2:
         os.close(slave)
-    os.close(master)
+    if master >= 0:
+        os.close(master)
 
 proc = subprocess.Popen([fx_bin], cwd=cwd, preexec_fn=preexec, close_fds=False)
 os.close(slave)
@@ -375,7 +383,7 @@ print(json.dumps({"exitCode": rc, "signal": sig}))
 // macOS 15 revokes a terminal so that it polls readable and every read fails
 // with EIO. Linux cannot revoke a PTY, so this state runs only on macOS: the
 // paste-wait case is in tests/e2e/mcp-auth.test.ts, and the rule is pinned by
-// the goneFromEvidence tests in src/ui/terminal/terminal.zig.
+// the goneFromEvidence tests in src/core/shared/terminal_hangup.zig.
 const READABLE_REVOKED_REASON = "macOS 15 readable-only revoke cannot be forced on a Linux PTY; covered by the macOS e2e test and goneFromEvidence unit tests";
 
 // Explicit reason for model states that require an unimplemented FX_TEST_*
@@ -551,5 +559,33 @@ describe("TerminalHangup TLA+ spec-to-code driver", () => {
       }
     },
     TIMEOUT_MS * 3,
+  );
+
+  // Not a state of its own in design-a: the terminal is already gone when
+  // startup checks it, so the launch must end as quietly as a startup hang-up.
+  // Linux reports such a pty as not a terminal, which must not read as a pipe.
+  test.skipIf(!PYTHON)(
+    "a terminal that hung up before launch ends the launch quietly",
+    async () => {
+      const observed = await runPtyScenario("closed-before-launch", "closed_before_launch");
+      expect(observed.stderr).toBe("");
+      expect(observed.crashReport).toBe(false);
+      const isQuietExit = observed.exitCode === 0 || observed.signal === 1 || observed.exitCode === 129;
+      expect(isQuietExit, `exit=${observed.exitCode} sig=${observed.signal}`).toBe(true);
+    },
+    TIMEOUT_MS,
+  );
+
+  // The pty has a 0x0 size and hangs up before launch. Plain fx must exit 0
+  // with nothing on stderr, not start a layout on a size it cannot read.
+  test.skipIf(!PYTHON)(
+    "plain fx on a terminal that hung up with a 0x0 size exits 0 with empty stderr",
+    async () => {
+      const observed = await runPtyScenario("closed-before-launch-0x0", "closed_before_launch_zero_size");
+      expect(observed.stderr).toBe("");
+      expect(observed.crashReport).toBe(false);
+      expect(observed.exitCode).toBe(0);
+    },
+    TIMEOUT_MS,
   );
 });

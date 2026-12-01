@@ -178,9 +178,14 @@ function createRuntime(options) {
   let coreOutput;
   let outputError;
   const exited = new Promise((resolve) => { exitedResolve = resolve; });
+  // A character cut between two stderr chunks waits for the next chunk; the end of the stream flushes the rest.
+  const stderrDecoder = new TextDecoder();
+  const warnStderr = (text) => { if (text) console.warn(text); };
   const markExited = (code) => {
     if (exitCode !== null) return;
     exitCode = code;
+    // A host's console.warn may throw here; that must not keep `exited` from settling with `code`.
+    try { warnStderr(stderrDecoder.decode()); } catch {}
     exitedResolve(code);
   };
   const memory = () => instance.exports.memory;
@@ -234,7 +239,7 @@ function createRuntime(options) {
         });
       }
       else if (typeof options.stderr === "function") options.stderr(chunk);
-      else console.warn(decoder.decode(chunk));
+      else warnStderr(stderrDecoder.decode(chunk, { stream: true }));
     }
     writeU32(nwritten, total);
     return 0;

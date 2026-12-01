@@ -207,7 +207,6 @@ pub fn fetch(alloc: Allocator, initial: url_policy.ValidatedUrl, options: FetchO
             const final_url = try alloc.dupe(u8, current.retrieval_url);
             errdefer alloc.free(final_url);
             const content_type = if (response.content_type) |mime| try alloc.dupe(u8, mime) else null;
-            errdefer if (content_type) |mime| alloc.free(mime);
             return .{ .success = .{
                 .final_url = final_url,
                 .status = response.status,
@@ -224,11 +223,16 @@ pub fn fetch(alloc: Allocator, initial: url_policy.ValidatedUrl, options: FetchO
             } };
         }
 
+        const final_url = try alloc.dupe(u8, current.retrieval_url);
+        errdefer alloc.free(final_url);
+        const body = try alloc.dupe(u8, response.body);
+        errdefer alloc.free(body);
+        const content_type = if (response.content_type) |mime| try alloc.dupe(u8, mime) else null;
         return .{ .success = .{
-            .final_url = try alloc.dupe(u8, current.retrieval_url),
+            .final_url = final_url,
             .status = response.status,
-            .body = try alloc.dupe(u8, response.body),
-            .content_type = if (response.content_type) |mime| try alloc.dupe(u8, mime) else null,
+            .body = body,
+            .content_type = content_type,
         } };
     }
 
@@ -307,12 +311,16 @@ fn resolveAddresses(alloc: Allocator, target: url_policy.ValidatedUrl, options: 
 }
 
 fn cloneUrl(alloc: Allocator, source: url_policy.ValidatedUrl) !url_policy.ValidatedUrl {
+    const canonical_host = try alloc.dupe(u8, source.canonical_host);
+    errdefer alloc.free(canonical_host);
+    const path_query = try alloc.dupe(u8, source.path_query);
+    errdefer alloc.free(path_query);
     return .{
         .scheme = source.scheme,
-        .canonical_host = try alloc.dupe(u8, source.canonical_host),
+        .canonical_host = canonical_host,
         .port = source.port,
         .explicit_port = source.explicit_port,
-        .path_query = try alloc.dupe(u8, source.path_query),
+        .path_query = path_query,
         .retrieval_url = try alloc.dupe(u8, source.retrieval_url),
         .literal_address = source.literal_address,
     };
@@ -1401,6 +1409,14 @@ fn connectPinned(address: IpAddress, options: FetchOptions) !posix.fd_t {
     };
 }
 
+/// The errno for a socket error code, or null when the code does not fit the
+/// errno type. A socket error is an errno, so only a bad value gets here.
+fn errnoFromCode(code: c_int) ?posix.E {
+    const Backing = @typeInfo(posix.E).@"enum".tag_type;
+    const backing = std.math.cast(Backing, code) orelse return null;
+    return @fromBackingInt(backing);
+}
+
 fn classifyConnectErrno(err: posix.E) anyerror {
     return switch (err) {
         .CONNREFUSED => error.ConnectionRefused,
@@ -1501,7 +1517,11 @@ fn checkSocketError(fd: posix.fd_t) !void {
     var len: std.c.socklen_t = @sizeOf(c_int);
     if (std.c.getsockopt(fd, posix.SOL.SOCKET, posix.SO.ERROR, &value, &len) != 0) return error.ConnectionFailed;
     if (value == 0) return;
-    const socket_error: posix.E = @fromBackingInt(@intCast(value));
+    return connectErrorFromCode(value);
+}
+
+fn connectErrorFromCode(code: c_int) anyerror {
+    const socket_error = errnoFromCode(code) orelse return error.ConnectionFailed;
     return classifyConnectErrno(socket_error);
 }
 
@@ -1831,7 +1851,11 @@ fn pollSocketError(fd: posix.fd_t) !void {
     if (std.c.getsockopt(fd, posix.SOL.SOCKET, posix.SO.ERROR, &value, &len) != 0)
         return error.UnexpectedClose;
     if (value == 0) return error.UnexpectedClose;
-    const socket_error: posix.E = @fromBackingInt(@intCast(value));
+    return pollErrorFromCode(value);
+}
+
+fn pollErrorFromCode(code: c_int) anyerror {
+    const socket_error = errnoFromCode(code) orelse return error.UnexpectedClose;
     return switch (socket_error) {
         .CONNREFUSED => error.ConnectionRefused,
         .CONNRESET => error.ConnectionResetByPeer,
@@ -4039,6 +4063,15 @@ test "web_fetch socket errno classifiers preserve named causes" {
     try std.testing.expectEqual(SyscallErrorAction.retry, classifyReadErrno(.INTR));
     try std.testing.expectEqual(SyscallErrorAction.retry, classifyWriteErrno(.AGAIN));
     try std.testing.expectEqual(SyscallErrorAction.retry, classifyWriteErrno(.INTR));
+}
+
+test "web_fetch socket error outside the errno range keeps each caller's unknown-cause error" {
+    try std.testing.expectEqual(@as(anyerror, error.ConnectionFailed), connectErrorFromCode(70000));
+    try std.testing.expectEqual(@as(anyerror, error.ConnectionFailed), connectErrorFromCode(-1));
+    try std.testing.expectEqual(@as(anyerror, error.UnexpectedClose), pollErrorFromCode(70000));
+    try std.testing.expectEqual(@as(anyerror, error.UnexpectedClose), pollErrorFromCode(-1));
+    try std.testing.expectEqual(@as(anyerror, error.ConnectionRefused), connectErrorFromCode(@as(c_int, @backingInt(posix.E.CONNREFUSED))));
+    try std.testing.expectEqual(@as(anyerror, error.ConnectionRefused), pollErrorFromCode(@as(c_int, @backingInt(posix.E.CONNREFUSED))));
 }
 
 const InterruptingRead = struct {

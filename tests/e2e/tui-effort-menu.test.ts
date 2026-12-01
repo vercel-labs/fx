@@ -19,6 +19,7 @@ import {
   startDynamicFakeGateway,
   TmuxSession,
   tmuxAvailable,
+  shellQuote,
 } from "./tmux-helpers";
 import { catalogMenuItemCount } from "./tui-render-assertions";
 
@@ -97,7 +98,7 @@ async function launch(options: {
   const trace = join(root, "trace.log");
   const stderrPath = join(root, "stderr.log");
   const session = await TmuxSession.create({
-    cmd: options.args ? `${JSON.stringify(FX_BIN)} ${options.args}` : FX_BIN,
+    cmd: options.args ? `${JSON.stringify(FX_BIN)} ${options.args}` : shellQuote(FX_BIN),
     cwd: workspace,
     stderrPath,
     isolated: true,

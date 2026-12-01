@@ -11,7 +11,14 @@ import tempfile
 import textwrap
 import unittest
 
-from scripts.tests.workflow_text import JOB_END, workflow_job, workflow_step
+from scripts.tests.workflow_text import (
+    WORKFLOW_SUFFIXES,
+    has_line,
+    top_level_block,
+    workflow_job,
+    workflow_job_span,
+    workflow_step,
+)
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -46,9 +53,7 @@ LIBFX_PUBLISH_STEP_NAME = "      - name: Publish the verified archive with npm t
 def insert_after_libfx_publish_step(workflow: str, step: str) -> str:
     """Return the workflow with `step` added as the publish job's last step,
     right after the npm publish step, which ends that job."""
-    body_start = workflow.index("\n  publish:\n") + len("\n  publish:\n")
-    next_job = JOB_END.search(workflow, body_start)
-    job_end = len(workflow) if next_job is None else next_job.start()
+    _, job_end = workflow_job_span(workflow, "publish")
     before = workflow[:job_end]
     if before and not before.endswith("\n"):
         before += "\n"
@@ -59,6 +64,12 @@ GOOGLE_CLIENT_SECRET_ONLY = (
     "    secrets:\n"
     "      FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET }}\n"
 )
+
+
+def local_uses_file(target: pathlib.Path) -> pathlib.Path:
+    """The file a local `uses: ./<target>` reads: a reusable workflow itself,
+    or the action.yml of an action folder."""
+    return target if target.suffix in WORKFLOW_SUFFIXES else target / "action.yml"
 
 
 def assert_pgso_caller_passes_only_google_client_secret(test: unittest.TestCase, caller: str) -> None:
@@ -554,9 +565,7 @@ else:
 class MacosSigningWorkflowTests(unittest.TestCase):
     def test_validation_builds_existing_versions_without_publishing(self) -> None:
         release = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
-        check_job = release.split("  check-version:\n", 1)[1].split(
-            "\n  build-linux-aarch64:", 1
-        )[0]
+        check_job = workflow_job(release, "check-version")
         check_step = workflow_step(check_job, "      - name: Check if release needed\n")
         check_script = textwrap.dedent(check_step.split("        run: |\n", 1)[1])
         # A push starts a release only when it changes the version; a later
@@ -651,7 +660,7 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         release_job = workflow_job(release, "release")
         npm_publish_job = workflow_job(publish_libfx, "publish")
 
-        self.assertIn("environment: release", release_job)
+        self.assertTrue(has_line(release_job, "environment: release"))
         self.assertIn(
             "environment: ${{ github.event_name == 'workflow_run' && "
             "needs.metadata.outputs.channel == 'dev' && 'npm-dev' || 'npm' }}",
@@ -727,6 +736,39 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         ):
             with self.subTest(job=name):
                 self.assertEqual(expected, workflow_job(workflow, name))
+        with self.subTest(job="no jobs: block"):
+            with self.assertRaises(AssertionError):
+                workflow_job("on:\n  one:\n    types: [published]\n", "one")
+        with self.subTest(job="missing"):
+            with self.assertRaises(AssertionError):
+                workflow_job(workflow, "four")
+        with self.subTest(job="a key under env:, not a job"):
+            with self.assertRaises(AssertionError):
+                workflow_job(workflow, "GLOBAL")
+
+    def test_workflow_job_reads_only_job_headers_inside_jobs(self) -> None:
+        for name, workflow, expected in (
+            ("an empty job", "jobs:\n  one:\n  two:\n    runs-on: b\n", ""),
+            ("an empty last job with no final newline", "jobs:\n  zero:\n    runs-on: a\n  one:", ""),
+            (
+                "the same name under on: before jobs:",
+                "on:\n  one:\n    types: [published]\njobs:\n  one:\n    runs-on: real\n",
+                "    runs-on: real\n",
+            ),
+            (
+                "the same name under env: before jobs:",
+                "env:\n  one: true\njobs:\n  one:\n    runs-on: real\n",
+                "    runs-on: real\n",
+            ),
+            (
+                "a key with no space after its colon",
+                "jobs:\n  one:not_a_header\n    runs-on: fake\n  one:\n    runs-on: real\n",
+                "    runs-on: real\n",
+            ),
+            ("a jobs: line with a comment", "jobs:  # all jobs\n  one:\n    runs-on: real\n", "    runs-on: real\n"),
+        ):
+            with self.subTest(workflow=name):
+                self.assertEqual(expected, workflow_job(workflow, "one"))
 
     def test_insert_after_libfx_publish_step_works_when_publish_is_the_last_job(self) -> None:
         job = "jobs:\n  publish:\n    steps:\n      - name: Publish\n        run: echo publish"
@@ -736,6 +778,16 @@ class MacosSigningWorkflowTests(unittest.TestCase):
             ("ends without a newline", job, job + "\n" + step),
             ("a top-level key follows", job + "\nenv:\n  GLOBAL: value\n", job + "\n" + step + "env:\n  GLOBAL: value\n"),
             ("a job header with a trailing space follows", job + "\n  later: \n", job + "\n" + step + "  later: \n"),
+            (
+                "the publish header has a trailing space",
+                job.replace("  publish:\n", "  publish: \n") + "\n",
+                job.replace("  publish:\n", "  publish: \n") + "\n" + step,
+            ),
+            (
+                "the publish header has a comment",
+                job.replace("  publish:\n", "  publish:  # npm\n") + "\n",
+                job.replace("  publish:\n", "  publish:  # npm\n") + "\n" + step,
+            ),
         ):
             with self.subTest(workflow=name):
                 self.assertEqual(expected, insert_after_libfx_publish_step(workflow, step))
@@ -866,24 +918,18 @@ class MacosSigningWorkflowTests(unittest.TestCase):
             '"$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"',
             release,
         )
-        arm64_caller = release.split("  build-macos-arm64:\n", 1)[1].split(
-            "\n  sign-macos-arm64:\n", 1
-        )[0]
+        arm64_caller = workflow_job(release, "build-macos-arm64")
         assert_pgso_caller_passes_only_google_client_secret(self, arm64_caller)
         self.assertNotIn("package_release", arm64_caller)
-        sign_release = release.split("  sign-macos-arm64:\n", 1)[1].split(
-            "\n  release:\n", 1
-        )[0]
-        self.assertIn("needs: [check-version, build-macos-arm64]", sign_release)
-        self.assertIn("environment: apple-signing", sign_release)
+        sign_release = workflow_job(release, "sign-macos-arm64")
+        self.assertTrue(has_line(sign_release, "needs: [check-version, build-macos-arm64]"))
+        self.assertTrue(has_line(sign_release, "environment: apple-signing"))
         self.assertIn(
             "needs: [check-version, package-linux, build-macos-x86_64, sign-macos-arm64]",
             release,
         )
         workflow_call = pgso.split("  workflow_dispatch:\n", 1)[0]
-        aggregate = pgso.split("  aggregate:\n", 1)[1].split(
-            "\n  sign-macos-arm64:\n", 1
-        )[0]
+        aggregate = workflow_job(pgso, "aggregate")
         self.assertIn(
             "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
             sign_release,
@@ -913,6 +959,14 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         self.assertNotIn("sign-and-notarize-macos", pgso)
         self.assertNotIn("sign-and-notarize-macos", dev_release)
 
+    def test_a_local_uses_reads_a_yml_or_yaml_workflow_or_an_action_folder(self) -> None:
+        workflows = REPO_ROOT / ".github" / "workflows"
+        for name in ("pgso.yml", "pgso.yaml"):
+            with self.subTest(name):
+                self.assertEqual(workflows / name, local_uses_file(workflows / name))
+        action = REPO_ROOT / ".github" / "actions" / "setup-pgso"
+        self.assertEqual(action / "action.yml", local_uses_file(action))
+
     def test_pgso_release_chain_pins_every_external_action(self) -> None:
         mutable_references: list[str] = []
         pending = [RELEASE_WORKFLOW_PATH]
@@ -929,7 +983,7 @@ class MacosSigningWorkflowTests(unittest.TestCase):
                 local = re.search(r"uses:\s+\./(\S+)", line)
                 if local:
                     target = REPO_ROOT / local.group(1)
-                    pending.append(target if target.suffix == ".yml" else target / "action.yml")
+                    pending.append(local_uses_file(target))
                     continue
                 match = re.search(r"uses:\s+([^\s@]+)@([^\s#]+)", line)
                 if match and not re.fullmatch(r"[0-9a-f]{40}", match.group(2)):
@@ -967,7 +1021,7 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
                 self.assertIn("evidence-retention-days: 90", caller)
                 assert_pgso_caller_passes_only_google_client_secret(self, caller)
                 workflow = workflow_path.read_text(encoding="utf-8")
-                triggers = workflow.split("\njobs:\n", 1)[0]
+                triggers = top_level_block(workflow, "on")
                 self.assertIn("  workflow_call:\n", triggers)
                 self.assertIn("value: ${{ jobs.aggregate.outputs.artifact-id }}", triggers)
                 self.assertIn("artifact-id: ${{ steps.upload.outputs.artifact-id }}", workflow)
@@ -1010,13 +1064,13 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
         for workflow_path in (PGSO_LINUX_WORKFLOW_PATH, PGSO_LINUX_X86_64_WORKFLOW_PATH):
             with self.subTest(workflow=workflow_path.name):
                 workflow = workflow_path.read_text(encoding="utf-8")
-                aggregate = workflow.split("\n  aggregate:\n", 1)[1]
+                aggregate = workflow_job(workflow, "aggregate")
                 self.assertIn('--output-dir "$RUNNER_TEMP/fx-pgso-aggregate"', aggregate)
                 evidence = workflow_step(aggregate, "      - name: Upload evidence\n")
                 self.assertIn("        id: upload\n", evidence)
                 self.assertIn("          path: ${{ runner.temp }}/fx-pgso-aggregate\n", evidence)
                 logs = workflow_step(workflow, "      - name: Upload unit test logs\n")
-                self.assertIn("if: always()", logs)
+                self.assertTrue(has_line(logs, "if: always()"))
                 self.assertIn("path: ${{ runner.temp }}/fx-pgso-unit-tests/logs\n", logs)
                 self.assertNotIn("id: upload", logs)
                 self.assertIn("needs: [unit-tests, candidate, behavior, startup, heavy]", aggregate)

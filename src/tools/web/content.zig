@@ -11,7 +11,6 @@ pub const Classification = content_contract.Classification;
 pub fn classify(alloc: Allocator, content_type: ?[]const u8, body: []const u8) !Classification {
     if (content_type) |declared| {
         const normalized = try normalizedMime(alloc, declared);
-        errdefer alloc.free(normalized);
         return .{
             .kind = declaredKind(normalized),
             .mime_type = normalized,

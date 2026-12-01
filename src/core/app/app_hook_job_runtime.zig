@@ -9,6 +9,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const hook_verbs = @import("../cli/hook_verbs.zig");
 const io_mod = @import("../shared/io.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const testing_listener = @import("../shared/testing_listener.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
@@ -95,7 +96,10 @@ const Job = struct {
 fn copyWords(a: std.mem.Allocator, words: []const [:0]const u8) ![]const [:0]const u8 {
     const copy = try a.alloc([:0]const u8, words.len);
     var made: usize = 0;
-    errdefer freeWords(a, copy[0..made]);
+    errdefer {
+        for (copy[0..made]) |word| a.free(word);
+        a.free(copy);
+    }
     for (words, copy) |word, *slot| {
         const text = try a.allocSentinel(u8, word.len, 0);
         @memcpy(text, word);
@@ -108,6 +112,20 @@ fn copyWords(a: std.mem.Allocator, words: []const [:0]const u8) ![]const [:0]con
 fn freeWords(a: std.mem.Allocator, words: []const [:0]const u8) void {
     for (words) |word| a.free(word);
     a.free(words);
+}
+
+test "copyWords frees what it copied when an allocation fails" {
+    const words: []const [:0]const u8 = &.{ "one", "two", "three" };
+    try std.testing.checkAllAllocationFailures(
+        testing_allocator.no_resize,
+        copyWordsThenFree,
+        .{words},
+    );
+}
+
+fn copyWordsThenFree(a: std.mem.Allocator, words: []const [:0]const u8) !void {
+    const copy = try copyWords(a, words);
+    freeWords(a, copy);
 }
 
 /// The verb the first word names, when `/hook` knows it. `list` when there are no words; "" for anything else.

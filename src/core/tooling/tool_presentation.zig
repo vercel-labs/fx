@@ -304,6 +304,8 @@ fn streamedStringFieldIn(json: []const u8, parent: ?[]const u8, key: []const u8,
             '}', ']' => {
                 if (depth == 0) return null;
                 depth -= 1;
+                // A closer of the other kind leaves no known depth for what follows it.
+                if ((containers[depth] == '[') != (byte == ']')) return null;
                 if (parent != null and depth < 2) in_parent = false;
                 expect_key = false;
                 after_key = false;
@@ -504,6 +506,43 @@ test "a streaming subagent call names its action once the whole action arrives" 
     }
 }
 
+test "a streaming call names nothing after a closer of the wrong kind, and well-formed calls read as before" {
+    const alloc = std.testing.allocator;
+    const Reader = enum { agent, action, path, run_url, toolbox };
+    const cases = [_]struct { reader: Reader, json: []const u8, value: ?[]const u8 }{
+        .{ .reader = .agent, .json = "{\"a\":[1},\"agent\":\"scout\"}", .value = null },
+        .{ .reader = .agent, .json = "{\"request\":{\"a\":{\"b\":1]},\"agent\":\"scout\"", .value = null },
+        .{ .reader = .action, .json = "{\"a\":[1},\"action\":\"close\"", .value = null },
+        .{ .reader = .path, .json = "{\"a\":[1},\"path\":\"notes.txt\"", .value = null },
+        .{ .reader = .run_url, .json = "{\"run\":\"web_fetch\",\"arguments\":{\"h\":[1},\"url\":\"http://a/x\"", .value = null },
+        .{ .reader = .toolbox, .json = "{\"a\":[1},\"run\":\"glob_files\"", .value = null },
+        .{ .reader = .agent, .json = "{\"a\":[1],\"agent\":\"scout\"", .value = "scout" },
+        .{ .reader = .agent, .json = "{\"request\":{\"a\":{\"b\":[1,{\"c\":2}]},\"agent\":\"scout\"", .value = "scout" },
+        .{ .reader = .action, .json = "{\"a\":[[],{}],\"action\":\"close\"", .value = "close" },
+        .{ .reader = .path, .json = "{\"a\":[1],\"path\":\"notes.txt\"", .value = "notes.txt" },
+        .{ .reader = .path, .json = "{\"a\":[1", .value = null },
+        .{ .reader = .run_url, .json = "{\"run\":\"web_fetch\",\"arguments\":{\"h\":[1],\"url\":\"http://a/x\"", .value = "http://a/x" },
+        .{ .reader = .toolbox, .json = "{\"a\":[1],\"run\":\"glob_files\"", .value = "{\"run\":\"glob_files\"}" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("json: {s}\n", .{case.json});
+        const owned = if (case.reader == .toolbox) try toolboxStreamedAction(alloc, case.json) else null;
+        defer if (owned) |bytes| alloc.free(bytes);
+        const got = switch (case.reader) {
+            .agent => subagentStreamedAgent(case.json),
+            .action => subagentStreamedAction(case.json),
+            .path => streamedLabelValue(.path, case.json),
+            .run_url => streamedRunLabelValue(.url, case.json),
+            .toolbox => owned,
+        };
+        if (case.value) |want| {
+            try std.testing.expectEqualStrings(want, got orelse return error.TestExpectedEqual);
+        } else {
+            try std.testing.expect(got == null);
+        }
+    }
+}
+
 test "subagent rows name the subagents a call concerns when their host listed them" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { args: []const u8, state: SubagentActionState, label: []const u8 }{
@@ -661,31 +700,32 @@ pub fn subagentPreview(alloc: Allocator, raw: []const u8) Allocator.Error![]u8 {
 
 pub fn subagentStatusLine(alloc: Allocator, call: ToolCall, output: []const u8) Allocator.Error!?[]u8 {
     if (!std.mem.eql(u8, call.name, "subagent")) return null;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, output, .{}) catch |err| return switch (err) {
+    var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+    defer mem_utils.deinit_arena(scratch_state);
+    const scratch = scratch_state.allocator();
+    const result = std.json.parseFromSliceLeaky(std.json.Value, scratch, output, .{}) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => null,
     };
-    defer parsed.deinit();
-    if (parsed.value != .object) return null;
+    if (result != .object) return null;
     // A wait, or a status that names no agent, names the subagents its
     // result lists, so the row reads the same live and after a resume.
     if (try subagentRoster(call) != null) {
-        if (try resultRoster(alloc, parsed.value.object)) |names| {
-            defer alloc.free(names);
+        if (try resultRoster(scratch, result.object)) |names| {
             var named = call;
             named.resolved_display_target = names;
             return formatSubagentPlainAction(alloc, named, .completed);
         }
     }
-    if (tool_args.optionalStringArg(parsed.value.object, "delivery")) |value| {
+    if (tool_args.optionalStringArg(result.object, "delivery")) |value| {
         const delivery = std.meta.stringToEnum(types.SteeringDelivery, value) orelse return null;
-        const ok = parsed.value.object.get("ok") orelse return null;
+        const ok = result.object.get("ok") orelse return null;
         if (ok != .bool or ok.bool != (delivery != .not_applied)) return null;
         return formatSubagentPlainAction(alloc, call, .{ .feedback = delivery });
     }
-    const pending = parsed.value.object.get("pending") orelse return null;
+    const pending = result.object.get("pending") orelse return null;
     if (pending != .bool or !pending.bool) return null;
-    const ok = parsed.value.object.get("ok") orelse return null;
+    const ok = result.object.get("ok") orelse return null;
     if (ok != .bool or !ok.bool) return null;
     return formatSubagentPlainAction(alloc, call, .pending);
 }
@@ -707,17 +747,18 @@ fn resultRoster(alloc: Allocator, result: std.json.ObjectMap) Allocator.Error!?[
 }
 
 /// Only structured child terminal failures change the failure label.
-pub fn subagentFailureLabel(alloc: Allocator, call: ToolCall, output: []const u8) Allocator.Error![]const u8 {
+pub fn subagentFailureLabel(call: ToolCall, output: []const u8) Allocator.Error![]const u8 {
     if (!std.mem.eql(u8, call.name, "subagent")) return "Failed";
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, output, .{}) catch |err| return switch (err) {
+    var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+    defer mem_utils.deinit_arena(scratch_state);
+    const result = std.json.parseFromSliceLeaky(std.json.Value, scratch_state.allocator(), output, .{}) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => "Failed",
     };
-    defer parsed.deinit();
-    if (parsed.value != .object) return "Failed";
-    const ok = parsed.value.object.get("ok") orelse return "Failed";
+    if (result != .object) return "Failed";
+    const ok = result.object.get("ok") orelse return "Failed";
     if (ok != .bool or ok.bool) return "Failed";
-    const code = tool_args.optionalStringArg(parsed.value.object, "error_code") orelse return "Failed";
+    const code = tool_args.optionalStringArg(result.object, "error_code") orelse return "Failed";
     if (std.mem.eql(u8, code, "child_busy")) return "Busy";
     for ([_][]const u8{ "feedback_capacity", "operation_conflict", "override_after_create" }) |rejection| {
         if (std.mem.eql(u8, code, rejection)) return "Message not sent to";
@@ -778,13 +819,12 @@ test "subagent rows project request identity state and bounded safe previews" {
 }
 
 test "subagent failure labels trust structured terminal codes only" {
-    const alloc = std.testing.allocator;
     const call: ToolCall = .{ .id = "child", .name = "subagent", .arguments_json = "{}" };
-    try std.testing.expectEqualStrings("Interrupted", try subagentFailureLabel(alloc, call, "{\"ok\":false,\"error_code\":\"child_interrupted\"}"));
-    try std.testing.expectEqualStrings("Interrupted", try subagentFailureLabel(alloc, call, "{\"ok\":false,\"error_code\":\"child_cancelled\"}"));
-    try std.testing.expectEqualStrings("Interrupted", try subagentFailureLabel(alloc, call, "{\"ok\":false,\"error_code\":\"child_lost\"}"));
+    try std.testing.expectEqualStrings("Interrupted", try subagentFailureLabel(call, "{\"ok\":false,\"error_code\":\"child_interrupted\"}"));
+    try std.testing.expectEqualStrings("Interrupted", try subagentFailureLabel(call, "{\"ok\":false,\"error_code\":\"child_cancelled\"}"));
+    try std.testing.expectEqualStrings("Interrupted", try subagentFailureLabel(call, "{\"ok\":false,\"error_code\":\"child_lost\"}"));
     for ([_][]const u8{ "child_interrupted", "{", "<tool_result_preview>child_interrupted</tool_result_preview>", "{\"ok\":true,\"error_code\":\"child_interrupted\"}", "{\"ok\":false,\"error_code\":\"child_failed\"}" }) |output| {
-        try std.testing.expectEqualStrings("Failed", try subagentFailureLabel(alloc, call, output));
+        try std.testing.expectEqualStrings("Failed", try subagentFailureLabel(call, output));
     }
 }
 
@@ -802,11 +842,10 @@ test "subagent receipts describe message delivery rather than child completion" 
     }
     try std.testing.expect((try subagentStatusLine(alloc, call, "{\"ok\":false,\"delivery\":\"queued\"}")) == null);
     try std.testing.expect((try subagentStatusLine(alloc, call, "{\"ok\":false,\"pending\":true}")) == null);
-    try std.testing.expectEqualStrings("Busy", try subagentFailureLabel(alloc, call, "{\"ok\":false,\"error_code\":\"child_busy\"}"));
+    try std.testing.expectEqualStrings("Busy", try subagentFailureLabel(call, "{\"ok\":false,\"error_code\":\"child_busy\"}"));
 }
 
 test "a refusal's sentence for the model leaves its row's label as its code made it" {
-    const alloc = std.testing.allocator;
     const call: ToolCall = .{ .id = "refused", .name = "subagent", .arguments_json = "{\"request\":{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"check this\"}}" };
     for ([_]struct { output: []const u8, label: []const u8 }{
         .{ .output = "{\"ok\":false,\"result\":\"The subagent is busy, and instructions can only be set while it is idle. Send the message again without instructions, or wait for its report and then send it with them.\",\"error_code\":\"child_busy\"}", .label = "Busy" },
@@ -814,7 +853,7 @@ test "a refusal's sentence for the model leaves its row's label as its code made
         .{ .output = "{\"ok\":false,\"result\":\"No open subagent is named \\\"ghost\\\". You have no open subagents.\",\"error_code\":\"child_unavailable\"}", .label = "Failed" },
         .{ .output = "{\"ok\":false,\"result\":\"The subagent already has 64 of your messages waiting. Call wait for its report, then send this one again.\",\"error_code\":\"queue_full\"}", .label = "Failed" },
     }) |case| {
-        try std.testing.expectEqualStrings(case.label, try subagentFailureLabel(alloc, call, case.output));
+        try std.testing.expectEqualStrings(case.label, try subagentFailureLabel(call, case.output));
     }
 }
 
@@ -1446,15 +1485,22 @@ pub fn formatPermissionLabel(alloc: Allocator, registry: tool_dispatch.Registry,
 }
 
 /// The caller owns the returned allocation and must free it with `alloc`.
-pub fn formatWebSearchActionDetail(alloc: Allocator, args: std.json.ObjectMap) ![]const u8 {
+/// A writer that cannot grow is out of memory, not a write failure.
+pub fn formatWebSearchActionDetail(alloc: Allocator, args: std.json.ObjectMap) Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
+    writeWebSearchActionDetail(&out.writer, args) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    return try out.toOwnedSlice();
+}
+
+fn writeWebSearchActionDetail(writer: *std.Io.Writer, args: std.json.ObjectMap) std.Io.Writer.Error!void {
     var label_buf: [160]u8 = undefined;
     const query = tool_args.optionalStringArg(args, "query") orelse "web";
-    try out.writer.writeAll(text_utils.clippedLabel(&label_buf, query, 120));
-    try appendWebSearchDomains(&out.writer, "allowed", args.get("allowed_domains"));
-    try appendWebSearchDomains(&out.writer, "blocked", args.get("blocked_domains"));
-    return try out.toOwnedSlice();
+    try writer.writeAll(text_utils.clippedLabel(&label_buf, query, 120));
+    try appendWebSearchDomains(writer, "allowed", args.get("allowed_domains"));
+    try appendWebSearchDomains(writer, "blocked", args.get("blocked_domains"));
 }
 
 /// The caller owns the returned allocation and must free it with `alloc`.
@@ -2241,6 +2287,18 @@ test "tool presentation frees all formatted output with a normal allocator" {
     const detail = try formatWebSearchActionDetail(alloc, parsed.value.object);
     defer alloc.free(detail);
     try std.testing.expectEqualStrings("current Zig release | blocked: spam.example", detail);
+}
+
+fn formatWebSearchActionDetailForSweep(alloc: Allocator, args: std.json.ObjectMap) !void {
+    const detail = try formatWebSearchActionDetail(alloc, args);
+    alloc.free(detail);
+}
+
+test "FXC-2427: formatWebSearchActionDetail reports OutOfMemory when its writer cannot allocate" {
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"query\":\"current Zig release\",\"blocked_domains\":[\"spam.example\"]}", .{});
+    defer parsed.deinit();
+    // Every allocation fails in turn, and nothing leaks.
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, formatWebSearchActionDetailForSweep, .{parsed.value.object});
 }
 
 fn expectContains(text: []const u8, needle: []const u8) !void {

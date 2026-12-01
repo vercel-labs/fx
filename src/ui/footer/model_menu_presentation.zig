@@ -168,26 +168,19 @@ fn groupedFirstLine(window_start: usize, token_pass_rows: usize, match_count: us
     return @min(line, (match_count + group_heading_rows) -| body_rows);
 }
 
+/// The menu holds the rows the whole catalog takes with nothing typed and
+/// every provider shown, so neither a query nor a provider tab moves the
+/// composer. Every narrower view is laid out inside those rows.
 pub fn menuRowCount(projection: ModelMenuProjection, _: u16, max_rows: u16) u16 {
-    return @max(ModelMenuLayout.build(projection, max_rows).row_count, stableRowCount(projection, max_rows));
+    var whole = projection;
+    whole.query = "";
+    whole.provider_index = @backingInt(model_cache_runtime.ModelProviderFilter.all);
+    return ModelMenuLayout.build(whole, max_rows).row_count;
 }
 
-/// The rows the menu holds for every model of the catalog, so typing a
-/// query never shrinks it under the composer.
-fn stableRowCount(projection: ModelMenuProjection, row_budget: u16) u16 {
-    if (row_budget <= header_rows + roomy_top_gap_rows) return 0;
-    const first_item_row = header_rows + roomy_top_gap_rows;
-    const item_budget = row_budget - first_item_row;
-    var unfiltered = projection;
-    unfiltered.query = "";
-    const headings: usize = if (tokenPassLeadCount(unfiltered, unfiltered.filteredItemCount()) != null) group_heading_rows else 0;
-    const body: u16 = @intCast(@min(projection.items.len + headings, item_budget, max_visible_items));
-    const show_status = loadedCatalogStatusText(projection.catalog_state) != null and item_budget - body >= status_gap_rows + 1;
-    return first_item_row + body + @intFromBool(show_status) * (status_gap_rows + 1);
-}
-
+/// The models navigation pages by: those the drawn menu shows.
 pub fn visibleNavigationItemsForBudget(projection: ModelMenuProjection, row_budget: u16) u16 {
-    return ModelMenuLayout.build(projection, row_budget).visible_items;
+    return ModelMenuLayout.build(projection, menuRowCount(projection, 0, row_budget)).visible_items;
 }
 
 pub inline fn composeModelMenuRow(
@@ -501,7 +494,7 @@ fn composeTitleRow(
     if (columns) |c| try c.appendCells(alloc, &cells, item);
 
     const id_budget = if (columns) |c| c.start - indent_width - fact_gap else @as(usize, width) -| indent_width;
-    try row_text.appendSingleLineMiddleEllipsized(alloc, &row, label, id_budget);
+    try row_text.appendTerminalSafeSingleLineMiddleEllipsized(alloc, &row, label, id_budget);
 
     if (cells.items.len > 0) {
         try row_text.appendSpacesToColumn(alloc, &row, columns.?.start);
@@ -555,7 +548,7 @@ fn loadedCatalogStatusText(state: model_cache_runtime.ModelMenuCatalogState) ?[]
             .chatgpt_subscription => "Codex catalog: authenticated with a subscription.",
             .grok_subscription => "Grok catalog: authenticated with a subscription.",
             .gemini_api_key => "Google catalog: authenticated with Gemini API key.",
-            .google_subscription => "Using your Google AI Pro or Ultra plan",
+            .google_subscription => "Using your Google AI Ultra plan",
             .host_managed => "Provider catalog: authentication is managed by the host.",
             .configured => "Provider catalog: models from profile settings.",
         };
@@ -818,6 +811,72 @@ test "model menu places catalog note after an item gap and preserves the heading
     var status = try composeModelMenuRow(alloc, projection, 5, 120, rows);
     defer status.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, status.items, "Note: Gateway catalog is authenticated with an API key") != null);
+}
+
+test "model menu draws a catalog's escape bytes as text" {
+    const alloc = std.testing.allocator;
+    const items = [_]model_cache_runtime.ModelMenuItem{
+        .{ .id = @constCast("acme/\x1b[31mred\x1b]0;owned\x07"), .provider = "acme", .capabilities = .{} },
+    };
+    const projection: ModelMenuProjection = .{ .active = true, .load_state = .ready, .items = &items };
+    const rows = menuRowCount(projection, 80, 10);
+    for (0..rows) |index| {
+        var row = try composeModelMenuRow(alloc, projection, @intCast(index), 80, rows);
+        defer row.deinit(alloc);
+        try std.testing.expect(std.mem.find(u8, row.items, "\x1b[31m") == null);
+        try std.testing.expect(std.mem.find(u8, row.items, "\x1b]0;") == null);
+        try std.testing.expect(std.mem.find(u8, row.items, "\x07") == null);
+    }
+    var item_row = try composeModelMenuRow(alloc, projection, 2, 80, rows);
+    defer item_row.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, item_row.items, "acme/\\x1b[31mred") != null);
+}
+
+test "model menu holds its height while a query or a provider tab narrows it" {
+    const alloc = std.testing.allocator;
+    // Nineteen models fill a 22-row budget, so the catalog note has no room;
+    // a query that leaves fewer models must not grow the menu to show it.
+    var items: [19]model_cache_runtime.ModelMenuItem = undefined;
+    var ids: [19][24]u8 = undefined;
+    for (&items, &ids, 0..) |*item, *id, index| {
+        item.* = .{
+            .id = try std.mem.print(id, "{s}/model-{d:0>2}", .{ if (index < 4) "anthropic" else "openai", index }),
+            .provider = if (index < 4) "anthropic" else "openai",
+            .capabilities = .{},
+            .token_pass = index < 2,
+        };
+    }
+    var projection: ModelMenuProjection = .{
+        .active = true,
+        .load_state = .ready,
+        .items = &items,
+        .catalog_state = .{ .access_level = .authenticated, .source = .ai_gateway_api_key },
+    };
+    const budget: u16 = 22;
+    const full = menuRowCount(projection, 120, budget);
+    try std.testing.expectEqual(@as(u16, 21), full);
+    for ([_][]const u8{ "model-1", "model-0", "zzz" }) |query| {
+        projection.query = query;
+        try std.testing.expectEqual(full, menuRowCount(projection, 120, budget));
+    }
+
+    // A Token Pass team groups the whole list under two headings; a single
+    // provider's tab keeps those rows instead of shrinking under the composer.
+    projection.query = "";
+    projection.token_pass = true;
+    const grouped = menuRowCount(projection, 120, 40);
+    projection.provider_index = @backingInt(model_cache_runtime.ModelProviderFilter.anthropic);
+    try std.testing.expectEqual(grouped, menuRowCount(projection, 120, 40));
+    for (0..grouped) |index| {
+        var row = try composeModelMenuRow(alloc, projection, @intCast(index), 120, grouped);
+        row.deinit(alloc);
+    }
+    try std.testing.expectEqual(@as(u16, 4), visibleNavigationItemsForBudget(projection, 40));
+
+    // A catalog that has not loaded keeps the state row's height.
+    projection.load_state = .failed;
+    projection.provider_index = 0;
+    try std.testing.expectEqual(@as(u16, 3), menuRowCount(projection, 120, 40));
 }
 
 test "configured model menu identifies profile settings without Gateway sign-in" {
@@ -1403,7 +1462,7 @@ test "model menu shows catalog display names when provided and shows_display_nam
     try std.testing.expect(std.mem.find(u8, text.items, "Google catalog: authenticated with Gemini API key.") != null);
 }
 
-test "model menu status shows Google AI Pro or Ultra plan active indicator" {
+test "model menu status shows Google AI Ultra plan active indicator" {
     const alloc = std.testing.allocator;
     const items = [_]model_cache_runtime.ModelMenuItem{
         .{ .id = @constCast("gemini-4-hydrogen"), .name = @constCast("Gemini 4 Hydrogen"), .provider = "google", .capabilities = .{ .context_window = 1_000_000 } },
@@ -1425,7 +1484,7 @@ test "model menu status shows Google AI Pro or Ultra plan active indicator" {
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(alloc);
     try grid.rowTextTrimmed(rows, &text);
-    try std.testing.expect(std.mem.find(u8, text.items, "Using your Google AI Pro or Ultra plan") != null);
+    try std.testing.expect(std.mem.find(u8, text.items, "Using your Google AI Ultra plan") != null);
 }
 
 test "model menu keeps ids for gateway-style projections when entries have names and shows_display_names is false" {

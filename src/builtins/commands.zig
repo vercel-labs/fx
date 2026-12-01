@@ -27,7 +27,7 @@ const login_providers = [_]command_specs.SubcommandDoc{
     .{ .usage = "vercel", .description = "Vercel AI Gateway (the default when fx can't ask in a terminal)", .options = &login_options },
     .{ .usage = "codex", .description = "ChatGPT subscription" },
     .{ .usage = "grok", .description = "Grok subscription" },
-    .{ .usage = "google", .description = "Sign in with Google (AI Pro or Ultra), or paste a Gemini API key with --api-key", .options = &google_login_options },
+    .{ .usage = "google", .description = "Sign in with Google (AI Ultra), or paste a Gemini API key with --api-key", .options = &google_login_options },
 };
 
 pub const login_options = [_]command_specs.OptionDoc{
@@ -46,7 +46,7 @@ const logout_providers = [_]command_specs.SubcommandDoc{
     .{ .usage = "vercel", .description = "Vercel AI Gateway (the default)" },
     .{ .usage = "codex", .description = "ChatGPT subscription" },
     .{ .usage = "grok", .description = "Grok subscription" },
-    .{ .usage = "google", .description = "Google AI Pro or Ultra plan, or Gemini API key", .options = &google_logout_options },
+    .{ .usage = "google", .description = "Google AI Ultra plan or Gemini API key", .options = &google_logout_options },
 };
 
 pub const sessions_options = [_]command_specs.OptionDoc{

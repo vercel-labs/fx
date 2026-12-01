@@ -16,6 +16,8 @@ pub const PreparedSkillsMenu = struct {
     projection: SkillsMenuProjection,
     row_budget: u16,
     layout: menu_frame.Layout,
+    /// Measured once, since a paint draws every row from the same items.
+    columns: menu_frame.ColumnWidths,
 
     pub fn deinit(self: *PreparedSkillsMenu, _: Allocator) void {
         self.* = undefined;
@@ -41,10 +43,12 @@ pub fn prepareInlineSkillsMenu(
     projection: SkillsMenuProjection,
     row_budget: u16,
 ) !PreparedSkillsMenu {
+    var empty_buf: [96]u8 = undefined;
     return .{
         .projection = projection,
         .row_budget = row_budget,
         .layout = frameLayout(projection, row_budget),
+        .columns = menu_frame.measureColumns(frameSpec(&projection, row_budget, &empty_buf)),
     };
 }
 
@@ -70,7 +74,8 @@ pub fn composeSkillsMenuRow(
 ) !std.ArrayList(u8) {
     var empty_buf: [96]u8 = undefined;
     const spec = frameSpec(&prepared.projection, prepared.row_budget, &empty_buf);
-    return menu_frame.composeRow(alloc, spec, row_index, width, prepared.row_budget);
+    const frame = menu_frame.prepareMeasured(spec, prepared.columns, width, prepared.row_budget);
+    return menu_frame.composePreparedRow(alloc, spec, frame, row_index);
 }
 
 fn listCap(row_budget: u16) u16 {

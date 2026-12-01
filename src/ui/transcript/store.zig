@@ -3355,6 +3355,26 @@ pub fn retintEntriesForTheme(
     );
 }
 
+/// Draws the transcript again from its entries in the active styles, after a
+/// change that keeps every entry but changes how entries draw, such as a new
+/// terminal background or the `message_background` setting. Committed rows
+/// are kept as drawn bytes, so they change only through this rebuild.
+pub fn redrawEntriesInActiveStyles(self: anytype, alloc: Allocator) !void {
+    try self.assertCanMutateTranscript();
+    var shadow = try cloneMutationState(self, alloc);
+    defer shadow.deinit(alloc);
+    try rebuildTranscriptCacheFromEntries(&shadow, alloc, "styles redraw");
+    shadow.recomputeCursorFromTranscript();
+    requestTranscriptPaint(&shadow);
+    try commitAuthoritativeRecordedMutationState(
+        self,
+        &shadow,
+        alloc,
+        "styles redraw",
+        .preserve_same_epoch,
+    );
+}
+
 fn themeOwnsRawEntry(class: RawEntryClass) bool {
     return switch (class) {
         .welcome,

@@ -12,13 +12,16 @@ set -euo pipefail
 
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
+# shellcheck source=scripts/zig-imports.sh
+source scripts/zig-imports.sh
 
 folder="src/core/indexer"
 
 # src/unit_test_files.zig imports every file with tests for the unit test
 # shards; it is a generated, test-only list, not a dependency.
+outside_imports="$(zig_imports --untracked -- src ":(exclude)$folder" ":(exclude)src/unit_test_files.zig")"
 reaching_in="$({
-  git grep --untracked -n -E '@import\("[^"]*indexer/[a-z_]+\.zig"\)' -- src ":(exclude)$folder" ":(exclude)src/unit_test_files.zig" || true
+  saved_imports "$outside_imports" | grep -E '@import\("[^"]*indexer/[a-z_]+\.zig"\)' || true
 } | grep -v 'indexer/indexer\.zig")' || true)"
 if [[ -n "$reaching_in" ]]; then
   printf 'Only %s/indexer.zig may be imported from outside the indexer:\n%s\n' "$folder" "$reaching_in" >&2
@@ -27,13 +30,14 @@ fi
 
 allowed='^(std|builtin|[a-z_]+\.zig|\.\./shared/(io|debug_trace)\.zig)$'
 reaching_out=""
+inside_imports="$(zig_imports --untracked -- "$folder")"
 while IFS= read -r line; do
   target="${line#*@import(\"}"
   target="${target%\")}"
   if [[ ! "$target" =~ $allowed ]]; then
     reaching_out+="$line"$'\n'
   fi
-done < <(git grep --untracked -n -o -E '@import\("[^"]+"\)' -- "$folder" || true)
+done < <(saved_imports "$inside_imports")
 if [[ -n "$reaching_out" ]]; then
   printf 'The indexer may import only std, its own files, io.zig and debug_trace.zig:\n%s' "$reaching_out" >&2
   exit 1

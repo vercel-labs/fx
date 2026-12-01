@@ -218,6 +218,8 @@ done
 # config, and each witness breaks RunsOnOwner: NoNames is routing without
 # names, as before them, and NoOwnerCheck a worker that runs any session it
 # is handed.
+# One config today; the loop keeps the shape of the other config loops.
+# shellcheck disable=SC2043
 for config in send; do
     echo "== AgentRouting ($config)"
     if ! "$java" -XX:+UseParallelGC -cp "$jar" tlc2.TLC -deadlock -workers 1 -cleanup \
@@ -227,6 +229,8 @@ for config in send; do
     fi
     grep -E 'distinct states|depth of' "$work/agents-$config.log"
 done
+# One config today; the loop keeps the shape of the other config loops.
+# shellcheck disable=SC2043
 for config in drains-send; do
     if "$java" -cp "$jar" tlc2.TLC -deadlock -workers auto -cleanup -metadir "$work/agents-$config" \
         -config "AgentRouting-$config.cfg" AgentRouting.tla > "$work/agents-$config.log" 2>&1; then
@@ -292,8 +296,10 @@ done
 # which the World delivers again. ../drivers/sdk/queue-recovery.ts checks
 # runs of the real SDK against it through QueueRecoveryTrace.tla.
 echo "== QueueRecovery"
-# shellcheck source=../lib/tlc.sh
+# shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
 . ../lib/tlc.sh
+# Every QueueRecovery check runs: this script's arguments are not config names.
+# shellcheck disable=SC2119
 tlc_verdicts <<'VERDICTS' || status=1
 QueueRecovery QueueRecovery -
 QueueRecovery QueueRecovery-NoNamespace LibfxRunsNotFailed

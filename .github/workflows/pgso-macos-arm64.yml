@@ -271,7 +271,7 @@ jobs:
     name: Verify ${{ matrix.id }}
     needs: [seed, candidate]
     runs-on: macos-15
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       max-parallel: 20
