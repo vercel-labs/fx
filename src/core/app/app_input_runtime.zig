@@ -1208,13 +1208,13 @@ pub fn Runtime(comptime App: type) type {
                 return .done;
             }
 
-            // A paste still reaches an open sign-in code entry, which decides
-            // its own target, so a code pasted under a card is kept.
-            const auth_picker_hidden = switch (resolved) {
-                .paste_start, .paste_end => false,
-                else => modalPromptShows(app, agents.screenAgentOf(app)),
-            };
-            if (!auth_picker_hidden and app_auth_runtime.Runtime(App).routeAuthPickerEscapeAction(app, resolved)) {
+            // A prompt over the sign-in or key picker hides it, so the picker
+            // sees none of its keys and no paste marker either: it would eat
+            // `.paste_start` and leave the pasted bytes to answer the prompt as
+            // keys. A paste still reaches an open sign-in code entry below.
+            if (!modalPromptShows(app, agents.screenAgentOf(app)) and
+                app_auth_runtime.Runtime(App).routeAuthPickerEscapeAction(app, resolved))
+            {
                 return .done;
             }
 
@@ -1280,6 +1280,12 @@ pub fn Runtime(comptime App: type) type {
                 // The paste goes to the card's prompt owner, which drops it.
                 if (waitCardHoldsKeys(app, screen_agent)) {
                     debug_trace.logf("input", "wait card dropped paste reason=card_holds_keys", .{});
+                    paste_rt.beginPaste(app, screen_agent, max_input_len);
+                    return .done;
+                }
+                // A question or an approval takes the paste as its own input,
+                // never as an answer, so the menus and the sign-in it hides stay.
+                if (modalPromptShows(app, screen_agent)) {
                     paste_rt.beginPaste(app, screen_agent, max_input_len);
                     return .done;
                 }
@@ -12771,6 +12777,57 @@ test "app_input_runtime a wait card, question, or approval over the sign-in scre
     }
 }
 
+test "app_input_runtime a paste over a wait card, question, or approval never answers it, whatever sign-in it hides" {
+    const alloc = std.testing.allocator;
+    const Prompt = enum { wait_card, question, approval };
+    const Hidden = enum { device_sign_in, code_sign_in, api_key_entry };
+    for ([_]Prompt{ .wait_card, .question, .approval }) |prompt| {
+        for ([_]Hidden{ .device_sign_in, .code_sign_in, .api_key_entry }) |hidden| {
+            var app = try RoutingFakeApp.init(alloc);
+            defer app.deinit();
+            switch (hidden) {
+                .device_sign_in => try enterPendingTestSignIn(&app, alloc, false),
+                .code_sign_in => try enterPendingTestSignIn(&app, alloc, true),
+                .api_key_entry => app.auth.openApiKeyPicker(alloc),
+            }
+            switch (prompt) {
+                .wait_card => app.agent().wait_card_prompt.active = true,
+                .question => try activateRoutingDecision(&app, .question),
+                .approval => try activateRoutingDecision(&app, .approval),
+            }
+
+            // Typed, `1` then Enter would answer the prompt. Pasted, they are text.
+            try feedRoutingBytes(&app, "\x1b[200~1\r\x1b[201~");
+
+            switch (prompt) {
+                .wait_card => {
+                    try std.testing.expectEqual(@as(usize, 0), app.wait_card_answers);
+                    try std.testing.expect(app.agent().wait_card_prompt.isActive());
+                },
+                .question => {
+                    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.submitted_question_count);
+                    try std.testing.expect(app.agent().question_prompt.isActive());
+                },
+                .approval => {
+                    try std.testing.expect(app.agent().worker.submitted_permission == null);
+                    try std.testing.expect(app.agent().approval_prompt.isActive());
+                },
+            }
+            // The hidden picker stays as it was: still open, its code entry
+            // still closed, and no pasted byte in its key field.
+            try std.testing.expect(!app.input_runtime.paste.active());
+            try std.testing.expect(!app.auth.signInCodeEntryActive());
+            switch (hidden) {
+                .device_sign_in, .code_sign_in => try std.testing.expect(app.auth.signInEntryActive()),
+                .api_key_entry => {
+                    try std.testing.expect(app.auth.apiKeyEntryActive());
+                    try std.testing.expectEqual(@as(usize, 0), app.auth.pickerView().api_key_mask_count);
+                },
+            }
+        }
+    }
+}
+
 const RoutingDraftKind = enum {
     text,
     paste,
@@ -20126,6 +20183,12 @@ fn pendingManualCodeDecodedTestPoll(
 fn acceptManualCodeDecodedTest(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8) !void {}
 
 fn enterPendingDecodedTestSignIn(app: *RoutingFakeApp, alloc: std.mem.Allocator) !void {
+    try enterPendingTestSignIn(app, alloc, true);
+}
+
+/// A device sign-in that waits for its token. With `accepts_manual_code`, the
+/// person may also paste the code, as a Codex or Google sign-in takes it.
+fn enterPendingTestSignIn(app: *RoutingFakeApp, alloc: std.mem.Allocator, accepts_manual_code: bool) !void {
     const login_flow = @import("../auth/login_flow.zig");
     const prepared: login_flow.PreparedLogin = .{
         .metadata = .{
@@ -20144,7 +20207,7 @@ fn enterPendingDecodedTestSignIn(app: *RoutingFakeApp, alloc: std.mem.Allocator)
     };
     try std.testing.expect(try app.auth.sign_in_flow.startPrepared(alloc, prepared, .{
         .poll = .{ .poll_device_token = pendingManualCodeDecodedTestPoll },
-        .submit_manual_code = acceptManualCodeDecodedTest,
+        .submit_manual_code = if (accepts_manual_code) acceptManualCodeDecodedTest else null,
     }));
     app.auth.picker_active = true;
     app.auth.picker_stage = .sign_in;

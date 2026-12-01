@@ -7573,6 +7573,75 @@ describe("a subagent's wait shows in the view the person is on", () => {
   );
 
   test(
+    "S2n: a paste over the refused request card on an open /login sign-in never answers the card",
+    async () => {
+      const secondModel = "openai/gpt-5-mini";
+      const issuer = startFakeIssuer({ pendingDeviceSignIn: true });
+      const childWaits = held();
+      let childCalls = 0;
+      try {
+        await withFx(
+          async (body) => {
+            if (!isMainRequest(body)) {
+              childCalls += 1;
+              if (childCalls === 1) return childWaits.promise.then(refused);
+              return text("child_again", "WAIT_S2N_CHILD_DONE");
+            }
+            if (!body.includes('"main_s2n"')) {
+              return toolCall("main_s2n", "subagent", { request: { action: "message", agent: "refuser", message: "WAIT_S2N_CHILD" } });
+            }
+            return text("main_s2n_done", "WAIT_S2N_MAIN_DONE");
+          },
+          async (session) => {
+            await session.sendText("SWITCH_USER WAIT_S2N_TASK");
+            await session.waitForText("WAIT_S2N_MAIN_DONE", 30_000);
+            await session.sendText("/login");
+            await session.waitForPane((pane) => pane.includes("vercel") && pane.includes("codex"), 10_000);
+            await session.sendKeys("Enter");
+            await session.waitForPane((pane) => pane.includes("oauth") && pane.includes("api-key"), 10_000);
+            await session.sendKeys("Enter");
+            await session.waitForPane((pane) => pane.includes("TEST-CODE"), 15_000);
+            childWaits.release();
+            const card = await session.waitForPane(
+              (pane) => pane.includes("refuser: The provider rejected this request") && pane.includes("Stop refuser"),
+              30_000,
+            );
+            // Typed, this digit and Enter would stop the subagent. Pasted,
+            // they are text, which the card drops.
+            await session.pasteText(`${cardDigit(card, "Stop refuser")}\r`);
+            // The card still takes its own keys after the paste, so the
+            // paste answered nothing.
+            await session.sendKeys(cardDigit(card, "Change model"));
+            await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane), 15_000);
+            await session.sendKeys("Down");
+            await session.sendKeys("Enter");
+            await session.waitForPane((pane) => pane.includes(`refuser continues with ${secondModel}`), 25_000);
+            await until("the subagent's next request", () => childCalls >= 2, 30_000);
+            expect(await session.capturePane()).not.toContain("refuser was cancelled");
+          },
+          undefined,
+          false,
+          {
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_NO_OPEN_BROWSER: "1",
+            FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+          },
+          {
+            models: [
+              { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+              { id: secondModel, type: "language", tags: ["tool-use"] },
+            ],
+          },
+        );
+      } finally {
+        issuer.stop();
+      }
+      expect(childCalls).toBe(2);
+    },
+    TIMEOUT,
+  );
+
+  test(
     "S2m: Change model over the /login key field closes it and gives back an empty composer, not its command line",
     async () => {
       const secondModel = "openai/gpt-5-mini";
