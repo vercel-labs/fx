@@ -666,7 +666,7 @@ const StdinManualUrlReader = struct {
         if ((fds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0 and terminal_hangup.terminalInputGone(fd)) return error.TerminalHungUp;
 
         var chunk: [512]u8 = undefined;
-        defer @memset(&chunk, 0);
+        defer std.crypto.secureZero(u8, &chunk);
         const read_len = std.posix.read(fd, &chunk) catch |err| {
             if (terminal_hangup.terminalGone(fd, err)) return error.TerminalHungUp;
             return err;
@@ -687,12 +687,12 @@ const StdinManualUrlReader = struct {
     }
 
     fn clear(self: *StdinManualUrlReader) void {
-        @memset(self.buffer[0..self.len], 0);
+        std.crypto.secureZero(u8, self.buffer[0..self.len]);
         self.len = 0;
     }
 
     fn deinit(self: *StdinManualUrlReader) void {
-        @memset(&self.buffer, 0);
+        std.crypto.secureZero(u8, &self.buffer);
         self.* = undefined;
     }
 };
