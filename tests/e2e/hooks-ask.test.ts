@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx } from "../evals/eval-helpers";
 import { processGroupAlive } from "./process-alive";
@@ -306,6 +306,21 @@ async function runAsk(
 }
 
 describe("fx ask with hooks", () => {
+  test("FXC-2627: a trusted hook runs, and fx ask finishes, when the run log is a FIFO", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    writeProjectHooks(root, addContextHooks());
+    const logs = join(root.home, ".fx", "logs");
+    mkdirSync(logs, { recursive: true });
+    const log = join(logs, "hooks.jsonl");
+    makeFifo(log);
+
+    const { result, bodies } = await ask(root, "Say hello.", [fakeGatewayFinalText("hello")]);
+
+    expect(result.code).toBe(0);
+    expect(bodies[0]).toContain(CONTEXT_MARK);
+    expect(statSync(log).isFIFO()).toBe(true);
+  }, TIMEOUT);
+
   test("a PreToolUse hook denies a shell call, and the model sees the reason", async () => {
     const root = createRoot({ experimental: { hooks: true } });
     writeProjectHooks(root, denyShellHooks(root.hookRan));
