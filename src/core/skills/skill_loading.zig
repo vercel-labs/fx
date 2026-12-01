@@ -2,8 +2,8 @@ const std = @import("std");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
-const skill_contract = @import("../skills/skill_contract.zig");
-const skill_runtime = @import("../skills/skill_runtime.zig");
+const skill_contract = @import("skill_contract.zig");
+const skill_runtime = @import("skill_runtime.zig");
 
 const Allocator = std.mem.Allocator;
 pub const LoadSkillsError = Allocator.Error;

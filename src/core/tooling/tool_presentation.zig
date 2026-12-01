@@ -2250,13 +2250,16 @@ test "tool presentation frees all formatted output with a normal allocator" {
     try std.testing.expectEqualStrings("current Zig release | blocked: spam.example", detail);
 }
 
+fn formatWebSearchActionDetailForSweep(alloc: Allocator, args: std.json.ObjectMap) !void {
+    const detail = try formatWebSearchActionDetail(alloc, args);
+    alloc.free(detail);
+}
+
 test "FXC-2427: formatWebSearchActionDetail reports OutOfMemory when its writer cannot allocate" {
-    var backing = std.heap.ArenaAllocator.init(testing_allocator.no_resize);
-    defer backing.deinit();
-    var failing = std.testing.FailingAllocator.init(backing.allocator(), .{ .fail_index = 0 });
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"query\":\"current Zig release\",\"blocked_domains\":[\"spam.example\"]}", .{});
     defer parsed.deinit();
-    try std.testing.expectError(error.OutOfMemory, formatWebSearchActionDetail(failing.allocator(), parsed.value.object));
+    // Every allocation fails in turn, and nothing leaks.
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, formatWebSearchActionDetailForSweep, .{parsed.value.object});
 }
 
 fn expectContains(text: []const u8, needle: []const u8) !void {

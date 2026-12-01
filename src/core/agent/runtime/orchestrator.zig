@@ -4780,11 +4780,12 @@ fn appendTurnPiece(
     if (deps.session_log_turns) finalization.turn_saved = true;
 }
 
-/// Saves the turn's user message through `append_turn_piece` before its
-/// start capture (D98). A resumed turn is already on disk, so callers skip
-/// it. A failed write is traced and left to the turn's later writes, which
+/// Saves the turn's user message through `append_turn_piece` as the turn
+/// starts, before its compaction, its first request, and its start capture
+/// (D98). A resumed turn is already on disk, so callers skip it. A failed
+/// write is traced and left to the turn's later writes, which
 /// write every piece the session lacks, and never fails the turn.
-fn persistPromptBeforeCapture(
+fn persistPromptAtStart(
     deps: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
     job: QueuedPrompt,
@@ -4804,7 +4805,7 @@ fn persistPromptBeforeCapture(
         }) catch |err| break :saved err;
         return;
     };
-    debug_trace.logf("session", "event=prompt_before_capture_unsaved err={s}", .{@errorName(saved)});
+    debug_trace.logf("session", "event=prompt_at_start_unsaved err={s}", .{@errorName(saved)});
 }
 
 /// Hands the model's tool calls to `append_turn_piece` before any of them
@@ -5374,9 +5375,9 @@ test "each write of a turn's pieces to a session log marks the turn saved" {
     var fixture: support.PromptFixture = .{};
     var running = [_]ToolCall{.{ .id = "run_1", .name = "read_file", .arguments_json = "{\"path\":\"a\"}" }};
     const messages = [_]ChatMessage{.{ .role = .assistant, .content = "Reading a.", .tool_calls = &running }};
-    const Writer = enum { prompt_before_capture, running_tool_calls };
+    const Writer = enum { prompt_at_start, running_tool_calls };
 
-    for ([_]Writer{ .prompt_before_capture, .running_tool_calls }) |writer| {
+    for ([_]Writer{ .prompt_at_start, .running_tool_calls }) |writer| {
         for ([_]bool{ false, true }) |session_log_turns| {
             deps.session_log_turns = session_log_turns;
             var finalization = TurnFinalizationGuard.init(&deps, 1, support.testLifecycleContext(
@@ -5386,7 +5387,7 @@ test "each write of a turn's pieces to a session log marks the turn saved" {
             ));
             defer finalization.deinit();
             switch (writer) {
-                .prompt_before_capture => persistPromptBeforeCapture(&deps, &finalization, fixture.job(), &.{}),
+                .prompt_at_start => persistPromptAtStart(&deps, &finalization, fixture.job(), &.{}),
                 .running_tool_calls => try appendRunningToolCalls(&deps, &finalization, fixture.job(), &messages, &running),
             }
             // A host whose journal ends a failed turn itself (libfx) never counts the turn as saved.
@@ -5410,7 +5411,7 @@ test "each write of a turn's pieces to a session log marks the turn saved" {
             fixture.workspace_root,
         ));
         defer finalization.deinit();
-        persistPromptBeforeCapture(&deps, &finalization, fixture.job(), &.{});
+        persistPromptAtStart(&deps, &finalization, fixture.job(), &.{});
         try std.testing.expectError(error.SessionCommitFailed, appendRunningToolCalls(&deps, &finalization, fixture.job(), &messages, &running));
         try std.testing.expect(!finalization.turn_saved);
     }
@@ -6931,7 +6932,7 @@ fn endsSavedTurnAsFailed(finalization: *const TurnFinalizationGuard, request_clo
 
 /// Whether a failed write, or one another fx now owns, is why the turn
 /// ended, so another write to end it cannot land either.
-fn sessionWriteFailure(err: anyerror) bool {
+pub fn sessionWriteFailure(err: anyerror) bool {
     return switch (err) {
         error.OutOfMemory,
         error.CheckpointWriteFailed,
@@ -7972,18 +7973,19 @@ fn processQueuedPromptInner(
     if (try turnStartContext(arena, prompt_context, turn_hooks.takeSessionNotes(arena))) |text| {
         try within_turn_suffix.append(arena, .{ .role = .user, .content = text, .recovery_prompt = true });
     }
-    // The repository as the turn found it, before any tool (D98). The
-    // prompt reaches the session first, so a process killed during the
-    // capture keeps it; the capture then runs beside the first request, and
-    // `executeToolCall` waits for it before any tool acts.
-    if (deps.start_workspace_capture) |start| {
-        const fresh = !job.delivery.isSteering();
-        start(deps.ctx, fresh, .begin);
-        if (fresh and !resumed_request and job.recovery_checkpoint == null) {
-            persistPromptBeforeCapture(deps, finalization, job, within_turn_suffix.items);
-        }
-        start(deps.ctx, fresh, .capture);
+    // The prompt reaches the session before anything slow runs for it: a
+    // compaction, the first request, or the workspace capture. A cancel, a
+    // failure, or a process killed during any of them keeps it
+    // (`tests/tla/compaction/CompactionCancel.tla` PromptKept). The capture,
+    // the repository as the turn found it before any tool (D98), then runs
+    // beside the first request, and `executeToolCall` waits for it before
+    // any tool acts.
+    const fresh = !job.delivery.isSteering();
+    if (deps.start_workspace_capture) |start| start(deps.ctx, fresh, .begin);
+    if (fresh and !resumed_request and job.recovery_checkpoint == null) {
+        persistPromptAtStart(deps, finalization, job, within_turn_suffix.items);
     }
+    if (deps.start_workspace_capture) |start| start(deps.ctx, fresh, .capture);
     // The turn owns the start capture's task: however it ends, failed or
     // paused before any tool and before any end capture included, the
     // capture is saved before the turn returns, never after its session
@@ -8036,6 +8038,17 @@ fn processQueuedPromptInner(
         if (err == error.TurnYielded) {
             finish_trace.finish("yielded");
             return err;
+        }
+        // A cancel that reached the loop as an error, such as one seen while
+        // a request is built, ends the turn as every cancel does
+        // (`tests/tla/compaction/CompactionCancel.tla` CancelEndsInterrupted).
+        if (err == error.Cancelled and config.cancel_flag.load(.seq_cst) and
+            finalization.state == .open and !stop_state.terminal_materializing)
+        {
+            runtime_telemetry.traceCancelObserved(finish_trace.ctx, false);
+            try persistCancelledTurn(deps, finalization, job, "", completed_tool_names.items, &interrupted_persisted, finish_trace.ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
+            finish_trace.finish("interrupted");
+            return;
         }
         if (stop_state.retained_candidate != null and
             !stop_state.terminal_materializing and
@@ -8656,6 +8669,7 @@ pub fn compactContext(
     };
     if (progress.operation_id) |id| deps.compaction_activity.?.running(deps.ctx, id, .preparation);
     return compactWithProgress(alloc, work, deps, request, &progress) catch |err| {
+        if (progress.stage == .publication) compactor.traceLog(true, "dropping a finished compaction: its save failed origin={s} err={s}", .{ @tagName(request.activity_origin), @errorName(err) });
         if (err == error.Cancelled) {
             compactor.traceEvent(trace_ctx, .transaction_failed, "stage={s} origin={s} err={s}", .{ @tagName(progress.stage), @tagName(request.activity_origin), @errorName(err) });
         } else {
@@ -8687,7 +8701,10 @@ fn compactWithProgress(
         return null;
     };
     errdefer result.deinit();
-    if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+    // A finished summary is saved even when a cancel came while it was
+    // written: the save is quick, and dropping it would make the next turn
+    // ask the model for the same summary again.
+    if (cancel_flag.load(.seq_cst)) compactor.traceLog(false, "saving a finished compaction after a cancel origin={s}", .{@tagName(request.activity_origin)});
     progress.stage = .publication;
     if (progress.operation_id) |id| deps.compaction_activity.?.running(deps.ctx, id, .publication);
     try commitContextCompaction(deps, result.checkpoint, request.compactor.active, result.cut);
@@ -8919,14 +8936,16 @@ test "automatic compaction interruption persists transport cancellation and pres
         try agent.restoreHistory(alloc, job.history);
         const result = processAgentPrompt(&agent, &deps, null, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, fixture.config().workspace_root), fixture.config(), job);
         if (case.committed) {
-            // The next request build observes cancellation outside the committed transaction.
-            try std.testing.expectError(error.Cancelled, result);
-            try std.testing.expectEqual(types.TurnPresentationOutcome.failed, host.fake.finalized_outcome.?);
-            try std.testing.expectEqual(@as(usize, 0), host.fake.interrupted_history_count);
-            try std.testing.expectEqual(@as(usize, 0), host.fake.interrupted_event_count);
-            try std.testing.expectEqual(@as(usize, 0), host.fake.finish_event_count);
-            try std.testing.expectEqual(@as(usize, 1), host.fake.history_turns.items.len);
+            // The compaction stays saved, and the cancelled turn is saved
+            // after it with its prompt.
+            try result;
+            try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, host.fake.finalized_outcome.?);
+            try std.testing.expectEqual(@as(usize, 1), host.fake.interrupted_history_count);
+            try std.testing.expectEqual(@as(usize, 1), host.fake.interrupted_event_count);
+            try std.testing.expectEqual(@as(usize, 1), host.fake.finish_event_count);
+            try std.testing.expectEqual(@as(usize, 2), host.fake.history_turns.items.len);
             try std.testing.expect(host.fake.history_turns.items[0] == .compacted_summary);
+            try std.testing.expectEqualStrings(job.prompt, host.fake.history_turns.items[1].interrupted.user.text);
             try std.testing.expect(provenance == null);
         } else if (case.expected_error) |err| {
             try std.testing.expectError(err, result);
@@ -8986,6 +9005,9 @@ test "compaction activity transaction settles only after publication and preserv
         commit_error: ?anyerror = null,
         provider_error: ?anyerror = null,
         cancel_at_commit: bool = false,
+        /// Cancels once the first summary reply is back, as Esc does while
+        /// fx asks its follow-up.
+        cancel_after_reply: bool = false,
         provider_returned: bool = false,
         acknowledged: bool = false,
 
@@ -9025,11 +9047,12 @@ test "compaction activity transaction settles only after publication and preserv
             try request.admission.admit();
             request.delivery.markPossiblySent();
             self.provider_returned = true;
+            if (self.cancel_after_reply) self.cancel.store(true, .seq_cst);
             return .{ .completed = .{ .completion = .{ .content = "The user requested the recorded change.", .finish_reason = .stop } } };
         }
     };
     const alloc = std.testing.allocator;
-    for (0..7) |case| {
+    for (0..8) |case| {
         var host: Host = .{ .fake = support.FakeAgentRuntimeDeps.init(alloc) };
         defer host.fake.deinit();
         defer host.worker.deinit(alloc);
@@ -9044,6 +9067,8 @@ test "compaction activity transaction settles only after publication and preserv
             4 => host.commit_error = error.TestPersistenceFailure,
             5 => host.provider_error = error.Timeout,
             6 => host.cancel.store(true, .seq_cst),
+            // A finished summary is saved even though the cancel came first.
+            7 => host.cancel_after_reply = true,
             else => unreachable,
         }
         var deps = host.fake.deps();
@@ -9118,7 +9143,7 @@ test "compaction activity transaction settles only after publication and preserv
             try std.testing.expect(work.peak > 0);
             try std.testing.expectEqual(@as(usize, 0), work.live);
         }
-        if (case < 2) {
+        if (case < 2 or case == 7) {
             var outcome = (try result).?;
             defer outcome.deinit();
             try std.testing.expect(provenance == null);
@@ -15766,7 +15791,7 @@ test "eb03: UserTurn carries job.input_id in turn-piece writes, checkpoints, and
     };
     const msgs = [_]ChatMessage{.{ .role = .assistant, .tool_calls = &.{call} }};
 
-    persistPromptBeforeCapture(&test_deps, &guard, job, &.{});
+    persistPromptAtStart(&test_deps, &guard, job, &.{});
     try appendRunningToolCalls(&test_deps, &guard, job, &msgs, &.{call});
     try persistRecoveryCheckpointWithAction(
         &test_deps,

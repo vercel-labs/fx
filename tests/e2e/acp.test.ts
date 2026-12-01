@@ -11609,13 +11609,14 @@ describe("acp: model-independent", () => {
     }
   }, TIMEOUT * 3);
 
-  test("ACP keeps a failed turn's image through reload and a new image prompt goes on", async () => {
+  test("ACP keeps a failed turn's image blob, and a new image prompt after reload goes on", async () => {
     const root = createIsolatedRoot("fx-acp-checkpoint-image-");
     const imageData = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9WlXYX0AAAAASUVORK5CYII=";
+    // The failed turn is dropped, so the new image after reload is image 1.
     const gateway = startFakeGateway([
       finalText("INVALID_FINAL_WITHOUT_VISION"),
-      fakeGatewayToolCall("recover_vision", "vision", { image_ids: [2], focus: "describe" }),
-      finalText(JSON.stringify({ images: [{ image_id: 2, status: "ok", summary: "small fixture", visible_text: [], details: [] }] })),
+      fakeGatewayToolCall("recover_vision", "vision", { image_ids: [1], focus: "describe" }),
+      finalText(JSON.stringify({ images: [{ image_id: 1, status: "ok", summary: "small fixture", visible_text: [], details: [] }] })),
       finalText("ACP_RECOVERY_IMAGE_COMPLETE"),
     ]);
     try {
@@ -11639,6 +11640,7 @@ describe("acp: model-independent", () => {
       await client.request("initialize", { protocolVersion: 1 }, 10);
       client.send({ jsonrpc: "2.0", id: 11, method: "session/load", params: { sessionId, cwd: root.workspace, mcpServers: [] } });
       expect((await readResponse(client, 11)).error).toBeUndefined();
+      expect(client.rawLines.some((line) => line.includes("Describe the image."))).toBe(false);
       const resumed = await runPromptBlocks(client, [
         { type: "text", text: "Describe this new image instead." },
         { type: "image", data: imageData, mimeType: "image/png" },
@@ -11646,6 +11648,7 @@ describe("acp: model-independent", () => {
       expect(resumed.promptResult.error).toBeUndefined();
       expect(resumed.promptResult.result.stopReason).toBe("end_turn");
       expect(gateway.requests).toHaveLength(4);
+      expect(gateway.requests.slice(1).some((request) => request.body.includes("Describe the image."))).toBe(false);
       expect(gateway.requests[2]!.body).toContain(imageData);
       expect(client.stderr).toBe("");
     } finally {
@@ -19929,6 +19932,137 @@ test("ACP answers a rejected stream inside a tool call with a JSON-RPC error and
     rmSync(root.root, { recursive: true, force: true });
   }
 }, 45000);
+
+/// Runs `prompt` once in a native session, exits clean, and checks the log:
+/// the turn ends as failed with one superseded item, and a reload does not
+/// replay the prompt. Returns the prompt's response.
+async function expectNativePromptDroppedOnReload(
+  root: ReturnType<typeof createIsolatedRoot>,
+  gateway: ReturnType<typeof startFakeGateway>,
+  prompt: string,
+): Promise<any> {
+  const env = fakeGatewayEnv(root, gateway);
+  let sessionId = "";
+  let response: any;
+  const first = await AcpClient.create({ cwd: root.workspace, env });
+  try {
+    await first.request("initialize", { protocolVersion: 1 }, 1);
+    const created = await first.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+    if (created.error) throw new Error(JSON.stringify(created));
+    sessionId = created.result.sessionId;
+    await first.request("session/set_mode", { modeId: "full-access" }, 3);
+    sendPrompt(first, 10, prompt);
+    response = (await readUntilResponses(first, [10])).responses.get(10);
+    first.endStdin();
+    expect(await first.waitForExit()).toBe(0);
+    expect(first.stderr).toBe("");
+  } finally {
+    await first.close();
+  }
+
+  const ends = logLinesWithCopies(root.home, sessionId).filter((line) =>
+    line.kind === "turn_interrupted" || line.type === "superseded"
+  );
+  expect(ends.filter((line) => line.kind === "turn_interrupted").map((line) => line.reason)).toEqual(["failed"]);
+  expect(ends.filter((line) => line.type === "superseded")).toHaveLength(1);
+
+  const reloaded = await AcpClient.create({ cwd: root.workspace, env });
+  try {
+    await reloaded.request("initialize", { protocolVersion: 1 }, 1);
+    const loaded = await reloaded.request("session/load", { sessionId, cwd: root.workspace, mcpServers: [] }, 2) as any;
+    if (loaded.error) throw new Error(JSON.stringify(loaded));
+    expect(reloaded.rawLines.some((line) => line.includes(prompt))).toBe(false);
+  } finally {
+    await reloaded.close();
+  }
+  return response;
+}
+
+test("ACP drops a prompt that failed with a JSON-RPC error from a native session log: the turn is superseded, and a reload does not replay it", async () => {
+  // The provider rejects the stream inside a tool call, so the prompt ends
+  // with a JSON-RPC error. A turn left open would close as interrupted at exit
+  // and come back on reload.
+  const rejectedToolStart = () => fakeGatewaySse([
+    { type: "tool-input-start", id: "search_open", toolName: "provider_publish" },
+    { type: "tool-input-delta", id: "search_open", delta: "{\"query\":" },
+    { type: "error", error: { code: "invalid_request_error", message: "rejected mid tool call" } },
+    { type: "finish", finishReason: { unified: "error" } },
+  ]);
+  const root = createIsolatedRoot("fx-acp-failed-v2-");
+  const gateway = startFakeGateway([rejectedToolStart()]);
+  try {
+    const response = await expectNativePromptDroppedOnReload(root, gateway, "This prompt fails.");
+    expect(response.result).toBeUndefined();
+    expect(response.error).toBeDefined();
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 60000);
+
+test("ACP drops a content-filter refusal from a native session log: the turn is superseded, and a reload does not replay it", async () => {
+  const blocked = () => fakeGatewaySse([
+    { type: "finish", finishReason: { unified: "content-filter", raw: "content_filter" } },
+  ]);
+  const root = createIsolatedRoot("fx-acp-content-filter-v2-");
+  // fx resends a blocked reply three times; the fourth block ends the prompt as refused.
+  const gateway = startFakeGateway([blocked(), blocked(), blocked(), blocked(), finalText("Clean.")]);
+  try {
+    const response = await expectNativePromptDroppedOnReload(root, gateway, "Blocked content.");
+    expect(response.result.stopReason).toBe("refusal");
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 60000);
+
+test("ACP keeps a content-filter block on a report turn in a native session log: the prompt answers end_turn and the log drops nothing", async () => {
+  // The child's report starts a turn of the same prompt, and the content filter
+  // blocks every resend of it. The turn is a kept failure, so fx saves it: the
+  // prompt answers end_turn, and the log holds no superseded or failed turn.
+  const root = createIsolatedRoot("fx-acp-kept-report-v2-");
+  let parentRequests = 0;
+  const gateway = startDynamicFakeGateway((body: string) => {
+    if (body.includes("Subagent report (untrusted agent output")) {
+      return fakeGatewaySse([{ type: "finish", finishReason: { unified: "content-filter", raw: "content_filter" } }]);
+    }
+    if (!body.includes('"name":"subagent"')) return finalText("child done");
+    parentRequests += 1;
+    if (parentRequests === 1) {
+      return fakeGatewayToolCall("kept_report_child", "subagent", {
+        request: { action: "message", agent: "helper", message: "Reply with the single word done." },
+      });
+    }
+    return finalText("Delegated.");
+  });
+  const env = fakeGatewayEnv(root, gateway);
+  let sessionId = "";
+  try {
+    const first = await AcpClient.create({ cwd: root.workspace, env });
+    try {
+      await first.request("initialize", { protocolVersion: 1 }, 1);
+      const created = await first.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+      if (created.error) throw new Error(JSON.stringify(created));
+      sessionId = created.result.sessionId;
+      await first.request("session/set_mode", { modeId: "full-access" }, 3);
+      sendPrompt(first, 10, "Delegate one reply.");
+      const answered = await readUntilResponses(first, [10]);
+      expect(answered.responses.get(10)!.result.stopReason).toBe("end_turn");
+      first.endStdin();
+      expect(await first.waitForExit()).toBe(0);
+      expect(first.stderr).toBe("");
+    } finally {
+      await first.close();
+    }
+    const dropped = logLinesWithCopies(root.home, sessionId).filter((line) =>
+      line.kind === "turn_interrupted" || line.type === "superseded"
+    );
+    expect(dropped).toEqual([]);
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 60000);
 
 /// A kept failed turn: the turn ends as failed with a notice, fx saves it, and
 /// the next request holds the prompt and `kept`, so the turn ends with `end_turn`.

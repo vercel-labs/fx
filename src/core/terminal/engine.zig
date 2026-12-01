@@ -1106,8 +1106,11 @@ pub const Grid = struct {
         self.cells[cell_idx].combining_suffix_id = @intCast(self.combining_suffix_pool.items.len);
     }
 
+    /// Whether the next byte starts a new sequence or character outside a
+    /// synchronized update, so the presentation state alone describes the
+    /// grid's parser.
     pub fn atControlSequenceBoundary(self: Grid) bool {
-        return self.state == .normal and !self.sync_active;
+        return self.appliesNextByteAtOnce() and !self.sync_active;
     }
 
     /// Whether the next byte starts a new sequence and is applied at once,
@@ -3990,6 +3993,17 @@ test "a duplicated grid reads the next bytes as the original does" {
         try testing.expectEqual(grid.insert_mode, copy.insert_mode);
         try testing.expectEqual(grid.state, copy.state);
     }
+}
+
+test "a character split across reads is not a control sequence boundary" {
+    var grid = try Grid.init(testing.allocator, 8, 1);
+    defer grid.deinit();
+    try grid.feed("ab\xe7\x95");
+    try testing.expect(!grid.atControlSequenceBoundary());
+    try testing.expect(!grid.appliesNextByteAtOnce());
+    try grid.feed("\x8c");
+    try testing.expect(grid.atControlSequenceBoundary());
+    try testing.expect(grid.appliesNextByteAtOnce());
 }
 
 test "horizontal tab clears pending wrap and uses the next absolute stop" {
