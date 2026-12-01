@@ -382,11 +382,16 @@ const busyParent: Walk = {
   expect: answerSelf.expect,
 };
 
-/** main starts c and d; each asks, and each answer reaches its own asker. */
+/** main starts c and d; each asks, and each answer reaches its own asker. The two run side by
+ * side, and the driver sees a question as sent only at its asker's next request, so d asks only
+ * once the driver saw c's question sent: the order the driver records is the mailbox's. */
 const twoChildren: Walk = {
   name: "two-children",
   surface: "ask",
-  step: (who, body) => {
+  step: async (who, body, recorder) => {
+    if (who === "d" && !turnHasResult(body) && !said(body, "QRA_")) {
+      await until("c's question sent", () => recorder.observations.some((o) => o.op === "ask" && o.a === "c"), 30_000);
+    }
     if (who !== "main") return said(body, "QRA_") ? final(`QRW_${who}_USED`) : childAsks(who, body);
     const ids = toolCallIds(body);
     if (!ids.includes("task_c")) {
