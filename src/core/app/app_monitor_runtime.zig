@@ -79,7 +79,7 @@ pub fn Runtime(comptime App: type) type {
         /// and one that opened, by launch, the picker, or `/resume`, gets the
         /// note of the monitors a restart ended, if any.
         fn followOpenSession(app: *App, registry: *monitor.Registry) void {
-            const followed = registry.followSession(Session.activeSessionId(&app.main_agent)) catch return;
+            const followed = registry.followSession(Session.activeSessionId(&app.main_agent), app.main_agent.session_persistence.conversation) catch return;
             if (followed.departed) |departed| stopDeparted(app, registry, departed);
             if (followed.opened) noteLeftRunning(app);
         }
