@@ -1969,8 +1969,15 @@ fn approvalReasonLine(
     const dim = ui_render.dim_style;
     const r = ui_render.reset_style;
     // An explanation is drawn as text: its controls show as escapes (R4.6).
+    // Escapes can make it longer than `buf`, so it is cut between whole
+    // escapes and keeps its start.
     if (explanation) |text| {
-        return std.mem.print(buf, "  {s}{f}{s}", .{ dim, text_utils.terminalSafe(text), r }) catch "  Auto agent couldn’t approve because this request needs your review.";
+        const lead = std.mem.print(buf, "  {s}", .{dim}) catch return "";
+        if (buf.len - lead.len < r.len) return "";
+        const shown = text_utils.writeTerminalSafePrefix(buf[lead.len .. buf.len - r.len], text);
+        const end = lead.len + shown.len;
+        @memcpy(buf[end..][0..r.len], r);
+        return buf[0 .. end + r.len];
     }
     if (approvalAnnotation(target)) |annotation| {
         return std.mem.print(buf, "  {s}Reason:{s} {s}", .{ dim, r, annotation }) catch "  Reason: permission required";
@@ -2519,6 +2526,34 @@ test "approval panel shows control bytes in an explanation as text" {
     try std.testing.expect(std.mem.find(u8, reason, "\x1b[5i") == null);
     try std.testing.expect(std.mem.find(u8, reason, "PLANTED") != null);
     try std.testing.expect(std.mem.find(u8, reason, "(HTTP 400).") != null);
+}
+
+test "approval panel keeps the start of an explanation whose escapes outgrow the row" {
+    // 200 control bytes encode to 800 bytes, past the 512-byte row buffer.
+    var explanation: [227]u8 = undefined;
+    const start = "Safety review unavailable: ";
+    @memcpy(explanation[0..start.len], start);
+    @memset(explanation[start.len..], 0x1b);
+    var prompt = ApprovalPrompt{};
+    defer prompt.deinit(std.testing.allocator);
+    try std.testing.expect(try prompt.syncRequest(std.testing.allocator, .{
+        .label = "shell.run touch marker.txt",
+        .explanation = &explanation,
+    }));
+    var reason_buf: [row_text.max_top_row_len]u8 = undefined;
+    const reason = buildApprovalPanelLine(
+        &reason_buf,
+        prompt.projection().?,
+        3,
+        interaction_state.approval_panel_rows_spacious,
+        120,
+    );
+    try std.testing.expect(std.mem.find(u8, reason, start ++ "\\x1b\\x1b") != null);
+    try std.testing.expect(std.mem.find(u8, reason, "\x1b\x1b") == null);
+    try std.testing.expect(std.mem.endsWith(u8, reason, ui_render.reset_style));
+    // The cut falls between whole escapes.
+    const shown = reason[0 .. reason.len - ui_render.reset_style.len];
+    try std.testing.expect(std.mem.endsWith(u8, shown, "\\x1b"));
 }
 
 test "approval panel renders the shared auto-permission explanation as its reason row" {
