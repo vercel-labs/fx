@@ -3237,21 +3237,22 @@ pub const Session = struct {
     }
 
     /// Ends a continuation that did not reach fx's history, such as one whose
-    /// commit failed. Its open log turn closes as superseded, which readers
-    /// drop whole, so the stopped turn stands again for a resume
-    /// (`interruptedRequest`) and the next turn continues nothing. The stopped
-    /// turn's number goes back into `turn_numbers`, and the caller puts the
-    /// turn back whole: a reload reads it whole too, even after a compaction
-    /// inside the continuation, whose cut of the chain no longer applies
-    /// (`givenUpStoppedTurn`). A supersede that cannot be written leaves the
-    /// turn open and stale, so the next write closes it first (D98).
+    /// commit failed. Its open log turn is dropped (`dropOpenTurn`): it closes
+    /// as superseded, which readers drop whole, so the stopped turn stands
+    /// again for a resume (`interruptedRequest`) and the next turn continues
+    /// nothing. The stopped turn's number goes back into `turn_numbers`, and
+    /// the caller puts the turn back whole: a reload reads it whole too, even
+    /// after a compaction inside the continuation, whose cut of the chain no
+    /// longer applies (`givenUpStoppedTurn`). A supersede that cannot be
+    /// written leaves the turn open and stale, so the next write closes it
+    /// first (D98).
     pub fn endFailedContinuation(self: *Session) void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         if (self.turn_open and self.open_continued) {
-            // The failed continuation leaves no marker for the next turn.
-            self.open_continued = false;
-            self.supersedeOpenTurn("failed_continuation") catch |err| {
+            // Dropped as any turn fx leaves out is, with its captures and no
+            // marker for the next turn.
+            self.dropOpenTurnLocked("failed_continuation") catch |err| {
                 debug_trace.logf("session", "event=sessions_v2_failed_continuation_left_open session={s} err={s}", .{ self.id(), @errorName(err) });
                 self.turn_stale = true;
             };
@@ -4063,6 +4064,11 @@ pub const Session = struct {
     pub fn dropOpenTurn(self: *Session, reason: []const u8) !void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
+        try self.dropOpenTurnLocked(reason);
+    }
+
+    /// `dropOpenTurn`, with `mutex` held.
+    fn dropOpenTurnLocked(self: *Session, reason: []const u8) !void {
         if (!self.turn_open) return;
         const token = self.turn_token;
         // The supersede marks the open turn's captures as not written, so they are counted first.
@@ -12870,7 +12876,7 @@ fn resumedHistoryJson(t: *TestHome, a: Allocator, id: []const u8) ![]u8 {
     return historyJsonOf(r, a);
 }
 
-test "a dropped open continuation keeps the restored history, leaves no interrupted request, and the next turn writes no continuation marker" {
+test "a dropped open continuation keeps the restored history, leaves the stopped turn for a retry, and the next turn writes no continuation marker" {
     var t: TestHome = undefined;
     try t.init();
     defer t.deinit();
@@ -12893,7 +12899,8 @@ test "a dropped open continuation keeps the restored history, leaves no interrup
     try c.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 2) }, .{});
     try c.dropOpenTurn("dropped_failure");
     try testing.expect(!c.continues_yielded);
-    try testing.expectEqual(@as(?Session.InterruptedRequest, null), try c.interruptedRequest());
+    // Readers drop the continuation whole, so the yielded turn stands again.
+    try testing.expect((try c.interruptedRequest()).?.yielded);
     try testing.expectEqualStrings(before, try historyJsonOf(c, a));
     const markers = try countItems(t.store.manager, id, continued_type);
 
