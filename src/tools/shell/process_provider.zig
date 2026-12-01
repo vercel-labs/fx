@@ -251,10 +251,11 @@ fn captureMacOSTokenWith(
 ) !process_identity.ProcessInstanceToken {
     var info: MacOSBsdInfo = undefined;
     const read = Macos.bsdInfo(pid, &info);
-    // A zero return says why in errno: ESRCH means the process is gone.
-    // Anything else, such as EPERM for a process that a setuid program such as
-    // `sudo` owns, means it exists and this user cannot read it. It must not
-    // count as gone, because the terminal store ends a record whose owner is.
+    // A zero or negative return says why in errno: ESRCH means the process is
+    // gone. Anything else, such as EPERM for a process that a setuid program
+    // such as `sudo` owns, means it exists and this user cannot read it. It
+    // must not count as gone, because the terminal store ends a record whose
+    // owner is.
     if (read.len <= 0) return switch (read.errno) {
         .SRCH => error.ProcessNotFound,
         else => error.ProcessIdentityUnavailable,

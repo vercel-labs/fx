@@ -330,7 +330,7 @@ def outside_problems(
     found: list[str] = []
 
     if (
-        'if [ "$UNIT_SHARD" = 0 ]; then' not in ci_text
+        not _has_snippet(ci_text, 'if [ "$UNIT_SHARD" = 0 ]; then')
         or not _has_snippet(ci_text, 'step="test"')
         or not _has_snippet(ci_text, 'zig build "$step"')
     ):

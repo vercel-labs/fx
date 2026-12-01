@@ -144,7 +144,7 @@ export function onlySessionId(home: string): string {
 /// known to be a root, so it is left out.
 export function rootSessionIds(home: string): string[] {
   return savedSessionIds(home).filter((id) => {
-    const first = parseCompleteJsonlLines(readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8"))[0];
+    const first = readLog(home, id)[0];
     return first !== undefined && first.role !== "child";
   });
 }
