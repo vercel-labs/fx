@@ -5,11 +5,12 @@ import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, runFx } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx } from "../evals/eval-helpers";
 import { processAlive, processGroupAlive } from "./process-alive";
 import {
   type FakeGatewayResponse,
   fakeGatewayFinalText,
+  fakeGatewaySse,
   fakeGatewayToolCall,
   fakeShellRun,
   startDynamicFakeGateway,
@@ -117,13 +118,16 @@ async function launch(fixture: Fixture, responses: FakeGatewayResponse[]): Promi
 }
 
 // Starts fx on the screen against a gateway the test built, so a test can answer by request body. `extraEnv` adds
-// variables for one test, such as FX_TRACE_LOG, so the test can wait on a line fx writes.
+// variables for one test, such as FX_TRACE_LOG, so the test can wait on a line fx writes. `resume` starts fx on that
+// saved session, as `--resume` does.
 async function launchGateway(
   fixture: Fixture,
   gateway: ReturnType<typeof startFakeGateway>,
   extraEnv: Record<string, string> = {},
+  resume?: string,
 ): Promise<Shell> {
   const session = await TmuxSession.create({
+    cmd: resume ? `${FX_BIN} --resume ${resume}` : undefined,
     cwd: fixture.workspace,
     stderrPath: join(fixture.root, "stderr.log"),
     isolated: true,
@@ -1124,4 +1128,91 @@ test.skipIf(!tmuxAvailable())(
     expect(second.gateway.requests.some((request) => request.body.includes("no shell in tui children"))).toBe(true);
   },
   TEST_TIMEOUT * 2,
+);
+
+// Three seed turns of about 17 KB each: the newest stays in the kept suffix, so the older ones are what /compact
+// summarizes. The compaction activity test's failure seed uses the same shape.
+const COMPACT_SEED_TURNS = 3;
+const COMPACT_SEED_LINES = 400;
+const compactSeedReply = (turn: number) => `COMPACT_SEED_${turn}\n${"history alpha beta gamma delta sample line\n".repeat(COMPACT_SEED_LINES)}SEED_DONE_${turn}`;
+const COMPACT_SUMMARY = "Facts:\nF1: COMPACT_HANDOFF_5a1f: preserve COMPACT_SEED_1 and SEED_DONE_3; follow the latest user request.";
+// How long fx may take to write the hook marks once /compact has finished. A missing mark fails here, not at the test timeout.
+const COMPACT_HOOK_MARKS_MS = 10_000;
+
+test.skipIf(!tmuxAvailable())(
+  "/compact right after a resume runs the PreCompact and PostCompact hooks before any prompt",
+  async () => {
+    const fixture = makeFixture();
+    writeFileSync(join(fixture.workspace, "seed-notes.txt"), "seed notes\n");
+    // A saved session with older turns, written by separate fx runs. Each turn reads a file first, as the compaction
+    // activity test's seed does, and has no usage: the resumed fx scales its size estimates by the last usage the
+    // session saved, and a small usage would hide the seed's size from /compact.
+    let seedTurn = 1;
+    const seedGateway = startDynamicFakeGateway((raw) => raw.includes(`"seed-read-${seedTurn}"`)
+      ? fakeGatewaySse([
+        { type: "text-delta", id: "answer_1", delta: compactSeedReply(seedTurn) },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+      ])
+      : fakeGatewayToolCall(`seed-read-${seedTurn}`, "read_file", { path: "seed-notes.txt" }), { models: () => catalog });
+    let sessionId = "";
+    try {
+      for (seedTurn = 1; seedTurn <= COMPACT_SEED_TURNS; seedTurn++) {
+        const seed = await runFx(["ask", "--json", "--auto", ...(sessionId ? ["--resume", sessionId] : []), `Seed turn ${seedTurn}.`], {
+          cwd: fixture.workspace,
+          env: {
+            HOME: fixture.home,
+            AI_GATEWAY_API_KEY: "tui-hooks-key",
+            FX_MODEL: MODEL,
+            FX_GATEWAY_BASE_URL: seedGateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: seedGateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: seedGateway.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${seedGateway.baseUrl}/coding-agent/v1/models`,
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_AUTO_UPGRADE: "0",
+          },
+          timeoutMs: TIMEOUT,
+        });
+        expect(seed.code).toBe(0);
+        sessionId ||= JSON.parse(seed.stdout).session_id as string;
+      }
+    } finally {
+      seedGateway.stop();
+    }
+    expect(sessionId).toBeTruthy();
+
+    // Both hooks are trusted and in place before fx starts, and no prompt is sent in the resumed process.
+    const marks = join(fixture.workspace, "compact-hook-marks.log");
+    writeProjectHooks(fixture, {
+      hooks: {
+        PreCompact: [{ hooks: [{ type: "command", id: "pre-mark", command: `echo pre >> '${marks}'` }] }],
+        PostCompact: [{ hooks: [{ type: "command", id: "post-mark", command: `echo post >> '${marks}'` }] }],
+      },
+    });
+    await trust(fixture, "pre-mark");
+    await trust(fixture, "post-mark");
+    const gateway = startDynamicFakeGateway((raw) => {
+      const request = JSON.parse(raw);
+      const summary = request.toolChoice?.type === "none" && request.tools?.length === 0;
+      return fakeGatewayFinalText(summary ? COMPACT_SUMMARY : "UNEXPECTED_TURN");
+    }, { models: () => catalog });
+    const { session } = await launchGateway(fixture, gateway, {}, sessionId);
+    await session.waitForStableComposer(20_000);
+    await session.sendText("/compact");
+    await session.waitForText(/Context compacted \(/, TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+
+    const markLines = () => (existsSync(marks) ? readFileSync(marks, "utf8").split("\n").filter(Boolean) : []);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(false), COMPACT_HOOK_MARKS_MS);
+    });
+    const marked = await Promise.race([
+      untilChange(fixture.workspace, () => markLines().length >= 2).then(() => true),
+      deadline,
+    ]);
+    clearTimeout(timer);
+    expect(marked).toBe(true);
+    expect(markLines()).toEqual(["pre", "post"]);
+  },
+  TEST_TIMEOUT,
 );
