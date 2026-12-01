@@ -304,6 +304,8 @@ fn streamedStringFieldIn(json: []const u8, parent: ?[]const u8, key: []const u8,
             '}', ']' => {
                 if (depth == 0) return null;
                 depth -= 1;
+                // A closer of the other kind leaves no known depth for what follows it.
+                if ((containers[depth] == '[') != (byte == ']')) return null;
                 if (parent != null and depth < 2) in_parent = false;
                 expect_key = false;
                 after_key = false;
@@ -498,6 +500,43 @@ test "a streaming subagent call names its action once the whole action arrives" 
         const got = subagentStreamedAction(case.json);
         if (case.action) |want| {
             try std.testing.expectEqualStrings(want, got orelse return error.TestExpectedAction);
+        } else {
+            try std.testing.expect(got == null);
+        }
+    }
+}
+
+test "a streaming call names nothing after a closer of the wrong kind, and well-formed calls read as before" {
+    const alloc = std.testing.allocator;
+    const Reader = enum { agent, action, path, run_url, toolbox };
+    const cases = [_]struct { reader: Reader, json: []const u8, value: ?[]const u8 }{
+        .{ .reader = .agent, .json = "{\"a\":[1},\"agent\":\"scout\"}", .value = null },
+        .{ .reader = .agent, .json = "{\"request\":{\"a\":{\"b\":1]},\"agent\":\"scout\"", .value = null },
+        .{ .reader = .action, .json = "{\"a\":[1},\"action\":\"close\"", .value = null },
+        .{ .reader = .path, .json = "{\"a\":[1},\"path\":\"notes.txt\"", .value = null },
+        .{ .reader = .run_url, .json = "{\"run\":\"web_fetch\",\"arguments\":{\"h\":[1},\"url\":\"http://a/x\"", .value = null },
+        .{ .reader = .toolbox, .json = "{\"a\":[1},\"run\":\"glob_files\"", .value = null },
+        .{ .reader = .agent, .json = "{\"a\":[1],\"agent\":\"scout\"", .value = "scout" },
+        .{ .reader = .agent, .json = "{\"request\":{\"a\":{\"b\":[1,{\"c\":2}]},\"agent\":\"scout\"", .value = "scout" },
+        .{ .reader = .action, .json = "{\"a\":[[],{}],\"action\":\"close\"", .value = "close" },
+        .{ .reader = .path, .json = "{\"a\":[1],\"path\":\"notes.txt\"", .value = "notes.txt" },
+        .{ .reader = .path, .json = "{\"a\":[1", .value = null },
+        .{ .reader = .run_url, .json = "{\"run\":\"web_fetch\",\"arguments\":{\"h\":[1],\"url\":\"http://a/x\"", .value = "http://a/x" },
+        .{ .reader = .toolbox, .json = "{\"a\":[1],\"run\":\"glob_files\"", .value = "{\"run\":\"glob_files\"}" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("json: {s}\n", .{case.json});
+        const owned = if (case.reader == .toolbox) try toolboxStreamedAction(alloc, case.json) else null;
+        defer if (owned) |bytes| alloc.free(bytes);
+        const got = switch (case.reader) {
+            .agent => subagentStreamedAgent(case.json),
+            .action => subagentStreamedAction(case.json),
+            .path => streamedLabelValue(.path, case.json),
+            .run_url => streamedRunLabelValue(.url, case.json),
+            .toolbox => owned,
+        };
+        if (case.value) |want| {
+            try std.testing.expectEqualStrings(want, got orelse return error.TestExpectedEqual);
         } else {
             try std.testing.expect(got == null);
         }
