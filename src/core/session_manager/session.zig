@@ -1936,7 +1936,7 @@ const SourceLog = struct {
         };
         errdefer s.closeFile(file);
         const len = s.length(file) catch |io_err| return storage.ioFault(io_err);
-        const end = log_mod.lastLineEnd(s, file, len) catch return error.Corrupt;
+        const end = log_mod.lastLineEnd(s, file, len) catch |err| return mapRead(err);
         return .{ .dir = dir, .file = file, .end = end };
     }
 
@@ -2648,7 +2648,7 @@ pub fn verifySession(env: *const Env, id_: []const u8, options: VerifyOptions) O
     const file = s.openFile(dir, "log.jsonl", .read_only) catch |err| return notFoundOr(err);
     defer s.closeFile(file);
     const len = s.length(file) catch |io_err| return storage.ioFault(io_err);
-    const end = log_mod.lastLineEnd(s, file, len) catch return error.Corrupt;
+    const end = log_mod.lastLineEnd(s, file, len) catch |err| return mapRead(err);
     var reader = log_mod.ForwardReader.init(gpa, s, file, 0, end, 1);
     defer reader.deinit();
     var state: fold.State = .{};
@@ -2761,7 +2761,7 @@ pub fn readSummary(env: *const Env, id_: []const u8) OpenError!Summary {
     // One stat of the open handle gives both the end and the stamp the
     // catalog stores with these facts.
     const st = s.statFile(file) catch |io_err| return storage.ioFault(io_err);
-    const end = log_mod.lastLineEnd(s, file, st.size) catch return error.Corrupt;
+    const end = log_mod.lastLineEnd(s, file, st.size) catch |err| return mapRead(err);
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     var damaged_at: u64 = 0;
@@ -3341,6 +3341,31 @@ const session_tests = struct {
         try testing.expectError(error.AccessDenied, n.append(&.{ .turn_started, item }));
         try testing.expectError(error.AccessDenied, n.append(&.{.turn_started}));
         try closeAndDestroy(n);
+    }
+
+    test "a failed read of a log's last line reports its OS cause, not a corrupt session" {
+        if (!hooks) return error.SkipZigTest;
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        try closeAndDestroy(s);
+
+        // In each reader, the first read is the one that finds where the
+        // complete lines end.
+        t.fault.fail_error = error.Refused;
+        t.fault.fail_next_read = true;
+        try testing.expectError(error.AccessDenied, session_mod.verifySession(&t.env, id, .{}));
+        t.fault.fail_next_read = true;
+        try testing.expectError(error.AccessDenied, session_mod.readSummary(&t.env, id));
+        t.fault.fail_next_read = true;
+        try testing.expectError(error.AccessDenied, session_mod.openFork(&t.env, .{ .source = id, .at = .last_good, .workspace = "/w", .host = .app }));
+        // The fault was one read: the session reads back whole.
+        const verified = try session_mod.verifySession(&t.env, id, .{});
+        try testing.expect(verified.damaged_at == null);
     }
 
     // ---------------------------------------------------------------------------
