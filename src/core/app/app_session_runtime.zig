@@ -1281,7 +1281,6 @@ pub fn Runtime(comptime App: type) type {
                 break :blk w.buffered();
             };
             try app.writeDomainNotice(.{ .topic = "session", .tone = .neutral, .body = body }, true);
->>>>>>> origin/main
         }
 
         fn stopSubagentsForSwitch(app: *App, agent: *AppAgent) !usize {

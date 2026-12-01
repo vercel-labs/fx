@@ -116,7 +116,6 @@ describe.skipIf(SKIP)("tui: render stress", () => {
         await session.sendKeys("C-u");
         await session.sendText("/help");
         await session.waitForText("Commands 45", 5_000);
-", 5_000);
         await session.sendKeys("Escape");
         await session.waitForPane((pane) => !pane.includes("enter open"), 5_000);
         await session.sendText("/allowlist");

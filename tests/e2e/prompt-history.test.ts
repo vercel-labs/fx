@@ -119,7 +119,6 @@ describe.skipIf(!tmuxAvailable())("prompt history", () => {
         await session.waitForText("HTTP 401", TIMEOUT);
         await session.sendText("/help");
         await session.waitForText("Commands 45", TIMEOUT);
-", TIMEOUT);
         await session.sendKeys("Escape");
         await session.waitForPane((pane) => !pane.includes("enter open"), TIMEOUT);
         await session.sendText("/quit");

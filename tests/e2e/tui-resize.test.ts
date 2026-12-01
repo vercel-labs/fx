@@ -3169,7 +3169,6 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await waitForSelectedSlashLabel(session, "/help");
       const shrinkStage = await session.captureFullScrollback();
       expect(shrinkStage).toContain("Commands 45 · type to filter");
- · type to filter");
       expect(shrinkStage).toContain("1–4");
       writeFileSync(join(root, "scrollback-after-shrink.txt"), shrinkStage);
 
@@ -4169,7 +4168,6 @@ describe.skipIf(SKIP)("tui: resize", () => {
       session = await launchAt(120, 40);
       await session.sendText("/help");
       await session.waitForText("Commands 45", 5_000);
-", 5_000);
 
       const captureScrollback = () =>
         execSync(`tmux capture-pane -t ${session!.name} -p -S -`, {
@@ -4178,7 +4176,6 @@ describe.skipIf(SKIP)("tui: resize", () => {
         });
       const expectHelpCatalog = (grid: string[]) => {
         expect(grid.join("\n")).toContain("Commands 45");
-");
         expect(findInlineHelpPicker(grid)).not.toBeNull();
       };
 
@@ -4197,7 +4194,6 @@ describe.skipIf(SKIP)("tui: resize", () => {
       expect(restored.match(/𝒇x v\d+\.\d+\.\d+\b/g)).toHaveLength(1);
       expect(restored.match(/Run \/help for commands/g)).toHaveLength(1);
       expect(restored).not.toContain("Commands 45");
-");
       expect(findFooter(await session.capturePaneGrid())).not.toBeNull();
     },
     TIMEOUT,
