@@ -7014,6 +7014,9 @@ test "ACP setConfigOption provider=google reports Google guidance when no creden
         }
     };
     state.cfg.auth_mode = .local;
+    // `cfg` starts undefined, so the provider switch must not find a
+    // host-managed route in whatever bytes the stack held (`hostManagesRoute`).
+    state.cfg.provider_auth_mode = .local;
     state.cfg.credential_override = null;
     state.cfg.minimal_kernel = false;
     state.cfg.gateway_provider = .{
