@@ -5,7 +5,7 @@ const io = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const browser = @import("../auth/browser_callback.zig");
 const login_flow = @import("../auth/login_flow.zig");
-const ui_terminal = @import("../../ui/terminal/terminal.zig");
+const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const transport_mod = @import("../auth/oauth_transport.zig");
 const host = @import("../hosts/host.zig");
 const output = @import("../output/output_contracts.zig");
@@ -150,7 +150,7 @@ pub fn run(alloc: Allocator, action: Action, transport: transport_mod.Provider, 
 fn writeProgress(text: []const u8) !void {
     std.Io.File.stderr().writeStreamingAll(io.getIo(), text) catch |err| {
         if (err == error.BrokenPipe) return error.OutputReaderGone;
-        if (ui_terminal.terminalGone(std.posix.STDERR_FILENO, err)) return error.TerminalHungUp;
+        if (terminal_hangup.terminalGone(std.posix.STDERR_FILENO, err)) return error.TerminalHungUp;
         return err;
     };
 }
@@ -160,7 +160,7 @@ fn writeProgress(text: []const u8) !void {
 /// too, because the prompt goes there.
 fn failIfTerminalsHungUp() error{TerminalHungUp}!void {
     try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
-    if (ui_terminal.terminalHungUp(std.posix.STDERR_FILENO)) return error.TerminalHungUp;
+    if (terminal_hangup.terminalHungUp(std.posix.STDERR_FILENO)) return error.TerminalHungUp;
 }
 
 fn respond_completion(stream: std.Io.net.Stream, origin: []const u8, saved: bool) !void {
