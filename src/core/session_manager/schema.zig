@@ -7,6 +7,7 @@
 //! positionally: no JSON parser runs on the hot path.
 
 const std = @import("std");
+const testing_allocator = @import("testing_allocator.zig");
 
 /// The format version this manager writes and fully understands. A line
 /// with a newer `v` makes the session read-only.
@@ -278,6 +279,11 @@ pub fn appendBody(gpa: std.mem.Allocator, out: *std.ArrayList(u8), body: Body) e
 
 pub const BodyError = error{ BadBody, OutOfMemory };
 
+/// A JSON scanner or parser failure as a body error: running out of memory stays itself, anything else is a broken body.
+fn bodyError(err: anyerror) BodyError {
+    return if (err == error.OutOfMemory) error.OutOfMemory else error.BadBody;
+}
+
 /// Parses the fields of a line of `kind`. Unknown fields are ignored.
 /// Returned slices point into `fields` or into `arena`.
 pub fn parseBody(arena: std.mem.Allocator, kind: Kind, fields: []const u8) BodyError!Body {
@@ -482,9 +488,9 @@ pub const Fields = struct {
         var names: std.ArrayList([]const u8) = .empty;
         var values: std.ArrayList([]const u8) = .empty;
         var scanner = std.json.Scanner.initCompleteInput(arena, object);
-        if ((scanner.next() catch return error.BadBody) != .object_begin) return error.BadBody;
+        if ((scanner.next() catch |err| return bodyError(err)) != .object_begin) return error.BadBody;
         while (true) {
-            const token = scanner.nextAlloc(arena, .alloc_if_needed) catch return error.BadBody;
+            const token = scanner.nextAlloc(arena, .alloc_if_needed) catch |err| return bodyError(err);
             const field_name = switch (token) {
                 .object_end => break,
                 .string => |s| s,
@@ -492,7 +498,7 @@ pub const Fields = struct {
                 else => return error.BadBody,
             };
             const start = scanner.cursor;
-            scanner.skipValue() catch return error.BadBody;
+            scanner.skipValue() catch |err| return bodyError(err);
             const value = std.mem.trimStart(u8, object[start..scanner.cursor], ": \t\r\n");
             try names.append(arena, field_name);
             try values.append(arena, value);
@@ -528,16 +534,16 @@ pub const Fields = struct {
 pub fn rawElements(arena: std.mem.Allocator, array: []const u8) BodyError![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     var scanner = std.json.Scanner.initCompleteInput(arena, array);
-    if ((scanner.next() catch return error.BadBody) != .array_begin) return error.BadBody;
+    if ((scanner.next() catch |err| return bodyError(err)) != .array_begin) return error.BadBody;
     while (true) {
-        switch (scanner.peekNextTokenType() catch return error.BadBody) {
+        switch (scanner.peekNextTokenType() catch |err| return bodyError(err)) {
             .array_end => break,
             // skipValue is unreachable at a closer or the end, so refuse them here.
             .object_end, .end_of_document => return error.BadBody,
             else => {},
         }
         const start = scanner.cursor;
-        scanner.skipValue() catch return error.BadBody;
+        scanner.skipValue() catch |err| return bodyError(err);
         try out.append(arena, std.mem.trimStart(u8, array[start..scanner.cursor], ", \t\r\n"));
     }
     return out.items;
@@ -1072,6 +1078,69 @@ test "Fields fast path refuses damaged objects and never disagrees with the stri
     };
     try std.testing.expectError(error.Unusual, Fields.splitObject(arena, deep));
     try Same.check(arena, deep);
+}
+
+/// Nesting deeper than the fast path's 64 levels and than the 1,032 that the
+/// JSON scanner's first stack block holds, so `skipValue` grows the stack.
+const deep_levels = 1200;
+
+/// `levels` nested arrays around `1`, owned by the caller.
+fn nestedArrays(gpa: std.mem.Allocator, levels: usize) ![]u8 {
+    const text = try gpa.alloc(u8, 2 * levels + 1);
+    @memset(text[0..levels], '[');
+    text[levels] = '1';
+    @memset(text[levels + 1 ..], ']');
+    return text;
+}
+
+test "the strict object parse reports running out of memory, not a broken body" {
+    const Case = struct {
+        fn run(gpa: std.mem.Allocator, object: []const u8) !void {
+            var arena_state = std.heap.ArenaAllocator.init(gpa);
+            defer arena_state.deinit();
+            _ = try Fields.parseObject(arena_state.allocator(), object);
+        }
+    };
+    // An escaped name makes the scanner copy it.
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Case.run, .{"{ \"\\u0061\" : [1, {\"b\": \"x\"}], \"c\": \"y\" }"});
+    const deep = try nestedArrays(testing.allocator, deep_levels);
+    defer testing.allocator.free(deep);
+    const deep_object = try std.mem.concat(testing.allocator, u8, &.{ "{\"a\":", deep, "}" });
+    defer testing.allocator.free(deep_object);
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Case.run, .{deep_object});
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expectError(error.BadBody, Fields.parseObject(arena_state.allocator(), "{ \"a\" : [1 }"));
+}
+
+test "a checked line's strict parse reports running out of memory, not a broken body" {
+    const Case = struct {
+        fn run(gpa: std.mem.Allocator, line: []const u8) !void {
+            var arena_state = std.heap.ArenaAllocator.init(gpa);
+            defer arena_state.deinit();
+            _ = try parseLineBody(arena_state.allocator(), .input_accepted, line);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Case.run, .{"{ \"v\": 1, \"seq\": 2, \"ts\": 1, \"kind\": \"input_accepted\", \"id\": 7, \"text\": \"ok\", \"crc\": \"00000000\" }\n"});
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expectError(error.BadBody, parseLineBody(arena_state.allocator(), .input_accepted, "{ \"v\": 1 ]\n"));
+}
+
+test "rawElements reports running out of memory, not a broken body" {
+    const Case = struct {
+        fn run(gpa: std.mem.Allocator, array: []const u8) !void {
+            var arena_state = std.heap.ArenaAllocator.init(gpa);
+            defer arena_state.deinit();
+            _ = try rawElements(arena_state.allocator(), array);
+        }
+    };
+    const deep = try nestedArrays(testing.allocator, deep_levels);
+    defer testing.allocator.free(deep);
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Case.run, .{deep});
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expectError(error.BadBody, rawElements(arena_state.allocator(), "[1,}"));
 }
 
 test "validItemType: short lowercase names only" {

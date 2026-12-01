@@ -220,6 +220,20 @@ test("a WASM LEB128 number longer than 10 bytes is refused", () => {
   assertRefuses(run(file, "eleven-byte-uleb.wasm", { timeoutMs: LOOP_TIMEOUT_MS }), "a LEB128 number at byte 9 runs past 10 bytes");
 });
 
+test("a WASM LEB128 number of 2^53 in 8 bytes is refused as larger than a safe integer", () => {
+  const file = Buffer.from([...WASM_HEADER, 10, ...new Array(7).fill(0x80), 0x10]);
+  assertRefuses(run(file, "unsafe-uleb.wasm", { timeoutMs: LOOP_TIMEOUT_MS }), "a LEB128 number at byte 9 is larger than 9007199254740991");
+});
+
+test("a table64 import maximum longer than 10 bytes is refused, though the report skips limits", () => {
+  // The same table import as below, with an 11-byte maximum from byte 19.
+  const overlongMax = [...new Array(10).fill(0xff), 0x01];
+  const tableImport = [1, ...wasmName("m"), ...wasmName("t"), 1, 0x70, 0x05, 0x00, ...overlongMax];
+  const module = wasm(["core.agent.run"]);
+  const file = Buffer.concat([module.subarray(0, WASM_HEADER.length), Buffer.from(wasmSection(2, tableImport)), module.subarray(WASM_HEADER.length)]);
+  assertRefuses(run(file, "table64-overlong-max.wasm", { timeoutMs: LOOP_TIMEOUT_MS }), "a LEB128 number at byte 19 runs past 10 bytes");
+});
+
 test("a table64 import whose maximum is larger than a safe integer is skipped, and the module is reported", () => {
   // One table import: module "m", field "t", funcref, table64 limits with a
   // maximum of 2^64 - 1 in 10 bytes. The report skips limits without using them.

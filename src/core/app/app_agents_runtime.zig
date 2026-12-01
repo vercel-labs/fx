@@ -4106,6 +4106,9 @@ pub fn Runtime(comptime App: type) type {
             const next = instanceAfterFirst(app) orelse return error.LastInstance;
             const first = &app.main_agent;
             dropResumeHandoffOnClose(first, "first");
+            // A close the user chose leaves no monitors to restart, as a quit
+            // does; after it no session is left to name the record by.
+            if (comptime @hasDecl(App, "clearMonitorRecord")) app.clearMonitorRecord();
             try closeTree(app, first, null, next, "first");
             visitScreen(app, first, &app.main_screen, {}, shutdownInContext) catch |err| {
                 app_session_runtime.Runtime(App).recordShutdownFailure(&next.agent, err);

@@ -26,6 +26,7 @@ import {
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
+  shellQuote,
 } from "./tmux-helpers";
 
 const TIMEOUT = 90_000;
@@ -397,7 +398,7 @@ test.skipIf(!tmuxAvailable())(
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
     const resumed = await TmuxSession.create({
-      cmd: `${FX_BIN} --resume last`,
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
       cwd: root.workspace,
       env: storyEnv(root, gateway),
       width: 110,
@@ -446,7 +447,7 @@ async function resumeStory(
   options: { ready?: RegExp; cwd?: string; target?: string; width?: number } = {},
 ) {
   const env = tape ? { ...storyEnv(root, gateway), FX_RECORD: tape } : storyEnv(root, gateway);
-  const resumed = await TmuxSession.create({ cmd: `${FX_BIN} --resume ${options.target ?? "last"}`, cwd: options.cwd ?? root.workspace, env, width: options.width ?? 110, height: 60 });
+  const resumed = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume ${options.target ?? "last"}`, cwd: options.cwd ?? root.workspace, env, width: options.width ?? 110, height: 60 });
   sessions.push(resumed);
   await resumed.waitForText(finalText, TIMEOUT);
   await resumed.waitForComposer(TIMEOUT);
@@ -745,7 +746,7 @@ test.skipIf(!tmuxAvailable())(
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
     const resumed = await TmuxSession.create({
-      cmd: `${FX_BIN} --resume last`,
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
       cwd: root.workspace,
       env: storyEnv(root, gateway),
       width: 110,
@@ -776,7 +777,7 @@ test.skipIf(!tmuxAvailable())(
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
     const resumed = await TmuxSession.create({
-      cmd: `${FX_BIN} --resume last`,
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
       cwd: root.workspace,
       env: storyEnv(root, gateway),
       width: 110,
@@ -808,7 +809,7 @@ test.skipIf(!tmuxAvailable())(
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
     const resumed = await TmuxSession.create({
-      cmd: `${FX_BIN} --resume last`,
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
       cwd: root.workspace,
       env: storyEnv(root, gateway),
       width: 110,
@@ -839,7 +840,7 @@ test.skipIf(!tmuxAvailable())(
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
     const resumed = await TmuxSession.create({
-      cmd: `${FX_BIN} --resume last`,
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
       cwd: root.workspace,
       env: storyEnv(root, gateway),
       width: 110,
@@ -869,7 +870,7 @@ test.skipIf(!tmuxAvailable())(
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
     const resumed = await TmuxSession.create({
-      cmd: `${FX_BIN} --resume last`,
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
       cwd: root.workspace,
       env: storyEnv(root, gateway),
       width: 110,
@@ -901,7 +902,7 @@ test.skipIf(!tmuxAvailable())(
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
     const resumed = await TmuxSession.create({
-      cmd: `${FX_BIN} --resume last`,
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
       cwd: root.workspace,
       env: storyEnv(root, gateway),
       width: 110,
@@ -947,7 +948,7 @@ test.skipIf(!tmuxAvailable())(
     const resumedRows: Array<[number, string]> = [[110, ran], [40, "● Ran +8, sh wait.sh · 12 calls ✓"]];
     for (const [width, row] of resumedRows) {
       const resumed = await TmuxSession.create({
-        cmd: `${FX_BIN} --resume last`,
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
         cwd: root.workspace,
         env: storyEnv(root, gateway),
         width,
@@ -979,7 +980,7 @@ test.skipIf(!tmuxAvailable())(
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
     const resumed = await TmuxSession.create({
-      cmd: `${FX_BIN} --resume last`,
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
       cwd: root.workspace,
       env: storyEnv(root, gateway),
       width: 110,
@@ -1013,7 +1014,7 @@ test.skipIf(!tmuxAvailable())(
     sessions.splice(sessions.indexOf(session), 1);
     const resumeStarted = Date.now();
     const resumed = await TmuxSession.create({
-      cmd: `${FX_BIN} --resume last`,
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
       cwd: root.workspace,
       env: storyEnv(root, gateway),
       width: 110,
@@ -1089,7 +1090,7 @@ test.skipIf(!tmuxAvailable())(
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
     const resumed = await TmuxSession.create({
-      cmd: `${FX_BIN} --resume last`,
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
       cwd: root.workspace,
       env: storyEnv(root, gateway),
       width: 110,
@@ -1150,7 +1151,7 @@ test.skipIf(!tmuxAvailable())(
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
     const resumed = await TmuxSession.create({
-      cmd: `${FX_BIN} --resume last`,
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
       cwd: root.workspace,
       env: storyEnv(root, gateway),
       width: 110,
@@ -1203,7 +1204,7 @@ test.skipIf(!tmuxAvailable())(
       await session.kill();
       sessions.splice(sessions.indexOf(session), 1);
       const resumed = await TmuxSession.create({
-        cmd: `${FX_BIN} --resume last`,
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
         cwd: root.workspace,
         env: storyEnv(root, gateway),
         width,
@@ -1398,7 +1399,7 @@ test.skipIf(!tmuxAvailable())(
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
     const resumed = await TmuxSession.create({
-      cmd: `${FX_BIN} --resume last`,
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
       cwd: root.workspace,
       env: storyEnv(root, gateway),
       width: 110,
@@ -1579,7 +1580,7 @@ test.skipIf(!tmuxAvailable())(
 
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
-    const resumed = await TmuxSession.create({ cmd: `${FX_BIN} --resume last`, cwd: root.workspace, env: storyEnv(root, gateway), width: 110, height: 60 });
+    const resumed = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume last`, cwd: root.workspace, env: storyEnv(root, gateway), width: 110, height: 60 });
     sessions.push(resumed);
     await resumed.waitForText("AGAIN_DONE", TIMEOUT);
     const resumedRows = paneLines(await resumed.waitForComposer(TIMEOUT)).filter((line) => /^(●|├|└) /.test(line));
@@ -1708,7 +1709,7 @@ test.skipIf(!tmuxAvailable())(
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
     const resumed = await TmuxSession.create({
-      cmd: `${FX_BIN} --resume last`,
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
       cwd: root.workspace,
       env: storyEnv(root, gateway),
       width: 110,
@@ -1779,7 +1780,7 @@ test.skipIf(!tmuxAvailable())(
 
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
-    const resumed = await TmuxSession.create({ cmd: `${FX_BIN} --resume last`, cwd: root.workspace, env: storyEnv(root, gateway), width: 110, height: 60 });
+    const resumed = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume last`, cwd: root.workspace, env: storyEnv(root, gateway), width: 110, height: 60 });
     sessions.push(resumed);
     await resumed.waitForText("LANDED", TIMEOUT);
     expect(paneLines(await resumed.waitForComposer(TIMEOUT)).filter((line) => /^(●|├|└) /.test(line))).toEqual(live);
@@ -1835,7 +1836,7 @@ async function landerWaitStory(prompt: string, calls: Array<() => Response>) {
 
   await session.kill();
   sessions.splice(sessions.indexOf(session), 1);
-  const resumedSession = await TmuxSession.create({ cmd: `${FX_BIN} --resume last`, cwd: root.workspace, env: storyEnv(root, gateway), width: 110, height: 60 });
+  const resumedSession = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume last`, cwd: root.workspace, env: storyEnv(root, gateway), width: 110, height: 60 });
   sessions.push(resumedSession);
   await resumedSession.waitForText("LANDED", TIMEOUT);
   const resumed = paneLines(await resumedSession.waitForComposer(TIMEOUT)).filter((line) => /^(●|├|└) /.test(line));
@@ -1958,7 +1959,7 @@ test.skipIf(!tmuxAvailable())(
       .filter((line: any) => line.kind === "item" && line.type === "cancelled_wait");
     expect(items.map((line: any) => line.data)).toEqual([{ call_id: "wait_2", subagents: "lander" }]);
 
-    const resumed = await TmuxSession.create({ cmd: `${FX_BIN} --resume last`, cwd: root.workspace, env: storyEnv(root, gateway), width: 110, height: 60 });
+    const resumed = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume last`, cwd: root.workspace, env: storyEnv(root, gateway), width: 110, height: 60 });
     sessions.push(resumed);
     await resumed.waitForText("LANDED", TIMEOUT);
     expect(toolLines(await resumed.waitForComposer(TIMEOUT))).toEqual(live);
@@ -2016,7 +2017,7 @@ test.skipIf(!tmuxAvailable())(
     expect(live).toContain("● Message from lander");
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
-    const resumed = await TmuxSession.create({ cmd: `${FX_BIN} --resume last`, cwd: root.workspace, env: storyEnv(root, gateway), width: 110, height: 60 });
+    const resumed = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume last`, cwd: root.workspace, env: storyEnv(root, gateway), width: 110, height: 60 });
     sessions.push(resumed);
     await resumed.waitForText("LANDED", TIMEOUT);
     expect(paneLines(await resumed.waitForComposer(TIMEOUT)).filter((line) => /^(●|├|└) /.test(line))).toEqual(live);
@@ -2080,7 +2081,7 @@ test.skipIf(!tmuxAvailable())(
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
     const resumed = await TmuxSession.create({
-      cmd: `${FX_BIN} --resume last`,
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
       cwd: root.workspace,
       env: storyEnv(root, gateway),
       width: 110,
@@ -2121,7 +2122,7 @@ test.skipIf(!tmuxAvailable())(
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
     const resumed = await TmuxSession.create({
-      cmd: `${FX_BIN} --resume last`,
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
       cwd: root.workspace,
       env: storyEnv(root, gateway),
       width: 110,

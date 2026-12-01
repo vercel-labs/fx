@@ -19494,6 +19494,125 @@ test("ACP shell progress joins characters split across chunks per stream and esc
   }
 }, 45000);
 
+test("ACP shell progress keeps the character after an ESC whole for 2-, 3- and 4-byte characters", async () => {
+  // The escape ends at its ESC, so each character after it is shown as itself
+  // and no byte of it reaches a frame alone.
+  const cases = [
+    { bytes: "\\320\\257", text: "\u042f" },
+    { bytes: "\\342\\202\\254", text: "\u20ac" },
+    { bytes: "\\360\\237\\230\\200", text: "\u{1f600}" },
+  ];
+  for (const { bytes, text } of cases) {
+    const callId = `call_esc_${text.codePointAt(0)!.toString(16)}`;
+    const result = await runShellProgress(`printf '\\033${bytes}\\n'`, callId);
+    expect(result.invalid.map(line => line.subarray(0, 120).toString("latin1"))).toEqual([]);
+    expect(result.progress).toBe(`${text}\n`);
+    expect(result.stopReason).toBe("end_turn");
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+  }
+}, 60000);
+
+test("ACP keeps a yielded command's held character until the rest of it prints", async () => {
+  // The command writes the first half of a 2-byte character, yields, and
+  // writes the second half while the turn is still running.
+  const root = createIsolatedRoot("fx-acp-yield-split-");
+  // The second model step answers only after the test has read the progress
+  // line that holds the character, so the command's second write has already
+  // reached the client while the turn runs.
+  let releaseStep2!: () => void;
+  const step2Released = new Promise<void>((resolve) => {
+    releaseStep2 = resolve;
+  });
+  const gateway = startFakeGateway([
+    fakeShellRun(
+      "call_yield_split",
+      "printf '%4095s\\320' ' '; sleep 0.35; printf '\\257\\n'",
+      { yield_time_ms: 150 },
+    ),
+    async () => {
+      await step2Released;
+      return finalText("Done.");
+    },
+  ]);
+  const client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+  try {
+    await client.request("initialize", { protocolVersion: 1 }, 1);
+    const created = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+    if (created.error) throw new Error(JSON.stringify(created));
+    await client.request("session/set_mode", { modeId: "full-access" }, 3);
+    sendPrompt(client, 4, "Run the command.");
+    // fx sends the held character only with the line that completes it, so the
+    // first line of the progress is the signal.
+    const deadline = Date.now() + TIMEOUT;
+    while (!shellProgressText(client, "call_yield_split").includes("\n")) {
+      if (Date.now() > deadline) throw new Error("timed out waiting for the held character's progress line");
+      await client.readLine(Math.max(1, deadline - Date.now()));
+    }
+    releaseStep2();
+    const { responses } = await readUntilResponses(client, [4]);
+    expect(responses.get(4)!.result.stopReason).toBe("end_turn");
+    const progress = shellProgressText(client, "call_yield_split");
+    expect(progress.endsWith("\u042f\n")).toBe(true);
+    expect(progress).not.toContain("\\xd0");
+    expect(client.invalidUtf8Lines).toEqual([]);
+    expect(client.stderr).toBe("");
+  } finally {
+    await client.close();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, TIMEOUT);
+
+test("ACP stops a yielded command's output when its turn ends, without a crash", async () => {
+  // The command prints 350 ms after its card yields at 50 ms. Its turn ends
+  // first, so the output must not reach the client or the freed turn.
+  const root = createIsolatedRoot("fx-acp-yield-after-turn-");
+  // The command writes this marker after its print, so the test knows the
+  // print has run without waiting on a clock.
+  const marker = join(root.workspace, "after-turn.done");
+  const gateway = startFakeGateway([
+    fakeShellRun(
+      "call_after_turn",
+      `sleep 0.35; printf 'after_turn_\\320\\257\\n'; touch '${marker}'`,
+      { yield_time_ms: 50 },
+    ),
+    finalText("turn 1 done immediately"),
+    finalText("second prompt answered"),
+  ]);
+  const client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+  try {
+    await client.request("initialize", { protocolVersion: 1 }, 1);
+    const created = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+    if (created.error) throw new Error(JSON.stringify(created));
+    await client.request("session/set_mode", { modeId: "full-access" }, 3);
+    sendPrompt(client, 4, "Run the command.");
+    const first = await readUntilResponses(client, [4]);
+    expect(first.responses.get(4)!.result.stopReason).toBe("end_turn");
+    const responseAt = client.rawLines.findIndex(line => JSON.parse(line).id === 4);
+    await waitForPath(marker, TIMEOUT);
+    expect(client.isRunning()).toBe(true);
+    expect(client.stderr).toBe("");
+    sendPrompt(client, 5, "Second prompt.");
+    const second = await readUntilResponses(client, [5]);
+    expect(second.responses.get(5)!.result.stopReason).toBe("end_turn");
+    // The client reads lines as they arrive, so a late update is seen only
+    // once the reads that follow the prompt's answer have run.
+    const lateUpdates = client.rawLines
+      .slice(responseAt + 1)
+      .map(line => JSON.parse(line))
+      .filter((message: any) => message.params?.update?.toolCallId === "call_after_turn");
+    expect(lateUpdates).toEqual([]);
+    expect(client.isRunning()).toBe(true);
+    expect(client.stderr).not.toContain("Segmentation fault");
+    expect(client.stderr).toBe("");
+  } finally {
+    await client.close();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, TIMEOUT);
+
 /// Runs `prompts` in one `fx acp` session whose agent may take `steps` model
 /// requests per turn, against a gateway that serves `replies` in order. Returns
 /// each prompt's stop reason and every request body the gateway received.
@@ -19521,6 +19640,23 @@ async function stepLimitedSession(steps: number | undefined, replies: Response[]
     rmSync(root.root, { recursive: true, force: true });
   }
 }
+
+test("ACP ends a kept turn that the content filter blocks after a tool step with end_turn", async () => {
+  // Prompt 1 runs a command, then every resend of the next reply is blocked.
+  // fx keeps that turn, so prompt 2's request must still hold it.
+  const blocked = () => fakeGatewaySse([
+    { type: "finish", finishReason: { unified: "content-filter", raw: "content_filter" } },
+  ]);
+  const run = await stepLimitedSession(
+    undefined,
+    [fakeShellRun("kept_blocked_step", "echo step1_marker_xyz"), blocked(), blocked(), blocked(), blocked(), finalText("Second answer.")],
+    ["Run the command.", "Continue."],
+  );
+  expect(run.stopReasons).toEqual(["end_turn", "end_turn"]);
+  expect(run.requests).toHaveLength(6);
+  expect(run.requests[5]).toContain("Run the command.");
+  expect(run.requests[5]).toContain("step1_marker_xyz");
+}, TIMEOUT);
 
 // ACP says `refusal` leaves the turn out of the next prompt and
 // `max_turn_requests` does not. A failed turn that fx keeps in its history ends

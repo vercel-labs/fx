@@ -75,12 +75,12 @@ const PTY_DRIVER = [
   "        os.close(null_in)",
   "    else:",
   "        os.dup2(slave, 0)",
-  "    os.dup2(slave, 1)",
+  "    os.dup2(os.open(stderr_path + '.stdout', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600) if mode == 'immediate_hung_in' else slave, 1)",
   "    if err_slave is not None:",
   "        os.dup2(err_slave, 2)",
   "    else:",
   "        err_fd = os.open(stderr_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)",
-  "        os.dup2(err_fd, 2)",
+  "        os.dup2(slave if mode == 'immediate_hung_err' else err_fd, 2)",
   "        if err_fd > 2: os.close(err_fd)",
   "    if slave > 2: os.close(slave)",
   "    if not mode.startswith('immediate'): os.close(master)",
@@ -198,7 +198,15 @@ async function loadGraphKeys(): Promise<Set<string>> {
 }
 
 async function runPty(opts: {
-  mode: "immediate" | "immediate_null_in" | "open" | "ask_stream" | "wait_needle" | "separate_err";
+  mode:
+    | "immediate"
+    | "immediate_null_in"
+    | "immediate_hung_err"
+    | "immediate_hung_in"
+    | "open"
+    | "ask_stream"
+    | "wait_needle"
+    | "separate_err";
   argv: string[];
   cwd: string;
   env: Record<string, string>;
@@ -495,6 +503,35 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
       }
     }
 
+    // 3d. fx mod on a terminal that hung up before it started: its listing (output) and its install question (input) end quietly with 129.
+    {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-mods-")));
+      const home = join(root, "home");
+      const installedSource = join(root, "glm");
+      const newSource = join(root, "plain");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(installedSource, { recursive: true });
+      mkdirSync(newSource, { recursive: true });
+      writeFileSync(join(installedSource, "mod.json"), JSON.stringify({ name: "glm", version: "1.0.0", description: "Coding plan" }));
+      writeFileSync(join(newSource, "mod.json"), JSON.stringify({ name: "plain", version: "1.0.0", description: "Plain" }));
+      try {
+        // A listing needs an installed mod, so the output has text to write to the hung-up terminal.
+        const installed = Bun.spawnSync([binary, "mod", "add", "--yes", installedSource], { cwd: root, env: testEnvironment({ HOME: home }), stdout: "pipe", stderr: "pipe" });
+        expect(installed.exitCode).toBe(0);
+        expect(await runPty({ mode: "immediate", argv: ["mod", "list"], cwd: root, env: { HOME: home } })).toEqual({ status: 129, stderr: "" });
+        // A listing longer than the 1 KiB output buffer fails mid-write: the failed write must not add an error message on stderr.
+        const servers = Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`server-${String(i).padStart(2, "0")}`, { command: "/bin/false" }]));
+        writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({ mcpServers: servers }));
+        expect(await runPty({ mode: "immediate", argv: ["mcp", "list"], cwd: root, env: { HOME: home } })).toEqual({ status: 129, stderr: "" });
+        mark({ termState: "hung_up", phase: "done", errKind: "TerminalHungUp", errOnOpenTerm: false, hasCatch: true, outcome: "quiet_129", msgPrinted: "none" });
+
+        const closedAdd = await runPty({ mode: "immediate", argv: ["mod", "add", newSource], cwd: root, env: { HOME: home } });
+        expect(closedAdd).toEqual({ status: 129, stderr: "" });
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+
     // 4. Write-side hang-ups (catch=false: fx status, fx replay, fx ask mid-stream; catch=true: fx login --api-key).
     {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-write-")));
@@ -556,5 +593,99 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
     const stale = Object.keys(UNREACHED_STATES).filter((k) => !graphKeys.has(k) || covered.has(k));
     expect(unmapped).toEqual([]);
     expect(stale).toEqual([]);
+  }, 30_000);
+});
+
+// A tool call that needs permission, asked with --json --prompt-permissions.
+// A hung-up pty must end the run quietly (129) with no tool run, as it does
+// on macOS, where the pty still reads as a tty. A closed pipe on stdin has no
+// terminal to hang up, so it keeps the refusal and the exit 1 of the run.
+const PERMISSION_ASK_ARGV = [
+  "ask",
+  "--no-save",
+  "--json",
+  "--prompt-permissions",
+  "--permission-mode",
+  "ask",
+  "Create probe_perm_test.",
+];
+
+describe.skipIf(!PYTHON)("CliHangup permission prompt on a hung-up terminal", () => {
+  async function withPermissionGateway(run: (env: Record<string, string>, workspace: string) => Promise<void>) {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-perm-")));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    const gateway = startDynamicFakeGateway((body) => {
+      if (body.includes("drv_perm_call")) return fakeGatewayFinalText("Permission step done.");
+      return fakeGatewaySse([
+        {
+          type: "tool-call",
+          toolCallId: "drv_perm_call",
+          toolName: "shell",
+          input: { action: "run", command: "touch probe_perm_test" },
+        },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, usage: { inputTokens: { total: 2 }, outputTokens: { total: 10 } } },
+      ]);
+    });
+    try {
+      await run(
+        {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "drv-key",
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_TEST_SKIP_ONBOARDING: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        },
+        workspace,
+      );
+    } finally {
+      gateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  test("a permission prompt on a hung-up pty ends quietly with 129 and runs no tool", async () => {
+    await withPermissionGateway(async (env, workspace) => {
+      // stdin, stdout and stderr all sit on the pty that hung up, as in a real hang-up.
+      const observed = await runPty({ mode: "immediate_hung_err", argv: PERMISSION_ASK_ARGV, cwd: workspace, env });
+      expect(observed).toEqual({ status: 129, stderr: "" });
+      expect(existsSync(join(workspace, "probe_perm_test"))).toBe(false);
+    });
+  }, 30_000);
+
+  test("a permission prompt with stdin on a hung-up pty and live output ends with 129, no refusal, and runs no tool", async () => {
+    await withPermissionGateway(async (env, workspace) => {
+      const observed = await runPty({ mode: "immediate_hung_in", argv: PERMISSION_ASK_ARGV, cwd: workspace, env });
+      expect(observed.status).toBe(129);
+      expect(observed.stderr).not.toContain("fx ask:");
+      expect(existsSync(join(workspace, "probe_perm_test"))).toBe(false);
+    });
+  }, 30_000);
+
+  test("a permission prompt with stdin on a closed pipe keeps the refusal, exit 1, and runs no tool", async () => {
+    await withPermissionGateway(async (env, workspace) => {
+      const proc = Bun.spawn([binary, ...PERMISSION_ASK_ARGV], {
+        cwd: workspace,
+        env: testEnvironment(env),
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      proc.stdin.end();
+      const [, stderr, status] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      expect(status).toBe(1);
+      expect(stderr).toContain("fx ask: permission required for tool execution in noninteractive mode");
+      expect(existsSync(join(workspace, "probe_perm_test"))).toBe(false);
+    });
   }, 30_000);
 });

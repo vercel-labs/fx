@@ -1562,8 +1562,9 @@ pub fn Runtime(comptime App: type) type {
                 deps.pushHookNotice(.warning, notice) catch |err| {
                     debug_trace.logf("hooks", "compaction block notice dropped: {s}", .{@errorName(err)});
                 };
-                // Settled as a compaction with nothing to do, the same as when the compactor finds nothing.
-                agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op });
+                // The hook's notice above already says why, so the activity shows no row of its own
+                // instead of "No context to compact.", which is false when the history has turns to compact.
+                agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op, .stopped_by_hook = true });
                 return;
             }
             // Raw turns fx's own summary kept with reasoning this route binds

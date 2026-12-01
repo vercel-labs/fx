@@ -1368,7 +1368,7 @@ test "frame-owned activity keeps a live retrying status in place of the thinking
         .has_api_key = true,
         .model = "gpt-5.1",
         .activity = .{ .turn_thinking = .{
-            .label = "• Gateway error · retrying · attempt 4 · 1m 20s",
+            .label = "• Gateway error · retrying (try 4) · 1m 20s",
             .tone = .live,
         } },
         .input = &input,
@@ -1378,7 +1378,7 @@ test "frame-owned activity keeps a live retrying status in place of the thinking
     switch (frameOwnedActivityProjection(&active_buf, &shell, ctx, null)) {
         .turn_thinking => |thinking| {
             try std.testing.expectEqual(ActivityProjection.Tone.live, thinking.tone);
-            try std.testing.expectEqualStrings("• Gateway error · retrying · attempt 4 · 1m 20s", thinking.label);
+            try std.testing.expectEqualStrings("• Gateway error · retrying (try 4) · 1m 20s", thinking.label);
         },
         .none, .tool_slot => return error.TestUnexpectedResult,
     }

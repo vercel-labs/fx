@@ -340,7 +340,9 @@ fn deinitOwnedDecision(raw: *anyopaque, alloc: Allocator) void {
 /// credentials (407) is no network failure and rejects them again, so that
 /// review is not.
 fn fetchErrorOutcome(err: anyerror, cancelled: bool) permission_auto_classifier.TransportOutcome {
-    if (err == error.Cancelled or cancelled) return .cancelled;
+    // The transport hands a cancel on from the proxy tunnel as `Canceled`,
+    // while its own paths spell it `Cancelled`. Both are a cancel.
+    if (err == error.Cancelled or err == error.Canceled or cancelled) return .cancelled;
     return .{ .failed = permission_auto_classifier.TransportFailure.ofError(err, gateway_client.networkFailureCause(err)) };
 }
 
@@ -561,6 +563,9 @@ test "a request that fails on a proxy's 407 is not sent again; network failures 
     try std.testing.expectEqual(Kind.dropped, fetchErrorOutcome(error.ProxyConnectFailed, false).failed.kind);
     try std.testing.expectEqual(Kind.offline, fetchErrorOutcome(error.ConnectionRefused, false).failed.kind);
     try std.testing.expect(fetchErrorOutcome(error.ProxyAuthenticationRequired, true) == .cancelled);
+    // The transport hands a cancel on from the proxy tunnel as `Canceled`,
+    // while its own paths spell it `Cancelled`. Both are a cancel.
+    try std.testing.expect(fetchErrorOutcome(error.Canceled, false) == .cancelled);
     try std.testing.expect(fetchErrorOutcome(error.Cancelled, false) == .cancelled);
 }
 

@@ -78,16 +78,16 @@ class LinuxPlatformTests(unittest.TestCase):
         self.assertEqual("Linux x86_64", linux.X86_64.DISPLAY_NAME)
 
     def test_each_platform_has_its_own_size_ceiling(self) -> None:
-        self.assertEqual(7.500, macos.SIZE_CEILING_MIB)
-        self.assertEqual(8.250, linux.ARM64.SIZE_CEILING_MIB)
-        self.assertEqual(10.500, linux.X86_64.SIZE_CEILING_MIB)
+        self.assertEqual(8.750, macos.SIZE_CEILING_MIB)
+        self.assertEqual(9.000, linux.ARM64.SIZE_CEILING_MIB)
+        self.assertEqual(11.250, linux.X86_64.SIZE_CEILING_MIB)
 
     def test_each_ceiling_leaves_the_preferred_headroom_over_main_s_measured_candidate(self) -> None:
-        # main's candidates: Linux at e5f7156367, macOS at 0edd97b3e4.
+        # main's candidates at cd37847681, from the validate-only release run 46551660512.
         for name, size_bytes, ceiling_mib in (
-            ("macOS arm64", 7_380_704, macos.SIZE_CEILING_MIB),
-            ("Linux arm64", 7_617_584, linux.ARM64.SIZE_CEILING_MIB),
-            ("Linux x86_64", 9_787_872, linux.X86_64.SIZE_CEILING_MIB),
+            ("macOS arm64", 8_661_488, macos.SIZE_CEILING_MIB),
+            ("Linux arm64", 8_968_824, linux.ARM64.SIZE_CEILING_MIB),
+            ("Linux x86_64", 11_516_024, linux.X86_64.SIZE_CEILING_MIB),
         ):
             with self.subTest(platform=name):
                 evidence = size_gate(size_bytes, ceiling_mib)
