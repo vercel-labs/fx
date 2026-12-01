@@ -263,13 +263,17 @@ while IFS= read -r -d '' path; do
       require_mcp "$path: a file the MCP drivers load changed"
       require_subagent "$path: a file the subagent and session drivers load changed"
       require_managed_execution "$path: a file the shell quiet notice driver loads changed"
-      require_acp "$path: a file the ACP drivers load changed"
-      require_transcript_window "$path: a file the transcript window drivers load changed" ;;
+      require_acp "$path: a file the ACP drivers load changed" ;;
     tests/e2e/saved-sessions.ts)
-      require_subagent "$path: a file the accepted-input driver loads changed"
-      require_transcript_window "$path: a file the transcript window drivers load changed" ;;
+      require_subagent "$path: a file the accepted-input driver loads changed" ;;
     tests/e2e/fixtures/mcp-* | tests/e2e/render-lab/tape.ts)
       require_mcp "$path: a file the MCP drivers load changed" ;;
+  esac
+  # The transcript window drivers load these helpers too. The arms above
+  # match them first, so they are checked here on their own.
+  case "$path" in
+    tests/e2e/tmux-helpers.ts | tests/e2e/saved-sessions.ts | tests/evals/eval-helpers.ts)
+      require_transcript_window "$path: a file the transcript window drivers load changed" ;;
   esac
 done < "$tmp"
 
