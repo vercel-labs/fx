@@ -12098,7 +12098,7 @@ test "FXC-2484: wait card over hidden /settings and /fork traces Super+R as held
         app.input_runtime.settings_menu.open();
         app.agent().wait_card_prompt.active = true;
 
-        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .open_all_sessions, null, null, null, false, 4096);
+        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .open_all_sessions, null, null, null, false, RoutingFakeApp.input_byte_limit);
         try std.testing.expect(app.input_runtime.settings_menu.active);
         try std.testing.expect(!app.agent().session_persistence.session_picker.active);
         try std.testing.expect(app.agent().wait_card_prompt.isActive());
@@ -12111,7 +12111,7 @@ test "FXC-2484: wait card over hidden /settings and /fork traces Super+R as held
         app.agent().session_persistence.fork_menu = .{ .points = points, .selected = 0 };
         app.agent().wait_card_prompt.active = true;
 
-        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .open_all_sessions, null, null, null, false, 4096);
+        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .open_all_sessions, null, null, null, false, RoutingFakeApp.input_byte_limit);
         try std.testing.expect(app.agent().session_persistence.fork_menu.active());
         try std.testing.expect(!app.agent().session_persistence.session_picker.active);
         try std.testing.expect(app.agent().wait_card_prompt.isActive());
@@ -12127,8 +12127,21 @@ test "FXC-2484: wait card over hidden /settings and /fork traces Super+R as held
 
 test "FXC-2484: wait card over hidden /workspace takes Down and Enter for its own choice" {
     const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(std.testing.io, "primary", .default_dir);
+    try tmp.dir.createDir(std.testing.io, "saved-a", .default_dir);
+    try tmp.dir.createDir(std.testing.io, "saved-b", .default_dir);
+    const primary = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "primary");
+    defer alloc.free(primary);
+    const saved_a = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "saved-a");
+    defer alloc.free(saved_a);
+    const saved_b = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "saved-b");
+    defer alloc.free(saved_b);
+
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
+    app.workspace_access = try app_workspace_runtime.Access.init(alloc, primary, &.{ saved_a, saved_b }, &.{}, false);
     app.input_runtime.workspace_menu.open();
     app.agent().wait_card_prompt.active = true;
 
