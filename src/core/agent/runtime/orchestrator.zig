@@ -4228,16 +4228,7 @@ fn finishPendingParallelCancelled(
     for (calls, results, status_started, status_terminalized) |call, result, started, terminalized| {
         if (terminalized) continue;
         if (result) |execution| {
-            var prepared = try runtime_execution_memory.prepareToolExecutionOutput(arena, config, call, execution, null);
-            runtime_execution_memory.applyToolResultMemory(
-                &prepared.memory,
-                execution.tool_result_memory,
-            );
-            // Same ownership transfer as assembleParallelToolResults: the
-            // parallel run is deinitialized after this scope, while history
-            // keeps prepared.memory.
-            prepared.memory = try types.dupeToolResultMemory(arena, prepared.memory);
-            try runtime_execution_memory.retainToolImages(arena, config, call, &prepared);
+            const prepared = try runtime_tool_batch.prepareParallelResult(arena, config, call, execution);
             _ = try provisional_statuses.finishExecutedCall(
                 deps,
                 provisional_alloc,
@@ -14602,14 +14593,19 @@ fn processQueuedPromptLoop(
                 );
                 tool_dispatch.traceDeniedWebSearch(step_ctx, tool_call, reason);
                 debug_trace.eventf("tool", "execution_result", step_ctx, "call_id={s} name={s} result_kind=permission_denied reason={s} model_output_bytes={d}", .{ tool_call.id, tool_call.name, @tagName(reason), denied_output.len });
+                const prepared_denial = try runtime_tool_batch.prepareParallelResult(arena, config, tool_call, .{
+                    .status = .failure,
+                    .model_output = denied_output,
+                    .tool_result_memory = reviewFeedbackMemory(reason, denied_output),
+                });
                 try runtime_tool_batch.appendToolResultContent(
                     arena,
                     &within_turn_suffix,
                     &completed_tool_names,
                     &step_batch,
                     tool_call,
-                    denied_output,
-                    reviewFeedbackMemory(reason, denied_output),
+                    prepared_denial.model_output,
+                    prepared_denial.memory,
                     .{
                         .increment_total = false,
                         .status = .failure,
@@ -14633,8 +14629,8 @@ fn processQueuedPromptLoop(
                     deps,
                     arena,
                     tool_call,
-                    denied_output,
-                    null,
+                    prepared_denial.model_output,
+                    prepared_denial.memory.display_output,
                     null,
                 );
                 if (deps.tool_activity_recorder) |recorder| {

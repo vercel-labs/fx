@@ -3632,9 +3632,8 @@ test "a built-in remote run with no config is admitted, and a refused setup star
     const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
 
     // Admission admits the run as a remote run, so it reaches the setup.
-    try std.testing.expectEqual(
-        @as(?[]const u8, null),
-        try tool_admission.shellRunRefusal(arena, policy, root, "zig build test", .{ .runner = .remote }, true),
+    try std.testing.expect(
+        (try tool_admission.shellRunRefusalTexts(arena, policy, root, "zig build test", .{ .runner = .remote }, true)) == null,
     );
     const command_ctx: command_admission.CommandContext = .{
         .command = "zig build test",
