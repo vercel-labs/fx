@@ -1735,12 +1735,13 @@ pub const ModelCallRecord = struct {
     /// is saved, and the session log never rewrites a record, so a saved one
     /// leaves it null (`full_transcript_metadata.savedNextTry`).
     next_try: ?u32 = null,
-    /// For a completed call that came after failed tries of its request: the
-    /// try that worked.
+    /// For a call that answered on a later try than its request's first: the
+    /// try that worked, counted as the status line counts it.
     recovered_on_try: ?u32 = null,
-    /// The try this call was when fx sent its request again on its own after
-    /// a failure. Null for a first send, a send the user asked for, and a
-    /// resume. A replay reads from it that the failed call before it was
+    /// On the first record of a send fx made on its own after a failure: the
+    /// try that send was. Null for a first send, a send the user asked for, a
+    /// resume, and a resend fx makes inside that try, such as after a
+    /// compaction. A replay reads from it that the failed call before it was
     /// retried (`full_transcript_metadata.savedNextTry`).
     resent_as_try: ?u32 = null,
     input_tokens: ?u64 = null,
