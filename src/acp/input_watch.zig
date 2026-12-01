@@ -342,6 +342,33 @@ test "the end of the input ends the wait, and the reader still returns each line
     try std.testing.expect(later.thread == null);
 }
 
+test "an input that cannot be polled stops the watch before it reads, and the reader takes the input after the wait" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var input: PipeInput = undefined;
+    try input.init();
+    defer input.deinit();
+    var request = try jsonrpc.parseMessage(alloc, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{}}");
+    defer jsonrpc.freeMessage(alloc, &request);
+    // A watch that read this cancel would end the wait, and the thread with it.
+    const cancel = "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancel_request\",\"params\":{\"requestId\":2}}";
+    try input.send(cancel ++ "\n");
+    // poll reports a descriptor that is not open as it reports a device it
+    // cannot wait on, such as a terminal on macOS: POLLNVAL.
+    input.reader.fd = std.math.maxInt(std.posix.fd_t);
+
+    var watch: Watch = .{ .alloc = alloc, .reader = &input.reader, .request = &request };
+    watch.start();
+    // The thread ends on its own, without a read.
+    watch.thread.?.join();
+    watch.thread = null;
+    watch.closeStopPipe();
+
+    try std.testing.expect(!watch.cancelled.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 0), input.reads.load(.seq_cst));
+    try input.expectLine(alloc, cancel);
+}
+
 test "a cancel ends the wait, also one the reader read with the request" {
     if (builtin.single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
