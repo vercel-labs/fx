@@ -10302,6 +10302,7 @@ fn processQueuedPromptLoop(
                         return error.ContextCapacityExceeded;
                     };
                 } else {
+                    const compaction_was_requested = agent.compaction_requested;
                     agent.compaction_requested = false;
                     // The pending user is source too, even before the first tool.
                     const active_prefix: types.AssistantHistoryTurn = .{
@@ -10356,29 +10357,11 @@ fn processQueuedPromptLoop(
                     const pre_compact = user_hooks.preCompact(arena, "auto");
                     // A cancel stops the PreCompact hooks early, so their answer is not a check: the compaction takes the cancelled path below, with no block notice and no summary, as manual /compact does.
                     const cancelled_in_hooks = config.cancel_flag.load(.seq_cst);
-                    // Steering sets the same flag so its turn can take it at once. It joins or hands off as at every cancel point; only a person's cancel ends the turn as a cancelled compaction.
-                    if (cancelled_in_hooks) switch (try take_steering_boundary(deps, arena, turn_id, .cancelled)) {
-                        .continue_turn => |guidance| {
-                            try append_steering_guidance(arena, &within_turn_suffix, guidance);
-                            reset_recovery_after_immediate_steering(&recovery_strategy, &recovery_cause, &preserved_tool_evidence);
-                            continue :agent_steps_loop;
-                        },
-                        .handoff => {
-                            try finish_steering_handoff(
-                                deps,
-                                finalization,
-                                job,
-                                completed_tool_names.items,
-                                &interrupted_persisted,
-                                step_ctx,
-                                within_turn_suffix.items,
-                                stop_state,
-                                &finish_trace,
-                            );
-                            return;
-                        },
-                        .none, .interrupt => {},
-                    };
+                    // Steering sets the cancel flag so its turn can take it at once. It joins this request in the same step, with the scheduled compaction and a pending overflow retry kept, so the next pass decides on compaction and runs the hooks again. A person's cancel, and an image or `$skill` steer that the boundary reports as `.interrupt`, takes the cancelled path below.
+                    if (cancelled_in_hooks and try append_immediate_steering_after_cancel(deps, arena, &within_turn_suffix, turn_id, "")) {
+                        if (compaction_was_requested) agent.compaction_requested = true;
+                        continue;
+                    }
                     if (!cancelled_in_hooks) if (pre_compact.blocked_notice) |notice| {
                         deps.pushHookNotice(.warning, notice) catch |err| {
                             debug_trace.logf("hooks", "compaction block notice dropped: {s}", .{@errorName(err)});
