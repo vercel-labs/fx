@@ -47,7 +47,7 @@ env:
 jobs:
   # fx's own unit tests run in shards: scripts/unit_test_shards.py splits them
   # by test name, and each shard compiles only its own tests. The first shard
-  # also runs the session manager, fuzz seed, and benchmark tests.
+  # also runs the session manager, fuzz seed, flight recorder lab, and benchmark tests.
   zig_mode:
     name: Build & Test (ReleaseSafe, unit ${{ matrix.label }})
     runs-on: ubuntu-latest
@@ -927,6 +927,11 @@ jobs:
       # checks that the script still reads small valid and malformed files.
       - name: Test the code size report
         run: node sdk/tests/test-report-namespace-sizes.mjs
+
+      # The function names in that build show code the shipped addon leaves
+      # out, even after LLVM inlines it into a caller.
+      - name: Check that the addon leaves out code libfx never runs
+        run: node sdk/tests/test-left-out-symbols.mjs size-report/libfx.node
 
       - name: Report code size per area
         continue-on-error: true

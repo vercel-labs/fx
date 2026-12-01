@@ -46,8 +46,10 @@
 # tests/tla/transcript_window/ and drives the window's core along the model
 # both ways. A pull request runs it only when it touches
 # src/ui/transcript/transcript_window*, that model, its drivers in
-# tests/tla/drivers/transcript_window/, or the driver code they share:
-# tests/tla/drivers/lib/ and tests/tla/drivers/graph.mjs.
+# tests/tla/drivers/transcript_window/, the driver code they share:
+# tests/tla/drivers/lib/ and tests/tla/drivers/graph.mjs, or the helpers
+# those drivers load: tests/e2e/tmux-helpers.ts, tests/e2e/saved-sessions.ts,
+# and tests/evals/eval-helpers.ts.
 #
 # subagent: the TLA+ subagent and session-write models job model-checks the
 # design configs of tests/tla/subagent/ and the session-write, live sessions,
@@ -267,6 +269,12 @@ while IFS= read -r -d '' path; do
       require_subagent "$path: a file the accepted-input driver loads changed" ;;
     tests/e2e/fixtures/mcp-* | tests/e2e/render-lab/tape.ts)
       require_mcp "$path: a file the MCP drivers load changed" ;;
+  esac
+  # The transcript window drivers load these helpers too. The arms above
+  # match them first, so they are checked here on their own.
+  case "$path" in
+    tests/e2e/tmux-helpers.ts | tests/e2e/saved-sessions.ts | tests/evals/eval-helpers.ts)
+      require_transcript_window "$path: a file the transcript window drivers load changed" ;;
   esac
 done < "$tmp"
 
