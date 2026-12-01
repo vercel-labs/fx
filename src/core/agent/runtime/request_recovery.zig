@@ -149,6 +149,9 @@ pub const RequestRecovery = struct {
     responded: bool = false,
     /// The host's status line holds a module status right now.
     host_showing: bool = false,
+    /// The latest send is one the module made on its own after a failure:
+    /// at the end of a wait, or at once for a blocked or refused reply.
+    own_resend: bool = false,
     /// The kind of this request's last failed send (`failed`), reported with every status after it.
     last_failure: ?Failure.Kind = null,
     /// The kind and attempt of the last status saved in the session log.
@@ -592,6 +595,17 @@ pub const RequestRecovery = struct {
         return self.unnamed_os_errors >= max_unnamed_os_errors;
     }
 
+    /// The try number of the latest send when the module made it on its
+    /// own after a failure, and null when it was the first send, the user's
+    /// answer, or a resume. A call's record keeps it, so a replay can tell a
+    /// failure fx retried from one the user sent again.
+    pub fn ownResendTry(self: *RequestRecovery) ?u16 {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return if (self.own_resend) self.attempts else null;
+    }
+
     pub fn attempt(self: *RequestRecovery) u16 {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -734,6 +748,10 @@ pub const RequestRecovery = struct {
             self.attempts +|= 1;
             self.send = send;
             self.responded = false;
+            self.own_resend = self.attempts > 1 and switch (value) {
+                .tick, .failed => true,
+                else => false,
+            };
         }
         if (plan.send != null or plan.status != null or plan.finish != null) {
             debug_trace.eventf("recovery", "step", self.trace_ctx, "event={s} now_ms={d} attempt={d} send={s} no_fast={} no_effort_updates={} status={s} finish={s}", .{
@@ -1411,6 +1429,25 @@ test "a too long request's hook hears only the answer after the repeated report"
     try std.testing.expect(try request.failed(.{ .kind = .too_long }) == null);
     try std.testing.expectEqual(@as(usize, 1), hook.count);
     try std.testing.expectEqual(@as(?u16, null), hook.next_try);
+}
+
+test "only a send the module makes on its own after a failure counts as its own resend" {
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    defer request.deinit();
+
+    _ = try request.start(false, null);
+    try std.testing.expectEqual(@as(?u16, null), request.ownResendTry());
+    _ = try request.failed(.{ .kind = .dropped });
+    _ = (try request.waitForSend()).?;
+    try std.testing.expectEqual(@as(?u16, 2), request.ownResendTry());
+    // The user's answer sends it again, which is no resend of fx's own.
+    _ = try request.failed(.{ .kind = .rejected });
+    _ = (try request.userContinue()).?;
+    try std.testing.expectEqual(@as(?u16, null), request.ownResendTry());
 }
 
 test "a failure past the retry budget makes no try of its own" {

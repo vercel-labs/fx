@@ -1732,6 +1732,11 @@ pub const ModelCallRecord = struct {
     /// For a completed call that came after failed tries of its request: the
     /// try that worked.
     recovered_on_try: ?u32 = null,
+    /// The try this call was when fx sent its request again on its own after
+    /// a failure. Null for a first send, a send the user asked for, and a
+    /// resume. A replay reads from it that the failed call before it was
+    /// retried (`full_transcript_metadata.savedNextTry`).
+    resent_as_try: ?u32 = null,
     input_tokens: ?u64 = null,
     output_tokens: ?u64 = null,
     after_tool_step_count: usize = 0,

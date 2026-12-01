@@ -3697,6 +3697,44 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       // The provider's reason showed once, while fx waited.
       expect(countOccurrences(scrollback, "unsupported parameter")).toBe(1);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      // The user sent it again, so Ctrl+O keeps the failure as an error, live
+      // and after a resume, and names no retry of fx's own.
+      const failureRow = /^  Error · \d\d:\d\d:\d\d · invalid request$/;
+      const expectFinalFailure = async (who: TmuxSession) => {
+        await who.resizeWindow(110, 40);
+        await who.sendKeys("C-o");
+        const full = await who.waitForPane((pane) => pane.includes("recovered on try 2"), TIMEOUT);
+        const rows = full.split("\n").map((row) => row.trimEnd());
+        expect(rows.filter((row) => failureRow.test(row))).toHaveLength(1);
+        expect(full).not.toContain("retrying (try");
+        await who.sendKeys("C-o");
+        await who.waitForComposer(TIMEOUT);
+      };
+      await session!.waitForReplyAndTurnEnd(finalText, TIMEOUT);
+      await expectFinalFailure(session!);
+      await session!.sendText("/quit");
+      expect(await session!.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = await TmuxSession.create({
+        cmd: `${FX_BIN} --resume last`,
+        cwd: join(root!, "workspace"),
+        width: 110,
+        height: 40,
+        stderrPath: join(root!, "resumed-stderr.log"),
+        env: {
+          HOME: join(root!, "home"),
+          AI_GATEWAY_API_KEY: "fake-route-recovery-key",
+          FX_AUTO_UPGRADE: "0",
+          FX_PERMISSION_MODE: "auto",
+          FX_GATEWAY_BASE_URL: queuedGateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: queuedGateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: queuedGateway.chatUrl,
+          FX_MODEL: MODEL,
+        },
+      });
+      await session.waitForComposer(TIMEOUT);
+      await expectFinalFailure(session);
+      expect(readFileSync(join(root!, "resumed-stderr.log"), "utf8")).toBe("");
     },
     TIMEOUT * 2,
   );

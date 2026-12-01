@@ -148,19 +148,16 @@ pub fn stepModelCalls(records: []const types.ModelCallRecord, step: usize) StepC
     return .{ .before = own[0 .. own.len - 1], .after = own[own.len - 1 ..], .all = own };
 }
 
-/// The try a saved failed turn call's request was sent again as: a failed
-/// turn call with a later turn call in its step was sent again, as the try
-/// after the turn calls of the step up to it. Null for every other record.
+/// The try a saved failed turn call's request was sent again as: the next
+/// turn call of its step says so when fx made it on its own
+/// (`resent_as_try`). Null when the user sent it again, when nothing did, and
+/// for every other record.
 pub fn savedNextTry(records: []const types.ModelCallRecord, index: usize) ?u32 {
     const record = records[index];
     if (record.outcome != .failed or record.purpose != .turn) return null;
-    var tries: u32 = 0;
-    for (records[0 .. index + 1]) |earlier| {
-        if (earlier.purpose == .turn and earlier.after_tool_step_count == record.after_tool_step_count) tries +|= 1;
-    }
     for (records[index + 1 ..]) |later| {
-        if (later.after_tool_step_count != record.after_tool_step_count) break;
-        if (later.purpose == .turn) return tries +| 1;
+        if (later.after_tool_step_count != record.after_tool_step_count) return null;
+        if (later.purpose == .turn) return later.resent_as_try;
     }
     return null;
 }
@@ -281,23 +278,26 @@ test "a failed call fx sends again names the try, and the call that worked says 
     );
 }
 
-test "a saved failed call with a later call in its step was sent again as the next try" {
+test "a saved failed call reads its next try from the call fx resent on its own" {
     const call = struct {
-        fn at(step: usize, outcome: types.ModelCallOutcome, purpose: types.ModelCallPurpose) types.ModelCallRecord {
-            return .{ .at_ms = 1, .provider = "gateway", .model = "m", .after_tool_step_count = step, .outcome = outcome, .purpose = purpose };
+        fn at(step: usize, outcome: types.ModelCallOutcome, purpose: types.ModelCallPurpose, resent_as_try: ?u32) types.ModelCallRecord {
+            return .{ .at_ms = 1, .provider = "gateway", .model = "m", .after_tool_step_count = step, .outcome = outcome, .purpose = purpose, .resent_as_try = resent_as_try };
         }
     }.at;
     const records = [_]types.ModelCallRecord{
-        call(0, .failed, .turn),
-        call(0, .failed, .turn),
-        call(0, .completed, .turn),
-        call(1, .failed, .turn),
-        call(1, .completed, .compaction),
-        call(1, .completed, .turn),
+        call(0, .failed, .turn, null),
+        call(0, .failed, .turn, 2),
+        call(0, .completed, .turn, 3),
+        call(1, .failed, .turn, null),
+        call(1, .completed, .compaction, null),
+        call(1, .completed, .turn, 2),
+        // The user sent this one again, so its failure stays final.
+        call(2, .failed, .turn, null),
+        call(2, .completed, .turn, null),
         // The turn's last call failed, and nothing sent it again.
-        call(2, .failed, .turn),
+        call(3, .failed, .turn, null),
     };
-    const expected = [_]?u32{ 2, 3, null, 2, null, null, null };
+    const expected = [_]?u32{ 2, 3, null, 2, null, null, null, null, null };
     for (expected, 0..) |next_try, index| {
         try std.testing.expectEqual(next_try, savedNextTry(&records, index));
     }

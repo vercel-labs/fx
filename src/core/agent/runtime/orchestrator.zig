@@ -5383,11 +5383,14 @@ const FailedCall = struct {
     }
 };
 
-/// A completed call's record names the try that worked when earlier tries of
-/// its request failed.
-fn withRecoveredTry(record: types.ModelCallRecord, attempt: u16) types.ModelCallRecord {
+/// A call's record with its request's tries: the try that worked, for a
+/// completed call after failed ones, and the try fx resent the request as on
+/// its own, for any call.
+fn withTries(record: types.ModelCallRecord, request_recovery: *runtime_request_recovery.RequestRecovery) types.ModelCallRecord {
     var marked = record;
+    const attempt = request_recovery.attempt();
     if (marked.outcome == .completed and attempt > 1) marked.recovered_on_try = attempt;
+    if (request_recovery.ownResendTry()) |try_number| marked.resent_as_try = try_number;
     return marked;
 }
 
@@ -10324,7 +10327,7 @@ fn processQueuedPromptLoop(
                 const cancel_requested = config.cancel_flag.load(.seq_cst);
                 // A stopped call is noted once its text is out (below).
                 const thrown_at_ms = io_mod.milliTimestamp();
-                if (!cancel_requested) noteSettledCall(deps, finalization, &held_live_call, &failed_call, stream_ctx.raw_text.items.len > 0, model_call_record.ofError(job.provider.label(), gateway_model, .turn, gateway_wait_started_ms, thrown_at_ms, false, err));
+                if (!cancel_requested) noteSettledCall(deps, finalization, &held_live_call, &failed_call, stream_ctx.raw_text.items.len > 0, withTries(model_call_record.ofError(job.provider.label(), gateway_model, .turn, gateway_wait_started_ms, thrown_at_ms, false, err), &request_recovery));
                 const consumed_attempts = (request_recovery.attempt() - 1) +
                     @as(usize, @intFromBool(gateway_attempt_evidence.provider_admitted));
                 const network_failure = if (gateway_attempt_evidence.network_failure) |evidence| blk: {
@@ -10545,7 +10548,7 @@ fn processQueuedPromptLoop(
                 return err;
             };
             stream_result_set = true;
-            noteSettledCall(deps, finalization, &held_live_call, &failed_call, stream_ctx.raw_text.items.len > 0, withRecoveredTry(settledCallRecord(&job.provider, gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history), request_recovery.attempt()));
+            noteSettledCall(deps, finalization, &held_live_call, &failed_call, stream_ctx.raw_text.items.len > 0, withTries(settledCallRecord(&job.provider, gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history), &request_recovery));
             const first_failure = streamFailure(stream_result);
             const renews_on_replay = first_failure != null and first_failure.?.renews_credential_on_replay;
             const auth_replay = auth_transition.decideAuthReplay(.{
@@ -10579,7 +10582,7 @@ fn processQueuedPromptLoop(
                     request_started_ms = replay_wait_started_ms;
                     var replay_hooks = modelRequestHooks(&user_hooks, job.permission_mode, deps);
                     stream_result = try streamMainCompletion(deps, arena, model_request, if (replay_hooks) |*turn_hooks| turn_hooks else null);
-                    noteSettledCall(deps, finalization, &held_live_call, &failed_call, stream_ctx.raw_text.items.len > 0, withRecoveredTry(settledCallRecord(&job.provider, gateway_model, replay_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history), request_recovery.attempt()));
+                    noteSettledCall(deps, finalization, &held_live_call, &failed_call, stream_ctx.raw_text.items.len > 0, withTries(settledCallRecord(&job.provider, gateway_model, replay_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history), &request_recovery));
                     debug_trace.eventf(
                         "auth",
                         "authenticated_request_replayed",
