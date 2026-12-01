@@ -39,7 +39,8 @@ pub const Snapshot = struct {
     /// Parallel to `hooks`: whether a person trusted the hook.
     trusted: []bool = &.{},
     /// Parallel to `hooks`: whether the hook changed since a person trusted it. Its digest is not in the trust file,
-    /// but another digest of the same hook is. It never runs; a run reports it as changed.
+    /// but another digest of the same hook is. A run that needs trust never starts it and reports it as changed; a
+    /// person's `fx hook test`, which needs no trust, runs it.
     changed: []bool = &.{},
     /// Parallel to `hooks`: whether fx's own agent trusted the hook (see `trust.Trustee`). Only a trusted hook can have it.
     trusted_by_agent: []bool = &.{},
@@ -164,6 +165,10 @@ pub fn load(alloc: std.mem.Allocator, paths: Paths) std.mem.Allocator.Error!Snap
     const same_as_profile = if (profile_path) |text| try samePath(alloc, text, project_path) else false;
     if (!same_as_profile) {
         _ = try builder.readCandidate(project_path, .{ .layer = .project }, false);
+    } else {
+        // Loaded once, as the profile file. Its own path is still watched, so a symlink that is replaced by a
+        // separate project file reloads the hooks.
+        _ = try builder.watch(project_path, statStamp(project_path) orelse .missing);
     }
 
     if (profile_parsed and builder.claude_settings) {
@@ -177,6 +182,9 @@ pub fn load(alloc: std.mem.Allocator, paths: Paths) std.mem.Allocator.Error!Snap
             // A workspace that is the home folder has the same settings file in both layers: load it once.
             if (!try samePath(alloc, user_settings, project_settings)) {
                 _ = try builder.readCandidate(project_settings, .{ .layer = .claude_project, .report_unknown_keys = false }, false);
+            } else {
+                // Watched on its own path for the same reason as the project hooks.json above.
+                _ = try builder.watch(project_settings, statStamp(project_settings) orelse .missing);
             }
 
             const local_settings = try std.Io.Dir.path.join(alloc, &.{ paths.workspace_root, ".claude/settings.local.json" });
@@ -921,6 +929,49 @@ test "creating or deleting a watched file counts as a change" {
     defer alloc.free(profile_file);
     try std.Io.Dir.deleteFileAbsolute(io_mod.getIo(), profile_file);
     try std.testing.expect(changed(&present));
+}
+
+test "a project hook file that links to the profile's is watched, so replacing the link reloads" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+
+    // The project hooks.json and the project Claude settings are links to the profile's files, so each loads once.
+    try writeProfile(alloc, &fixture, "{\"claude_settings\":true}");
+    const profile_file = try profile_paths.rootPath(alloc, fixture.home, &.{"hooks.json"});
+    defer alloc.free(profile_file);
+    try fixture.tmp.dir.createDirPath(io, "home/.claude");
+    const user_settings = try std.Io.Dir.path.join(alloc, &.{ fixture.home, ".claude/settings.json" });
+    defer alloc.free(user_settings);
+    try writeFixture(alloc, user_settings, claude_guard_settings);
+    try fixture.tmp.dir.createDirPath(io, "workspace/.fx");
+    try fixture.tmp.dir.createDirPath(io, "workspace/.claude");
+    try fixture.tmp.dir.symLink(io, profile_file, "workspace/.fx/hooks.json", .{});
+    try fixture.tmp.dir.symLink(io, user_settings, "workspace/.claude/settings.json", .{});
+
+    var linked = try load(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
+    defer linked.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), linked.hooks.len);
+    try std.testing.expectEqual(@as(usize, 0), linked.problems.len);
+    try std.testing.expect(!changed(&linked));
+
+    // The link is replaced by a separate project file, and the profile file stays as it was.
+    try fixture.tmp.dir.deleteFile(io, "workspace/.fx/hooks.json");
+    const project_file = try std.Io.Dir.path.join(alloc, &.{ fixture.workspace, ".fx/hooks.json" });
+    defer alloc.free(project_file);
+    try writeFixture(alloc, project_file, "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"id\":\"project-stop\",\"command\":\"./stop.sh\"}]}]}}");
+    try std.testing.expect(changed(&linked));
+
+    // The same for the project Claude settings link.
+    var replaced = try load(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
+    defer replaced.deinit(alloc);
+    try std.testing.expect(!changed(&replaced));
+    try fixture.tmp.dir.deleteFile(io, "workspace/.claude/settings.json");
+    const project_settings = try std.Io.Dir.path.join(alloc, &.{ fixture.workspace, ".claude/settings.json" });
+    defer alloc.free(project_settings);
+    try writeFixture(alloc, project_settings, "{}");
+    try std.testing.expect(changed(&replaced));
 }
 
 test "a trust file others can write trusts nothing" {

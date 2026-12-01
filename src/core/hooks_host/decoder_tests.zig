@@ -96,7 +96,7 @@ fn fuzzReadOutput(_: void, smith: *testing.Smith) !void {
 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    const result = try protocol.readOutput(arena_state.allocator(), name, on_failure, .{
+    const result = try protocol.readOutput(arena_state.allocator(), name, on_failure, 256, .{
         .code = code,
         .stdout = stdout,
         .stderr = stderr,

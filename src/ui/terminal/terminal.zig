@@ -173,6 +173,17 @@ pub fn requireTerminals(in_fd: std.posix.fd_t, out_fd: std.posix.fd_t) error{ No
     return error.NotATerminal;
 }
 
+/// Whether `fd` is a terminal that hung up, checked at once and without a wait
+/// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`). Linux reports such a pty
+/// as not a terminal, so Linux probes only a descriptor that is not one. Other
+/// systems still call it a terminal, so they poll only one that is.
+pub fn terminalHungUp(fd: std.posix.fd_t) bool {
+    const is_terminal = fdIsTerminal(fd);
+    if (comptime builtin.target.os.tag == .linux) return !is_terminal and terminalInputGone(fd);
+    if (comptime builtin.target.os.tag == .wasi) return false;
+    return is_terminal and (pollGoneFlags(fd) catch false);
+}
+
 /// Sets the attributes of terminal `fd`, and reports a terminal that hung up
 /// between reading and setting them as `TerminalHungUp` instead of the errno's
 /// own error (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
@@ -429,6 +440,7 @@ pub fn queryLayout(fd: std.posix.fd_t, footer_rows: u16) !types.Layout {
     const req: c_int = @intCast(std.c.T.IOCGWINSZ);
     const rc = std.c.ioctl(fd, req, &ws);
     if (rc == -1 or ws.row == 0 or ws.col == 0) {
+        if (terminalHungUp(fd)) return error.TerminalHungUp;
         return error.UnableToReadTerminalSize;
     }
     return layoutFromSize(ws.row, ws.col, footer_rows);
@@ -664,6 +676,12 @@ test "requireTerminals calls a hung-up pty on either side a hang-up, never not a
     const pty = try shell_runtime.TestPty.open();
     defer _ = std.c.close(pty.slave);
     try requireTerminals(pty.slave, pty.slave);
+    // While the master is open, a live terminal beside a non-terminal is never a hang-up.
+    const zero_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/zero", .{ .mode = .read_write });
+    defer zero_file.close(io_mod.getIo());
+    try std.testing.expectError(error.NotATerminal, requireTerminals(null_file.handle, pty.slave));
+    try std.testing.expectError(error.NotATerminal, requireTerminals(pty.slave, null_file.handle));
+    try std.testing.expectError(error.NotATerminal, requireTerminals(zero_file.handle, pty.slave));
     _ = std.c.close(pty.master);
     // Linux no longer counts the slave as a terminal once the master closes;
     // macOS still does. Either way a pair with the hung-up slave on one side
@@ -679,6 +697,47 @@ test "requireTerminals calls a hung-up pty on either side a hang-up, never not a
     } else {
         requireTerminals(pty.slave, pty.slave) catch |err| try std.testing.expectEqual(error.TerminalHungUp, err);
     }
+}
+
+test "terminalHungUp is true only for a pty whose master closed" {
+    const shell_runtime = @import("../shell_runtime.zig");
+    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
+
+    const pty = try shell_runtime.TestPty.open();
+    defer _ = std.c.close(pty.slave);
+    try std.testing.expect(!terminalHungUp(pty.slave));
+    _ = std.c.close(pty.master);
+    try std.testing.expect(terminalHungUp(pty.slave));
+
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer _ = std.c.close(pipe[0]);
+    _ = std.c.close(pipe[1]);
+    try std.testing.expect(!terminalHungUp(pipe[0]));
+
+    const null_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/null", .{ .mode = .read_write });
+    defer null_file.close(io_mod.getIo());
+    try std.testing.expect(!terminalHungUp(null_file.handle));
+
+    const zero_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/zero", .{ .mode = .read_write });
+    defer zero_file.close(io_mod.getIo());
+    try std.testing.expect(!terminalHungUp(zero_file.handle));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "plain.txt", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    try std.testing.expect(!terminalHungUp(file.handle));
+}
+
+test "queryLayout reports a 0x0 pty that hung up as a hang-up, and an open 0x0 pty as an unreadable size" {
+    const shell_runtime = @import("../shell_runtime.zig");
+    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
+
+    const pty = try shell_runtime.TestPty.open();
+    defer _ = std.c.close(pty.slave);
+    try std.testing.expectError(error.UnableToReadTerminalSize, queryLayout(pty.slave, 0));
+    _ = std.c.close(pty.master);
+    try std.testing.expectError(error.TerminalHungUp, queryLayout(pty.slave, 0));
 }
 
 test "tcsetattrOrHangUp reports a pty that hung up after its attributes were read as a hang-up" {

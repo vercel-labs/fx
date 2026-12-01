@@ -146,8 +146,7 @@ pub fn dupeCompletedPersistedToolCalls(
 /// Display-only projection: masks secret-shaped spans and returns an owned
 /// copy. Persisted history must use verbatim copies instead.
 pub fn maskTextForDisplay(alloc: Allocator, text: []const u8) ![]u8 {
-    const masked = text_utils.maskSecrets(alloc, text) catch
-        return error.OutOfMemory;
+    const masked = try text_utils.maskSecrets(alloc, text);
     if (masked.ptr == text.ptr) return alloc.dupe(u8, text);
     return @constCast(masked);
 }
@@ -753,7 +752,7 @@ fn writeMaskedJsonString(
     writer: *std.Io.Writer,
     text: []const u8,
 ) !void {
-    const masked = text_utils.maskSecrets(alloc, text) catch return error.OutOfMemory;
+    const masked = try text_utils.maskSecrets(alloc, text);
     defer if (masked.ptr != text.ptr) alloc.free(@constCast(masked));
     try std.json.Stringify.value(masked, .{}, writer);
 }

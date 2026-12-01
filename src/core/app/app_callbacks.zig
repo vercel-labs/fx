@@ -325,7 +325,7 @@ pub fn Bindings(comptime App: type) type {
 
         pub fn finishPromptPresentation(app: *App, presentation: assistant_pacer.DeferredPresentation) assistant_pacer.FinishResult {
             if (presentation.save_failure) |failure| {
-                app_session_runtime.Runtime(App).writeSaveFailureNotice(app, failure) catch |err| {
+                app_session_runtime.Runtime(App).writeFinishedSaveFailureNotice(app, failure) catch |err| {
                     return .{ .presentation_failed = err };
                 };
             }

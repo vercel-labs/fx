@@ -39,7 +39,48 @@ from collections import defaultdict
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = REPO_ROOT / "src"
+BUILD_ZIG = REPO_ROOT / "build.zig"
+CI_YML = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 IMPORTS_FILE = "unit_test_files.zig"
+
+# Builds that are separate from fx's own test binary and that CI shard 0's
+# `zig build test` runs unconditionally (`test_step.dependOn(...)` in build.zig).
+TEST_STEP_BUILDS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "zig build test-session-manager": (
+        "core/session_manager/api.zig",
+        (
+            'root_source_file = b.path("src/core/session_manager/api.zig")',
+            "const session_manager_tests = b.addTest(.{ .root_module = session_manager });",
+            "const run_session_manager_tests = b.addRunArtifact(session_manager_tests);",
+            "test_step.dependOn(&run_session_manager_tests.step);",
+        ),
+    ),
+    "zig build test-session-manager (hooks)": (
+        "core/session_manager/api.zig",
+        (
+            'root_source_file = b.path("src/core/session_manager/api.zig")',
+            "const session_manager_hook_tests = b.addTest(.{ .root_module = sessionManagerModule(b, target, optimize, null, true, fuzz_corpora), });",
+            "const run_session_manager_hook_tests = b.addRunArtifact(session_manager_hook_tests);",
+            "test_step.dependOn(&run_session_manager_hook_tests.step);",
+        ),
+    ),
+    "its own module in zig build test": (
+        "fuzz_seed.zig",
+        (
+            'root_source_file = b.path("src/fuzz_seed.zig")',
+            "test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = fuzz_seed })).step);",
+        ),
+    ),
+    "zig build test-flight-recorder-lab": (
+        "core/flight_recorder/lab.zig",
+        (
+            '.root_source_file = b.path("src/core/flight_recorder/lab.zig")',
+            "const flight_recorder_lab_tests = b.addTest(.{ .root_module = flight_recorder_lab.root_module, });",
+            "const run_flight_recorder_lab_tests = b.addRunArtifact(flight_recorder_lab_tests);",
+            "test_step.dependOn(&run_flight_recorder_lab_tests.step);",
+        ),
+    ),
+}
 
 # Files with named tests that fx's own test binary does not build, each with
 # the build that runs them.
@@ -52,14 +93,11 @@ OUTSIDE_FX_TESTS = {
     "core/session_manager/schema": "zig build test-session-manager",
     "core/session_manager/session": "zig build test-session-manager",
     "core/session_manager/storage": "zig build test-session-manager",
-    "core/session_manager/storage_fault": "zig build test-session-manager",
-    "core/session_manager/trace": "zig build test-session-manager",
+    "core/session_manager/storage_fault": "zig build test-session-manager (hooks)",
+    "core/session_manager/trace": "zig build test-session-manager (hooks)",
     "fuzz_seed": "its own module in zig build test",
-    "core/flight_recorder/gaps_fuzz": "the fuzz targets in src/fuzz_targets.zig",
-    "core/flight_recorder/reader_fuzz": "the fuzz targets in src/fuzz_targets.zig",
-    "core/flight_recorder/lab": "the flight-recorder-lab program",
-    "core/flight_recorder/lab_script": "the flight-recorder-lab program",
-    "core/mcp/mcp_json": "nothing: no file imports it",
+    "core/flight_recorder/lab": "zig build test-flight-recorder-lab",
+    "core/flight_recorder/lab_script": "zig build test-flight-recorder-lab",
 }
 
 # A named test: `test "description"` or `test identifier`.
@@ -224,6 +262,110 @@ def imports_problems(src: pathlib.Path = SRC, files: dict[str, int] | None = Non
     return found
 
 
+_ZIG_IMPORT = re.compile(r'@import\("([^"]+\.zig)"\)')
+
+
+# A double-quoted string on one line, which a comment marker may sit inside,
+# or a Zig `//` line comment.
+_ZIG_COMMENT = re.compile(r'("(?:[^"\\\n]|\\.)*")|//[^\n]*')
+# A double-quoted string, or a YAML or shell `#` comment, which starts after a
+# space or at a line's start.
+_YAML_COMMENT = re.compile(r'("(?:[^"\\\n]|\\.)*")|(?<!\S)#[^\n]*')
+
+
+def _without_comments(text: str, comment: re.Pattern[str]) -> str:
+    """`text` with each comment removed, except a marker inside a string."""
+    return comment.sub(lambda match: match.group(1) or "", text)
+
+
+def _has_snippet(normalized_build: str, snippet: str) -> bool:
+    """Whether `snippet`, with its spaces collapsed, is a whole statement of the
+    normalized build text. A longer name that ends with it, such as
+    `session_manager_test_step.dependOn(...)`, does not count."""
+    pattern = r"(?<![A-Za-z0-9_])" + re.escape(" ".join(snippet.split()))
+    return re.search(pattern, normalized_build) is not None
+
+
+def _reachable_zig_files(src: pathlib.Path, root_rel: str) -> set[str]:
+    root_path = (src / root_rel).resolve()
+    if not root_path.is_file():
+        return set()
+    src_resolved = src.resolve()
+    seen: set[pathlib.Path] = set()
+    queue = [root_path]
+    reachable: set[str] = set()
+    while queue:
+        current = queue.pop()
+        if current in seen or not current.is_file():
+            continue
+        seen.add(current)
+        try:
+            reachable.add(current.relative_to(src_resolved).as_posix())
+        except ValueError:
+            continue
+        code = _without_comments(current.read_text(encoding="utf-8", errors="replace"), _ZIG_COMMENT)
+        for rel in _ZIG_IMPORT.findall(code):
+            target = (current.parent / rel).resolve()
+            if target not in seen and target.is_file():
+                queue.append(target)
+    return reachable
+
+
+def outside_problems(
+    outside: dict[str, str] = OUTSIDE_FX_TESTS,
+    *,
+    src: pathlib.Path = SRC,
+    build_zig_text: str | None = None,
+    ci_yml_text: str | None = None,
+) -> list[str]:
+    """Proves every OUTSIDE_FX_TESTS entry names a real build that CI shard 0's
+    `zig build test` runs and that reaches that file."""
+    build_text = BUILD_ZIG.read_text(encoding="utf-8") if build_zig_text is None else build_zig_text
+    ci_text = CI_YML.read_text(encoding="utf-8") if ci_yml_text is None else ci_yml_text
+    normalized_build = " ".join(_without_comments(build_text, _ZIG_COMMENT).split())
+    ci_text = _without_comments(ci_text, _YAML_COMMENT)
+    found: list[str] = []
+
+    if (
+        'if [ "$UNIT_SHARD" = 0 ]; then' not in ci_text
+        or 'step="test"' not in ci_text
+        or 'zig build "$step"' not in ci_text
+    ):
+        found.append(".github/workflows/ci.yml does not run `zig build test` on shard 0")
+        return found
+
+    build_reachable: dict[str, set[str]] = {}
+    build_errors: dict[str, str] = {}
+    for build_name, (root_rel, snippets) in TEST_STEP_BUILDS.items():
+        missing = [" ".join(snippet.split()) for snippet in snippets if not _has_snippet(normalized_build, snippet)]
+        if missing:
+            build_errors[build_name] = f"build.zig does not wire {build_name!r} into test_step (missing {missing[0]!r})"
+        else:
+            build_reachable[build_name] = _reachable_zig_files(src, root_rel)
+
+    for namespace, build_name in outside.items():
+        path = src / f"{namespace}.zig"
+        if not path.is_file():
+            found.append(f"OUTSIDE_FX_TESTS names src/{namespace}.zig, which is missing")
+            continue
+        if not _named_tests(path):
+            found.append(f"OUTSIDE_FX_TESTS names src/{namespace}.zig, which has no named tests")
+            continue
+        if build_name not in TEST_STEP_BUILDS:
+            found.append(
+                f"OUTSIDE_FX_TESTS[src/{namespace}.zig] names {build_name!r}, which is not a CI shard-0 test_step build"
+            )
+            continue
+        if build_name in build_errors:
+            found.append(f"OUTSIDE_FX_TESTS[src/{namespace}.zig]: {build_errors[build_name]}")
+            continue
+        if f"{namespace}.zig" not in build_reachable[build_name]:
+            found.append(
+                f"OUTSIDE_FX_TESTS[src/{namespace}.zig] is not reachable from {TEST_STEP_BUILDS[build_name][0]} in {build_name!r}"
+            )
+    return found
+
+
 def usage_error(argv: list[str]) -> str | None:
     """Why the shard index or count in `argv` is not usable, if it is not."""
     numbers = argv[2:]
@@ -255,7 +397,7 @@ def run(argv: list[str]) -> int:
     if len(argv) == 3 and argv[1] == "check":
         names = test_names()
         files = {namespace: len(found) for namespace, found in names.items()}
-        found = imports_problems(SRC, files) + problems(files, int(argv[2]), names)
+        found = imports_problems(SRC, files) + outside_problems() + problems(files, int(argv[2]), names)
         for line in found:
             print(line, file=sys.stderr)
         return 1 if found else 0

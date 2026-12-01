@@ -8,6 +8,8 @@ const builtin = @import("builtin");
 const io_mod = @import("io.zig");
 
 const Bundle = std.crypto.Certificate.Bundle;
+const cert_der_check = @import("cert_der_check.zig");
+const base64 = std.base64.standard.decoderWithIgnore(" \t\r\n");
 
 /// Names a PEM file of extra trusted certificates.
 pub const cert_file_env = "SSL_CERT_FILE";
@@ -114,7 +116,44 @@ fn addFile(gpa: std.mem.Allocator, io: std.Io, now: std.Io.Timestamp, bundle: *B
     var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| return fileError(err);
     defer file.close(io);
     var file_reader = file.reader(io, &.{});
-    bundle.addCertsFromFile(gpa, &file_reader, now.toSeconds()) catch |err| return fileError(err);
+    addPemCertificates(gpa, bundle, &file_reader, now.toSeconds()) catch |err| return fileError(err);
+}
+
+/// std's `Bundle.addCertsFromFile`, read once the same way. Std's parser can
+/// panic on a short certificate, so each certificate is checked first, and
+/// one that does not fit refuses the whole file.
+fn addPemCertificates(gpa: std.mem.Allocator, bundle: *Bundle, file_reader: *std.Io.File.Reader, now_sec: i64) !void {
+    const size = try file_reader.getSize();
+
+    // The base64 text is read into the spare capacity, after room for the
+    // decoded bytes, as std does.
+    const decoded_size_upper_bound = size / 4 * 3;
+    const needed_capacity = std.math.cast(u32, decoded_size_upper_bound + size) orelse
+        return error.CertificateAuthorityBundleTooBig;
+    try bundle.bytes.ensureUnusedCapacity(gpa, needed_capacity);
+    const end_reserved: u32 = @intCast(bundle.bytes.items.len + decoded_size_upper_bound);
+    const buffer = bundle.bytes.allocatedSlice()[end_reserved..];
+    const end_index = file_reader.interface.readSliceShort(buffer) catch |err| switch (err) {
+        error.ReadFailed => return file_reader.err.?,
+    };
+    const encoded_bytes = buffer[0..end_index];
+
+    const begin_marker = "-----BEGIN CERTIFICATE-----";
+    const end_marker = "-----END CERTIFICATE-----";
+
+    var start_index: usize = 0;
+    while (std.mem.findPos(u8, encoded_bytes, start_index, begin_marker)) |begin_marker_start| {
+        const cert_start = begin_marker_start + begin_marker.len;
+        const cert_end = std.mem.findPos(u8, encoded_bytes, cert_start, end_marker) orelse
+            return error.MissingEndCertificateMarker;
+        start_index = cert_end + end_marker.len;
+        const encoded_cert = std.mem.trim(u8, encoded_bytes[cert_start..cert_end], " \t\r\n");
+        const decoded_start: u32 = @intCast(bundle.bytes.items.len);
+        const dest_buf = bundle.bytes.allocatedSlice()[decoded_start..];
+        bundle.bytes.items.len += try base64.decode(dest_buf, encoded_cert);
+        if (!cert_der_check.certificateFits(bundle.bytes.items[decoded_start..])) return error.SslCertFileUnusable;
+        try bundle.parseCert(gpa, decoded_start, now_sec);
+    }
 }
 
 /// A cancel and a lack of memory stay what they are, so a cancelled request
@@ -274,6 +313,61 @@ test "an SSL_CERT_FILE with no certificate is a named error" {
         error.SslCertFileUnusable,
         loadFrom(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, text_path, failingScan),
     );
+}
+
+const empty_block_pem =
+    \\-----BEGIN CERTIFICATE-----
+    \\
+    \\-----END CERTIFICATE-----
+    \\
+;
+
+const one_byte_block_pem =
+    \\-----BEGIN CERTIFICATE-----
+    \\MA==
+    \\-----END CERTIFICATE-----
+    \\
+;
+
+/// A SEQUENCE that holds a SEQUENCE that holds one short INTEGER. Its outer
+/// length is right, but the version field reads past its end.
+const short_der_pem =
+    \\-----BEGIN CERTIFICATE-----
+    \\MAUwAwIBAQ==
+    \\-----END CERTIFICATE-----
+    \\
+;
+
+/// Loads `pem` as SSL_CERT_FILE and expects a refused file that adds nothing.
+fn expectUnusableFile(pem: []const u8) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try writeTestFile(&tmp, "ca.pem", pem);
+    defer std.testing.allocator.free(path);
+
+    var bundle: Bundle = .empty;
+    defer bundle.deinit(std.testing.allocator);
+    try std.testing.expectError(
+        error.SslCertFileUnusable,
+        loadFrom(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, path, emptyScan),
+    );
+    try std.testing.expectEqual(@as(usize, 0), bundle.map.count());
+}
+
+test "an SSL_CERT_FILE with an empty certificate block is a named error" {
+    try expectUnusableFile(empty_block_pem);
+}
+
+test "an SSL_CERT_FILE whose certificate decodes to one byte is a named error" {
+    try expectUnusableFile(one_byte_block_pem);
+}
+
+test "an SSL_CERT_FILE with a good certificate and a one-byte block is a named error" {
+    try expectUnusableFile(test_ca_pem ++ one_byte_block_pem);
+}
+
+test "an SSL_CERT_FILE with a well-formed but short DER certificate is a named error" {
+    try expectUnusableFile(short_der_pem);
 }
 
 test "a system scan that runs out of memory fails the load even with a good SSL_CERT_FILE" {
