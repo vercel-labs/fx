@@ -559,8 +559,9 @@ test.skipIf(!tmuxAvailable())(
     const fixture = createFixture("fx-shell-force-stop-");
     const pidPath = join(fixture.workspace, "stubborn.pid");
     // The redirect creates the file empty before printf writes, so the pid
-    // goes to a temporary file that a rename puts in place whole.
-    const pidTempPath = `${pidPath}.tmp`;
+    // goes to a temporary file named for this shell that a rename puts in
+    // place whole.
+    const pidTempPath = `${pidPath}.$$.tmp`;
     let sessionId = "";
     const gateway = startFakeGateway([
       fakeGatewayToolCall("shell_stubborn_run", "shell", {
@@ -1467,7 +1468,7 @@ test("TTY stop reaches a background job the terminal started", async () => {
   const gateway = startFakeGateway([
     ttyRun(
       "shell_tty_signal_run",
-      `sleep 43.5 & printf '%s' "$!" > ${JSON.stringify(`${pidFile}.tmp`)} && mv ${JSON.stringify(`${pidFile}.tmp`)} ${JSON.stringify(pidFile)}; printf 'BG_READY\\n'; wait`,
+      `sleep 43.5 & printf '%s' "$!" > ${JSON.stringify(`${pidFile}.$$.tmp`)} && mv ${JSON.stringify(`${pidFile}.$$.tmp`)} ${JSON.stringify(pidFile)}; printf 'BG_READY\\n'; wait`,
       { yield_time_ms: 0 },
     ),
     async (body) => {
