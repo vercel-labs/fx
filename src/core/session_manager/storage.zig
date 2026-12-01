@@ -698,7 +698,7 @@ test "parseLockPid reads the PID of an fx acp leader record and refuses a record
     try testing.expectEqual(@as(?i64, 3), parseLockPid("{\"socket\":\"/tmp/fx-leader/t/s\",\"pid\":3}\n"));
     try testing.expectEqual(@as(?i64, null), parseLockPid("{\"socket\":\"/tmp/fx-leader/t/s\"}\n"));
     try testing.expectEqual(@as(?i64, null), parseLockPid("{\"socket\":\"/tmp/fx-leader/t/s\",\"pid\":0}\n"));
-    try testing.expectEqual(@as(?i64, null), parseLockPid("{\"socket\":\"/tmp/fx-leader/t/s\",\"pid\":\"3\"}\n"));
+    try testing.expectEqual(@as(?i64, null), parseLockPid("{\"socket\":\"/tmp/fx-leader/t/s\",\"pid\":-3}\n"));
     try testing.expectEqual(@as(?i64, null), parseLockPid("{\"pid\":3"));
 }
 

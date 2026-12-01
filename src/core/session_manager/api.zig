@@ -1220,7 +1220,12 @@ const api_tests = struct {
         try testing.expectEqual(@as(usize, 0), ids.len);
     }
 
-    test "a resumed session gets its manager's leader record, and a manager without one leaves its lock empty" {
+    /// The lock line of a session this process holds with no leader record: its PID.
+    fn ownPidLine(buf: []u8) []const u8 {
+        return std.mem.print(buf, "{d}\n", .{std.c.getpid()}) catch unreachable;
+    }
+
+    test "a resumed session gets its manager's leader record, and a manager without one leaves only its PID in the lock" {
         var f: Fixture = undefined;
         try f.init();
         defer f.deinit();
@@ -1241,7 +1246,8 @@ const api_tests = struct {
         const plain = try api.Manager.init(gpa, io, .{ .root = f.root, .lock_wait_ms = 50 });
         defer plain.deinit();
         const p = try plain.openResume(.{ .target = .{ .id = id }, .workspace = "/w", .host = .ask });
-        try testing.expectEqualStrings("", try lockRecord(plain, id, &buf));
+        var pid_buf: [32]u8 = undefined;
+        try testing.expectEqualStrings(ownPidLine(&pid_buf), try lockRecord(plain, id, &buf));
         const none = try plain.leadingIds(gpa);
         defer freeLeadingIds(none);
         try testing.expectEqual(@as(usize, 0), none.len);
@@ -1262,7 +1268,7 @@ const api_tests = struct {
         try s.setLength(file, @as(u64, bytes.len));
     }
 
-    test "a lock a dead holder left a record in is emptied by a manager without one, and replaced by one with one" {
+    test "a lock a dead holder left a record in gets only the PID of a manager without one, and the record of one with one" {
         var f: Fixture = undefined;
         try f.init();
         defer f.deinit();
@@ -1276,7 +1282,8 @@ const api_tests = struct {
         var buf: [256]u8 = undefined;
         try writeLock(m, id, dead_holder_record);
         const plain = try m.openResume(.{ .target = .{ .id = id }, .workspace = "/w", .host = .ask });
-        try testing.expectEqualStrings("", try lockRecord(m, id, &buf));
+        var pid_buf: [32]u8 = undefined;
+        try testing.expectEqualStrings(ownPidLine(&pid_buf), try lockRecord(m, id, &buf));
         const unled = try m.leadingIds(gpa);
         defer freeLeadingIds(unled);
         try testing.expectEqual(@as(usize, 0), unled.len);
