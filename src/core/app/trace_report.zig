@@ -157,7 +157,7 @@
 //!   Then a `network_call` per retained call, oldest first: `at`, `model`,
 //!   `kind` (`gateway` for every model call, whatever its provider, or
 //!   `web_search` or `web_fetch_target`), `provider` (model calls only: the
-//!   provider the call went to, `gateway`, `codex`, `grok`, `google`, or a
+//!   provider the call went to, `gateway`, `google`, `codex`, `grok`, or a
 //!   custom connection's id), `source`, `error`, `status`, `duration_ms`,
 //!   `response_bytes`, `input_tokens`, `output_tokens`, `web_search_requests`
 //!   (web search calls

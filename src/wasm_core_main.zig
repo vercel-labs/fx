@@ -129,7 +129,7 @@ const js_host_provider_set = set: {
     break :set providers;
 };
 
-/// libfx engines run Gateway, Codex, Grok, Google, or the configured provider, bound to
+/// libfx engines run Gateway, Google, Codex, Grok, or the configured provider, bound to
 /// its definition so saved sessions record it. Null keeps the startup provider.
 fn providerOverrideFromEnv(value: ?[]const u8, configured: ?*const host_chat_completions.Context) error{InvalidProvider}!?model_provider.ProviderId {
     const raw = value orelse return null;
