@@ -12,6 +12,7 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const process = @import("process.zig");
 const live_groups = @import("live_groups.zig");
 const test_signal = @import("test_signal.zig");
+const testing_fifo = @import("../shared/testing_fifo.zig");
 
 pub const Options = struct {
     /// The `experimental.hooks` setting. When false, fx reads no hook file and only builtins run.
@@ -919,9 +920,8 @@ fn appendRunLog(alloc: std.mem.Allocator, home: []const u8, line: []const u8) !v
 
 /// Whether the run log is past the cap. A log that cannot be read is treated as small, and the append decides.
 fn runLogTooLarge(io: std.Io, path: []const u8) bool {
-    var file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return false;
-    defer file.close(io);
-    const stat = file.stat(io) catch return false;
+    // A stat never opens the file, so a FIFO here cannot block fx.
+    const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
     return stat.size > run_log_max_bytes;
 }
 
@@ -1663,6 +1663,36 @@ test "a run log append holds a lock beside the log, so two processes never rotat
     defer alloc.free(lock_path);
     var lock_file = try std.Io.Dir.openFileAbsolute(io, lock_path, .{});
     lock_file.close(io);
+}
+
+test "FXC-2612: a FIFO run log is not opened to measure it, and a large log still counts" {
+    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const fifo = try std.Io.Dir.path.joinZ(alloc, &.{ root, "hooks.jsonl" });
+    defer alloc.free(fifo);
+    try testing_fifo.makeFifo(fifo.ptr);
+
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(fifo.ptr);
+    defer guard.finish();
+
+    const fifo_too_large = runLogTooLarge(io_mod.getIo(), fifo);
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try std.testing.expect(!fifo_too_large);
+
+    const filler = try alloc.alloc(u8, run_log_max_bytes + 1);
+    defer alloc.free(filler);
+    @memset(filler, 'x');
+    var big = try tmp.dir.createFile(io_mod.getIo(), "big.jsonl", .{});
+    defer big.close(io_mod.getIo());
+    try big.writeStreamingAll(io_mod.getIo(), filler);
+    const big_path = try std.Io.Dir.path.join(alloc, &.{ root, "big.jsonl" });
+    defer alloc.free(big_path);
+    try std.testing.expect(runLogTooLarge(io_mod.getIo(), big_path));
 }
 
 test "the run log is cut at 1 MiB" {

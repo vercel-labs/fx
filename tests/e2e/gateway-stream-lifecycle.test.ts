@@ -1227,6 +1227,45 @@ async function waitForMcpServerReady(
 }
 
 describe("gateway stream lifecycle", () => {
+  test("FXC-2612: a skill resource that is a FIFO fails at once through the built binary", async () => {
+    const root = createFixtureRoot("skill-fifo-resource");
+    const directory = join(root.workspace, ".agents", "skills", "fifo-workflow");
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(join(directory, "SKILL.md"), "---\nname: fifo-workflow\ndescription: FIFO resource workflow\n---\nFIFO_MAIN_BODY\n");
+    expect(spawnSync("mkfifo", [join(directory, "pipe.md")]).status).toBe(0);
+    const tracePath = join(root.root, "trace.log");
+    let location = "";
+    let index = 0;
+    const gateway = startDynamicFakeGateway((body) => {
+      switch (index++) {
+        case 0: {
+          const locations = advertisedSkillOpenKeys(body, "fifo-workflow");
+          expect(locations).toHaveLength(1);
+          location = locations[0]!;
+          return fakeGatewayToolCall("fifo_resource", "toolbox", { open: location, resource: "pipe.md" });
+        }
+        case 1:
+          expect(toolResultOutput(body, "fifo_resource")).toContain("InvalidSkillResource");
+          return fakeGatewayFinalText("FIFO resource refused.");
+        default:
+          return new Response("unexpected request", { status: 500 });
+      }
+    }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"], context_window: 100_000 }] });
+    try {
+      const result = await runFx(["ask", "--auto", "--json", "Read the FIFO resource."], {
+        cwd: root.workspace, env: fixtureEnv(root, gateway, tracePath), timeoutMs: 30_000,
+      });
+      if (result.code !== 0) throw new Error(`FIFO resource flow failed: ${result.stderr}\n${result.stdout}`);
+      const output = parseAskJson(result.stdout);
+      expect(output.tool_calls).toEqual([{ name: "toolbox", status: "error" }]);
+      expect(gateway.requestCount()).toBe(2);
+      expect(result.stderr).not.toContain("panic");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
   test("skill context keeps complete scoped resources visible through saved tool results", async () => {
     const root = createFixtureRoot("complete-skill-resources");
     writeLargeSkillCatalog(root.workspace, 48);
