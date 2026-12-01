@@ -11238,7 +11238,10 @@ test "writeTranscriptClassified records raw entry class" {
 
 test "a call's Ctrl+O line that comes after the turn's Cancelled line goes above it, and the inline rows stay" {
     const alloc = std.testing.allocator;
-    var runtime = TranscriptRuntime{};
+    var runtime: TranscriptRuntime = .{
+        .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 },
+        .owned_top_row = 1,
+    };
     defer runtime.deinit(alloc);
     var metrics = Metrics{};
     const call_line = struct {
@@ -11255,7 +11258,10 @@ test "a call's Ctrl+O line that comes after the turn's Cancelled line goes above
 
     // The same lines appended after the turn's end draw the same rows
     // inline: a line shown only in Ctrl+O draws none.
-    var appended = TranscriptRuntime{};
+    var appended: TranscriptRuntime = .{
+        .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 },
+        .owned_top_row = 1,
+    };
     defer appended.deinit(alloc);
     var appended_metrics = Metrics{};
     try appended.writeTranscript(alloc, &appended_metrics, "KEPT_PART\n", true);
