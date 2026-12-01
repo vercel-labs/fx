@@ -746,8 +746,9 @@ pub const FakeAgentRuntimeDeps = struct {
     restart_hold_end: ?AgentRuntimeDeps.RestartHoldEnd = null,
     /// How many times a turn held for a restart.
     restart_holds: usize = 0,
-    /// The stop request a `go_on` hold clears, as a cancelled restart does
-    /// (`WorkerRuntime.cancelYield`).
+    /// The stop request a `go_on` or `cancelled` hold clears, as a cancelled
+    /// restart does (`WorkerRuntime.cancelYield`). A prompt sent while the
+    /// restart waits cancels it and then the turn, so a turn can see either.
     restart_yield_flag: ?*std.atomic.Value(bool) = null,
     /// `recovery_record_writes` when the turn held, so a test can see the
     /// writes after it.
@@ -1176,7 +1177,7 @@ pub const FakeAgentRuntimeDeps = struct {
         self.restart_holds += 1;
         self.recovery_record_writes_at_hold = self.recovery_record_writes;
         const end = self.restart_hold_end.?;
-        if (end == .go_on) if (self.restart_yield_flag) |flag| flag.store(false, .seq_cst);
+        if (end != .stop) if (self.restart_yield_flag) |flag| flag.store(false, .seq_cst);
         return end;
     }
 

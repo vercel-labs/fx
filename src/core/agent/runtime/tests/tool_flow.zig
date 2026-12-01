@@ -883,6 +883,44 @@ test "a held turn that is cancelled ends cancelled without its next request" {
     try std.testing.expectEqual(@as(usize, 1), hooks.restart_holds);
 }
 
+// A prompt sent while an upgrade's restart waits takes the restart back and
+// then joins the turn as steering. When the held turn sees the steering's
+// cancel before the restart's cancel, it continues with the steering, and its
+// next request must open a new token count, not find the old one still open
+// (`TurnSummaryAccumulator.prepareTokenRequest`).
+test "a held turn cancelled by steering sends the steering in the same turn" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{toolCall("call_search", "web_search", "{\"query\":\"current news\"}")};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "final" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var fixture = PromptFixture{};
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.enable_recovery_record = true;
+    hooks.exec_plans = &.{.{ .result = .{ .model_output = "search output" } }};
+    const steering = [_][]const u8{"STEER_WHILE_HELD"};
+    hooks.immediate_steering_messages = &steering;
+    hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+    // Set before the turn starts: the first request still goes out.
+    var yield_flag = std.atomic.Value(bool).init(true);
+    var config = fixture.config();
+    config.yield_flag = &yield_flag;
+    hooks.restart_hold_end = .cancelled;
+    hooks.restart_yield_flag = &yield_flag;
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try expectBodyContainsInOrder(&gateway, 1, &.{ "search output", "user_steering", "STEER_WHILE_HELD" });
+    try std.testing.expectEqual(@as(usize, 1), hooks.restart_holds);
+    try std.testing.expectEqual(@as(usize, 0), hooks.interrupted_history_count);
+    try std.testing.expectEqualStrings("final", hooks.finish_assistant_text.?);
+}
+
 test "a yielded turn is traced as yielded, not as an HTTP error" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
