@@ -3429,7 +3429,7 @@ test "checkTrackedProcessAlive distinguishes identity mismatch and transient rea
     try std.testing.expect(perm_res == .keep_on_error);
 }
 
-test "pruneExited keeps entries on macOS when refreshLineageProcesses fails" {
+test "FXC-2565: pruneExited keeps entries on macOS when either prune allocation fails" {
     if (builtin.target.os.tag != .macos) return error.SkipZigTest;
     const io = std.testing.io;
 
@@ -3442,16 +3442,40 @@ test "pruneExited keeps entries on macOS when refreshLineageProcesses fails" {
     const dead_pid = child.id.?;
     _ = try child.wait(io);
 
-    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 1 });
-    var tracker: Tracker = .{ .alloc = failing.allocator() };
-    defer tracker.deinit();
+    const CountingScan = struct {
+        var calls: usize = 0;
 
-    try tracker.processes.append(tracker.alloc, .{
-        .pid = dead_pid,
-        .identity = .{ .macos_unique_id = 1 },
-    });
-    tracker.pruneExited();
-    try std.testing.expectEqual(@as(usize, 1), tracker.processes.items.len);
+        fn run(tracker: *Tracker) !bool {
+            calls += 1;
+            return Tracker.SystemLineageScan.run(tracker);
+        }
+    };
+
+    // Allocation 0 is the append, 1 is the exited snapshot, and 2 is the first
+    // allocation of the lineage scan's pid list inside refreshLineageProcesses.
+    for ([_]usize{ 1, 2 }) |fail_index| {
+        CountingScan.calls = 0;
+        var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = fail_index });
+        var tracker: Tracker = .{ .alloc = failing.allocator() };
+        defer tracker.deinit();
+
+        try tracker.processes.append(tracker.alloc, .{
+            .pid = dead_pid,
+            .identity = .{ .macos_unique_id = 1 },
+        });
+        tracker.pruneMacOSExitedAt(1_000, CountingScan);
+        try std.testing.expect(failing.has_induced_failure);
+        try std.testing.expectEqual(@as(usize, 1), tracker.processes.items.len);
+        try std.testing.expect(tracker.processes.items[0].exited);
+        try std.testing.expectEqual(@as(?i64, null), tracker.last_macos_lineage_scan_ms);
+        if (fail_index == 1) {
+            // The exited snapshot failed first, so the lineage scan never started.
+            try std.testing.expectEqual(@as(usize, 0), CountingScan.calls);
+        } else {
+            // The snapshot succeeded, and the scan's pid list failed.
+            try std.testing.expectEqual(@as(usize, 1), CountingScan.calls);
+        }
+    }
 }
 
 test "pruneMacOSExitedAt bounds lineage scans to macos_lineage_prune_interval_ms and keeps exited entries until scanned" {
@@ -5260,5 +5284,145 @@ test "FXC-2510: a reuse during a prune's lineage scan keeps the exited entry unt
     try std.testing.expectEqual(@as(usize, 2), FakeEffects.list_calls);
     try std.testing.expect(tracker.containsMacOSUniqueId(92));
     try std.testing.expect(!tracker.containsMacOSUniqueId(42));
+    try std.testing.expect(!tracker.macos_exited_unscanned);
+}
+
+test "FXC-2565: a live entry that a lineage scan marks exited is kept with the flag set until a later scan drops it" {
+    const alloc = std.testing.allocator;
+    const own_pid = std.c.getpid();
+    const real = try captureSnapshot(alloc, own_pid);
+
+    const FakeScan = struct {
+        var calls: usize = 0;
+
+        fn run(tracker: *Tracker) !bool {
+            calls += 1;
+            if (calls > 1) return true;
+            for (tracker.processes.items) |*process| {
+                if (process.pid != std.c.getpid()) continue;
+                process.exited = true;
+                tracker.macos_exited_unscanned = true;
+            }
+            return true;
+        }
+    };
+    FakeScan.calls = 0;
+
+    var tracker = Tracker{ .alloc = alloc };
+    defer tracker.deinit();
+    try tracker.processes.append(alloc, .{
+        .pid = 90,
+        .identity = .{ .macos_unique_id = 41 },
+        .exited = true,
+    });
+    try tracker.processes.append(alloc, .{
+        .pid = own_pid,
+        .identity = real.identity,
+    });
+    tracker.macos_exited_unscanned = true;
+    tracker.last_macos_lineage_scan_ms = 1_000;
+
+    // The live entry at index 1 was tracked before the scan, and the scan marks it exited.
+    const first_now = 1_000 + Tracker.macos_lineage_prune_interval_ms;
+    tracker.pruneMacOSExitedAt(first_now, FakeScan);
+    try std.testing.expectEqual(@as(usize, 1), FakeScan.calls);
+    try std.testing.expectEqual(@as(usize, 1), tracker.processes.items.len);
+    try std.testing.expect(tracker.processes.items[0].exited);
+    try std.testing.expect(tracker.processes.items[0].identity.eql(real.identity));
+    try std.testing.expect(tracker.macos_exited_unscanned);
+    try std.testing.expectEqual(first_now, tracker.last_macos_lineage_scan_ms.?);
+
+    const second_now = first_now + Tracker.macos_lineage_prune_interval_ms;
+    tracker.pruneMacOSExitedAt(second_now, FakeScan);
+    try std.testing.expectEqual(@as(usize, 2), FakeScan.calls);
+    try std.testing.expectEqual(@as(usize, 0), tracker.processes.items.len);
+    try std.testing.expect(!tracker.macos_exited_unscanned);
+}
+
+test "FXC-2565: an allocation failure for the exited snapshot keeps every entry and the cooldown state until a later prune" {
+    const CountingScan = struct {
+        var calls: usize = 0;
+
+        fn run(_: *Tracker) !bool {
+            calls += 1;
+            return true;
+        }
+    };
+    CountingScan.calls = 0;
+
+    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
+    var tracker = Tracker{ .alloc = failing.allocator() };
+    defer tracker.deinit();
+    try tracker.processes.append(tracker.alloc, .{
+        .pid = 90,
+        .identity = .{ .macos_unique_id = 41 },
+        .exited = true,
+    });
+    try tracker.processes.append(tracker.alloc, .{
+        .pid = 91,
+        .identity = .{ .macos_unique_id = 42 },
+        .exited = true,
+    });
+    tracker.macos_exited_unscanned = true;
+    tracker.last_macos_lineage_scan_ms = 1_000;
+
+    // The next allocation is the exited snapshot, so it fails before the scan.
+    failing.fail_index = failing.alloc_index;
+    const due_now = 1_000 + Tracker.macos_lineage_prune_interval_ms;
+    tracker.pruneMacOSExitedAt(due_now, CountingScan);
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expectEqual(@as(usize, 0), CountingScan.calls);
+    try std.testing.expectEqual(@as(usize, 2), tracker.processes.items.len);
+    try std.testing.expect(tracker.processes.items[0].exited);
+    try std.testing.expect(tracker.processes.items[1].exited);
+    try std.testing.expect(tracker.processes.items[0].identity.eql(.{ .macos_unique_id = 41 }));
+    try std.testing.expect(tracker.processes.items[1].identity.eql(.{ .macos_unique_id = 42 }));
+    try std.testing.expectEqual(@as(i64, 1_000), tracker.last_macos_lineage_scan_ms.?);
+    try std.testing.expect(tracker.macos_exited_unscanned);
+
+    failing.fail_index = std.math.maxInt(usize);
+    tracker.pruneMacOSExitedAt(due_now, CountingScan);
+    try std.testing.expectEqual(@as(usize, 1), CountingScan.calls);
+    try std.testing.expectEqual(@as(usize, 0), tracker.processes.items.len);
+    try std.testing.expectEqual(due_now, tracker.last_macos_lineage_scan_ms.?);
+    try std.testing.expect(!tracker.macos_exited_unscanned);
+}
+
+test "FXC-2565: exited entries that were already scanned are compacted without a lineage scan or cooldown change" {
+    const alloc = std.testing.allocator;
+    const own_pid = std.c.getpid();
+    const real = try captureSnapshot(alloc, own_pid);
+
+    const CountingScan = struct {
+        var calls: usize = 0;
+
+        fn run(_: *Tracker) !bool {
+            calls += 1;
+            return true;
+        }
+    };
+    CountingScan.calls = 0;
+
+    var tracker = Tracker{ .alloc = alloc };
+    defer tracker.deinit();
+    try tracker.processes.append(alloc, .{
+        .pid = 90,
+        .identity = .{ .macos_unique_id = 41 },
+        .exited = true,
+    });
+    try tracker.processes.append(alloc, .{
+        .pid = own_pid,
+        .identity = real.identity,
+    });
+    tracker.macos_exited_unscanned = false;
+    tracker.last_macos_lineage_scan_ms = 1_000;
+
+    // The scan is due, but no exit is unscanned, so the prune only compacts.
+    tracker.pruneMacOSExitedAt(1_000 + Tracker.macos_lineage_prune_interval_ms, CountingScan);
+    try std.testing.expectEqual(@as(usize, 0), CountingScan.calls);
+    try std.testing.expectEqual(@as(usize, 1), tracker.processes.items.len);
+    try std.testing.expectEqual(own_pid, tracker.processes.items[0].pid);
+    try std.testing.expect(!tracker.processes.items[0].exited);
+    try std.testing.expectEqual(@as(i64, 1_000), tracker.last_macos_lineage_scan_ms.?);
     try std.testing.expect(!tracker.macos_exited_unscanned);
 }
