@@ -99,10 +99,13 @@ let subscriptionRequestId;
 const stalledRequestIds = new Set();
 let buffer = Buffer.alloc(0);
 
-// Written whole: the test polls for the file and reads it at once.
+// Written whole: the test polls for the file and reads it at once, and the temp
+// name is this process's own: two copies can share one pid path
+// (mcp-shared.test.ts "stdio MCP fixtures that share one pid path").
 if (pidPath) {
-  writeFileSync(`${pidPath}.tmp`, String(process.pid));
-  renameSync(`${pidPath}.tmp`, pidPath);
+  const pidTempPath = `${pidPath}.${process.pid}.tmp`;
+  writeFileSync(pidTempPath, String(process.pid));
+  renameSync(pidTempPath, pidPath);
 }
 // Some servers keep running after their input closes, or ignore SIGTERM.
 if (process.env.FX_MCP_IGNORE_EOF === "1") setInterval(() => {}, 1 << 30);

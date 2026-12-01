@@ -480,7 +480,22 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
       }
     }
 
-    // 3c. fx mod on a terminal that hung up before it started: its listing (output) and its install question (input) end quietly with 129.
+    // 3c. A bare fx ask with no prompt on a terminal that hung up ends quietly.
+    // macOS still calls such a pty a terminal, so the missing-prompt usage error
+    // (exit 2) must give way to the hang-up (exit 129).
+    {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-ask-")));
+      const home = join(root, "home");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      try {
+        const closedAsk = await runPty({ mode: "immediate", argv: ["ask"], cwd: root, env: { HOME: home } });
+        expect(closedAsk).toEqual({ status: 129, stderr: "" });
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+
+    // 3d. fx mod on a terminal that hung up before it started: its listing (output) and its install question (input) end quietly with 129.
     {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-mods-")));
       const home = join(root, "home");

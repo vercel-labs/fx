@@ -600,6 +600,9 @@ noinline fn runAdd(c: Context, arena: Allocator, root: []const u8, arg: []const 
         // `--yes` installs a new fetch, which can differ from an earlier
         // preview when a branch moved, so the screen shows what goes in.
         try (if (c.surface == .shell) c.out else c.err).writeAll(preview_text);
+        // Flush now, so a terminal shows the preview before the buffered result line.
+        // A closed stderr loses only the preview; the install still runs.
+        if (c.surface != .shell) c.err.flush() catch {};
     } else {
         if (c.surface == .shell) {
             try c.out.writeAll(preview_text);
@@ -720,6 +723,9 @@ noinline fn runSingleUpdate(
                     try target_w.writeAll(preview_text);
                     try target_w.writeByte('\n');
                     try writeUpdateChanges(target_w, diff);
+                    // Flush now, so a terminal shows the preview before the buffered result line.
+                    // A closed stderr loses only the preview; the update still runs.
+                    if (c.surface != .shell) c.err.flush() catch {};
                 } else if (c.surface == .shell) {
                     try c.out.writeAll(preview_text);
                     try c.out.writeByte('\n');

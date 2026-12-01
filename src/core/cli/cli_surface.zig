@@ -2199,6 +2199,8 @@ fn runNonInteractiveWithDeps(
             };
             var token_pass_notice: TokenPassLoginNotice = .{};
             defer token_pass_notice.deinit(alloc);
+            var switch_notice: ProviderSwitchLoginNotice = .{};
+            defer switch_notice.deinit(alloc);
             if (!try activateProviderSelection(
                 alloc,
                 cfg,
@@ -2207,12 +2209,13 @@ fn runNonInteractiveWithDeps(
                 .provider_login,
                 .fx_login,
                 &token_pass_notice,
-                null,
+                &switch_notice,
             )) return .handled_failure;
             if (token_pass_notice.line) |line| {
                 try writeStdout(deps, line);
                 try writeStdout(deps, "\n");
             }
+            try switch_notice.write(deps);
             return .handled_success;
         },
         .provider => |rest| {
@@ -2968,11 +2971,11 @@ fn runGooglePlanLogin(alloc: Allocator, cfg: Config, deps: RunDeps) !RunResult {
     const email = runGoogleLoginAttempt(alloc, cfg, deps, false) catch |err| switch (err) {
         error.GoogleScopeMissing => blk: {
             try writeStderr(deps, "Google did not grant permission to run Gemini models on your Google AI Ultra plan.\n");
-            const can_ask = try deps.setup_terminal_available(deps.setup_ctx);
-            if (!can_ask or !promptYesNoConsentRetry(deps)) {
-                if (!can_ask) {
-                    try writeStderr(deps, "Run fx login google to try again.\n");
-                }
+            if (!try deps.setup_terminal_available(deps.setup_ctx)) {
+                try writeStderr(deps, "Run fx login google to try again.\n");
+                return .handled_failure;
+            }
+            if (!try promptYesNoConsentRetry(deps)) {
                 return .handled_failure;
             }
             break :blk runGoogleLoginAttempt(alloc, cfg, deps, true) catch |retry_err| {
@@ -3018,6 +3021,7 @@ fn runGoogleLoginAttempt(alloc: Allocator, cfg: Config, _: RunDeps, force_consen
 }
 
 fn handleGoogleLoginError(alloc: Allocator, deps: RunDeps, err: anyerror) !RunResult {
+    if (isTerminalOrOutputGone(err)) return err;
     switch (err) {
         error.Interrupted => return .{ .handled_exit = 130 },
         error.GoogleAccessDenied => {
@@ -3060,11 +3064,24 @@ fn handleGoogleLoginError(alloc: Allocator, deps: RunDeps, err: anyerror) !RunRe
     }
 }
 
-fn promptYesNoConsentRetry(deps: RunDeps) bool {
-    writeStderr(deps, "Retry sign-in and ask for permission again? [y/N] ") catch return false;
+fn promptYesNoConsentRetry(deps: RunDeps) !bool {
+    return promptYesNoConsentRetryFromFd(deps, std.posix.STDIN_FILENO);
+}
+
+fn promptYesNoConsentRetryFromFd(deps: RunDeps, fd: std.posix.fd_t) !bool {
+    writeStderr(deps, "Retry sign-in and ask for permission again? [y/N] ") catch |err| {
+        if (isTerminalOrOutputGone(err)) return err;
+        return false;
+    };
     var buf: [64]u8 = undefined;
-    const read_len = std.posix.read(std.posix.STDIN_FILENO, &buf) catch return false;
-    if (read_len == 0) return false;
+    const read_len = std.posix.read(fd, &buf) catch |err| {
+        if (ui_terminal.terminalGone(fd, err)) return error.TerminalHungUp;
+        return false;
+    };
+    if (read_len == 0) {
+        if (ui_terminal.terminalInputGone(fd)) return error.TerminalHungUp;
+        return false;
+    }
     const line_end = std.mem.findScalar(u8, buf[0..read_len], '\n') orelse read_len;
     const trimmed = std.mem.trim(u8, buf[0..line_end], " \t\r\n");
     return std.ascii.eqlIgnoreCase(trimmed, "y") or std.ascii.eqlIgnoreCase(trimmed, "yes");
@@ -9414,4 +9431,64 @@ test "FXC-2126: runGeminiPasteSetup propagates TerminalHungUp from read_masked_k
     d.read_masked_key = readMaskedKeyHangup;
 
     try std.testing.expectError(error.TerminalHungUp, runGeminiPasteSetup(alloc, d, "fx login google"));
+}
+
+fn writeOutputReaderGone(_: ?*anyopaque, _: []const u8) !void {
+    return error.OutputReaderGone;
+}
+
+fn writeUnexpected(_: ?*anyopaque, _: []const u8) !void {
+    return error.Unexpected;
+}
+
+test "FXC-2271: handleGoogleLoginError propagates terminal gone errors and preserves non-gone messages" {
+    const alloc = std.testing.allocator;
+    var cap = CaptureOutput.init(alloc);
+    defer cap.deinit();
+    const d = cap.deps();
+
+    try std.testing.expectError(error.TerminalHungUp, handleGoogleLoginError(alloc, d, error.TerminalHungUp));
+    try std.testing.expectError(error.TerminalInputClosed, handleGoogleLoginError(alloc, d, error.TerminalInputClosed));
+    try std.testing.expectError(error.OutputReaderGone, handleGoogleLoginError(alloc, d, error.OutputReaderGone));
+    try std.testing.expectEqualStrings("", cap.stderr.written());
+
+    try std.testing.expectEqual(RunResult{ .handled_exit = 130 }, try handleGoogleLoginError(alloc, d, error.Interrupted));
+    try std.testing.expectEqual(RunResult.handled_failure, try handleGoogleLoginError(alloc, d, error.GoogleAccessDenied));
+    try std.testing.expect(std.mem.find(u8, cap.stderr.written(), "Sign-in was canceled.") != null);
+    try std.testing.expectEqual(RunResult.handled_failure, try handleGoogleLoginError(alloc, d, error.Unexpected));
+}
+
+test "FXC-2271: promptYesNoConsentRetry propagates OutputReaderGone on write and keeps non-gone failure false" {
+    const alloc = std.testing.allocator;
+    var cap = CaptureOutput.init(alloc);
+    defer cap.deinit();
+
+    var gone_deps = cap.deps();
+    gone_deps.write_stderr = writeOutputReaderGone;
+    try std.testing.expectError(error.OutputReaderGone, promptYesNoConsentRetry(gone_deps));
+
+    var other_deps = cap.deps();
+    other_deps.write_stderr = writeUnexpected;
+    try std.testing.expectEqual(false, try promptYesNoConsentRetry(other_deps));
+
+    if (comptime builtin.target.os.tag != .windows and builtin.link_libc) {
+        const closed_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+        _ = std.c.close(closed_pipe[1]);
+        defer _ = std.c.close(closed_pipe[0]);
+        try std.testing.expectEqual(false, try promptYesNoConsentRetryFromFd(cap.deps(), closed_pipe[0]));
+
+        const yes_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+        defer _ = std.c.close(yes_pipe[0]);
+        const write_file: std.Io.File = .{ .handle = yes_pipe[1], .flags = .{ .nonblocking = false } };
+        try write_file.writeStreamingAll(io_mod.getIo(), "yes\n");
+        _ = std.c.close(yes_pipe[1]);
+        try std.testing.expectEqual(true, try promptYesNoConsentRetryFromFd(cap.deps(), yes_pipe[0]));
+
+        if (comptime builtin.target.os.tag == .linux) {
+            const pty = try openTestPtyPair();
+            defer _ = std.c.close(pty.slave);
+            _ = std.c.close(pty.master);
+            try std.testing.expectError(error.TerminalHungUp, promptYesNoConsentRetryFromFd(cap.deps(), pty.slave));
+        }
+    }
 }

@@ -63,8 +63,10 @@ pub fn validate(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolIn
         input.url = owned;
     }
 
-    var normalized = url_policy.normalize(ctx.allocator, input.url) catch |err| {
-        return try ctx.allocator.dupe(u8, urlValidationMessage(err));
+    var normalized = url_policy.normalize(ctx.allocator, input.url) catch |err| switch (err) {
+        // `url_policy.normalize` uses `std.Io.Writer.Allocating`, which reports OOM as `WriteFailed`.
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+        else => return try ctx.allocator.dupe(u8, urlValidationMessage(err)),
     };
     defer normalized.deinit(ctx.allocator);
     if (!std.mem.eql(u8, input.url, normalized.retrieval_url)) {
@@ -112,9 +114,10 @@ fn urlValidationMessage(err: url_policy.Error) []const u8 {
         error.PortChanged,
         error.ProtocolChanged,
         error.RequestTargetWhitespace,
+        => "web_fetch url is malformed",
         error.OutOfMemory,
         error.WriteFailed,
-        => "web_fetch url is malformed",
+        => unreachable,
     };
 }
 
@@ -192,6 +195,83 @@ test "FXC-2206: decode returns OutOfMemory instead of invalid JSON on parse OOM"
             return error.TestUnexpectedResult;
         },
     }
+}
+
+test "FXC-2254: validate propagates OutOfMemory from url_policy.normalize" {
+    const alloc = testing_allocator.no_resize;
+    const FailAt = struct {
+        backing: Allocator,
+        target: usize,
+        calls: usize = 0,
+        induced: bool = false,
+
+        fn allocator(self: *@This()) Allocator {
+            return .{ .ptr = self, .vtable = &.{ .alloc = allocFn, .resize = resizeFn, .remap = remapFn, .free = freeFn } };
+        }
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const idx = self.calls;
+            self.calls += 1;
+            if (idx == self.target) {
+                self.induced = true;
+                return null;
+            }
+            return self.backing.rawAlloc(len, alignment, ret_addr);
+        }
+        fn resizeFn(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawResize(mem, alignment, new_len, ret_addr);
+        }
+        fn remapFn(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawRemap(mem, alignment, new_len, ret_addr);
+        }
+        fn freeFn(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(mem, alignment, ret_addr);
+        }
+    };
+
+    const decoded = try decode(.{ .allocator = alloc }, "{\"url\":\"https://example.com/a/../b\"}");
+    const tool_input = switch (decoded) {
+        .input => |in| in,
+        .failure => |msg| {
+            alloc.free(msg);
+            return error.TestUnexpectedResult;
+        },
+    };
+    defer tool_input.deinit(alloc);
+
+    const input = tool_input.as(Input);
+    const saved_url = try alloc.dupe(u8, input.url);
+    defer alloc.free(saved_url);
+
+    var induced: usize = 0;
+    var target: usize = 0;
+    while (target < 64) : (target += 1) {
+        var fail_at = FailAt{ .backing = alloc, .target = target };
+        const err_res = validate(.{ .allocator = fail_at.allocator() }, tool_input);
+        if (!fail_at.induced) {
+            if (!std.mem.eql(u8, input.url, saved_url)) {
+                alloc.free(input.url);
+                input.url = try alloc.dupe(u8, saved_url);
+            }
+            if (try err_res) |msg| fail_at.allocator().free(msg);
+            break;
+        }
+        induced += 1;
+        if (err_res) |maybe_msg| {
+            if (maybe_msg) |msg| fail_at.allocator().free(msg);
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        }
+        if (!std.mem.eql(u8, input.url, saved_url)) {
+            alloc.free(input.url);
+            input.url = try alloc.dupe(u8, saved_url);
+        }
+    }
+    try std.testing.expect(induced > 0);
 }
 
 test "web_fetch decode parses its arguments in the scratch allocator and leaves only the input in the turn" {
