@@ -5643,6 +5643,61 @@ test "processQueuedPrompt keeps an effort drop quiet when the Gateway catalog fa
     try std.testing.expectEqual(@as(usize, 0), hooks.session_notices.items.len);
 }
 
+test "processQueuedPrompt keeps an effort drop quiet when the Gateway catalog is still loading" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{.{ .content = "Done" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    // A slow first catalog load: the request went out with fx's own limits
+    // after the bounded wait, and the catalog has not said what it lists.
+    const overrides = [_]ModelCapabilityOverride{.{
+        .model = "provider/no-live-controls",
+        .capabilities = .{ .catalog_loading = true },
+    }};
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    hooks.capability_overrides = &overrides;
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.effort = types.ReasoningEffort.literal("high");
+    var job = fixture.job();
+    job.model = @constCast("provider/no-live-controls");
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try expectBodyNotContains(&gateway, 0, "\"reasoning\"");
+    try std.testing.expectEqual(@as(usize, 0), hooks.session_notices.items.len);
+}
+
+test "processQueuedPrompt names an effort drop when a catalog still loading already lists the model" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{.{ .content = "Done" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    // A revalidation in flight over a catalog that lists the model without
+    // the level: the catalog has said what it lists.
+    const overrides = [_]ModelCapabilityOverride{.{
+        .model = "provider/no-live-controls",
+        .capabilities = .{ .catalog_loading = true, .catalog_listed = true },
+    }};
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    hooks.capability_overrides = &overrides;
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.effort = types.ReasoningEffort.literal("high");
+    var job = fixture.job();
+    job.model = @constCast("provider/no-live-controls");
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 1), hooks.session_notices.items.len);
+    try std.testing.expectEqualStrings(
+        "Effort high is not available for provider/no-live-controls, so it is not sent.",
+        hooks.session_notices.items[0],
+    );
+}
+
 test "processQueuedPrompt emits the effort notice for Google and keeps Codex and Grok quiet" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{.{ .content = "Done" }};

@@ -9699,9 +9699,12 @@ fn processQueuedPromptLoop(
             // once (`tests/tla/configured_provider/ConfiguredRequest.tla`
             // IgnoredEffortNoticed, NoticeOncePerSession). A catalog that
             // failed cannot say what it lists, so its drop stays quiet
-            // (`deps.zig` model_catalog_failure).
+            // (`deps.zig` model_catalog_failure), and so does one still
+            // loading that has not listed the model, as for fast mode
+            // (`model_capabilities.fastAvailability`).
+            const catalog_settled = !request_capabilities.catalog_loading or request_capabilities.catalog_listed;
             const effort_catalog_known = job.provider == .configured or
-                (config.provider_capabilities.declares_effort_levels and deps.model_catalog_failure != null and request_catalog_failure == null);
+                (config.provider_capabilities.declares_effort_levels and deps.model_catalog_failure != null and request_catalog_failure == null and catalog_settled);
             if (effort_catalog_known and !step_effort.isDefault() and provider_opts.reasoning == null and !ignored_effort_notified) {
                 ignored_effort_notified = true;
                 if (deps.push_session_notice) |push| {
