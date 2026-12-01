@@ -630,9 +630,10 @@ jobs:
   sdk-bun:
     name: SDK (Bun + N-API/WASM)
     if: ${{ !inputs.dev_gate }}
-    needs: [ci-need, sdk-wasm, sdk-napi]
+    needs: [sdk-wasm, sdk-napi]
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # About 9 minutes since the durable model check moved to sdk-model.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
