@@ -6,6 +6,7 @@ const hooks = @import("../../hooks/hooks.zig");
 const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const testing_fifo = @import("../shared/testing_fifo.zig");
 
 const trust_file_name = "hooks-trust.json";
 const max_file_bytes = 1024 * 1024;
@@ -309,6 +310,9 @@ const lock_retry_ms = 10;
 /// still held then, it returns `error.TrustFileBusy`, so no caller waits on another
 /// process for longer than it chose. A `wait_ms` of 0 makes exactly one try and no sleep:
 /// the first failed try is already at the deadline.
+///
+/// The lock file must be a regular file. A FIFO or another special file fails with
+/// `error.DurablePathUnsafe` at once, because the open never waits on it.
 pub fn lockWriters(alloc: std.mem.Allocator, file_path: []const u8, wait_ms: u32) !WriteLock {
     const io = io_mod.getIo();
     if (std.Io.Dir.path.dirname(file_path)) |folder| {
@@ -318,18 +322,15 @@ pub fn lockWriters(alloc: std.mem.Allocator, file_path: []const u8, wait_ms: u32
     defer alloc.free(lock_path);
     const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + @as(i64, wait_ms);
     while (true) {
-        if (std.Io.Dir.createFileAbsolute(io, lock_path, .{
-            .truncate = false,
-            .lock = .exclusive,
-            .lock_nonblocking = true,
-            .permissions = std.Io.File.Permissions.fromMode(private_file_mode),
-        })) |file| {
-            return .{ .file = file };
-        } else |err| {
-            if (err != error.WouldBlock) return err;
-        }
+        var file = try io_mod.openRegularFileForAppendAbsolute(lock_path, .follow);
+        const locked = file.tryLock(io, .exclusive) catch |err| {
+            file.close(io);
+            return err;
+        };
+        if (locked) return .{ .file = file };
+        file.close(io);
         if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline) return error.TrustFileBusy;
-        // Another process holds this lock, and File.lock blocks with no timeout, so retry until the deadline.
+        // Another process holds this lock, so retry until the deadline.
         io_mod.sleep(lock_retry_ms * std.time.ns_per_ms);
     }
 }
@@ -1669,6 +1670,52 @@ test "a write lock on a trust file is exclusive until it is released" {
 
     const second = try lockWriters(alloc, file_path, 1000);
     second.release();
+}
+
+test "FXC-2627: a regular lock file is created, taken, and released for the next writer" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const folder = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(folder);
+    const file_path = try std.Io.Dir.path.join(alloc, &.{ folder, "hooks-trust.json" });
+    defer alloc.free(file_path);
+    const lock_path = try alloc.print("{s}.lock", .{file_path});
+    defer alloc.free(lock_path);
+
+    const first = try lockWriters(alloc, file_path, 0);
+    try std.testing.expectError(error.TrustFileBusy, lockWriters(alloc, file_path, 0));
+    first.release();
+
+    const stat = try std.Io.Dir.cwd().statFile(std.testing.io, lock_path, .{});
+    try std.testing.expectEqual(std.Io.File.Kind.file, stat.kind);
+    const second = try lockWriters(alloc, file_path, 0);
+    second.release();
+}
+
+test "FXC-2627: a FIFO lock file fails the lock at once, and the lock never waits on a writer" {
+    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const folder = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(folder);
+    const file_path = try std.Io.Dir.path.join(alloc, &.{ folder, "hooks-trust.json" });
+    defer alloc.free(file_path);
+    const lock_path = try std.Io.Dir.path.joinZ(alloc, &.{ folder, "hooks-trust.json.lock" });
+    defer alloc.free(lock_path);
+    try testing_fifo.makeFifo(lock_path.ptr);
+
+    var guard: testing_fifo.ReaderGuard = .{};
+    try guard.start(lock_path.ptr);
+    defer guard.finish();
+
+    const taken = lockWriters(alloc, file_path, 0);
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    if (taken) |lock| {
+        lock.release();
+        return error.TestUnexpectedResult;
+    } else |err| try std.testing.expectEqual(error.DurablePathUnsafe, err);
 }
 
 test "two locked updates in a row keep both changes" {
