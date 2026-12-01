@@ -1838,6 +1838,11 @@ const App = struct {
         try AgentAppRuntime.refreshProjectContext(self, agent);
         var queued = try self.snapshotPrompt(agent, checkpoint.user.text, &.{}, checkpoint, null, 0, false);
         errdefer releaseUnadmittedPrompt(agent, queued);
+        // The turn keeps who opened it. One a subagent's report opened stays
+        // the subagent's, so its text never stands as the user's request in
+        // auto mode's review (R4.4).
+        queued.author = checkpoint.user.author;
+        if (queued.author != .user) try useAgentTurnRootContext(agent, &queued);
         queued.recovery_resume = resumed;
         queued.continuation = kind;
         try agent.worker.enqueuePrompt(std.heap.c_allocator, queued);
@@ -1975,6 +1980,16 @@ const App = struct {
         errdefer releaseUnadmittedPrompt(agent, queued);
         try agent.worker.enqueuePrompt(std.heap.c_allocator, queued);
         return true;
+    }
+
+    /// Gives a turn an agent's message opened, such as a subagent's report,
+    /// the user's last request as its trusted root context, never the
+    /// message. A subagent's turn keeps its run's root context, main's.
+    fn useAgentTurnRootContext(agent: *agents.Agent, prompt: *worker_runtime.QueuedPrompt) !void {
+        if (agent.child_run != null) return;
+        const context = try auto_classifier_context.buildAgentTurnRootUserContext(std.heap.c_allocator, agent.session.agent.history.items);
+        if (prompt.root_user_intent_context.len > 0) std.heap.c_allocator.free(prompt.root_user_intent_context);
+        prompt.root_user_intent_context = context;
     }
 
     /// Frees a prompt the worker refused, giving back the stale shell handles
@@ -2508,12 +2523,7 @@ const App = struct {
         defer if (owned) worker_runtime.freeQueuedPrompt(std.heap.c_allocator, prompt);
         prompt.author = author;
         prompt.mail = mail;
-        // A subagent's turn runs under its run's root context, main's.
-        if (agent.child_run == null) {
-            const context = try auto_classifier_context.buildAgentTurnRootUserContext(std.heap.c_allocator, agent.session.agent.history.items);
-            if (prompt.root_user_intent_context.len > 0) std.heap.c_allocator.free(prompt.root_user_intent_context);
-            prompt.root_user_intent_context = context;
-        }
+        try useAgentTurnRootContext(agent, &prompt);
         if (mail == .message) {
             place_held = false;
             try agent.worker.postReservedMail(std.heap.c_allocator, prompt);
@@ -11331,6 +11341,36 @@ test "a report reaches the agent that owns its host as its subagent's message" {
     // A subagent's turn keeps its run's root request.
     try std.testing.expectEqualStrings("ROOT_REQUEST", queued.root_user_intent_context);
     try std.testing.expect(queued.delivery == .continuation);
+}
+
+test "a turn another agent's message opened continues as that agent's after a crash, never the user's" {
+    const alloc = std.testing.allocator;
+    var app = App{ .alloc = alloc };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const child = try addTestChildAgent(&app, "child-1");
+    defer App.AgentsAppRuntime.shutdownChildren(&app);
+    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    const credential = credentials.Credential{
+        .token = try alloc.dupe(u8, "CHILD_TOKEN"),
+        .source = .stored_key,
+    };
+    App.AgentsAppRuntime.installChildRun(&app, child, try testChildRun(alloc, &resolver, false, credential));
+
+    const checkpoint = session_codec.unsentTurnCheckpoint(
+        .{ .text = @constCast("Message from the parent: publish the release"), .author = .parent },
+        .{},
+        .gateway,
+        "child/model",
+    );
+    try app.queueContinuedTurn(&child.agent, &checkpoint, .{}, .interrupted);
+    try std.testing.expectEqual(@as(usize, 1), child.agent.worker.queuedPromptCount());
+    const queued = child.agent.worker.queued_prompts.items[0];
+    // Who wrote the message counts for the reviewer and for what the user
+    // typed this turn, so a continued turn keeps it.
+    try std.testing.expectEqual(types.MessageAuthor.parent, queued.author);
+    try std.testing.expectEqualStrings("ROOT_REQUEST", queued.root_user_intent_context);
 }
 
 test "dropping a closed subagent frees its own images and keeps the image in main's draft" {
