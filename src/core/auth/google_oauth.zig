@@ -20,7 +20,7 @@ const secret = @import("secret.zig");
 const testing_event = @import("../shared/testing_event.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
-const ui_terminal = @import("../../ui/terminal/terminal.zig");
+const terminal_hangup = @import("../shared/terminal_hangup.zig");
 
 const Allocator = std.mem.Allocator;
 const FormBody = oauth.FormBody;
@@ -595,7 +595,7 @@ pub fn runLoginWithOptions(
     try writeStdout(authorization_url);
     try writeStdout("\n\nWaiting for browser authorization...\n");
     try writeStdout("Paste the full callback URL and press enter if the browser cannot reach 127.0.0.1.\n");
-    if (ui_terminal.terminalHungUp(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
+    if (terminal_hangup.terminalHungUp(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
     if (io_mod.getenv("FX_NO_OPEN_BROWSER") == null) {
         _ = url_opener.open(alloc, authorization_url) catch false;
     }
@@ -663,16 +663,16 @@ const StdinManualUrlReader = struct {
         const ready = try std.posix.poll(&fds, 0);
         if (ready == 0 or
             (fds[0].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL)) == 0) return null;
-        if ((fds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0 and ui_terminal.terminalInputGone(fd)) return error.TerminalHungUp;
+        if ((fds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0 and terminal_hangup.terminalInputGone(fd)) return error.TerminalHungUp;
 
         var chunk: [512]u8 = undefined;
         defer @memset(&chunk, 0);
         const read_len = std.posix.read(fd, &chunk) catch |err| {
-            if (ui_terminal.terminalGone(fd, err)) return error.TerminalHungUp;
+            if (terminal_hangup.terminalGone(fd, err)) return error.TerminalHungUp;
             return err;
         };
         if (read_len == 0) {
-            if (ui_terminal.terminalInputGone(fd)) return error.TerminalHungUp;
+            if (terminal_hangup.terminalInputGone(fd)) return error.TerminalHungUp;
             self.closed = true;
             return if (self.len == 0) null else self.buffer[0..self.len];
         }
@@ -1605,7 +1605,7 @@ fn dupeRequiredString(alloc: Allocator, object: std.json.ObjectMap, key: []const
 fn writeStdout(text: []const u8) !void {
     std.Io.File.stdout().writeStreamingAll(io_mod.getIo(), text) catch |err| {
         if (err == error.BrokenPipe) return error.OutputReaderGone;
-        if (ui_terminal.terminalGone(std.posix.STDOUT_FILENO, err)) return error.TerminalHungUp;
+        if (terminal_hangup.terminalGone(std.posix.STDOUT_FILENO, err)) return error.TerminalHungUp;
         return err;
     };
 }
@@ -2972,7 +2972,7 @@ test "Google revoke treats HTTP 400 invalid_token as revoked and forgets kept si
 }
 
 test "FXC-2271: StdinManualUrlReader.pollFromFd returns TerminalHungUp on a closed pty and null on pipe EOF" {
-    const shell_runtime = @import("../../ui/shell_runtime.zig");
+    const test_pty = @import("../shared/test_pty.zig");
     if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return error.SkipZigTest;
 
     const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
@@ -2983,8 +2983,8 @@ test "FXC-2271: StdinManualUrlReader.pollFromFd returns TerminalHungUp on a clos
     try testing.expectEqual(@as(?[]const u8, null), try pipe_reader.pollFromFd(pipe[0]));
     try testing.expect(pipe_reader.closed);
 
-    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
-    const pty = try shell_runtime.TestPty.open();
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const pty = try test_pty.TestPty.open();
     defer _ = std.c.close(pty.slave);
     _ = std.c.close(pty.master);
     var pty_reader: StdinManualUrlReader = .{};
@@ -3057,11 +3057,11 @@ test "FXC-2465: writeStdout maps a broken stdout pipe to OutputReaderGone" {
 }
 
 test "FXC-2465: writeStdout reports a stdout terminal that hung up as TerminalHungUp" {
-    const shell_runtime = @import("../../ui/shell_runtime.zig");
+    const test_pty = @import("../shared/test_pty.zig");
     if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return error.SkipZigTest;
-    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
-    const pty = try shell_runtime.TestPty.open();
+    const pty = try test_pty.TestPty.open();
     defer _ = std.c.close(pty.slave);
     _ = std.c.close(pty.master);
     const stdout_at = try StdoutAt.point(pty.slave);

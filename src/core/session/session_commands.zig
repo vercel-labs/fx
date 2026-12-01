@@ -11,6 +11,7 @@ const auth_runtime = @import("../auth/auth_runtime.zig");
 const collections = @import("../shared/collections.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const settings_catalog = @import("../config/settings_catalog.zig");
+const setting_change = @import("../config/setting_change.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const host = @import("../hosts/host.zig");
@@ -869,7 +870,7 @@ pub fn Commands(comptime App: type) type {
             if (enabled == fastModeOf(app, agent)) return applyFastMode(app, agent, enabled, true, true);
             const availability = fastAvailabilityOf(app, agent);
             if (!try fastChangeAllowed(app, availability, enabled)) return;
-            if (try app_agent_runtime.holdConfigChange(app, agent, app_agent_runtime.onOffSettingChange(.fast_mode, enabled))) return;
+            if (try app_agent_runtime.holdConfigChange(app, agent, setting_change.onOffSettingChange(.fast_mode, enabled))) return;
             try applyFastModeFrom(app, agent, enabled, availability, true, true);
         }
 
@@ -913,7 +914,7 @@ pub fn Commands(comptime App: type) type {
             const availability = ultrafastAvailabilityOf(app, agent);
             const applies = !enabled or availability == .available;
             if (enabled != agent.worker.agent_turn_settings.ultrafast_mode and applies) {
-                if (try app_agent_runtime.holdConfigChange(app, agent, app_agent_runtime.onOffSettingChange(.ultrafast_mode, enabled))) return;
+                if (try app_agent_runtime.holdConfigChange(app, agent, setting_change.onOffSettingChange(.ultrafast_mode, enabled))) return;
             }
             try applyUltrafastModeFrom(app, agent, enabled, availability, true, true);
         }
@@ -1089,8 +1090,8 @@ pub fn Commands(comptime App: type) type {
             app: *App,
             agent: *AppAgent,
             effort: types.ReasoningEffort,
-            feedback: app_hook_gate_runtime.SettingFeedback,
-            pick: ?app_hook_gate_runtime.PickedModel,
+            feedback: setting_change.SettingFeedback,
+            pick: ?setting_change.PickedModel,
         ) !bool {
             if (std.mem.eql(u8, effort.label(), agent.effort.label())) return false;
             return app_agent_runtime.holdConfigChange(app, agent, .{
@@ -1147,7 +1148,7 @@ pub fn Commands(comptime App: type) type {
 
         /// The effort apply step after its hooks allowed it: applies and saves `effort` as the synchronous path does,
         /// reported as `feedback` says.
-        pub fn applyEffortChange(app: *App, agent: *AppAgent, effort: types.ReasoningEffort, feedback: app_hook_gate_runtime.SettingFeedback) !void {
+        pub fn applyEffortChange(app: *App, agent: *AppAgent, effort: types.ReasoningEffort, feedback: setting_change.SettingFeedback) !void {
             const report: EffortReport = switch (feedback) {
                 .saved => .saved,
                 .named => .named,
@@ -1246,7 +1247,7 @@ pub fn Commands(comptime App: type) type {
             // A refused effort refuses the whole pick, so the model stays as it was too. The effort is checked first, and the
             // model changes with it: from the effort's finish when a hook asks, or here when none does (R2.1).
             const picked = model_capabilities.resolveForApp(App, app, model);
-            const pick: app_hook_gate_runtime.PickedModel = .{ .model = model, .fast_mode = fast_mode, .ultrafast_mode = ultrafast_mode };
+            const pick: setting_change.PickedModel = .{ .model = model, .fast_mode = fast_mode, .ultrafast_mode = ultrafast_mode };
             if (picked.reasoning_efforts.len > 0 and try holdEffortChange(app, target, effort, .none, pick)) return;
             try continuePickedModel(app, target, pick, effort, picked);
         }
@@ -1263,7 +1264,7 @@ pub fn Commands(comptime App: type) type {
         /// turns a speed on is named first, so a pick is checked as the speed it chooses.
         const PickedSpeedChange = struct { setting: settings_catalog.SettingId, enabled: bool };
 
-        fn pickedSpeedChange(app: *App, agent: *AppAgent, pick: app_hook_gate_runtime.PickedModel, capabilities: model_capabilities.Capabilities) ?PickedSpeedChange {
+        fn pickedSpeedChange(app: *App, agent: *AppAgent, pick: setting_change.PickedModel, capabilities: model_capabilities.Capabilities) ?PickedSpeedChange {
             const speed = pickedSpeed(app, agent, pick.model, capabilities, pick.fast_mode, pick.ultrafast_mode);
             const ultrafast_now = agent.worker.agent_turn_settings.ultrafast_mode;
             const fast_now = fastModeOf(app, agent);
@@ -1277,10 +1278,10 @@ pub fn Commands(comptime App: type) type {
         /// Holds a picker pick's speed change for its ConfigChange check (R2.1). True when the pick must wait.
         /// `picked` is the picked model's capabilities when the caller read them for this pick. Null reads them here, as a
         /// held change does when it finishes later.
-        fn holdPickedSpeed(app: *App, agent: *AppAgent, pick: app_hook_gate_runtime.PickedModel, effort: types.ReasoningEffort, picked: ?model_capabilities.Capabilities) !bool {
+        fn holdPickedSpeed(app: *App, agent: *AppAgent, pick: setting_change.PickedModel, effort: types.ReasoningEffort, picked: ?model_capabilities.Capabilities) !bool {
             const capabilities = picked orelse model_capabilities.resolveForApp(App, app, pick.model);
             const change = pickedSpeedChange(app, agent, pick, capabilities) orelse return false;
-            var setting = app_agent_runtime.onOffSettingChange(change.setting, change.enabled);
+            var setting = setting_change.onOffSettingChange(change.setting, change.enabled);
             setting.effort = effort;
             setting.picked = pick;
             return app_agent_runtime.holdConfigChange(app, agent, setting);
@@ -1288,14 +1289,14 @@ pub fn Commands(comptime App: type) type {
 
         /// The steps of a picker pick after its effort, once the effort's check allows it or none asks: the speed's check,
         /// then the model (R2.1). A half-applied pick never shows: the speed and the effort apply with the model.
-        pub fn continuePickedModel(app: *App, agent: *AppAgent, pick: app_hook_gate_runtime.PickedModel, effort: types.ReasoningEffort, picked: ?model_capabilities.Capabilities) !void {
+        pub fn continuePickedModel(app: *App, agent: *AppAgent, pick: setting_change.PickedModel, effort: types.ReasoningEffort, picked: ?model_capabilities.Capabilities) !void {
             if (try holdPickedSpeed(app, agent, pick, effort, picked)) return;
             try startPickedModel(app, agent, pick, effort, picked);
         }
 
         /// Changes the model to a picker pick's model, with the pick's effort and speed. Runs once every check that asks
         /// has allowed the pick.
-        pub fn startPickedModel(app: *App, agent: *AppAgent, pick: app_hook_gate_runtime.PickedModel, effort: types.ReasoningEffort, picked: ?model_capabilities.Capabilities) !void {
+        pub fn startPickedModel(app: *App, agent: *AppAgent, pick: setting_change.PickedModel, effort: types.ReasoningEffort, picked: ?model_capabilities.Capabilities) !void {
             try startModelChange(app, agent, .{
                 .from = provider_runtime.modelOf(app, agent),
                 .to = pick.model,
@@ -1765,14 +1766,14 @@ pub fn Commands(comptime App: type) type {
         }
 
         /// A model the user chose keeps its place: the Token Pass check no
-        /// longer picks the start model (`src/core/app/token_pass_check.zig`).
+        /// longer picks the start model (`src/core/gateway/token_pass_check.zig`).
         fn settleStartModel(app: *App) void {
             if (comptime @hasField(App, "token_pass_check")) app.token_pass_check.settle("model_choice");
         }
 
         /// Puts `agent` on `model` at `fast_mode` for this run, without a
         /// notice and without saving either: the model a new session starts
-        /// on for its team (`src/core/app/token_pass_check.zig`).
+        /// on for its team (`src/core/app/token_pass_runtime.zig`).
         pub fn adoptStartModel(app: *App, agent: *AppAgent, model: []const u8, fast_mode: bool) !void {
             // Not asked of the hooks or announced: the token-pass start model is picked for the person.
             try applyResolvedModel(app, agent, model);
@@ -2208,83 +2209,6 @@ fn formatAllowlistChange(
     try out.writer.print(" (scope={s})", .{allowlistScopeWord(permission_scope)});
     if (detail.len > 0) try out.writer.print("; {s}", .{detail});
     return out.toOwnedSlice();
-}
-
-/// Scores prefix and substring matches above token, subsequence, and partial matches.
-/// Higher scores rank first; zero means no match.
-pub fn fuzzyModelScore(id: []const u8, query: []const u8) i32 {
-    if (query.len == 0) return 0;
-    if (id.len == 0) return 0;
-
-    if (containsIgnoreCase(id, query)) {
-        const bonus: i32 = @intCast(@min(query.len, 50));
-        if (std.mem.startsWith(u8, id, query) or
-            (id.len > query.len and id[id.len - query.len - 1] == '/' and
-                std.ascii.eqlIgnoreCase(id[id.len - query.len ..], query)))
-        {
-            return 120 + bonus;
-        }
-        return 100 + bonus;
-    }
-
-    var tokens_buf: [16][]const u8 = undefined;
-    const token_count = splitQueryTokens(query, &tokens_buf);
-    if (token_count > 1) {
-        var all_present = true;
-        for (tokens_buf[0..token_count]) |token| {
-            if (!containsIgnoreCase(id, token)) {
-                all_present = false;
-                break;
-            }
-        }
-        if (all_present) {
-            return 80 + @as(i32, @intCast(token_count)) * 5;
-        }
-    }
-
-    var qi: usize = 0;
-    var matched: usize = 0;
-    for (id) |c| {
-        if (qi < query.len and std.ascii.toLower(c) == std.ascii.toLower(query[qi])) {
-            qi += 1;
-            matched += 1;
-        }
-    }
-    if (qi == query.len) {
-        return 40 + @as(i32, @intCast(@min(matched, 20)));
-    }
-
-    if (token_count >= 1) {
-        var any_match = false;
-        for (tokens_buf[0..token_count]) |token| {
-            if (containsIgnoreCase(id, token)) {
-                any_match = true;
-                break;
-            }
-        }
-        if (any_match) return 20;
-    }
-
-    return 0;
-}
-
-fn splitQueryTokens(query: []const u8, out: *[16][]const u8) usize {
-    var count: usize = 0;
-    var i: usize = 0;
-    while (i < query.len and count < 16) {
-        while (i < query.len and isSplitter(query[i])) : (i += 1) {}
-        const start = i;
-        while (i < query.len and !isSplitter(query[i])) : (i += 1) {}
-        if (i > start) {
-            out[count] = query[start..i];
-            count += 1;
-        }
-    }
-    return count;
-}
-
-fn isSplitter(c: u8) bool {
-    return c == ' ' or c == '-' or c == '/' or c == '_';
 }
 
 const FakeSession = struct {
@@ -4473,54 +4397,6 @@ test "session_commands model controls remain catalog validated and clear unsuppo
     );
     try std.testing.expectEqualStrings("high", supported_options.reasoning.?.label());
     try std.testing.expect(supported_options.fast);
-}
-
-test "session_commands fuzzyModelScore returns high score for exact substring" {
-    const score = fuzzyModelScore("anthropic/claude-sonnet-4-20250514", "claude-sonnet");
-    try std.testing.expect(score >= 100);
-}
-
-test "session_commands fuzzyModelScore returns higher score for prefix match" {
-    const prefix = fuzzyModelScore("openai/gpt-4o", "openai/gpt-4o");
-    const substr = fuzzyModelScore("openai/gpt-4o-mini", "gpt-4o");
-    try std.testing.expect(prefix > substr);
-}
-
-test "session_commands fuzzyModelScore returns positive for multi-token match" {
-    const score = fuzzyModelScore("anthropic/claude-sonnet-4-20250514", "claude sonnet");
-    try std.testing.expect(score >= 80);
-}
-
-test "session_commands fuzzyModelScore returns positive for subsequence match" {
-    const score = fuzzyModelScore("anthropic/claude-sonnet-4-20250514", "anth son");
-    try std.testing.expect(score > 0);
-}
-
-test "session_commands fuzzyModelScore returns zero for no match" {
-    const score = fuzzyModelScore("openai/gpt-4o", "zzzzz");
-    try std.testing.expectEqual(@as(i32, 0), score);
-}
-
-test "session_commands fuzzyModelScore returns zero for empty query" {
-    try std.testing.expectEqual(@as(i32, 0), fuzzyModelScore("openai/gpt-4o", ""));
-}
-
-test "session_commands splitQueryTokens splits on separators" {
-    var buf: [16][]const u8 = undefined;
-    const count = splitQueryTokens("claude-sonnet/fast", &buf);
-    try std.testing.expectEqual(@as(usize, 3), count);
-    try std.testing.expectEqualStrings("claude", buf[0]);
-    try std.testing.expectEqualStrings("sonnet", buf[1]);
-    try std.testing.expectEqualStrings("fast", buf[2]);
-}
-
-test "session_commands isSplitter recognizes separator characters" {
-    try std.testing.expect(isSplitter(' '));
-    try std.testing.expect(isSplitter('-'));
-    try std.testing.expect(isSplitter('/'));
-    try std.testing.expect(isSplitter('_'));
-    try std.testing.expect(!isSplitter('a'));
-    try std.testing.expect(!isSplitter('0'));
 }
 
 test "session_commands startsWithWord matches word boundary" {
