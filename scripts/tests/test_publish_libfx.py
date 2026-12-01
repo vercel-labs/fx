@@ -11,7 +11,7 @@ import tempfile
 import textwrap
 import unittest
 
-from scripts.tests.workflow_text import has_line, step_end, workflow_job
+from scripts.tests.workflow_text import has_line, header_line, step_end, top_level_block, workflow_job
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -152,12 +152,12 @@ def wait_step_sets_npm_config(workflow: str) -> bool:
     """npm reads npm_config_ variables from the workflow's env:, the job's env:,
     and the whole wait step up to the next step (an env: can follow run: |, and
     run: | can export one)."""
-    top = re.search(r"^env:\n((?:(?: .*)?\n)*)", workflow, re.MULTILINE)
+    top = top_level_block(workflow, "env") if header_line("", "env").search(workflow) else ""
     job = verify_job(workflow)
     header = job[:job.index("\n    steps:\n")]
     start = job.index(f"- name: {WAIT_STEP}\n")
     step = job[start : step_end(job, start + len(f"- name: {WAIT_STEP}\n"))]
-    parts = (top.group(1) if top else "", header, step)
+    parts = (top, header, step)
     return any("npm_config_" in part.lower() for part in parts)
 
 
@@ -344,6 +344,9 @@ class WaitForPublishedPackagesTests(unittest.TestCase):
             "an export inside run: |": workflow[:run_start] + "          export npm_config_prefer_offline=true\n" + workflow[run_start:],
             "the job's env:": workflow.replace("\n  verify-published:\n", "\n  verify-published:\n    env:\n      " + setting, 1),
             "the workflow's env:": workflow.replace("\njobs:\n", "\nenv:\n  " + setting + "\njobs:\n", 1),
+            "the workflow's env: with a comment": workflow.replace(
+                "\njobs:\n", "\nenv:  # shared\n  " + setting + "\njobs:\n", 1
+            ),
         }
         for where, text in planted.items():
             with self.subTest(where=where):
