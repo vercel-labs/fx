@@ -6932,7 +6932,7 @@ fn endsSavedTurnAsFailed(finalization: *const TurnFinalizationGuard, request_clo
 
 /// Whether a failed write, or one another fx now owns, is why the turn
 /// ended, so another write to end it cannot land either.
-fn sessionWriteFailure(err: anyerror) bool {
+pub fn sessionWriteFailure(err: anyerror) bool {
     return switch (err) {
         error.OutOfMemory,
         error.CheckpointWriteFailed,
