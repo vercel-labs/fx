@@ -1690,43 +1690,8 @@ pub fn Runtime(comptime App: type) type {
             }
             // Help clears its own query and gives back the draft it set aside.
             if (app.input_runtime.closeHelpMenu(app.alloc, reason)) closed = true;
-            var query_menu: ?[]const u8 = null;
-            if (app.input_runtime.settings_menu.active) {
-                app.input_runtime.settings_menu.close();
-                query_menu = "settings";
-            }
-            if (comptime @hasField(App, "model_cache")) {
-                if (app.model_cache.menu.active) {
-                    app.model_cache.closeMenu();
-                    query_menu = "model";
-                }
-            }
-            if (comptime @hasField(App, "mcp") and
-                @hasDecl(@TypeOf(app.mcp), "hostMenuActive") and
-                @hasDecl(@TypeOf(app.mcp), "closeHostMenu"))
-            {
-                if (app.mcp.hostMenuActive()) {
-                    app.mcp.closeHostMenu();
-                    query_menu = "mcp";
-                }
-            }
-            if (comptime @hasField(App, "skills")) {
-                if (app.skills.menu.active and !app.skills.menu.origin.isMention()) {
-                    app.skills.closeMenu();
-                    query_menu = "skills";
-                }
-            }
-            if (comptime agents.hasAgentField(App, "session_persistence")) {
-                const agent = agents.screenAgentOf(app);
-                if (agent.session_persistence.session_picker.active) {
-                    app_session_runtime.Runtime(App).cancelSessionPickerToComposer(app, agent);
-                    query_menu = "sessions";
-                }
-            }
-            if (query_menu) |menu| {
-                app_commands.Handlers(App).clearClosedMenuQuery(app, reason, menu);
-                closed = true;
-            }
+            const agent = if (comptime agents.hasAgentField(App, "session_persistence")) agents.screenAgentOf(app) else {};
+            if (app_commands.Handlers(App).closeQueryMenus(app, agent, reason)) closed = true;
             // The agent list gives its draft back as it closes.
             if (comptime @hasDecl(App, "openAgentsMenu")) {
                 if (app_agents_runtime.Runtime(App).closeMenu(app)) closed = true;

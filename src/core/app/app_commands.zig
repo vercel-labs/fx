@@ -425,22 +425,6 @@ pub fn Handlers(comptime App: type) type {
             };
         }
 
-        /// What the MCP host and `/mcp` have to say, and the reload a `/mcp` change asked for.
-        fn closeOtherMenusForMcp(app: *App, agent: *AppAgent) void {
-            closeModelMenuIfPresent(app);
-            closeHelpMenuIfPresent(app);
-            closeInlineCommandMenusIfPresent(app);
-            if (comptime @hasField(App, "skills")) app.skills.closeMenu();
-            if (comptime @hasField(App, "input_runtime")) {
-                if (comptime @hasField(@TypeOf(app.input_runtime), "settings_menu")) {
-                    app.input_runtime.settings_menu.close();
-                }
-            }
-            if (comptime agents.hasAgentField(App, "session_persistence")) {
-                agent.session_persistence.session_picker.active = false;
-            }
-        }
-
         /// Applies or shows a finished hook check (R2.1). Each kind finishes where its change is applied. The tick calls it,
         /// after the `/hook` job.
         pub fn collectHookGateFacts(app: *App) !void {
@@ -760,11 +744,7 @@ pub fn Handlers(comptime App: type) type {
             switch (try session_commands.Commands(App).handleEffort(app, agent, rest)) {
                 .done => {},
                 .open_menu => |capabilities| {
-                    if (comptime @hasField(App, "skills")) app.skills.closeMenu();
-                    if (comptime @hasField(App, "model_cache")) app.model_cache.closeMenu();
-                    closeHelpMenuIfPresent(app);
-                    app.input_runtime.settings_menu.close();
-                    closeInlineCommandMenusIfPresent(app);
+                    closeFooterMenus(app);
                     try app.input_runtime.openEffortMenu(app.alloc, provider_runtime.modelOf(app, agent), capabilities, agent.effort);
                     app.shell.render_requests.request(.footer);
                 },
@@ -1010,11 +990,7 @@ pub fn Handlers(comptime App: type) type {
                 app.shell.render_requests.request(.footer);
                 return;
             }
-            if (comptime @hasField(App, "skills")) app.skills.closeMenu();
-            if (comptime @hasField(App, "model_cache")) app.model_cache.closeMenu();
-            closeHelpMenuIfPresent(app);
-            app.input_runtime.settings_menu.close();
-            closeInlineCommandMenusIfPresent(app);
+            closeFooterMenus(app);
             if (comptime @hasDecl(@TypeOf(app.input_runtime), "stashUsageDraft")) {
                 app.input_runtime.stashUsageDraft();
             }
@@ -1223,7 +1199,7 @@ pub fn Handlers(comptime App: type) type {
             // `/mcp` alone opens the menu, and `/mcp VERB` runs the verbs
             // `fx mcp` has.
             if (command.len > 0) return app.runMcpVerbs(command);
-            closeOtherMenusForMcp(app, agents.screenAgentOf(app));
+            closeFooterMenus(app);
             app.openMcpHostMenu();
             app.shell.render_requests.request(.footer);
         }
@@ -1489,22 +1465,42 @@ pub fn Handlers(comptime App: type) type {
             }
         }
 
-        /// Closes every footer menu and panel, so another can open in its place.
-        /// A typed command's menu searches with the composer, so its query is
-        /// cleared and never kept as the draft that the next menu sets aside.
+        /// Closes every footer menu and panel so another one can take the
+        /// footer: the menus that search with the composer (`closeQueryMenus`),
+        /// a `$` skill list, help, and the panels a typed command opens.
         pub fn closeFooterMenus(app: *App) void {
+            const agent = if (comptime agents.hasAgentField(App, "session_persistence")) agents.screenAgentOf(app) else {};
+            _ = closeQueryMenus(app, agent, "menu_replaced");
+            // A `$` skill list reads its query from the draft, so the text stays.
+            if (comptime @hasField(App, "skills")) app.skills.closeMenu();
+            closeHelpMenuIfPresent(app);
+            closeInlineCommandMenusIfPresent(app);
+        }
+
+        /// Closes the menu that searches with the composer, if one is open,
+        /// and clears its query once (`clearClosedMenuQuery`), so the surface
+        /// that replaces it never keeps the query as the draft: `/settings`,
+        /// `/model` and the Ctrl+P catalog, `/mcp`, a typed `/skills`, and
+        /// `agent`'s session picker, whose row's open is dropped too
+        /// (`tests/tla/session_picker/SessionOpen.tla` SwitchAway). A `$`
+        /// skill list is not one: its query is part of the draft. Every path
+        /// that replaces such a menu closes it here. True when one closed.
+        /// `agent` is the agent whose session picker counts, of any runtime's
+        /// agent type; an app without session pickers passes `{}`.
+        pub fn closeQueryMenus(app: *App, agent: anytype, reason: []const u8) bool {
             var query_menu: ?[]const u8 = null;
-            if (comptime @hasField(App, "skills")) {
-                if (app.skills.menu.active and app.skills.menu.origin == .command) query_menu = "skills";
-                app.skills.closeMenu();
+            if (comptime @hasField(App, "input_runtime") and @hasField(@TypeOf(app.input_runtime), "settings_menu")) {
+                if (app.input_runtime.settings_menu.active) {
+                    app.input_runtime.settings_menu.close();
+                    query_menu = "settings";
+                }
             }
             if (comptime @hasField(App, "model_cache")) {
-                if (app.model_cache.menu.active) query_menu = "model";
-                app.model_cache.closeMenu();
+                if (app.model_cache.menu.active) {
+                    app.model_cache.closeMenu();
+                    query_menu = "model";
+                }
             }
-            closeHelpMenuIfPresent(app);
-            if (app.input_runtime.settings_menu.active) query_menu = "settings";
-            app.input_runtime.settings_menu.close();
             if (comptime @hasField(App, "mcp") and
                 @hasDecl(@TypeOf(app.mcp), "hostMenuActive") and
                 @hasDecl(@TypeOf(app.mcp), "closeHostMenu"))
@@ -1514,8 +1510,21 @@ pub fn Handlers(comptime App: type) type {
                     query_menu = "mcp";
                 }
             }
-            if (query_menu) |menu| clearClosedMenuQuery(app, "menu_replaced", menu);
-            closeInlineCommandMenusIfPresent(app);
+            if (comptime @hasField(App, "skills")) {
+                if (app.skills.menu.active and !app.skills.menu.origin.isMention()) {
+                    app.skills.closeMenu();
+                    query_menu = "skills";
+                }
+            }
+            if (comptime agents.hasAgentField(App, "session_persistence")) {
+                if (agent.session_persistence.session_picker.active) {
+                    app_session_runtime.Runtime(App).cancelSessionPickerToComposer(app, agent);
+                    query_menu = "sessions";
+                }
+            }
+            const menu = query_menu orelse return false;
+            clearClosedMenuQuery(app, reason, menu);
+            return true;
         }
 
         /// Clears the composer that a closed menu searched with, so its query
@@ -1596,10 +1605,7 @@ pub fn Handlers(comptime App: type) type {
                     return;
                 };
                 settings.deinit(app.alloc);
-                if (comptime @hasField(App, "skills")) app.skills.closeMenu();
-                if (comptime @hasField(App, "model_cache")) app.model_cache.closeMenu();
-                closeHelpMenuIfPresent(app);
-                closeInlineCommandMenusIfPresent(app);
+                closeFooterMenus(app);
                 app.input_runtime.settings_menu.open();
                 app.shell.render_requests.request(.footer);
                 return;
@@ -1756,11 +1762,7 @@ pub fn Handlers(comptime App: type) type {
         fn commandHandleStatusline(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             if (std.mem.trim(u8, rest, " \t").len == 0) {
-                if (comptime @hasField(App, "skills")) app.skills.closeMenu();
-                if (comptime @hasField(App, "model_cache")) app.model_cache.closeMenu();
-                closeHelpMenuIfPresent(app);
-                app.input_runtime.settings_menu.close();
-                closeInlineCommandMenusIfPresent(app);
+                closeFooterMenus(app);
                 app.input_runtime.statusline_menu.open();
                 app.shell.render_requests.request(.footer);
                 return;
@@ -1805,11 +1807,7 @@ pub fn Handlers(comptime App: type) type {
                     }, true);
                     return;
                 };
-                if (comptime @hasField(App, "skills")) app.skills.closeMenu();
-                if (comptime @hasField(App, "model_cache")) app.model_cache.closeMenu();
-                closeHelpMenuIfPresent(app);
-                app.input_runtime.settings_menu.close();
-                closeInlineCommandMenusIfPresent(app);
+                closeFooterMenus(app);
                 app.input_runtime.workspace_menu.open();
                 app.shell.render_requests.request(.footer);
                 return;
