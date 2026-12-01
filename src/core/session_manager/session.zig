@@ -2504,6 +2504,7 @@ pub fn isBusy(env: *const Env, id_: []const u8) DeleteError!bool {
 
 /// The distinct child ids named by `child_spawned` lines after the fork point. A fork's lines up to its
 /// `forked_from.seq` are copies of its source's, and so are the children they name (`Identity.forkSeq`).
+/// A log whose first line is not a readable `session_created` owns none.
 fn collectChildren(env: *const Env, dir: storage.Dir, out: *std.ArrayList([]u8)) DeleteError!void {
     const s = env.s;
     const gpa = env.gpa;
@@ -2517,22 +2518,21 @@ fn collectChildren(env: *const Env, dir: storage.Dir, out: *std.ArrayList([]u8))
     defer reader.deinit();
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    var fork_seq: u64 = 0;
+    const first = (reader.next() catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return,
+    }) orelse return;
+    if (first.header.kind != .session_created) return;
+    const created = schema.parseBody(arena.allocator(), .session_created, first.body()) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.BadBody => return,
+    };
+    const fork_seq: u64 = if (created.session_created.forked_from) |origin| origin.seq else 0;
     while (true) {
         const line = (reader.next() catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => break, // a damaged log still deletes; its later children are not found
         }) orelse break;
-        if (line.header.kind == .session_created) {
-            _ = arena.reset(.retain_capacity);
-            const created = schema.parseBody(arena.allocator(), .session_created, line.body()) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                // Without its fork point, no child line can be told from the source's.
-                error.BadBody => break,
-            };
-            if (created.session_created.forked_from) |origin| fork_seq = origin.seq;
-            continue;
-        }
         if (line.header.kind != .child_spawned or line.header.seq <= fork_seq) continue;
         _ = arena.reset(.retain_capacity);
         const body = schema.parseBody(arena.allocator(), .child_spawned, line.body()) catch |err| switch (err) {
@@ -3797,6 +3797,83 @@ const session_tests = struct {
         _ = try session_mod.verifySession(&t.env, made.parent, .{});
     }
 
+    const RawLine = struct { kind: schema.Kind, body: []const u8 };
+
+    /// A closed root session with a turn, so its folder exists. The caller
+    /// overwrites its log with `writeRawLog` and frees the id.
+    fn closedRootId(t: *TestEnv) ![]u8 {
+        const s = try newRoot(t);
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        try closeAndDestroy(s);
+        return id;
+    }
+
+    /// Replaces the log of session `id` with `lines`, numbered from 1, each with a valid checksum.
+    fn writeRawLog(t: *TestEnv, id: []const u8, lines: []const RawLine) !void {
+        var bytes: std.ArrayList(u8) = .empty;
+        defer bytes.deinit(gpa);
+        for (lines, 0..) |line, i| try log_mod.appendLine(gpa, &bytes, i + 1, 1000 + i, line.kind, line.body);
+        const path = try gpa.print("{s}/log.jsonl", .{id});
+        defer gpa.free(path);
+        try t.tmp.dir.writeFile(io, .{ .sub_path = path, .data = bytes.items });
+    }
+
+    test "a log whose line 1 is not session_created owns no children" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const id = try closedRootId(&t);
+        defer gpa.free(id);
+        try writeRawLog(&t, id, &.{
+            .{ .kind = .turn_started, .body = ",\"turn\":1" },
+            .{ .kind = .child_spawned, .body = ",\"child\":\"kid\",\"work_id\":\"w1\"" },
+        });
+        const children = try session_mod.childrenOf(&t.env, id);
+        defer {
+            for (children) |c| gpa.free(c);
+            gpa.free(children);
+        }
+        try testing.expectEqual(@as(usize, 0), children.len);
+    }
+
+    test "a later session_created line does not move the fork point" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const id = try closedRootId(&t);
+        defer gpa.free(id);
+        try writeRawLog(&t, id, &.{
+            .{ .kind = .session_created, .body = ",\"id\":\"fork\",\"workspace\":\"/w\",\"role\":\"root\",\"host\":\"app\",\"forked_from\":{\"id\":\"source\",\"seq\":5}" },
+            .{ .kind = .session_created, .body = ",\"id\":\"fork\",\"workspace\":\"/w\",\"role\":\"root\",\"host\":\"app\",\"forked_from\":{\"id\":\"source\",\"seq\":0}" },
+            .{ .kind = .child_spawned, .body = ",\"child\":\"kid\",\"work_id\":\"w1\"" },
+        });
+        const children = try session_mod.childrenOf(&t.env, id);
+        defer {
+            for (children) |c| gpa.free(c);
+            gpa.free(children);
+        }
+        try testing.expectEqual(@as(usize, 0), children.len);
+    }
+
+    test "a fork whose session_created cannot be read owns no children" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const id = try closedRootId(&t);
+        defer gpa.free(id);
+        try writeRawLog(&t, id, &.{
+            .{ .kind = .session_created, .body = ",\"id\":\"fork\"" },
+            .{ .kind = .child_spawned, .body = ",\"child\":\"kid\",\"work_id\":\"w1\"" },
+        });
+        const children = try session_mod.childrenOf(&t.env, id);
+        defer {
+            for (children) |c| gpa.free(c);
+            gpa.free(children);
+        }
+        try testing.expectEqual(@as(usize, 0), children.len);
+    }
+
     test "a fork point inside a fork's copied history offers the fork's copies, and a fork of the fork copies them again (D97)" {
         var t: TestEnv = undefined;
         t.init(.{});
@@ -3982,6 +4059,43 @@ const session_tests = struct {
             }
         };
         try testing_allocator.expectOutOfMemoryNotLost(testing_allocator.no_resize, Case.run, .{ &t.env, parent, kid });
+    }
+
+    test "childrenOf reports running out of memory for a fork's copied child, with the copy's id" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const made = try parentWithChild(&t, false);
+        defer gpa.free(made.parent);
+        defer gpa.free(made.kid);
+        var at = try session_mod.stateAt(&t.env, made.parent, .{ .turn = 1 });
+        defer at.deinit(gpa);
+        const kid = at.children.items[0];
+        const forked = try session_mod.openForkWithChildren(&t.env, .{ .source = made.parent, .at = .{ .turn = 1 }, .workspace = "/w", .host = .app }, &.{
+            .{ .id = kid.id, .work_id = kid.work_id, .outcome = kid.outcome.?, .spawn_data = kid.spawn_data },
+        });
+        defer gpa.free(forked.copies);
+        const copy = try gpa.dupe(u8, forked.copies[0].id());
+        defer gpa.free(copy);
+        try closeAndDestroy(forked.copies[0]);
+        const fork = try gpa.dupe(u8, forked.session.id());
+        defer gpa.free(fork);
+        try closeAndDestroy(forked.session);
+
+        const Case = struct {
+            fn run(allocator: std.mem.Allocator, from: *const session_mod.Env, id_: []const u8, want: []const u8) !void {
+                var env = from.*;
+                env.gpa = allocator;
+                const children = try session_mod.childrenOf(&env, id_);
+                defer {
+                    for (children) |c| allocator.free(c);
+                    allocator.free(children);
+                }
+                try testing.expectEqual(@as(usize, 1), children.len);
+                try testing.expectEqualStrings(want, children[0]);
+            }
+        };
+        try testing_allocator.expectOutOfMemoryNotLost(testing_allocator.no_resize, Case.run, .{ &t.env, fork, copy });
     }
 
     test "stateAt reports running out of memory at a fork point in a fork's copied history, with the fork's copies (D97)" {
