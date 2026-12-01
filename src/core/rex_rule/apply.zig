@@ -642,11 +642,11 @@ fn writeBackupAt(a: std.mem.Allocator, state_dir: []const u8, bytes: []const u8,
     return error.TooManyBackups;
 }
 
-/// Replaces a file that fx owns and keeps private: it is created private first,
-/// so the atomic rename keeps mode 0o600.
+/// Replaces a file that fx owns and keeps private. A missing file is first created
+/// with mode 0o600, because the atomic write copies an existing file's mode. The
+/// open never waits: a FIFO or other non-regular file fails here, before the rename.
 fn writeReplacingPrivate(a: std.mem.Allocator, path: []const u8, bytes: []const u8) !void {
-    const io = io_mod.getIo();
-    (try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false, .permissions = private_file_mode })).close(io);
+    (try io_mod.openRegularFileForAppendAbsolute(path, .follow)).close(io_mod.getIo());
     try io_mod.writeFileAtomic(a, path, bytes);
 }
 
@@ -1363,6 +1363,45 @@ test "FXC-2664: a regular lock file is created with mode 0600 and released after
     defer lock_file.close(io_mod.getIo());
     try testing.expect(try lock_file.tryLock(io_mod.getIo(), .exclusive));
     lock_file.unlock(io_mod.getIo());
+}
+
+test "FXC-2689: a FIFO state file fails the save at once, and the run ends with its edit kept" {
+    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    const a = fx.alloc();
+    const p = fx.paths;
+    const init = try pathIn(a, p.config_dir, init_name);
+    const state = try pathIn(a, p.state_dir, state_name);
+    try makeDir(p.config_dir);
+    try makeDir(p.state_dir);
+    try writeTestFile(init, original_text);
+    const state_z = try a.dupeSentinel(u8, state, 0);
+    try testing_fifo.makeFifo(state_z.ptr);
+    var guard: testing_fifo.ReaderGuard = .{};
+    try guard.start(state_z.ptr);
+    defer guard.finish();
+    var rex_state: FakeRex = .{ .pid = test_pid, .before = .no_rule, .after = .trusted };
+
+    const outcome = run(a, rex_state.rex(), p, test_pid, true);
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try testing.expectEqual(Outcome.added, outcome);
+    try expectFile(a, init, original_text ++ plan.require_line ++ "\n");
+    try testing.expectEqual(@as(usize, 1), rex_state.reload_calls);
+}
+
+test "FXC-2689: a new state file is created private and records the added folder" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    const a = fx.alloc();
+    const p = fx.paths;
+    const state = try pathIn(a, p.state_dir, state_name);
+    var rex_state: FakeRex = .{ .pid = test_pid, .before = .no_rule, .after = .trusted };
+
+    try testing.expectEqual(Outcome.added, run(a, rex_state.rex(), p, test_pid, true));
+    const stat = try std.Io.Dir.cwd().statFile(io_mod.getIo(), state, .{});
+    try testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
+    try testing.expect(try stateLists(a, state, added_key, p.config_dir));
 }
 
 test "rex apply: a trusted record skips the run" {
