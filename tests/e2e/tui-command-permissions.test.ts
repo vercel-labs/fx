@@ -3926,7 +3926,7 @@ describe("effect-aware command permissions", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
-    "TUI auto mode keeps tools active after one unavailable review",
+    "TUI auto mode asks the person after a review with no valid decision",
     async () => {
       const root = createIsolatedRoot();
       const marker = join(root.workspace, "classifier-fallback-approved.txt");
@@ -3934,15 +3934,13 @@ describe("effect-aware command permissions", () => {
       const gateway = startFakeGateway(
         [
           toolCall(command, {}, "invalid_review_1"),
-          toolCall(command, {}, "invalid_review_2"),
-          toolCall(command, {}, "invalid_review_3"),
           (body) => {
             expect(body).not.toContain('"tools":[]');
             expect(body).not.toContain('"toolChoice":{"type":"none"}');
-            expect(body).toContain("turn_review_budget_exhausted");
-            return toolCall(command, {}, "invalid_review_4");
+            expect(body).toContain("denied");
+            expect(body).not.toContain("review_unavailable");
+            return finalText("Reviewer unavailable handled normally.");
           },
-          finalText("Reviewer unavailable handled normally."),
         ],
         {
           classifierResponses: [finalText("invalid"), finalText("invalid")],
@@ -3962,25 +3960,29 @@ describe("effect-aware command permissions", () => {
           TMPDIR: root.root,
         }),
         stderrPath,
-        width: 120,
+        width: 160,
         height: 40,
       });
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText("Run the reviewer fallback fixture.");
-      const pane = await activeSession.waitForText(
-        "Reviewer unavailable handled normally.",
+      // A person is at the terminal, so the review with no decision asks
+      // them and says why.
+      await activeSession.waitForText(
+        "Safety review unavailable: the reviewer did not return a valid decision. Allow or reject this action yourself.",
         TIMEOUT,
       );
-
-      expect(pane).not.toContain(COMMAND_APPROVAL_PROMPT);
       expect(existsSync(marker)).toBe(false);
-      expect(gateway.requests).toHaveLength(5);
+      await activeSession.sendKeys("Escape");
+      await activeSession.waitForText("Reviewer unavailable handled normally.", TIMEOUT);
+
+      expect(existsSync(marker)).toBe(false);
+      expect(gateway.requests).toHaveLength(2);
       expect(gateway.classifierRequests).toHaveLength(2);
       const trace = readFileSync(tracePath, "utf8");
       expect(
         trace.match(/decision=unavailable fallback_reason=completion_text/g),
       ).toHaveLength(1);
-      expect(trace.match(/event=auto_review_budget_exhausted/g)).toHaveLength(3);
+      expect(trace.match(/event=auto_review_unavailable_prompt/g)).toHaveLength(1);
       expect(trace).not.toContain("event=turn_permission_denial_preserved");
       expect(trace).not.toContain("event=automatic_recovery_exhausted");
       expect(readFileSync(stderrPath, "utf8")).toBe("");
