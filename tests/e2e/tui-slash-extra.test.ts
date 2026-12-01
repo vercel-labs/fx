@@ -378,6 +378,74 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
   );
 
   test(
+    "/copy copies the newest reply after the picker was moved and dismissed",
+    async () => {
+      if (CLIPBOARD_PROGRAM === null) throw new Error("unsupported clipboard platform");
+      const home = createIsolatedTestHome();
+      const binDir = join(home, "bin");
+      const capturePath = join(home, "clipboard.txt");
+      const stderrPath = join(home, "stderr.log");
+      mkdirSync(binDir);
+      const clipboardPath = join(binDir, CLIPBOARD_PROGRAM);
+      writeFileSync(clipboardPath, "#!/bin/sh\ncat > \"$FX_TEST_CLIPBOARD_CAPTURE\"\n");
+      chmodSync(clipboardPath, 0o755);
+      let release = () => {};
+      const pending = new Promise<void>((resolve) => { release = resolve; });
+      const replies = ["first reply text", "newest reply text"];
+      let request = 0;
+      const gateway = startDynamicFakeGateway(async () => {
+        const index = request++;
+        if (index === 1) await pending;
+        return fakeGatewayFinalText(replies[index] ?? "extra reply");
+      });
+      try {
+        session = await TmuxSession.create({
+          stderrPath,
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: "clipboard-fake-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_TEST_CLIPBOARD_CAPTURE: capturePath,
+            PATH: `${binDir}:${process.env.PATH ?? ""}`,
+          },
+          width: 100,
+          height: 28,
+        });
+        await session.waitForComposer(10_000);
+        await session.sendText("first question");
+        await session.waitForReplyAndTurnEnd(replies[0], 10_000);
+        await session.sendText("second question");
+        await session.waitForPane(() => request >= 2, 10_000);
+        await session.sendLiteral("/copy ");
+        await session.waitForPane((pane) => pane.split("\n").some((line) => line.trim() === "paragraph_first_reply_text"), 5_000);
+        await session.sendKeys("Down");
+        await session.sendKeys("Escape");
+        await session.waitForPane((pane) => !pane.split("\n").some((line) => line.trim() === "paragraph_first_reply_text"), 5_000);
+        release();
+        await session.waitForReplyAndTurnEnd(replies[1], 10_000);
+        await session.sendKeys("Enter");
+        await session.waitForPane(() => existsSync(capturePath) && readFileSync(capturePath, "utf8") === replies[1], 5_000);
+        expect(readFileSync(capturePath, "utf8")).toBe(replies[1]);
+        expect(session.isAlive()).toBe(true);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        release();
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "/copy rejects a selected duplicate when replies change",
     async () => {
       if (CLIPBOARD_PROGRAM === null) throw new Error("unsupported clipboard platform");
@@ -442,74 +510,6 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
         await session.sendKeys("Enter");
         await session.waitForPane(() => readFileSync(capturePath, "utf8") === "same\nnew_value\n", 5_000);
         expect(readFileSync(capturePath, "utf8")).toBe("same\nnew_value\n");
-        expect(session.isAlive()).toBe(true);
-        expect(readFileSync(stderrPath, "utf8")).toBe("");
-      } finally {
-        release();
-        if (session) {
-          await session.kill();
-          session = null;
-        }
-        gateway.stop();
-        cleanupIsolatedTestHome(home);
-      }
-    },
-    TIMEOUT,
-  );
-
-  test(
-    "/copy copies the newest reply after the picker was moved and dismissed",
-    async () => {
-      if (CLIPBOARD_PROGRAM === null) throw new Error("unsupported clipboard platform");
-      const home = createIsolatedTestHome();
-      const binDir = join(home, "bin");
-      const capturePath = join(home, "clipboard.txt");
-      const stderrPath = join(home, "stderr.log");
-      mkdirSync(binDir);
-      const clipboardPath = join(binDir, CLIPBOARD_PROGRAM);
-      writeFileSync(clipboardPath, "#!/bin/sh\ncat > \"$FX_TEST_CLIPBOARD_CAPTURE\"\n");
-      chmodSync(clipboardPath, 0o755);
-      let release = () => {};
-      const pending = new Promise<void>((resolve) => { release = resolve; });
-      const replies = ["first reply text", "newest reply text"];
-      let request = 0;
-      const gateway = startDynamicFakeGateway(async () => {
-        const index = request++;
-        if (index === 1) await pending;
-        return fakeGatewayFinalText(replies[index] ?? "extra reply");
-      });
-      try {
-        session = await TmuxSession.create({
-          stderrPath,
-          env: {
-            HOME: home,
-            AI_GATEWAY_API_KEY: "clipboard-fake-key",
-            VERCEL_OIDC_TOKEN: undefined,
-            FX_GATEWAY_BASE_URL: gateway.baseUrl,
-            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
-            FX_MODEL: FAKE_GATEWAY_MODEL,
-            FX_TEST_CLIPBOARD_CAPTURE: capturePath,
-            PATH: `${binDir}:${process.env.PATH ?? ""}`,
-          },
-          width: 100,
-          height: 28,
-        });
-        await session.waitForComposer(10_000);
-        await session.sendText("first question");
-        await session.waitForReplyAndTurnEnd(replies[0], 10_000);
-        await session.sendText("second question");
-        await session.waitForPane(() => request >= 2, 10_000);
-        await session.sendLiteral("/copy ");
-        await session.waitForPane((pane) => pane.split("\n").some((line) => line.trim() === "paragraph_first_reply_text"), 5_000);
-        await session.sendKeys("Down");
-        await session.sendKeys("Escape");
-        await session.waitForPane((pane) => !pane.split("\n").some((line) => line.trim() === "paragraph_first_reply_text"), 5_000);
-        release();
-        await session.waitForReplyAndTurnEnd(replies[1], 10_000);
-        await session.sendKeys("Enter");
-        await session.waitForPane(() => existsSync(capturePath) && readFileSync(capturePath, "utf8") === replies[1], 5_000);
-        expect(readFileSync(capturePath, "utf8")).toBe(replies[1]);
         expect(session.isAlive()).toBe(true);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
       } finally {
