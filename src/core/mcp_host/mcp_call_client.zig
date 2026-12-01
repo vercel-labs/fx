@@ -258,7 +258,7 @@ pub fn run(arena: Allocator, io: std.Io, out: *Writer, err: *Writer, command: Co
             try err.print("fx mcp call: the connection to fx was lost ({s}). The call may have run; check its effect before running it again.\n", .{@errorName(e)});
             return exit.failed;
         },
-        else => return shellCallReturned(err, e),
+        else => return commandEndedOrExited(err, e),
     };
     return printReply(arena, io, out, err, operation, reply);
 }
@@ -418,7 +418,7 @@ fn unavailable(err: *Writer) !u8 {
     return exit.unavailable;
 }
 
-fn shellCallReturned(err: *Writer, cause: anyerror) !u8 {
+fn commandEndedOrExited(err: *Writer, cause: anyerror) !u8 {
     try err.print("fx mcp call: cannot reach fx ({s}). The command that ran this call has ended, or fx has exited.\n", .{@errorName(cause)});
     return exit.unavailable;
 }
