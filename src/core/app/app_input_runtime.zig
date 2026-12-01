@@ -14553,6 +14553,48 @@ test "app_input_runtime clipboard text traces an allocation failure while copyin
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "paste dropped"));
 }
 
+test "app_input_runtime a sign-in code paste whose copy fails traces once with every byte and holds no code bytes" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "code-alloc-failed.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try enterPendingDecodedTestSignIn(&app, alloc);
+    try std.testing.expect(app.auth.toggleSignInCodeEntry());
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    app.alloc = failing.allocator();
+
+    // A terminal paste event's text, as `terminal_clipboard_runtime` hands it
+    // over. The two control bytes are dropped, so the copy fails at the
+    // third byte.
+    const paste = input_paste_runtime.PasteEditRuntime(RoutingFakeApp);
+    const target = paste.pasteCaptureTarget(&app, (&app).agent(), RoutingFakeApp.input_byte_limit);
+    try std.testing.expectEqual(paste_framing.Owner.auth_code, target.owner);
+    try std.testing.expectError(error.OutOfMemory, paste.pasteDecodedText(&app, (&app).agent(), target, "\x01\x02abc123", RoutingFakeApp.input_byte_limit));
+    app.alloc = alloc;
+    debug_trace.shutdown();
+
+    try std.testing.expectEqual(paste_framing.Owner.none, app.input_runtime.paste.owner);
+    // The code buffer takes its whole limit in its first allocation, which is
+    // the one that failed, so no code byte ever reached memory.
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.paste.buffer.capacity);
+    try std.testing.expectEqual(@as(usize, 0), app.auth.sign_in_code_input.items.len);
+    const trace = try readTraceFileForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "authorization code paste dropped bytes=8 reason=finalize_failed error=OutOfMemory"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "paste dropped"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "abc123"));
+}
+
 test "app_input_runtime decision paste start clears pending ctrl-c and esc gestures" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
