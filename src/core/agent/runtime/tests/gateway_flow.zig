@@ -10646,6 +10646,71 @@ test "processQueuedPrompt saves the turn as failed when the out-of-credits picke
     try expectOneFailedTurn(&hooks);
 }
 
+test "processQueuedPrompt does not save a failed turn again when a session write failure ends a saved turn" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{.{ .content = "MUST_NOT_RUN" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.enable_session_log = true;
+    hooks.enable_recovery_checkpoint = true;
+    hooks.recovery_checkpoint_error = error.SessionPersistenceUncertain;
+    var fixture = PromptFixture{};
+
+    // The prompt is on disk before the checkpoint write fails, so the turn
+    // is saved. The write error is a session write failure, so fx must not
+    // try a second write to end the turn as failed.
+    try std.testing.expectError(
+        error.SessionPersistenceUncertain,
+        runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job()),
+    );
+    try std.testing.expect(hooks.session_log_pieces > 0);
+    try std.testing.expectEqual(@as(usize, 0), hooks.history_propagation_count);
+    try std.testing.expectEqual(@as(usize, 0), gateway.request_models.items.len);
+}
+
+test "processQueuedPrompt keeps the turn error when saving the failed turn also fails on a saved turn" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "failed-turn-trace.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "agent");
+
+    const completions = [_]FakeCompletion{.{ .content = "reply" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.enable_session_log = true;
+    hooks.enable_recovery_checkpoint = true;
+    // The second checkpoint write fails with an error that is not a session
+    // write failure, after the prompt is saved. The saved turn then tries to
+    // end as failed, and that write fails too.
+    hooks.recovery_checkpoint_error_at = 2;
+    hooks.recovery_checkpoint_error = error.TestCheckpointWriteFailed;
+    hooks.history_propagation_error = error.TestHistoryWriteFailed;
+    var fixture = PromptFixture{};
+
+    try std.testing.expectError(
+        error.TestCheckpointWriteFailed,
+        runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job()),
+    );
+    debug_trace.shutdown();
+
+    try std.testing.expectEqual(@as(usize, 1), hooks.history_propagation_count);
+    const trace = try readTraceFile(alloc, trace_path, 65536);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "event=failed_turn_left_open") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "err=TestCheckpointWriteFailed persist_err=TestHistoryWriteFailed") != null);
+}
+
 test "processQueuedPrompt hands the prompt back and saves the turn as failed when the user switches models" {
     var hooks = FakeAgentRuntimeDeps.init(std.testing.allocator);
     defer hooks.deinit();

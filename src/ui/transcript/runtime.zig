@@ -7549,7 +7549,7 @@ pub const TranscriptRuntime = struct {
         else
             null;
         defer if (projected_shell_result) |value| alloc.free(value);
-        const presentation_result = projected_shell_result orelse result.output;
+        const presentation_result = projected_shell_result orelse (result.display_output orelse result.output);
         var check_arena = std.heap.ArenaAllocator.init(alloc);
         defer check_arena.deinit();
         const check_found_command_ended = shell_command and
@@ -7561,6 +7561,7 @@ pub const TranscriptRuntime = struct {
             command_output_runtime.commandArtifactHandleFromResult(result.output)
         else
             null;
+        const has_plain_display = result.status == .failure and result.display_output != null;
         try self.upsertToolDetailStart(alloc, entry_id, lifecycle_id, call.name, activity_kind, call.arguments_json);
         try self.updateToolDetailTerminal(
             alloc,
@@ -7582,7 +7583,7 @@ pub const TranscriptRuntime = struct {
                 .failed,
             if (deferred or permission_denied) null else presentation_result,
             if (deferred or permission_denied) null else .{
-                .output_handle = if (shell_command) null else result.output_handle,
+                .output_handle = if (shell_command or has_plain_display) null else result.output_handle,
                 .preview = projected_shell_result orelse result.preview,
                 .output_bytes = result.output_bytes,
                 .stored_output_bytes = result.stored_output_bytes,
@@ -7592,6 +7593,7 @@ pub const TranscriptRuntime = struct {
                 .terminal_action_presentation = result.terminal_action_presentation,
                 .subagent_started = result.subagent_started,
                 .opened_record = result.opened_record,
+                .display_output = result.display_output,
             },
             command_artifact_handle,
             if (deferred or permission_denied) null else command_output_entry_id,
