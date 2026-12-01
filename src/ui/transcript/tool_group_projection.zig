@@ -1010,6 +1010,17 @@ fn terminalSafeText(scratch: std.mem.Allocator, text: []const u8) ![]u8 {
     return out.toOwnedSlice();
 }
 
+/// `text` terminal-safe: the text itself when it needs no escape, as most
+/// does, and otherwise a copy with the escapes, in `scratch`. A web search's
+/// query and sites are read on each render, so plain ones are not copied,
+/// and printable ASCII, which needs no escape, skips the full check.
+fn terminalSafeOrSame(scratch: std.mem.Allocator, text: []const u8) ![]const u8 {
+    for (text) |byte| {
+        if (byte < 0x20 or byte >= 0x7f) break;
+    } else return text;
+    return if (text_utils.isTerminalSafe(text)) text else try terminalSafeText(scratch, text);
+}
+
 /// `std.mem.findScalar` for bytes. Its vector loop is a few hundred bytes of
 /// code, and the rows search bytes in many places.
 noinline fn findByte(text: []const u8, byte: u8) ?usize {
@@ -1331,6 +1342,47 @@ fn objectField(scratch: std.mem.Allocator, json: []const u8, start: usize, key: 
     return top_match;
 }
 
+/// The values of `keys` among the fields of the JSON object `json`, into
+/// `values`, each as `jsonField` reads it. A web search reads its query and
+/// its sites on each render, so an object with no "request" field, as most
+/// are, is read in one scan; any other object is read once for each key.
+fn jsonFields(scratch: std.mem.Allocator, json: []const u8, keys: []const []const u8, values: []?JsonField) void {
+    plainObjectFields(scratch, json, keys, values) catch {
+        for (keys, values) |key, *value| value.* = jsonField(scratch, json, key);
+    };
+}
+
+/// The first value of each of `keys` among the fields of the JSON object
+/// `json`, scanned as `objectField` scans the top level. An error for
+/// anything `objectField` would read another way: a "request" field, a
+/// value that does not decode, or text that is not an object.
+fn plainObjectFields(scratch: std.mem.Allocator, json: []const u8, keys: []const []const u8, values: []?JsonField) !void {
+    @memset(values, null);
+    const open = skipJsonSpace(json, 0);
+    if (open >= json.len or json[open] != '{') return error.NotObject;
+    var index = skipJsonSpace(json, open + 1);
+    while (index < json.len and json[index] != '}') {
+        if (json[index] != '"') return error.SyntaxError;
+        const name_end = skipJsonString(json, index) orelse return error.SyntaxError;
+        const raw_name = json[index..name_end];
+        const name = if (findByte(raw_name, '\\') == null)
+            raw_name[1 .. raw_name.len - 1]
+        else
+            try json_decode.parseFromSliceLeaky([]const u8, scratch, raw_name, .{});
+        index = skipJsonSpace(json, name_end);
+        if (index >= json.len or json[index] != ':') return error.SyntaxError;
+        index = skipJsonSpace(json, index + 1);
+        if (index >= json.len) return error.SyntaxError;
+        if (std.mem.eql(u8, name, "request")) return error.RequestField;
+        const end = skipJsonValue(json, index) orelse return error.SyntaxError;
+        for (keys, values) |key, *value| {
+            if (value.* == null and std.mem.eql(u8, name, key)) value.* = try rawFieldValue(scratch, json[index..end]);
+        }
+        index = skipJsonSpace(json, end);
+        if (index < json.len and json[index] == ',') index = skipJsonSpace(json, index + 1);
+    }
+}
+
 /// The value of `key` in a "request" that a model sent as JSON text, read as
 /// core reads it (`normalizeCompositeObjectValue` in
 /// src/core/tooling/tool_args.zig): text that nests too deep, is not valid
@@ -1348,7 +1400,11 @@ fn requestTextField(scratch: std.mem.Allocator, text: []const u8, key: []const u
 
 fn fieldValue(scratch: std.mem.Allocator, json: []const u8, start: usize) !JsonField {
     const end = skipJsonValue(json, start) orelse return error.SyntaxError;
-    const raw = json[start..end];
+    return rawFieldValue(scratch, json[start..end]);
+}
+
+/// The value whose whole JSON text is `raw`.
+fn rawFieldValue(scratch: std.mem.Allocator, raw: []const u8) !JsonField {
     return switch (raw[0]) {
         '"' => .{ .string = if (findByte(raw, '\\') == null)
             raw[1 .. raw.len - 1]
@@ -1506,6 +1562,9 @@ const StoryTally = struct {
     /// Web searches that have not finished, so the header says "searching".
     web_searches_running: usize = 0,
     web_search_site: WebSearchSite = .none_yet,
+    /// The sites of the web searches whose rows read them this render, so
+    /// the header does not read them again (`readWebSearches`).
+    search_sites: ?*const SearchSites = null,
     web_reads: usize = 0,
     commands: usize = 0,
     commands_local: usize = 0,
@@ -1668,7 +1727,7 @@ const StoryTally = struct {
                 } else if (tooling_presentation.isWebSearchName(name)) {
                     self.web_searches += 1;
                     if (record.outcome == null) self.web_searches_running += 1;
-                    self.web_search_site = self.web_search_site.add(try webSearchSites(scratch, record));
+                    self.web_search_site = self.web_search_site.add(try self.searchSites(scratch, record));
                 } else if (std.mem.eql(u8, name, "web_fetch")) {
                     self.web_reads += 1;
                 } else if (try moreOutputHandle(scratch, record) != null) {
@@ -1697,6 +1756,15 @@ const StoryTally = struct {
             .open => self.opens += 1,
             .ask => {},
         }
+    }
+
+    /// The sites the web search `record` kept to, as its row read them, or
+    /// from its arguments when no row did.
+    fn searchSites(self: *const StoryTally, scratch: std.mem.Allocator, record: *const ToolDetailRecord) !?[]const u8 {
+        if (self.search_sites) |read| if (read.at.get(record.entry_id)) |index| return read.sites[index];
+        const argument = tooling_presentation.webSearchSiteArgument(record.tool_name) orelse return null;
+        const json = record.arguments_json orelse return null;
+        return webSearchSites(scratch, jsonField(scratch, json, argument));
     }
 
     fn sessionsFollowed(self: StoryTally) usize {
@@ -2322,17 +2390,16 @@ fn webSearchWorkPhrase(scratch: std.mem.Allocator, tally: StoryTally) ![]const u
     return std.mem.concat(scratch, u8, &.{ verb, sites, count });
 }
 
-/// The sites a web search kept to, as its rows name them, such as
-/// "github.com, gitlab.com", terminal-safe, in `scratch`. Null for a search
-/// that kept to none, or whose sites fx cannot name
-/// (`tool_presentation.webSearchSiteArgument`).
-fn webSearchSites(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !?[]const u8 {
-    const argument = tooling_presentation.webSearchSiteArgument(record.tool_name) orelse return null;
-    const json = record.arguments_json orelse return null;
-    const raw = switch (jsonField(scratch, json, argument) orelse return null) {
+/// The sites a web search kept to, from the value of its site argument
+/// (`tool_presentation.webSearchSiteArgument`), as its rows name them, such
+/// as "github.com, gitlab.com", terminal-safe, in `scratch`. Null for a
+/// search that kept to none, or whose sites fx cannot name.
+fn webSearchSites(scratch: std.mem.Allocator, field: ?JsonField) !?[]const u8 {
+    const raw = switch (field orelse return null) {
         .array => |raw| raw,
         else => return null,
     };
+    if (plainSite(raw)) |site| return site;
     if (json_depth.exceeds(raw)) return null;
     const sites = json_decode.parseFromSliceLeaky([]const []const u8, scratch, raw, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -2347,6 +2414,21 @@ fn webSearchSites(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !
     return if (out.written().len == 0) null else out.written();
 }
 
+/// The site of the JSON list `raw` when it holds one string of printable
+/// ASCII with no escapes, as most lists of sites do, which reads as it is
+/// written: the same site as `webSearchSites` decodes, with no decode, since
+/// each render reads every search's sites. Null for any other list.
+fn plainSite(raw: []const u8) ?[]const u8 {
+    const open = skipJsonSpace(raw, 1);
+    if (open >= raw.len or raw[open] != '"') return null;
+    const end = skipJsonString(raw, open) orelse return null;
+    const site = raw[open + 1 .. end - 1];
+    if (site.len == 0) return null;
+    for (site) |byte| if (byte < 0x20 or byte >= 0x7f or byte == '\\') return null;
+    const close = skipJsonSpace(raw, end);
+    return if (close + 1 == raw.len and raw[close] == ']') site else null;
+}
+
 /// A web search as its rows name it: its query, terminal-safe, the sites it
 /// kept to, and whether it still runs.
 const WebSearchCall = struct {
@@ -2357,7 +2439,7 @@ const WebSearchCall = struct {
 
 /// The web search a call made, in `scratch`. Null for a call that is not a
 /// web search, or one that failed, was denied, or names no query, whose row
-/// keeps core's words.
+/// keeps core's words. It reads the query and the sites in one scan.
 fn webSearchCall(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !?WebSearchCall {
     if (!tooling_presentation.isWebSearchName(record.tool_name)) return null;
     if (storyCallFailed(record)) return null;
@@ -2365,8 +2447,17 @@ fn webSearchCall(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !?
         .completed => false,
         else => return null,
     } else true;
-    const query = storyArgString(scratch, record, web_search_query_argument) orelse return null;
-    return .{ .query = try terminalSafeText(scratch, query), .sites = try webSearchSites(scratch, record), .running = running };
+    const json = record.arguments_json orelse return null;
+    const site_argument = tooling_presentation.webSearchSiteArgument(record.tool_name);
+    const both = [_][]const u8{ web_search_query_argument, site_argument orelse "" };
+    const keys = if (site_argument != null) both[0..] else both[0..1];
+    var values: [both.len]?JsonField = @splat(null);
+    jsonFields(scratch, json, keys, values[0..keys.len]);
+    const query = switch (values[0] orelse return null) {
+        .string => |text| if (text.len > 0) text else return null,
+        else => return null,
+    };
+    return .{ .query = try terminalSafeOrSame(scratch, query), .sites = try webSearchSites(scratch, values[1]), .running = running };
 }
 
 /// How a web search's row names it.
@@ -2391,14 +2482,36 @@ const WebSearchRowText = struct { phrase: []const u8, sites: []const u8 };
 /// The words of a row for the web search `call` in `form`, in `scratch`.
 fn webSearchRowText(scratch: std.mem.Allocator, call: WebSearchCall, form: WebSearchRowForm) !WebSearchRowText {
     const verb = if (call.running) "Searching " else "Searched ";
-    const quoted = try std.mem.concat(scratch, u8, &.{ "“", call.query, "”" });
     switch (form) {
-        .lone => return .{ .phrase = try std.mem.concat(scratch, u8, &.{ verb, call.sites orelse whole_web_label, " for ", quoted }), .sites = "" },
+        .lone => return .{ .phrase = try std.mem.concat(scratch, u8, &.{ verb, call.sites orelse whole_web_label, " for “", call.query, "”" }), .sites = "" },
         .child => |child| {
-            const phrase = if (child.verb) try std.mem.concat(scratch, u8, &.{ verb, quoted }) else quoted;
+            const phrase = try std.mem.concat(scratch, u8, &.{ if (child.verb) verb else "", "“", call.query, "”" });
             const named_sites = if (child.sites_in_header) null else call.sites;
             return .{ .phrase = phrase, .sites = if (named_sites) |sites| try std.mem.concat(scratch, u8, &.{ " · ", sites }) else "" };
         },
+    }
+}
+
+/// The sites the web searches of a group's rows kept to, as each row read
+/// them this render (`readWebSearches`), so the header reads no call twice.
+const SearchSites = struct {
+    /// Where each call's sites are in `sites`, by the call's entry id.
+    at: std.AutoHashMapUnmanaged(u32, usize) = .empty,
+    sites: []?[]const u8 = &.{},
+};
+
+/// Reads the web search of each row's call, once for the render, which the
+/// row's words use, and keeps its sites in `read` for the group's header.
+fn readWebSearches(scratch: std.mem.Allocator, rows: []StoryRow, read: *SearchSites) !void {
+    read.sites = try scratch.alloc(?[]const u8, rows.len);
+    try read.at.ensureTotalCapacity(scratch, @intCast(rows.len));
+    for (rows, 0..) |*row, index| {
+        const record = row.detail orelse continue;
+        row.web_search = try webSearchCall(scratch, record);
+        if (row.web_search) |call| {
+            read.sites[index] = call.sites;
+            try read.at.put(scratch, record.entry_id, index);
+        }
     }
 }
 
@@ -2406,7 +2519,9 @@ fn webSearchRowText(scratch: std.mem.Allocator, call: WebSearchCall, form: WebSe
 /// header: with no verb when the group holds only web searches, and with no
 /// sites when the header names the ones every search kept to.
 fn webSearchChildForm(rows: []const StoryRow, tally: StoryTally) WebSearchRowForm {
-    const only_searches = for (rows) |row| {
+    const only_searches = for (rows) |*row| {
+        // A row with a search's words is a web search's.
+        if (row.web_search != null) continue;
         const record = row.detail orelse break false;
         if (!tooling_presentation.isWebSearchName(record.tool_name)) break false;
     } else true;
@@ -2685,6 +2800,9 @@ const StoryRow = struct {
     /// How many calls later rows that said the same stood for, which
     /// joinRepeatedRows folded into this one.
     joined_calls: usize = 0,
+    /// The web search the row's call made, read once for each render
+    /// (`readWebSearches`), or null for a call whose row keeps core's words.
+    web_search: ?WebSearchCall = null,
     /// How the row names a web search, once the group's header is known
     /// (`webSearchChildForm`).
     web_search_form: WebSearchRowForm = .lone,
@@ -3969,6 +4087,13 @@ test "a single web search names the site it was kept to, or the web, and its que
         .{ .call = webSearchCallForTest(1, "exa_search", "zig 0.17 release notes", "", "", .completed), .cols = 120, .row = "● Searched the web for “zig 0.17 release notes”" },
         .{ .call = webSearchCallForTest(1, "exa_search", "zig 0.17 release notes", "", "", null), .cols = 120, .row = "● Searching the web for “zig 0.17 release notes”" },
         .{ .call = webSearchCallForTest(1, "exa_search", "zig 0.17 release notes", ",\"include_domains\":[\"github.com\",\"gitlab.com\"]", "", .completed), .cols = 120, .row = "● Searched github.com, gitlab.com for “zig 0.17 release notes”" },
+        // A site written with an escape reads as the site, and a list with
+        // spaces as its sites; a list with anything but sites in it, or that
+        // is not valid JSON, names none.
+        .{ .call = webSearchCallForTest(1, "exa_search", "zig 0.17 release notes", ",\"include_domains\":[\"git\\u0068ub.com\"]", "", .completed), .cols = 120, .row = "● Searched github.com for “zig 0.17 release notes”" },
+        .{ .call = webSearchCallForTest(1, "exa_search", "zig 0.17 release notes", ",\"include_domains\": [ \"github.com\" , \"\" ,\"gitlab.com\" ]", "", .completed), .cols = 120, .row = "● Searched github.com, gitlab.com for “zig 0.17 release notes”" },
+        .{ .call = webSearchCallForTest(1, "exa_search", "zig 0.17 release notes", ",\"include_domains\":[\"github.com\",7]", "", .completed), .cols = 120, .row = "● Searched the web for “zig 0.17 release notes”" },
+        .{ .call = webSearchCallForTest(1, "exa_search", "zig 0.17 release notes", ",\"include_domains\":[\"github.com\",]", "", .completed), .cols = 120, .row = "● Searched the web for “zig 0.17 release notes”" },
         // fx's own web search keeps to sites in `allowed_domains`, which core
         // writes after the query.
         .{ .call = webSearchCallForTest(1, "web_search", "zig 0.17 release notes", ",\"allowed_domains\":[\"github.com\"]", " | allowed: github.com", .completed), .cols = 120, .row = "● Searched github.com for “zig 0.17 release notes”" },
@@ -4001,6 +4126,21 @@ test "web searches kept to different sites name the web, and each row names its 
         \\├ “github scraper import e… · github.com
         \\├ “mca21 company master data… · pypi.org
         \\└ “indian company registry data”
+    );
+}
+
+test "a web search whose row keeps core's words still counts its sites in the header" {
+    const alloc = std.testing.allocator;
+    // An empty query names nothing, so its row keeps core's words, but the
+    // search still kept to its own site.
+    const calls = [_]SearchCallForTest{
+        webSearchCallForTest(1, "exa_search", "zig 0.17 release notes", ",\"include_domains\":[\"github.com\"]", "", .completed),
+        webSearchCallForTest(2, "exa_search", "", ",\"include_domains\":[\"gitlab.com\"]", "", .completed),
+    };
+    try expectSearchRowsForTest(alloc, &calls, 120,
+        \\● Searched the web · 2 queries
+        \\├ “zig 0.17 release notes” · github.com
+        \\└ Searched
     );
 }
 
@@ -6141,6 +6281,9 @@ fn collectStoryRows(
 fn joinRepeatedRows(scratch: std.mem.Allocator, rows: *std.ArrayList(StoryRow)) !void {
     // Where the first row with each key went among the kept rows.
     var firsts: std.StringHashMapUnmanaged(usize) = .empty;
+    // Most finished rows have a key, such as each of a group of searches,
+    // so the map gets room for every row at once and does not grow.
+    try firsts.ensureTotalCapacity(scratch, @intCast(rows.items.len));
     var kept: usize = 0;
     for (rows.items) |row| {
         if (try repeatKey(scratch, &row)) |key| {
@@ -6176,6 +6319,9 @@ fn repeatKey(scratch: std.mem.Allocator, row: *const StoryRow) !?[]const u8 {
         else => {},
     }
     if (record.outcome != .completed or record.streaming or row.failures > 0 or row.tries > 1 or storyCallFailed(row.detail)) return null;
+    // A web search's row says only its words (`webSearchRowText`), so its
+    // key needs none of the rest of a row's work.
+    if (row.web_search) |call| return (try webSearchRowText(scratch, call, .lone)).phrase;
     const body = (try storyRowText(scratch, row, .{}, repeat_key_cols)).body;
     // A row whose command has not ended, such as a check's "Waiting for",
     // has not finished either.
@@ -6369,10 +6515,7 @@ fn storyRowText(scratch: std.mem.Allocator, row: *const StoryRow, style: Summary
     const agent_phrase = if (row.detail) |record| try subagentRowPhrase(scratch, full_phrase, record, row.starts) else null;
     // A web search's row takes its words from the call's arguments, since
     // core's status cuts a long query and names no site (`webSearchRowText`).
-    const search_text: ?WebSearchRowText = if (row.detail) |record|
-        if (try webSearchCall(scratch, record)) |call| try webSearchRowText(scratch, call, row.web_search_form) else null
-    else
-        null;
+    const search_text: ?WebSearchRowText = if (row.web_search) |call| try webSearchRowText(scratch, call, row.web_search_form) else null;
     const named_phrase = if (search_text) |search|
         search.phrase
     else if (try savedReadRowPhrase(scratch, row)) |saved|
@@ -7201,10 +7344,12 @@ fn writeGroupBlock(
     const retries = try collectStoryRetries(scratch, entries, status_indices, details, detail_indices);
     var unshown: std.AutoHashMapUnmanaged(u32, void) = .empty;
     var rows = try collectStoryRows(scratch, entries, status_indices, details, detail_indices, output_sources, focused_entry_id, &retries, &unshown);
+    var search_sites: SearchSites = .{};
+    try readWebSearches(scratch, rows.items, &search_sites);
     try joinRepeatedRows(scratch, &rows);
     // A group whose only calls name nothing yet shows nothing until they do.
     if (rows.items.len == 0 and unshown.count() > 0) return "";
-    var tally: StoryTally = .{};
+    var tally: StoryTally = .{ .search_sites = &search_sites };
     var focused_in_group = false;
     for (status_indices) |status_index| {
         const entry = entries[status_index];
@@ -14000,6 +14145,62 @@ test "story fields come from a JSON scan that skips values it does not need" {
     try std.testing.expect(jsonField(arena, "not json", "path") == null);
     try std.testing.expect(jsonField(arena, "{\"line_count\":1.5}", "line_count").? == .other);
     try std.testing.expectError(error.NotObject, jsonObjectField(arena, "\"text\"", "path"));
+}
+
+test "fields read in one scan are the ones each key reads alone" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const texts = [_][]const u8{
+        \\{"query":"zig","include_domains":["github.com"]}
+        ,
+        \\{ "include_domains" : [ "a.com" , "b.com" ] , "query" : "zig" , "num_results" : 8 }
+        ,
+        \\{"query":"first","query":"second","include_domains":[],"include_domains":["x.com"]}
+        ,
+        \\{"qu\u0065ry":"escaped name","include_domains":["git\u0068ub.com"]}
+        ,
+        // A value that does not decode, here a bad escape, fails only its
+        // own key.
+        \\{"query":"bad \u12","include_domains":["github.com"]}
+        ,
+        \\{"query":"top","request":{"query":"inner","include_domains":["x.com"]}}
+        ,
+        \\{"request":{"query":"inner"},"query":"top"}
+        ,
+        \\{"query":"top","request":"{\"query\":\"text\",\"include_domains\":[\"x.com\"]}"}
+        ,
+        \\{"query":"top","request":7}
+        ,
+        \\{"query":"zig","include_domains":["github.com"],}
+        ,
+        \\{"query":"zig" "include_domains":["github.com"]}
+        ,
+        \\{"query":"zig","include_domains":["github.com"]
+        ,
+        \\{"query":7,"include_domains":"github.com","agent":null}
+        ,
+        \\{"content":"{\"query\":\"no\"}","nested":{"query":"no"},"query":"yes"}
+        ,
+        \\[1,2]
+        ,
+        \\not json
+        ,
+        "",
+    };
+    const keys = [_][]const u8{ "query", "include_domains", "agent" };
+    for (texts) |text| {
+        errdefer std.debug.print("json: {s}\n", .{text});
+        var values: [keys.len]?JsonField = undefined;
+        jsonFields(arena, text, &keys, &values);
+        for (keys, values) |key, value| try std.testing.expectEqualDeep(jsonField(arena, text, key), value);
+    }
+    // The scan finds the fields, so the test above does not pass by
+    // finding none.
+    var values: [2]?JsonField = undefined;
+    jsonFields(arena, texts[1], keys[0..2], &values);
+    try std.testing.expectEqualStrings("zig", values[0].?.string);
+    try std.testing.expectEqualStrings("[ \"a.com\" , \"b.com\" ]", values[1].?.array);
 }
 
 test "session input alone gives no command count in the turn recap" {

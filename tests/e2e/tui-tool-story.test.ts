@@ -817,6 +817,27 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
+  "a provider search with a long query keeps its site, live and after resume",
+  async () => {
+    const finalText = "Searched the web.";
+    // One long word, and words with spaces, as a model writes a query.
+    for (const query of ["x".repeat(600), "zig ".repeat(150).trimEnd()]) {
+      const events = providerSearchEvents(`long_${query.length}`, [{ query, include_domains: ["github.com"] }], finalText);
+      const steps: StoryStep[] = [{ at: 0, response: () => fakeGatewaySse([...events.start, ...events.end]) }];
+      const { root, gateway, session, pane } = await runStory(steps, { prompt: "search the web", finalText, width: 120 });
+      // The row clips at the edge, and its site stays.
+      const row = `● Searched github.com for “${query}”`.slice(0, 119) + "…";
+      expect(searchGroup(paneLines(pane), "● Search")).toEqual([row]);
+      await session.kill();
+      sessions.splice(sessions.indexOf(session), 1);
+      const { lines: resumedLines } = await resumeStory(root, gateway, finalText, undefined, { ready: /^● Search/m, width: 120 });
+      expect(searchGroup(resumedLines, "● ")).toEqual([row]);
+    }
+  },
+  TIMEOUT * 4,
+);
+
+test.skipIf(!tmuxAvailable())(
   "edits run through toolbox keep their counts after resume",
   async () => {
     const run = (from: string, to: string) => ({ name: "toolbox", input: { run: "edit_file", arguments: { path: "desktop/src/main.ts", old_string: from, new_string: to } } });
