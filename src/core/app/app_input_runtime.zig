@@ -1955,7 +1955,7 @@ pub fn Runtime(comptime App: type) type {
                     if (try submitExplicitModelSelection(
                         app,
                         agent,
-                        resolveExplicitModelSelection(app, app.input_runtime.edit_state.input.items),
+                        parseExplicitModelSelection(app.input_runtime.edit_state.input.items),
                     )) return;
                     // A Ctrl+P flow's or a card's borrowed composer holds only
                     // a picker query. Submitting it as a prompt or command
@@ -3462,14 +3462,8 @@ pub fn Runtime(comptime App: type) type {
             return false;
         }
 
-        fn resolveExplicitModelSelection(app: *App, input: []const u8) ExplicitModelSelectionParse {
-            return switch (parseExplicitModelSelection(input)) {
-                .selection => |selection| validateExplicitModelSelection(selection, model_capabilities.resolveForApp(App, app, selection.model)),
-                .none => .none,
-                .invalid => .invalid,
-            };
-        }
-
+        /// Validates a typed `/model <id> <effort> [speed]` and applies it. The model's
+        /// capabilities are read once, for the validation and the apply alike.
         fn submitExplicitModelSelection(
             app: *App,
             agent: *AppAgent,
@@ -3477,32 +3471,41 @@ pub fn Runtime(comptime App: type) type {
         ) !bool {
             switch (parsed) {
                 .none => return false,
-                .invalid => {
-                    try app.writeDomainNotice(.{
-                        .topic = "",
-                        .tone = .@"error",
-                        .body = "usage: /model <id> <effort> [normal|fast|ultrafast]",
-                    }, true);
-                },
+                .invalid => try writeExplicitModelUsage(app),
                 .selection => |selection| {
-                    // `selection.model` points into the composer, which is
-                    // cleared before the choice applies: the choice gives a
-                    // card's stashed draft back in its place.
-                    const model = try app.alloc.dupe(u8, selection.model);
-                    defer app.alloc.free(model);
-                    app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                    try session_commands.Commands(App).selectModelFromPicker(
-                        app,
-                        agent,
-                        model,
-                        selection.effort,
-                        selection.fast_mode,
-                        selection.ultrafast_mode,
-                    );
+                    const capabilities = model_capabilities.resolveForApp(App, app, selection.model);
+                    switch (validateExplicitModelSelection(selection, capabilities)) {
+                        .selection => {
+                            // `selection.model` points into the composer, which is
+                            // cleared before the choice applies: the choice gives a
+                            // card's stashed draft back in its place.
+                            const model = try app.alloc.dupe(u8, selection.model);
+                            defer app.alloc.free(model);
+                            app.input_runtime.inputResetState().clearCurrent(app.alloc);
+                            try session_commands.Commands(App).selectModelFromPickerFrom(
+                                app,
+                                agent,
+                                model,
+                                capabilities,
+                                selection.effort,
+                                selection.fast_mode,
+                                selection.ultrafast_mode,
+                            );
+                        },
+                        .none, .invalid => try writeExplicitModelUsage(app),
+                    }
                 },
             }
             app.shell.render_requests.request(.footer);
             return true;
+        }
+
+        fn writeExplicitModelUsage(app: *App) !void {
+            try app.writeDomainNotice(.{
+                .topic = "",
+                .tone = .@"error",
+                .body = "usage: /model <id> <effort> [normal|fast|ultrafast]",
+            }, true);
         }
 
         fn bindSelectedSlashSkill(app: *App, selected_index: usize) !bool {
@@ -4586,6 +4589,7 @@ const RoutingFakeApp = struct {
     terminal: shell_runtime.TerminalState = .{},
     subagents: RoutingSubagents = .{},
     permission_engine: permissions.PermissionEngine = .{},
+    capability_reads: usize = 0,
     upgrader: RoutingUpgradeStatus = .{},
     instances: struct {
         agents_menu: struct {
@@ -4851,6 +4855,7 @@ const RoutingFakeApp = struct {
     }
 
     pub fn resolvedModelCapabilities(self: *RoutingFakeApp, model: []const u8) model_capabilities.Capabilities {
+        self.capability_reads += 1;
         var capabilities = model_capabilities.capabilitiesForModel(model);
         if (self.gateway_metadata_model) |metadata_model| {
             if (std.mem.eql(u8, metadata_model, model)) {
@@ -7628,6 +7633,99 @@ test "model picker spaces do not commit before enter" {
         "/model anthropic/claude-sonnet-4.6 auto",
         app.input_runtime.edit_state.input.items,
     );
+}
+
+test "model picker space from effort reads the picked model's capabilities once" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const efforts = [_]types.ReasoningEffort{types.ReasoningEffort.literal("high")};
+    app.setGatewayControls("anthropic/claude-sonnet-4.6", &efforts, false);
+
+    try app.input_runtime.textReplacementState().replace(
+        alloc,
+        "/model anthropic/claude-sonnet-4.6 high",
+    );
+    try app.input_runtime.picker.beginModelPickerFlow(
+        alloc,
+        "anthropic/claude-sonnet-4.6",
+        0,
+        false,
+        false,
+        .effort,
+    );
+    app.capability_reads = 0;
+
+    // The model has no speed stage, so the space does not open one.
+    try std.testing.expect(!try input_completion_runtime.CompletionRuntime(RoutingFakeApp).advanceModelPickerOnSpace(&app, (&app).agent()));
+    try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
+}
+
+test "model picker submit from effort reads the picked model's capabilities once" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const efforts = [_]types.ReasoningEffort{types.ReasoningEffort.literal("high")};
+    app.setGatewayControls("anthropic/claude-sonnet-4.6", &efforts, false);
+
+    try app.input_runtime.textReplacementState().replace(
+        alloc,
+        "/model anthropic/claude-sonnet-4.6 high",
+    );
+    try app.input_runtime.picker.beginModelPickerFlow(
+        alloc,
+        "anthropic/claude-sonnet-4.6",
+        0,
+        false,
+        false,
+        .effort,
+    );
+    app.capability_reads = 0;
+
+    try std.testing.expect(try input_completion_runtime.CompletionRuntime(RoutingFakeApp).submitModelPicker(&app, (&app).agent()));
+    try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
+}
+
+test "model picker submit from speed reads the picked model's capabilities once" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const efforts = [_]types.ReasoningEffort{types.ReasoningEffort.literal("high")};
+    app.setGatewayControls("anthropic/claude-opus-4.7", &efforts, true);
+
+    try app.input_runtime.textReplacementState().replace(
+        alloc,
+        "/model anthropic/claude-opus-4.7 auto ",
+    );
+    try app.input_runtime.picker.beginModelPickerFlow(
+        alloc,
+        "anthropic/claude-opus-4.7",
+        0,
+        false,
+        false,
+        .fast,
+    );
+    app.capability_reads = 0;
+
+    try std.testing.expect(try input_completion_runtime.CompletionRuntime(RoutingFakeApp).submitModelPicker(&app, (&app).agent()));
+    try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
+}
+
+test "model picker typed explicit selection reads the picked model's capabilities once" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const efforts = [_]types.ReasoningEffort{types.ReasoningEffort.literal("high")};
+    app.setGatewayControls("anthropic/claude-opus-4.7", &efforts, true);
+
+    try app.input_runtime.textReplacementState().replace(
+        alloc,
+        "/model anthropic/claude-opus-4.7 high",
+    );
+    app.capability_reads = 0;
+
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
+    try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
 }
 
 test "model picker enter commits normal speed from the speed stage" {

@@ -1228,7 +1228,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                     const capabilities = model_capabilities.resolveForApp(App, app, model);
                     const effort = model_capabilities.reasoningEffortAtIndex(capabilities, app.input_runtime.picker.model_picker_effort_index);
                     const effort_index = model_capabilities.reasoningEffortIndex(capabilities, effort);
-                    const speed = selectedSpeedCompletion(app) orelse return;
+                    const speed = selectedSpeedCompletion(app, capabilities) orelse return;
                     try setModelComposerText(app, "/model {s} {s} {s}", .{ model, effort.label(), speed.label });
                     try app.input_runtime.picker.beginModelPickerFlow(app.alloc, model, effort_index, speed.fast_mode, speed.ultrafast_mode, .fast);
                 },
@@ -1251,8 +1251,9 @@ pub fn CompletionRuntime(comptime App: type) type {
                     if (!app.input_runtime.picker.hasPendingModelPickerSelection()) return false;
                     const model = try app.alloc.dupe(u8, app.input_runtime.picker.model_picker_pending_model.items);
                     defer app.alloc.free(model);
-                    const effort = exactEffortCompletion(app, model, query.query) orelse return false;
-                    const capabilities = pickerCapabilities(app, model);
+                    const raw = model_capabilities.resolveForApp(App, app, model);
+                    const effort = exactEffortCompletionFrom(raw, query.query) orelse return false;
+                    const capabilities = pickerCapabilitiesFrom(model, raw);
                     if (!capabilities.supports_fast_mode and !capabilities.supports_ultrafast_mode) return false;
 
                     try setModelComposerText(app, "/model {s} {s} ", .{ model, effort.label() });
@@ -1295,17 +1296,18 @@ pub fn CompletionRuntime(comptime App: type) type {
                     if (!app.input_runtime.picker.hasPendingModelPickerSelection()) return false;
                     const model = try app.alloc.dupe(u8, app.input_runtime.picker.model_picker_pending_model.items);
                     defer app.alloc.free(model);
-                    const effort = selectedEffortCompletion(app) orelse {
+                    const raw = model_capabilities.resolveForApp(App, app, model);
+                    const effort = selectedEffortCompletionFrom(app, raw) orelse {
                         app.shell.render_requests.request(.footer);
                         return true;
                     };
-                    const capabilities = pickerCapabilities(app, model);
+                    const capabilities = pickerCapabilitiesFrom(model, raw);
                     if (capabilities.supports_fast_mode) {
                         try setModelComposerText(app, "/model {s} {s} ", .{ model, effort.label() });
                         try app.input_runtime.picker.beginModelPickerFlow(app.alloc, model, model_capabilities.reasoningEffortIndex(capabilities, effort), true, false, .fast);
                     } else {
                         app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                        try session_commands.Commands(App).selectModelFromPicker(app, agent, model, effort, pickerFastMode(app, agent, model), false);
+                        try session_commands.Commands(App).selectModelFromPickerFrom(app, agent, model, raw, effort, pickerFastMode(app, agent, model), false);
                     }
                     app.shell.render_requests.request(.footer);
                     return true;
@@ -1314,13 +1316,14 @@ pub fn CompletionRuntime(comptime App: type) type {
                     if (!app.input_runtime.picker.hasPendingModelPickerSelection()) return false;
                     const model = try app.alloc.dupe(u8, app.input_runtime.picker.model_picker_pending_model.items);
                     defer app.alloc.free(model);
-                    const speed = selectedSpeedCompletion(app) orelse {
+                    const capabilities = model_capabilities.resolveForApp(App, app, model);
+                    const speed = selectedSpeedCompletion(app, capabilities) orelse {
                         app.shell.render_requests.request(.footer);
                         return true;
                     };
-                    const effort = model_capabilities.reasoningEffortAtIndex(model_capabilities.resolveForApp(App, app, model), app.input_runtime.picker.model_picker_effort_index);
+                    const effort = model_capabilities.reasoningEffortAtIndex(capabilities, app.input_runtime.picker.model_picker_effort_index);
                     app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                    try session_commands.Commands(App).selectModelFromPicker(app, agent, model, effort, speed.fast_mode, speed.ultrafast_mode);
+                    try session_commands.Commands(App).selectModelFromPickerFrom(app, agent, model, capabilities, effort, speed.fast_mode, speed.ultrafast_mode);
                     app.shell.render_requests.request(.footer);
                     return true;
                 },
@@ -1492,9 +1495,14 @@ pub fn CompletionRuntime(comptime App: type) type {
         /// credit does not pay for Fast mode, so for a team with Token Pass
         /// its models offer none, and the picker has no speed stage for them.
         fn pickerCapabilities(app: *App, model: []const u8) model_capabilities.Capabilities {
-            var capabilities = model_capabilities.resolveForApp(App, app, model);
-            capabilities.supports_fast_mode = token_pass.offersFastMode(token_pass_team.paysFor(model), capabilities.supports_fast_mode);
-            return capabilities;
+            return pickerCapabilitiesFrom(model, model_capabilities.resolveForApp(App, app, model));
+        }
+
+        /// `pickerCapabilities` from `capabilities`, the model's read by the caller.
+        fn pickerCapabilitiesFrom(model: []const u8, capabilities: model_capabilities.Capabilities) model_capabilities.Capabilities {
+            var offered = capabilities;
+            offered.supports_fast_mode = token_pass.offersFastMode(token_pass_team.paysFor(model), capabilities.supports_fast_mode);
+            return offered;
         }
 
         /// The agent a picker pick applies to: the one a wait card or worker
@@ -1606,15 +1614,23 @@ pub fn CompletionRuntime(comptime App: type) type {
             query: []const u8,
             out: *[types.ReasoningEffort.max_options + 1]types.ReasoningEffort,
         ) usize {
-            const capabilities = model_capabilities.resolveForApp(App, app, model orelse return 0);
+            return effortCompletionValuesFrom(model_capabilities.resolveForApp(App, app, model orelse return 0), query, out);
+        }
+
+        /// The levels `capabilities` offers that match `query`.
+        fn effortCompletionValuesFrom(
+            capabilities: model_capabilities.Capabilities,
+            query: []const u8,
+            out: *[types.ReasoningEffort.max_options + 1]types.ReasoningEffort,
+        ) usize {
             const count = model_capabilities.reasoningEffortOptionCount(capabilities);
             var efforts: [effort_menu.max_options]types.ReasoningEffort = undefined;
             for (efforts[0..count], 0..) |*effort, i| effort.* = model_capabilities.reasoningEffortAtIndex(capabilities, i);
             return effort_menu.filterLevels(efforts[0..count], query, out);
         }
 
-        fn exactEffortCompletion(app: *App, model: ?[]const u8, raw_query: []const u8) ?types.ReasoningEffort {
-            const capabilities = model_capabilities.resolveForApp(App, app, model orelse return null);
+        /// The level the query names exactly, when `capabilities` offers it.
+        fn exactEffortCompletionFrom(capabilities: model_capabilities.Capabilities, raw_query: []const u8) ?types.ReasoningEffort {
             if (capabilities.reasoning_efforts.len == 0) return null;
             const query = std.mem.trim(u8, raw_query, " \t");
             const effort = types.ReasoningEffort.parseDisplayLabel(query) orelse return null;
@@ -1625,13 +1641,20 @@ pub fn CompletionRuntime(comptime App: type) type {
         fn selectedEffortCompletion(app: *App) ?types.ReasoningEffort {
             const query = app.input_runtime.picker.activeModelPickerQuery(&app.input_runtime.edit_state) orelse return null;
             if (query.stage != .effort) return null;
+            const model = effortPickerModel(app, query.command) orelse return null;
+            return selectedEffortCompletionFrom(app, model_capabilities.resolveForApp(App, app, model));
+        }
+
+        /// `selectedEffortCompletion` for the model whose levels `capabilities` describes, read once by the caller.
+        fn selectedEffortCompletionFrom(app: *App, capabilities: model_capabilities.Capabilities) ?types.ReasoningEffort {
+            const query = app.input_runtime.picker.activeModelPickerQuery(&app.input_runtime.edit_state) orelse return null;
+            if (query.stage != .effort) return null;
 
             const normalized_query = std.mem.trim(u8, query.query, " \t");
-            const model = effortPickerModel(app, query.command);
-            if (exactEffortCompletion(app, model, normalized_query)) |effort| return effort;
+            if (exactEffortCompletionFrom(capabilities, normalized_query)) |effort| return effort;
 
             var values: [types.ReasoningEffort.max_options + 1]types.ReasoningEffort = undefined;
-            const count = effortCompletionValues(app, model, normalized_query, &values);
+            const count = effortCompletionValuesFrom(capabilities, normalized_query, &values);
             if (count == 0) return null;
             return values[app.input_runtime.picker.model_picker_effort_index % count];
         }
@@ -1696,13 +1719,14 @@ pub fn CompletionRuntime(comptime App: type) type {
             return null;
         }
 
-        fn selectedSpeedCompletion(app: *App) ?SpeedSelection {
+        /// The speed the `/model` speed column highlights. `capabilities` is the picked model's, read once by the caller.
+        fn selectedSpeedCompletion(app: *App, capabilities: model_capabilities.Capabilities) ?SpeedSelection {
             const query = app.input_runtime.picker.activeModelPickerQuery(&app.input_runtime.edit_state) orelse return null;
             if (query.stage != .fast) return null;
 
             const normalized_query = std.mem.trim(u8, query.query, " \t");
             var labels: [3][]const u8 = undefined;
-            const count = speedPickerLabels(app, normalized_query, &labels);
+            const count = speedPickerLabelsFrom(capabilities, normalized_query, &labels);
             if (count == 0) return null;
             if (speedSelection(normalized_query)) |selection| {
                 for (labels[0..count]) |label| {
@@ -1932,6 +1956,8 @@ const ModelPickerCompletionTestApp = struct {
     screen_owner: ?*ModelPickerTestAgent = null,
     model_choice_target: ?*ModelPickerTestAgent = null,
     selected_model: std.ArrayList(u8) = .empty,
+    shell: struct { render_requests: render_request.RenderRequestState = .{} } = .{},
+    capability_reads: usize = 0,
 
     fn deinit(self: *ModelPickerCompletionTestApp) void {
         if (self.hidden_agent.session_persistence.session_preferences) |*preferences| preferences.deinit(self.alloc);
@@ -1939,7 +1965,8 @@ const ModelPickerCompletionTestApp = struct {
         self.input_runtime.deinit(self.alloc);
     }
 
-    pub fn resolvedModelCapabilities(_: *const ModelPickerCompletionTestApp, _: []const u8) model_capabilities.Capabilities {
+    pub fn resolvedModelCapabilities(self: *ModelPickerCompletionTestApp, _: []const u8) model_capabilities.Capabilities {
+        self.capability_reads += 1;
         return .{
             .reasoning_efforts = .fromSlice(&.{
                 types.ReasoningEffort.literal("future-tier"),
@@ -2112,6 +2139,18 @@ test "model picker step back from speed starts on the choice target's ultrafast 
     try openModelPickerSpeedStageForTest(rt, alloc, &app);
     try std.testing.expect(try rt.stepBackModelPicker(&app, &app.main_agent));
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.model_picker_fast_index);
+}
+
+test "model picker speed autocomplete reads the picked model's capabilities once" {
+    const alloc = std.testing.allocator;
+    const rt = CompletionRuntime(ModelPickerCompletionTestApp);
+    var app = ModelPickerCompletionTestApp{ .alloc = alloc };
+    defer app.deinit();
+    try openModelPickerSpeedStageForTest(rt, alloc, &app);
+    app.capability_reads = 0;
+
+    try rt.autocompleteModelPickerSelection(&app);
+    try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
 }
 
 test "inline slash completion uses the shared visible suffix and acceptance path" {
