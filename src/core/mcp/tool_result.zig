@@ -2,6 +2,8 @@ const std = @import("std");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const json_depth = @import("../shared/json_depth.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
+const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const tool_result_cut_marker = @import("../shared/tool_result_cut_marker.zig");
 const tool_result_limits = @import("../tooling/tool_result_limits.zig");
@@ -746,8 +748,9 @@ fn serialize_cut(
 
 /// The longest start of `text`, ending in the cut marker, whose truncated
 /// envelope fits `max_tool_result_bytes`, or the marker alone when none does.
-/// Each try is measured and dropped, so the search holds one try at a time.
-/// The text lives in `arena`.
+/// Each try is measured from the slices it would join, so the search builds
+/// and traces only the text it returns (test "the cut of an answer over the
+/// cap writes one trace line, not one per try"). The text lives in `arena`.
 fn fitted_text(
     arena: Allocator,
     server_name: []const u8,
@@ -761,16 +764,14 @@ fn fitted_text(
         .{ server_name, tool_name, original_bytes, max_tool_result_bytes },
     );
     const truncation_source = if (text.len == 0) marker else text;
-    var tries = std.heap.ArenaAllocator.init(arena);
-    defer tries.deinit();
     var low: usize = 0;
     var high: usize = @min(truncation_source.len + marker.len, max_tool_result_bytes);
     var best_bytes: ?usize = null;
     while (low <= high) {
-        _ = tries.reset(.retain_capacity);
         const mid = low + (high - low) / 2;
-        const inner = try truncated_text(tries.allocator(), truncation_source, mid, marker, tool_name);
-        if (truncated_envelope_length(server_name, tool_name, inner, original_bytes, max_tool_result_bytes) <= max_tool_result_bytes) {
+        const parts = tool_result_limits.truncatedParts(truncation_source, mid, marker);
+        const pieces: []const []const u8 = if (parts.cut) &.{ parts.kept, marker } else &.{parts.kept};
+        if (truncated_envelope_length(server_name, tool_name, pieces, original_bytes, max_tool_result_bytes) <= max_tool_result_bytes) {
             best_bytes = mid;
             low = mid + 1;
         } else {
@@ -779,13 +780,9 @@ fn fitted_text(
         }
     }
     const fitting_bytes = best_bytes orelse return marker;
-    return truncated_text(arena, truncation_source, fitting_bytes, marker, tool_name);
-}
-
-fn truncated_text(arena: Allocator, text: []const u8, max_bytes: usize, marker: []const u8, tool_name: []const u8) ![]const u8 {
     return tool_result_limits.truncateText(arena, .{
-        .text = text,
-        .max_bytes = max_bytes,
+        .text = truncation_source,
+        .max_bytes = fitting_bytes,
         .marker = marker,
         .trace_scope = "mcp",
         .trace_label = tool_name,
@@ -909,24 +906,26 @@ fn build_truncated_envelope(
 ) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    try write_truncated_envelope(&out.writer, server_name, tool_name, text, original_bytes, cap_bytes);
+    try write_truncated_envelope(&out.writer, server_name, tool_name, &.{text}, original_bytes, cap_bytes);
     return try out.toOwnedSlice();
 }
 
-/// The length of `build_truncated_envelope`'s envelope, counted without keeping it.
-fn truncated_envelope_length(server_name: []const u8, tool_name: []const u8, text: []const u8, original_bytes: usize, cap_bytes: usize) usize {
+/// The length of `build_truncated_envelope`'s envelope of the text the
+/// pieces join, counted without joining or keeping it.
+fn truncated_envelope_length(server_name: []const u8, tool_name: []const u8, text_pieces: []const []const u8, original_bytes: usize, cap_bytes: usize) usize {
     var buffer: [256]u8 = undefined;
     var counter: std.Io.Writer.Discarding = .init(&buffer);
     // A discarding writer never fails.
-    write_truncated_envelope(&counter.writer, server_name, tool_name, text, original_bytes, cap_bytes) catch unreachable;
+    write_truncated_envelope(&counter.writer, server_name, tool_name, text_pieces, original_bytes, cap_bytes) catch unreachable;
     return @intCast(counter.fullCount());
 }
 
+/// Writes the envelope of the text that `text_pieces` join, as one JSON string.
 fn write_truncated_envelope(
     writer: *std.Io.Writer,
     server_name: []const u8,
     tool_name: []const u8,
-    text: []const u8,
+    text_pieces: []const []const u8,
     original_bytes: usize,
     cap_bytes: usize,
 ) std.Io.Writer.Error!void {
@@ -934,9 +933,9 @@ fn write_truncated_envelope(
     try std.json.Stringify.value(server_name, .{}, writer);
     try writer.writeAll(",\"tool\":");
     try std.json.Stringify.value(tool_name, .{}, writer);
-    try writer.writeAll(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":");
-    try std.json.Stringify.value(text, .{}, writer);
-    try writer.writeAll("}],\"truncated\":true,\"original_bytes\":");
+    try writer.writeAll(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"");
+    for (text_pieces) |piece| try std.json.Stringify.encodeJsonStringChars(piece, .{}, writer);
+    try writer.writeAll("\"}],\"truncated\":true,\"original_bytes\":");
     try writer.print("{d}", .{original_bytes});
     try writer.writeAll(",\"cap_bytes\":");
     try writer.print("{d}", .{cap_bytes});
@@ -2222,6 +2221,36 @@ fn fuzz_envelope_data(arena: Allocator, envelope: []const u8) ![]const u8 {
     try std.json.Stringify.value(result, .{}, &out.writer);
     try out.writer.writeByte('\n');
     return out.written();
+}
+
+test "the cut of an answer over the cap writes one trace line, not one per try" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "cut.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "mcp");
+
+    const cap_bytes = 64 * 1024;
+    const text = try alloc.alloc(u8, cap_bytes + 4096);
+    defer alloc.free(text);
+    @memset(text, 'p');
+    const content = try alloc.print("[{{\"type\":\"text\",\"text\":\"{s}\"}}]", .{text});
+    defer alloc.free(content);
+    const data = try commandData(alloc, .{ .server_name = "srv", .tool_name = "mcp_srv_tool", .content_json = content, .structured_json = null, .is_error = false, .max_bytes = cap_bytes });
+    defer alloc.free(data.model_output);
+    try std.testing.expect(std.mem.endsWith(u8, data.model_output, "cap is 65536 bytes]\n"));
+
+    debug_trace.shutdown();
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 1024 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expectEqual(1, std.mem.count(u8, trace, "model-facing tool result truncated"));
 }
 
 test "a command's data is the data of the envelope that holds every content item, within its cap, on fuzzed answers" {
