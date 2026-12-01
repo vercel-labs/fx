@@ -55,7 +55,7 @@ import {
   turnSettled,
   shellQuote,
 } from "./tmux-helpers";
-import { childLines, childWork, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
+import { childLines, childWork, parseCompleteJsonlLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
 import { expectPermissionModeContext } from "./permission-mode-context";
 import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
 
@@ -10453,7 +10453,8 @@ async function startWarmingSession(
 const isPing = (request: WarmRequest) => JSON.parse(request.body).maxOutputTokens === 1;
 
 // The saved session's cache-read total: the largest `set usage` value in
-// its log, since each one holds the running totals.
+// its log, since each one holds the running totals. A line fx is still
+// appending is left out, so the total may be polled while fx runs.
 function savedCacheReadTotal(home: string): number {
   let total = 0;
   const visit = (dir: string) => {
@@ -10461,9 +10462,9 @@ function savedCacheReadTotal(home: string): number {
       const path = join(dir, entry.name);
       if (entry.isDirectory()) visit(path);
       else if (entry.name === "log.jsonl") {
-        for (const line of readFileSync(path, "utf8").split("\n")) {
-          if (!line.includes('"key":"usage"')) continue;
-          total = Math.max(total, JSON.parse(line).value?.cache_read_tokens ?? 0);
+        for (const line of parseCompleteJsonlLines<{ key?: string; value?: { cache_read_tokens?: number } }>(readFileSync(path, "utf8"))) {
+          if (line.key !== "usage") continue;
+          total = Math.max(total, line.value?.cache_read_tokens ?? 0);
         }
       }
     }
@@ -10471,6 +10472,27 @@ function savedCacheReadTotal(home: string): number {
   visit(join(home, ".fx", "sessions"));
   return total;
 }
+
+test("the saved cache-read total leaves out a line fx is still appending", () => {
+  const home = mkdtempSync(join(tmpdir(), "fx-cache-total-log-"));
+  try {
+    const folder = join(home, ".fx", "sessions", "v2", "ABCDEFGHIJKL");
+    mkdirSync(folder, { recursive: true });
+    const other = '{"v":1,"seq":1,"kind":"item","type":"user"}\n';
+    const usage = (cacheRead: number) => `{"v":1,"seq":2,"kind":"set","key":"usage","value":{"cache_read_tokens":${cacheRead}}}\n`;
+    // A whole log, as before.
+    writeFileSync(join(folder, "log.jsonl"), other + usage(1_000));
+    expect(savedCacheReadTotal(home)).toBe(1_000);
+    // The same log with the next line half written.
+    writeFileSync(join(folder, "log.jsonl"), other + usage(1_000) + '{"v":1,"seq":3,"kind":"set","key":"usage","val');
+    expect(savedCacheReadTotal(home)).toBe(1_000);
+    // A whole line with no newline yet is still being appended, so it is left out too.
+    writeFileSync(join(folder, "log.jsonl"), other + usage(1_000) + usage(2_000).trimEnd());
+    expect(savedCacheReadTotal(home)).toBe(1_000);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
 
 test.skipIf(!tmuxAvailable())("an idle Claude session pings its exact last request until the cap, and the next prompt saves their usage", async () => {
   const { home, trace, stderr, requests } = await startWarmingSession("idle");
