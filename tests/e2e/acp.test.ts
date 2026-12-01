@@ -20083,3 +20083,91 @@ test(
   },
   TIMEOUT,
 );
+
+test(
+  "FXC-2576: ACP live tool_call_update and session/load replay show web_fetch invalid field text plain, alone and in a parallel batch",
+  async () => {
+    const root = createIsolatedRoot("fx-acp-fxc2576-");
+    writeFileSync(join(root.workspace, "a.txt"), "hello\n");
+    const badFetch = { url: "https://example.com", 'bad"field': 1 };
+    let step = 0;
+    const gateway = startDynamicFakeGateway(() => {
+      step += 1;
+      if (step === 1) return fakeGatewayToolCall("call_fetch_quote", "web_fetch", badFetch);
+      if (step === 3) {
+        return fakeGatewaySse([
+          { type: "tool-call", toolCallId: "par_read", toolName: "read_file", input: { path: "a.txt" } },
+          { type: "tool-call", toolCallId: "par_fetch", toolName: "web_fetch", input: badFetch },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+      return finalText(`FXC2576_ACP_DONE_${step}`);
+    });
+    const plain = 'web_fetch field \\"bad\\"field\\" is not allowed';
+    const updatesFor = (messages: any[], id: string) =>
+      messages
+        .filter((n: any) => n.params?.update?.sessionUpdate === "tool_call_update" && n.params?.update?.toolCallId === id)
+        .map((n: any) => JSON.stringify(n.params.update));
+    const expectPlain = (updates: string[]) => {
+      expect(updates.some((u) => u.includes(plain))).toBe(true);
+      expect(updates.some((u) => u.includes("bad&quot;field"))).toBe(false);
+    };
+
+    let client: AcpClient | undefined;
+    let reloaded: AcpClient | undefined;
+    try {
+      client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+      const sessionId = await startAutoSession(client);
+
+      const alone = await runPrompt(client, "Fetch it.", TIMEOUT);
+      expect(alone.promptResult.result.stopReason).toBe("end_turn");
+      expectPlain(updatesFor(alone.messages, "call_fetch_quote"));
+
+      const batch = await runPrompt(client, "Read and fetch.", TIMEOUT);
+      expect(batch.promptResult.result.stopReason).toBe("end_turn");
+      expectPlain(updatesFor(batch.messages, "par_fetch"));
+
+      // The model still reads the scalar-encoded text.
+      expect(gateway.requests.length).toBe(4);
+      for (const index of [1, 3]) {
+        expect(gateway.requests[index]!.body).toContain('web_fetch field \\"bad&quot;field\\" is not allowed');
+      }
+
+      client.endStdin();
+      expect(await client.waitForExit()).toBe(0);
+      client = undefined;
+
+      const logBytes = readFileSync(join(root.home, ".fx", "sessions", "v2", sessionId, "log.jsonl"), "utf8");
+      expect(logBytes.split("\n").filter((line) => line.includes('"type":"tool_display_output"')).length).toBe(2);
+
+      reloaded = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+      await reloaded.request("initialize", { protocolVersion: 1 }, 10);
+      reloaded.send({
+        jsonrpc: "2.0",
+        id: 11,
+        method: "session/load",
+        params: { sessionId, mcpServers: [] },
+      });
+      const replayed: any[] = [];
+      let loaded: any = null;
+      const deadline = Date.now() + TIMEOUT;
+      while (Date.now() < deadline) {
+        const msg = await reloaded.readLine(Math.min(30_000, Math.max(1_000, deadline - Date.now()))) as any;
+        if (msg.id === 11 && (msg.result !== undefined || msg.error !== undefined)) {
+          loaded = msg;
+          break;
+        }
+        replayed.push(msg);
+      }
+      expect(loaded?.error).toBeUndefined();
+      expectPlain(updatesFor(replayed, "call_fetch_quote"));
+      expectPlain(updatesFor(replayed, "par_fetch"));
+    } finally {
+      await client?.close();
+      await reloaded?.close();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT,
+);

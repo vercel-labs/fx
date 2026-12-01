@@ -2959,7 +2959,14 @@ test "terminal request normalization cleans every partial allocation failure" {
 
 const LiveToolAuthorityResolution = union(enum) {
     resolved: runtime_deps.ResolvedLiveToolAuthority,
-    tool_failure: []const u8,
+    tool_failure: LiveTargetFailure,
+};
+
+/// A target resolution failure of a live-authority call: the model's
+/// scalar-encoded text and, when it differs, the plain text people see.
+const LiveTargetFailure = struct {
+    model: []const u8,
+    display: ?[]const u8 = null,
 };
 
 fn resolveLiveToolAuthority(
@@ -2978,9 +2985,9 @@ fn resolveLiveToolAuthority(
             call,
             advertised_dynamic_tool_names,
         ) catch |err| {
-        const failure = (try tooling_tool_admission.permissionTargetResolutionFailureMessage(arena, call, err)) orelse return err;
+        const failure = (try tooling_tool_admission.permissionTargetResolutionFailureMessageTexts(arena, call, err)) orelse return err;
         debug_trace.logf("permission", "event=live_authority_target_failure call_id={s} tool_name={s} err={s}", .{ call.id, call.name, @errorName(err) });
-        return .{ .tool_failure = failure };
+        return .{ .tool_failure = .{ .model = failure.model, .display = failure.display } };
     };
     const target_kind = try tooling_tool_admission.permissionTargetKindForCallWithRegistry(
         deps.tool_registry,
@@ -3221,14 +3228,24 @@ fn prepareDeferredDynamicCandidate(
     };
 }
 
-fn preparedTerminalModelOutput(
+/// The result a parallel batch records for a call its preparation already
+/// finished: the model's text and, when it differs, the plain text people
+/// see in the TUI, ACP, and the saved session.
+fn preparedTerminalExecution(
     alloc: Allocator,
     tool_registry: tool_dispatch.Registry,
     call: ToolCall,
     terminal: tool_preparation.Terminal,
-) Allocator.Error![]const u8 {
+) Allocator.Error!ToolExecutionResult {
     const outputs = try preparedTerminalOutputs(alloc, tool_registry, call, terminal);
-    return outputs.model;
+    return .{
+        .status = switch (terminal.status) {
+            .success => .success,
+            .failure => .failure,
+        },
+        .model_output = outputs.model,
+        .display_output = outputs.display,
+    };
 }
 
 fn preparedTerminalOutputs(
@@ -3260,22 +3277,53 @@ test "a prepared call of a tool fx does not know names it as visible text" {
         .{ .name = "a\x00b\r\nc", .shown = "Unsupported tool: a&#x00;b&#x0d;&#x0a;c" },
     };
     for (cases) |case| {
-        const shown = try preparedTerminalModelOutput(
+        const shown = try preparedTerminalExecution(
             arena,
             empty_registry,
             .{ .id = "odd-tool", .name = case.name, .arguments_json = "{}" },
             .{ .kind = .unsupported },
         );
-        try std.testing.expectEqualStrings(case.shown, shown);
+        try std.testing.expectEqualStrings(case.shown, shown.model_output);
     }
     // A terminal that already carries the model's text is passed on as it is.
     const kept = try arena.dupe(u8, "Tool arguments are invalid.");
-    try std.testing.expectEqualStrings("Tool arguments are invalid.", try preparedTerminalModelOutput(
+    const passed = try preparedTerminalExecution(
         arena,
         empty_registry,
         .{ .id = "x", .name = "read_file", .arguments_json = "{}" },
         .{ .kind = .validation_failure, .model_output = kept },
-    ));
+    );
+    try std.testing.expectEqualStrings("Tool arguments are invalid.", passed.model_output);
+    try std.testing.expectEqual(@as(?[]const u8, null), passed.display_output);
+}
+
+test "FXC-2576: a prepared terminal keeps its plain display text beside the model text" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const empty_registry = tool_dispatch.Registry{};
+
+    const model = try arena.dupe(u8, "web_fetch field \"bad&quot;field\" is not allowed");
+    const plain = try arena.dupe(u8, "web_fetch field \"bad\"field\" is not allowed");
+    const validation = try preparedTerminalExecution(
+        arena,
+        empty_registry,
+        .{ .id = "call_fetch", .name = "web_fetch", .arguments_json = "{}" },
+        .{ .kind = .validation_failure, .model_output = model, .display_output = plain },
+    );
+    try std.testing.expectEqual(runtime_tool_contracts.ToolExecutionStatus.failure, validation.status);
+    try std.testing.expectEqualStrings(model, validation.model_output);
+    try std.testing.expectEqualStrings(plain, validation.display_output.?);
+
+    // An unknown tool's name is encoded for the model and plain for people.
+    const unsupported = try preparedTerminalExecution(
+        arena,
+        empty_registry,
+        .{ .id = "odd", .name = "odd\"tool", .arguments_json = "{}" },
+        .{ .kind = .unsupported },
+    );
+    try std.testing.expectEqualStrings("Unsupported tool: odd&quot;tool", unsupported.model_output);
+    try std.testing.expectEqualStrings("Unsupported tool: odd\"tool", unsupported.display_output.?);
 }
 
 noinline fn preparedCandidateClassificationComplete(
@@ -4206,18 +4254,12 @@ fn finishPreparedCallsOnCancellation(
                 switch (preparation) {
                     .candidate => {},
                     .terminal => |terminal| {
-                        results[i] = .{
-                            .status = switch (terminal.status) {
-                                .success => .success,
-                                .failure => .failure,
-                            },
-                            .model_output = try preparedTerminalModelOutput(
-                                arena,
-                                deps.tool_registry,
-                                call,
-                                terminal,
-                            ),
-                        };
+                        results[i] = try preparedTerminalExecution(
+                            arena,
+                            deps.tool_registry,
+                            call,
+                            terminal,
+                        );
                     },
                 }
             },
@@ -13024,19 +13066,12 @@ fn processQueuedPromptLoop(
                                 }
                             },
                             .terminal => |terminal| {
-                                const model_output = try preparedTerminalModelOutput(
+                                precomputed_results[group_index] = try preparedTerminalExecution(
                                     arena,
                                     deps.tool_registry,
                                     parallel_call,
                                     terminal,
                                 );
-                                precomputed_results[group_index] = .{
-                                    .status = switch (terminal.status) {
-                                        .success => .success,
-                                        .failure => .failure,
-                                    },
-                                    .model_output = model_output,
-                                };
                                 continue;
                             },
                         }
@@ -13653,7 +13688,7 @@ fn processQueuedPromptLoop(
                                     arena,
                                     tool_call,
                                     safe_output,
-                                    null,
+                                    prepared_terminal.memory.display_output,
                                     null,
                                 );
                                 try runtime_tool_batch.appendToolResultContent(
@@ -13711,7 +13746,7 @@ fn processQueuedPromptLoop(
                                     arena,
                                     tool_call,
                                     safe_output,
-                                    null,
+                                    prepared_terminal.memory.display_output,
                                     null,
                                 );
                             },
@@ -13827,7 +13862,7 @@ fn processQueuedPromptLoop(
                         arena,
                         tool_call,
                         safe_tool_output,
-                        execution.display_output,
+                        prepared.memory.display_output,
                         null,
                     );
                     debug_trace.eventf("tool", "execution_result", step_ctx, "call_id={s} name={s} result_kind=validation_failure model_output_bytes={d}", .{ tool_call.id, tool_call.name, safe_tool_output.len });
@@ -13993,7 +14028,7 @@ fn processQueuedPromptLoop(
                 try arena.dupe(u8, prepared.targetPath())
             else
                 null;
-            var live_target_failure: ?[]const u8 = null;
+            var live_target_failure: ?LiveTargetFailure = null;
             var live_authority = if (deps.live_tool_authority != null) live: {
                 const resolved = switch (try resolveLiveToolAuthority(
                     deps,
@@ -14145,7 +14180,7 @@ fn processQueuedPromptLoop(
                 if (preserved_review_hold) |hold| tooling_tool_admission.recordReusedReviewHold(execution_call, hold, config.origin == .subagent);
             }
             const maybe_permission: ?command_admission.PermissionOutcome = if (live_target_failure) |failure|
-                .{ .tool_failure = failure }
+                .{ .tool_failure = failure.model, .display_output = failure.display }
             else if (effective_preserved_denial) |outcome|
                 outcome
             else
@@ -14237,7 +14272,7 @@ fn processQueuedPromptLoop(
                 )) {
                     .resolved => |value| value,
                     .tool_failure => |failure| {
-                        permission_result = .{ .tool_failure = failure };
+                        permission_result = .{ .tool_failure = failure.model, .display_output = failure.display };
                         break;
                     },
                 };
