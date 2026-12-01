@@ -1642,7 +1642,7 @@ pub fn CompletionRuntime(comptime App: type) type {
             ultrafast_mode: bool,
         };
 
-        pub fn speedPickerLabels(app: *App, query: []const u8, out: *[3][]const u8) usize {
+        fn speedPickerLabels(app: *App, query: []const u8, out: *[3][]const u8) usize {
             const capabilities = model_capabilities.resolveForApp(
                 App,
                 app,

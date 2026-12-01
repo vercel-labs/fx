@@ -3142,7 +3142,7 @@ pub fn Runtime(comptime App: type) type {
                 agent,
                 selected,
                 agent.effort,
-                app.fast_mode,
+                session_commands.Commands(App).fastModeOf(app, agent),
                 false,
             );
             app.model_cache.closeMenu();
