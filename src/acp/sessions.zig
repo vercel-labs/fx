@@ -4652,6 +4652,16 @@ test "FXC-2427: an MCP identity lookup that runs out of memory fails the session
         .sources = &sources,
     };
     const call: types.ToolCall = .{ .id = "call_1", .name = "mcp_fake_echo", .arguments_json = "{}" };
+    var recorded_server = "recorded_server".*;
+    var recorded_tool = "recorded_tool".*;
+    var recorded_title = "Recorded title".*;
+    var identities: tool_call_identities.Record = .{};
+    defer identities.deinit(std.testing.allocator);
+    try identities.remember(std.testing.allocator, .none, "mcp_fake_echo", .{
+        .server = recorded_server[0..],
+        .tool = recorded_tool[0..],
+        .title = recorded_title[0..],
+    });
 
     // Each allocation in turn fails, once. An out-of-memory error that the
     // replay swallows shows up as a success after the induced failure.
@@ -4660,7 +4670,7 @@ test "FXC-2427: an MCP identity lookup that runs out of memory fails the session
         var backing = std.heap.ArenaAllocator.init(testing_allocator.no_resize);
         defer backing.deinit();
         var once: testing_allocator.OneShotFailure = .{ .child = backing.allocator(), .fail_index = fail_index };
-        if (planToolCallFrame(once.allocator(), builtin_tools.registry, &mcp, null, replay_sources, call, null)) |_| {
+        if (planToolCallFrame(once.allocator(), builtin_tools.registry, &mcp, &identities, replay_sources, call, null)) |_| {
             if (once.induced) {
                 const swallowed: anyerror = error.SwallowedOutOfMemory;
                 try std.testing.expectEqual(@as(anyerror, error.OutOfMemory), swallowed);
@@ -4670,6 +4680,66 @@ test "FXC-2427: an MCP identity lookup that runs out of memory fails the session
             try std.testing.expectEqual(error.OutOfMemory, err);
         }
     }
+
+    // FXC-2586: without a live catalog the replay reads the recorded
+    // identity, and its out-of-memory errors fail the replay too.
+    fail_index = 0;
+    while (true) : (fail_index += 1) {
+        var backing = std.heap.ArenaAllocator.init(testing_allocator.no_resize);
+        defer backing.deinit();
+        var once: testing_allocator.OneShotFailure = .{ .child = backing.allocator(), .fail_index = fail_index };
+        if (planToolCallFrame(once.allocator(), builtin_tools.registry, null, &identities, replay_sources, call, null)) |_| {
+            if (once.induced) {
+                const swallowed: anyerror = error.SwallowedOutOfMemory;
+                try std.testing.expectEqual(@as(anyerror, error.OutOfMemory), swallowed);
+            }
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
+}
+
+test "FXC-2586: session replay uses the live MCP identity over the recorded one, and the recorded one without a live catalog" {
+    var fixture: fake_server.Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = fixture.server }};
+    var runtime: mcp_runtime.Runtime = undefined;
+    try runtime.start(std.testing.allocator, std.testing.io, &configs, &fixture.inherited, fixture.options());
+    defer runtime.deinit();
+    var mcp: mcp_host.Host = undefined;
+    try mcp.catalog.init(std.testing.allocator, std.testing.io, &runtime, .{});
+    defer mcp.catalog.deinit();
+    try std.testing.expect(mcp.catalog.hasTool("mcp_fake_echo", .unrestricted));
+
+    var recorded_server = "recorded_server".*;
+    var recorded_tool = "recorded_tool".*;
+    var recorded_title = "Recorded title".*;
+    var identities: tool_call_identities.Record = .{};
+    defer identities.deinit(std.testing.allocator);
+    try identities.remember(std.testing.allocator, .none, "mcp_fake_echo", .{
+        .server = recorded_server[0..],
+        .tool = recorded_tool[0..],
+        .title = recorded_title[0..],
+    });
+
+    var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
+    defer sources.deinit(std.testing.allocator);
+    const replay_sources: ReplaySources = .{
+        .alloc = std.testing.allocator,
+        .workspace_root = "/tmp/workspace",
+        .sources = &sources,
+    };
+    const call: types.ToolCall = .{ .id = "call_1", .name = "mcp_fake_echo", .arguments_json = "{}" };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const live = try planToolCallFrame(arena_state.allocator(), builtin_tools.registry, &mcp, &identities, replay_sources, call, null);
+    try std.testing.expect(!std.mem.eql(u8, live.title, "Recorded title"));
+
+    const recorded = try planToolCallFrame(arena_state.allocator(), builtin_tools.registry, null, &identities, replay_sources, call, null);
+    try std.testing.expectEqualStrings("Recorded title", recorded.title);
 }
 
 test "FXC-2245: ACP history replay uses display_output when present and falls back to output" {
