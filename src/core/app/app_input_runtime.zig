@@ -7715,6 +7715,19 @@ test "model picker typed explicit selection reads the picked model's capabilitie
     try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
 }
 
+test "model picker pick of a model with no levels and no speed reads its capabilities once" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.setGatewayControls("acme/plain-1", &.{}, false);
+    app.capability_reads = 0;
+
+    // With no effort or speed stage to open, the pick applies at once.
+    try input_completion_runtime.CompletionRuntime(RoutingFakeApp).beginExactModelSelection(&app, (&app).agent(), "acme/plain-1");
+    try std.testing.expectEqualStrings("acme/plain-1", app.selected_model.items);
+    try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
+}
+
 test "model picker enter commits normal speed from the speed stage" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
