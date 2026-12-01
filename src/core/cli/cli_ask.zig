@@ -2341,6 +2341,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     // When fx ask's own turn ended because its retry budget ran out, stop
     // waiting and let `ctx.deinit()` cancel and join any running subagents.
     while (ctx.subagent_host) |tree| {
+        try stopTreeOnTerminalHangUp(&ctx, tree);
         if (ctx.retry_budget_exhausted) {
             tree.closeTree();
             break;
@@ -2382,6 +2383,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         follow.authorized_image_catalog = &.{};
         follow.history = history;
         follow.unversioned_history_count = ctx.session.unversionedHistoryEnd();
+        try stopTreeOnTerminalHangUp(&ctx, tree);
         debug_trace.eventf("mailbox", "ask_next_turn", .{ .turn_id = ctx.active_turn_id }, "author={s}", .{@tagName(next.author)});
         // runAskTurn ends the turn the take marked.
         turn_marked = false;
@@ -2404,6 +2406,14 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
 /// it early: a permission it cannot ask for, or a failure in JSON output.
 /// `marked` says the worker already marks the turn, as the take of its mail
 /// did; the turn then ends it.
+/// A terminal that hung up at a tool question ends the whole ask, not only the
+/// child that asked (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+fn stopTreeOnTerminalHangUp(ctx: *AskContext, tree: *subagent_tool_host.Runtime) error{TerminalHungUp}!void {
+    if (!ctx.mcp_terminal_hung_up.load(.acquire)) return;
+    tree.closeTree();
+    return error.TerminalHungUp;
+}
+
 fn runAskTurn(
     ctx: *AskContext,
     alloc: Allocator,
@@ -4515,6 +4525,24 @@ fn askTerminalMcpQuestionAnswers(
     // draws first and restarts below the prompt once the answers are read.
     if (ctx.presenter) |presenter| try presenter.beginOutsidePrompt();
     defer if (ctx.presenter) |presenter| presenter.endOutsidePrompt();
+    const complete = readAskMcpAnswers(ctx, alloc, entries, answers, &answered, deadline_ms, lifecycle_cancel_flag) catch |err| {
+        // Set before the defer above releases the lock, so a question that waits for the lock sees it.
+        if (err == error.TerminalHungUp) ctx.mcp_terminal_hung_up.store(true, .release);
+        return err;
+    };
+    return if (complete) answers else null;
+}
+
+/// Asks each entry on the terminal and stores its answer in `answers`. Returns false when the input ends with no answer.
+fn readAskMcpAnswers(
+    ctx: *AskContext,
+    alloc: Allocator,
+    entries: []const types.QuestionBatchEntry,
+    answers: [][]u8,
+    answered: *usize,
+    deadline_ms: i64,
+    lifecycle_cancel_flag: ?*const std.atomic.Value(bool),
+) anyerror!bool {
     // Another question may have found the terminal gone while this one waited for the prompt.
     if (ctx.mcp_terminal_hung_up.load(.acquire)) return error.TerminalHungUp;
     for (entries) |entry| {
@@ -4545,13 +4573,13 @@ fn askTerminalMcpQuestionAnswers(
             lifecycle_cancel_flag,
         ) orelse {
             if (askAwakeMillis() >= deadline_ms) return error.McpInputTimedOut;
-            return null;
+            return false;
         };
         defer alloc.free(line);
-        answers[answered] = try mapTerminalAnswer(alloc, entry.submission, entry.options, line);
-        answered += 1;
+        answers[answered.*] = try mapTerminalAnswer(alloc, entry.submission, entry.options, line);
+        answered.* += 1;
     }
-    return answers;
+    return true;
 }
 
 fn mapTerminalAnswer(
@@ -5002,6 +5030,7 @@ fn readPromptFromStdinSourceWithLimit(
 ) ![]u8 {
     const input = switch (stdin) {
         .real => blk: {
+            if (ui_terminal.terminalHungUp(std.Io.File.stdin().handle)) return error.TerminalHungUp;
             if (try std.Io.File.stdin().isTty(io_mod.getIo())) return error.MissingPrompt;
             break :blk try readPromptFromStdin(alloc, resource_byte_limit);
         },
@@ -5338,6 +5367,7 @@ fn promptRealPermissionApproval(
 ) !PermissionApprovalPromptResult {
     const zio = io_mod.getIo();
     const stdin_tty = std.Io.File.stdin().isTty(zio) catch false;
+    if (ui_terminal.terminalHungUp(std.Io.File.stdin().handle)) return error.TerminalHungUp;
     if (!stdin_tty) return .unavailable;
 
     try write_stderr(stderr_ctx, "fx wants to run:\n  ");
@@ -11082,6 +11112,127 @@ test "an MCP question that waited while the terminal hung up writes nothing and 
     const entries = [_]types.QuestionBatchEntry{.{ .question = "Team?", .options = &.{} }};
     try std.testing.expectError(error.TerminalHungUp, askTerminalMcpQuestion(@ptrCast(&ctx), std.testing.allocator, &entries, 0, null));
     try std.testing.expectEqual(@as(usize, 0), stderr.written);
+}
+
+/// Two MCP questions share one presentation lock. The first finds the terminal
+/// gone inside the lock. Its answers slice is freed after the lock is released
+/// and before the wrapper marks the hang-up, so the second question gets the
+/// lock at that point. Events are the only waits, each bounded, so a failure
+/// cannot hang.
+const OutsideLockRace = struct {
+    stderr_calls: std.atomic.Value(usize) = .init(0),
+    leaked_writes: std.atomic.Value(usize) = .init(0),
+    second_may_start: std.Io.Event = .unset,
+    second_done: std.Io.Event = .unset,
+    free_blocked: std.atomic.Value(bool) = .init(false),
+    timed_out: std.atomic.Value(bool) = .init(false),
+
+    fn timeout() std.Io.Timeout {
+        return .{ .duration = .{ .raw = .fromMilliseconds(10_000), .clock = .awake } };
+    }
+
+    /// The first write runs inside the lock: it starts the second question, then
+    /// finds the terminal gone. Any later write is the second question on the dead terminal.
+    fn writeStderr(raw_ctx: ?*anyopaque, _: []const u8) !void {
+        const self: *OutsideLockRace = @ptrCast(@alignCast(raw_ctx.?));
+        if (self.stderr_calls.fetchAdd(1, .seq_cst) == 0) {
+            self.second_may_start.set(std.testing.io);
+        } else {
+            _ = self.leaked_writes.fetchAdd(1, .seq_cst);
+        }
+        return error.TerminalHungUp;
+    }
+
+    const gate_vtable: std.mem.Allocator.VTable = .{
+        .alloc = gateAlloc,
+        .resize = std.mem.Allocator.noResize,
+        .remap = std.mem.Allocator.noRemap,
+        .free = gateFree,
+    };
+
+    fn allocator(self: *OutsideLockRace) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &gate_vtable };
+    }
+
+    fn gateAlloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        return std.testing.allocator.rawAlloc(len, alignment, ret_addr);
+    }
+
+    /// The first free is the answers slice. It waits until the second question has finished.
+    fn gateFree(raw_ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *OutsideLockRace = @ptrCast(@alignCast(raw_ctx));
+        if (!self.free_blocked.swap(true, .seq_cst)) {
+            self.second_done.waitTimeout(std.testing.io, timeout()) catch self.timed_out.store(true, .seq_cst);
+        }
+        std.testing.allocator.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+fn runFirstMcpQuestion(race: *OutsideLockRace, ctx: *AskContext, entries: []const types.QuestionBatchEntry, result: *anyerror!?[][]u8) void {
+    result.* = askTerminalMcpQuestion(@ptrCast(ctx), race.allocator(), entries, 0, null);
+}
+
+fn runSecondMcpQuestion(race: *OutsideLockRace, ctx: *AskContext, entries: []const types.QuestionBatchEntry, result: *anyerror!?[][]u8) void {
+    race.second_may_start.waitTimeout(std.testing.io, OutsideLockRace.timeout()) catch {
+        race.timed_out.store(true, .seq_cst);
+        return;
+    };
+    result.* = askTerminalMcpQuestion(@ptrCast(ctx), std.testing.allocator, entries, 0, null);
+    race.second_done.set(std.testing.io);
+}
+
+test "an MCP question that waits for the presentation lock after a hang-up writes nothing" {
+    var stdout: TestCapture = .{};
+    defer stdout.deinit(std.testing.allocator);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-mcp-lock-race.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+    var presenter = try ask_presentation.Runtime.initConfiguredForTest(
+        std.testing.allocator,
+        .{ .model = "openai/gpt-5" },
+        false,
+        output,
+        .{
+            .rows = 20,
+            .cols = 60,
+            .content_bottom = 20,
+            .divider_top_row = 20,
+            .input_row = 20,
+            .divider_bottom_row = 20,
+            .hint_row = 20,
+        },
+        .{ .row = 1, .col = 1 },
+        true,
+    );
+    defer presenter.deinit();
+
+    var race: OutsideLockRace = .{};
+    var ctx: AskContext = undefined;
+    ctx.deps = testPromptRunDeps(&stdout, &stdout, testPresentKeyStartup);
+    ctx.deps.stderr_ctx = &race;
+    ctx.deps.write_stderr = OutsideLockRace.writeStderr;
+    ctx.presenter = &presenter;
+    ctx.mcp_elicitation_capabilities = .{ .form = true };
+    ctx.mcp_terminal_hung_up = .init(false);
+    const entries = [_]types.QuestionBatchEntry{
+        .{ .question = "Team?", .options = &.{} },
+        .{ .question = "Region?", .options = &.{} },
+        .{ .question = "Name?", .options = &.{} },
+    };
+    const entry_slice: []const types.QuestionBatchEntry = &entries;
+    var first_result: anyerror!?[][]u8 = error.NotRun;
+    var second_result: anyerror!?[][]u8 = error.NotRun;
+    const second_thread = try std.Thread.spawn(.{}, runSecondMcpQuestion, .{ &race, &ctx, entry_slice, &second_result });
+    const first_thread = try std.Thread.spawn(.{}, runFirstMcpQuestion, .{ &race, &ctx, entry_slice, &first_result });
+    first_thread.join();
+    second_thread.join();
+
+    try std.testing.expect(!race.timed_out.load(.seq_cst));
+    try std.testing.expectError(error.TerminalHungUp, first_result);
+    try std.testing.expectError(error.TerminalHungUp, second_result);
+    try std.testing.expectEqual(@as(usize, 0), race.leaked_writes.load(.seq_cst));
+    try std.testing.expect(ctx.mcp_terminal_hung_up.load(.acquire));
 }
 
 test "cli ask output classifier maps closed TestPty EIO to TerminalHungUp and preserves open-file write errors" {

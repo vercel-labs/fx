@@ -34,9 +34,11 @@ concurrency:
   # this, merges land faster than a run can finish and main never reports a
   # result. GitHub keeps only the newest waiting run. A called workflow uses
   # its caller's github context here, so the dev gate needs a group of its own
-  # or it would join the queue of the push runs on main.
+  # or it would join the queue of the push runs on main. When the merge queue
+  # builds an entry again on the same base, the new run gets the same ref, so
+  # it cancels the run for the abandoned commit instead of waiting for it.
   group: ${{ inputs.dev_gate && format('ci-dev-gate-{0}', github.run_id) || format('ci-{0}{1}', github.event_name == 'workflow_dispatch' && 'dispatch-' || '', github.ref) }}
-  cancel-in-progress: ${{ !inputs.dev_gate && github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ !inputs.dev_gate && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
 
 env:
   # The number of unit test shards; each runs in its own zig_mode job.
@@ -45,7 +47,7 @@ env:
 jobs:
   # fx's own unit tests run in shards: scripts/unit_test_shards.py splits them
   # by test name, and each shard compiles only its own tests. The first shard
-  # also runs the session manager, fuzz seed, and benchmark tests.
+  # also runs the session manager, fuzz seed, flight recorder lab, and benchmark tests.
   zig_mode:
     name: Build & Test (ReleaseSafe, unit ${{ matrix.label }})
     runs-on: ubuntu-latest
@@ -221,7 +223,7 @@ jobs:
         run: python3 -m unittest scripts.tests.test_merge_group scripts.tests.test_merge_group_base
 
       - name: Test CI and release scripts
-        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_workflow_temp_paths scripts.tests.test_dev_release scripts.tests.test_pgso_concurrency scripts.tests.test_cdn_backfill scripts.tests.test_unit_test_shards scripts.tests.test_ci_job_limits scripts.tests.test_shellcheck_list scripts.tests.test_workflow_text scripts.tests.test_sdk_model_check
+        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_workflow_temp_paths scripts.tests.test_dev_release scripts.tests.test_pgso_concurrency scripts.tests.test_cdn_backfill scripts.tests.test_unit_test_shards scripts.tests.test_ci_job_limits scripts.tests.test_shellcheck_list scripts.tests.test_workflow_text scripts.tests.test_zig_cache scripts.tests.test_sdk_model_check
 
       - name: Test benchmark scripts
         run: python3 -m unittest benchmarks.shell_command_overhead_test benchmarks.mcp_tools_ready_test benchmarks.first_frame_test
@@ -628,9 +630,10 @@ jobs:
   sdk-bun:
     name: SDK (Bun + N-API/WASM)
     if: ${{ !inputs.dev_gate }}
-    needs: [ci-need, sdk-wasm, sdk-napi]
+    needs: [sdk-wasm, sdk-napi]
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # About 9 minutes since the durable model check moved to sdk-model.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -862,7 +865,9 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          cache-key: ci-sdk-package-guards
+          # This job builds nothing with Zig, so it restores a small cache that
+          # the checks job saves on main.
+          cache-key: ci-checks
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -919,6 +924,11 @@ jobs:
       # checks that the script still reads small valid and malformed files.
       - name: Test the code size report
         run: node sdk/tests/test-report-namespace-sizes.mjs
+
+      # The function names in that build show code the shipped addon leaves
+      # out, even after LLVM inlines it into a caller.
+      - name: Check that the addon leaves out code libfx never runs
+        run: node sdk/tests/test-left-out-symbols.mjs size-report/libfx.node
 
       - name: Report code size per area
         continue-on-error: true
@@ -987,7 +997,9 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          cache-key: ci-tla-mcp
+          # The build job saves this cache on main for its ReleaseSafe fx
+          # build, so this job does not start from an empty cache.
+          cache-key: ci-build-ReleaseSafe
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
@@ -1050,7 +1062,9 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          cache-key: ci-tla-mcp-host-${{ matrix.part }}
+          # The build job saves this cache on main for its ReleaseSafe fx
+          # build, so this job does not start from an empty cache.
+          cache-key: ci-build-ReleaseSafe
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
@@ -1118,7 +1132,9 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          cache-key: ci-tla-transcript-window
+          # The build job saves this cache on main for its ReleaseSafe fx
+          # build, so this job does not start from an empty cache.
+          cache-key: ci-build-ReleaseSafe
       - name: Setup Bun
         if: needs.ci-need.outputs.transcript_window == 'true'
         uses: oven-sh/setup-bun@v2
@@ -1487,12 +1503,6 @@ jobs:
         run: npm test
         working-directory: tests/e2e/conformance
 
-      - name: Save Zig cache
-        uses: ./.github/actions/save-zig-cache
-        with:
-          cache-key: ${{ steps.zig.outputs.cache-key }}
-          cache-hit: ${{ steps.zig.outputs.cache-hit }}
-
   e2e:
     name: E2E (deterministic)
     if: ${{ always() }}
@@ -1533,11 +1543,31 @@ jobs:
             scripts/detect-macos-need.sh
             scripts/dev-channel-forward.sh
             scripts/pgso/collect-crash-reports.sh
+            scripts/sdk-model-check.sh
             scripts/sign-and-notarize-macos.sh
             scripts/smoke-binary.sh
             tests/e2e/ci-run-files.sh
             tests/tla/acp/check.sh
-            scripts/sdk-model-check.sh
+            tests/tla/acp_eof/check.sh
+            tests/tla/agent_runtime/check.sh
+            tests/tla/cli_hangup/check.sh
+            tests/tla/compaction_progress/check.sh
+            tests/tla/configured_provider/check.sh
+            tests/tla/gateway_open/check.sh
+            tests/tla/hooks/check.sh
+            tests/tla/managed_execution/check.sh
+            tests/tla/mcp_call/check.sh
+            tests/tla/mods/check.sh
+            tests/tla/recovery/check.sh
+            tests/tla/sdk/check.sh
+            tests/tla/session/check.sh
+            tests/tla/session_title/check.sh
+            tests/tla/subagent/check.sh
+            tests/tla/terminal/check.sh
+            tests/tla/terminal_hangup/check.sh
+            tests/tla/transcript_window/check.sh
+            tests/tla/tui_close/check.sh
+            tests/tla/web_fetch_dns/check.sh
           )
           # bash -n parses only its first argument, so check each script.
           for script in "${scripts[@]}"; do
