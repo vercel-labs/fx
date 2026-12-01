@@ -1503,6 +1503,15 @@ pub fn Handlers(comptime App: type) type {
             closeHelpMenuIfPresent(app);
             if (app.input_runtime.settings_menu.active) query_menu = "settings";
             app.input_runtime.settings_menu.close();
+            if (comptime @hasField(App, "mcp") and
+                @hasDecl(@TypeOf(app.mcp), "hostMenuActive") and
+                @hasDecl(@TypeOf(app.mcp), "closeHostMenu"))
+            {
+                if (app.mcp.hostMenuActive()) {
+                    app.mcp.closeHostMenu();
+                    query_menu = "mcp";
+                }
+            }
             if (query_menu) |menu| clearClosedMenuQuery(app, "menu_replaced", menu);
             closeInlineCommandMenusIfPresent(app);
         }

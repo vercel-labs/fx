@@ -12916,9 +12916,9 @@ test "a typed /help query never becomes the draft when a card's model picker or 
 
 test "a typed query menu's query never becomes the draft when a card's model picker or the agent list replaces it" {
     const alloc = std.testing.allocator;
-    const Menu = enum { settings, command_skills, model, session_picker };
+    const Menu = enum { settings, command_skills, model, mcp, session_picker };
     const Opener = enum { card_model_picker, agent_list };
-    for ([_]Menu{ .settings, .command_skills, .model, .session_picker }) |menu| {
+    for ([_]Menu{ .settings, .command_skills, .model, .mcp, .session_picker }) |menu| {
         for ([_]Opener{ .card_model_picker, .agent_list }) |opener| {
             // The agent list does not open over the session picker.
             if (menu == .session_picker and opener == .agent_list) continue;
@@ -12941,6 +12941,7 @@ test "a typed query menu's query never becomes the draft when a card's model pic
                     app.skills.menu.origin = .command;
                 },
                 .model => app.model_cache.menu.active = true,
+                .mcp => app.mcp.openHostMenu(),
                 .session_picker => app.main_agent.session_persistence.session_picker.active = true,
             }
             try app.input_runtime.textReplacementState().replace(alloc, "sound");
@@ -12954,6 +12955,7 @@ test "a typed query menu's query never becomes the draft when a card's model pic
                     try app.openAgentsMenu();
                     try std.testing.expect(App.AgentsAppRuntime.closeMenu(&app));
                     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+                    try std.testing.expect(!app.mcp.hostMenuActive());
                 },
             }
         }
