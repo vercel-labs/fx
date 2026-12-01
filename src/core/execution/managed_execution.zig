@@ -258,12 +258,14 @@ test "a host note goes only to a result that reports the command's end" {
 test "detachOutputContext lets a call in progress finish and sends no later call" {
     if (comptime builtin.target.os.tag == .wasi) return;
     // A call that is still in progress when the detach starts, and a second
-    // line printed after the detach returns. The second line must not reach
-    // the target.
+    // line printed only after the detach returns. The second line must not
+    // reach the target. Nothing here waits on a clock: the probe's callback
+    // waits on `gate`, and the command waits on a file the test makes.
     const DetachProbe = struct {
         calls: std.atomic.Value(u32) = .init(0),
         finished: std.atomic.Value(u32) = .init(0),
-        entered: std.atomic.Value(bool) = .init(false),
+        entered: std.Io.Event = .unset,
+        gate: std.Io.Event = .unset,
 
         fn onChunk(
             raw: *anyopaque,
@@ -272,20 +274,35 @@ test "detachOutputContext lets a call in progress finish and sends no later call
             _: []const u8,
         ) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(raw));
+            const zio = io_mod.getIo();
             _ = self.calls.fetchAdd(1, .seq_cst);
-            self.entered.store(true, .seq_cst);
+            self.entered.set(zio);
             // Holds the call open, so the detach must wait for it.
-            io_mod.sleep(50 * std.time.ns_per_ms);
+            self.gate.waitUncancelable(zio);
             _ = self.finished.fetchAdd(1, .seq_cst);
+        }
+
+        fn detach(runtime: *Runtime, probe: *@This()) void {
+            runtime.detachOutputContext(probe);
         }
     };
     const alloc = std.testing.allocator;
+    const zio = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(tmp_path);
+    const go_path = try std.Io.Dir.path.join(alloc, &.{ tmp_path, "go" });
+    defer alloc.free(go_path);
+    const command = try alloc.print("printf 'a\\n'; while [ ! -e '{s}' ]; do sleep 0.01; done; printf 'b\\n'", .{go_path});
+    defer alloc.free(command);
+
     var runtime = Runtime.init(alloc);
     defer runtime.deinit();
     var probe = DetachProbe{};
     var input = StartCapturedInput{
         .execution_id = "detach-output",
-        .command = "printf 'a\\n'; sleep 0.2; printf 'b\\n'; sleep 1",
+        .command = command,
         .cwd = "/tmp",
         .environment = .legacy,
         .authority = undefined,
@@ -305,16 +322,20 @@ test "detachOutputContext lets a call in progress finish and sends no later call
     try std.testing.expect(runtime.commandRunningForOutputContext(&probe, "detach_call"));
     try std.testing.expect(!runtime.commandRunningForOutputContext(&probe, "other_call"));
 
-    var waited: u32 = 0;
-    while (!probe.entered.load(.seq_cst) and waited < 500) : (waited += 1) {
-        io_mod.sleep(10 * std.time.ns_per_ms);
-    }
-    try std.testing.expect(probe.entered.load(.seq_cst));
-    runtime.detachOutputContext(&probe);
+    try probe.entered.waitTimeout(zio, .{ .duration = .{ .raw = .fromMilliseconds(10_000), .clock = .awake } });
+    errdefer probe.gate.set(zio);
+    const detacher = try std.Thread.spawn(.{}, DetachProbe.detach, .{ &runtime, &probe });
+    probe.gate.set(zio);
+    detacher.join();
     try std.testing.expectEqual(probe.calls.load(.seq_cst), probe.finished.load(.seq_cst));
-    const calls_at_detach = probe.calls.load(.seq_cst);
-    io_mod.sleep(400 * std.time.ns_per_ms);
-    try std.testing.expectEqual(calls_at_detach, probe.calls.load(.seq_cst));
+    try std.testing.expectEqual(@as(u32, 1), probe.calls.load(.seq_cst));
+
+    try tmp.dir.writeFile(zio, .{ .sub_path = "go", .data = "go\n" });
+    var done = try runtime.wait(alloc, input.execution_id, 10_000, null);
+    defer done.deinit(alloc);
+    try std.testing.expect(std.meta.activeTag(done.snapshot.state) != .running);
+    try std.testing.expectEqual(@as(u32, 1), probe.calls.load(.seq_cst));
+    try std.testing.expectEqual(@as(u32, 1), probe.finished.load(.seq_cst));
     try std.testing.expect(!runtime.commandRunningForOutputContext(&probe, "detach_call"));
 }
 
