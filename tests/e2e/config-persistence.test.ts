@@ -29,6 +29,7 @@ import {
   TmuxSession,
   tmuxAvailable,
   turnSettled,
+  shellQuote,
 } from "./tmux-helpers";
 
 const TIMEOUT = 20_000;
@@ -1977,7 +1978,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
             stderrPath: stderrAPath,
           }),
           TmuxSession.create({
-            cmd: `${FX_BIN} --add-dir ${launchRoot}`,
+            cmd: `${shellQuote(FX_BIN)} --add-dir ${launchRoot}`,
             cwd: workspaceRoot,
             env,
             stderrPath: stderrBPath,
@@ -2058,7 +2059,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         });
 
         session = await TmuxSession.create({
-          cmd: `${FX_BIN} --add-dir ${launchRoot}`,
+          cmd: `${shellQuote(FX_BIN)} --add-dir ${launchRoot}`,
           cwd: workspaceRoot,
           env: {
             ...NO_AUTH,
@@ -2812,7 +2813,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         };
 
         session = await TmuxSession.create({
-          cmd: `${FX_BIN} --add-dir ${sharedRoot}`,
+          cmd: `${shellQuote(FX_BIN)} --add-dir ${sharedRoot}`,
           cwd: workspaceRoot,
           env,
           stderrPath,

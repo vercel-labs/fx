@@ -1231,6 +1231,9 @@ fn describeToolboxTool(raw: *anyopaque, arena: Allocator, tool: []const u8) anye
             null,
     };
     if (!spec.model_visible) return null;
+    // Toolbox opens only the built-ins its menu lists: the ones this agent
+    // is offered behind toolbox.
+    if (!containsName(state.runtime.toolbox_behind, tool)) return null;
     return .{ .definition = .{ .json = try model_tool_schema.builtinFunctionSchemaJsonAlloc(arena, spec.model_schema) } };
 }
 

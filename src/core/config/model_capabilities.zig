@@ -556,13 +556,17 @@ pub fn ultrafastAvailability(
 /// What fx knows about a model's fast mode, with the same unknown answers as `UltrafastAvailability`.
 pub const FastAvailability = enum { available, missing, loading, unconfirmed };
 
-/// What fx knows about `model`'s fast mode, from one read of its capabilities. A model the catalog lists without
-/// fast mode, and any model off AI Gateway, has none. A Gateway model the catalog has not listed is unknown until
-/// the catalog finishes loading.
+/// What fx knows about `model`'s fast mode, from one read of its capabilities. The providers whose catalog decides
+/// fast mode are AI Gateway, Codex, and Grok. A model they do not list is unknown until the catalog finishes loading.
+/// A model the catalog lists without fast mode has none, and so does any model of another provider.
 pub fn fastAvailability(capabilities: Capabilities, provider: model_provider.ProviderId) FastAvailability {
     if (capabilities.supports_fast_mode) return .available;
-    if (provider != .gateway or capabilities.catalog_listed) return .missing;
+    if (!catalogDecidesFast(provider) or capabilities.catalog_listed) return .missing;
     return if (capabilities.catalog_loading) .loading else .unconfirmed;
+}
+
+fn catalogDecidesFast(provider: model_provider.ProviderId) bool {
+    return provider == .gateway or provider == .codex or provider == .grok;
 }
 
 test "fast availability says what is known about a model's fast mode" {
@@ -576,9 +580,16 @@ test "fast availability says what is known about a model's fast mode" {
         .{ .capabilities = .{ .supports_fast_mode = true }, .provider = .codex, .expected = .available },
         .{ .capabilities = .{ .catalog_listed = true }, .provider = .gateway, .expected = .missing },
         .{ .capabilities = .{ .catalog_listed = true, .catalog_loading = true }, .provider = .gateway, .expected = .missing },
-        .{ .capabilities = .{}, .provider = .codex, .expected = .missing },
-        .{ .capabilities = .{ .catalog_loading = true }, .provider = .grok, .expected = .missing },
+        .{ .capabilities = .{}, .provider = .codex, .expected = .unconfirmed },
+        .{ .capabilities = .{ .catalog_loading = true }, .provider = .codex, .expected = .loading },
+        .{ .capabilities = .{ .catalog_listed = true }, .provider = .codex, .expected = .missing },
+        .{ .capabilities = .{ .catalog_loading = true }, .provider = .grok, .expected = .loading },
+        .{ .capabilities = .{}, .provider = .grok, .expected = .unconfirmed },
+        .{ .capabilities = .{ .catalog_listed = true }, .provider = .grok, .expected = .missing },
         .{ .capabilities = .{}, .provider = .google, .expected = .missing },
+        .{ .capabilities = .{ .catalog_loading = true }, .provider = .google, .expected = .missing },
+        .{ .capabilities = .{}, .provider = .{ .configured = .{ .len = 0 } }, .expected = .missing },
+        .{ .capabilities = .{ .catalog_loading = true }, .provider = .{ .configured = .{ .len = 0 } }, .expected = .missing },
         .{ .capabilities = .{ .catalog_loading = true }, .provider = .gateway, .expected = .loading },
         .{ .capabilities = .{}, .provider = .gateway, .expected = .unconfirmed },
     };

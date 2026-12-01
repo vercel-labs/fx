@@ -4106,6 +4106,9 @@ pub fn Runtime(comptime App: type) type {
             const next = instanceAfterFirst(app) orelse return error.LastInstance;
             const first = &app.main_agent;
             dropResumeHandoffOnClose(first, "first");
+            // A close the user chose leaves no monitors to restart, as a quit
+            // does; after it no session is left to name the record by.
+            if (comptime @hasDecl(App, "clearMonitorRecord")) app.clearMonitorRecord();
             try closeTree(app, first, null, next, "first");
             visitScreen(app, first, &app.main_screen, {}, shutdownInContext) catch |err| {
                 app_session_runtime.Runtime(App).recordShutdownFailure(&next.agent, err);
@@ -4611,6 +4614,7 @@ pub fn Runtime(comptime App: type) type {
         /// thread holds its worker.
         fn freeInContext(_: void, app: *App, agent: *agents.Agent) anyerror!void {
             agent.managed_executions.deinit();
+            if (comptime agents.hasAgentField(App, "monitors")) agent.monitors.deinit();
             agent.worker.deinit(std.heap.c_allocator);
             // Only `agent`'s own images. The composer's image tokens are the
             // draft of the agent on screen, never this one's: a close shows

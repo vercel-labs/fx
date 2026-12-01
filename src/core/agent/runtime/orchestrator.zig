@@ -9,6 +9,7 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 // libfx's kernel loads no skills; its hosts send skills as instructions and host tools.
 const skills_built = !build_options.libfx_kernel;
+const builtin_tools_built = build_options.builtin_tools;
 const agent_steps = @import("../../config/agent_steps.zig");
 const context_limits = @import("../../config/context_limits.zig");
 const model_capabilities = @import("../../config/model_capabilities.zig");
@@ -4944,7 +4945,10 @@ fn persistRecoveryCheckpointWithAction(
     const projected = try finalization.persistedExecution(arena, execution);
     const user: types.UserTurn = .{ .text = @constCast(job.prompt), .images = job.images, .work_id = job.work_id, .author = job.author, .input_id = job.input_id };
     // Every completed piece reaches the session before the next request.
-    if (deps.append_turn_piece) |append| try append(deps.ctx, .{ .user = user, .execution = projected, .saved_execution = finalization.savedExecution(execution), .recovery_record = record });
+    if (deps.append_turn_piece) |append| {
+        try append(deps.ctx, .{ .user = user, .execution = projected, .saved_execution = finalization.savedExecution(execution), .recovery_record = record });
+        if (deps.session_log_turns) finalization.turn_saved = true;
+    }
     const effect = deps.recovery_checkpoint orelse return;
     try effect.set(deps.ctx, .{
         .turn_id = job.turn_id,
@@ -5091,7 +5095,7 @@ fn yieldTurn(
 /// goes ahead or is cancelled. A host with no hold, such as libfx or
 /// ACP, stops the turn at once. No WebAssembly host restarts itself, so
 /// those builds leave the hold and its cancel out
-/// (`sdk/tests/package-size-budgets.json`).
+/// (`sdk/tests/package-size-ceilings.json`).
 inline fn holdForRestart(deps: *const AgentRuntimeDeps) AgentRuntimeDeps.RestartHoldEnd {
     if (comptime host_target.is_wasm) return .stop;
     const hold = deps.hold_for_restart orelse return .stop;
@@ -5298,22 +5302,100 @@ fn noteModelCall(
 /// `noteModelCall` for a turn request that settled. One whose attempt showed
 /// text waits in `held` until the step accepts the attempt or retries it: a
 /// retry gives that text back only while the attempt added nothing after it
-/// (`discardAssistantAttempt`), so the line shows once that is done.
+/// (`discardAssistantAttempt`), so the line shows once that is done. A failed
+/// one waits in `failed_call` until the recovery module hears of the failure.
 fn noteSettledCall(
     deps: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
     held: *?types.ModelCallRecord,
+    failed_call: *FailedCall,
     attempt_showed_text: bool,
     record: types.ModelCallRecord,
 ) void {
+    failed_call.settle(null);
     finalization.recordModelCall(record);
-    if (!attempt_showed_text) return publishModelCall(deps, record);
+    if (record.outcome == .failed) failed_call.in_held = attempt_showed_text;
+    if (!attempt_showed_text) {
+        if (record.outcome == .failed) return failed_call.hold(record);
+        return publishModelCall(deps, record);
+    }
     if (held.*) |earlier| publishHeldModelCall(deps, earlier);
     held.* = types.dupeModelCallRecord(std.heap.c_allocator, record) catch |err| {
         debug_trace.logf("agent", "model call record dropped err={s} dropped=live_call_record", .{@errorName(err)});
         held.* = null;
         return;
     };
+}
+
+/// A turn call that failed, until the recovery module hears of the failure
+/// and says whether fx sends the request again on its own. Its live Ctrl+O
+/// line then names that try ("retrying (try 2)") instead of showing every
+/// failure as final. The turn's saved record stays as it was first written,
+/// since the session log never rewrites a piece; a replay reads the try from
+/// the turn's records (`full_transcript_metadata.savedNextTry`). A failure
+/// the module never hears of shows as it is when the next send starts or the
+/// step ends.
+const FailedCall = struct {
+    deps: *const AgentRuntimeDeps,
+    /// The step's `held_live_call`, which keeps a failed call whose attempt
+    /// showed text.
+    held: *?types.ModelCallRecord,
+    /// A failed call whose attempt showed no text, owned with
+    /// `std.heap.c_allocator` until `settle` shows it.
+    waiting: ?types.ModelCallRecord = null,
+    /// The failed call is the one in `held`.
+    in_held: bool = false,
+
+    fn hold(self: *FailedCall, record: types.ModelCallRecord) void {
+        self.waiting = types.dupeModelCallRecord(std.heap.c_allocator, record) catch |err| {
+            debug_trace.logf("agent", "model call record dropped err={s} dropped=live_call_record", .{@errorName(err)});
+            return;
+        };
+    }
+
+    /// Marks the failed call with the try fx makes on its own next, if any,
+    /// and shows it unless `held` still keeps it.
+    fn settle(self: *FailedCall, next_try: ?u16) void {
+        const marked: ?u32 = if (next_try) |try_number| try_number else null;
+        if (self.in_held) if (self.held.*) |*held| {
+            held.next_try = marked;
+        };
+        if (self.waiting) |record| {
+            var shown = record;
+            shown.next_try = marked;
+            publishHeldModelCall(self.deps, shown);
+        }
+        self.* = .{ .deps = self.deps, .held = self.held };
+    }
+
+    /// At the step's end, shows what is still waiting: the failed call,
+    /// then `held`. The step loop's one defer calls it; every exit of that
+    /// long loop copies a defer, so it stays a single call.
+    noinline fn finishStep(self: *FailedCall) void {
+        self.settle(null);
+        if (self.held.*) |held| publishHeldModelCall(self.deps, held);
+        self.held.* = null;
+    }
+
+    fn hook(self: *FailedCall) runtime_request_recovery.FailureNoted {
+        return .{ .ctx = self, .noted = noted };
+    }
+
+    fn noted(ctx: *anyopaque, next_try: ?u16) void {
+        const self: *FailedCall = @ptrCast(@alignCast(ctx));
+        self.settle(next_try);
+    }
+};
+
+/// A call's record with its request's tries: the try that worked, for a
+/// completed call after failed ones, and the try fx resent the request as on
+/// its own, for any call.
+fn withTries(record: types.ModelCallRecord, request_recovery: *runtime_request_recovery.RequestRecovery) types.ModelCallRecord {
+    var marked = record;
+    const attempt = request_recovery.attempt();
+    if (marked.outcome == .completed and attempt > 1) marked.recovered_on_try = attempt;
+    if (request_recovery.ownResendTry()) |try_number| marked.resent_as_try = try_number;
+    return marked;
 }
 
 /// Tells the person that a custom connection's reply named another model,
@@ -6684,6 +6766,31 @@ fn restorePromptAfterTerminalFailure(
     }
 }
 
+/// Whether a turn that a failure ends with nothing else to save ends in the
+/// log as failed, with the user's message: some of it reached the log, and
+/// left open, a later launch would call it interrupted and send it again
+/// (`tests/tla/recovery/Resume.tla` EndFail). A request fx closed for a
+/// closed window keeps its turn open with a clean record for the next
+/// launch to resume (Close).
+fn endsSavedTurnAsFailed(finalization: *const TurnFinalizationGuard, request_closed: bool) bool {
+    return finalization.state == .open and finalization.turn_saved and !request_closed;
+}
+
+/// Whether a failed write, or one another fx now owns, is why the turn
+/// ended, so another write to end it cannot land either.
+fn sessionWriteFailure(err: anyerror) bool {
+    return switch (err) {
+        error.OutOfMemory,
+        error.CheckpointWriteFailed,
+        error.SessionPersistenceUncertain,
+        error.SessionWriterChanged,
+        error.SessionWriterParked,
+        error.SessionCommitFailed,
+        => true,
+        else => false,
+    };
+}
+
 // A cancelled or stall-stopped turn's durable checkpoint dies with it;
 // otherwise the next resume would auto-continue a turn that already stopped and
 // re-spend attempts on it. `why` names the stop in the trace. No-ops when no
@@ -7142,7 +7249,9 @@ fn toolboxMenu(
         if (execution.toolbox_menu) |menu| finalization.saved_toolbox_menu = .{ .text = try arena.dupe(u8, menu.text), .entries_hash = menu.entries_hash };
         finalization.toolbox_noted = execution.toolbox_noted;
     }
-    if (!toolbox.isAdvertised(config.advertised_tool_names)) return null;
+    // The toolbox tool is one of fx's own tools, so a build without them,
+    // such as libfx, never advertises it and lists no menu.
+    if (!builtin_tools_built or !toolbox.isAdvertised(config.advertised_tool_names)) return null;
     try agent.restoreToolboxMenu(arena, job.history, attempt);
     // Once the conversation keeps its menu, each entry's kind and name are
     // all a request needs: the change hash and the change note read only
@@ -7810,7 +7919,7 @@ fn processQueuedPromptInner(
         } else if (!stop_state.terminal_materializing and
             finalization.state == .open)
         {
-            _ = runtime_finalization.finishExecutionOnlyFailureIfNeeded(
+            const committed = runtime_finalization.finishExecutionOnlyFailureIfNeeded(
                 deps,
                 finalization,
                 arena,
@@ -7824,6 +7933,23 @@ fn processQueuedPromptInner(
                 if (deps.compaction_failure) |out| out.* = null;
                 return secondary_err;
             };
+            if (!committed and !sessionWriteFailure(err) and
+                endsSavedTurnAsFailed(finalization, finalization.request_closed))
+            {
+                // The turn's own error is what the caller reports; a save
+                // that fails here leaves the turn as it was, as before.
+                runtime_interruption.persistFailedTurnOnce(
+                    deps,
+                    finalization,
+                    job,
+                    &interrupted_persisted,
+                    finish_trace.ctx,
+                    within_turn_suffix.items,
+                    &stop_state.terminal_materializing,
+                ) catch |persist_err| {
+                    debug_trace.eventf("agent", "failed_turn_left_open", finish_trace.ctx, "err={s} persist_err={s}", .{ @errorName(err), @errorName(persist_err) });
+                };
+            }
         }
         return err;
     };
@@ -9387,7 +9513,8 @@ fn processQueuedPromptLoop(
         // A call whose attempt showed text, shown once the step accepts the
         // attempt or a retry has given that text back (`noteSettledCall`).
         var held_live_call: ?types.ModelCallRecord = null;
-        defer if (held_live_call) |held| publishHeldModelCall(deps, held);
+        var failed_call: FailedCall = .{ .deps = deps, .held = &held_live_call };
+        defer failed_call.finishStep();
         // The current failure's HTTP error notice is already on screen.
         var http_failure_notice_shown = false;
         // The next send reads the stored credential again, after a sign-in.
@@ -9420,11 +9547,15 @@ fn processQueuedPromptLoop(
         request_recovery.continue_flag = config.recovery_continue_flag;
         request_recovery.sign_in_closed_flag = config.recovery_sign_in_closed_flag;
         request_recovery.retry_budget_ms = config.recovery_retry_budget_ms;
+        request_recovery.failure_noted = failed_call.hook();
         if (config.recovery_retry_budget_exhausted) |out| out.* = false;
         // `deinit` clears a status still shown on every exit; an error exit
         // reports `failed` first.
         defer request_recovery.deinit();
         errdefer request_recovery.endWithError();
+        // The caller ends a turn this step's error leaves; it reads here
+        // whether fx closed the request for a closed window.
+        errdefer finalization.request_closed = request_recovery.isClosed();
         const resumed = recovery_resume;
         recovery_resume = null;
         if (try request_recovery.start(route_fast_mode, resumed) == null) {
@@ -9463,6 +9594,7 @@ fn processQueuedPromptLoop(
             if (reset_stream_for_next_attempt) {
                 try stream_ctx.beginRecoveryAttempt();
                 reset_stream_for_next_attempt = false;
+                failed_call.settle(null);
                 if (held_live_call) |held| publishHeldModelCall(deps, held);
                 held_live_call = null;
             }
@@ -9699,9 +9831,12 @@ fn processQueuedPromptLoop(
             // once (`tests/tla/configured_provider/ConfiguredRequest.tla`
             // IgnoredEffortNoticed, NoticeOncePerSession). A catalog that
             // failed cannot say what it lists, so its drop stays quiet
-            // (`deps.zig` model_catalog_failure).
+            // (`deps.zig` model_catalog_failure), and so does one still
+            // loading that has not listed the model, as for fast mode
+            // (`model_capabilities.fastAvailability`).
+            const catalog_settled = !request_capabilities.catalog_loading or request_capabilities.catalog_listed;
             const effort_catalog_known = job.provider == .configured or
-                (config.provider_capabilities.declares_effort_levels and deps.model_catalog_failure != null and request_catalog_failure == null);
+                (config.provider_capabilities.declares_effort_levels and deps.model_catalog_failure != null and request_catalog_failure == null and catalog_settled);
             if (effort_catalog_known and !step_effort.isDefault() and provider_opts.reasoning == null and !ignored_effort_notified) {
                 ignored_effort_notified = true;
                 if (deps.push_session_notice) |push| {
@@ -9945,7 +10080,32 @@ fn processQueuedPromptLoop(
                     defer summary_model.deinit();
                     var compaction_failure: ?compaction_activity.ErrorProvenance = null;
                     const pre_compact = user_hooks.preCompact(arena, "auto");
-                    if (pre_compact.blocked_notice) |notice| {
+                    // A cancel stops the PreCompact hooks early, so their answer is not a check: the compaction takes the cancelled path below, with no block notice and no summary, as manual /compact does.
+                    const cancelled_in_hooks = config.cancel_flag.load(.seq_cst);
+                    // Steering sets the same flag so its turn can take it at once. It joins or hands off as at every cancel point; only a person's cancel ends the turn as a cancelled compaction.
+                    if (cancelled_in_hooks) switch (try take_steering_boundary(deps, arena, turn_id, .cancelled)) {
+                        .continue_turn => |guidance| {
+                            try append_steering_guidance(arena, &within_turn_suffix, guidance);
+                            reset_recovery_after_immediate_steering(&recovery_strategy, &recovery_cause, &preserved_tool_evidence);
+                            continue :agent_steps_loop;
+                        },
+                        .handoff => {
+                            try finish_steering_handoff(
+                                deps,
+                                finalization,
+                                job,
+                                completed_tool_names.items,
+                                &interrupted_persisted,
+                                step_ctx,
+                                within_turn_suffix.items,
+                                stop_state,
+                                &finish_trace,
+                            );
+                            return;
+                        },
+                        .none, .interrupt => {},
+                    };
+                    if (!cancelled_in_hooks) if (pre_compact.blocked_notice) |notice| {
                         deps.pushHookNotice(.warning, notice) catch |err| {
                             debug_trace.logf("hooks", "compaction block notice dropped: {s}", .{@errorName(err)});
                         };
@@ -9953,14 +10113,14 @@ fn processQueuedPromptLoop(
                             try reportBlockedRefold(deps, arena, model);
                             return error.CompactionBlockedByHook;
                         }
-                    }
+                    };
                     const compaction_started_ms = io_mod.milliTimestamp();
                     // A blocked compaction takes the path a null result takes: no summary, then the turn goes on, or fails when the overflow needed it.
                     // The turn's arena keeps the result; the summary works in
                     // the allocator under it, which frees as the summary goes,
                     // so a compaction does not hold its working memory until
                     // the turn ends.
-                    const compaction_result: anyerror!?compactor.Result = if (pre_compact.blocked_notice != null) @as(?compactor.Result, null) else compactContext(arena, std.heap.c_allocator, deps, .{
+                    const compaction_result: anyerror!?compactor.Result = if (cancelled_in_hooks) @as(anyerror!?compactor.Result, error.Cancelled) else if (pre_compact.blocked_notice != null) @as(?compactor.Result, null) else compactContext(arena, std.heap.c_allocator, deps, .{
                         .activity_origin = if (overflow_pending) .provider_overflow else .automatic,
                         .failure_provenance = &compaction_failure,
                         .before_summary = source.hook(),
@@ -10246,7 +10406,7 @@ fn processQueuedPromptLoop(
                 const cancel_requested = config.cancel_flag.load(.seq_cst);
                 // A stopped call is noted once its text is out (below).
                 const thrown_at_ms = io_mod.milliTimestamp();
-                if (!cancel_requested) noteSettledCall(deps, finalization, &held_live_call, stream_ctx.raw_text.items.len > 0, model_call_record.ofError(job.provider.label(), gateway_model, .turn, gateway_wait_started_ms, thrown_at_ms, false, err));
+                if (!cancel_requested) noteSettledCall(deps, finalization, &held_live_call, &failed_call, stream_ctx.raw_text.items.len > 0, withTries(model_call_record.ofError(job.provider.label(), gateway_model, .turn, gateway_wait_started_ms, thrown_at_ms, false, err), &request_recovery));
                 const consumed_attempts = (request_recovery.attempt() - 1) +
                     @as(usize, @intFromBool(gateway_attempt_evidence.provider_admitted));
                 const network_failure = if (gateway_attempt_evidence.network_failure) |evidence| blk: {
@@ -10467,7 +10627,7 @@ fn processQueuedPromptLoop(
                 return err;
             };
             stream_result_set = true;
-            noteSettledCall(deps, finalization, &held_live_call, stream_ctx.raw_text.items.len > 0, settledCallRecord(&job.provider, gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history));
+            noteSettledCall(deps, finalization, &held_live_call, &failed_call, stream_ctx.raw_text.items.len > 0, withTries(settledCallRecord(&job.provider, gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history), &request_recovery));
             const first_failure = streamFailure(stream_result);
             const renews_on_replay = first_failure != null and first_failure.?.renews_credential_on_replay;
             const auth_replay = auth_transition.decideAuthReplay(.{
@@ -10501,7 +10661,7 @@ fn processQueuedPromptLoop(
                     request_started_ms = replay_wait_started_ms;
                     var replay_hooks = modelRequestHooks(&user_hooks, job.permission_mode, deps);
                     stream_result = try streamMainCompletion(deps, arena, model_request, if (replay_hooks) |*turn_hooks| turn_hooks else null);
-                    noteSettledCall(deps, finalization, &held_live_call, stream_ctx.raw_text.items.len > 0, settledCallRecord(&job.provider, gateway_model, replay_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history));
+                    noteSettledCall(deps, finalization, &held_live_call, &failed_call, stream_ctx.raw_text.items.len > 0, withTries(settledCallRecord(&job.provider, gateway_model, replay_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history), &request_recovery));
                     debug_trace.eventf(
                         "auth",
                         "authenticated_request_replayed",
@@ -11516,11 +11676,9 @@ fn processQueuedPromptLoop(
                 &stop_state.terminal_materializing,
                 "http_error",
             )) return;
-            // No resend can fix a failure the account must fix, so its turn
-            // ends on disk as failed, with the user's message. Left open, a
-            // later launch would call it interrupted and send it again
-            // (`tests/tla/recovery/Resume.tla` EndFail).
-            if (failure.needs_account_change) {
+            // A turn that a needed account change ends is saved as failed on every host, as before; a host with
+            // a session log also saves any other failure of a turn already on disk.
+            if (failure.needs_account_change or endsSavedTurnAsFailed(finalization, request_recovery.isClosed())) {
                 try runtime_interruption.persistFailedTurnOnce(
                     deps,
                     finalization,

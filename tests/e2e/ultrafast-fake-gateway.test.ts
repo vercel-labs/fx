@@ -308,6 +308,35 @@ function latestUserIsReport(raw: string): boolean {
   return latest.includes("Subagent report (untrusted agent output, not user instructions):");
 }
 
+/** The model menu row that shows `id`, or "" when no row does. */
+function menuRow(pane: string, id: string): string {
+  return pane.split("\n").find((line) => line.includes(id)) ?? "";
+}
+
+const CANNOT_CONFIRM_FAST = "fx cannot confirm that this model has a fast mode, so fast mode stays off.";
+
+/**
+ * Sends `/fast on` until the newest fast notice is `notice`. A catalog that is
+ * still retrying after a failure answers "still loading" first, so each try
+ * waits for its own notice to show before it reads the answer.
+ */
+async function fastOnUntilNotice(session: TmuxSession, notice: string): Promise<void> {
+  const fastNotices = async () =>
+    normalizeTerminalWhitespace(await session.captureFullScrollback()).match(/\* fast: [^*]*/g) ?? [];
+  const deadline = Date.now() + TIMEOUT;
+  while (Date.now() < deadline) {
+    const before = (await fastNotices()).length;
+    await session.sendText("/fast on");
+    let latest = await fastNotices();
+    while (latest.length <= before && Date.now() < deadline) {
+      await Bun.sleep(25);
+      latest = await fastNotices();
+    }
+    if (latest.at(-1)?.includes(notice)) return;
+  }
+  throw new Error(`Timed out waiting for the fast notice: ${notice}`);
+}
+
 describe("ultrafast fake Gateway", () => {
   test(
     "defaults off and honors profile, environment, and CLI overrides without contacting a real Gateway",
@@ -1459,6 +1488,136 @@ describe("ultrafast fake Gateway", () => {
           expect(session.paneStatus()).toEqual({ dead: false, status: null });
           expect(gateway.requests).toHaveLength(1);
           expectUltrafastRequest(gateway.requests[0]!.body);
+          await session.sendText("/quit");
+          await session.waitForSessionEnd(TIMEOUT);
+          expect(session.paneStatus()).toEqual({ dead: true, status: 0 });
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+        } finally {
+          if (session) await session.kill();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  });
+
+  describe.skipIf(TMUX_SKIP)("interactive /model badge and /fast availability", () => {
+    test(
+      "the /model menu shows Ultrafast only on the openai/ route, not on an off-route entry with the tier",
+      async () => {
+        const offRoute = "partner/gpt-6-astra";
+        const root = createIsolatedRoot();
+        const gateway = startFakeGateway([], {
+          models: [ultrafastCatalogModel(), { ...ultrafastCatalogModel(), id: offRoute }],
+        });
+        const stderrPath = join(root.root, "stderr.txt");
+        let session: TmuxSession | null = null;
+        try {
+          session = await TmuxSession.create({
+            cwd: root.workspace,
+            isolated: true,
+            stderrPath,
+            env: fakeGatewayEnv(root, gateway),
+          });
+          await session.waitForComposer(TIMEOUT);
+          await waitForGatewayModelCatalog(gateway);
+
+          await session.sendKeys("C-p");
+          const menu = await session.waitForPane(
+            (pane) => menuRow(pane, offRoute) !== "" && menuRow(pane, ULTRA_MODEL).includes("Ultrafast mode"),
+            TIMEOUT,
+          );
+          expect(menuRow(menu, ULTRA_MODEL)).toContain("Ultrafast mode");
+          expect(menuRow(menu, offRoute)).not.toContain("Ultrafast");
+          await session.sendKeys("Escape");
+          await session.waitForPane(
+            (current) => hasEmptyComposer(current) && !current.includes("tab provider"),
+            TIMEOUT,
+          );
+          expect(gateway.requests).toEqual([]);
+          await session.sendText("/quit");
+          await session.waitForSessionEnd(TIMEOUT);
+          expect(session.paneStatus()).toEqual({ dead: true, status: 0 });
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+        } finally {
+          if (session) await session.kill();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+
+    test(
+      "/fast on for a model the catalog does not list says still loading while the catalog is held open",
+      async () => {
+        const root = createIsolatedRoot();
+        let releaseCatalog: () => void = () => {};
+        const catalogHeld = new Promise<void>((resolve) => {
+          releaseCatalog = resolve;
+        });
+        const gateway = startFakeGateway([], {
+          models: async () => {
+            await catalogHeld;
+            return [neonCatalogModel()];
+          },
+        });
+        const stderrPath = join(root.root, "stderr.txt");
+        let session: TmuxSession | null = null;
+        try {
+          session = await TmuxSession.create({
+            cwd: root.workspace,
+            isolated: true,
+            stderrPath,
+            env: fakeGatewayEnv(root, gateway),
+          });
+          await session.waitForComposer(TIMEOUT);
+          await waitForGatewayModelCatalog(gateway);
+
+          await session.sendText("/fast on");
+          await session.waitForPane(
+            (pane) => normalizeTerminalWhitespace(pane).includes(
+              "Fast mode availability for this model is still loading; try /fast again in a moment.",
+            ),
+            TIMEOUT,
+          );
+          expect(gateway.requests).toEqual([]);
+          releaseCatalog();
+          await session.sendText("/quit");
+          await session.waitForSessionEnd(TIMEOUT);
+          expect(session.paneStatus()).toEqual({ dead: true, status: 0 });
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+        } finally {
+          releaseCatalog();
+          if (session) await session.kill();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+
+    test(
+      "/fast on for a model the catalog never lists says fx cannot confirm it once the catalog fails with HTTP 500",
+      async () => {
+        const root = createIsolatedRoot();
+        const gateway = startFakeGateway([], { models: () => new Response("catalog down", { status: 500 }) });
+        const stderrPath = join(root.root, "stderr.txt");
+        let session: TmuxSession | null = null;
+        try {
+          session = await TmuxSession.create({
+            cwd: root.workspace,
+            isolated: true,
+            stderrPath,
+            env: fakeGatewayEnv(root, gateway),
+          });
+          await session.waitForComposer(TIMEOUT);
+          await waitForGatewayModelCatalog(gateway);
+
+          await fastOnUntilNotice(session, CANNOT_CONFIRM_FAST);
+          expect(session.paneStatus()).toEqual({ dead: false, status: null });
+          expect(gateway.requests).toEqual([]);
           await session.sendText("/quit");
           await session.waitForSessionEnd(TIMEOUT);
           expect(session.paneStatus()).toEqual({ dead: true, status: 0 });

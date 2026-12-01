@@ -1165,13 +1165,11 @@ pub fn normalizeAssistantTextForDisplay(alloc: Allocator, raw_text: []const u8) 
         };
     }
 
-    const rendered = std.mem.trimEnd(u8, out.written(), " \t\r\n");
-    const owned = try out.toOwnedSlice();
-    if (rendered.len == owned.len) return owned;
-
-    const trimmed = try alloc.dupe(u8, rendered);
-    alloc.free(owned);
-    return trimmed;
+    // Trim inside the writer, so the one owned slice is the result: no slice
+    // borrows the writer's buffer across toOwnedSlice, and no second
+    // allocation can fail after the writer gave its buffer away.
+    out.shrinkRetainingCapacity(std.mem.trimEnd(u8, out.written(), " \t\r\n").len);
+    return out.toOwnedSlice();
 }
 
 pub fn textForCompletedPresentation(raw_text: []const u8, normalized_text: []const u8) []const u8 {
@@ -2720,6 +2718,34 @@ test "FXC-2434: normalizeAssistantTextForDisplay returns OutOfMemory on allocati
             };
             defer alloc.free(normalized);
             try std.testing.expectEqualStrings("Hello world", normalized);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
+}
+
+test "FXC-2470: normalizeAssistantTextForDisplay keeps its text when the writer's buffer moves and trailing space is left after stripped markdown" {
+    // no_resize makes toOwnedSlice move the buffer, so text read from the old
+    // buffer after the move would be freed memory.
+    for ([_][2][]const u8{
+        .{ "Hello *", "Hello" },
+        .{ "123456789012345 *", "123456789012345" },
+        .{ "a `b` ** \t", "a b" },
+    }) |case| {
+        const normalized = try normalizeAssistantTextForDisplay(testing_allocator.no_resize, case[0]);
+        defer testing_allocator.no_resize.free(normalized);
+        try std.testing.expectEqualStrings(case[1], normalized);
+    }
+}
+
+test "FXC-2470: normalizeAssistantTextForDisplay frees everything when an allocation fails after trailing space is left" {
+    const Sweep = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const normalized = normalizeAssistantTextForDisplay(alloc, "Hello *") catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                return err;
+            };
+            defer alloc.free(normalized);
+            try std.testing.expectEqualStrings("Hello", normalized);
         }
     };
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});

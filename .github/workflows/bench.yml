@@ -56,10 +56,33 @@ jobs:
       - name: Build (ReleaseSafe)
         run: zig build -Doptimize=ReleaseSafe
 
+      # A cache from main and a retried, checksum-pinned download keep a
+      # brief GitHub releases outage from failing this check by itself.
+      - name: Restore hyperfine
+        id: hyperfine-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/hyperfine
+          key: hyperfine-1.19.0-amd64-5ffe6996aefbbf547f383116eea53569263cc7cf6598ee53f0081e37b702055d
+
       - name: Install hyperfine
         run: |
-          wget -q https://github.com/sharkdp/hyperfine/releases/download/v1.19.0/hyperfine_1.19.0_amd64.deb
-          sudo dpkg -i hyperfine_1.19.0_amd64.deb
+          mkdir -p "$RUNNER_TEMP/hyperfine"
+          deb="$RUNNER_TEMP/hyperfine/hyperfine_1.19.0_amd64.deb"
+          scripts/download-verified.sh \
+            https://github.com/sharkdp/hyperfine/releases/download/v1.19.0/hyperfine_1.19.0_amd64.deb \
+            5ffe6996aefbbf547f383116eea53569263cc7cf6598ee53f0081e37b702055d \
+            "$deb"
+          sudo dpkg -i "$deb"
+          test "$(hyperfine --version)" = "hyperfine 1.19.0"
+
+      # Only main saves the cache, so pull requests never fill the quota.
+      - name: Save hyperfine
+        if: github.event_name == 'push' && steps.hyperfine-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/hyperfine
+          key: ${{ steps.hyperfine-cache.outputs.cache-primary-key }}
 
       - name: Run benchmarks
         run: ./benchmarks/startup.sh --ci

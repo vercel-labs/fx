@@ -18,7 +18,7 @@ import {
   visibleText,
   type FooterBlock,
 } from "./tui-render-assertions";
-import { TmuxSession, tmuxAvailable } from "./tmux-helpers";
+import { TmuxSession, tmuxAvailable, shellQuote } from "./tmux-helpers";
 
 const SKIP = !tmuxAvailable();
 const TIMEOUT = 90_000;
@@ -146,7 +146,7 @@ describe.skipIf(SKIP)("tui: logical-line deletion", () => {
 
         testHome = createIsolatedTestHome();
         session = await TmuxSession.create({
-          cmd: FX_BIN,
+          cmd: shellQuote(FX_BIN),
           cwd: workDir,
           env: { HOME: testHome },
           stderrPath,
@@ -229,7 +229,7 @@ describe.skipIf(SKIP)("tui: logical-line deletion", () => {
 
         testHome = createIsolatedTestHome();
         session = await TmuxSession.create({
-          cmd: FX_BIN,
+          cmd: shellQuote(FX_BIN),
           cwd: workDir,
           env: { HOME: testHome },
           stderrPath,
@@ -324,7 +324,7 @@ describe.skipIf(SKIP)("tui: backward word deletion", () => {
       const stderrPath = join(testHome, "stderr.log");
       writeFileSync(stderrPath, "");
       session = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: testHome,
         env: { HOME: testHome },
         stderrPath,
