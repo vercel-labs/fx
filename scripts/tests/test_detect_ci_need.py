@@ -151,6 +151,7 @@ class DetectCiNeedTests(unittest.TestCase):
             "src/wasm_core_main.zig",
             "src/core/hosts/host.zig",
             "src/core/session_manager/api.zig",
+            "scripts/sdk-model-check.sh",
         ), libfx=True, mcp=False)
 
     def test_mcp_paths_need_only_the_mcp_check(self) -> None:

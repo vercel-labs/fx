@@ -54,7 +54,7 @@ import {
   tmuxAvailable,
   turnSettled,
 } from "./tmux-helpers";
-import { childLines, childWork, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
+import { childLines, childWork, parseCompleteJsonlLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
 import { expectPermissionModeContext } from "./permission-mode-context";
 import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
 
@@ -85,6 +85,13 @@ for (const variant of ["joined", "stopped", "late"] as const) test.skipIf(!tmuxA
   };
   const receipts: Record<string, any> = {};
   let childCalls = 0, applied = false, followupDone = false, lateDone = false;
+  // The child's command must run until the test writes `release`. A child
+  // request that comes back from it before then means it yielded to the
+  // steering message.
+  let childYieldedEarly = false;
+  const noEarlyYield = () => {
+    if (childYieldedEarly) throw new Error("the child's command yielded before its release");
+  };
   const routeErrors: string[] = [];
   // The tool result the request ends with, when it ends with one.
   const currentResult = (request: any) => {
@@ -118,6 +125,7 @@ for (const variant of ["joined", "stopped", "late"] as const) test.skipIf(!tmuxA
           { type: "tool-call", toolCallId: "child-steering-shell", toolName: "shell", input: { request: { action: "run", command: "sh hold.sh", yield_time_ms: 30_000 } } },
           { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, usage: { inputTokens: { total: 12_000 }, outputTokens: { total: 10 } } },
         ]);
+        if (!existsSync(release)) childYieldedEarly = true;
         expect(raw).toContain("ORIGINAL_TOOL_DONE");
         if (variant === "joined") {
           // The joined message reaches the turn's next step as the parent's.
@@ -157,7 +165,8 @@ for (const variant of ["joined", "stopped", "late"] as const) test.skipIf(!tmuxA
     env: { HOME: home, AI_GATEWAY_API_KEY: "fake-child-steering", FX_DISABLE_KEYCHAIN: "1",
       FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_MODEL: MODEL, FX_PERMISSION_MODE: "full-access",
       FX_GATEWAY_BASE_URL: host.baseUrl, FX_GATEWAY_CHAT_URL: host.chatUrl, FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
-      FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "agent,worker,tool,subagent,permission,session,input,interrupt,mailbox" } };
+      FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "agent,worker,tool,subagent,permission,session,input,interrupt,mailbox",
+      FX_TEST_STEER_YIELD_GRACE_MS: STEER_HOLD_GRACE_MS } };
   session = await TmuxSession.create(options);
   let parentId = "";
   // The parent's newest record of its child's work; `outcome` stays null
@@ -185,6 +194,7 @@ for (const variant of ["joined", "stopped", "late"] as const) test.skipIf(!tmuxA
     await session.waitForStableComposer(TIMEOUT);
     await session.sendText("Send the child useful review feedback.");
     await session.waitForText("CHILD_FEEDBACK_ACKNOWLEDGED", TIMEOUT);
+    noEarlyYield();
     if (variant === "late") {
       expect(receipts["child-steering-feedback"]).toMatchObject({ ok: true });
       expect(receipts["child-steering-feedback"].result).toContain("Sent to reviewer");
@@ -196,6 +206,7 @@ for (const variant of ["joined", "stopped", "late"] as const) test.skipIf(!tmuxA
       expect(childCalls).toBe(1);
     }
     expect(childState().child).toBe(original.child);
+    noEarlyYield();
     if (variant === "stopped") {
       await session.waitForStableComposer(TIMEOUT);
       await session.sendText("Stop the child.");
@@ -204,8 +215,12 @@ for (const variant of ["joined", "stopped", "late"] as const) test.skipIf(!tmuxA
       expect(receipts["child-steering-stop"].result).toContain("Stopped reviewer");
       await session.waitForStableComposer(TIMEOUT);
       await session.sendText("FOLLOWUP_AFTER_STOP: continue the same child.");
-    } else if (variant === "joined") writeFileSync(release, "go");
+    } else if (variant === "joined") {
+      noEarlyYield();
+      writeFileSync(release, "go");
+    }
     await session.waitForReplyAndTurnEnd("CHILD_STEERING_ALL_DONE", TIMEOUT);
+    noEarlyYield();
     expect(applied).toBe(variant === "joined");
     expect(followupDone).toBe(variant !== "late");
     expect(lateDone).toBe(variant === "late");
@@ -10437,7 +10452,8 @@ async function startWarmingSession(
 const isPing = (request: WarmRequest) => JSON.parse(request.body).maxOutputTokens === 1;
 
 // The saved session's cache-read total: the largest `set usage` value in
-// its log, since each one holds the running totals.
+// its log, since each one holds the running totals. A line fx is still
+// appending is left out, so the total may be polled while fx runs.
 function savedCacheReadTotal(home: string): number {
   let total = 0;
   const visit = (dir: string) => {
@@ -10445,9 +10461,9 @@ function savedCacheReadTotal(home: string): number {
       const path = join(dir, entry.name);
       if (entry.isDirectory()) visit(path);
       else if (entry.name === "log.jsonl") {
-        for (const line of readFileSync(path, "utf8").split("\n")) {
-          if (!line.includes('"key":"usage"')) continue;
-          total = Math.max(total, JSON.parse(line).value?.cache_read_tokens ?? 0);
+        for (const line of parseCompleteJsonlLines<{ key?: string; value?: { cache_read_tokens?: number } }>(readFileSync(path, "utf8"))) {
+          if (line.key !== "usage") continue;
+          total = Math.max(total, line.value?.cache_read_tokens ?? 0);
         }
       }
     }
@@ -10455,6 +10471,27 @@ function savedCacheReadTotal(home: string): number {
   visit(join(home, ".fx", "sessions"));
   return total;
 }
+
+test("the saved cache-read total leaves out a line fx is still appending", () => {
+  const home = mkdtempSync(join(tmpdir(), "fx-cache-total-log-"));
+  try {
+    const folder = join(home, ".fx", "sessions", "v2", "ABCDEFGHIJKL");
+    mkdirSync(folder, { recursive: true });
+    const other = '{"v":1,"seq":1,"kind":"item","type":"user"}\n';
+    const usage = (cacheRead: number) => `{"v":1,"seq":2,"kind":"set","key":"usage","value":{"cache_read_tokens":${cacheRead}}}\n`;
+    // A whole log, as before.
+    writeFileSync(join(folder, "log.jsonl"), other + usage(1_000));
+    expect(savedCacheReadTotal(home)).toBe(1_000);
+    // The same log with the next line half written.
+    writeFileSync(join(folder, "log.jsonl"), other + usage(1_000) + '{"v":1,"seq":3,"kind":"set","key":"usage","val');
+    expect(savedCacheReadTotal(home)).toBe(1_000);
+    // A whole line with no newline yet is still being appended, so it is left out too.
+    writeFileSync(join(folder, "log.jsonl"), other + usage(1_000) + usage(2_000).trimEnd());
+    expect(savedCacheReadTotal(home)).toBe(1_000);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
 
 test.skipIf(!tmuxAvailable())("an idle Claude session pings its exact last request until the cap, and the next prompt saves their usage", async () => {
   const { home, trace, stderr, requests } = await startWarmingSession("idle");
@@ -11145,17 +11182,19 @@ test.skipIf(!tmuxAvailable())("a message submitted while a turn runs stays visib
   // immediately while shell_2 is still blocked on gate2, and stay visible on
   // every capture and every frame through TURN_4_VISIBLE_DONE.
   await sendSkillPrompt("FOURTH_ORDINARY");
-  await session.waitForPane((pane) => hasEmptyComposer(pane), 5_000);
+  await session.waitForPane((pane) => yieldedEarly !== null || hasEmptyComposer(pane), 5_000);
   noEarlyYield();
 
   const visibleWhileBlocked = await session.capturePane();
   const seenBeforeGate2 = visibleWhileBlocked.includes("FOURTH_ORDINARY");
   writeFileSync(gate2, "");
 
+  // A request that came before gate2 opened was flagged when it arrived.
   await session.waitForPane(
-    (pane) => pane.includes("TURN_4_VISIBLE_DONE") && hasEmptyComposer(pane) && turnSettled(pane),
+    (pane) => yieldedEarly !== null || (pane.includes("TURN_4_VISIBLE_DONE") && hasEmptyComposer(pane) && turnSettled(pane)),
     TIMEOUT,
   );
+  noEarlyYield();
   expect(seenBeforeGate2).toBe(true);
 
   const fullScrollback = await session.captureFullScrollback();

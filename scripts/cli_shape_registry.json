@@ -125,6 +125,10 @@
       "job": "diagnostics",
       "stability": "stable"
     },
+    "FX_TEST_ACP_COMMIT_FAIL": {
+      "job": "test",
+      "stability": "internal"
+    },
     "FX_TEST_ACP_PERMISSION_READY": {
       "job": "test",
       "stability": "internal"
