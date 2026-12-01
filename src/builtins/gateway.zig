@@ -1,6 +1,5 @@
 const std = @import("std");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
-const builtin = @import("builtin");
 
 pub const permission_reviewer = @import("gateway/permission_reviewer.zig");
 
