@@ -3669,7 +3669,7 @@ test "FXC-2621: a settings read refusal fills the display sink with the plain se
     const home_name = "bad\x1b[31m\x07\n\"home";
     try tmp.dir.createDirPath(io_mod.getIo(), home_name ++ "/sandbox");
     try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = home_name ++ "/sandbox/config.json", .data = remote_rule_config });
-    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = home_name ++ "/settings.json", .data = "{" });
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = home_name ++ "/settings.json", .data = "not json" });
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
