@@ -67,10 +67,10 @@ class CheckPublicSurfaceTests(unittest.TestCase):
                 tar.addfile(info, io.BytesIO(content))
         self.write(CAPTURE, buffer.getvalue())
 
-    def check(self, **env: str) -> tuple[int, str]:
+    def check(self, shell: str = "bash", **env: str) -> tuple[int, str]:
         subprocess.run(["git", "add", "-A"], cwd=self.root, env=self.env, check=True)
         result = subprocess.run(
-            ["bash", str(SCRIPT_PATH)],
+            [shell, str(SCRIPT_PATH)],
             cwd=self.root,
             env={**self.env, **env},
             capture_output=True,
@@ -144,6 +144,21 @@ class CheckPublicSurfaceTests(unittest.TestCase):
         code, output = self.check()
         self.assertEqual(1, code, output)
         self.assertIn("\nfx-render-bug-20260510-075848/frames/one.txt:1:" + PERSONAL_PATH, output)
+
+    def test_archive_paths_are_the_same_with_the_system_bash(self) -> None:
+        # macOS ships Bash 3.2 as /bin/bash, and a developer may run the audit with it.
+        self.archive({
+            "final-grid.txt": b"sanitized-v1\n",
+            "a/one.txt": ("a " + PERSONAL_PATH + "\n").encode(),
+            "b/c/two.txt": ("b " + PERSONAL_PATH + "\n").encode(),
+        })
+        code, output = self.check("/bin/bash")
+        self.assertEqual(1, code, output)
+        lines = output.splitlines()[1:]
+        self.assertEqual(sorted(lines), [
+            "fx-render-bug-20260510-075848/a/one.txt:1:" + PERSONAL_PATH,
+            "fx-render-bug-20260510-075848/b/c/two.txt:1:" + PERSONAL_PATH,
+        ], output)
 
 
 if __name__ == "__main__":
