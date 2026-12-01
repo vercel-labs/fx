@@ -4613,6 +4613,56 @@ test("cancelling a stream while the World still opens its read cancels the read 
   }
 });
 
+// Builds memory()'s read of a session's UI lines while it keeps the read's
+// source, so a test can see whether its pull ends.
+async function memoryUiReadSource(id, from) {
+  const backend = memory().create();
+  const log = await backend.session(id);
+  const Real = globalThis.ReadableStream;
+  let source = null;
+  globalThis.ReadableStream = class extends Real {
+    constructor(underlying, strategy) {
+      source = underlying;
+      super(underlying, strategy);
+    }
+  };
+  try {
+    log.ui.read(from);
+  } finally {
+    globalThis.ReadableStream = Real;
+  }
+  return { log, source };
+}
+
+const settledAfterOneTurn = (promise) => Promise.race([
+  promise.then(() => "settled", () => "settled"),
+  new Promise((resolve) => setImmediate(() => resolve("pending"))),
+]);
+
+test("a cancelled memory() read of UI lines ends its wait and reads nothing more", async () => {
+  // A cancel while the pull waits for a line wakes the wait: the pull must end, not wait again forever.
+  {
+    const { source } = await memoryUiReadSource("ses_memcancel01", 0);
+    const enqueued = [];
+    source.start();
+    const pulling = source.pull({ enqueue: (chunk) => enqueued.push(chunk) });
+    source.cancel();
+    assert.equal(await settledAfterOneTurn(pulling), "settled");
+    assert.deepEqual(enqueued, []);
+  }
+  // A line written in the same turn as the cancel must not be handed to the cancelled stream.
+  {
+    const { log, source } = await memoryUiReadSource("ses_memcancel02", 0);
+    const enqueued = [];
+    source.start();
+    const pulling = source.pull({ enqueue: (chunk) => enqueued.push(chunk) });
+    source.cancel();
+    await log.ui.write(["late"]);
+    assert.equal(await settledAfterOneTurn(pulling), "settled");
+    assert.deepEqual(enqueued, []);
+  }
+});
+
 test("a cancel at any point while stream(cursor) opens leaves no World read open", async () => {
   for (const cursor of [0, 2]) {
     for (let wait = 0; wait <= 60; wait += 1) {
