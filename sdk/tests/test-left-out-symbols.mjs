@@ -66,7 +66,8 @@ if (paths.length === 0) {
 }
 
 // Without .debug_str, a function LLVM inlined into a caller has no name left
-// to find, so a file that lacks either section is refused, not passed.
+// to find, so a file that lacks either section, or whose section holds no
+// name at all, is refused, not passed.
 const required = [".symtab", ".debug_str"];
 
 function functionNames(bytes, symtab, sections) {
@@ -79,6 +80,8 @@ function functionNames(bytes, symtab, sections) {
   for (const symbol of symbols(bytes, symtab)) {
     if (symbol.type === ELF_SYMBOL_TYPE_FUNC) names.add(readString(bytes, strtab, symbol.nameOffset, "a symbol name"));
   }
+  names.delete("");
+  if (names.size === 0) throw new Error("has no function names in its .symtab section (build with -Dlibfx-symbols=true)");
   return names;
 }
 
@@ -103,6 +106,7 @@ function check(bytes) {
   const debugStr = named(".debug_str");
   requireSectionInFile(bytes, debugStr, ".debug_str");
   const debugStrings = bytes.subarray(debugStr.offset, debugStr.offset + debugStr.size);
+  if (!debugStrings.some((byte) => byte !== 0)) throw new Error("has no strings in its .debug_str section (build with -Dlibfx-symbols=true)");
   return { found: leftOut.filter((name) => functions.has(name) || endsAString(debugStrings, name)) };
 }
 

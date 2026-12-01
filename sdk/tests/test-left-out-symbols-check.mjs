@@ -129,10 +129,19 @@ function debugStr(list, name = ".debug_str") {
   return { name, data: strings(list).data };
 }
 
+// A function and a debug string that every real addon has some of, since a
+// file whose sections hold no name at all is refused.
+const keptFunction = { name: "core.agent.runtime.agent.Agent.init" };
+const keptString = "init";
+
 // An addon with both sections: `functions` in .symtab, `debugStrings` in
-// .debug_str, and any `extra` sections.
+// .debug_str, each after the kept one, and any `extra` sections.
 function addon({ functions = [], debugStrings = [], extra = [] } = {}) {
-  return elf64([...symbolSections(functions.map((name) => ({ name }))), debugStr(debugStrings), ...extra]);
+  return elf64([
+    ...symbolSections([keptFunction, ...functions.map((name) => ({ name }))]),
+    debugStr([keptString, ...debugStrings]),
+    ...extra,
+  ]);
 }
 
 const leftOutName = "core.mcp_host.host.Host.destroy";
@@ -155,9 +164,9 @@ test("a section whose header names the tail of .rela.debug_str is .debug_str", (
   const names = strings([".symtab", ".strtab", ".rela.debug_str", ".shstrtab"]);
   names.offsets.set(".debug_str", names.offsets.get(".rela.debug_str") + ".rela".length);
   const file = elf64([
-    ...symbolSections([]),
+    ...symbolSections([keptFunction]),
     { name: ".rela.debug_str", type: SHT_RELA, data: Buffer.alloc(0) },
-    debugStr(["core.agent.runtime.agent.Agent.init"]),
+    debugStr([keptString]),
   ], { names });
   assertPasses(run(file, "merged-names.node"));
 });
@@ -189,7 +198,17 @@ test("a section table that runs past the end of the file is refused", () => {
 });
 
 test("a file with both sections and no left-out name passes", () => {
-  assertPasses(run(addon({ functions: ["core.agent.runtime.agent.Agent.init"], debugStrings: ["init"] }), "clean.node"));
+  assertPasses(run(addon(), "clean.node"));
+});
+
+test("a .symtab that names no function is refused, since it could hide every name", () => {
+  const file = elf64([...symbolSections([{ name: leftOutName, type: STT_OBJECT }]), debugStr([keptString])]);
+  assertRefuses(run(file, "no-functions.node"), "has no function names in its .symtab section");
+});
+
+test("an empty .debug_str is refused, since it could hide every name", () => {
+  const file = elf64([...symbolSections([keptFunction]), { name: ".debug_str", data: Buffer.alloc(0) }]);
+  assertRefuses(run(file, "empty-debug-str.node"), "has no strings in its .debug_str section");
 });
 
 test("a left-out function symbol fails and is named", () => {
@@ -211,8 +230,8 @@ test("a longer name that starts with a left-out name passes", () => {
 
 test("a left-out name as a data symbol or as text in another section passes", () => {
   const file = elf64([
-    ...symbolSections([{ name: leftOutName, type: STT_OBJECT }]),
-    debugStr([]),
+    ...symbolSections([keptFunction, { name: leftOutName, type: STT_OBJECT }]),
+    debugStr([keptString]),
     { name: ".rodata", data: Buffer.from(`${leftOutName}\0`) },
   ]);
   assertPasses(run(file, "elsewhere.node"));
