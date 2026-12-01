@@ -235,6 +235,24 @@ class E2eAptInstallTests(unittest.TestCase):
             final=FULL,
         )
 
+    def test_c_fallback_install_retries_after_one_failure(self) -> None:
+        run = run_step(mirrors=FULL, failing={"install-direct": "1", "install-azure": "1 0"})
+        self.assert_run(
+            run,
+            ok=True,
+            calls=[UPDATE_DIRECT, INSTALL_DIRECT, UPDATE_AZURE, INSTALL_AZURE, INSTALL_AZURE],
+            final=FULL,
+        )
+
+    def test_c_install_fails_on_direct_mirror_and_fallback_update_fails(self) -> None:
+        run = run_step(mirrors=FULL, failing={"install-direct": "1", "update-azure": "1"})
+        self.assert_run(
+            run,
+            ok=False,
+            calls=[UPDATE_DIRECT, INSTALL_DIRECT, UPDATE_AZURE, UPDATE_AZURE],
+            final=FULL,
+        )
+
     def test_d_both_mirrors_down_fails_without_install(self) -> None:
         run = run_step(mirrors=FULL, failing={"update-direct": "1", "update-azure": "1"})
         self.assert_run(
