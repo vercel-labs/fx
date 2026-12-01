@@ -21,7 +21,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, REPO_ROOT, runFx } from "../evals/eval-helpers";
 import { jpegHeader, paddedPng, solidPng } from "./fixtures/image-encoding";
-import { fakeGatewaySse, fakeGatewayTitleDefault, hasEmptyComposer, TITLE_GENERATION_MARKER, TmuxSession, tmuxAvailable } from "./tmux-helpers";
+import { fakeGatewaySse, fakeGatewayTitleDefault, hasEmptyComposer, TITLE_GENERATION_MARKER, TmuxSession, tmuxAvailable, shellQuote } from "./tmux-helpers";
 import { copyV1Fixture, rootSessionIds, savedText, sessionDir } from "./saved-sessions";
 
 const TIMEOUT = 15_000;
@@ -446,7 +446,7 @@ async function expectNonRegularVisionPathFailure(
   let session: TmuxSession | null = null;
   try {
     session = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       cwd: root.workspace,
       env: {
         ...fakeGatewayEnv(root, gateway, GLM_MODEL),
@@ -507,7 +507,7 @@ async function expectChangedCanonicalVisionPathFailure(
   let session: TmuxSession | null = null;
   try {
     session = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       cwd: root.workspace,
       env: {
         ...fakeGatewayEnv(root, gateway, GLM_MODEL),
@@ -712,7 +712,7 @@ describe("Vision route fake Gateway", () => {
         expect(gateway.chatRequests).toHaveLength(0);
 
         session = await TmuxSession.create({
-          cmd: FX_BIN,
+          cmd: shellQuote(FX_BIN),
           cwd: root.workspace,
           env: {
             ...fakeGatewayEnv(root, gateway, GLM_MODEL),
@@ -1504,7 +1504,7 @@ describe("Vision route fake Gateway", () => {
       let session: TmuxSession | null = null;
       try {
         session = await TmuxSession.create({
-          cmd: FX_BIN,
+          cmd: shellQuote(FX_BIN),
           cwd: root.workspace,
           env: {
             ...fakeGatewayEnv(root, gateway, GEMINI_MODEL),
@@ -3148,7 +3148,7 @@ describe("Vision route fake Gateway", () => {
       let session: TmuxSession | null = null;
       try {
         session = await TmuxSession.create({
-          cmd: FX_BIN,
+          cmd: shellQuote(FX_BIN),
           cwd: root.workspace,
           env: {
             ...fakeGatewayEnv(root, gateway, GLM_MODEL),
@@ -3206,7 +3206,7 @@ describe("Vision route fake Gateway", () => {
       let session: TmuxSession | null = null;
       try {
         session = await TmuxSession.create({
-          cmd: FX_BIN,
+          cmd: shellQuote(FX_BIN),
           cwd: root.workspace,
           env: {
             ...fakeGatewayEnv(root, gateway, GLM_MODEL),
@@ -3267,7 +3267,7 @@ describe("Vision route fake Gateway", () => {
       let session: TmuxSession | null = null;
       try {
         session = await TmuxSession.create({
-          cmd: FX_BIN,
+          cmd: shellQuote(FX_BIN),
           cwd: root.workspace,
           env: {
             ...fakeGatewayEnv(root, gateway, GLM_MODEL),
@@ -3336,7 +3336,7 @@ describe("Vision route fake Gateway", () => {
       let session: TmuxSession | null = null;
       try {
         session = await TmuxSession.create({
-          cmd: FX_BIN,
+          cmd: shellQuote(FX_BIN),
           cwd: root.workspace,
           env: {
             ...fakeGatewayEnv(root, gateway, GLM_MODEL),
@@ -3407,7 +3407,7 @@ describe("Vision route fake Gateway", () => {
       let session: TmuxSession | null = null;
       try {
         session = await TmuxSession.create({
-          cmd: FX_BIN,
+          cmd: shellQuote(FX_BIN),
           cwd: root.workspace,
           env: {
             ...fakeGatewayEnv(root, gateway, GLM_MODEL),
@@ -3605,7 +3605,7 @@ describe("Vision route fake Gateway", () => {
       let session: TmuxSession | null = null;
       try {
         session = await TmuxSession.create({
-          cmd: FX_BIN,
+          cmd: shellQuote(FX_BIN),
           cwd: root.workspace,
           env: {
             ...fakeGatewayEnv(root, gateway, GLM_MODEL),
@@ -3680,7 +3680,7 @@ describe("Vision route fake Gateway", () => {
       let session: TmuxSession | null = null;
       try {
         session = await TmuxSession.create({
-          cmd: FX_BIN,
+          cmd: shellQuote(FX_BIN),
           cwd: root.workspace,
           env: {
             ...fakeGatewayEnv(root, gateway, GLM_MODEL),
@@ -3796,7 +3796,7 @@ describe("Vision route fake Gateway", () => {
         expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
         session = null;
 
-        session = await launch(`${FX_BIN} --resume last`);
+        session = await launch(`${shellQuote(FX_BIN)} --resume last`);
         await session.waitForComposer(TIMEOUT);
         const screen = await session.waitForText("Vision unavailable final answer", TIMEOUT);
         expect(screen).not.toContain("None of the requested images were read");
@@ -3887,7 +3887,7 @@ test.skipIf(!tmuxAvailable())("TUI keeps a failed turn's image through a cold re
   let session: TmuxSession | null = null;
   const env = fakeGatewayEnv(root, gateway, GLM_MODEL);
   try {
-    session = await TmuxSession.create({ cmd: FX_BIN, cwd: root.workspace, env, isolated: true, remainOnExit: true });
+    session = await TmuxSession.create({ cmd: shellQuote(FX_BIN), cwd: root.workspace, env, isolated: true, remainOnExit: true });
     await session.waitForStableComposer(TIMEOUT);
     await session.sendText(`/image ${input}`);
     await session.waitForText("attached image:", TIMEOUT);
@@ -3903,7 +3903,7 @@ test.skipIf(!tmuxAvailable())("TUI keeps a failed turn's image through a cold re
     await session.kill();
     session = null;
     rmSync(input);
-    session = await TmuxSession.create({ cmd: `${FX_BIN} --resume ${id}`, cwd: root.workspace, env, isolated: true, remainOnExit: true });
+    session = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume ${id}`, cwd: root.workspace, env, isolated: true, remainOnExit: true });
     await session.waitForStableComposer(TIMEOUT);
     // Nothing continues on its own (D54): a new prompt asks again.
     await session.sendText("Describe this image again.");

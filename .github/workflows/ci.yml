@@ -34,9 +34,11 @@ concurrency:
   # this, merges land faster than a run can finish and main never reports a
   # result. GitHub keeps only the newest waiting run. A called workflow uses
   # its caller's github context here, so the dev gate needs a group of its own
-  # or it would join the queue of the push runs on main.
+  # or it would join the queue of the push runs on main. When the merge queue
+  # builds an entry again on the same base, the new run gets the same ref, so
+  # it cancels the run for the abandoned commit instead of waiting for it.
   group: ${{ inputs.dev_gate && format('ci-dev-gate-{0}', github.run_id) || format('ci-{0}{1}', github.event_name == 'workflow_dispatch' && 'dispatch-' || '', github.ref) }}
-  cancel-in-progress: ${{ !inputs.dev_gate && github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ !inputs.dev_gate && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
 
 env:
   # The number of unit test shards; each runs in its own zig_mode job.
@@ -45,7 +47,7 @@ env:
 jobs:
   # fx's own unit tests run in shards: scripts/unit_test_shards.py splits them
   # by test name, and each shard compiles only its own tests. The first shard
-  # also runs the session manager, fuzz seed, and benchmark tests.
+  # also runs the session manager, fuzz seed, flight recorder lab, and benchmark tests.
   zig_mode:
     name: Build & Test (ReleaseSafe, unit ${{ matrix.label }})
     runs-on: ubuntu-latest
@@ -221,7 +223,10 @@ jobs:
         run: python3 -m unittest scripts.tests.test_merge_group scripts.tests.test_merge_group_base
 
       - name: Test CI and release scripts
-        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_workflow_temp_paths scripts.tests.test_dev_release scripts.tests.test_pgso_concurrency scripts.tests.test_cdn_backfill scripts.tests.test_unit_test_shards scripts.tests.test_ci_job_limits scripts.tests.test_shellcheck_list
+        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_workflow_temp_paths scripts.tests.test_dev_release scripts.tests.test_pgso_concurrency scripts.tests.test_cdn_backfill scripts.tests.test_unit_test_shards scripts.tests.test_ci_job_limits scripts.tests.test_shellcheck_list scripts.tests.test_workflow_text scripts.tests.test_sdk_package_sizes scripts.tests.test_sdk_model_check scripts.tests.test_zig_cache scripts.tests.test_zig_imports
+
+      - name: Test the verified download script
+        run: python3 -m unittest scripts.tests.test_download_verified
 
       - name: Test benchmark scripts
         run: python3 -m unittest benchmarks.shell_command_overhead_test benchmarks.mcp_tools_ready_test benchmarks.first_frame_test
@@ -310,7 +315,7 @@ jobs:
   zig:
     name: Build & Test
     if: ${{ always() && !inputs.dev_gate }}
-    needs: [zig_mode, checks, drivers, sdk-node-wasm, sdk-node-napi, sdk-bun, sdk-package-guards, sdk-browser-wasm, tla-mcp, tla-mcp-host, tla-transcript-window, tla-subagent, tla-managed-execution, tla-acp]
+    needs: [zig_mode, checks, drivers, sdk-node-wasm, sdk-node-napi, sdk-bun, sdk-model, sdk-package-guards, sdk-browser-wasm, tla-mcp, tla-mcp-host, tla-transcript-window, tla-subagent, tla-managed-execution, tla-acp]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -319,7 +324,7 @@ jobs:
           RESULTS: ${{ toJSON(needs.*.result) }}
         run: |
           printf '%s\n' "$RESULTS"
-          jq -e 'length == 14 and all(.[]; . == "success")' <<<"$RESULTS"
+          jq -e 'length == 15 and all(.[]; . == "success")' <<<"$RESULTS"
 
   build:
     name: Build fx (ReleaseSafe)
@@ -361,10 +366,11 @@ jobs:
           cache-key: ${{ steps.zig.outputs.cache-key }}
           cache-hit: ${{ steps.zig.outputs.cache-hit }}
 
-  # The durable-session model check in SDK (Bun + N-API/WASM) takes about 40
-  # minutes, the TLA+ MCP jobs 7 to 28 each (the engine's the longest, the host's
-  # three parts the shortest), and the TLA+ transcript window, subagent, and
-  # shell quiet notice models and the TLA+ ACP models and drivers a few each. A
+  # The durable-session model check takes about 45 minutes, split over the
+  # four SDK durable model check parts, the TLA+ MCP jobs 7 to 28 each (the
+  # engine's the longest, the host's three parts the shortest), and the TLA+
+  # transcript window, subagent, and shell quiet notice models and the TLA+
+  # ACP models and drivers a few each. A
   # pull request runs each only when it changes the code that check covers; see
   # scripts/detect-ci-need.sh. Pushes to main and manual dispatches always run
   # all six, so the main run that Publish libfx waits for includes them.
@@ -627,9 +633,10 @@ jobs:
   sdk-bun:
     name: SDK (Bun + N-API/WASM)
     if: ${{ !inputs.dev_gate }}
-    needs: [ci-need, sdk-wasm, sdk-napi]
+    needs: [sdk-wasm, sdk-napi]
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # About 9 minutes since the durable model check moved to sdk-model.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -685,38 +692,6 @@ jobs:
           bun sdk/tests/test-durable-core.mjs memory
           bun sdk/tests/test-durable-core.mjs local
           node sdk/tests/test-durable-sigterm.mjs
-
-      - name: Model-check durable sessions and drive the code along the model
-        if: needs.ci-need.outputs.libfx == 'true'
-        run: |
-          set -euo pipefail
-          jar="$RUNNER_TEMP/tla2tools.jar"
-          curl -fsSL -o "$jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
-          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum -c -
-          TLA2TOOLS_JAR="$jar" tests/tla/sdk/check.sh
-          bun tests/tla/drivers/drive.mjs send --walks 40
-          bun tests/tla/drivers/drive.mjs send --walks 20 --seed 3 --hooks
-          bun tests/tla/drivers/drive.mjs lookup --walks 40 --seed 7
-          bun tests/tla/drivers/drive.mjs send --walks 20 --seed 3 --durability world
-          bun tests/tla/drivers/drive.mjs lookup --walks 20 --seed 9 --durability world
-          bun tests/tla/drivers/drive.mjs write --walks 20 --seed 4
-          bun tests/tla/drivers/drive.mjs cutoff --walks 20 --seed 5
-          bun tests/tla/drivers/drive.mjs handoff --walks 25 --seed 7
-          bun tests/tla/drivers/drive.mjs leased --walks 40 --seed 12
-          bun tests/tla/drivers/drive.mjs queue --walks 40 --seed 4
-          bun tests/tla/drivers/drive-intake.mjs --walks 60 --seed 1
-          bun tests/tla/drivers/drive-intake.mjs --walks 30 --seed 2 --durability world
-          bun tests/tla/drivers/drive-images.mjs --walks 40 --seed 1
-          bun tests/tla/drivers/drive-images.mjs --walks 20 --seed 2 --backend wasm
-          bun tests/tla/drivers/drive-agents.mjs --walks 60 --seed 11
-          bun tests/tla/drivers/drive-tenants.mjs --walks 60 --seed 11
-          bun tests/tla/drivers/drive-steer.mjs ideal --walks 20 --seed 2
-          bun tests/tla/drivers/drive-steer.mjs faults --walks 20 --seed 4
-          bun tests/tla/drivers/drive-steer.mjs faults --walks 10 --seed 4 --hooks
-          bun tests/tla/drivers/drive-steer.mjs faults --walks 10 --seed 6 --backend wasm
-          bun tests/tla/drivers/drive-steer.mjs faults --walks 8 --seed 8 --stream-lag 400
-          TLA2TOOLS_JAR="$jar" bun tests/tla/drivers/sdk/ui-order.ts
-          TLA2TOOLS_JAR="$jar" bun tests/tla/drivers/sdk/ui-order.ts --fuzz 20 --seed 3
 
       - name: Test libfx on a World
         run: |
@@ -804,14 +779,93 @@ jobs:
             ${{ runner.temp }}/libfx-package-evidence/libfx-trace-*/results.json
           if-no-files-found: ignore
 
+  # The durable-session model check runs in four parts side by side, each
+  # with its own drivers; see scripts/sdk-model-check.sh. Like the TLA+ jobs,
+  # every part runs and passes without its heavy steps when the change does
+  # not need the libfx check, so Build & Test still requires every part.
+  sdk-model:
+    name: SDK durable model check (part ${{ matrix.part }}/4)
+    if: ${{ !inputs.dev_gate }}
+    needs: [ci-need, sdk-wasm, sdk-napi]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+        if: needs.ci-need.outputs.libfx == 'true'
+
+      - name: Setup Node
+        if: needs.ci-need.outputs.libfx == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup Bun
+        if: needs.ci-need.outputs.libfx == 'true'
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Download WASM surfaces
+        if: needs.ci-need.outputs.libfx == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: sdk-wasm
+          path: zig-out/bin
+
+      - name: Download native addons
+        if: needs.ci-need.outputs.libfx == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sdk-napi-*
+          path: native-addons
+          merge-multiple: true
+
+      - name: Install the Linux addon
+        if: needs.ci-need.outputs.libfx == 'true'
+        run: |
+          mkdir -p zig-out/lib
+          cp native-addons/libfx.linux-x64.node zig-out/lib/libfx.node
+
+      - name: Install terminal test dependencies
+        if: needs.ci-need.outputs.libfx == 'true'
+        run: npm ci --prefix sdk/node
+
+      - name: Install the durable Worlds
+        if: needs.ci-need.outputs.libfx == 'true'
+        run: npm ci --prefix sdk/durable
+
+      - name: Model-check durable sessions and drive the code along the model
+        if: needs.ci-need.outputs.libfx == 'true'
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          curl -fsSL -o "$jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum -c -
+          TLA2TOOLS_JAR="$jar" scripts/sdk-model-check.sh "$PART"
+
   sdk-package-guards:
     name: SDK package guards
     if: ${{ !inputs.dev_gate }}
     needs: [sdk-wasm, sdk-napi]
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # The size check downloads the base commit's sizes (actions) and reads a
+    # pull request's labels (pull-requests).
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The size check diffs a pull request against its first parent.
+          fetch-depth: 2
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -823,7 +877,9 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          cache-key: ci-sdk-package-guards
+          # This job builds nothing with Zig, so it restores a small cache that
+          # the checks job saves on main.
+          cache-key: ci-checks
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -864,8 +920,50 @@ jobs:
       - name: Check browser bundles
         run: node sdk/tests/test-browser-bundles.mjs "$RUNNER_TEMP/libfx-package.tgz"
 
+      - name: Test the package size rules
+        run: node sdk/tests/test-package-size-rules.mjs
+
+      # Each push to main uploads its sizes below. A pull request or a merge
+      # queue commit checks its growth against the sizes of its base.
+      - name: Find the base package sizes
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/sdk-package-size-base.sh "$RUNNER_TEMP/package-size-base.json"
+
+      # The rules are in sdk/tests/package-size-rules.mjs, and the ceilings in
+      # sdk/tests/package-size-ceilings.json.
       - name: Check package sizes
-        run: node sdk/tests/test-package-size.mjs "$RUNNER_TEMP/libfx-package.tgz" --native-dir "$RUNNER_TEMP/libfx-native"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          args=(--event "$GITHUB_EVENT_NAME" --sizes-out "$RUNNER_TEMP/package-sizes.json")
+          if [ -f "$RUNNER_TEMP/package-size-base.json" ]; then
+            args+=(--base "$RUNNER_TEMP/package-size-base.json")
+          fi
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            # Read the labels now: a re-run of the job keeps the old event payload.
+            labels="$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels" --jq '.[].name')"
+            if grep -qxF ci:size-growth <<< "$labels"; then
+              args+=(--growth-label)
+            fi
+            git diff --name-status --no-renames "$(scripts/ci-diff-base.sh)" HEAD > "$RUNNER_TEMP/changed-files.txt"
+            args+=(--changed-files "$RUNNER_TEMP/changed-files.txt")
+          fi
+          node sdk/tests/test-package-size.mjs "$RUNNER_TEMP/libfx-package.tgz" --native-dir "$RUNNER_TEMP/libfx-native" "${args[@]}"
+
+      # The sizes are written before they are judged, so a main commit over a
+      # ceiling still gives the pull requests after it a base.
+      - name: Upload the package sizes of this main commit
+        if: ${{ !cancelled() && github.event_name == 'push' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-package-sizes-${{ github.sha }}
+          path: ${{ runner.temp }}/package-sizes.json
+          retention-days: 30
+          overwrite: true
+          if-no-files-found: warn
 
       # Information only: which areas the libfx builds ship, as code bytes
       # per Zig namespace, in the job summary.
@@ -880,6 +978,15 @@ jobs:
       # checks that the script still reads small valid and malformed files.
       - name: Test the code size report
         run: node sdk/tests/test-report-namespace-sizes.mjs
+
+      # The check below must refuse a file without the names it searches.
+      - name: Test the left-out code check
+        run: node sdk/tests/test-left-out-symbols-check.mjs
+
+      # The function names in that build show code the shipped addon leaves
+      # out, even after LLVM inlines it into a caller.
+      - name: Check that the addon leaves out code libfx never runs
+        run: node sdk/tests/test-left-out-symbols.mjs size-report/libfx.node
 
       - name: Report code size per area
         continue-on-error: true
@@ -948,7 +1055,9 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          cache-key: ci-tla-mcp
+          # The build job saves this cache on main for its ReleaseSafe fx
+          # build, so this job does not start from an empty cache.
+          cache-key: ci-build-ReleaseSafe
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
@@ -1011,7 +1120,9 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          cache-key: ci-tla-mcp-host-${{ matrix.part }}
+          # The build job saves this cache on main for its ReleaseSafe fx
+          # build, so this job does not start from an empty cache.
+          cache-key: ci-build-ReleaseSafe
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
@@ -1079,7 +1190,9 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          cache-key: ci-tla-transcript-window
+          # The build job saves this cache on main for its ReleaseSafe fx
+          # build, so this job does not start from an empty cache.
+          cache-key: ci-build-ReleaseSafe
       - name: Setup Bun
         if: needs.ci-need.outputs.transcript_window == 'true'
         uses: oven-sh/setup-bun@v2
@@ -1140,13 +1253,14 @@ jobs:
           curl -fsSL -o "$jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
           echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum -c -
           export TLA2TOOLS_JAR="$jar"
-          tests/tla/subagent/check.sh steer-queue steer-queue-deep stop-message stop-message-deep main-mail main-mail-acp main-mail-handoff quiet-relay quiet-relay-deep wait-nudge view-waits-design-a view-waits-chart
+          tests/tla/subagent/check.sh steer-queue steer-queue-deep stop-message stop-message-deep main-mail main-mail-acp main-mail-handoff quiet-relay quiet-relay-deep wait-nudge view-waits-design-a view-waits-chart question-route question-route-deep
           tests/tla/session/check.sh session-write session-write-witness-added-during-write session-write-witness-waits session-write-witness-relisted live-holds live-simulate live-witness-stale live-witness-idle-parent live-witness-open-fails-on-scan accepted-design-a accepted-design-a2 accepted-design-b
           bun tests/tla/drivers/subagent/driver.ts
           bun test ./tests/tla/drivers/subagent/stop-message.test.ts
           bun test ./tests/tla/drivers/subagent/main-mail.test.ts
           bun test ./tests/tla/drivers/subagent/quiet-relay.test.ts
           bun test ./tests/tla/drivers/subagent/view-waits.test.ts
+          bun test ./tests/tla/drivers/subagent/question-route.test.ts
           bun test ./tests/tla/drivers/session/write.test.ts
           bun test ./tests/tla/drivers/session/live.test.ts
           bun test ./tests/tla/drivers/session/accepted-input.test.ts
@@ -1448,12 +1562,6 @@ jobs:
         run: npm test
         working-directory: tests/e2e/conformance
 
-      - name: Save Zig cache
-        uses: ./.github/actions/save-zig-cache
-        with:
-          cache-key: ${{ steps.zig.outputs.cache-key }}
-          cache-hit: ${{ steps.zig.outputs.cache-hit }}
-
   e2e:
     name: E2E (deterministic)
     if: ${{ always() }}
@@ -1493,11 +1601,34 @@ jobs:
             scripts/detect-ci-need.sh
             scripts/detect-macos-need.sh
             scripts/dev-channel-forward.sh
+            scripts/download-verified.sh
             scripts/pgso/collect-crash-reports.sh
+            scripts/sdk-model-check.sh
+            scripts/sdk-package-size-base.sh
             scripts/sign-and-notarize-macos.sh
             scripts/smoke-binary.sh
             tests/e2e/ci-run-files.sh
             tests/tla/acp/check.sh
+            tests/tla/acp_eof/check.sh
+            tests/tla/agent_runtime/check.sh
+            tests/tla/cli_hangup/check.sh
+            tests/tla/compaction_progress/check.sh
+            tests/tla/configured_provider/check.sh
+            tests/tla/gateway_open/check.sh
+            tests/tla/hooks/check.sh
+            tests/tla/managed_execution/check.sh
+            tests/tla/mcp_call/check.sh
+            tests/tla/mods/check.sh
+            tests/tla/recovery/check.sh
+            tests/tla/sdk/check.sh
+            tests/tla/session/check.sh
+            tests/tla/session_title/check.sh
+            tests/tla/subagent/check.sh
+            tests/tla/terminal/check.sh
+            tests/tla/terminal_hangup/check.sh
+            tests/tla/transcript_window/check.sh
+            tests/tla/tui_close/check.sh
+            tests/tla/web_fetch_dns/check.sh
           )
           # bash -n parses only its first argument, so check each script.
           for script in "${scripts[@]}"; do

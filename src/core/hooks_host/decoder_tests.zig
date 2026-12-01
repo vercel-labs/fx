@@ -93,10 +93,13 @@ fn fuzzReadOutput(_: void, smith: *testing.Smith) !void {
     const name = names[smith.value(u8) % names.len];
     const on_failure: answer.OnFailure = if ((smith.value(u8) & 1) == 0) .proceed else .block;
     const code = smith.value(u8);
+    // The caller's limit: the engine's default, one level less, or a larger one that the engine must clamp.
+    const depth_limits = [_]usize{ 255, 256, 300 };
+    const updated_input_max_depth = depth_limits[smith.value(u8) % depth_limits.len];
 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    const result = try protocol.readOutput(arena_state.allocator(), name, on_failure, .{
+    const result = try protocol.readOutput(arena_state.allocator(), name, on_failure, updated_input_max_depth, .{
         .code = code,
         .stdout = stdout,
         .stderr = stderr,

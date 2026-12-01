@@ -510,7 +510,7 @@ fn composeSignInPickerRow(
             switch (source) {
                 .chatgpt_subscription => "Sign in with Codex",
                 .grok_subscription => "Sign in with Grok",
-                .google_subscription => "Sign in with Google (AI Pro or Ultra)",
+                .google_subscription => "Sign in with Google (AI Ultra)",
                 else => unreachable,
             },
             value_col,
@@ -552,7 +552,7 @@ fn composeSignInPickerRow(
                 switch (source) {
                     .chatgpt_subscription => "Authorize with Codex",
                     .grok_subscription => "Authorize with Grok",
-                    .google_subscription => "Authorize with Google",
+                    .google_subscription => "Continue with Google",
                     else => unreachable,
                 },
                 remaining,
@@ -630,7 +630,7 @@ fn composeSignInPickerRow(
         else if (source == .grok_subscription)
             "   Sign in with Grok"
         else if (source == .google_subscription)
-            "   Sign in with Google (AI Pro or Ultra)"
+            "   Sign in with Google (AI Ultra)"
         else
             "   Sign in with Vercel",
         1, 4 => "",
@@ -2303,7 +2303,7 @@ fn separatorColumnForTest(text: []const u8) ?usize {
 test "annotated picker rows align their separators to the widest labeled row" {
     const alloc = std.testing.allocator;
     const items = [_][]const u8{ "plan", "api-key" };
-    const annotations = [_][]const u8{ "Sign in with Google (AI Pro or Ultra)", "Gemini API key" };
+    const annotations = [_][]const u8{ "Sign in with Google (AI Ultra)", "Gemini API key" };
     const label_column = annotatedLabelColumnWidth(&items, &annotations);
     try std.testing.expectEqual(@as(usize, 7), label_column);
 
@@ -2317,7 +2317,7 @@ test "annotated picker rows align their separators to the widest labeled row" {
     var api_key_text = try stripEscapesForTest(alloc, api_key_row.items);
     defer api_key_text.deinit(alloc);
 
-    try std.testing.expectEqualStrings("plan    · Sign in with Google (AI Pro or Ultra)", plan_text.items);
+    try std.testing.expectEqualStrings("plan    · Sign in with Google (AI Ultra)", plan_text.items);
     try std.testing.expectEqualStrings("api-key · Gemini API key", api_key_text.items);
     try std.testing.expectEqual(@as(?usize, 7), separatorColumnForTest(plan_text.items));
     try std.testing.expectEqual(separatorColumnForTest(plan_text.items), separatorColumnForTest(api_key_text.items));
@@ -2349,7 +2349,7 @@ test "annotated picker separators align by visible width for wide labels" {
 test "annotated picker row clips its label and drops the annotation when narrow" {
     const alloc = std.testing.allocator;
     const items = [_][]const u8{ "plan", "api-key" };
-    const annotations = [_][]const u8{ "Sign in with Google (AI Pro or Ultra)", "Gemini API key" };
+    const annotations = [_][]const u8{ "Sign in with Google (AI Ultra)", "Gemini API key" };
     const label_column = annotatedLabelColumnWidth(&items, &annotations);
 
     var plan_row = try composePickerOptionRowAnnotated(alloc, .provider_stage, 1, items[0], annotations[0], label_column, false, 5);
@@ -2369,7 +2369,7 @@ test "annotated picker row clips its label and drops the annotation when narrow"
 
 test "annotated picker label column ignores rows without an annotation" {
     const items = [_][]const u8{ "a-very-long-unannotated-label", "plan", "api-key" };
-    const annotations = [_][]const u8{ "", "Sign in with Google (AI Pro or Ultra)", "" };
+    const annotations = [_][]const u8{ "", "Sign in with Google (AI Ultra)", "" };
     try std.testing.expectEqual(@as(usize, 4), annotatedLabelColumnWidth(&items, &annotations));
 }
 
@@ -2454,7 +2454,7 @@ test "auth onboarding composes the welcome copy and setup choices" {
 
     var google_plan_row = try composeAuthPickerRow(alloc, view, 11, authPickerRowCount(view), 100);
     defer google_plan_row.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, google_plan_row.items, "Sign in with Google (AI Pro or Ultra)") != null);
+    try std.testing.expect(std.mem.find(u8, google_plan_row.items, "Sign in with Google (AI Ultra)") != null);
 
     var gemini_row = try composeAuthPickerRow(alloc, view, 12, authPickerRowCount(view), 100);
     defer gemini_row.deinit(alloc);
@@ -2592,7 +2592,7 @@ test "setup connections shows linked Google plan email, sign-out actions, and ma
         .active_provider = .google,
         .include_skip = false,
         .stage = .connections,
-        .google_plan_label = "Google AI Pro or Ultra plan · dev@example.com",
+        .google_plan_label = "Google AI Ultra plan · dev@example.com",
     };
 
     const row_count = authPickerReservedRows(view, 30, 0, 0);
@@ -2607,7 +2607,7 @@ test "setup connections shows linked Google plan email, sign-out actions, and ma
         try screen.append(alloc, '\n');
     }
 
-    try std.testing.expect(std.mem.find(u8, screen.items, "Google AI Pro or Ultra plan · dev@example.com") != null);
+    try std.testing.expect(std.mem.find(u8, screen.items, "Google AI Ultra plan · dev@example.com") != null);
     try std.testing.expect(std.mem.find(u8, screen.items, "connected") != null);
     try std.testing.expect(std.mem.find(u8, screen.items, "Sign out on this device: /logout google") != null);
     try std.testing.expect(std.mem.find(u8, screen.items, "Disconnect Google Account: /logout google --disconnect") != null);
@@ -3044,7 +3044,7 @@ test "compact subscription browser sign-in prioritizes the authorization action"
     }{
         .{ .source = .chatgpt_subscription, .label = "Authorize with Codex" },
         .{ .source = .grok_subscription, .label = "Authorize with Grok" },
-        .{ .source = .google_subscription, .label = "Authorize with Google" },
+        .{ .source = .google_subscription, .label = "Continue with Google" },
     };
 
     for (cases) |case| {
@@ -3153,9 +3153,9 @@ test "Google sign-in renders browser and manual callback URL entry modes" {
     var row: std.ArrayList(u8) = .empty;
     defer row.deinit(alloc);
     const expected_browser = [_][]const u8{
-        "Sign in with Google (AI Pro or Ultra)                 Waiting for authorization…",
+        "Sign in with Google (AI Ultra)                        Waiting for authorization…",
         "",
-        "  Open   Authorize with Google",
+        "  Open   Continue with Google",
         "  Browser didn't return? press tab to paste the callback URL",
         "",
     };
@@ -3172,9 +3172,9 @@ test "Google sign-in renders browser and manual callback URL entry modes" {
     defer manual_grid.deinit();
 
     const expected_manual = [_][]const u8{
-        "Sign in with Google (AI Pro or Ultra)                 Waiting for authorization…",
+        "Sign in with Google (AI Ultra)                        Waiting for authorization…",
         "",
-        "  Open   Authorize with Google",
+        "  Open   Continue with Google",
         "",
         "  Paste the full callback URL from your browser",
         "  ┃ Paste the full callback URL (http://127.0.0.1:...)",

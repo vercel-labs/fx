@@ -370,7 +370,9 @@ pub fn Runtime(comptime App: type) type {
                 if (run.startedByParent()) ctx.permission_prompter = turn.permissionPrompter();
             }
             ctx.interactive = false;
-            ctx.ask_user_questions = true;
+            // Its questions go to its parent, never to the user
+            // (`tests/tla/subagent/QuestionRoute.tla` NoChildAsksUser).
+            ctx.questions_go_to_parent = true;
             ctx.provider = run.admission.provider;
             ctx.model = run.admission.model;
             if (comptime @hasDecl(App, "providerSet")) {
@@ -574,6 +576,10 @@ pub fn Runtime(comptime App: type) type {
                     null,
                 .ephemeral_command_replay = if (comptime agents.hasAgentField(App, "managed_executions"))
                     agent.managed_executions.replayStore()
+                else
+                    null,
+                .monitors = if (comptime agents.hasAgentField(App, "monitors") and @hasDecl(App, "runsMonitors"))
+                    (if (app.runsMonitors(agent)) &agent.monitors else null)
                 else
                     null,
                 .session = &agent.session,
@@ -1432,7 +1438,7 @@ pub fn Runtime(comptime App: type) type {
                 const toolbox_arena = toolbox_arena_state.allocator();
                 config.toolbox_mcp_servers = try allowedMcpServers(toolbox_arena, try app.mcpServerNames(toolbox_arena), instanceMcpProfile(agent));
             }
-            if (comptime @hasField(App, "toolbox_behind")) config.toolbox_behind = app.toolbox_behind.slice();
+            if (comptime @hasField(App, "toolbox_behind")) config.toolbox_behind = tool_projection.toolbox_builtins;
             // A subagent is shown only the built-in tools its run was admitted
             // with, the ones its live authority lets it call.
             var child_tools = std.heap.ArenaAllocator.init(std.heap.c_allocator);
@@ -1544,15 +1550,23 @@ pub fn Runtime(comptime App: type) type {
                 .renewal_deps = &deps,
             };
             defer summary_model.deinit();
-            var user_hooks = runtime_user_hooks.TurnHooks.init(lifecycleContext(app, agent), &deps, job.turn_id, null);
+            var user_hooks = runtime_user_hooks.TurnHooks.init(lifecycleContext(app, agent), &deps, job.turn_id, &agent.worker.worker_cancel_requested);
+            // The manual compaction runs outside a turn, so it reads the hook files itself (no turn's refresh ran yet).
+            if (comptime !host_target.is_wasm) {
+                if (user_hooks.runtime) |rt| rt.refresh();
+            }
             user_hooks.mode = app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent).mode;
             const pre_compact = user_hooks.preCompact(arena, "manual");
+            // A cancel stops the PreCompact hooks early, so their answer is not a check, and the compaction does not start.
+            // This matches the quiet return on a cancelled compaction below.
+            if (agent.worker.worker_cancel_requested.load(.seq_cst)) return;
             if (pre_compact.blocked_notice) |notice| {
                 deps.pushHookNotice(.warning, notice) catch |err| {
                     debug_trace.logf("hooks", "compaction block notice dropped: {s}", .{@errorName(err)});
                 };
-                // Settled as a compaction with nothing to do, the same as when the compactor finds nothing.
-                agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op });
+                // The hook's notice above already says why, so the activity shows no row of its own
+                // instead of "No context to compact.", which is false when the history has turns to compact.
+                agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op, .stopped_by_hook = true });
                 return;
             }
             // Raw turns fx's own summary kept with reasoning this route binds
@@ -1973,6 +1987,8 @@ fn formatToolAction(
         defer arena.free(activity.detail);
         const base_label = if (activity.compatibility_tool) |compatibility_tool|
             specLabel(compatibility_tool, state, denied_label)
+        else if (try ownCommandLabel(arena, spec, call, state, denied_label)) |own|
+            own
         else switch (state) {
             .active => "Running",
             .completed => "Ran",
@@ -2079,6 +2095,24 @@ fn formatCommandActionValue(arena: Allocator, label: []const u8, command: []cons
         theme.tool_stdout_style,
     );
     return arena.print("● {s}\x1b[0m {s}\x1b[0m", .{ label, highlighted });
+}
+
+/// The label of a command that a tool other than `shell` runs, such as a
+/// monitor's start, from that tool's own presentation, so its row does not
+/// read like a shell run. Null for the shell itself and for a tool with none.
+fn ownCommandLabel(
+    arena: Allocator,
+    spec: *const tool_dispatch.Tool,
+    call: ToolCall,
+    state: ToolActionState,
+    denied_label: ?[]const u8,
+) !?[]const u8 {
+    if (std.mem.eql(u8, call.name, "shell") or spec.presentation_fn == null) return null;
+    const args = tool_args.parseToolArgsObject(arena, call.arguments_json) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    return presentationLabel(tool_dispatch.presentationForArgs(spec.*, args), state, denied_label);
 }
 
 fn specLabel(spec: *const tool_dispatch.Tool, state: ToolActionState, denied_label: ?[]const u8) []const u8 {
@@ -2482,10 +2516,13 @@ const FakeApp = struct {
         errdefer alloc.free(advertised_names);
         const advertised_functions = try alloc.alloc(model_tool_schema.FunctionSchema, 0);
         errdefer alloc.free(advertised_functions);
+        const toolbox_builtins = try alloc.alloc([]const u8, 0);
+        errdefer alloc.free(toolbox_builtins);
         return .{
             .advertised_names = advertised_names,
             .advertised_functions = advertised_functions,
             .custom_guidance = try alloc.dupe(u8, self.snapshot_custom_guidance),
+            .toolbox_builtins = toolbox_builtins,
         };
     }
 
@@ -2508,10 +2545,13 @@ const FakeApp = struct {
         errdefer alloc.free(advertised_names);
         const advertised_functions = try alloc.alloc(model_tool_schema.FunctionSchema, 0);
         errdefer alloc.free(advertised_functions);
+        const toolbox_builtins = try alloc.alloc([]const u8, 0);
+        errdefer alloc.free(toolbox_builtins);
         return .{
             .advertised_names = advertised_names,
             .advertised_functions = advertised_functions,
             .custom_guidance = try alloc.dupe(u8, self.snapshot_custom_guidance),
+            .toolbox_builtins = toolbox_builtins,
         };
     }
 
@@ -4396,6 +4436,7 @@ test "app agent runtime queued prompt config uses captured job settings over sta
         .advertised_names = try alloc.alloc([]const u8, 0),
         .advertised_functions = try alloc.alloc(model_tool_schema.FunctionSchema, 0),
         .custom_guidance = custom_guidance,
+        .toolbox_builtins = try alloc.alloc([]const u8, 0),
     };
     defer tool_projection.deinit(alloc);
     const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), job, .{ .skills = &.{} }, &.{}, 1, test_gateway_chat_url, &tool_projection, null);

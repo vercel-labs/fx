@@ -1371,20 +1371,21 @@ pub fn CompletionRuntime(comptime App: type) type {
 
         /// Opens the model picker for `agent`: the choice changes that
         /// agent's model, not the one on screen (`app.model_choice_target`).
-        pub fn openModelPickerForAgent(app: *App, agent: *AppAgent) !void {
+        /// `reason` names the opener in the traces of what it closes.
+        pub fn openModelPickerForAgent(app: *App, agent: *AppAgent, reason: []const u8) !void {
             if (comptime @hasField(App, "model_choice_target")) app.model_choice_target = agent;
             // The picker borrows the composer as its query box. The person's
             // draft goes back when the pick or the close is done, so a choice
             // made for a subagent never costs them what they typed.
             if (comptime @hasField(App, "input_runtime")) {
-                closeComposerMenusForPicker(app, "card_model_picker");
+                closeComposerMenusForPicker(app, reason);
                 // A Ctrl+P flow gives its draft back first, so the draft set
                 // aside below is the person's and not the catalog's query. A
                 // card picker already open keeps the draft it set aside.
                 const InputRuntime = @TypeOf(app.input_runtime);
                 if (comptime @hasField(InputRuntime, "model_picker_draft")) {
                     if (app.input_runtime.model_picker_draft != null) {
-                        debug_trace.logf("input", "model picker closed and its query cleared reason=card_model_picker query_bytes={d}", .{app.input_runtime.edit_state.input.items.len});
+                        debug_trace.logf("input", "model picker closed and its query cleared reason={s} query_bytes={d}", .{ reason, app.input_runtime.edit_state.input.items.len });
                         _ = app.input_runtime.restoreShortcutModelPickerDraft(app.alloc);
                     }
                 }
@@ -1396,16 +1397,18 @@ pub fn CompletionRuntime(comptime App: type) type {
         /// A model picker or key prompt that a worker or a card opens takes
         /// the composer, so every menu that holds the composer or the footer
         /// closes first: one left open would hide it or take Enter, Esc, and
-        /// Ctrl+C ahead of it. `/effort`, `/usage`, and the agent list give
-        /// back the draft they set aside, so their query is never kept as the
-        /// draft. The other menus set nothing aside, so the composer keeps its
-        /// text: a shortcut bound to `/help` or `/status` opens it over the
-        /// person's draft, and a `$` skill list reads its query from the draft.
+        /// Ctrl+C ahead of it. `/effort`, `/usage`, help, and the agent list
+        /// give back the draft they set aside, so their query is never kept as
+        /// the draft. The other menus set nothing aside, so the composer keeps
+        /// its text: a shortcut bound to `/status` opens it over the person's
+        /// draft, and a `$` skill list reads its query from the draft.
         pub fn closeComposerMenusForPicker(app: *App, reason: []const u8) void {
             const InputRuntime = @TypeOf(app.input_runtime);
             if (comptime @hasDecl(InputRuntime, "cancelEffortMenu")) _ = app.input_runtime.cancelEffortMenu(app.alloc, reason);
             if (comptime @hasField(InputRuntime, "usage_menu")) app_commands.Handlers(App).closeUsageMenu(app, reason);
-            if (comptime @hasField(InputRuntime, "help_menu")) app.input_runtime.help_menu.close();
+            if (comptime @hasDecl(InputRuntime, "closeHelpMenu")) {
+                _ = app.input_runtime.closeHelpMenu(app.alloc, reason);
+            } else if (comptime @hasField(InputRuntime, "help_menu")) app.input_runtime.help_menu.close();
             if (comptime @hasField(InputRuntime, "settings_menu")) app.input_runtime.settings_menu.close();
             if (comptime @hasField(InputRuntime, "statusline_menu")) app.input_runtime.statusline_menu.close();
             if (comptime @hasField(InputRuntime, "info_panel")) app.input_runtime.info_panel.close();
@@ -1422,15 +1425,24 @@ pub fn CompletionRuntime(comptime App: type) type {
             if (comptime @hasField(App, "skills")) {
                 if (app.skills.menu.active) app.skills.closeMenu();
             }
+            if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "pickerView")) {
+                const auth_picker = app.auth.pickerView();
+                if (auth_picker.active) {
+                    // As Esc on it does, closing it ends a sign-in in progress
+                    // and clears a half-typed code or key, and a prompt that
+                    // waited for the sign-in is not sent; Up brings it back.
+                    debug_trace.logf("input", "auth picker closed reason={s} stage={s}", .{ reason, @tagName(auth_picker.stage) });
+                    if (comptime @hasDecl(App, "cancelPromptRetryAfterAuth")) app.cancelPromptRetryAfterAuth(composerAgentOf(app));
+                    app.auth.closePicker(app.alloc);
+                    // An inline key entry keeps its `/login vercel api-key`
+                    // line in the composer until the next tick retires the
+                    // key column. Retire it now, as that tick does after Esc,
+                    // so the picker does not set the line aside as the draft.
+                    provider_picker_runtime.Runtime(App).closeKeyColumn(app);
+                }
+            }
             if (comptime agents.hasAgentField(App, "session_persistence")) {
-                // The session picker and `/fork` are the composer's agent's.
-                // A hidden subagent's events run with that subagent as the
-                // screen's owner (`visitScreen`), so `screenAgentOf` would
-                // name it.
-                const composer_agent: *AppAgent = if (comptime @hasField(App, "agent_on_screen"))
-                    (if (app.agent_on_screen) |child| &child.agent else &app.main_agent)
-                else
-                    agents.screenAgentOf(app);
+                const composer_agent = composerAgentOf(app);
                 if (composer_agent.session_persistence.session_picker.active) {
                     app_session_runtime.Runtime(App).cancelSessionPickerToComposer(app, composer_agent);
                 }
@@ -1439,6 +1451,17 @@ pub fn CompletionRuntime(comptime App: type) type {
                 }
             }
             if (comptime @hasDecl(App, "openAgentsMenu")) _ = app_agents_runtime.Runtime(App).closeMenu(app);
+        }
+
+        /// The agent whose composer is on screen. The session picker, `/fork`,
+        /// and a prompt that waits for a sign-in are its own. A hidden
+        /// subagent's events run with that subagent as the screen's owner
+        /// (`visitScreen`), so `screenAgentOf` would name it.
+        fn composerAgentOf(app: *App) *AppAgent {
+            if (comptime @hasField(App, "agent_on_screen")) {
+                return if (app.agent_on_screen) |child| &child.agent else &app.main_agent;
+            }
+            return agents.screenAgentOf(app);
         }
 
         pub fn openCurrentModelPicker(app: *App) !void {

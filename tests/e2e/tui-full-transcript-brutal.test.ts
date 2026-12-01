@@ -26,6 +26,7 @@ import {
   TmuxSession,
   tmuxAvailable,
   turnSettled,
+  shellQuote,
 } from "./tmux-helpers";
 import { stdoutFrames } from "./render-lab/tape";
 import { logLines, savedSessionIds, storeRoot } from "./saved-sessions";
@@ -954,7 +955,7 @@ async function runStress(config: StressConfig): Promise<StressRoot> {
   let passed = false;
   try {
     session = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       cwd: realpathSync(paths.workspace),
       env: {
         ...gatewayEnv(paths.home, gateway),
@@ -1214,7 +1215,7 @@ async function runStress(config: StressConfig): Promise<StressRoot> {
     if (config.resumeCycles > 0) {
       resumedGateway = startFakeGateway([]);
       session = await TmuxSession.create({
-        cmd: `${FX_BIN} --resume last`,
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
         cwd: realpathSync(paths.workspace),
         env: {
           ...gatewayEnv(paths.home, resumedGateway),
@@ -1316,7 +1317,7 @@ test.skipIf(!tmuxAvailable())(
     let active: TmuxSession | null = null;
     try {
       active = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: paths.workspace,
         env: { ...gatewayEnv(paths.home, savedGateway), FX_RECORD: paths.tapePath },
         stderrPath: paths.stderrPath,
@@ -1381,7 +1382,7 @@ test.skipIf(!tmuxAvailable())(
     let active: TmuxSession | null = null;
     try {
       active = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: realpathSync(paths.workspace),
         env: gatewayEnv(paths.home, tallGateway),
         stderrPath: paths.stderrPath,
@@ -1428,7 +1429,7 @@ test.skipIf(!tmuxAvailable())(
     let passed = false;
     try {
       session = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: paths.workspace,
         env: {
           ...gatewayEnv(paths.home, gateway),

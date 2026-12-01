@@ -563,6 +563,7 @@ const text_fields = [_]TextField{
     .{ .set = NetworkCall.setGenerationId, .get = NetworkCall.generationId, .limit = max_generation_id_len },
     .{ .set = NetworkCall.setServedBy, .get = NetworkCall.servedBy, .limit = max_served_by_len },
     .{ .set = NetworkCall.setEffort, .get = NetworkCall.effort, .limit = max_effort_len },
+    .{ .set = NetworkCall.setProvider, .get = NetworkCall.providerName, .limit = max_provider_len },
 };
 
 test "network call text cuts end on a UTF-8 boundary" {

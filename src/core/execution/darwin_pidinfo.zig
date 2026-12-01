@@ -166,6 +166,14 @@ test "FXC-2261: read clears stale errno before proc_pidinfo and handles out-of-r
     FakeRaw.set_on_call = std.math.maxInt(c_int);
     try std.testing.expectEqual(std.c.E.SUCCESS, read(FakeRaw, 7, bsd_info_flavor, 0, bytes).errno);
 
+    // The two ends of c_int and the first value past the u16 errno range.
+    FakeRaw.next_len = 0;
+    FakeRaw.set_on_call = std.math.minInt(c_int);
+    try std.testing.expectEqual(std.c.E.SUCCESS, read(FakeRaw, 7, bsd_info_flavor, 0, bytes).errno);
+
+    FakeRaw.set_on_call = std.math.maxInt(u16) + 1;
+    try std.testing.expectEqual(std.c.E.SUCCESS, read(FakeRaw, 7, bsd_info_flavor, 0, bytes).errno);
+
     // Valid errno values on len <= 0 are preserved; positive len ignores errno.
     FakeRaw.next_len = 0;
     FakeRaw.set_on_call = @backingInt(std.c.E.SRCH);
@@ -195,6 +203,14 @@ test "FXC-2261: readFd clears stale errno before proc_pidfdinfo and handles out-
 
     FakeRaw.next_len = -1;
     FakeRaw.set_on_call = std.math.maxInt(c_int);
+    try std.testing.expectEqual(std.c.E.SUCCESS, readFd(FakeRaw, 7, 3, 6, bytes).errno);
+
+    // The two ends of c_int and the first value past the u16 errno range.
+    FakeRaw.next_len = 0;
+    FakeRaw.set_on_call = std.math.minInt(c_int);
+    try std.testing.expectEqual(std.c.E.SUCCESS, readFd(FakeRaw, 7, 3, 6, bytes).errno);
+
+    FakeRaw.set_on_call = std.math.maxInt(u16) + 1;
     try std.testing.expectEqual(std.c.E.SUCCESS, readFd(FakeRaw, 7, 3, 6, bytes).errno);
 
     // Valid errno values on len <= 0 are preserved; positive len ignores errno.

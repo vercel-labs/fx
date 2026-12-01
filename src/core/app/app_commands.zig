@@ -653,7 +653,13 @@ pub fn Handlers(comptime App: type) type {
             const app: *App = @ptrCast(@alignCast(ctx));
             if (comptime @hasField(App, "skills")) app.skills.closeMenu();
             if (comptime @hasField(App, "model_cache")) app.model_cache.closeMenu();
-            app.input_runtime.help_menu.open();
+            // A shortcut bound to `/help` runs it over the draft; the menu
+            // sets that draft aside and gives it back when it closes.
+            if (comptime @hasDecl(@TypeOf(app.input_runtime), "openHelpMenu")) {
+                app.input_runtime.openHelpMenu();
+            } else {
+                app.input_runtime.help_menu.open();
+            }
             app.shell.render_requests.request(.footer);
         }
 
@@ -1472,7 +1478,9 @@ pub fn Handlers(comptime App: type) type {
 
         noinline fn closeHelpMenuIfPresent(app: *App) void {
             if (comptime @hasField(App, "input_runtime")) {
-                if (comptime @hasField(@TypeOf(app.input_runtime), "help_menu")) {
+                if (comptime @hasDecl(@TypeOf(app.input_runtime), "closeHelpMenu")) {
+                    _ = app.input_runtime.closeHelpMenu(app.alloc, "menu_replaced");
+                } else if (comptime @hasField(@TypeOf(app.input_runtime), "help_menu")) {
                     app.input_runtime.help_menu.close();
                 }
             }

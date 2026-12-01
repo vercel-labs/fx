@@ -11,7 +11,14 @@ import tempfile
 import textwrap
 import unittest
 
-from scripts.tests.workflow_text import workflow_job, workflow_job_span, workflow_step
+from scripts.tests.workflow_text import (
+    WORKFLOW_SUFFIXES,
+    has_line,
+    top_level_block,
+    workflow_job,
+    workflow_job_span,
+    workflow_step,
+)
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -57,6 +64,12 @@ GOOGLE_CLIENT_SECRET_ONLY = (
     "    secrets:\n"
     "      FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET }}\n"
 )
+
+
+def local_uses_file(target: pathlib.Path) -> pathlib.Path:
+    """The file a local `uses: ./<target>` reads: a reusable workflow itself,
+    or the action.yml of an action folder."""
+    return target if target.suffix in WORKFLOW_SUFFIXES else target / "action.yml"
 
 
 def assert_pgso_caller_passes_only_google_client_secret(test: unittest.TestCase, caller: str) -> None:
@@ -647,7 +660,7 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         release_job = workflow_job(release, "release")
         npm_publish_job = workflow_job(publish_libfx, "publish")
 
-        self.assertIn("environment: release", release_job)
+        self.assertTrue(has_line(release_job, "environment: release"))
         self.assertIn(
             "environment: ${{ github.event_name == 'workflow_run' && "
             "needs.metadata.outputs.channel == 'dev' && 'npm-dev' || 'npm' }}",
@@ -723,6 +736,9 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         ):
             with self.subTest(job=name):
                 self.assertEqual(expected, workflow_job(workflow, name))
+        with self.subTest(job="no jobs: block"):
+            with self.assertRaises(AssertionError):
+                workflow_job("on:\n  one:\n    types: [published]\n", "one")
         with self.subTest(job="missing"):
             with self.assertRaises(AssertionError):
                 workflow_job(workflow, "four")
@@ -906,8 +922,8 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         assert_pgso_caller_passes_only_google_client_secret(self, arm64_caller)
         self.assertNotIn("package_release", arm64_caller)
         sign_release = workflow_job(release, "sign-macos-arm64")
-        self.assertIn("needs: [check-version, build-macos-arm64]", sign_release)
-        self.assertIn("environment: apple-signing", sign_release)
+        self.assertTrue(has_line(sign_release, "needs: [check-version, build-macos-arm64]"))
+        self.assertTrue(has_line(sign_release, "environment: apple-signing"))
         self.assertIn(
             "needs: [check-version, package-linux, build-macos-x86_64, sign-macos-arm64]",
             release,
@@ -943,6 +959,14 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         self.assertNotIn("sign-and-notarize-macos", pgso)
         self.assertNotIn("sign-and-notarize-macos", dev_release)
 
+    def test_a_local_uses_reads_a_yml_or_yaml_workflow_or_an_action_folder(self) -> None:
+        workflows = REPO_ROOT / ".github" / "workflows"
+        for name in ("pgso.yml", "pgso.yaml"):
+            with self.subTest(name):
+                self.assertEqual(workflows / name, local_uses_file(workflows / name))
+        action = REPO_ROOT / ".github" / "actions" / "setup-pgso"
+        self.assertEqual(action / "action.yml", local_uses_file(action))
+
     def test_pgso_release_chain_pins_every_external_action(self) -> None:
         mutable_references: list[str] = []
         pending = [RELEASE_WORKFLOW_PATH]
@@ -959,7 +983,7 @@ class MacosSigningWorkflowTests(unittest.TestCase):
                 local = re.search(r"uses:\s+\./(\S+)", line)
                 if local:
                     target = REPO_ROOT / local.group(1)
-                    pending.append(target if target.suffix == ".yml" else target / "action.yml")
+                    pending.append(local_uses_file(target))
                     continue
                 match = re.search(r"uses:\s+([^\s@]+)@([^\s#]+)", line)
                 if match and not re.fullmatch(r"[0-9a-f]{40}", match.group(2)):
@@ -997,7 +1021,7 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
                 self.assertIn("evidence-retention-days: 90", caller)
                 assert_pgso_caller_passes_only_google_client_secret(self, caller)
                 workflow = workflow_path.read_text(encoding="utf-8")
-                triggers = workflow.split("\njobs:\n", 1)[0]
+                triggers = top_level_block(workflow, "on")
                 self.assertIn("  workflow_call:\n", triggers)
                 self.assertIn("value: ${{ jobs.aggregate.outputs.artifact-id }}", triggers)
                 self.assertIn("artifact-id: ${{ steps.upload.outputs.artifact-id }}", workflow)
@@ -1046,7 +1070,7 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
                 self.assertIn("        id: upload\n", evidence)
                 self.assertIn("          path: ${{ runner.temp }}/fx-pgso-aggregate\n", evidence)
                 logs = workflow_step(workflow, "      - name: Upload unit test logs\n")
-                self.assertIn("if: always()", logs)
+                self.assertTrue(has_line(logs, "if: always()"))
                 self.assertIn("path: ${{ runner.temp }}/fx-pgso-unit-tests/logs\n", logs)
                 self.assertNotIn("id: upload", logs)
                 self.assertIn("needs: [unit-tests, candidate, behavior, startup, heavy]", aggregate)

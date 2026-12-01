@@ -50,6 +50,11 @@ pub const Runtime = struct {
     workspace_menu: workspace_menu.State = .{},
     composer_history: composer_history.State = .{},
     paste: paste_framing.State = .{},
+    /// Set while the sign-in or key picker reads a bracketed paste as its
+    /// own keys: it took the paste start, so no paste capture opened. The
+    /// rest of the paste stays the picker's until its end marker, even when
+    /// a prompt shows meanwhile.
+    auth_picker_paste: bool = false,
     entities: registered_entities.State = .{},
     text_scalar: text_scalar.State = .{},
     gestures: gesture_state.State = .{},
@@ -72,6 +77,9 @@ pub const Runtime = struct {
     /// borrows the composer as its query box and gives the draft back when
     /// it closes, as the model picker shortcut does.
     effort_menu_draft: ?composer_stash.State = null,
+    /// Set while the help menu opens over a draft (e.g. via a personal
+    /// shortcut) and borrows the composer as its query box.
+    help_menu_draft: ?composer_stash.State = null,
 
     pub fn initInto(self: *Runtime) void {
         const runtime_info = @typeInfo(Runtime).@"struct";
@@ -98,6 +106,39 @@ pub const Runtime = struct {
         if (self.card_model_picker_draft) |*draft| draft.deinit(alloc);
         if (self.usage_draft) |*draft| draft.deinit(alloc);
         if (self.effort_menu_draft) |*draft| draft.deinit(alloc);
+        if (self.help_menu_draft) |*draft| draft.deinit(alloc);
+    }
+
+    /// Opens the help menu and sets a draft aside, so the menu's query starts
+    /// empty and the draft comes back when it closes. A typed `/help` opens
+    /// over an empty composer and sets nothing aside.
+    pub fn openHelpMenu(self: *Runtime) void {
+        if (!self.help_menu.active and self.help_menu_draft == null and self.composerHoldsInput()) {
+            self.help_menu_draft = composer_stash.State.capture(self.composerStashView());
+        }
+        self.help_menu.open();
+    }
+
+    /// Closes the help menu and clears its query, so the query is never kept
+    /// as the draft, and gives back a draft the menu set aside. False when
+    /// the menu was not open.
+    pub fn closeHelpMenu(self: *Runtime, alloc: Allocator, reason: []const u8) bool {
+        if (!self.help_menu.active) return false;
+        self.help_menu.close();
+        debug_trace.logf("input", "menu closed and its query cleared reason={s} menu=help query_bytes={d} pasted_blocks={d} image_tokens={d} draft_restored={}", .{
+            reason,
+            self.edit_state.input.items.len,
+            self.entities.pasted_blocks.items.len,
+            self.entities.image_tokens.items.len,
+            self.help_menu_draft != null,
+        });
+        self.inputResetState().clearCurrent(alloc);
+        pasted_blocks.clearBlocks(alloc, &self.entities.pasted_blocks);
+        if (self.help_menu_draft) |*draft| {
+            draft.restore(alloc, self.composerStashView());
+            self.help_menu_draft = null;
+        }
+        return true;
     }
 
     /// Opens the `/effort` menu and sets the composer's draft aside, so the
@@ -221,6 +262,9 @@ pub const Runtime = struct {
             if (draft.holdsInput()) return true;
         }
         if (self.effort_menu_draft) |*draft| {
+            if (draft.holdsInput()) return true;
+        }
+        if (self.help_menu_draft) |*draft| {
             if (draft.holdsInput()) return true;
         }
         return false;

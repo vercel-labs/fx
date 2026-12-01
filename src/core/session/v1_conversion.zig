@@ -29,6 +29,7 @@ const session_permission_state = @import("../permissions/session_permission_stat
 const child_state = @import("../subagent/child_state.zig");
 const json_decode = @import("../shared/json_decode.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
 
 const Allocator = std.mem.Allocator;
 const Event = session_event.ConversationEvent;
@@ -100,7 +101,10 @@ pub fn kindOf(store: *session_store.Store, alloc: Allocator, id: []const u8) !Ki
         .bytes => |bytes| blk: {
             defer alloc.free(bytes);
             const Probe = struct { subagent_child: ?bool = null };
-            const parsed = json_decode.parseFromSlice(Probe, alloc, bytes, .{ .ignore_unknown_fields = true }) catch break :blk null;
+            const parsed = json_decode.parseFromSlice(Probe, alloc, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => break :blk null,
+            };
             defer parsed.deinit();
             break :blk parsed.value.subagent_child;
         },
@@ -141,7 +145,7 @@ pub fn kindProblem(store: *session_store.Store, alloc: Allocator, id: []const u8
         .bytes => |bytes| {
             defer alloc.free(bytes);
             if (!(std.json.validate(alloc, bytes) catch false)) return problem.set("session.json is not valid JSON", .{});
-            if (isConversationMetadata(alloc, bytes)) return problem.set("its subagent marker can't be read ({s})", .{@errorName(err)});
+            if (isConversationMetadata(alloc, bytes) catch false) return problem.set("its subagent marker can't be read ({s})", .{@errorName(err)});
         },
     }
     return problem.set("session.json can't be read in any format this fx knows ({s})", .{@errorName(err)});
@@ -262,13 +266,20 @@ pub fn strayChildren(alloc: Allocator, home: []const u8, stop: anytype, complete
             complete.* = false;
             break;
         }
-        if ((kindOf(&store, alloc, id) catch continue) != .child) continue;
+        const member_kind = kindOf(&store, alloc, id) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => continue,
+        };
+        if (member_kind != .child) continue;
         const parent = parentOf(&store, alloc, id) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => continue,
         };
         errdefer if (parent) |value| alloc.free(value);
-        const parent_kind: ?Kind = if (parent) |value| kindOf(&store, alloc, value) catch null else .absent;
+        const parent_kind: ?Kind = if (parent) |value| kindOf(&store, alloc, value) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => null,
+        } else .absent;
         if (parent_kind == .root) {
             if (parent) |value| alloc.free(value);
             continue;
@@ -295,7 +306,10 @@ fn parentOf(store: *session_store.Store, alloc: Allocator, id: []const u8) !?[]u
     for ([_][]const u8{ "owner.json", "control.json" }) |name| {
         const bytes = (try readFileIfPresent(a, &subagent, name, child_state.max_state_bytes + 1)) orelse continue;
         const Named = struct { parent_id: ?[]const u8 = null };
-        const named = json_decode.parseFromSliceLeaky(Named, a, bytes, .{ .ignore_unknown_fields = true }) catch continue;
+        const named = json_decode.parseFromSliceLeaky(Named, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
         if (named.parent_id) |parent| return try alloc.dupe(u8, parent);
     }
     return null;
@@ -767,8 +781,10 @@ pub fn readMember(gpa: Allocator, store: *session_store.Store, locked: *Locked, 
         // A legacy snapshot: v1's older reader reads it whole.
         .too_large => try readOlderFormat(a, store, locked, &member, problem),
         .bytes => |bytes| {
-            if (!(std.json.validate(a, bytes) catch false)) return problem.set("session.json is not valid JSON", .{});
-            if (isConversationMetadata(a, bytes)) {
+            // validate frees its scanner before it returns, so it uses gpa, not
+            // the member arena that keeps what the member holds.
+            if (!(try std.json.validate(gpa, bytes))) return problem.set("session.json is not valid JSON", .{});
+            if (try isConversationMetadata(a, bytes)) {
                 try readConversation(a, locked, bytes, &member, problem, rules);
             } else try readOlderFormat(a, store, locked, &member, problem);
         },
@@ -821,9 +837,12 @@ fn readMetadata(alloc: Allocator, dir: *io_mod.VerifiedDir) !Metadata {
     return if (bytes) |value| .{ .bytes = value } else .missing;
 }
 
-fn isConversationMetadata(a: Allocator, bytes: []const u8) bool {
+fn isConversationMetadata(a: Allocator, bytes: []const u8) Allocator.Error!bool {
     const Probe = struct { schema_version: u64 = 0 };
-    const probe = json_decode.parseFromSliceLeaky(Probe, a, bytes, .{ .ignore_unknown_fields = true }) catch return false;
+    const probe = json_decode.parseFromSliceLeaky(Probe, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
     return probe.schema_version == session_codec.session_metadata_schema_version;
 }
 
@@ -950,7 +969,7 @@ const FrameReader = struct {
             error.OutOfMemory => return err,
             error.InvalidConversationFrame => return reader.problem.set("events.jsonl line {d} {s}", .{
                 reader.line,
-                if (std.json.validate(reader.arena, std.mem.trimEnd(u8, bytes, "\n")) catch false) "is not a valid event" else "is not valid JSON",
+                if (try std.json.validate(reader.arena, std.mem.trimEnd(u8, bytes, "\n"))) "is not a valid event" else "is not valid JSON",
             }),
         };
         if (envelope.seq != reader.last_seq + 1) return reader.problem.set("events.jsonl line {d} is out of order", .{reader.line});
@@ -1509,4 +1528,282 @@ test "an older turn the current event format cannot keep names its file, turn an
     try std.testing.expectEqualStrings("events.jsonl turn 3 has a prompt that is not valid UTF-8, which the current format can't keep", problem.text());
     const fine: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("fine") }, .assistant = @constCast("answer") } };
     try requireKeepable(arena.allocator(), fine, "events.jsonl", 1, &problem);
+}
+
+test "FXC-2254: kindOf, parentOf, and isConversationMetadata return OutOfMemory on parse OOM" {
+    const alloc = testing_allocator.no_resize;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".fx/sessions/v1oomchild1/subagent");
+    {
+        var file = try tmp.dir.createFile(io, ".fx/sessions/v1oomchild1/session.json", .{});
+        defer file.close(io);
+        // Deep nesting forces std.json.Scanner to allocate its bitstack on the heap.
+        try file.writeStreamingAll(io, "{\"subagent_child\":true,\"pad\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}");
+    }
+    {
+        var file = try tmp.dir.createFile(io, ".fx/sessions/v1oomchild1/subagent/owner.json", .{});
+        defer file.close(io);
+        try file.writeStreamingAll(io, "{\"parent_id\":\"v1parent1\",\"pad\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}");
+    }
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
+    defer store.deinit(alloc);
+
+    // kindOf must propagate OOM from parseFromSlice instead of falling back to .root.
+    var kind_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 64) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        const res = kindOf(&store, failing.allocator(), "v1oomchild1");
+        if (!failing.has_induced_failure) {
+            _ = try res;
+            break;
+        }
+        if (res) |_| {
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            kind_oom = true;
+        }
+    }
+    try std.testing.expect(kind_oom);
+
+    // parentOf must propagate OOM from parseFromSliceLeaky instead of returning null.
+    var parent_oom = false;
+    fail_index = 0;
+    while (fail_index < 64) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        const res = parentOf(&store, failing.allocator(), "v1oomchild1");
+        if (!failing.has_induced_failure) {
+            if (try res) |p| failing.allocator().free(p);
+            break;
+        }
+        if (res) |maybe_p| {
+            if (maybe_p) |p| failing.allocator().free(p);
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            parent_oom = true;
+        }
+    }
+    try std.testing.expect(parent_oom);
+
+    var meta_failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    try std.testing.expectError(
+        error.OutOfMemory,
+        isConversationMetadata(
+            meta_failing.allocator(),
+            "{\"schema_version\":1,\"pad\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}",
+        ),
+    );
+    try std.testing.expect(meta_failing.has_induced_failure);
+}
+
+test "FXC-2450: readMember returns OutOfMemory when validating session.json runs out of memory" {
+    const alloc = testing_allocator.no_resize;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".fx/sessions/v1oommember1");
+    {
+        var file = try tmp.dir.createFile(io, ".fx/sessions/v1oommember1/session.json", .{});
+        defer file.close(io);
+        // Unclosed nesting: validate's bit stack grows several times on gpa.
+        const prefix = "{\"pad\":";
+        const depth = 60_000;
+        var session: [prefix.len + depth]u8 = undefined;
+        @memcpy(session[0..prefix.len], prefix);
+        @memset(session[prefix.len..], '[');
+        try file.writeStreamingAll(io, &session);
+    }
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
+    defer store.deinit(alloc);
+    const opened = (try openMemberDir(&store, "v1oommember1")).?;
+    var locked = (try lockOpened(alloc, &store, "v1oommember1", opened, io_mod.milliTimestamp(), 0)).?;
+    defer releaseLocked(alloc, &locked);
+
+    var problem: Problem = .{};
+    var saw_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 256) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        const res = readMember(failing.allocator(), &store, &locked, &problem, .required);
+        if (!failing.has_induced_failure) {
+            try std.testing.expectError(error.InvalidSessionFormat, res);
+            try std.testing.expectEqualStrings("session.json is not valid JSON", problem.text());
+            break;
+        }
+        try std.testing.expectError(error.OutOfMemory, res);
+        saw_oom = true;
+    }
+    try std.testing.expect(saw_oom);
+}
+
+test "FXC-2450: FrameReader.frame returns OutOfMemory when event validation runs out of memory" {
+    const alloc = testing_allocator.no_resize;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var problem: Problem = .{};
+    var dir: io_mod.VerifiedDir = undefined;
+    // Deep nesting makes std.json.validate allocate its bitstack. The line
+    // never closes, so it is not valid JSON.
+    const line = "{\"pad\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1";
+
+    var saw_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 128) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(arena.allocator(), .{ .fail_index = fail_index });
+        var reader = FrameReader{
+            .arena = failing.allocator(),
+            .dir = &dir,
+            .id = "v1oomframe1",
+            .problem = &problem,
+            .builder = undefined,
+            .line = 1,
+        };
+        const res = reader.frame(line);
+        if (!failing.has_induced_failure) {
+            try std.testing.expectError(error.InvalidSessionFormat, res);
+            try std.testing.expectEqualStrings("events.jsonl line 1 is not valid JSON", problem.text());
+            break;
+        }
+        try std.testing.expectError(error.OutOfMemory, res);
+        saw_oom = true;
+    }
+    try std.testing.expect(saw_oom);
+}
+
+/// Fails only the allocation at `target`, so a later allocation cannot hide
+/// which call site swallowed the failure.
+const SingleFailAt = struct {
+    backing: Allocator,
+    target: usize,
+    calls: usize = 0,
+    induced: bool = false,
+
+    fn allocator(self: *@This()) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = allocFn, .resize = resizeFn, .remap = remapFn, .free = freeFn } };
+    }
+    fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        const idx = self.calls;
+        self.calls += 1;
+        if (idx == self.target) {
+            self.induced = true;
+            return null;
+        }
+        return self.backing.rawAlloc(len, alignment, ret_addr);
+    }
+    fn resizeFn(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        return self.backing.rawResize(mem, alignment, new_len, ret_addr);
+    }
+    fn remapFn(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        return self.backing.rawRemap(mem, alignment, new_len, ret_addr);
+    }
+    fn freeFn(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        self.backing.rawFree(mem, alignment, ret_addr);
+    }
+};
+
+test "FXC-2254: strayChildren returns OutOfMemory when child kindOf fails with OOM" {
+    const alloc = testing_allocator.no_resize;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".fx/sessions/v1straykind1");
+    {
+        var file = try tmp.dir.createFile(io, ".fx/sessions/v1straykind1/session.json", .{});
+        defer file.close(io);
+        try file.writeStreamingAll(io, "{\"subagent_child\":true,\"pad\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}");
+    }
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    var saw_oom = false;
+    var target: usize = 0;
+    while (target < 128) : (target += 1) {
+        var fail_at = SingleFailAt{ .backing = alloc, .target = target };
+        var complete = false;
+        const res = strayChildren(fail_at.allocator(), home, null, &complete);
+        if (!fail_at.induced) {
+            const strays = try res;
+            defer {
+                for (strays) |stray| stray.deinit(fail_at.allocator());
+                fail_at.allocator().free(strays);
+            }
+            try std.testing.expectEqual(@as(usize, 1), strays.len);
+            try std.testing.expect(complete);
+            break;
+        }
+        if (res) |strays| {
+            for (strays) |stray| stray.deinit(fail_at.allocator());
+            fail_at.allocator().free(strays);
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            saw_oom = true;
+        }
+    }
+    try std.testing.expect(saw_oom);
+}
+
+test "FXC-2254: strayChildren returns OutOfMemory when parent kindOf fails with OOM" {
+    const alloc = testing_allocator.no_resize;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".fx/sessions/v1straychild2/subagent");
+    try tmp.dir.createDirPath(io, ".fx/sessions/v1strayparent2");
+    {
+        var file = try tmp.dir.createFile(io, ".fx/sessions/v1straychild2/session.json", .{});
+        defer file.close(io);
+        try file.writeStreamingAll(io, "{\"subagent_child\":true}");
+    }
+    {
+        var file = try tmp.dir.createFile(io, ".fx/sessions/v1straychild2/subagent/owner.json", .{});
+        defer file.close(io);
+        try file.writeStreamingAll(io, "{\"parent_id\":\"v1strayparent2\"}");
+    }
+    {
+        var file = try tmp.dir.createFile(io, ".fx/sessions/v1strayparent2/session.json", .{});
+        defer file.close(io);
+        try file.writeStreamingAll(io, "{\"pad\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}");
+    }
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    var saw_oom = false;
+    var target: usize = 0;
+    while (target < 128) : (target += 1) {
+        var fail_at = SingleFailAt{ .backing = alloc, .target = target };
+        var complete = false;
+        const res = strayChildren(fail_at.allocator(), home, null, &complete);
+        if (!fail_at.induced) {
+            const strays = try res;
+            defer {
+                for (strays) |stray| stray.deinit(fail_at.allocator());
+                fail_at.allocator().free(strays);
+            }
+            try std.testing.expectEqual(@as(usize, 0), strays.len);
+            try std.testing.expect(complete);
+            break;
+        }
+        if (res) |strays| {
+            for (strays) |stray| stray.deinit(fail_at.allocator());
+            fail_at.allocator().free(strays);
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            saw_oom = true;
+        }
+    }
+    try std.testing.expect(saw_oom);
 }

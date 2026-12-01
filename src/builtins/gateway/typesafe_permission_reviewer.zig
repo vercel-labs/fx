@@ -335,6 +335,14 @@ fn deinitOwnedDecision(raw: *anyopaque, alloc: Allocator) void {
     alloc.destroy(owned);
 }
 
+/// How a review whose request failed with `err` ends. A proxy that rejects
+/// its credentials (407) rejects them again, so that review is not retried.
+fn fetchErrorOutcome(err: anyerror, cancelled: bool) permission_auto_classifier.TransportOutcome {
+    if (err == error.Cancelled or err == error.Canceled or cancelled) return .cancelled;
+    if (err == error.ProxyAuthenticationRequired) return .permanent_failure;
+    return .transient_failure;
+}
+
 fn sendReview(
     raw_ctx: *anyopaque,
     alloc: Allocator,
@@ -384,8 +392,7 @@ fn sendReview(
         .redirect_behavior = .unhandled,
     }) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        const outcome: permission_auto_classifier.TransportOutcome =
-            if (err == error.Cancelled or cancel_flag.load(.seq_cst)) .cancelled else .transient_failure;
+        const outcome = fetchErrorOutcome(err, cancel_flag.load(.seq_cst));
         debug_trace.logf("permission", "event=auto_review_typesafe_transport result={s} reason=fetch_error error={s}", .{ @tagName(outcome), @errorName(err) });
         return outcome;
     };
@@ -544,6 +551,18 @@ test "transport maps a loopback 500 to transient failure and cancel to cancelled
         permission_auto_classifier.TransportOutcome.cancelled,
         try sendReview(@ptrCast(&config), alloc, "jev-latest", "{}", deadline, &cancel),
     );
+}
+
+test "a request that fails on a proxy's 407 is a permanent failure; other failures stay transient" {
+    const Outcome = permission_auto_classifier.TransportOutcome;
+    try std.testing.expectEqual(Outcome.permanent_failure, fetchErrorOutcome(error.ProxyAuthenticationRequired, false));
+    try std.testing.expectEqual(Outcome.transient_failure, fetchErrorOutcome(error.ProxyConnectFailed, false));
+    try std.testing.expectEqual(Outcome.transient_failure, fetchErrorOutcome(error.ConnectionRefused, false));
+    try std.testing.expectEqual(Outcome.cancelled, fetchErrorOutcome(error.ProxyAuthenticationRequired, true));
+    // The transport hands a cancel on from the proxy tunnel as `Canceled`,
+    // while its own paths spell it `Cancelled`. Both are a cancel.
+    try std.testing.expectEqual(Outcome.cancelled, fetchErrorOutcome(error.Canceled, false));
+    try std.testing.expectEqual(Outcome.cancelled, fetchErrorOutcome(error.Cancelled, false));
 }
 
 test "the fake jev server stops when no client connects" {

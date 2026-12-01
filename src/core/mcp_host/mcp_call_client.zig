@@ -16,6 +16,7 @@
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const ui_terminal = @import("../../ui/terminal/terminal.zig");
 const capability_mod = @import("../tooling/mcp_call_capability.zig");
 const mcp_call = @import("mcp_call.zig");
 const wire = @import("mcp_call_wire.zig");
@@ -91,15 +92,29 @@ pub fn call(
     return .{ .header = header, .bytes = bytes };
 }
 
+/// Reads all of `file` as the arguments text. A read that fails or ends on a
+/// revoked terminal is a hang-up, not a read error or empty arguments.
+fn readStdinArguments(arena: Allocator, file: std.Io.File) ![]const u8 {
+    var stdin_file = file;
+    var reader_err: ?anyerror = null;
+    const text = io_mod.readFileToEndWithReaderErr(arena, &stdin_file, wire.max_request_bytes + 1, &reader_err) catch |e| switch (e) {
+        error.StreamTooLong => return e,
+        else => {
+            if (ui_terminal.lineReadGone(file.handle, e, reader_err)) return error.TerminalHungUp;
+            return e;
+        },
+    };
+    if (text.len == 0 and ui_terminal.terminalInputGone(file.handle)) return error.TerminalHungUp;
+    return text;
+}
+
 /// The arguments object of a call: the JSON argument, stdin for `-`, or `{}`
 /// for none. Null after telling the user what is wrong with it.
-fn readArguments(arena: Allocator, io: std.Io, err: *Writer, arguments: ?[]const u8) !?[]const u8 {
+fn readArguments(arena: Allocator, err: *Writer, arguments: ?[]const u8) !?[]const u8 {
     const arguments_json = blk: {
         const raw = arguments orelse break :blk "{}";
         if (!std.mem.eql(u8, raw, "-")) break :blk raw;
-        var stdin_buffer: [4096]u8 = undefined;
-        var stdin = std.Io.File.stdin().reader(io, &stdin_buffer);
-        break :blk stdin.interface.allocRemaining(arena, .limited(wire.max_request_bytes)) catch |e| switch (e) {
+        break :blk readStdinArguments(arena, std.Io.File.stdin()) catch |e| switch (e) {
             error.StreamTooLong => {
                 try err.print("fx mcp call: the arguments on stdin are larger than {d} bytes.\n", .{wire.max_request_bytes});
                 return null;
@@ -114,12 +129,92 @@ fn readArguments(arena: Allocator, io: std.Io, err: *Writer, arguments: ?[]const
     return arguments_json;
 }
 
+fn readArgumentsFromPipeText(arena: Allocator, text: []const u8) ![]const u8 {
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    const reader_end: std.Io.File = .{ .handle = pipe[0], .flags = .{ .nonblocking = false } };
+    defer reader_end.close(io_mod.getIo());
+    const writer_end: std.Io.File = .{ .handle = pipe[1], .flags = .{ .nonblocking = false } };
+    try writer_end.writeStreamingAll(io_mod.getIo(), text);
+    writer_end.close(io_mod.getIo());
+    return readStdinArguments(arena, reader_end);
+}
+
+test "fx mcp call reads stdin from a pipe as the arguments, and an empty pipe as empty text" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings("{\"text\":\"hi\"}", try readArgumentsFromPipeText(arena, "{\"text\":\"hi\"}"));
+    try std.testing.expectEqualStrings("", try readArgumentsFromPipeText(arena, ""));
+}
+
+test "fx mcp call stdin on a revoked terminal is a hang-up, not a read error" {
+    const shell_runtime = @import("../../ui/shell_runtime.zig");
+    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
+
+    const pty = try shell_runtime.TestPty.open();
+    var master: ?std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
+    defer if (master) |file| file.close(io_mod.getIo());
+    const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
+    defer slave.close(io_mod.getIo());
+    master.?.close(io_mod.getIo());
+    master = null;
+
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    try std.testing.expectError(error.TerminalHungUp, readStdinArguments(arena_state.allocator(), slave));
+}
+
+test "FXC-2444: readStdinArguments reads a Linux /proc file that reports size 0" {
+    if (comptime @import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/proc/self/status", .{});
+    defer file.close(io_mod.getIo());
+    const text = try readStdinArguments(arena_state.allocator(), file);
+    try std.testing.expect(std.mem.startsWith(u8, text, "Name:"));
+}
+
+test "FXC-2444: readStdinArguments reads a piped object and keeps the exact request limit" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    var read_end: std.Io.File = .{ .handle = pipe[0], .flags = .{ .nonblocking = false } };
+    defer read_end.close(io_mod.getIo());
+    var write_end: std.Io.File = .{ .handle = pipe[1], .flags = .{ .nonblocking = false } };
+    try write_end.writeStreamingAll(io_mod.getIo(), "{\"team\":\"ENG\"}");
+    write_end.close(io_mod.getIo());
+    const text = try readStdinArguments(arena, read_end);
+    try std.testing.expectEqualStrings("{\"team\":\"ENG\"}", text);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const exact = try arena.alloc(u8, wire.max_request_bytes);
+    @memset(exact, 'x');
+    var exact_written = try tmp.dir.createFile(io_mod.getIo(), "exact.json", .{});
+    try exact_written.writeStreamingAll(io_mod.getIo(), exact);
+    exact_written.close(io_mod.getIo());
+    var exact_file = try tmp.dir.openFile(io_mod.getIo(), "exact.json", .{});
+    defer exact_file.close(io_mod.getIo());
+    const accepted = try readStdinArguments(arena, exact_file);
+    try std.testing.expectEqual(wire.max_request_bytes, accepted.len);
+
+    const over = try arena.alloc(u8, wire.max_request_bytes + 1);
+    @memset(over, 'x');
+    var over_written = try tmp.dir.createFile(io_mod.getIo(), "over.json", .{});
+    try over_written.writeStreamingAll(io_mod.getIo(), over);
+    over_written.close(io_mod.getIo());
+    var over_file = try tmp.dir.openFile(io_mod.getIo(), "over.json", .{});
+    defer over_file.close(io_mod.getIo());
+    try std.testing.expectError(error.StreamTooLong, readStdinArguments(arena, over_file));
+}
+
 /// Runs `fx mcp call` and returns the exit code.
 pub fn run(arena: Allocator, io: std.Io, out: *Writer, err: *Writer, command: Command) !u8 {
     const operation: wire.Operation = switch (command) {
         .call => |value| .{ .call = .{
             .tool = value.tool,
-            .arguments_json = (try readArguments(arena, io, err, value.arguments)) orelse return exit.usage,
+            .arguments_json = (try readArguments(arena, err, value.arguments)) orelse return exit.usage,
         } },
         .list => |server| .{ .list = server },
         .search => |query| .{ .search = query },

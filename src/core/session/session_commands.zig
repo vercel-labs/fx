@@ -867,28 +867,41 @@ pub fn Commands(comptime App: type) type {
         /// that supports it. A value that already matches applies at once, as before.
         pub fn setFastMode(app: *App, agent: *AppAgent, enabled: bool) !void {
             if (enabled == fastModeOf(app, agent)) return applyFastMode(app, agent, enabled, true, true);
-            if (!try fastModeReachable(app, agent, enabled)) return;
+            const availability = fastAvailabilityOf(app, agent);
+            if (!try fastChangeAllowed(app, availability, enabled)) return;
             if (try app_agent_runtime.holdConfigChange(app, agent, app_agent_runtime.onOffSettingChange(.fast_mode, enabled))) return;
-            try applyFastChange(app, agent, enabled);
+            try applyFastModeFrom(app, agent, enabled, availability, true, true);
         }
 
         /// The fast mode apply step, once no hook holds it. `setFastMode` calls it after its check, and so does the
-        /// settings gate's finish.
+        /// settings gate's finish. It reads the capabilities once, for its own check and apply.
         pub fn applyFastChange(app: *App, agent: *AppAgent, enabled: bool) !void {
-            if (!try fastModeReachable(app, agent, enabled)) return;
-            try applyFastMode(app, agent, enabled, true, true);
+            const availability = fastAvailabilityOf(app, agent);
+            if (!try fastChangeAllowed(app, availability, enabled)) return;
+            try applyFastModeFrom(app, agent, enabled, availability, true, true);
         }
 
-        /// Whether fast mode can turn to `enabled` on the agent's model. Only turning it on needs support, and a model
-        /// without it gets a notice.
-        fn fastModeReachable(app: *App, agent: *AppAgent, enabled: bool) !bool {
+        /// What fx knows about the agent's model's fast mode, from one read of its capabilities. A command takes this
+        /// once and both decides and applies from it.
+        fn fastAvailabilityOf(app: *App, agent: *AppAgent) model_capabilities.FastAvailability {
+            const model = provider_runtime.modelOf(app, agent);
+            return model_capabilities.fastAvailability(
+                model_capabilities.resolveForApp(App, app, model),
+                provider_runtime.providerOf(app, agent),
+            );
+        }
+
+        /// Whether fast mode can turn to `enabled` given `availability`, the one read its caller decided on. Only
+        /// turning it on needs support; any other answer gets its notice and no change.
+        fn fastChangeAllowed(app: *App, availability: model_capabilities.FastAvailability, enabled: bool) !bool {
             if (!enabled) return true;
-            if (model_capabilities.resolveForApp(App, app, provider_runtime.modelOf(app, agent)).supports_fast_mode) return true;
-            try app.writeDomainNotice(.{
-                .topic = "fast",
-                .tone = .neutral,
-                .body = "This model does not come with a fast mode.",
-            }, true);
+            const body = switch (availability) {
+                .available => return true,
+                .missing => "This model does not come with a fast mode.",
+                .loading => "Fast mode availability for this model is still loading; try /fast again in a moment.",
+                .unconfirmed => "fx cannot confirm that this model has a fast mode, so fast mode stays off.",
+            };
+            try app.writeDomainNotice(.{ .topic = "fast", .tone = .neutral, .body = body }, true);
             app.shell.render_requests.request(.footer);
             return false;
         }
@@ -925,6 +938,11 @@ pub fn Commands(comptime App: type) type {
         }
 
         fn applyFastMode(app: *App, agent: *AppAgent, enabled: bool, announce: bool, persist: bool) !void {
+            try applyFastModeFrom(app, agent, enabled, fastAvailabilityOf(app, agent), announce, persist);
+        }
+
+        /// Applies fast mode from `availability`, the one read its caller decided on.
+        fn applyFastModeFrom(app: *App, agent: *AppAgent, enabled: bool, availability: model_capabilities.FastAvailability, announce: bool, persist: bool) !void {
             const previous = fastModeOf(app, agent);
             const previous_ultrafast = agent.worker.agent_turn_settings.ultrafast_mode;
             storeFastMode(app, agent, enabled);
@@ -947,7 +965,7 @@ pub fn Commands(comptime App: type) type {
                     if (previous_ultrafast) "true" else "false",
                     if (agent.worker.agent_turn_settings.ultrafast_mode) "true" else "false",
                     provider_runtime.modelOf(app, agent),
-                    if (model_capabilities.resolveForApp(App, app, provider_runtime.modelOf(app, agent)).supports_fast_mode) "true" else "false",
+                    if (availability == .available) "true" else "false",
                 },
             );
 
@@ -970,7 +988,8 @@ pub fn Commands(comptime App: type) type {
                 const label = if (fastModeOf(app, agent)) "on" else "off";
                 try app.writeDomainNotice(.{ .topic = "fast", .tone = .neutral, .body = label }, true);
                 const model = provider_runtime.modelOf(app, agent);
-                if (fastModeOf(app, agent) and isGatewayTokenPassModel(app, agent, model) and tokenPassModelRunsFast(app, agent, model)) {
+                const runs_fast = agent.worker.agent_turn_settings.ultrafast_mode or (app.fast_mode and availability == .available);
+                if (fastModeOf(app, agent) and isGatewayTokenPassModel(app, agent, model) and runs_fast) {
                     try warnTokenPassFast(app);
                 }
                 if (comptime @hasDecl(App, "playInteractionSound")) app.playInteractionSound();
@@ -1151,7 +1170,7 @@ pub fn Commands(comptime App: type) type {
             const model = provider_runtime.modelOf(app, agent);
             const capabilities = model_capabilities.resolveForApp(App, app, model);
             const next = model_capabilities.nextReasoningEffort(capabilities, agent.effort) orelse {
-                try writeNoEffortLevelsNotice(app, model, "ctrl+t");
+                try writeNoEffortLevelsNotice(app, model, "ctrl+t", capabilities.catalog_loading and !capabilities.catalog_listed);
                 return;
             };
             if (try holdEffortChange(app, agent, next, .none, null)) return;
@@ -1159,9 +1178,9 @@ pub fn Commands(comptime App: type) type {
         }
 
         /// Says why `model` offers no levels: it has none, or its catalog
-        /// entry has not loaded, in which case `retry` names what to try again.
-        fn writeNoEffortLevelsNotice(app: *App, model: []const u8, retry: []const u8) !void {
-            const loading = if (comptime @hasDecl(App, "isModelCacheLoading")) app.isModelCacheLoading() else false;
+        /// entry has not loaded, in which case `retry` names what to try again. `loading` is the catalog state of the
+        /// capabilities the caller read, so the notice explains the same read that found no levels.
+        fn writeNoEffortLevelsNotice(app: *App, model: []const u8, retry: []const u8, loading: bool) !void {
             const message = if (loading)
                 try app.alloc.print("levels for {s} are still loading; try {s} again in a moment", .{ model, retry })
             else
@@ -1185,7 +1204,7 @@ pub fn Commands(comptime App: type) type {
             const model = provider_runtime.modelOf(app, agent);
             const capabilities = model_capabilities.resolveForApp(App, app, model);
             if (capabilities.reasoning_efforts.len == 0) {
-                try writeNoEffortLevelsNotice(app, model, "/effort");
+                try writeNoEffortLevelsNotice(app, model, "/effort", capabilities.catalog_loading and !capabilities.catalog_listed);
                 return .done;
             }
             const level = std.mem.trim(u8, rest, " \t\r\n");
@@ -3568,10 +3587,95 @@ test "session_commands /ultrafast off on a model without Ultrafast still turns a
     try std.testing.expect(std.mem.find(u8, app.text(), "does not come with") == null);
 }
 
+test "session_commands /effort says still loading from the read it refused on" {
+    const alloc = std.testing.allocator;
+    // The one read found the catalog still loading. By the time the notice is written the catalog has landed
+    // without this model, so a second look at the loading state would say the model has no levels.
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
+    defer app.deinit();
+    app.catalog_misses_left = 1;
+    app.model_cache_loading = false;
+
+    try std.testing.expect(try Commands(FakeApp).handleEffort(&app, (&app).agent(), "") == .done);
+
+    try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
+    try std.testing.expectEqualStrings(
+        "* effort: levels for openai/gpt-6-astra are still loading; try /effort again in a moment\n",
+        app.text(),
+    );
+}
+
+test "session_commands /fast on says still loading from the read it refused on" {
+    const alloc = std.testing.allocator;
+    // The refused read found the catalog still loading, so fx says so instead of calling the model unable to take fast mode.
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
+    defer app.deinit();
+    app.setGatewayControls("openai/gpt-6-astra", &.{}, true);
+    app.catalog_misses_left = 1;
+    app.model_cache_loading = false;
+
+    try Commands(FakeApp).toggleFast(&app, (&app).agent());
+
+    try std.testing.expect(!app.fast_mode);
+    try std.testing.expectEqualStrings(
+        "* fast: Fast mode availability for this model is still loading; try /fast again in a moment.\n",
+        app.text(),
+    );
+}
+
+test "session_commands /fast on decides and applies from one capability read" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
+    defer app.deinit();
+    app.setGatewayControls("openai/gpt-6-astra", &.{}, true);
+
+    try Commands(FakeApp).toggleFast(&app, (&app).agent());
+
+    try std.testing.expect(app.fast_mode);
+    try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
+}
+
+test "session_commands applyFastChange refuses fast mode on an unlisted Gateway model once its catalog has settled" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
+    defer app.deinit();
+    app.model_cache_loading = false;
+
+    try Commands(FakeApp).applyFastChange(&app, (&app).agent(), true);
+
+    try std.testing.expect(!app.fast_mode);
+    try std.testing.expect(!app.agent().worker.agent_turn_settings.ultrafast_mode);
+    try std.testing.expect(app.agent().worker.synced_fast_mode == null);
+    try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
+    try expectTranscriptContains(&app, "* fast: fx cannot confirm that this model has a fast mode, so fast mode stays off.");
+}
+
+test "session_commands /fast on a Token Pass model reads capabilities once" {
+    const alloc = std.testing.allocator;
+    const model_catalog = @import("../gateway/model_catalog.zig");
+    var entries = [_]model_catalog.ModelCatalogEntry{
+        .{ .id = @constCast("zai/glm-5.3"), .model_type = @constCast("language"), .token_pass = true },
+    };
+    token_pass_team.clear();
+    defer token_pass_team.clear();
+    token_pass_team.publishCatalog(&entries);
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "zai/glm-5.3");
+    defer app.deinit();
+    app.setGatewayControls("zai/glm-5.3", &.{}, true);
+
+    try Commands(FakeApp).toggleFast(&app, (&app).agent());
+
+    try std.testing.expect(app.fast_mode);
+    try expectTranscriptContains(&app, "Fast mode bills AI Gateway credits, not Token Pass.");
+    try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
+}
+
 test "session_commands toggleFast reports unsupported model and redraws footer" {
     const alloc = std.testing.allocator;
     var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-4o");
     defer app.deinit();
+    // The catalog lists this model without fast mode, so the notice is the model's answer, not a missing catalog entry.
+    app.setGatewayControls("openai/gpt-4o", &.{}, false);
 
     try Commands(FakeApp).toggleFast(&app, (&app).agent());
 
@@ -3732,6 +3836,37 @@ test "session_commands /effort and ctrl+t say why a model offers no levels" {
     try std.testing.expectEqual(types.ReasoningEffort.auto, app.agent().effort);
     try std.testing.expectEqual(@as(usize, 0), app.agent().worker.effort_sync_count);
     try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
+}
+
+test "session_commands /effort and ctrl+t say a listed model has no levels while its catalog reloads" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "provider/plain");
+    defer app.deinit();
+    // The catalog lists this model with no levels, and another catalog read is still in flight.
+    app.setGatewayControls("provider/plain", &.{}, false);
+    app.model_cache_loading = true;
+
+    try std.testing.expect(try Commands(FakeApp).handleEffort(&app, (&app).agent(), "") == .done);
+    try std.testing.expectEqualStrings("* effort: provider/plain has no levels to choose from\n", app.text());
+    app.clearTranscript();
+    try Commands(FakeApp).cycleEffort(&app, (&app).agent());
+    try std.testing.expectEqualStrings("* effort: provider/plain has no levels to choose from\n", app.text());
+}
+
+test "session_commands effort cycle via ctrl+t says still loading from the read it refused on" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
+    defer app.deinit();
+    app.catalog_misses_left = 1;
+    app.model_cache_loading = false;
+
+    try Commands(FakeApp).cycleEffort(&app, (&app).agent());
+
+    try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
+    try std.testing.expectEqualStrings(
+        "* effort: levels for openai/gpt-6-astra are still loading; try ctrl+t again in a moment\n",
+        app.text(),
+    );
 }
 
 test "session_commands cycleEffort steps through default and the model's levels, syncs queued prompts, and saves each one" {

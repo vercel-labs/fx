@@ -154,9 +154,11 @@ pub fn terminalInputGone(fd: std.posix.fd_t) bool {
 /// the caller can fall back, or with `TerminalHungUp` when either was one
 /// that hung up, so the run ends quietly (`tests/tla/cli_hangup/CliHangup.tla`
 /// `GoneIsQuiet`). A hang-up on either descriptor wins. Linux reports a pty
-/// whose other side closed as not a terminal; other systems still call it a
-/// terminal, and their poll reports devices such as `/dev/zero` gone, so only
-/// Linux probes. A live terminal is never probed, so it never waits.
+/// whose other side closed as not a terminal, so Linux probes the side that is
+/// not one. Other systems, such as macOS, still call that pty a terminal, and
+/// their poll reports devices such as `/dev/zero` gone, so they poll only the
+/// side that is still a terminal, once and without a wait. A live terminal
+/// answers that poll at once, and two live terminals are never probed.
 pub fn requireTerminals(in_fd: std.posix.fd_t, out_fd: std.posix.fd_t) error{ NotATerminal, TerminalHungUp }!void {
     const in_is_terminal = fdIsTerminal(in_fd);
     const out_is_terminal = fdIsTerminal(out_fd);
@@ -164,8 +166,27 @@ pub fn requireTerminals(in_fd: std.posix.fd_t, out_fd: std.posix.fd_t) error{ No
     if (comptime builtin.target.os.tag == .linux) {
         if (!in_is_terminal and terminalInputGone(in_fd)) return error.TerminalHungUp;
         if (!out_is_terminal and terminalInputGone(out_fd)) return error.TerminalHungUp;
+    } else if (comptime builtin.target.os.tag != .wasi) {
+        if (in_is_terminal and (pollGoneFlags(in_fd) catch false)) return error.TerminalHungUp;
+        if (out_is_terminal and (pollGoneFlags(out_fd) catch false)) return error.TerminalHungUp;
     }
     return error.NotATerminal;
+}
+
+/// Whether `fd` is a terminal that hung up, checked at once and without a wait
+/// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`). Linux reports such a pty
+/// as not a terminal, so Linux polls only a character device that is not one and
+/// is not /dev/null. A closed descriptor is never a hang-up. Other systems still
+/// call such a pty a terminal, so they poll only one that is.
+pub fn terminalHungUp(fd: std.posix.fd_t) bool {
+    const is_terminal = fdIsTerminal(fd);
+    if (comptime builtin.target.os.tag == .linux) {
+        if (is_terminal) return false;
+        const mode = fdMode(fd) orelse return false;
+        return isCharacterDeviceMode(mode) and !isNullDevice(fd) and (pollGoneFlags(fd) catch false);
+    }
+    if (comptime builtin.target.os.tag == .wasi) return false;
+    return is_terminal and (pollGoneFlags(fd) catch false);
 }
 
 /// Sets the attributes of terminal `fd`, and reports a terminal that hung up
@@ -424,6 +445,7 @@ pub fn queryLayout(fd: std.posix.fd_t, footer_rows: u16) !types.Layout {
     const req: c_int = @intCast(std.c.T.IOCGWINSZ);
     const rc = std.c.ioctl(fd, req, &ws);
     if (rc == -1 or ws.row == 0 or ws.col == 0) {
+        if (terminalHungUp(fd)) return error.TerminalHungUp;
         return error.UnableToReadTerminalSize;
     }
     return layoutFromSize(ws.row, ws.col, footer_rows);
@@ -659,20 +681,92 @@ test "requireTerminals calls a hung-up pty on either side a hang-up, never not a
     const pty = try shell_runtime.TestPty.open();
     defer _ = std.c.close(pty.slave);
     try requireTerminals(pty.slave, pty.slave);
+    // While the master is open, a live terminal beside a non-terminal is never a hang-up.
+    const zero_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/zero", .{ .mode = .read_write });
+    defer zero_file.close(io_mod.getIo());
+    try std.testing.expectError(error.NotATerminal, requireTerminals(null_file.handle, pty.slave));
+    try std.testing.expectError(error.NotATerminal, requireTerminals(pty.slave, null_file.handle));
+    try std.testing.expectError(error.NotATerminal, requireTerminals(zero_file.handle, pty.slave));
+    try std.testing.expectError(error.NotATerminal, requireTerminals(pty.slave, zero_file.handle));
     _ = std.c.close(pty.master);
     // Linux no longer counts the slave as a terminal once the master closes;
-    // macOS still does. Either way it must not read as "not a terminal",
-    // which would let a command start work on a terminal that is gone, even
-    // when the other side is /dev/null.
-    inline for (.{ .{ pty.slave, pty.slave }, .{ null_file.handle, pty.slave }, .{ pty.slave, null_file.handle } }) |fds| {
-        requireTerminals(fds[0], fds[1]) catch |err| {
-            if (comptime builtin.target.os.tag == .linux) {
-                try std.testing.expectEqual(error.TerminalHungUp, err);
-            } else if (fds[0] == pty.slave and fds[1] == pty.slave) {
-                try std.testing.expectEqual(error.TerminalHungUp, err);
-            }
-        };
+    // macOS still does. Either way a pair with the hung-up slave on one side
+    // must read as a hang-up, not as "not a terminal", which would let a
+    // command start work on a terminal that is gone, even when the other side
+    // is /dev/null.
+    try std.testing.expectError(error.TerminalHungUp, requireTerminals(null_file.handle, pty.slave));
+    try std.testing.expectError(error.TerminalHungUp, requireTerminals(pty.slave, null_file.handle));
+    // Both sides hung up: Linux sees no terminal and probes; macOS still sees
+    // two terminals, and the caller's own read or write then finds the hang-up.
+    if (comptime builtin.target.os.tag == .linux) {
+        try std.testing.expectError(error.TerminalHungUp, requireTerminals(pty.slave, pty.slave));
+    } else {
+        requireTerminals(pty.slave, pty.slave) catch |err| try std.testing.expectEqual(error.TerminalHungUp, err);
     }
+}
+
+test "terminalHungUp is true only for a pty whose master closed" {
+    const shell_runtime = @import("../shell_runtime.zig");
+    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
+
+    const pty = try shell_runtime.TestPty.open();
+    defer _ = std.c.close(pty.slave);
+    try std.testing.expect(!terminalHungUp(pty.slave));
+    _ = std.c.close(pty.master);
+    try std.testing.expect(terminalHungUp(pty.slave));
+
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer _ = std.c.close(pipe[0]);
+    _ = std.c.close(pipe[1]);
+    try std.testing.expect(!terminalHungUp(pipe[0]));
+
+    const null_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/null", .{ .mode = .read_write });
+    defer null_file.close(io_mod.getIo());
+    try std.testing.expect(!terminalHungUp(null_file.handle));
+
+    const zero_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/zero", .{ .mode = .read_write });
+    defer zero_file.close(io_mod.getIo());
+    try std.testing.expect(!terminalHungUp(zero_file.handle));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "plain.txt", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    try std.testing.expect(!terminalHungUp(file.handle));
+}
+
+test "terminalHungUp is false for a closed descriptor, and returns at once for /dev/zero" {
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    _ = std.c.close(pipe[0]);
+    _ = std.c.close(pipe[1]);
+    try std.testing.expect(!terminalHungUp(pipe[0]));
+
+    const zero_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/zero", .{ .mode = .read_write });
+    defer zero_file.close(io_mod.getIo());
+    const zio = io_mod.getIo();
+    const started = std.Io.Clock.awake.now(zio).toNanoseconds();
+    const hung = terminalHungUp(zero_file.handle);
+    const elapsed_ns = std.Io.Clock.awake.now(zio).toNanoseconds() - started;
+    try std.testing.expect(!hung);
+    try std.testing.expect(elapsed_ns < @as(@TypeOf(elapsed_ns), hangup_sign_wait_ms) * std.time.ns_per_ms);
+}
+
+test "queryLayout on a closed descriptor reports an unreadable size, not a hang-up" {
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    _ = std.c.close(pipe[0]);
+    _ = std.c.close(pipe[1]);
+    try std.testing.expectError(error.UnableToReadTerminalSize, queryLayout(pipe[0], 0));
+}
+
+test "queryLayout reports a 0x0 pty that hung up as a hang-up, and an open 0x0 pty as an unreadable size" {
+    const shell_runtime = @import("../shell_runtime.zig");
+    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
+
+    const pty = try shell_runtime.TestPty.open();
+    defer _ = std.c.close(pty.slave);
+    try std.testing.expectError(error.UnableToReadTerminalSize, queryLayout(pty.slave, 0));
+    _ = std.c.close(pty.master);
+    try std.testing.expectError(error.TerminalHungUp, queryLayout(pty.slave, 0));
 }
 
 test "tcsetattrOrHangUp reports a pty that hung up after its attributes were read as a hang-up" {

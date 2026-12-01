@@ -27,7 +27,7 @@ import {
 import { liveVercelChildEnv } from "../evals/live-vercel-runner";
 import { completion, createConfiguredProviderFixture, neverAnswers } from "./fixtures/chat-completions";
 import { parseCompleteJsonlLines } from "./saved-sessions";
-import { savedSessionIds, storeRoot } from "./saved-sessions";
+import { rootSessionIds, savedSessionIds, storeRoot } from "./saved-sessions";
 import {
   buildObservedCommand,
   FAKE_GATEWAY_MODEL,
@@ -976,9 +976,9 @@ test("FXC-1250: turnSettled is false for every live turn row and true once settl
     "  Compacting 0% (0s)\n\n┃",
     "• Stopping compaction (2s)\n\n┃",
     "  Stopping compaction (2s)\n\n┃",
-    "• Gateway error · retrying · attempt 2 · 3s\n\n┃",
-    "  Gateway error · retrying · attempt 2 · 3s\n\n┃",
-    "• Gateway error · retrying · attempt 4 · 1m 20s\n\n┃",
+    "• Gateway error · retrying (try 2) · 3s\n\n┃",
+    "  Gateway error · retrying (try 2) · 3s\n\n┃",
+    "• Gateway error · retrying (try 4) · 1m 20s\n\n┃",
     "⚠ Connection lost · next try in 4s · attempt 1 · 3s\n\n┃",
   ];
   for (const pane of unsettledPanes) {
@@ -1087,13 +1087,13 @@ test("FXC-2117: turnSettled is false for every recovery.zig live row across blin
   const retryingRows: Array<{ name: string; label: string }> = [
     { name: "retrying compacting", label: "• Conversation too long · compacting, then retrying" },
     { name: "retrying resuming", label: "• Resuming the interrupted request · attempt 2" },
-    { name: "retrying after_sign_in", label: "• Signed in · retrying · attempt 2" },
-    { name: "retrying after_user", label: "• Retrying · attempt 2" },
+    { name: "retrying after_sign_in", label: "• Signed in · retrying (try 2)" },
+    { name: "retrying after_user", label: "• Retrying (try 2)" },
     { name: "retrying after_content_filter", label: "• Blocked by the content filter · retrying (1/3)" },
-    { name: "retrying server no_fast", label: "• Gateway error · retrying without Fast · attempt 2" },
+    { name: "retrying server no_fast", label: "• Gateway error · retrying without Fast (try 2)" },
     ...reasons.map((reason) => ({
       name: `retrying ${reason}`,
-      label: `• ${reason} · retrying · attempt 2`,
+      label: `• ${reason} · retrying (try 2)`,
     })),
   ];
 
@@ -1221,6 +1221,31 @@ test("FXC-2117: parseCompleteJsonlLines ignores a half-written trailing JSONL li
     { seq: 1, kind: "meta" },
   ]);
   expect(parseCompleteJsonlLines('{"seq":1')).toEqual([]);
+  expect(parseCompleteJsonlLines('\n{"seq":1,"kind":"meta"}\n\n{"seq":2,"kind":"item"}\n')).toEqual([
+    { seq: 1, kind: "meta" },
+    { seq: 2, kind: "item" },
+  ]);
+});
+
+test("rootSessionIds lists only root sessions whose first complete line is in their log", () => {
+  const home = mkdtempSync(join(tmpdir(), "fx-root-session-ids-"));
+  try {
+    const logs: Record<string, string> = {
+      "s-root": '{"seq":1,"kind":"session_created","role":"root"}\n',
+      "s-child": '{"seq":1,"kind":"session_created","role":"child"}\n',
+      "s-empty": "",
+      "s-half-written": '{"seq":1,"kind":"session_c',
+      "s-leading-blank": '\n{"seq":1,"kind":"session_created","role":"root"}\n',
+      "s-root-torn-tail": '{"seq":1,"kind":"session_created","role":"root"}\n{"seq":2,"kind":"it',
+    };
+    for (const [id, text] of Object.entries(logs)) {
+      mkdirSync(join(storeRoot(home), id), { recursive: true });
+      writeFileSync(join(storeRoot(home), id, "log.jsonl"), text);
+    }
+    expect(rootSessionIds(home).sort()).toEqual(["s-leading-blank", "s-root", "s-root-torn-tail"]);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test("FXC-2279: turnSettled keeps without_effort_updates and cause_text live rows unsettled across 200/80/60/40/32 cols and blink forms while settling terminal rows", () => {
@@ -1239,7 +1264,7 @@ test("FXC-2279: turnSettled keeps without_effort_updates and cause_text live row
         liveFailures.push({ name: "without_effort_updates", cols, blinkOff, rendered: noEffort });
       }
 
-      const causeRetry = wrapStaticActivityRow(`• ${causeText} · retrying · attempt 1`, cols, {
+      const causeRetry = wrapStaticActivityRow(`• ${causeText} · retrying (try 1)`, cols, {
         preserveTrailingContext: false,
         blinkOff,
       });
@@ -1325,7 +1350,7 @@ test("FXC-2279: turnSettled stays true when a finished reply quotes live waiting
     "",
     "┃ explain the status line",
     "",
-    "  The status line said: local did not send a first response within 500 ms; raise timeouts.first_response_ms · retrying · attempt 2.",
+    "  The status line said: local did not send a first response within 500 ms; raise timeouts.first_response_ms · retrying (try 2).",
     "",
     "  • local did not send a first response within 500 ms; raise timeouts.first_response_ms",
     "  • ollama did not send a first response within 120 s; raise timeouts.first_response_ms for this connection in settings",
@@ -1346,7 +1371,7 @@ test("FXC-2279: turnSettled stays true when a finished reply quotes live waiting
   ].join("\n");
 
   const c2Pane32 = [
-    "  retrying · attempt 2.",
+    "  retrying (try 2).",
     "",
     "  • local did not send a first",
     "    response within 500 ms; raise",
@@ -1383,6 +1408,114 @@ test("FXC-2279: turnSettled stays true when a finished reply quotes live waiting
     narrow: true,
   });
 });
+
+// Connection names are `[A-Za-z][A-Za-z0-9_-]*`, 1 to 64 bytes (src/core/config/configured_provider.zig).
+const CAUSE_ROW_CONNECTION_NAMES = [1, 5, 9, 16, 17, 48, 57, 64].map((length) =>
+  ("local-ollama_node" + "abcdefghij".repeat(5)).slice(0, length)
+);
+const CAUSE_ROW_BOUNDS = ["500 ms", "1234 ms", "120 s"] as const;
+const CAUSE_ROW_WIDTHS = [200, 120, 80, 60, 40, 32] as const;
+const STEERING_BANNERS = ["", "\n\n┋ follow-up steer", "\n\n┋ follow-up steer that wraps\n┋ onto a second line…"] as const;
+
+function expiredWaitCause(name: string, bound: string): string {
+  return `${name} did not send a first response within ${bound}; raise timeouts.first_response_ms`;
+}
+
+test("FXC-2321: turnSettled stays false on live cause_text rows for every connection name length, bound, width, blink form, and steering banner", () => {
+  const settled: Array<{ pane: string }> = [];
+  let checked = 0;
+  for (const name of CAUSE_ROW_CONNECTION_NAMES) {
+    for (const bound of CAUSE_ROW_BOUNDS) {
+      const cause = expiredWaitCause(name, bound);
+      for (const cols of CAUSE_ROW_WIDTHS) {
+        const rows = [
+          ...["1s", "1m 12s", "1h 02m"].map((clock) =>
+            wrapStaticActivityRow(`⚠ ${cause} · next try in ${clock} · attempt 1`, cols, { preserveTrailingContext: true })
+          ),
+          ...[false, true].map((blinkOff) =>
+            wrapStaticActivityRow(`• ${cause} · retrying (try 2)`, cols, { preserveTrailingContext: false, blinkOff })
+          ),
+        ];
+        for (const row of rows) {
+          for (const banner of STEERING_BANNERS) {
+            const pane = `┃ hello\n\n${row}${banner}\n\n┃`;
+            checked += 1;
+            if (turnSettled(pane)) settled.push({ pane });
+          }
+        }
+      }
+    }
+  }
+  expect(checked).toBe(CAUSE_ROW_CONNECTION_NAMES.length * CAUSE_ROW_BOUNDS.length * CAUSE_ROW_WIDTHS.length * 5 * STEERING_BANNERS.length);
+  expect(settled).toEqual([]);
+});
+
+test("FXC-2321: turnSettled stays true on terminal cause_text rows and on a finished turn under a steering banner", () => {
+  const unsettled: Array<{ pane: string }> = [];
+  for (const name of CAUSE_ROW_CONNECTION_NAMES) {
+    for (const bound of CAUSE_ROW_BOUNDS) {
+      const cause = expiredWaitCause(name, bound);
+      const terminalRows = [
+        `⚠ ${cause} for this connection in settings`,
+        `⚠ Gateway stream timed out · ${cause} for this connection in settings · stopped after 2 attempts`,
+        `✗ Request failed: ${cause} for this connection in settings`,
+      ];
+      for (const cols of CAUSE_ROW_WIDTHS) {
+        for (const terminalRow of terminalRows) {
+          const row = wrapStaticActivityRow(terminalRow, cols, { preserveTrailingContext: true });
+          for (const banner of STEERING_BANNERS) {
+            const pane = `┃ hello\n\n${row}${banner}\n\n┃`;
+            if (!turnSettled(pane)) unsettled.push({ pane });
+          }
+        }
+      }
+    }
+  }
+  for (const banner of STEERING_BANNERS) {
+    const pane = `┃ hello\n\n  local did not send a first response within 500 ms; raise timeouts.first_response_ms · retrying (try 2)\n\n  QUOTE_DONE\n\n  0s (↑6 ↓3)${banner}\n\n┃`;
+    if (!turnSettled(pane)) unsettled.push({ pane });
+  }
+  expect(unsettled).toEqual([]);
+});
+
+test.skipIf(!tmuxAvailable())(
+  "FXC-2321: turnSettled stays false on live wrapped cause_text rows from the built fx and settles once the turn ends",
+  async () => {
+    const cases = [
+      { name: "local-test-proxy", firstResponseMs: 1234, width: 60, row: /⚠ local-test-proxy did not send a first response within[\s\S]*· next try in\s+\d+s · attempt \d+/ },
+      { name: "localhost", firstResponseMs: 2000, width: 32, row: /^(?:• |  )localhost did not send a\s*$/m },
+      { name: "local-ollama-node", firstResponseMs: 2000, width: 40, row: /^(?:• |  )local-ollama-node did not send a\s*$/m },
+    ];
+    const results: Array<{ name: string; liveSettled: boolean; doneSettled: boolean }> = [];
+    for (const c of cases) {
+      let released = false;
+      const f = createConfiguredProviderFixture((body) => (released ? completion(body.model, "CAUSE_ROW_RECOVERED") : neverAnswers()));
+      let tui: TmuxSession | null = null;
+      try {
+        const providers = f.settings.providers as Record<string, unknown>;
+        providers[c.name] = { ...f.settings.providers.local, timeouts: { first_response_ms: c.firstResponseMs } };
+        (f.settings.models as Record<string, string>)[c.name] = "local-model";
+        f.settings.provider = c.name;
+        f.save();
+        tui = await TmuxSession.create({ cwd: f.workspace, env: f.env, width: c.width, height: 30 });
+        await tui.waitForComposer(15_000);
+        await tui.sendText("hello");
+        await tui.sendKeys("Enter");
+        const livePane = await tui.waitForPane((pane) => c.row.test(pane), 30_000);
+        const liveSettled = turnSettled(livePane);
+        released = true;
+        await tui.waitForReplyAndTurnEnd("CAUSE_ROW_RECOVERED", 60_000);
+        results.push({ name: c.name, liveSettled, doneSettled: turnSettled(await tui.capturePane()) });
+      } finally {
+        released = true;
+        await tui?.kill();
+        f.close();
+      }
+    }
+    expect(results).toEqual(cases.map((c) => ({ name: c.name, liveSettled: false, doneSettled: true })));
+  },
+  180_000,
+);
 
 test("lastComposerLine returns the final unindented composer line or undefined", () => {
   expect(lastComposerLine("")).toBeUndefined();

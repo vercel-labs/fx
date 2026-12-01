@@ -695,15 +695,22 @@ function createMemoryBackend({ maxDurationMs, reserveMs } = {}) {
           read(from) {
             let index = from;
             let wake = null;
+            let cancelled = false;
             const notify = () => wake?.();
             return new ReadableStream({
               start() { session.uiWaiters.add(notify); },
               async pull(controller) {
-                while (index >= session.ui.length) await new Promise((resolve) => { wake = resolve; });
+                while (!cancelled && index >= session.ui.length) await new Promise((resolve) => { wake = resolve; });
                 wake = null;
+                // A cancel wakes the wait: the pull ends, and reads nothing more.
+                if (cancelled) return;
                 controller.enqueue(encoder.encode(`${session.ui[index++]}\n`));
               },
-              cancel() { session.uiWaiters.delete(notify); notify(); },
+              cancel() {
+                cancelled = true;
+                session.uiWaiters.delete(notify);
+                notify();
+              },
             });
           },
         },
@@ -1481,6 +1488,11 @@ function createWorldBackend(world, durability) {
                     // first prompt, so it is looked for often at first.
                     delay = missing && Date.now() - opened < missingStreamFastMs ? missingStreamPollMs : Math.min(delay * 2, 1000);
                   }
+                }
+                // A cancel that came while the read opened found no reader.
+                if (cancelled) {
+                  void reader.cancel().catch(() => {});
+                  return;
                 }
                 const { value, done } = await reader.read();
                 if (done) controller.close();
@@ -3327,6 +3339,10 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
         stream(cursor = 0) {
           if (!Number.isSafeInteger(cursor) || cursor < 0) throw new TypeError("stream cursor must be a non-negative integer");
           let reader = null;
+          // The read of the cursor's own line while open() has it, so a cancel
+          // can reach it, and whether the stream was cancelled.
+          let opening = null;
+          let cancelled = false;
           let decoder = new TextDecoder();
           let buffered = "";
           let next = 0;
@@ -3334,8 +3350,10 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
           // Opens the read: at the cursor's own line, which sets the rank,
           // or from the start when it carries none.
           const open = async (ui) => {
+            if (cancelled) return null;
             if (cursor === 0) return ui.read(0).getReader();
             const at = ui.read(cursor - 1).getReader();
+            opening = at;
             let first = "";
             for (;;) {
               const index = first.indexOf("\n");
@@ -3346,12 +3364,18 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
                 shows = uiRanker(epoch);
                 buffered = first.slice(index + 1);
                 next = cursor;
+                opening = null;
                 return at;
               }
               const { value, done } = await at.read();
-              if (done) return at;
+              if (cancelled) return null;
+              if (done) {
+                opening = null;
+                return at;
+              }
               first += decoder.decode(value, { stream: true });
             }
+            opening = null;
             void at.cancel().catch(() => {});
             // The first read may have stopped inside a character after that
             // line; its bytes must not run into the start of the new read.
@@ -3363,6 +3387,12 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
               if (!reader) {
                 const { created, id: sessionId } = await resolved;
                 reader = await open((await created.session(sessionId)).ui);
+                if (!reader) return;
+                // A cancel that came as open() returned found neither reader.
+                if (cancelled) {
+                  void reader.cancel().catch(() => {});
+                  return;
+                }
               }
               for (;;) {
                 const index = buffered.indexOf("\n");
@@ -3384,7 +3414,12 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
                 buffered += decoder.decode(value, { stream: true });
               }
             },
-            cancel() { void reader?.cancel().catch(() => {}); },
+            cancel() {
+              cancelled = true;
+              void reader?.cancel().catch(() => {});
+              void opening?.cancel().catch(() => {});
+              opening = null;
+            },
           });
         },
         /**

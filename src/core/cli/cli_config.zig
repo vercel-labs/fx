@@ -131,6 +131,7 @@ const Writable = enum {
     context,
     effort,
     @"experimental.hooks",
+    @"experimental.monitor",
     @"experimental.sandbox_execution",
     fast_mode,
     max_agent_steps,
@@ -251,6 +252,7 @@ pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSett
         .collapse_tool_calls => patch.collapse_tool_calls = enabled,
         .context => patch.context = enabled,
         .@"experimental.hooks" => patch.experimental_hooks = enabled,
+        .@"experimental.monitor" => patch.experimental_monitor = enabled,
         .@"experimental.sandbox_execution" => patch.experimental_sandbox_execution = enabled,
         .fast_mode => patch.fast_mode = enabled,
         .@"prompt_history.enabled" => patch.prompt_history_enabled = enabled,
@@ -380,9 +382,29 @@ fn checkShortcutMap(shortcuts: std.json.Value) bool {
     return true;
 }
 
+/// "set a, b, or c" for every key in `Writable` under `group`, such as
+/// `sound`, so a switch added to `Writable` shows in its group's hint without
+/// a second list.
+fn groupHint(comptime group: []const u8) []const u8 {
+    return comptime blk: {
+        var names: []const []const u8 = &.{};
+        for (@typeInfo(Writable).@"enum".field_names) |name| {
+            if (std.mem.startsWith(u8, name, group ++ ".")) names = names ++ .{name};
+        }
+        if (names.len == 0) @compileError("fx config sets no key under " ++ group);
+        var text: []const u8 = "set ";
+        for (names, 0..) |name, index| {
+            if (index > 0) text = text ++ if (index + 1 < names.len) ", " else if (names.len > 2) ", or " else " or ";
+            text = text ++ name;
+        }
+        const hint = text;
+        break :blk hint;
+    };
+}
+
 /// What to use instead of `fx config` for a setting it doesn't change.
 fn ownerHint(key: []const u8) []const u8 {
-    if (std.mem.eql(u8, key, "experimental")) return "set experimental.hooks or experimental.sandbox_execution";
+    if (std.mem.eql(u8, key, "experimental")) return groupHint("experimental");
     const head = key[0 .. std.mem.findScalar(u8, key, '.') orelse key.len];
     const hints = [_]struct { keys: []const []const u8, hint: []const u8 }{
         .{ .keys = &.{ "model", "models", "codex_model", "grok_model" }, .hint = "use /model in a session" },
@@ -397,9 +419,9 @@ fn ownerHint(key: []const u8) []const u8 {
         .{ .keys = &.{"context_limits"}, .hint = profile_paths.displayText("use --context-limit for one run, or edit ~/.fx/settings.json") },
         .{ .keys = &.{"provider_order"}, .hint = profile_paths.displayText("use --provider-order for one run, or edit ~/.fx/settings.json") },
         .{ .keys = &.{ "yolo_acknowledged", "fast_mode_model_bound", "skill_match_fuzzy" }, .hint = "fx manages it" },
-        .{ .keys = &.{"status_line"}, .hint = "set status_line.context, status_line.session, or status_line.workspace" },
-        .{ .keys = &.{"sound"}, .hint = "set sound.turn_end, sound.attention_required, or sound.max" },
-        .{ .keys = &.{"prompt_history"}, .hint = "set prompt_history.enabled" },
+        .{ .keys = &.{"status_line"}, .hint = groupHint("status_line") },
+        .{ .keys = &.{"sound"}, .hint = groupHint("sound") },
+        .{ .keys = &.{"prompt_history"}, .hint = groupHint("prompt_history") },
         .{ .keys = &.{"tool_placement"}, .hint = "set tool_placement.<tool> to toolbox or direct, for one of " ++ config_runtime.tool_placement.movable_list },
         .{ .keys = &.{"shortcuts"}, .hint = "set shortcuts.<chord> to a command such as /fast or a model preset, or unset it" },
     };
@@ -591,18 +613,18 @@ pub const Effective = union(enum) {
 /// The keys `fx config` reads from the resolved state instead of the files.
 /// A test checks that each plain key is here or in `files_only_keys`.
 pub const resolved_keys = [_][]const u8{
-    "auto_compact_percent",  "auto_upgrade",                   "cache_warming",
-    "collapse_tool_calls",   "context",                        "effort",
-    "experimental.hooks",    "experimental.sandbox_execution", "experimental.workspace_capture",
-    "fast_mode",             "first_call_tool_choice",         "max_agent_steps",
-    "max_tool_result_bytes", "permission_mode",                "prompt_history.enabled",
-    "provider",              "provider_order",                 "provider_strict",
-    "review_model",          "rex_resume_rule",                "rex_session_rename",
-    "sandbox_project",       "sandbox_team",                   "session_titles",
-    "slash_menu_categories", "sound.attention_required",       "sound.max",
-    "sound.turn_end",        "status_line.context",            "status_line.session",
-    "status_line.workspace", "theme",                          "ultrafast_mode",
-    "update_channel",
+    "auto_compact_percent",           "auto_upgrade",          "cache_warming",
+    "collapse_tool_calls",            "context",               "effort",
+    "experimental.hooks",             "experimental.monitor",  "experimental.sandbox_execution",
+    "experimental.workspace_capture", "fast_mode",             "first_call_tool_choice",
+    "max_agent_steps",                "max_tool_result_bytes", "permission_mode",
+    "prompt_history.enabled",         "provider",              "provider_order",
+    "provider_strict",                "review_model",          "rex_resume_rule",
+    "rex_session_rename",             "sandbox_project",       "sandbox_team",
+    "session_titles",                 "slash_menu_categories", "sound.attention_required",
+    "sound.max",                      "sound.turn_end",        "status_line.context",
+    "status_line.session",            "status_line.workspace", "theme",
+    "ultrafast_mode",                 "update_channel",
 };
 
 /// Keys `fx config` shows as the files set them: objects fx checks with its
@@ -632,6 +654,7 @@ pub fn effectiveValue(
     if (eql(u8, key, "collapse_tool_calls")) return boolean(state.collapse_tool_calls);
     if (eql(u8, key, "context")) return boolean(state.context_enabled);
     if (eql(u8, key, "effort")) return string(state.effort.label());
+    if (eql(u8, key, "experimental.monitor")) return boolean(state.monitor);
     if (eql(u8, key, "experimental.sandbox_execution")) return boolean(state.sandbox_execution);
     if (eql(u8, key, "experimental.workspace_capture")) return boolean(state.workspace_capture);
     if (eql(u8, key, "fast_mode")) return boolean(state.fast_mode);
@@ -971,6 +994,11 @@ test "config set turns each value into the patch the save path writes" {
     const hook = try changeForTest(&.{ "set", "experimental.hooks", "true" }, &problem);
     try std.testing.expectEqual(true, hook.patch.experimental_hooks.?);
     try std.testing.expect(hook.value.?.bool);
+    const monitor_on = try changeForTest(&.{ "set", "experimental.monitor", "true" }, &problem);
+    try std.testing.expectEqual(true, monitor_on.patch.experimental_monitor.?);
+    try std.testing.expect(monitor_on.value.?.bool);
+    const monitor_off = try changeForTest(&.{ "set", "experimental.monitor", "false" }, &problem);
+    try std.testing.expectEqual(false, monitor_off.patch.experimental_monitor.?);
 
     const sandbox_on = try changeForTest(&.{ "set", "experimental.sandbox_execution", "true" }, &problem);
     try std.testing.expectEqual(true, sandbox_on.patch.experimental_sandbox_execution.?);
@@ -1045,13 +1073,22 @@ test "experimental.sandbox_execution resolves from settings.json as the boolean 
     }
 }
 
+test "a group's hint names every key fx config sets in it" {
+    try std.testing.expectEqualStrings("set experimental.hooks, experimental.monitor, or experimental.sandbox_execution", ownerHint("experimental"));
+    try std.testing.expectEqualStrings("set status_line.context, status_line.session, or status_line.workspace", ownerHint("status_line"));
+    try std.testing.expectEqualStrings("set sound.attention_required, sound.max, or sound.turn_end", ownerHint("sound"));
+    try std.testing.expectEqualStrings("set prompt_history.enabled", ownerHint("prompt_history"));
+    // A key under a group that fx config doesn't set keeps the general hint.
+    try std.testing.expect(std.mem.find(u8, ownerHint("experimental.workspace_capture"), "edit") != null);
+}
+
 test "config set explains a bad value or a key it doesn't change" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { args: []const [:0]const u8, err: anyerror, message: []const u8 }{
         .{ .args = &.{ "set", "fast_mode", "maybe" }, .err = error.InvalidConfigValue, .message = "invalid value for fast_mode: maybe (use true or false)" },
         .{ .args = &.{ "set", "experimental.sandbox_execution", "maybe" }, .err = error.InvalidConfigValue, .message = "invalid value for experimental.sandbox_execution: maybe (use true or false)" },
         .{ .args = &.{ "set", "experimental.workspace_capture", "true" }, .err = error.RefusedConfigSetting, .message = "can't change experimental.workspace_capture with fx config; edit ~/.fx/settings.json" },
-        .{ .args = &.{ "set", "experimental", "true" }, .err = error.RefusedConfigSetting, .message = "can't change experimental with fx config; set experimental.hooks or experimental.sandbox_execution" },
+        .{ .args = &.{ "set", "experimental", "true" }, .err = error.RefusedConfigSetting, .message = "can't change experimental with fx config; set experimental.hooks, experimental.monitor, or experimental.sandbox_execution" },
         .{ .args = &.{ "set", "max_tool_result_bytes", "12" }, .err = error.InvalidConfigValue, .message = "invalid value for max_tool_result_bytes: 12 (use a whole number of bytes, at least 1024)" },
         .{ .args = &.{ "set", "permission_mode", "full-access" }, .err = error.RefusedConfigSetting, .message = "can't change permission_mode with fx config; use /permissions in a session, or --permission-mode for one run" },
         .{ .args = &.{ "unset", "review_model" }, .err = error.RefusedConfigSetting, .message = "can't change review_model with fx config; edit ~/.fx/settings.json, or set FX_REVIEW_MODEL for one run" },

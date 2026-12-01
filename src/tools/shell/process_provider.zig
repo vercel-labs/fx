@@ -188,10 +188,11 @@ fn captureMacOSTokenWith(
 ) !process_identity.ProcessInstanceToken {
     var info: darwin_pidinfo.BsdInfo = undefined;
     const read = Macos.bsdInfo(pid, &info);
-    // A zero return says why in errno: ESRCH means the process is gone.
-    // Anything else, such as EPERM for a process that a setuid program such as
-    // `sudo` owns, means it exists and this user cannot read it. It must not
-    // count as gone, because the terminal store ends a record whose owner is.
+    // A zero or negative return says why in errno: ESRCH means the process is
+    // gone. Anything else, such as EPERM for a process that a setuid program
+    // such as `sudo` owns, means it exists and this user cannot read it. It
+    // must not count as gone, because the terminal store ends a record whose
+    // owner is.
     if (read.len <= 0) return switch (read.errno) {
         .SRCH => error.ProcessNotFound,
         else => error.ProcessIdentityUnavailable,
@@ -283,6 +284,7 @@ const ScriptedRead = union(enum) {
     filled,
     short,
     failed: std.c.E,
+    negative: std.c.E,
 };
 
 /// A `proc_pidinfo` and a boot session read that answer as the test scripted
@@ -304,6 +306,7 @@ const ScriptedMacOS = struct {
             .filled => .{ .len = @sizeOf(darwin_pidinfo.BsdInfo), .errno = .SUCCESS },
             .short => .{ .len = @sizeOf(darwin_pidinfo.BsdInfo) - 1, .errno = .SUCCESS },
             .failed => |errno| .{ .len = 0, .errno = errno },
+            .negative => |errno| .{ .len = -1, .errno = errno },
         };
     }
 
@@ -338,6 +341,27 @@ test "a macOS capture of a process that cannot be read says so, not that it is g
     try std.testing.expectError(
         error.ProcessIdentityUnavailable,
         macOSProviderToken(ScriptedMacOS, 7),
+    );
+}
+
+test "FXC-2431: a macOS capture with a negative read length reads its errno" {
+    ScriptedMacOS.reset();
+    ScriptedMacOS.bsd = .{ .negative = .SRCH };
+    try std.testing.expectError(
+        error.ProcessNotFound,
+        captureMacOSTokenWith(ScriptedMacOS, 7),
+    );
+
+    ScriptedMacOS.bsd = .{ .negative = .PERM };
+    try std.testing.expectError(
+        error.ProcessIdentityUnavailable,
+        captureMacOSTokenWith(ScriptedMacOS, 7),
+    );
+
+    ScriptedMacOS.bsd = .{ .negative = .SUCCESS };
+    try std.testing.expectError(
+        error.ProcessIdentityUnavailable,
+        captureMacOSTokenWith(ScriptedMacOS, 7),
     );
 }
 

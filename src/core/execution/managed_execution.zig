@@ -255,6 +255,90 @@ test "a host note goes only to a result that reports the command's end" {
     try std.testing.expectEqual(@as(?HostNote, null), runtime.takeHostNote(input.execution_id));
 }
 
+test "detachOutputContext lets a call in progress finish and sends no later call" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    // A call that is still in progress when the detach starts, and a second
+    // line printed only after the detach returns. The second line must not
+    // reach the target. Nothing here waits on a clock: the probe's callback
+    // waits on `gate`, and the command waits on a file the test makes.
+    const DetachProbe = struct {
+        calls: std.atomic.Value(u32) = .init(0),
+        finished: std.atomic.Value(u32) = .init(0),
+        entered: std.Io.Event = .unset,
+        gate: std.Io.Event = .unset,
+
+        fn onChunk(
+            raw: *anyopaque,
+            _: ?types.ToolLifecycleId,
+            _: command_contract.CommandOutputStream,
+            _: []const u8,
+        ) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const zio = io_mod.getIo();
+            _ = self.calls.fetchAdd(1, .seq_cst);
+            self.entered.set(zio);
+            // Holds the call open, so the detach must wait for it.
+            self.gate.waitUncancelable(zio);
+            _ = self.finished.fetchAdd(1, .seq_cst);
+        }
+
+        fn detach(runtime: *Runtime, probe: *@This()) void {
+            runtime.detachOutputContext(probe);
+        }
+    };
+    const alloc = std.testing.allocator;
+    const zio = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(tmp_path);
+    const go_path = try std.Io.Dir.path.join(alloc, &.{ tmp_path, "go" });
+    defer alloc.free(go_path);
+    const command = try alloc.print("printf 'a\\n'; while [ ! -e '{s}' ]; do sleep 0.01; done; printf 'b\\n'", .{go_path});
+    defer alloc.free(command);
+
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+    var probe = DetachProbe{};
+    var input = StartCapturedInput{
+        .execution_id = "detach-output",
+        .command = command,
+        .cwd = "/tmp",
+        .environment = .legacy,
+        .authority = undefined,
+        .max_output_bytes = 4096,
+        .timeout_ms = 10_000,
+        .command_artifact_dir = null,
+        .output_chunk_lifecycle_id = .{ .turn_id = 1, .call_id = "detach_call" },
+        .output_chunk_ctx = &probe,
+        .on_output_chunk = DetachProbe.onChunk,
+        .yield_time_ms = 0,
+    };
+    input.authority = testAuthority(input);
+    var started = try runtime.startCaptured(alloc, input);
+    defer started.deinit(alloc);
+    try runtime.commitDelivery(started.snapshot.execution_id, started.reservation_id);
+
+    try std.testing.expect(runtime.commandRunningForOutputContext(&probe, "detach_call"));
+    try std.testing.expect(!runtime.commandRunningForOutputContext(&probe, "other_call"));
+
+    try probe.entered.waitTimeout(zio, .{ .duration = .{ .raw = .fromMilliseconds(10_000), .clock = .awake } });
+    errdefer probe.gate.set(zio);
+    const detacher = try std.Thread.spawn(.{}, DetachProbe.detach, .{ &runtime, &probe });
+    probe.gate.set(zio);
+    detacher.join();
+    try std.testing.expectEqual(probe.calls.load(.seq_cst), probe.finished.load(.seq_cst));
+    try std.testing.expectEqual(@as(u32, 1), probe.calls.load(.seq_cst));
+
+    try tmp.dir.writeFile(zio, .{ .sub_path = "go", .data = "go\n" });
+    var done = try runtime.wait(alloc, input.execution_id, 10_000, null);
+    defer done.deinit(alloc);
+    try std.testing.expect(std.meta.activeTag(done.snapshot.state) != .running);
+    try std.testing.expectEqual(@as(u32, 1), probe.calls.load(.seq_cst));
+    try std.testing.expectEqual(@as(u32, 1), probe.finished.load(.seq_cst));
+    try std.testing.expect(!runtime.commandRunningForOutputContext(&probe, "detach_call"));
+}
+
 pub const PreparedSnapshot = struct {
     snapshot: Snapshot,
     reservation_id: u64,
@@ -344,6 +428,14 @@ const Entry = struct {
     replay_capture: ?*command_replay_store.Capture = null,
     replay_capability: ?*session_child_store.SessionChildCapability = null,
     output_chunk_lifecycle_id: ?types.ToolLifecycleId = null,
+    /// The target of `output_chunk_ctx` and `on_output_chunk`. The worker
+    /// calls them through `forwardOutputChunk` under this mutex, and
+    /// `Runtime.detachOutputContext` takes it to clear them, so a call in
+    /// progress ends before a detach returns and none starts after it.
+    output_mutex: std.Io.Mutex = .init,
+    /// Whether the worker gets `forwardOutputChunk`. Set at admission, so a
+    /// detach never changes which callback the runner holds.
+    forwards_output: bool = false,
     output_chunk_ctx: ?*anyopaque = null,
     on_output_chunk: ?command_runner.CommandOutputCallback = null,
     extra_environment: []const command_runner.EnvironmentVariable = &.{},
@@ -461,6 +553,7 @@ const Entry = struct {
             .output_chunk_lifecycle_id = output_chunk_lifecycle_id,
             .output_chunk_ctx = input.output_chunk_ctx,
             .on_output_chunk = input.on_output_chunk,
+            .forwards_output = input.on_output_chunk != null,
             .extra_environment = extra_environment,
         };
         entry.started_ms = io_mod.milliTimestamp();
@@ -692,6 +785,32 @@ const Entry = struct {
         try self.appendBoundedOutput(chunk);
     }
 
+    /// The output callback the worker gives the runner. It calls the target
+    /// under `output_mutex`, so a detach waits for a call in progress and no
+    /// call reaches a target after it is cleared.
+    fn forwardOutputChunk(
+        raw: *anyopaque,
+        lifecycle_id: ?types.ToolLifecycleId,
+        stream: command_contract.CommandOutputStream,
+        chunk: []const u8,
+    ) anyerror!void {
+        const self: *Entry = @ptrCast(@alignCast(raw));
+        const zio = io_mod.getIo();
+        self.output_mutex.lockUncancelable(zio);
+        defer self.output_mutex.unlock(zio);
+        const ctx = self.output_chunk_ctx orelse return;
+        const callback = self.on_output_chunk orelse return;
+        try callback(ctx, lifecycle_id, stream, chunk);
+    }
+
+    fn outputTargetIs(self: *Entry, ctx: *anyopaque) bool {
+        const zio = io_mod.getIo();
+        self.output_mutex.lockUncancelable(zio);
+        defer self.output_mutex.unlock(zio);
+        const target = self.output_chunk_ctx orelse return false;
+        return target == ctx;
+    }
+
     fn workerMain(self: *Entry) void {
         self.start_gate.waitUncancelable(io_mod.getIo());
         const captured = switch (self.backend_state) {
@@ -704,8 +823,8 @@ const Entry = struct {
             .cancel_flag = &self.cancel,
             .force_cancel_flag = &self.force_cancel,
             .output_chunk_lifecycle_id = self.output_chunk_lifecycle_id,
-            .output_chunk_ctx = self.output_chunk_ctx,
-            .on_output_chunk = self.on_output_chunk,
+            .output_chunk_ctx = if (self.forwards_output) @as(*anyopaque, self) else null,
+            .on_output_chunk = if (self.forwards_output) forwardOutputChunk else null,
             .accepted_output_chunk_ctx = self,
             .on_accepted_output_chunk = appendOutput,
             .callback_projection = .raw,
@@ -897,6 +1016,45 @@ pub const Runtime = struct {
         self: *Runtime,
     ) *command_replay_store.EphemeralStore {
         return &self.replay_store;
+    }
+
+    /// Clears the output target of every entry whose target is `ctx`. A call
+    /// in progress finishes before this returns, and no call starts after it,
+    /// so the caller may free `ctx` then. Lock order: `mutex`, then an
+    /// entry's `output_mutex`. The caller must hold neither the ACP output
+    /// locks nor any lock a forwarded call waits for.
+    pub fn detachOutputContext(self: *Runtime, ctx: *anyopaque) void {
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        defer self.mutex.unlock(zio);
+        for (self.entries) |candidate| {
+            const entry = candidate orelse continue;
+            entry.output_mutex.lockUncancelable(zio);
+            defer entry.output_mutex.unlock(zio);
+            const target = entry.output_chunk_ctx orelse continue;
+            if (target != ctx) continue;
+            entry.output_chunk_ctx = null;
+            entry.on_output_chunk = null;
+        }
+    }
+
+    /// Whether a command whose output goes to `ctx` and whose call is
+    /// `call_id` still runs. Lock order: the registry `mutex`, then each
+    /// entry's `output_mutex` and its `mutex`, one at a time, never nested.
+    pub fn commandRunningForOutputContext(self: *Runtime, ctx: *anyopaque, call_id: []const u8) bool {
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        defer self.mutex.unlock(zio);
+        for (self.entries) |candidate| {
+            const entry = candidate orelse continue;
+            const lifecycle = entry.output_chunk_lifecycle_id orelse continue;
+            if (!std.mem.eql(u8, lifecycle.call_id, call_id)) continue;
+            if (!entry.outputTargetIs(ctx)) continue;
+            entry.mutex.lockUncancelable(zio);
+            defer entry.mutex.unlock(zio);
+            if (!entry.isTerminal()) return true;
+        }
+        return false;
     }
 
     pub fn startCaptured(
@@ -1137,6 +1295,22 @@ pub const Runtime = struct {
         entry.mutex.lockUncancelable(zio);
         defer entry.mutex.unlock(zio);
         return entry.statusSnapshot();
+    }
+
+    /// How many bytes of output a captured command printed that no result has
+    /// delivered yet, or null when `execution_id` is not a live entry. Reads
+    /// only, so a monitor can look at a quiet command without taking a
+    /// snapshot of it.
+    pub fn pendingOutputBytesFor(
+        self: *Runtime,
+        execution_id: []const u8,
+    ) ?u64 {
+        const entry = self.acquireEntry(execution_id) orelse return null;
+        defer self.releaseEntry(entry);
+        const zio = io_mod.getIo();
+        entry.mutex.lockUncancelable(zio);
+        defer entry.mutex.unlock(zio);
+        return entry.pendingOutputBytes();
     }
 
     pub fn ttyCursorFor(
@@ -1558,7 +1732,10 @@ pub const Runtime = struct {
             entry.mutex.unlock(zio);
             return error.UnknownReservation;
         };
-        const next = try entry.delivery.commit(reservation_id);
+        const next = entry.delivery.commit(reservation_id) catch |err| {
+            entry.mutex.unlock(zio);
+            return err;
+        };
         entry.removeDeliveredOutput(reservation.range.end - reservation.range.start) catch |err| {
             entry.mutex.unlock(zio);
             return err;
@@ -1589,8 +1766,8 @@ pub const Runtime = struct {
     ) !void {
         const zio = io_mod.getIo();
         entry.mutex.lockUncancelable(zio);
+        defer entry.mutex.unlock(zio);
         entry.delivery = try entry.delivery.cancel(reservation_id);
-        entry.mutex.unlock(zio);
     }
 
     pub fn commitReservation(

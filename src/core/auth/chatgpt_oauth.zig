@@ -326,6 +326,13 @@ fn finishSignIn(raw: ?*anyopaque, alloc: Allocator, saved: bool) void {
     context.finishCallback(alloc, saved);
 }
 
+/// Ends the wait for browser authorization when the terminal hung up, so fx
+/// exits 129 quietly (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+fn failIfTerminalHungUp() error{TerminalHungUp}!void {
+    if (ui_terminal.terminalHungUp(std.posix.STDIN_FILENO) or
+        ui_terminal.terminalHungUp(std.posix.STDOUT_FILENO)) return error.TerminalHungUp;
+}
+
 pub fn runLogin(
     alloc: Allocator,
     transport: oauth_transport.Provider,
@@ -347,7 +354,10 @@ pub fn runLogin(
 
     while (true) {
         switch (runtime.pollTransition(alloc)) {
-            .none => try io_mod.getIo().sleep(.fromMilliseconds(50), .awake),
+            .none => {
+                try failIfTerminalHungUp();
+                try io_mod.getIo().sleep(.fromMilliseconds(50), .awake);
+            },
             .succeeded => |completion| {
                 var owned = completion;
                 defer owned.deinit(alloc);

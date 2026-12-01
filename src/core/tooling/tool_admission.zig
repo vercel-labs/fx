@@ -210,7 +210,9 @@ pub fn permissionNameForTool(
     target_kind: permissions.PermissionTargetKind,
 ) []const u8 {
     if (target_kind == .command_cwd) return "run_command";
-    return if (std.mem.eql(u8, tool_name, "shell")) "terminal" else tool_name;
+    // The monitor tool's list and stop are the shell tool's kind of action on
+    // the agent's own commands, so the terminal rules cover them too.
+    return if (std.mem.eql(u8, tool_name, "shell") or std.mem.eql(u8, tool_name, "monitor")) "terminal" else tool_name;
 }
 
 fn permissionNameForCallWithRegistry(
@@ -1055,6 +1057,36 @@ fn literalShellToken(raw: []const u8) bool {
             byte == '~')) return false;
     }
     return !escaped and !in_single and !in_double;
+}
+
+test "a monitor start is judged as a command run, and its list and stop as terminal actions" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    const input: Input = .{
+        .workspace_root = "/tmp/workspace",
+        .permission_grants = &.{},
+        .permission_rules = .{},
+        .tool_registry = test_admission_registry,
+        .worker = &worker,
+        .advertised_dynamic_tool_names = &.{},
+        .mcp_runtime = .{},
+    };
+    const start: ToolCall = .{ .id = "s", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"command\":\"gh pr checks 1 --watch\"}" };
+    const list: ToolCall = .{ .id = "l", .name = "monitor", .arguments_json = "{\"action\":\"list\"}" };
+    const stop: ToolCall = .{ .id = "x", .name = "monitor", .arguments_json = "{\"action\":\"stop\",\"id\":\"shell-1\"}" };
+    const shell_stop: ToolCall = .{ .id = "y", .name = "shell", .arguments_json = "{\"action\":\"stop\",\"session_id\":\"shell-1\"}" };
+    // The same rules and grants as a shell run of that command.
+    try std.testing.expectEqualStrings("run_command", try permissionNameForCall(input, arena, start));
+    const command = try runCommandContext(input, arena, start);
+    try std.testing.expectEqualStrings("gh pr checks 1 --watch", command.command);
+    // The same kind as the shell tool's own list-like and stop actions.
+    try std.testing.expectEqualStrings("terminal", try permissionNameForCall(input, arena, list));
+    try std.testing.expectEqualStrings("terminal", try permissionNameForCall(input, arena, stop));
+    try std.testing.expectEqualStrings("terminal", try permissionNameForCall(input, arena, shell_stop));
+    try std.testing.expectError(error.NotRunCommand, runCommandContext(input, arena, list));
 }
 
 test "direct git push branch proof accepts only explicit literal operands" {
@@ -2384,6 +2416,11 @@ fn requestFileMutationPermissionOutcomeFromAdmission(
                         .denial_reason = .user_denied,
                         .feedback = try arena.print("A hook denied this request: {s}", .{reason}),
                     },
+                    .stopped => |reason| .{
+                        .decision = .deny,
+                        .denial_reason = .user_denied,
+                        .feedback = try arena.print("Request stopped: {s}", .{reason}),
+                    },
                 };
                 break :blk hooked;
             }
@@ -2682,6 +2719,14 @@ fn promptPermissionOutcome(
                     arena,
                     .deny,
                     try arena.print("A hook denied this request: {s}", .{reason}),
+                );
+                break :blk try permissionOutcomeForResponse(input, arena, call, &hook_response, .interactive_once, shell_epoch);
+            },
+            .stopped => |reason| blk: {
+                const hook_response = permission_request.OwnedPermissionResponse.init(
+                    arena,
+                    .deny,
+                    try arena.print("Request stopped: {s}", .{reason}),
                 );
                 break :blk try permissionOutcomeForResponse(input, arena, call, &hook_response, .interactive_once, shell_epoch);
             },
@@ -5105,6 +5150,7 @@ const test_admission_registry = tool_dispatch.Registry{ .tools = &.{
     test_builtin_tools.glob_files,
     test_builtin_tools.shell,
     test_builtin_tools.shell,
+    test_builtin_tools.monitor,
     test_builtin_tools.write_file,
     test_builtin_tools.edit_file,
 } };
@@ -8945,6 +8991,33 @@ test "a permission request hook denies a shell prompt with its reason" {
     try std.testing.expectEqual(ToolPermissionDecision.deny, outcome.decision);
     try std.testing.expectEqual(types.ToolPermissionDenialReason.user_denied, outcome.denial_reason.?);
     try std.testing.expect(std.mem.find(u8, outcome.feedback.?, "A hook denied this request: no") != null);
+}
+
+test "a permission request hook that changed since trust stops a shell prompt, and says the request was stopped" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var recording = RecordingPrompter{};
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.disabled(),
+    );
+    input.permission_prompter = recording.prompter();
+    var hook = FakePermissionRequestHook{ .verdict = .{ .stopped = "no" } };
+    input.permission_review_turn.?.permission_request_hook = hook.asHook();
+    const call = ToolCall{
+        .id = "prompt-hook-stopped",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"touch prompted.txt\"}",
+    };
+
+    const outcome = try requestPermissionOutcome(input, arena_state.allocator(), call, .ask, &.{});
+    try std.testing.expectEqual(@as(usize, 1), hook.calls);
+    try std.testing.expectEqual(@as(usize, 0), recording.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.deny, outcome.decision);
+    try std.testing.expectEqual(types.ToolPermissionDenialReason.user_denied, outcome.denial_reason.?);
+    try std.testing.expectEqualStrings("Request stopped: no", outcome.feedback.?);
 }
 
 test "a permission request hook with no answer shows the prompt" {
