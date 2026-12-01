@@ -34,16 +34,29 @@ def header_line(indent: str, key: str) -> re.Pattern[str]:
     return re.compile(rf"^{indent}{re.escape(key)}:(?: .*)?$\n?", re.MULTILINE)
 
 
+def top_level_span(workflow: str, key: str) -> tuple[int, int]:
+    """Return where the block of top-level `key` starts and ends: after its
+    header line, up to the next top-level key. Blank lines and comments at
+    column 0 stay in the block."""
+    header = header_line("", key).search(workflow)
+    if header is None:
+        raise AssertionError(f"the workflow has no top-level '{key}'")
+    later_key = TOP_LEVEL_KEY.search(workflow, header.end())
+    return header.end(), len(workflow) if later_key is None else later_key.start()
+
+
+def top_level_block(workflow: str, key: str) -> str:
+    """Return the text of top-level `key`'s block after its header line."""
+    start, end = top_level_span(workflow, key)
+    return workflow[start:end]
+
+
 def workflow_job_span(workflow: str, name: str) -> tuple[int, int]:
     """Return where the body of job `name` starts and ends. The job header is
     searched only inside the top-level `jobs:` block, and the body runs up to
     the next job header or top-level key."""
-    jobs = header_line("", "jobs").search(workflow)
-    if jobs is None:
-        raise AssertionError("the workflow has no jobs: block")
-    later_key = TOP_LEVEL_KEY.search(workflow, jobs.end())
-    jobs_end = len(workflow) if later_key is None else later_key.start()
-    header = header_line("  ", name).search(workflow, jobs.end(), jobs_end)
+    jobs_start, jobs_end = top_level_span(workflow, "jobs")
+    header = header_line("  ", name).search(workflow, jobs_start, jobs_end)
     if header is None:
         raise AssertionError(f"the workflow has no {name} job")
     end = JOB_END.search(workflow, header.end(), jobs_end)
