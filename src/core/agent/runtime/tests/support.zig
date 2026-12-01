@@ -760,6 +760,9 @@ pub const FakeAgentRuntimeDeps = struct {
     /// until its end (`session_log_turns`), counting the pieces it takes.
     enable_session_log: bool = false,
     session_log_pieces: usize = 0,
+    /// Records the session log took with its pieces: a send's record goes in
+    /// the write before that send.
+    session_log_record_saves: usize = 0,
     /// Wires `save_prompt_images`, counting the saves: a session writes each
     /// prompt image before the request, which opens an image turn on disk.
     enable_prompt_image_save: bool = false,
@@ -1177,9 +1180,10 @@ pub const FakeAgentRuntimeDeps = struct {
         };
     }
 
-    fn appendSessionLogPiece(raw: *anyopaque, _: runtime_deps.TurnProgress) !void {
+    fn appendSessionLogPiece(raw: *anyopaque, progress: runtime_deps.TurnProgress) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         self.session_log_pieces += 1;
+        if (progress.recovery_record == .save) self.session_log_record_saves += 1;
     }
 
     fn savePromptImages(raw: *anyopaque, _: Allocator, _: []types.ImageAttachment) !void {

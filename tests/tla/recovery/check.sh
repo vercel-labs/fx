@@ -96,6 +96,28 @@
 #   double            a second continuation for the same yielded turn       OneContinuation
 #   start-in-open     the open starts the slot before the app is in place   BindReachesLoop
 #
+# HeadlessClose.tla models how `fx ask` and `fx acp` end on a signal, or
+# on the end of the client's input, in the middle of a turn, with the
+# closer's two steps: the save, then the exit.
+# headless-close-ask.cfg and headless-close-acp.cfg are the design and must
+# pass. headless-close-*-current-*.cfg are fx before it: `fx ask` cancels on
+# SIGTERM (CloseResumes) and dies on SIGHUP with its send's record
+# (NoFalseCrash); `fx acp` cancels on the end of its input (CloseResumes)
+# and saves no record, so the crash guard never counts its deaths
+# (KillCounts). headless-close-*-design-b.cfg are the smaller change, which
+# each break one rule. Each headless-close-mutation-*.cfg plants one defect:
+#
+#   int-closes          fx ask's Ctrl+C closes instead of cancelling       InterruptCancels
+#   close-skips-save    the closer ends fx without closeActive             NoFalseCrash
+#   eof-cancels         fx acp's end of input still cancels the turn       CloseResumes
+#   no-record           fx acp gets the closer but saves no record         KillCounts
+#   no-latch            the turn sends and starts tools after the close's
+#                       save                                               NoStepAfterClose
+#   no-latch-crash      the same, and its send record counts the close as
+#                       a death                                            NoFalseCrash
+#   latch-skips-record-only  a request after the save writes no record
+#                       but is still sent                                  NoStepAfterClose
+#
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
 # Usage:
@@ -181,4 +203,19 @@ ChildResume childresume-mutation-reports-first NoReplacedReport
 ChildResume childresume-mutation-double OneContinuation
 ChildResume childresume-mutation-start-in-open BindReachesLoop
 ChildResume childresume-simulate simulate -simulate num=20000 -depth 40 -seed 1
+HeadlessClose headless-close-ask -
+HeadlessClose headless-close-acp -
+HeadlessClose headless-close-ask-current-term CloseResumes
+HeadlessClose headless-close-ask-current-hup NoFalseCrash
+HeadlessClose headless-close-acp-current-eof CloseResumes
+HeadlessClose headless-close-acp-current-kill KillCounts
+HeadlessClose headless-close-ask-design-b CloseResumes
+HeadlessClose headless-close-acp-design-b KillCounts
+HeadlessClose headless-close-mutation-int-closes InterruptCancels
+HeadlessClose headless-close-mutation-close-skips-save NoFalseCrash
+HeadlessClose headless-close-mutation-eof-cancels CloseResumes
+HeadlessClose headless-close-mutation-no-record KillCounts
+HeadlessClose headless-close-mutation-no-latch NoStepAfterClose
+HeadlessClose headless-close-mutation-no-latch-crash NoFalseCrash
+HeadlessClose headless-close-mutation-latch-skips-record-only NoStepAfterClose
 EOF
