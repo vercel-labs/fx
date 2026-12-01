@@ -202,6 +202,7 @@ test {
     _ = @import("core/execution/command_contract.zig");
     _ = @import("core/execution/command_environment.zig");
     _ = @import("core/execution/command_runner.zig");
+    _ = @import("core/execution/darwin_pidinfo.zig");
     _ = @import("core/execution/local_executor.zig");
     _ = @import("core/execution/managed_execution.zig");
     _ = @import("core/execution/managed_execution_contract.zig");
