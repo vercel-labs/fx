@@ -11633,6 +11633,86 @@ test "FXC-2336_O1: a PermissionRequest hook allow passes the exact target grant,
     try std.testing.expect(!permissions.sessionGrantAllowed(hooks.last_execute_grants.items, "write_file", other_path));
 }
 
+const CountingClearClassifier = struct {
+    calls: usize = 0,
+
+    fn classify(raw: *anyopaque, resp_alloc: std.mem.Allocator, _: permission_auto_classifier.ReviewRequest) anyerror!permission_auto_classifier.ParseOutcome {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        self.calls += 1;
+        return .{ .valid = .{
+            .risk = .low,
+            .decision = .clear,
+            .rationale = try resp_alloc.dupe(u8, "test clear"),
+        } };
+    }
+};
+
+test "FXC-2441: an automatic reversible write passes only the exact target grant, not the folder offer, to the executor" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/note.txt", .data = "before\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/other.txt", .data = "other\n" });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const note_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "note.txt" });
+    defer alloc.free(note_path);
+    const other_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "other.txt" });
+    defer alloc.free(other_path);
+
+    const write_args = try alloc.print("{{\"path\":\"{s}\",\"content\":\"hello\\n\"}}", .{note_path});
+    defer alloc.free(write_args);
+    const call1 = [_]ToolCall{toolCall("fxc2441-o1-auto-reversible", "write_file", write_args)};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &call1 },
+        .{ .content = "done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.exec_plans = &.{.{ .result = .{ .model_output = "wrote" } }};
+
+    var counter = CountingClearClassifier{};
+    var prompter = FileRevalidationPrompter{ .decisions = &.{.deny} };
+    var worker: worker_runtime.WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    const write_tools = [_]tool_dispatch.Tool{builtin_tools.write_file};
+    var admission = FileRevalidationAdmission{
+        .workspace_root = workspace,
+        .worker = &worker,
+        .prompter = &prompter,
+        .tools = &write_tools,
+        .auto_classifier = permission_auto_classifier.Classifier.withOverride(
+            @ptrCast(&counter),
+            CountingClearClassifier.classify,
+        ),
+    };
+    hooks.permission_request_override = .{
+        .context = &admission,
+        .request_fn = FileRevalidationAdmission.request,
+    };
+
+    var fixture = PromptFixture{ .workspace_root = workspace };
+    var job = fixture.job();
+    job.permission_mode = .auto;
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try std.testing.expectEqual(@as(usize, 0), counter.calls);
+    try std.testing.expectEqual(@as(usize, 0), prompter.prompts);
+    try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
+    try std.testing.expect(hooks.last_execute_grants.items.len > 0);
+    for (hooks.last_execute_grants.items) |grant| {
+        // The file itself, and its existing folder as an exact entry, never the folder glob.
+        const exact = std.mem.eql(u8, grant.target_path, note_path) or
+            std.mem.eql(u8, grant.target_path, workspace);
+        try std.testing.expect(exact);
+    }
+    try std.testing.expect(permissions.sessionGrantAllowed(hooks.last_execute_grants.items, "write_file", note_path));
+    try std.testing.expect(!permissions.sessionGrantAllowed(hooks.last_execute_grants.items, "write_file", other_path));
+}
+
 test "FXC-2336_O2: a person's Allow once on a changing write passes only the exact target grant" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

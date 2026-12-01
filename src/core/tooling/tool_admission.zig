@@ -1290,12 +1290,7 @@ fn automaticReviewOutcome(
     const review = try runAutomaticReview(input, arena, call, request);
     if (nonAllowAutoReviewOutcome(review)) |blocked| return blocked;
     var outcome = if (file_authorization) |authorization|
-        command_admission.PermissionOutcome{
-            .decision = .once,
-            .execution_authority = .{
-                .file_mutation = authorization,
-            },
-        }
+        try exactOnceFileMutationOutcome(arena, call.name, authorization)
     else
         try permissionOutcomeForDecision(
             input,
@@ -1529,18 +1524,12 @@ fn resolveFileMutationPreflightAdmission(
                 authorization.prepared != null and
                 !fileMutationTargetsContainConfiguredAsk(authorization.policy_targets))
             {
-                break :blk .{ .resolved = .{
-                    .decision = .once,
-                    .execution_authority = .{ .file_mutation = authorization },
-                } };
+                break :blk .{ .resolved = try exactOnceFileMutationOutcome(arena, call.name, authorization) };
             }
             if (permission_mode == .auto and
                 fileMutationAuthorizationMayBypassAutoReview(input, authorization))
             {
-                break :blk .{ .resolved = .{
-                    .decision = .once,
-                    .execution_authority = .{ .file_mutation = authorization },
-                } };
+                break :blk .{ .resolved = try exactOnceFileMutationOutcome(arena, call.name, authorization) };
             }
             if (permission_mode == .auto and
                 fileMutationAuthorizationMayUseAutoReview(authorization))
@@ -1929,6 +1918,28 @@ fn exactFileMutationGrants(
         }
     }
     return grants.toOwnedSlice(arena);
+}
+
+/// Records the exact targets of a `.once` file mutation, as a person's Allow once does,
+/// so the executor never falls back to the folder grant_offer.
+fn exactOnceFileMutationOutcome(
+    arena: Allocator,
+    tool_name: []const u8,
+    authorization: file_mutation_contract.FileExecutionAuthorization,
+) !command_admission.PermissionOutcome {
+    var approved = authorization;
+    approved.approved_once_grants = try exactFileMutationGrants(
+        arena,
+        tool_name,
+        approved.policy_targets,
+        approved.grant_offer,
+        approved.read_disclosure_required and approved.approval_intent == .equality_disclosure,
+        shell_snapshot.processOwner().approvalEpoch(),
+    );
+    return .{
+        .decision = .once,
+        .execution_authority = .{ .file_mutation = approved },
+    };
 }
 
 fn exactApprovalLocalGrants(
@@ -9096,6 +9107,206 @@ test "FXC-2336_U1: a PermissionRequest hook allow on a file mutation records onl
             try std.testing.expect(!std.mem.eql(u8, offer_grant.target_path, grant.target_path));
         }
     }
+}
+
+/// Asserts that a `.once` file mutation records only exact grants: the file
+/// itself and its existing folder, never a folder glob such as the offer.
+fn expectOnlyExactOnceGrants(
+    authorization: file_mutation_contract.FileExecutionAuthorization,
+    exact_path: []const u8,
+    sibling_path: []const u8,
+) !void {
+    const slash = std.mem.findScalarLast(u8, exact_path, '/') orelse return error.TestExpectedEqual;
+    const parent_path = exact_path[0..slash];
+    try std.testing.expect(authorization.grant_offer != null);
+    try std.testing.expect(authorization.approved_once_grants.len > 0);
+    for (authorization.approved_once_grants) |grant| {
+        const exact = std.mem.eql(u8, grant.target_path, exact_path) or
+            std.mem.eql(u8, grant.target_path, parent_path);
+        try std.testing.expect(exact);
+    }
+    try std.testing.expect(permissions.sessionGrantAllowed(authorization.approved_once_grants, "write_file", exact_path));
+    try std.testing.expect(!permissions.sessionGrantAllowed(authorization.approved_once_grants, "write_file", sibling_path));
+}
+
+test "FXC-2441: a PreToolUse hook allow on a file write records only the exact target once grant" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace/.git/hooks");
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "workspace/.git/hooks/pre-commit", .data = "old\n" });
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "workspace/.git/hooks/post-commit", .data = "old\n" });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{};
+    var recording = RecordingPrompter{};
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(
+            @ptrCast(&fake),
+            FakeAutoClassifier.classify,
+        ),
+    );
+    input.workspace_root = workspace;
+    input.permission_prompter = recording.prompter();
+    input.permission_review_turn.?.hook_permission = .allow;
+    const target_path = try std.Io.Dir.path.join(arena, &.{ workspace, ".git/hooks/pre-commit" });
+    const sibling_path = try std.Io.Dir.path.join(arena, &.{ workspace, ".git/hooks/post-commit" });
+    const arguments_json = try arena.print(
+        "{{\"path\":\"{s}\",\"content\":\"test\\n\"}}",
+        .{target_path},
+    );
+
+    const outcome = try requestPermissionOutcome(
+        input,
+        arena,
+        .{ .id = "fxc2441-pre-tool-hook-allow", .name = "write_file", .arguments_json = arguments_json },
+        .auto,
+        &.{},
+    );
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try std.testing.expectEqual(@as(usize, 0), recording.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
+    const authority = outcome.execution_authority orelse return error.TestExpectedEqual;
+    const authorization = switch (authority) {
+        .file_mutation => |value| value,
+        else => return error.TestExpectedEqual,
+    };
+    try expectOnlyExactOnceGrants(authorization, target_path, sibling_path);
+}
+
+test "FXC-2441: an automatic reversible workspace write records only the exact target once grant" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "workspace/note.txt", .data = "before\n" });
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "workspace/other.txt", .data = "other\n" });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{};
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(
+            @ptrCast(&fake),
+            FakeAutoClassifier.classify,
+        ),
+    );
+    input.workspace_root = workspace;
+    const target_path = try std.Io.Dir.path.join(arena, &.{ workspace, "note.txt" });
+    const sibling_path = try std.Io.Dir.path.join(arena, &.{ workspace, "other.txt" });
+    const arguments_json = try arena.print(
+        "{{\"path\":\"{s}\",\"content\":\"hello\\n\"}}",
+        .{target_path},
+    );
+
+    const outcome = try requestPermissionOutcome(
+        input,
+        arena,
+        .{ .id = "fxc2441-auto-reversible", .name = "write_file", .arguments_json = arguments_json },
+        .auto,
+        &.{},
+    );
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
+    const authority = outcome.execution_authority orelse return error.TestExpectedEqual;
+    const authorization = switch (authority) {
+        .file_mutation => |value| value,
+        else => return error.TestExpectedEqual,
+    };
+    try expectOnlyExactOnceGrants(authorization, target_path, sibling_path);
+}
+
+test "FXC-2441: an automatic review clear of a file write records only the exact target once grant" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace/.git/hooks");
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "workspace/.git/hooks/pre-commit", .data = "old\n" });
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "workspace/.git/hooks/post-commit", .data = "old\n" });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{};
+    var recording = RecordingPrompter{};
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(
+            @ptrCast(&fake),
+            FakeAutoClassifier.classify,
+        ),
+    );
+    input.workspace_root = workspace;
+    input.permission_prompter = recording.prompter();
+    // A write into .git/hooks is sensitive, so with no hook it goes to the reviewer, which clears it.
+    const target_path = try std.Io.Dir.path.join(arena, &.{ workspace, ".git/hooks/pre-commit" });
+    const sibling_path = try std.Io.Dir.path.join(arena, &.{ workspace, ".git/hooks/post-commit" });
+    const arguments_json = try arena.print(
+        "{{\"path\":\"{s}\",\"content\":\"test\\n\"}}",
+        .{target_path},
+    );
+
+    const outcome = try requestPermissionOutcome(
+        input,
+        arena,
+        .{ .id = "fxc2441-review-clear", .name = "write_file", .arguments_json = arguments_json },
+        .auto,
+        &.{},
+    );
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    try std.testing.expectEqual(@as(usize, 0), recording.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
+    const authority = outcome.execution_authority orelse return error.TestExpectedEqual;
+    const authorization = switch (authority) {
+        .file_mutation => |value| value,
+        else => return error.TestExpectedEqual,
+    };
+    try expectOnlyExactOnceGrants(authorization, target_path, sibling_path);
+}
+
+test "FXC-2441: a PermissionRequest hook allow on a no-op write under read ask records only exact read grants" {
+    const alloc = std.testing.allocator;
+    var fx = try ExternalNoopFixture.init(alloc);
+    defer fx.deinit(alloc);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var seq = SequencePrompter{ .decisions = &.{.deny} };
+    var input = fx.input(&worker, &seq);
+    var hook = FakePermissionRequestHook{ .verdict = .allow };
+    input.permission_review_turn.?.permission_request_hook = hook.asHook();
+    const call = try writeNoopCall(arena, "fxc2441-hook-noop-read-ask", fx.secret_path);
+
+    const outcome = try requestPermissionOutcome(input, arena, call, .ask, &.{});
+    try std.testing.expectEqual(@as(usize, 1), hook.calls);
+    try std.testing.expectEqual(@as(usize, 0), seq.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
+    const authorization = outcome.execution_authority.?.file_mutation;
+    try std.testing.expect(authorization.read_disclosure_required);
+    const once_grants = authorization.approved_once_grants;
+    try std.testing.expectEqual(@as(usize, 1), once_grants.len);
+    try std.testing.expectEqualStrings("read", once_grants[0].tool_name);
+    try std.testing.expectEqualStrings(fx.secret_path, once_grants[0].target_path);
 }
 
 test "a permission request hook is not asked when no prompt is needed" {
