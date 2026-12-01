@@ -39,7 +39,7 @@ import {
   type FooterBlock,
 } from "./tui-render-assertions";
 import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
-import { logLines, onlySessionId, sessionDir } from "./saved-sessions";
+import { logLines, onlySessionId, parseCompleteJsonlLines, sessionDir } from "./saved-sessions";
 
 const SKIP = !tmuxAvailable();
 const TIMEOUT = 30_000;
@@ -2170,8 +2170,8 @@ describe.skipIf(SKIP)("tui: resize", () => {
               expect(session!.paneStatus().dead).toBe(false);
               expect(pane).toContain(fullFooter);
               const text = readFileSync(eventsPath, "utf8");
-              // A concurrent append may end mid-record; only parse terminated lines.
-              const records = text.split("\n").slice(0, -1).map(line => JSON.parse(line));
+              // A concurrent append may end mid-record; parseCompleteJsonlLines skips it.
+              const records = parseCompleteJsonlLines<any>(text);
               const assistantIndex = records.findIndex(record =>
                 record.kind === "item" && record.type === "assistant" && record.data?.text === laterResponse
               );

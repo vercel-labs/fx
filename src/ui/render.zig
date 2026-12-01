@@ -129,7 +129,7 @@ pub fn applyTheme(theme: shared_theme.Theme, terminal_bg: ?TerminalRgb) void {
         diff_removed_marker_style = theme.diff_removed_marker_fallback;
     }
 
-    user_message_card.applyTheme(theme, terminal_bg);
+    user_message_card.applyTheme(theme, terminal_bg, truecolor_enabled);
 }
 
 pub fn themeNeedsUpdate(light: bool, terminal_bg: ?TerminalRgb) bool {
