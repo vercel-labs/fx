@@ -1181,11 +1181,12 @@ fn pollForTokenWithPrompt(
     url_opener: host.UrlOpener,
 ) !oauth.TokenSet {
     // The CLI owns this process's stdin and stdout, so only this wait checks
-    // them for a hang-up; a `SignInRuntime` worker keeps the default, which
-    // never reads process stdio.
+    // them for a hang-up and reads Enter from stdin; a `SignInRuntime` worker
+    // keeps the defaults, which never read process stdio.
     return pollForTokenWithDeps(alloc, transport, metadata, client_id, device, prompt, .{
         .url_opener = url_opener,
         .terminal_hung_up = if (host_target.is_wasm) unavailableTerminalHungUp else realTerminalHungUp,
+        .wait_for_enter = if (host_target.is_wasm) unavailableWaitForEnter else realWaitForEnter,
     });
 }
 
@@ -1204,10 +1205,7 @@ pub const LoginPollDeps = struct {
     ) anyerror!oauth.PollResult = realPollDeviceToken,
     sleep_ms: *const fn (?*anyopaque, u64) void = realSleepMs,
     terminal_hung_up: *const fn (?*anyopaque) error{TerminalHungUp}!void = unavailableTerminalHungUp,
-    wait_for_enter: *const fn (?*anyopaque, u64) error{TerminalHungUp}!bool = if (host_target.is_wasm)
-        unavailableWaitForEnter
-    else
-        realWaitForEnter,
+    wait_for_enter: *const fn (?*anyopaque, u64) error{TerminalHungUp}!bool = unavailableWaitForEnter,
     url_opener: host.UrlOpener = host.unavailable_url_opener,
     is_cancelled: *const fn (?*anyopaque) bool = neverCancelled,
     cancel_flag: ?*std.atomic.Value(bool) = null,
@@ -3132,6 +3130,11 @@ test "FXC-2532: a login wait checks the terminal before each slice while it wait
 test "FXC-2568: a login poll checks process stdio for a hang-up only when the CLI asks for it" {
     const defaults: LoginPollDeps = .{};
     try std.testing.expect(defaults.terminal_hung_up == &unavailableTerminalHungUp);
+}
+
+test "FXC-2595: a login poll reads process stdin for Enter only when the CLI asks for it" {
+    const defaults: LoginPollDeps = .{};
+    try std.testing.expect(defaults.wait_for_enter == &unavailableWaitForEnter);
 }
 
 test "FXC-2532: failIfTerminalHungUp reports a hang-up only on a checked descriptor that hung up" {

@@ -50,7 +50,6 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     input.* = .{
         .url = url,
     };
-    errdefer input.deinit(ctx.allocator);
 
     return .{ .input = .{ .ptr = input, .deinit_fn = inputDeinit } };
 }

@@ -5094,6 +5094,133 @@ test "a cancel during the compaction's follow-up keeps the compaction and the ca
     try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
 }
 
+/// A turn whose first request compacts a history with one tool call, so the
+/// notes cover work and fx asks one follow-up, which the person cancels.
+const FollowUpCancel = struct {
+    output: []const u8 = "FOLLOW_UP_BUILD_OUTPUT\n" ++ text_utils.repeat("b", 150_000),
+    calls: [1]ToolCall = .{toolCall("build-1", "shell", "{\"command\":\"make\"}")},
+    results: [1]types.PersistedToolResult = undefined,
+    steps: [1]types.ToolExecutionStep = undefined,
+    history: [2]HistoryTurn = undefined,
+
+    fn init(self: *FollowUpCancel) void {
+        self.results = .{.{
+            .tool_call_id = @constCast("build-1"),
+            .tool_name = @constCast("shell"),
+            .status = .success,
+            .output = @constCast(self.output),
+            .output_bytes = self.output.len,
+            .stored_output_bytes = self.output.len,
+        }};
+        self.steps = .{.{ .tool_calls = &self.calls, .tool_results = &self.results }};
+        self.history = .{
+            .{ .assistant = .{
+                .user = .{ .text = @constCast("FOLLOW_UP_HISTORY_USER") },
+                .assistant = @constCast("FOLLOW_UP_HISTORY_FINAL"),
+                .execution = .{ .tool_steps = &self.steps },
+            } },
+            .{ .assistant = .{
+                .user = .{ .text = @constCast("FOLLOW_UP_RECENT_USER") },
+                .assistant = @constCast("FOLLOW_UP_RECENT_ASSISTANT"),
+            } },
+        };
+    }
+
+    /// The turn ended as interrupted after `turn_calls` requests of its own,
+    /// all of them before the compaction, and never reported its request
+    /// as failed.
+    fn expectInterruptedWithoutTurnRequest(hooks: *const FakeAgentRuntimeDeps, prompt: []const u8, turn_calls: usize) !void {
+        var turn_requests: usize = 0;
+        for (hooks.model_calls.items) |call| turn_requests += @intFromBool(call.purpose == .turn);
+        try std.testing.expectEqual(turn_calls, turn_requests);
+        for (hooks.saved_route_recovery_statuses.items) |status| try std.testing.expect(status.kind != .failed);
+        try std.testing.expect(hooks.history_turns.items[0] == .compacted_summary);
+        const cancelled = hooks.history_turns.items[hooks.history_turns.items.len - 1];
+        try std.testing.expect(cancelled == .interrupted);
+        try std.testing.expectEqualStrings(prompt, cancelled.interrupted.user.text);
+        try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
+    }
+};
+
+test "a cancel during the compaction's follow-up sends no request on a provider whose build ignores the cancel" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(result_dir);
+
+    const model = "provider/cancelled-follow-up";
+    const available_overrides = [_]ModelCapabilityOverride{.{
+        .model = model,
+        .capabilities = .{ .context_window = 45_000 },
+    }};
+    // The second prompt does not fit even after the compaction, so a build
+    // after the cancel would end the turn as failed for its size.
+    const oversized = "FOLLOW_UP_OVERSIZED_PROMPT " ++ text_utils.repeat("z", 200_000);
+    for ([_][]const u8{ "FOLLOW_UP_CANCELLED_PROMPT", oversized }) |prompt| {
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        hooks.available_capability_overrides = &available_overrides;
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        var config = fixture.config();
+        config.tool_result_dir = result_dir;
+        var turns: FollowUpCancel = .{};
+        turns.init();
+        var job = fixture.job();
+        job.prompt = @constCast(prompt);
+        job.model = @constCast(model);
+        job.history = &turns.history;
+        const completions = [_]FakeCompletion{
+            .{ .content = "Facts:\nF1 (T1): the build ran" },
+            .{ .cancel_before_output = true },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        gateway.build_sees_cancel = false;
+        defer gateway.deinit();
+
+        try runFakePrompt(&gateway, &hooks, config, job);
+
+        try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+        try FollowUpCancel.expectInterruptedWithoutTurnRequest(&hooks, prompt, 0);
+    }
+}
+
+test "a cancel during an overflow compaction's follow-up ends a request that showed a retry as cancelled, not failed" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(result_dir);
+
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.tool_result_dir = result_dir;
+    var turns: FollowUpCancel = .{};
+    turns.init();
+    var job = fixture.job();
+    job.prompt = @constCast("FOLLOW_UP_RETRIED_PROMPT");
+    job.history = &turns.history;
+    // The request fails once and shows its retry, then the provider refuses
+    // it for its size, and the compaction that follows is cancelled in its
+    // follow-up.
+    const completions = [_]FakeCompletion{
+        .{ .status = .service_unavailable, .retry_after_seconds = 0 },
+        .{ .status = .bad_request, .err_body = "{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"maximum context length exceeded\"}}" },
+        .{ .content = "Facts:\nF1 (T1): the build ran" },
+        .{ .cancel_before_output = true },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 4), gateway.request_bodies.items.len);
+    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · next try in ");
+    try FollowUpCancel.expectInterruptedWithoutTurnRequest(&hooks, "FOLLOW_UP_RETRIED_PROMPT", 2);
+}
+
 test "retained context automatic compaction archives oversized parallel results intact" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

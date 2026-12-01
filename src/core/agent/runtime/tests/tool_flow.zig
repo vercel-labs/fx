@@ -8488,6 +8488,7 @@ test "parallel result assembly emits context notices in call order" {
         alloc,
         &calls,
         &precomputed,
+        &.{ null, null },
         &attempts,
         &.{ false, false },
         &.{ false, false },
@@ -12233,4 +12234,98 @@ test "FXC-2576: a failure cut to max_tool_result_bytes stays bounded in Ctrl+O" 
         try std.testing.expect(event.terminal.result_memory.?.output_handle != null);
     }
     try std.testing.expect(savedResultFor(&hooks, "call_long").?.display_output == null);
+}
+
+fn fxc2598LongValidate(_: *anyopaque, arena: std.mem.Allocator, call: ToolCall) !runtime_tool_contracts.ToolCallValidationTexts {
+    if (!std.mem.eql(u8, call.name, "web_fetch")) return .{ .result = .{ .valid = .{} } };
+    const tail = try arena.alloc(u8, 600);
+    @memset(tail, 'd');
+    // The model text is scalar-encoded, as the validator gives it; the plain
+    // text keeps the quote and the escape bytes.
+    const model = try arena.print("web_fetch field &quot;bad&quot;field&#x1b;]0;x&#x07;{s} is not allowed", .{tail});
+    const plain = try arena.print("web_fetch field \"bad\"field\x1b]0;x\x07{s}\" is not allowed", .{tail});
+    return .{ .result = .{ .failure = model }, .display_output = plain };
+}
+
+/// The plain text holds a NUL byte, which the sanitizer replaces with a notice.
+fn fxc2598NulValidate(_: *anyopaque, arena: std.mem.Allocator, call: ToolCall) !runtime_tool_contracts.ToolCallValidationTexts {
+    if (!std.mem.eql(u8, call.name, "web_fetch")) return .{ .result = .{ .valid = .{} } };
+    return .{
+        .result = .{ .failure = try arena.dupe(u8, "web_fetch field &quot;bad&quot;field is not allowed") },
+        .display_output = try arena.dupe(u8, "web_fetch field \"bad\"field\x00 is not allowed"),
+    };
+}
+
+test "FXC-2598: a parallel batch's live failure update is cut to max_tool_result_bytes" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{
+        toolCall("call_read", "read_file", "{\"path\":\"a.txt\"}"),
+        toolCall("call_fetch", "web_fetch", "{\"url\":\"https://example.com\"}"),
+    };
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "Done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    try std.testing.expectEqual(@as(usize, 2), runtime_parallel_execution.parallelReadOnlyPrefixLen(hooks.tool_registry, &calls));
+    // Preparation classifies the calls only with context on, as fx runs.
+    hooks.context_enabled = true;
+    hooks.context_registry = EmptyApplicableContext.registry;
+    hooks.validate_tool_call_texts_override = fxc2598LongValidate;
+    hooks.exec_plans = &.{.{ .result = .{ .model_output = "a" } }};
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.permission_mode = .auto;
+    var config = fixture.config();
+    config.max_tool_result_bytes = 128;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    // The live update is the prepared preview: no run of the 600 long bytes
+    // and no raw escape byte, as the sequential path already gives.
+    try std.testing.expectEqual(@as(usize, 1), hooks.rejected_shown.items.len);
+    const shown = hooks.rejected_shown.items[0];
+    const run = try alloc.alloc(u8, 200);
+    defer alloc.free(run);
+    @memset(run, 'd');
+    try std.testing.expect(std.mem.find(u8, shown, run) == null);
+    try std.testing.expect(std.mem.findScalar(u8, shown, 0x1b) == null);
+    try std.testing.expect(std.mem.find(u8, shown, "[tool result truncated") != null);
+}
+
+test "FXC-2598: a parallel batch's live failure update replaces a NUL byte with the sanitizer notice" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{
+        toolCall("call_read", "read_file", "{\"path\":\"a.txt\"}"),
+        toolCall("call_fetch", "web_fetch", "{\"url\":\"https://example.com\"}"),
+    };
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "Done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    try std.testing.expectEqual(@as(usize, 2), runtime_parallel_execution.parallelReadOnlyPrefixLen(hooks.tool_registry, &calls));
+    // Preparation classifies the calls only with context on, as fx runs.
+    hooks.context_enabled = true;
+    hooks.context_registry = EmptyApplicableContext.registry;
+    hooks.validate_tool_call_texts_override = fxc2598NulValidate;
+    hooks.exec_plans = &.{.{ .result = .{ .model_output = "a" } }};
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.permission_mode = .auto;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    // A NUL byte makes the plain text unsafe, so the live update shows the
+    // sanitizer's notice instead of the raw bytes.
+    try std.testing.expectEqual(@as(usize, 1), hooks.rejected_shown.items.len);
+    const shown = hooks.rejected_shown.items[0];
+    try std.testing.expect(std.mem.findScalar(u8, shown, 0) == null);
+    try std.testing.expect(std.mem.startsWith(u8, shown, "binary or non-utf8 tool output omitted ("));
 }

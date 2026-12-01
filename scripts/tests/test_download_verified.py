@@ -20,6 +20,7 @@ import unittest
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "download-verified.sh"
 BENCH = REPO_ROOT / ".github" / "workflows" / "bench.yml"
+SETUP_PGSO = REPO_ROOT / ".github" / "actions" / "setup-pgso" / "action.yml"
 URL = "https://example.com/tool.deb"
 PAYLOAD = b"pinned payload\n"
 DIGEST = hashlib.sha256(PAYLOAD).hexdigest()
@@ -118,6 +119,15 @@ class BenchWorkflowTests(unittest.TestCase):
         bench = BENCH.read_text(encoding="utf-8")
         self.assertRegex(bench, r"scripts/download-verified\.sh \\\n\s+\S+hyperfine\S+\.deb \\\n\s+[0-9a-f]{64} \\\n")
         self.assertIsNone(re.search(r"(?m)^\s*wget\b.*hyperfine", bench))
+
+    def test_the_pgso_runners_install_hyperfine_through_the_verified_download(self) -> None:
+        action = SETUP_PGSO.read_text(encoding="utf-8")
+        steps = re.findall(r"(?ms)^    - name: Install pinned Hyperfine\n.*?(?=^    - name: |\Z)", action)
+        self.assertEqual(2, len(steps), "one step for macOS and one for Linux")
+        for step in steps:
+            with self.subTest(step=step.splitlines()[2].strip()):
+                self.assertIn('"$GITHUB_WORKSPACE/scripts/download-verified.sh"', step)
+                self.assertIsNone(re.search(r"(?m)^\s*curl\b", step))
 
 
 if __name__ == "__main__":

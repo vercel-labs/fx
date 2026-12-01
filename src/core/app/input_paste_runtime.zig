@@ -104,6 +104,16 @@ test "pasted image slash removes only a prefix before a captured path" {
     try std.testing.expectEqualStrings("/image missing.png", stage.replacement.items);
 }
 
+/// The notice for a paste whose owner takes no text, such as a decision
+/// prompt or a device sign-in. Bracketed pastes and terminal paste events
+/// share it.
+pub const no_text_notice = "this prompt doesn't take pasted text";
+
+/// The notice for a sign-in paste longer than its entry takes.
+pub fn secretTooLongNotice(owner: paste_framing.Owner) []const u8 {
+    return if (owner == .auth_code) "The authorization code is too long." else "The pasted key is too long.";
+}
+
 pub fn PasteEditRuntime(comptime App: type) type {
     return struct {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
@@ -119,6 +129,14 @@ pub fn PasteEditRuntime(comptime App: type) type {
             if (comptime !@hasField(App, "auth") or
                 !@hasDecl(@TypeOf(app.auth), "apiKeyEntryActive")) return false;
             return app.auth.signInEntryActive() or app.auth.apiKeyEntryActive();
+        }
+
+        /// The bytes the key field still takes, so a key paste lands whole or
+        /// not at all: a paste past it is refused with a notice, never cut.
+        fn apiKeyRoom(app: *const App) usize {
+            if (comptime !@hasField(App, "auth") or
+                !@hasField(@TypeOf(app.auth), "api_key_input")) return auth_runtime.max_api_key_entry_bytes;
+            return auth_runtime.max_api_key_entry_bytes -| app.auth.api_key_input.items.len;
         }
 
         fn apiKeyEntryActive(app: *const App) bool {
@@ -160,7 +178,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
             const buffer_limit = switch (owner) {
                 .composer => app.input_runtime.replacementState(&agent.pending_images).availableBytesForSelectionOrInsertion(max_input_len),
                 .auth_code => login_flow.max_manual_code_bytes,
-                .auth_picker => auth_runtime.max_api_key_entry_bytes,
+                .auth_picker => apiKeyRoom(app),
                 .none, .decision_prompt, .question_freeform, .approval_amendment => max_input_len,
             };
             return .{
@@ -345,6 +363,11 @@ pub fn PasteEditRuntime(comptime App: type) type {
         }
 
         pub fn finishPaste(app: *App, agent: *AppAgent, max_input_len: usize) !void {
+            // A sign-in paste with nowhere to go is dropped with one notice,
+            // whatever it holds: too long, unsupported, or control bytes.
+            if (app.input_runtime.paste.owner == .auth_picker and !captureTakesText(app, .auth_picker)) {
+                return dropAuthPickerPaste(app);
+            }
             if (app.input_runtime.paste.overflow_bytes > 0) {
                 const attempted_bytes = app.input_runtime.paste.attemptedBytes();
                 const secret_owner = app.input_runtime.paste.owner;
@@ -354,7 +377,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
                     try app.writeDomainNotice(.{
                         .topic = "auth",
                         .tone = .@"error",
-                        .body = if (secret_owner == .auth_code) "The authorization code is too long." else "The pasted key is too long.",
+                        .body = secretTooLongNotice(secret_owner),
                     }, true);
                     return;
                 }
@@ -516,7 +539,6 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 return;
             }
             if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "appendApiKeySlice")) {
-                if (!captureTakesText(app, .auth_picker)) return dropAuthPickerPaste(app);
                 const taken = app.auth.appendApiKeySlice(app.alloc, paste.buffer.items) catch |err| {
                     paste.resetSecretWithTrace(.{ .finalize_failed = .{
                         .owner = .auth_picker,
@@ -536,14 +558,14 @@ pub fn PasteEditRuntime(comptime App: type) type {
 
         fn dropAuthPickerPaste(app: *App) !void {
             const paste = &app.input_runtime.paste;
-            debug_trace.logf("input", "sign-in paste dropped bytes={d} reason=no_key_field", .{paste.buffer.items.len});
+            debug_trace.logf("input", "sign-in paste dropped bytes={d} reason=no_key_field", .{paste.attemptedBytes()});
             paste.beginHandling();
             paste.finishSecretHandled();
             app.shell.render_requests.request(.footer);
             try app.writeDomainNotice(.{
                 .topic = "input",
                 .tone = .neutral,
-                .body = "this prompt doesn't take pasted text",
+                .body = no_text_notice,
             }, true);
         }
 

@@ -1085,13 +1085,17 @@ fn feedAttributionRangeSkipping(
     }
 }
 
+/// Whether `shadow` holds none of the state that a frame, or a write cut
+/// inside one, can leave and that the next frame's `cloneAuthoritativeShadow`
+/// does not carry: a parser inside a sequence or a character, an open
+/// synchronized update, a changed autowrap or cursor mode, or a presentation.
 fn authoritativeShadowHasSteadyState(
     shadow: vt_emulator.Grid,
     expected_autowrap: bool,
     expected_cursor_visible: bool,
 ) bool {
     return !shadow.defer_sync_updates and
-        !shadow.sync_active and
+        shadow.atControlSequenceBoundary() and
         shadow.autowrap == expected_autowrap and
         shadow.cursor_visible == expected_cursor_visible and
         shadow.current_style.eql(.{});
@@ -3527,6 +3531,20 @@ test "authoritative shadow steady state rejects mode presentation and cursor dri
 
     shadow.current_style.hyperlink_id = 1;
     try std.testing.expect(!authoritativeShadowHasSteadyState(shadow, false, true));
+}
+
+test "authoritative shadow steady state rejects a parser left inside a sequence or a character" {
+    // A write cut there leaves the parser mid-way, which the next frame's
+    // clone (`cloneAuthoritativeShadow`) drops; the recovery bytes end it.
+    for ([_][]const u8{ "\x1b[2;", "\x1b]8;;https://example.com", "\x1bPq#0", "ab\xe7\x95" }) |cut| {
+        var shadow = try vt_emulator.Grid.init(std.testing.allocator, 8, 4);
+        defer shadow.deinit();
+        shadow.defer_sync_updates = false;
+        try shadow.feed(cut);
+        try std.testing.expect(!authoritativeShadowHasSteadyState(shadow, true, true));
+        try shadow.feed(recoveryBytes(false, true));
+        try std.testing.expect(authoritativeShadowHasSteadyState(shadow, true, true));
+    }
 }
 
 test "accepted scroll counting simulates the accepted wire prefix" {

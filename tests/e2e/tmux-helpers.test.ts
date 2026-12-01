@@ -120,6 +120,66 @@ tmuxTest("a session that ended while its server still runs reads as dead with it
   }
 });
 
+// A wait that times out on an ended session says why its screen is empty: the
+// program's exit status and the last 2000 bytes of its stderr, cut by bytes.
+tmuxTest("every wait on an ended session names its exit status and the last 2000 bytes of its stderr", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-ended-note-"));
+  const stderrPath = join(dir, "stderr.log");
+  const payload = join(dir, "payload");
+  // 3000 bytes of three-byte characters and an 11-byte end, so the last 2000
+  // bytes start on a character: 663 of them, then the end. A cut by
+  // characters would keep 1989 of them.
+  writeFileSync(payload, "€".repeat(1000) + "X_TAIL_END\n");
+  const expectedTail = "€".repeat(663) + "X_TAIL_END\n";
+  const waits: Record<string, (session: TmuxSession) => Promise<unknown>> = {
+    waitForPane: (session) => session.waitForPane(() => false, 200),
+    waitForStableGrid: (session) => session.waitForStableGrid(["never"], (grid) => grid, 200),
+    waitForStableComposer: (session) => session.waitForStableComposer(200, 50),
+    waitForStableScrollback: (session) => session.waitForStableScrollback(() => false, 200),
+    waitForCursor: (session) => session.waitForCursor(() => false, 200),
+  };
+  try {
+    for (const [name, wait] of Object.entries(waits)) {
+      writeFileSync(stderrPath, "");
+      const session = await TmuxSession.create({
+        cmd: `sh -c 'cat "$0" >&2; exit 134' ${shellQuote(payload)}`,
+        stderrPath,
+        startupWaitMs: 0,
+      });
+      try {
+        expect(await session.waitForSessionEnd()).toBe(true);
+        const message = await wait(session).then(() => "", (err: Error) => err.message);
+        expect(message, name).toContain("The tmux session has ended; its program's exit status: 134.");
+        expect(message.split("Its stderr (last 2000 bytes):\n")[1], name).toBe(expectedTail);
+      } finally {
+        await session.kill();
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// A live session, and a session whose dead pane tmux keeps, show their pane,
+// so their timeouts add no ended-session note.
+tmuxTest("a wait on a live session or a kept dead pane adds no ended-session note", async () => {
+  const live = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0 });
+  const kept = await TmuxSession.create({ cmd: "sh -c 'exit 5'", startupWaitMs: 0, remainOnExit: true });
+  try {
+    const deadline = Date.now() + 5_000;
+    while (kept.isPaneAlive() && Date.now() < deadline) await Bun.sleep(25);
+    expect(kept.isPaneAlive()).toBe(false);
+    for (const session of [live, kept]) {
+      const message = await session.waitForPane(() => false, 200).then(() => "", (err: Error) => err.message);
+      expect(message).toContain("Timed out waiting for pane predicate");
+      expect(message).not.toContain("has ended");
+    }
+  } finally {
+    await kept.kill();
+    await live.kill();
+  }
+});
+
 test("launched process PID parsing requires one direct child", () => {
   expect(parseSingleChildPid("31415\n", 27182)).toBe(31415);
   expect(() => parseSingleChildPid("", 27182)).toThrow(

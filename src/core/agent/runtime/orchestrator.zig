@@ -9734,9 +9734,18 @@ fn processQueuedPromptLoop(
         request_recovery.failure_noted = failed_call.hook();
         if (config.recovery_retry_budget_exhausted) |out| out.* = false;
         // `deinit` clears a status still shown on every exit; an error exit
-        // reports `failed` first.
+        // reports `failed` first, unless the person cancelled: a cancel that
+        // leaves the step as an error, such as one a request's build sees,
+        // ends the request as cancelled
+        // (`tests/tla/compaction/CompactionCancel.tla` RecoveryNeverFailsOnCancel).
         defer request_recovery.deinit();
-        errdefer request_recovery.endWithError();
+        errdefer {
+            if (config.cancel_flag.load(.seq_cst)) {
+                request_recovery.cancel() catch |err| {
+                    debug_trace.logf("recovery", "cancelled request status unsaved err={s}", .{@errorName(err)});
+                };
+            } else request_recovery.endWithError();
+        }
         // The caller ends a turn this step's error leaves; it reads here
         // whether fx closed the request for a closed window.
         errdefer finalization.request_closed = request_recovery.isClosed();
@@ -9774,6 +9783,27 @@ fn processQueuedPromptLoop(
         }
 
         while (true) {
+            // Every attempt of the request starts here: the first, each
+            // resend, and the rebuild after a compaction that finished as
+            // the person cancelled. A cancel seen here builds and sends
+            // nothing, on every provider, whether or not its build looks at
+            // the cancel, and ends the turn and its request as cancelled
+            // (`tests/tla/compaction/CompactionCancel.tla`
+            // NothingSentAfterCancel and RecoveryNeverFailsOnCancel).
+            if (config.cancel_flag.load(.seq_cst)) {
+                if (try append_immediate_steering_after_cancel(
+                    deps,
+                    arena,
+                    &within_turn_suffix,
+                    turn_id,
+                    "",
+                )) continue :agent_steps_loop;
+                runtime_telemetry.traceCancelObserved(step_ctx, false);
+                try request_recovery.cancel();
+                try persistCancelledTurn(deps, finalization, job, "", completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
+                finish_trace.finish("interrupted");
+                return;
+            }
             google_sign_in_required = false;
             if (reset_stream_for_next_attempt) {
                 try stream_ctx.beginRecoveryAttempt();
@@ -13400,11 +13430,19 @@ fn processQueuedPromptLoop(
                 const admitted_parallel_calls = parallel_calls;
                 const admitted_precomputed_results = precomputed_results;
                 const admitted_status_started = parallel_status_started;
+                const admitted_prepared = try runtime_tool_batch.prepareParallelPrecomputed(
+                    arena,
+                    config,
+                    admitted_parallel_calls,
+                    admitted_precomputed_results,
+                );
                 for (
                     admitted_parallel_calls,
                     admitted_precomputed_results,
-                ) |parallel_call, precomputed| {
+                    admitted_prepared,
+                ) |parallel_call, precomputed, prepared_slot| {
                     const execution = precomputed orelse continue;
+                    const prepared = prepared_slot orelse continue;
                     if (parallel_call.argument_integrity != .valid) continue;
                     // Results that failed the tool's own preflight/content
                     // checks are tool failures, not permission rejections.
@@ -13413,16 +13451,16 @@ fn processQueuedPromptLoop(
                             deps,
                             arena,
                             parallel_call,
-                            execution.model_output,
-                            execution.display_output,
+                            prepared.model_output,
+                            prepared.memory.display_output,
                             null,
                         ),
                         .none, .denied => try runtime_tool_admission.recordRejectedToolCall(
                             deps,
                             arena,
                             parallel_call,
-                            execution.model_output,
-                            execution.display_output,
+                            prepared.model_output,
+                            prepared.memory.display_output,
                             null,
                         ),
                     }
@@ -13438,6 +13476,7 @@ fn processQueuedPromptLoop(
                     stream_ctx.alloc,
                     admitted_parallel_calls,
                     admitted_precomputed_results,
+                    admitted_prepared,
                     if (parallel_run) |run| run.attempts else &.{},
                     admitted_status_started,
                     parallel_status_terminalized,

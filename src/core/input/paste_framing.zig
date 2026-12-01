@@ -20,7 +20,7 @@ pub const Owner = enum {
 /// How long a sign-in paste may wait for its next read. A paste that waits
 /// longer has lost its end marker, so it ends and the person's keys are
 /// their own again.
-pub const sign_in_stall_ms: i64 = 1000;
+const sign_in_stall_ms: i64 = 1000;
 
 /// Whether `owner` holds a secret, which the paste wipes when it ends.
 fn holdsSecret(owner: Owner) bool {
@@ -29,7 +29,7 @@ fn holdsSecret(owner: Owner) bool {
 
 /// Whether a paste owned by `owner` ends once it stalls. Only sign-in pastes
 /// do: their whole text is a secret, so a stalled one is dropped, not sent.
-pub fn endsWhenStalled(owner: Owner) bool {
+fn endsWhenStalled(owner: Owner) bool {
     return holdsSecret(owner);
 }
 
@@ -260,7 +260,7 @@ pub const State = struct {
 
     pub fn finishSecretHandled(self: *State) void {
         self.clearRetainingCapacity();
-        if (self.buffer.capacity > 0) @memset(self.buffer.allocatedSlice(), 0);
+        if (self.buffer.capacity > 0) std.crypto.secureZero(u8, self.buffer.allocatedSlice());
     }
 
     pub fn resetSecretWithTrace(self: *State, reason: ResetReason) void {
@@ -282,14 +282,12 @@ pub const State = struct {
                 }
             },
             .input_limit => |owner| {
-                const dropped_bytes = if (owner == .composer)
-                    self.attemptedBytes()
-                else
-                    self.buffer.items.len;
+                // The whole paste is dropped, so the trace counts every byte
+                // it brought, past the limit too (R3.8).
                 debug_trace.logf(
                     "input",
                     "{s} paste dropped bytes={d} reason=input_limit",
-                    .{ ownerLabel(owner), dropped_bytes },
+                    .{ ownerLabel(owner), self.attemptedBytes() },
                 );
             },
             .invalid_utf8 => {
@@ -345,7 +343,7 @@ pub const State = struct {
 
         self.clearRetainingCapacity();
         if (clear_secret and self.buffer.capacity > 0) {
-            @memset(self.buffer.allocatedSlice(), 0);
+            std.crypto.secureZero(u8, self.buffer.allocatedSlice());
         }
     }
 
@@ -380,20 +378,23 @@ pub const State = struct {
                     ' '
                 else
                     byte;
-                if (acceptsPastedByte(self.owner, captured_byte)) {
-                    if (self.buffer.items.len < self.buffer_limit) {
-                        // A secret's buffer takes its whole limit up front, so
-                        // growth never gives back a block that held part of it.
-                        if (holdsSecret(self.owner) and self.buffer.capacity < self.buffer_limit) {
-                            try self.buffer.ensureTotalCapacityPrecise(alloc, self.buffer_limit);
-                        }
-                        try self.buffer.append(alloc, captured_byte);
-                    } else {
-                        self.overflow_bytes +|= 1;
-                    }
-                }
+                if (acceptsPastedByte(self.owner, captured_byte)) try self.keepByte(alloc, captured_byte);
             },
         }
+    }
+
+    /// Keeps a byte the owner takes, or counts it past the buffer's limit.
+    fn keepByte(self: *State, alloc: Allocator, byte: u8) Allocator.Error!void {
+        if (self.buffer.items.len >= self.buffer_limit) {
+            self.overflow_bytes +|= 1;
+            return;
+        }
+        // A secret's buffer takes its whole limit up front, so growth never
+        // gives back a block that held part of it.
+        if (holdsSecret(self.owner) and self.buffer.capacity < self.buffer_limit) {
+            try self.buffer.ensureTotalCapacityPrecise(alloc, self.buffer_limit);
+        }
+        try self.buffer.append(alloc, byte);
     }
 
     fn advanceEndMatcher(self: *State, byte: u8) bool {
