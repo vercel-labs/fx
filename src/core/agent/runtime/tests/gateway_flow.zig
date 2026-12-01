@@ -10474,7 +10474,7 @@ test "processQueuedPrompt saves the turn a retry left open as failed when the ac
 }
 
 /// Runs one prompt on a host whose session log takes the turn as it goes,
-/// as the TUI, fx ask, and ACP do, and that can ask the user when
+/// as the TUI and fx ask do, and that can ask the user when
 /// `can_ask` is set.
 fn runSavedTurnFailure(hooks: *FakeAgentRuntimeDeps, completions: []const FakeCompletion, can_ask: bool) !void {
     var gateway = FakeGateway.init(hooks.alloc, completions);
@@ -10497,6 +10497,29 @@ test "processQueuedPrompt saves the turn as failed when a refused key ends it" {
         .{ .status = .unauthorized, .err_body = "{\"error\":{\"message\":\"Invalid API key\"}}" },
         .{ .content = "MUST_NOT_RUN" },
     }, true);
+    try expectOneFailedTurn(&hooks);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+}
+
+test "processQueuedPrompt saves the turn as failed when the prompt saved before the workspace capture is the turn's only write" {
+    var hooks = FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer hooks.deinit();
+    // The workspace capture saves the prompt before the first send. Off AI Gateway no send
+    // checkpoint follows, so that write is the only one when the key is refused.
+    hooks.record_workspace_capture = true;
+    hooks.enable_session_log = true;
+    var gateway = FakeGateway.init(hooks.alloc, &.{
+        .{ .status = .unauthorized, .err_body = "{\"error\":{\"message\":\"API key not valid\"}}" },
+        .{ .content = "MUST_NOT_RUN" },
+    });
+    defer gateway.deinit();
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.provider = .google;
+    job.credential_source = .gemini_api_key;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
     try expectOneFailedTurn(&hooks);
     try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
 }
