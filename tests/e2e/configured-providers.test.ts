@@ -2526,8 +2526,8 @@ describe("custom connection command auth", () => {
       const child = Bun.spawn([FX_BIN, "ask", "--no-save", "hello"], { cwd: f.workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
 
       expect(await waitForHelperPids(pids, 5000)).toBe(true);
-      // Nothing in `fx ask` handles SIGHUP, so it reaches fx at its default,
-      // which a run in flight passes on to the helper's group.
+      // `fx ask` closes on SIGHUP: the closer stops the helper's group, and
+      // only the closer ends fx, by the signal.
       child.kill("SIGHUP");
       const exitedInTime = await Promise.race([child.exited.then(() => true), Bun.sleep(10000).then(() => false)]);
       if (!exitedInTime) {
