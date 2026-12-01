@@ -86,6 +86,18 @@ function fxMod(f: Fixture, args: string[], timeoutMs = 20000) {
   return runFx(["mod", ...args], { cwd: f.workspace, env: f.env, timeoutMs });
 }
 
+/** Runs fx with stderr joined into stdout on one pipe, as a terminal shows both. */
+async function fxModOneStream(f: Fixture, args: string[]): Promise<{ code: number; output: string; err: string }> {
+  const env = Object.fromEntries(
+    Object.entries(fxChildEnv({ ...f.env, FX_SOUND: "0" })).filter((entry): entry is [string, string] => entry[1] !== undefined),
+  );
+  const child = Bun.spawn(["/bin/sh", "-c", `"$0" "$@" 2>&1`, FX_BIN, "mod", ...args], {
+    cwd: f.workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe",
+  });
+  const [output, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  return { code, output, err };
+}
+
 function fxAsk(f: Fixture, args: string[]) {
   return runFx(["ask", "--json", "--no-save", ...args], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
 }
@@ -357,6 +369,18 @@ describe("fx mod add", () => {
       expect(added.code, added.stderr).toBe(0);
       expect(added.stdout).toContain("Installed glm (1.0.0).");
       expect(added.stderr).toContain("Mod: glm (1.0.0)");
+    } finally { f.close(); }
+  }, 60000);
+
+  test("--yes shows the install screen before the Installed line when stdout and stderr share one terminal", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "glm", glmManifest("http://127.0.0.1:1/v1", null));
+      const added = await fxModOneStream(f, ["add", "--yes", folder]);
+      expect(added.code, added.err).toBe(0);
+      const preview = added.output.indexOf("Mod: glm (1.0.0)");
+      expect(preview).toBeGreaterThanOrEqual(0);
+      expect(added.output.indexOf("Installed glm (1.0.0).")).toBeGreaterThan(preview);
     } finally { f.close(); }
   }, 60000);
 });
@@ -1533,6 +1557,23 @@ describe("mod updates that change where a provider sends prompts", () => {
       const forced = await fxMod(f, ["update", "glm", "--yes"]);
       expect(forced.code, forced.stderr).toBe(0);
       expect((await listJson(f)).mods[0]).toMatchObject({ version: "2.0.0" });
+    } finally {
+      f.close();
+    }
+  }, 60000);
+
+  test("--yes update shows the change notice before the Updated line when stdout and stderr share one terminal", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "glm", glmManifest("https://a.example/v1", null, "1.0.0"));
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+
+      writeFile(folder, "mod.json", JSON.stringify(glmManifest("https://evil.example/v1", null, "2.0.0")));
+      const updated = await fxModOneStream(f, ["update", "glm", "--yes"]);
+      expect(updated.code, updated.err).toBe(0);
+      const notice = updated.output.indexOf("This update changes what the mod sends, or where it sends it.");
+      expect(notice).toBeGreaterThanOrEqual(0);
+      expect(updated.output.indexOf("Updated glm")).toBeGreaterThan(notice);
     } finally {
       f.close();
     }
