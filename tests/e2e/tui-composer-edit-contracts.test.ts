@@ -1781,7 +1781,7 @@ async function pasteEventIntoFreeformAnswer(
 ): Promise<number> {
   const beforeQuestion = ptyOutput.length;
   held.showQuestion();
-  await waitForScreenText(question, beforeQuestion, "the subagent's question");
+  await waitForScreenText(question, beforeQuestion, "main's question");
 
   const beforeUp = ptyOutput.length;
   writeToFx("\x1b[A");
@@ -1804,7 +1804,7 @@ async function pasteEventIntoFreeformAnswer(
 
   const beforeSubmit = ptyOutput.length;
   writeToFx("\r");
-  await waitForOutput(() => held.answers.length > 0, "the subagent's next request");
+  await waitForOutput(() => held.answers.length > 0, "main's next request");
   expect(held.answers[0]).toContain(text);
   return beforeSubmit;
 }
