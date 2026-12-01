@@ -3222,7 +3222,7 @@ describe("lean auto mode reliability", () => {
         [reviewerBusy, fakeGatewayPermissionDecision("clear", "must_not_send_again")],
       );
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway),
         stderrPath,
