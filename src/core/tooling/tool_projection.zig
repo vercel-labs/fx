@@ -549,8 +549,8 @@ fn builtinOffered(tool: tool_dispatch.Tool, kind: BuildKind, tool_set: tool_set_
     if (std.mem.eql(u8, tool.name, "monitor")) {
         if (!options.monitor_available) return false;
         // A monitor runs a command as the shell tool does, so a rule that
-        // takes the shell tool away takes it too.
-        if (options.permission_mode != .yolo and permissions.rulesDenyAllTargetsForTool(options.permission_rules, "shell")) return false;
+        // takes the shell tool away takes it too (`permissions.rulesHideTool`).
+        if (options.permission_mode != .yolo and permissions.rulesHideTool(options.permission_rules, tool.name)) return false;
     }
     return true;
 }
@@ -573,7 +573,7 @@ fn appendBuiltinTool(
     if (std.mem.eql(u8, tool.name, "vision")) return;
     if (options.permission_mode != .yolo) {
         if (tool.provider_executed and !providerExecutionIsAllowed(tool.name, options.permission_rules)) return;
-        if (permissions.rulesDenyAllTargetsForTool(options.permission_rules, tool.name)) return;
+        if (permissions.rulesHideTool(options.permission_rules, tool.name)) return;
     }
     try advertised_names.append(alloc, tool.name);
     if (!tool.provider_executed and tool.write_provider_advertisement_fn == null) {
