@@ -27,7 +27,8 @@ jobs:
     name: TLA+ fx mcp call model
     if: >-
       github.event_name != 'pull_request' ||
-      (contains(github.event.pull_request.labels.*.name, 'ci:tla-mcp-call') &&
+      (github.event.pull_request.state == 'open' &&
+      contains(github.event.pull_request.labels.*.name, 'ci:tla-mcp-call') &&
       (github.event.action != 'labeled' || github.event.label.name == 'ci:tla-mcp-call'))
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -41,7 +42,9 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          cache-key: ci-tla-mcp-call
+          # The build job saves this cache on main for its ReleaseSafe fx
+          # build, so this job does not start from an empty cache.
+          cache-key: ci-build-ReleaseSafe
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:

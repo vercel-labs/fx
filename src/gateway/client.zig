@@ -11663,57 +11663,19 @@ const short_plain_answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\
 
 /// Serves one loopback answer, then fetches it with `fetchWholeBodyOnOpenJob`.
 fn fetchOneLoopbackAnswer(answer: []const u8) !std.http.Client.FetchResult {
-    const zio = io_mod.getIo();
+    return fetchLoopbackAnswerAt(answer, null);
+}
+
+/// `fetchOneLoopbackAnswer`, but fetches `url_override` when set, so a test can
+/// make the fetch fail before it reaches the server.
+fn fetchLoopbackAnswerAt(answer: []const u8, url_override: ?[]const u8) !std.http.Client.FetchResult {
     const alloc = std.testing.allocator;
-    const address: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
-    var server = try std.Io.net.IpAddress.listen(&address, zio, .{ .reuse_address = true });
-    defer server.deinit(zio);
-
-    const ServeOnce = struct {
-        server: *std.Io.net.Server,
-        answer: []const u8,
-        failure: ?anyerror = null,
-
-        fn run(self: *@This()) void {
-            const inner_zio = io_mod.getIo();
-            const stream = self.server.accept(inner_zio) catch |err| {
-                self.failure = err;
-                return;
-            };
-            defer stream.close(inner_zio);
-
-            var read_buf: [4096]u8 = undefined;
-            var reader = stream.reader(inner_zio, &read_buf);
-            var request: [16 * 1024]u8 = undefined;
-            var request_len: usize = 0;
-            while (request_len < request.len) {
-                request[request_len] = reader.interface.takeByte() catch |err| {
-                    self.failure = err;
-                    return;
-                };
-                request_len += 1;
-                if (std.mem.endsWith(u8, request[0..request_len], "\r\n\r\n")) break;
-            } else {
-                self.failure = error.TestRequestTooLarge;
-                return;
-            }
-
-            var write_buf: [4096]u8 = undefined;
-            var writer = stream.writer(inner_zio, &write_buf);
-            writer.interface.writeAll(self.answer) catch |err| {
-                self.failure = err;
-                return;
-            };
-            writer.interface.flush() catch |err| {
-                self.failure = err;
-            };
-        }
-    };
-    var serve = ServeOnce{ .server = &server, .answer = answer };
-    const thread = try std.Thread.spawn(.{}, ServeOnce.run, .{&serve});
-
-    const url = try alloc.print("http://127.0.0.1:{d}/v1/models", .{server.socket.address.getPort()});
-    defer alloc.free(url);
+    var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+    var finished = false;
+    errdefer if (!finished) server.abandon();
+    const server_url = try server.url(alloc, "/v1/models");
+    defer alloc.free(server_url);
+    const url = url_override orelse server_url;
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     const options: std.http.Client.FetchOptions = .{
@@ -11723,10 +11685,22 @@ fn fetchOneLoopbackAnswer(answer: []const u8) !std.http.Client.FetchResult {
         .redirect_behavior = .unhandled,
         .response_writer = &out.writer,
     };
-    const result = fetchWholeBodyOnOpenJob(options);
-    thread.join();
-    if (serve.failure) |err| return err;
+    // fetchWholeBodyOnOpenJob closes its request before it returns, so `server.finish` never waits on an open client.
+    // A fetch that fails may never have connected, so it releases the server with `abandon` instead.
+    const result = fetchWholeBodyOnOpenJob(options) catch |err| {
+        finished = true;
+        server.abandon();
+        return err;
+    };
+    finished = true;
+    try server.finish();
     return result;
+}
+
+test "a loopback fetch that never reaches its server releases the server" {
+    // Port 1 on loopback is closed, so the fetch fails before the server's accept returns.
+    const result = fetchLoopbackAnswerAt(short_plain_answer, "http://127.0.0.1:1/v1/models");
+    try std.testing.expectError(error.ConnectionRefused, result);
 }
 
 test "fetchWholeBodyOnOpenJob reports a plain body shorter than its Content-Length as cut off" {

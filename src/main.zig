@@ -63,6 +63,7 @@ const app_session_runtime = @import("core/app/app_session_runtime.zig");
 const app_upgrade_runtime = @import("core/app/app_upgrade_runtime.zig");
 const app_worker_runtime = @import("core/app/app_worker_runtime.zig");
 const app_agents_runtime = @import("core/app/app_agents_runtime.zig");
+const app_monitor_runtime = @import("core/app/app_monitor_runtime.zig");
 const render_input = @import("ui/footer/render_input.zig");
 const app_profile_runtime = @import("core/app/app_profile_runtime.zig");
 const app_instances_runtime = @import("core/app/app_instances_runtime.zig");
@@ -443,6 +444,7 @@ const App = struct {
     const UpgradeAppRuntime = app_upgrade_runtime.Runtime(Self);
     const WorkerAppRuntime = app_worker_runtime.Runtime(Self);
     const AgentsAppRuntime = app_agents_runtime.Runtime(Self);
+    const MonitorAppRuntime = app_monitor_runtime.Runtime(Self);
     const InstancesAppRuntime = app_instances_runtime.Runtime(Self);
     const WorkspaceAppRuntime = app_workspace_runtime.Runtime(Self);
     const TerminalClipboardAppRuntime = terminal_clipboard_runtime.Runtime(Self);
@@ -602,6 +604,13 @@ const App = struct {
         self.shell.writeProgramResume(&self.metrics, report);
     }
 
+    /// A quit the user chose: the next resume has no monitors to restart.
+    pub fn clearMonitorRecord(self: *Self) void {
+        if (comptime !host_target.is_wasm) {
+            if (self.monitor_enabled) MonitorAppRuntime.clearRecord(self);
+        }
+    }
+
     pub fn clearProgramResume(self: *Self) void {
         SessionAppRuntime.clearProgramResume(self);
     }
@@ -707,6 +716,10 @@ const App = struct {
     /// `experimental.sandbox_execution` is on. Null when it is off, or when the
     /// load ran out of memory. Destroyed at teardown, after the agents.
     sandbox_policy: ?*sandbox_policy.Policy = null,
+    /// `experimental.monitor`, read once at startup. While it is off the
+    /// monitor tool is not offered, the loop looks at no monitor, and no
+    /// record or file of one is kept.
+    monitor_enabled: bool = false,
     pacer: assistant_pacer.AssistantPacer = .{},
 
     terminal_client: terminal_client_runtime.Runtime = .{},
@@ -912,6 +925,9 @@ const App = struct {
                 // with the startup instances, or once the picker has chosen.
                 if (picks) app.instances.restore_on_pick = true else app.instances.restore_pending = true;
                 SessionAppRuntime.syncTerminalTitle(&app, &app.main_agent);
+                if (comptime !host_target.is_wasm) {
+                    if (app.monitor_enabled) MonitorAppRuntime.noteLeftRunning(&app);
+                }
             } else if (launch.upgrade_relaunch) |relaunch| {
                 SessionAppRuntime.writeUpgradeNotice(&app, app_version, build_update_channel, relaunch.previous_revision orelse "", build_revision) catch |err|
                     debug_trace.logf("session", "event=upgrade_notice_unavailable err={s}", .{@errorName(err)});
@@ -1212,6 +1228,12 @@ const App = struct {
         }
         shutdown_trace.mark("mcp_children_terminated");
         self.hook_gate.deinit();
+        if (comptime !host_target.is_wasm) {
+            // The check above holds the hook runtime, so the runtime ends after it. Its deinit stops the
+            // hook processes still running, such as a SessionEnd hook from /new (R3.9).
+            if (self.user_hooks) |*rt| rt.deinit();
+            self.user_hooks = null;
+        }
         self.hook_job.deinit();
         shutdown_trace.mark("hook_job_joined");
         if (comptime !build_options.libfx) command_auth.shutdown();
@@ -1268,6 +1290,7 @@ const App = struct {
         };
         self.terminal_client.deinit();
         main_agent.managed_executions.deinit();
+        main_agent.monitors.deinit();
         self.clipboard_read.deinit(self.alloc);
         self.model_cache.deinit();
         self.usage_dashboard.deinit();
@@ -2389,6 +2412,8 @@ const App = struct {
             .permission_mode = permission_mode,
             .permission_rules = permission_rules,
             .subagent_available = subagent_available,
+            // Monitors run for the main conversation only.
+            .monitor_available = !host_target.is_wasm and self.monitor_enabled and agent.child_run == null,
             .subagent_profiles = subagent_profiles,
             .behind_toolbox = self.toolbox_behind.slice(),
         }, .{ .runner = self.sandbox_policy != null });
@@ -2410,9 +2435,9 @@ const App = struct {
         return AgentAppRuntime.bindSubagentWorker(raw, turn, cancel);
     }
 
-    pub fn subagentRestarting(raw: ?*anyopaque, child_id: []const u8) bool {
+    pub fn subagentRestartWaits(raw: ?*anyopaque) bool {
         const self: *App = @ptrCast(@alignCast(raw.?));
-        return AgentsAppRuntime.childRestarting(self, child_id);
+        return AgentsAppRuntime.restartWaits(self);
     }
 
     pub fn runSubagentChild(
@@ -3815,6 +3840,9 @@ const App = struct {
         // (`messageStartedBy`), so it stays right when that turn's end is
         // handled first.
         AgentsAppRuntime.takePosts(self);
+        if (comptime !host_target.is_wasm) {
+            if (self.monitor_enabled) MonitorAppRuntime.tick(self);
+        }
         try tickAgentInContext({}, self, self.screenAgent());
         // Every other agent keeps working while it is hidden, each handled in
         // its own context.
@@ -11506,6 +11534,144 @@ test "a subagent's message keeps who started its turn when the turn ends before 
     try std.testing.expect(std.mem.find(u8, queued[0].prompt, "\"started_by\":\"user\"") != null);
 }
 
+/// A subagent named "reviewer" that answers each message at once, on a real
+/// host, for the tests below.
+const AnsweringReviewer = struct {
+    const authority = @import("core/subagent/authority.zig");
+    const model_contract = @import("core/subagent/model_contract.zig");
+    const session_language = @import("core/session/session.zig").ConversationLanguage;
+
+    fn resolve(_: ?*anyopaque, a: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
+        return authority.HostAuthority.capture(a, &.{}, &.{}, .{}, &.{});
+    }
+
+    fn run(_: ?*anyopaque, turn: *subagent_execution.TurnContext, message: subagent_domain.QueuedMessage, _: subagent_domain.AdmissionSnapshot, _: *std.atomic.Value(bool)) subagent_execution.ServiceError!subagent_execution.RunOutcome {
+        if (!turn.worker.beginDirectProcessing(1)) return error.ProviderFailed;
+        turn.commit(turn.active_work_id.?, .{ .assistant = .{
+            .user = .{ .text = message.content },
+            .assistant = @constCast("CHILD_OK"),
+        } }) catch return error.ProviderFailed;
+        return .completed;
+    }
+
+    /// The parent's `subagent` call that messages "reviewer". Returns the
+    /// tool result's body, in `arena`.
+    fn send(arena: Allocator, parent_host: *subagent_tool_host.Runtime, caller_id: []const u8, invocation_id: []const u8) ![]const u8 {
+        var request = try model_contract.validateRequest(std.testing.allocator, .{ .message = .{ .agent = "reviewer", .message = "look" } });
+        defer request.deinit(std.testing.allocator);
+        const result = try parent_host.executeManaged(arena, &request, .{
+            .caller_id = caller_id,
+            .invocation_id = invocation_id,
+            .defaults = .{ .provider = .gateway, .model = "parent-model", .effort = .auto, .conversation_language = session_language.literal("en") },
+            .max_result_bytes = 4096,
+            .timestamp_ms = 1,
+        });
+        return result.body;
+    }
+
+    fn waitQuiet(parent_host: *subagent_tool_host.Runtime) !void {
+        for (0..5000) |_| {
+            if (parent_host.quiet()) return;
+            io_mod.sleep(std.time.ns_per_ms);
+        }
+        return error.Timeout;
+    }
+
+    fn id(arena: Allocator, parent_host: *subagent_tool_host.Runtime) ![]const u8 {
+        var lock = parent_host.managed.state_store.acquireLock();
+        defer lock.release();
+        var registry = try parent_host.managed.state_store.load(arena);
+        return arena.dupe(u8, registry.findPersistent("reviewer").?.id);
+    }
+};
+
+test "the restart's queued-work check names the subagent on screen while its parent's message waits for it" {
+    const alloc = std.testing.allocator;
+    const child_state = @import("core/subagent/child_state.zig");
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const parent_host = try subagent_tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = AnsweringReviewer.resolve }, .{ .run_fn = AnsweringReviewer.run });
+    defer parent_host.deinit();
+    _ = try AnsweringReviewer.send(arena, parent_host, parent.parent.id(), "call-1");
+    try AnsweringReviewer.waitQuiet(parent_host);
+    const child_id = try AnsweringReviewer.id(arena, parent_host);
+
+    var app = App{ .alloc = alloc };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.instances.agents_menu.deinit(alloc);
+    const child = try addTestChildAgent(&app, child_id);
+    child.name = try alloc.dupe(u8, "reviewer");
+    child.parent_host = parent_host;
+    app.agent_on_screen = child;
+    defer app.agent_on_screen = null;
+
+    // The user's own turn runs on the subagent's screen, so its parent's
+    // message waits in the host for the next turn. Its worker queue is empty.
+    const work_id = parent_host.beginUserWork(alloc, child_id, null) orelse return error.TestUnexpectedResult;
+    defer alloc.free(work_id);
+    _ = try AnsweringReviewer.send(arena, parent_host, parent.parent.id(), "call-2");
+    try std.testing.expect(parent_host.hasWaitingMessage(child_id));
+    try std.testing.expectEqual(@as(usize, 0), child.agent.worker.queuedPromptCount());
+
+    // The restart would drop the message with the process, so the check
+    // names the subagent: Ctrl+G then asks no turn to stop and waits for
+    // idle, the idle restart holds, and the message stays.
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("reviewer", App.AgentsAppRuntime.queuedWorkElsewhere(&app, &buf) orelse return error.TestUnexpectedResult);
+    try std.testing.expect(parent_host.hasWaitingMessage(child_id));
+
+    parent_host.endUserWork(child_id, work_id, .completed, "");
+    try AnsweringReviewer.waitQuiet(parent_host);
+    try std.testing.expect(!parent_host.hasWaitingMessage(child_id));
+}
+
+test "a message to a persistent subagent not opened in this process is refused while fx waits to restart" {
+    const alloc = std.testing.allocator;
+    const child_state = @import("core/subagent/child_state.zig");
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var app = App{ .alloc = alloc };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    // The host asks the app, as main's host does. Its subagent runs on the
+    // host's own slot, so the app never opens an agent for it.
+    const parent_host = try subagent_tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = AnsweringReviewer.resolve }, .{
+        .context = &app,
+        .run_fn = AnsweringReviewer.run,
+        .restart_waits_fn = App.subagentRestartWaits,
+    });
+    defer parent_host.deinit();
+    _ = try AnsweringReviewer.send(arena, parent_host, parent.parent.id(), "call-1");
+    try AnsweringReviewer.waitQuiet(parent_host);
+    const child_id = try AnsweringReviewer.id(arena, parent_host);
+    try std.testing.expectEqual(@as(usize, 0), app.child_agents.items.len);
+
+    // Ctrl+G asks every open agent to stop. This subagent has no agent here,
+    // and a work started now would run with no stop asked of it.
+    app.main_agent.worker.requestYield();
+    const refused = try AnsweringReviewer.send(arena, parent_host, parent.parent.id(), "call-2");
+    try std.testing.expect(std.mem.find(u8, refused, "\"error_code\":\"child_restarting\"") != null);
+    try std.testing.expect(!parent_host.hasWaitingMessage(child_id));
+    try AnsweringReviewer.waitQuiet(parent_host);
+
+    app.main_agent.worker.cancelYield();
+    const admitted = try AnsweringReviewer.send(arena, parent_host, parent.parent.id(), "call-3");
+    try std.testing.expect(std.mem.find(u8, admitted, "child_restarting") == null);
+    try AnsweringReviewer.waitQuiet(parent_host);
+}
+
 test "the hand-off wait waits for a report that can still join the turn, up to its bound" {
     const alloc = std.testing.allocator;
     var app = App{ .alloc = alloc };
@@ -12713,6 +12879,131 @@ test "a wait card's Change model that opens over /help closes it and sets the dr
     try std.testing.expect(app.model_choice_target == &refuser.agent);
     try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqualStrings("keep my draft", app.input_runtime.card_model_picker_draft.?.edit.input.items);
+}
+
+const HelpShortcutDraft = enum { typed, browsed };
+
+/// Binds Ctrl+F to `/help` and leaves "keep my draft" in the composer, or
+/// set aside by history browsing behind an empty composer.
+fn seedHelpShortcutDraft(app: *App, parsed: *const std.json.Parsed(std.json.Value), draft: HelpShortcutDraft) !void {
+    const shortcut_rules = @import("core/shortcuts/shortcuts.zig");
+    app.personal_shortcuts.map = try shortcut_rules.parseJsonObject(parsed.value);
+    try app.input_runtime.composer_history.installTextEntries(app.alloc, &.{"history entry"});
+    try app.input_runtime.textReplacementState().replace(app.alloc, "keep my draft");
+    if (draft == .browsed) {
+        // Ctrl+A puts the cursor at the start, so Up recalls the entry, and
+        // Ctrl+U clears it.
+        try sendTerminalBytes(app, "\x01");
+        try sendTerminalBytes(app, "\x1b[A");
+        try sendTerminalBytes(app, "\x15");
+        try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings("keep my draft", app.input_runtime.composer_history.draftText().?);
+    }
+}
+
+fn expectHelpShortcutDraft(app: *App, draft: HelpShortcutDraft) !void {
+    switch (draft) {
+        .typed => try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items),
+        .browsed => {
+            try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+            try std.testing.expectEqual(@as(?usize, 0), app.input_runtime.composer_history.activeIndex());
+            try std.testing.expectEqualStrings("keep my draft", app.input_runtime.composer_history.draftText().?);
+        },
+    }
+}
+
+test "a shortcut bound to /help sets the draft aside, and Esc or Ctrl+C gives it back" {
+    const alloc = std.testing.allocator;
+    const close_keys = [_][]const u8{ "\x1b[27u", "\x03" };
+    for ([_]HelpShortcutDraft{ .typed, .browsed }) |draft| {
+        for (close_keys) |close_key| {
+            var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+            defer sink.close(io_mod.getIo());
+            var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+            defer app.shell.deinit(alloc);
+            defer app.pacer.deinit(alloc);
+            defer app.input_runtime.deinit(alloc);
+            var parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"ctrl+f\":\"/help\"}", .{});
+            defer parsed.deinit();
+            try seedHelpShortcutDraft(&app, &parsed, draft);
+
+            try sendTerminalBytes(&app, "\x06");
+            // The menu's query starts empty, so help lists every command.
+            try std.testing.expect(app.input_runtime.help_menu.active);
+            try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+            try sendTerminalBytes(&app, "mo");
+
+            try sendTerminalBytes(&app, close_key);
+
+            try std.testing.expect(!app.input_runtime.help_menu.active);
+            try expectHelpShortcutDraft(&app, draft);
+        }
+    }
+}
+
+test "Enter in help opened over a draft runs nothing and gives the draft back" {
+    const alloc = std.testing.allocator;
+    for ([_]HelpShortcutDraft{ .typed, .browsed }) |draft| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"ctrl+f\":\"/help\"}", .{});
+        defer parsed.deinit();
+        try seedHelpShortcutDraft(&app, &parsed, draft);
+
+        try sendTerminalBytes(&app, "\x06");
+        try std.testing.expect(app.input_runtime.help_menu.active);
+        try sendTerminalBytes(&app, "\r");
+
+        try std.testing.expect(!app.input_runtime.help_menu.active);
+        try expectHelpShortcutDraft(&app, draft);
+    }
+}
+
+test "a failed prompt that lands while help holds a set-aside draft meets the draft" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"ctrl+f\":\"/help\"}", .{});
+    defer parsed.deinit();
+    try seedHelpShortcutDraft(&app, &parsed, .typed);
+    try sendTerminalBytes(&app, "\x06");
+    try std.testing.expect(app.input_runtime.help_menu.active);
+
+    try app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("failed prompt") });
+    try App.tickAgentInContext({}, &app, &app.main_agent);
+
+    // The draft comes back, so the failed prompt is not restored over it.
+    try std.testing.expect(!app.input_runtime.help_menu.active);
+    try expectHelpShortcutDraft(&app, .typed);
+}
+
+test "a typed /help opens over an empty composer and Esc clears only its query" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+
+    try sendTerminalBytes(&app, "/help\r");
+    try std.testing.expect(app.input_runtime.help_menu.active);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try sendTerminalBytes(&app, "mo");
+    try std.testing.expectEqualStrings("mo", app.input_runtime.edit_state.input.items);
+
+    try sendTerminalBytes(&app, "\x1b[27u");
+
+    try std.testing.expect(!app.input_runtime.help_menu.active);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 }
 
 test "a wait card's Change model over a Ctrl+P picker gives its draft back first, so the draft set aside is the person's" {

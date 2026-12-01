@@ -335,6 +335,15 @@ fn deinitOwnedDecision(raw: *anyopaque, alloc: Allocator) void {
     alloc.destroy(owned);
 }
 
+/// How a review whose request failed with `err` ends. A network failure is
+/// sent again (`TransportFailure.ofError`). A proxy that rejects its
+/// credentials (407) is no network failure and rejects them again, so that
+/// review is not.
+fn fetchErrorOutcome(err: anyerror, cancelled: bool) permission_auto_classifier.TransportOutcome {
+    if (err == error.Cancelled or cancelled) return .cancelled;
+    return .{ .failed = permission_auto_classifier.TransportFailure.ofError(err, gateway_client.networkFailureCause(err)) };
+}
+
 fn sendReview(
     raw_ctx: *anyopaque,
     alloc: Allocator,
@@ -384,10 +393,13 @@ fn sendReview(
         .redirect_behavior = .unhandled,
     }) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        if (err == error.Cancelled or cancel_flag.load(.seq_cst)) return .cancelled;
-        const failure = permission_auto_classifier.TransportFailure.ofError(err, gateway_client.networkFailureCause(err));
-        debug_trace.logf("permission", "event=auto_review_typesafe_transport result=failed kind={s} reason=fetch_error error={s}", .{ @tagName(failure.kind), @errorName(err) });
-        return .{ .failed = failure };
+        const outcome = fetchErrorOutcome(err, cancel_flag.load(.seq_cst));
+        debug_trace.logf("permission", "event=auto_review_typesafe_transport result={s} kind={s} reason=fetch_error error={s}", .{
+            @tagName(outcome),
+            if (outcome == .failed) @tagName(outcome.failed.kind) else "none",
+            @errorName(err),
+        });
+        return outcome;
     };
     if (cancel_flag.load(.seq_cst)) return .cancelled;
 
@@ -539,6 +551,17 @@ test "transport maps a loopback 500 to a server failure and cancel to cancelled"
         permission_auto_classifier.TransportOutcome.cancelled,
         try sendReview(@ptrCast(&config), alloc, "jev-latest", "{}", deadline, &cancel),
     );
+}
+
+test "a request that fails on a proxy's 407 is not sent again; network failures are" {
+    const Kind = permission_auto_classifier.TransportFailure.Kind;
+    const rejected = fetchErrorOutcome(error.ProxyAuthenticationRequired, false);
+    try std.testing.expectEqual(Kind.rejected, rejected.failed.kind);
+    try std.testing.expect(!rejected.failed.temporary());
+    try std.testing.expectEqual(Kind.dropped, fetchErrorOutcome(error.ProxyConnectFailed, false).failed.kind);
+    try std.testing.expectEqual(Kind.offline, fetchErrorOutcome(error.ConnectionRefused, false).failed.kind);
+    try std.testing.expect(fetchErrorOutcome(error.ProxyAuthenticationRequired, true) == .cancelled);
+    try std.testing.expect(fetchErrorOutcome(error.Cancelled, false) == .cancelled);
 }
 
 test "the fake jev server stops when no client connects" {

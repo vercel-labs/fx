@@ -6233,7 +6233,7 @@ test "renderEntriesToBytes keeps current user rails scoped through reflow" {
     }
 }
 
-test "current compact rendering reflows user prompts without card background" {
+test "current compact rendering reflows user prompts with the fill after the rail" {
     const alloc = std.testing.allocator;
     user_message_card.setStyle(false, .{ .r = 20, .g = 80, .b = 140 });
     defer user_message_card.setStyle(false, null);
@@ -6245,9 +6245,12 @@ test "current compact rendering reflows user prompts without card background" {
     const out = try renderEntriesWithOverridesToBytes(alloc, entries.items, 80, .{}, &.{});
     defer alloc.free(out);
 
-    try std.testing.expect(std.mem.startsWith(u8, out, "\x1b[38;5;255m┃\x1b[0m \x1b[1mminimal prompt"));
-    try std.testing.expect(std.mem.find(u8, out, "\x1b[48;") == null);
-    try std.testing.expect(std.mem.find(u8, out, "\x1b[K") == null);
+    // The fill is the terminal background tinted toward white.
+    try std.testing.expect(std.mem.startsWith(
+        u8,
+        out,
+        "\x1b[38;5;255m┃\x1b[0m\x1b[48;2;38;94;149m \x1b[1mminimal prompt\x1b[K\x1b[0m\n",
+    ));
 }
 
 test "a preparation resumed after any prefix equals the full preparation" {

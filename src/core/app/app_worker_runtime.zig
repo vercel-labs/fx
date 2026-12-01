@@ -1677,9 +1677,9 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Closes every menu that holds the composer as its query, as Esc
-        /// would, and gives back the draft that `/effort` or the model picker
-        /// set aside, so a failed prompt meets the person's real draft and
-        /// never lands in a menu's query. True when one closed.
+        /// would, and gives back the draft that `/effort`, help, or the model
+        /// picker set aside, so a failed prompt meets the person's real draft
+        /// and never lands in a menu's query. True when one closed.
         pub fn giveBackBorrowedComposer(app: *App) bool {
             if (comptime !@hasDecl(@TypeOf(app.input_runtime), "cancelEffortMenu")) return false;
             var closed = app.input_runtime.cancelEffortMenu(app.alloc, "failed_prompt_restored");
@@ -1687,11 +1687,9 @@ pub fn Runtime(comptime App: type) type {
                 if (app.input_runtime.usage_menu.active) closed = true;
                 app_commands.Handlers(App).closeUsageMenu(app, "failed_prompt_restored");
             }
+            // Help clears its own query and gives back the draft it set aside.
+            if (app.input_runtime.closeHelpMenu(app.alloc, "failed_prompt_restored", true)) closed = true;
             var query_menu: ?[]const u8 = null;
-            if (app.input_runtime.help_menu.active) {
-                app.input_runtime.help_menu.close();
-                query_menu = "help";
-            }
             if (app.input_runtime.settings_menu.active) {
                 app.input_runtime.settings_menu.close();
                 query_menu = "settings";

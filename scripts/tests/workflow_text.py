@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import pathlib
 import re
+
+WORKFLOWS = pathlib.Path(__file__).resolve().parents[2] / ".github" / "workflows"
+# GitHub runs every .github/workflows/*.yml and *.yaml file.
+WORKFLOW_SUFFIXES = (".yml", ".yaml")
 
 # A step ends at the start of the next step line, named or not (`- run:`,
 # `- uses:`, or a bare `-`), the next job header, or a top-level key. Matching at
@@ -13,6 +18,35 @@ STEP_END = re.compile(
 )
 TOP_LEVEL_KEY = re.compile(r"^[A-Za-z0-9_-]+:(?: |$)", re.MULTILINE)
 JOB_END = re.compile(r"^(?:  [A-Za-z0-9_-]+:(?: |$)|[A-Za-z0-9_-]+:(?: |$))", re.MULTILINE)
+JOB_HEADER = re.compile(r"^  ([A-Za-z0-9_-]+):[ \t]*(?:#.*)?\n", re.MULTILINE)
+
+
+def workflow_files(folder: pathlib.Path = WORKFLOWS) -> list[pathlib.Path]:
+    """Every workflow GitHub runs from `folder`: its *.yml and *.yaml regular
+    files. A directory or a link with such a name is not a workflow."""
+    return sorted(
+        path
+        for suffix in WORKFLOW_SUFFIXES
+        for path in folder.glob(f"*{suffix}")
+        if path.is_file() and not path.is_symlink()
+    )
+
+
+def workflow_jobs(workflow: str) -> dict[str, str]:
+    """Map each job id to the text of its body. Jobs are read only inside the
+    top-level `jobs:` block, which ends at the next top-level key. A workflow
+    with no job at two-space indent is an error, so a check over every job
+    cannot pass on none."""
+    block = header_line("", "jobs").search(workflow)
+    if block is None:
+        raise AssertionError("the workflow has no jobs: block")
+    later_key = TOP_LEVEL_KEY.search(workflow, block.end())
+    body = workflow[block.end() : len(workflow) if later_key is None else later_key.start()]
+    parts = JOB_HEADER.split(body)
+    found = dict(zip(parts[1::2], parts[2::2]))
+    if not found:
+        raise AssertionError("the workflow's jobs: block has no job at two-space indent")
+    return found
 
 
 def step_end(workflow: str, body_start: int) -> int:
@@ -34,16 +68,29 @@ def header_line(indent: str, key: str) -> re.Pattern[str]:
     return re.compile(rf"^{indent}{re.escape(key)}:(?: .*)?$\n?", re.MULTILINE)
 
 
+def top_level_span(workflow: str, key: str) -> tuple[int, int]:
+    """Return where the block of top-level `key` starts and ends: after its
+    header line, up to the next top-level key. Blank lines and comments at
+    column 0 stay in the block."""
+    header = header_line("", key).search(workflow)
+    if header is None:
+        raise AssertionError(f"the workflow has no top-level '{key}'")
+    later_key = TOP_LEVEL_KEY.search(workflow, header.end())
+    return header.end(), len(workflow) if later_key is None else later_key.start()
+
+
+def top_level_block(workflow: str, key: str) -> str:
+    """Return the text of top-level `key`'s block after its header line."""
+    start, end = top_level_span(workflow, key)
+    return workflow[start:end]
+
+
 def workflow_job_span(workflow: str, name: str) -> tuple[int, int]:
     """Return where the body of job `name` starts and ends. The job header is
     searched only inside the top-level `jobs:` block, and the body runs up to
     the next job header or top-level key."""
-    jobs = header_line("", "jobs").search(workflow)
-    if jobs is None:
-        raise AssertionError("the workflow has no jobs: block")
-    later_key = TOP_LEVEL_KEY.search(workflow, jobs.end())
-    jobs_end = len(workflow) if later_key is None else later_key.start()
-    header = header_line("  ", name).search(workflow, jobs.end(), jobs_end)
+    jobs_start, jobs_end = top_level_span(workflow, "jobs")
+    header = header_line("  ", name).search(workflow, jobs_start, jobs_end)
     if header is None:
         raise AssertionError(f"the workflow has no {name} job")
     end = JOB_END.search(workflow, header.end(), jobs_end)

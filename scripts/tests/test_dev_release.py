@@ -9,7 +9,7 @@ import tempfile
 import textwrap
 import unittest
 
-from scripts.tests.workflow_text import comment_out, has_line
+from scripts.tests.workflow_text import comment_out, has_line, top_level_block
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -113,17 +113,9 @@ for page in pages if paginate else pages[:1]:
 '''
 
 
-def top_level_block(workflow: str, key: str) -> str:
-    # Each line of the block is blank or indented; the next top-level key ends it.
-    match = re.search(rf"^{re.escape(key)}:\n((?:(?:[ \t].*)?\n)*)", workflow, re.MULTILINE)
-    if match is None:
-        raise AssertionError(f"the workflow has no top-level '{key}'")
-    return match.group(1)
-
-
 def jobs(workflow: str) -> dict[str, str]:
     body = top_level_block(workflow, "jobs")
-    parts = re.split(r"^  ([A-Za-z0-9_-]+):(?: .*)?\n", body, flags=re.MULTILINE)
+    parts = re.split(r"^  ([A-Za-z0-9_-]+):(?: .*)?$\n?", body, flags=re.MULTILINE)
     return dict(zip(parts[1::2], parts[2::2]))
 
 
@@ -169,6 +161,25 @@ class WorkflowJobsTests(unittest.TestCase):
             {"plain": "    runs-on: a\n", "spaced": "    runs-on: b\n", "commented": "    runs-on: c\n"},
             jobs(workflow),
         )
+
+    def test_jobs_reads_a_commented_jobs_line_and_an_empty_last_job(self) -> None:
+        workflow = (
+            "jobs:  # every job\n"
+            "  first:\n"
+            "    runs-on: a\n"
+            "# a comment at column 0 does not end the jobs block\n"
+            "  last:"
+        )
+        self.assertEqual(
+            {"first": "    runs-on: a\n# a comment at column 0 does not end the jobs block\n", "last": ""},
+            jobs(workflow),
+        )
+
+    def test_top_level_block_reads_a_header_with_a_trailing_space_or_a_comment(self) -> None:
+        for name, header in (("a trailing space", "concurrency: \n"), ("a comment", "concurrency:  # one at a time\n")):
+            with self.subTest(header=name):
+                workflow = header + "  group: g\njobs:\n  publish:\n    runs-on: a\n"
+                self.assertEqual("  group: g\n", top_level_block(workflow, "concurrency"))
 
 
 class DevReleaseScheduleTests(unittest.TestCase):
