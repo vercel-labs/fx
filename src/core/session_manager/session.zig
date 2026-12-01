@@ -290,7 +290,9 @@ pub const Session = struct {
         log: LogStamp,
     };
 
-    /// `folder`, called with the session's mutex held for the whole read.
+    /// The state, the host flag, and the log stamp one index entry is built
+    /// from, all read with the session's mutex held, so they cannot come
+    /// from two different moments (D107).
     pub fn indexSnapshot(session: *Session, gpa: std.mem.Allocator) error{OutOfMemory}!IndexSnapshot {
         const io = session.env.s.io;
         session.mutex.lockUncancelable(io);
@@ -372,14 +374,6 @@ pub const Session = struct {
     /// is no host's work (D104).
     fn moveTime(session: *Session, ts: u64) void {
         session.updated_ms = @max(ts, session.created_ms orelse 0);
-    }
-
-    /// Whether the host using this handle worked in the session (`worked`).
-    pub fn workedIn(session: *Session) bool {
-        const io = session.env.s.io;
-        session.mutex.lockUncancelable(io);
-        defer session.mutex.unlock(io);
-        return session.worked;
     }
 
     /// `wrote`, when `bodies` hold an activity line that the host wrote.
@@ -1034,16 +1028,18 @@ pub const Session = struct {
                     session.observe(.closed);
                     result = session.syncThrough(session.state.last_seq);
                 } else |err| result = err;
-                // The entry a close writes describes the log as the close
-                // leaves it, so its stamp is taken now, while the file is
-                // still open (D107). A failed close keeps whatever the last
-                // write left, which is the truth about this log.
-                session.closed_log = stampOfLog(session.env.s, live.log.file);
                 const resources = switch (session.phase) {
                     .live => |l| l,
                     .failed => |l| l.?,
                     else => unreachable,
                 };
+                // The entry a close writes describes the log as the close
+                // leaves it, so its stamp is taken now, while the file is
+                // still open (D107). A failed close keeps whatever the last
+                // write left, which is the truth about this log. The arm is
+                // read after the switch, because a failed write moves the
+                // session from `.live` to `.failed`.
+                session.closed_log = stampOfLog(session.env.s, resources.log.file);
                 session.env.s.clearLockPid(resources.lock);
                 session.release(resources);
                 session.phase = .closed;
