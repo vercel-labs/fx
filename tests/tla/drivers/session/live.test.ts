@@ -182,7 +182,10 @@ class Profile {
     if (!existsSync(this.store())) return [];
     return readdirSync(this.store()).filter((id) => {
       const log = join(this.store(), id, "log.jsonl");
-      return existsSync(log) && JSON.parse(readFileSync(log, "utf8").split("\n", 1)[0]!).role === "root";
+      if (!existsSync(log)) return false;
+      const text = readFileSync(log, "utf8");
+      const first = parseCompleteJsonlLines(text.slice(0, text.indexOf("\n") + 1))[0];
+      return first !== undefined && first.role === "root";
     });
   }
 
