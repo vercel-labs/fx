@@ -544,9 +544,16 @@ pub fn Runtime(comptime App: type) type {
                 };
             }
             const target = resolved_target orelse shared_theme.builtin(light);
+            const prior_rgb = ui_render.activeTerminalBackground();
 
+            // Sent messages draw from the active styles, so the new theme goes
+            // in before the retint rebuilds the transcript from its entries.
+            ui_render.applyTheme(target, rgb);
+            app.shell.setCommandOutputRenderPolicy(shellStyles());
             app.shell.retintEntriesForTheme(app.alloc, prior_theme, target) catch |err| {
-                debug_trace.logf("theme", "theme_transcript_retint_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("theme", "theme_transcript_retint_failed err={s} kept=old_colors", .{@errorName(err)});
+                ui_render.applyTheme(prior_theme, prior_rgb);
+                app.shell.setCommandOutputRenderPolicy(shellStyles());
                 return;
             };
             app.pacer.retintForTheme(app.alloc, prior_theme, target) catch |err| {
@@ -556,13 +563,24 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasField(App, "child_agents") and @hasField(App, "main_screen")) {
                 @import("app_agents_runtime.zig").Runtime(App).retintHiddenScreens(app, prior_theme, target);
             }
-            if (resolved_target) |resolved| {
-                ui_render.applyTheme(resolved, rgb);
-            } else {
-                ui_render.initTheme(light, rgb);
+            try redrawTranscriptsInNewStyles(app, "transcript_redrawn_in_new_theme");
+        }
+
+        /// Draws every transcript again after a change to how its entries
+        /// draw, such as a new theme, a new terminal background, or the
+        /// `message_background` setting. A change that keeps the transcript's
+        /// content leaves its drawn rows and cached renders current, so each
+        /// transcript is drawn again from its entries, hidden agents' too,
+        /// and the terminal is redrawn with its scrollback.
+        pub fn redrawTranscriptsInNewStyles(app: *App, reason: []const u8) !void {
+            app.shell.redrawEntriesInActiveStyles(app.alloc) catch |err| {
+                debug_trace.logf("theme", "styles_redraw_failed err={s} kept=old_rows reason={s}", .{ @errorName(err), reason });
+            };
+            app.shell.markTranscriptContentDirty();
+            if (comptime @hasField(App, "child_agents") and @hasField(App, "main_screen")) {
+                @import("app_agents_runtime.zig").Runtime(App).redrawHiddenTranscripts(app);
             }
-            app.shell.setCommandOutputRenderPolicy(shellStyles());
-            debug_trace.logf("theme", "event=theme_change_redraw dropped=terminal_screen_and_scrollback reason=transcript_redrawn_in_new_theme", .{});
+            debug_trace.logf("theme", "event=theme_change_redraw dropped=terminal_screen_and_scrollback reason={s}", .{reason});
             try app.shell.requestTerminalReset(&app.metrics);
             app.shell.render_requests.request(.transcript);
         }
@@ -729,7 +747,7 @@ pub fn Runtime(comptime App: type) type {
             const visible_effort = if (effort_command_preview) |effort|
                 effort
             else if (pending_model != null and model_supports_effort)
-                pendingPickerEffort(app, visible_model, model_query, app.input_runtime.picker.model_picker_effort_index)
+                pendingPickerEffort(visible_capabilities, model_query, app.input_runtime.picker.model_picker_effort_index)
             else if (active_capabilities_pending or model_capabilities.reasoningEffortSupported(visible_capabilities, agent.effort))
                 agent.effort
             else
@@ -752,7 +770,9 @@ pub fn Runtime(comptime App: type) type {
                     app_permission_runtime.Runtime(App).yoloWarningActive(app)
                 else
                     false;
-            const settings_snapshot = app_commands.settingsCatalogSnapshot(app);
+            // The settings menu reads the screen model's capabilities, which are the visible ones unless a picker shows another model.
+            const settings_capabilities = if (std.mem.eql(u8, visible_model, provider_runtime.model(app))) visible_capabilities else null;
+            const settings_snapshot = app_commands.settingsCatalogSnapshotFrom(app, settings_capabilities);
             const now_ms = io_mod.milliTimestamp();
             var visible_stream = agent.stream;
             if (visible_stream.active) {
@@ -783,7 +803,7 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
 
-            var statusline = buildStatuslineItems(app, agent, visible_model);
+            var statusline = buildStatuslineItems(app, agent, visible_capabilities);
             statusline.ultrafast_indicator_active = if (pending_model != null)
                 visible_capabilities.supports_ultrafast_mode and std.mem.eql(u8, pendingPickerSpeed(model_query, app.input_runtime.picker.model_picker_fast_index), "ultrafast")
             else if (comptime @hasField(@TypeOf(agent.worker), "agent_turn_settings"))
@@ -963,8 +983,7 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
-        fn pendingPickerEffort(app: *App, model: []const u8, query: ?picker_state.ModelPickerQuery, effort_index: usize) types.ReasoningEffort {
-            const capabilities = model_capabilities.resolveForApp(App, app, model);
+        fn pendingPickerEffort(capabilities: model_capabilities.Capabilities, query: ?picker_state.ModelPickerQuery, effort_index: usize) types.ReasoningEffort {
             if (query) |picker_query| {
                 if (picker_query.stage == .effort) {
                     const typed = std.mem.trim(u8, picker_query.query, " \t");
@@ -979,7 +998,7 @@ pub fn Runtime(comptime App: type) type {
         fn buildStatuslineItems(
             app: *App,
             agent: *AppAgent,
-            visible_model: []const u8,
+            visible_capabilities: model_capabilities.Capabilities,
         ) ui_render.StatuslineItems {
             var items: ui_render.StatuslineItems = .{};
             if (comptime @hasField(App, "workspace_identity") and
@@ -994,7 +1013,7 @@ pub fn Runtime(comptime App: type) type {
             }
             if (app.statusline_context) {
                 items.context_used = agents.loadTotal(&agent.total_input_tokens);
-                items.context_total = model_capabilities.resolveForApp(App, app, visible_model).context_window;
+                items.context_total = visible_capabilities.context_window;
             }
             if (comptime @hasField(App, "statusline_session")) {
                 if (app.statusline_session) {
@@ -3420,6 +3439,150 @@ fn pendingSteeringRowsAfterReset(alloc: std.mem.Allocator, rows: u16, tail: Tran
     return rewritePublicationText(alloc, app.shell.shadow_vt.?, "");
 }
 
+/// Sends "run the tests", paints it, runs `change`, and paints again.
+/// Returns the screen a terminal shows after both frames.
+fn sentMessageScreenAfter(alloc: std.mem.Allocator, comptime change: fn (*CoordinatorTestApp) anyerror!void) !vt_emulator.Grid {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "sent-message.log", .{ .read = true });
+    defer file.close(std.testing.io);
+    const rows: u16 = 12;
+    var app = CoordinatorTestApp{
+        .alloc = alloc,
+        .shell = .{ .stdout_file = file, .layout = .{ .cols = 80, .rows = rows, .content_bottom = rows - 4, .divider_top_row = rows - 3, .input_row = rows - 2, .divider_bottom_row = rows - 1, .hint_row = rows } },
+    };
+    defer app.deinit();
+    try app.selected_model.appendSlice(alloc, "test-model");
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    const prompt = try alloc.dupe(u8, "run the tests");
+    defer alloc.free(prompt);
+    _ = try app.shell.writeUserPromptCard(alloc, &app.metrics, .{ .text = prompt }, true, &.{});
+    app.shell.render_requests.request(.first_frame);
+    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    // The turn goes on as a live one does: an answer, its summary, and a
+    // notice, each painted, so the prompt's rows are committed history.
+    _ = try app.shell.streamAssistantChunk(alloc, &app.metrics, "  the tests pass\n");
+    try flushTestTranscriptFrame(&app);
+    _ = try app.shell.appendRawTranscriptEntryClassified(alloc, "  0s (↑4 ↓5)\n", .turn_summary);
+    try flushTestTranscriptFrame(&app);
+    _ = try app.shell.appendSemanticNotice(alloc, .{ .topic = "settings", .tone = .neutral, .body = "saved" });
+    try flushTestTranscriptFrame(&app);
+
+    try change(&app);
+    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+
+    const bytes = try alloc.alloc(u8, @intCast(try file.length(std.testing.io)));
+    defer alloc.free(bytes);
+    _ = try file.readPositionalAll(std.testing.io, bytes, 0);
+    var screen = try vt_emulator.Grid.init(alloc, 80, rows);
+    errdefer screen.deinit();
+    try screen.feed(bytes);
+    return screen;
+}
+
+fn flushTestTranscriptFrame(app: *CoordinatorTestApp) !void {
+    app.shell.render_requests.request(.transcript);
+    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(app, app.agent());
+}
+
+/// The row whose first cell is the sent message's rail.
+fn sentMessageRow(screen: *const vt_emulator.Grid) !u16 {
+    var row: u16 = 1;
+    while (row <= screen.rows) : (row += 1) {
+        const cell = screen.cellAt(row, 1).?;
+        if (cell.codepoint == '┃' and screen.cellAt(row, 3).?.codepoint == 'r') return row;
+    }
+    return error.TestExpectedSentMessage;
+}
+
+/// Every cell from the column after the rail to the column before the right
+/// edge has `fill`, and the rail's column and the last one keep the
+/// terminal's background.
+fn expectSentMessageFill(screen: *const vt_emulator.Grid, fill: vt_emulator.Color) !void {
+    const row = try sentMessageRow(screen);
+    try std.testing.expect(screen.cellAt(row, 1).?.style.bg.eql(.default));
+    var col: u16 = 2;
+    while (col < screen.cols) : (col += 1) {
+        try std.testing.expect(screen.cellAt(row, col).?.style.bg.eql(fill));
+    }
+    try std.testing.expect(screen.cellAt(row, screen.cols).?.style.bg.eql(.default));
+}
+
+test "a new terminal background on the same side repaints sent messages in its fill" {
+    const alloc = std.testing.allocator;
+    ui_render.setTruecolorSupport(true);
+    ui_render.initTheme(false, .{ .r = 20, .g = 80, .b = 140 });
+    ui_render.setMessageBackground(true);
+    defer {
+        ui_render.setMessageBackground(false);
+        ui_render.initTheme(false, null);
+    }
+    const Change = struct {
+        fn run(app: *CoordinatorTestApp) !void {
+            try Runtime(CoordinatorTestApp).applyThemeUpdate(app, false, .{ .r = 60, .g = 20, .b = 20 });
+        }
+    };
+    var screen = try sentMessageScreenAfter(alloc, Change.run);
+    defer screen.deinit();
+    // The new background tinted 8% toward white, not the old one's 38;94;149.
+    try expectSentMessageFill(&screen, .{ .rgb = .{ .r = 75, .g = 38, .b = 38 } });
+}
+
+test "a theme change to the other side repaints sent messages in its fill" {
+    const alloc = std.testing.allocator;
+    ui_render.setTruecolorSupport(true);
+    ui_render.initTheme(false, .{ .r = 20, .g = 80, .b = 140 });
+    ui_render.setMessageBackground(true);
+    defer {
+        ui_render.setMessageBackground(false);
+        ui_render.initTheme(false, null);
+    }
+    const Change = struct {
+        fn run(app: *CoordinatorTestApp) !void {
+            try Runtime(CoordinatorTestApp).applyThemeUpdate(app, true, .{ .r = 255, .g = 255, .b = 255 });
+        }
+    };
+    var screen = try sentMessageScreenAfter(alloc, Change.run);
+    defer screen.deinit();
+    try expectSentMessageFill(&screen, .{ .rgb = .{ .r = 242, .g = 242, .b = 242 } });
+    try std.testing.expect(screen.cellAt(try sentMessageRow(&screen), 1).?.style.fg.eql(.{ .indexed = 235 }));
+}
+
+test "turning the message background on repaints the sent messages on screen at once" {
+    const alloc = std.testing.allocator;
+    ui_render.setTruecolorSupport(false);
+    ui_render.initTheme(false, .{ .r = 30, .g = 30, .b = 30 });
+    defer {
+        ui_render.setMessageBackground(false);
+        ui_render.setTruecolorSupport(true);
+        ui_render.initTheme(false, null);
+    }
+    const TurnOn = struct {
+        fn run(app: *CoordinatorTestApp) !void {
+            ui_render.setMessageBackground(true);
+            try Runtime(CoordinatorTestApp).redrawTranscriptsInNewStyles(app, "test");
+        }
+    };
+    var on = try sentMessageScreenAfter(alloc, TurnOn.run);
+    defer on.deinit();
+    try expectSentMessageFill(&on, .{ .indexed = 236 });
+
+    const TurnOff = struct {
+        fn run(app: *CoordinatorTestApp) !void {
+            ui_render.setMessageBackground(false);
+            try Runtime(CoordinatorTestApp).redrawTranscriptsInNewStyles(app, "test");
+        }
+    };
+    ui_render.setMessageBackground(true);
+    var off = try sentMessageScreenAfter(alloc, TurnOff.run);
+    defer off.deinit();
+    try expectSentMessageFill(&off, .default);
+}
+
 test "pending steering keeps every row above the thinking row after a terminal reset" {
     const alloc = std.testing.allocator;
     const activity_and_footer = "\n• Thinking\n\n┃\n\nrun /login · ask · test-model\n";
@@ -4475,6 +4638,10 @@ const CoordinatorTestPacer = struct {
         if (self.real) |*p| return p.takeDeferredSaveFailure();
         return null;
     }
+
+    pub fn retintForTheme(self: *CoordinatorTestPacer, alloc: std.mem.Allocator, from: shared_theme.Theme, to: shared_theme.Theme) !void {
+        if (self.real) |*p| try p.retintForTheme(alloc, from, to);
+    }
 };
 
 const coordinator_test_slash_specs = [_]command_specs.SlashSpec{.{
@@ -4556,6 +4723,7 @@ const CoordinatorTestApp = struct {
     terminal_client: CoordinatorTestTerminalClient = .{},
     file_completion_values: []const file_index.SearchResult = &.{},
     file_completion_calls: usize = 0,
+    capability_reads: usize = 0,
     pending_frame_commits: usize = 0,
 
     pub fn notePendingFrameCommitted(self: *CoordinatorTestApp, _: anytype) void {
@@ -4619,6 +4787,7 @@ const CoordinatorTestApp = struct {
     }
 
     pub fn resolvedModelCapabilities(self: *CoordinatorTestApp, model: []const u8) model_capabilities.Capabilities {
+        self.capability_reads += 1;
         var fallback = model_capabilities.Capabilities{
             .context_window = 1_000_000,
             .catalog_loading = self.model_cache_loading,
@@ -5241,6 +5410,62 @@ test "core.app_render_runtime keeps configured controls visible while model capa
     );
 }
 
+test "core.app_render_runtime hides an effort a listed model does not offer while its catalog reloads" {
+    const alloc = std.testing.allocator;
+    var app = CoordinatorTestApp{
+        .alloc = alloc,
+        .shell = .{},
+        .model_cache_loading = true,
+        .gateway_metadata_model = "anthropic/claude-opus-4.8",
+        .main_agent = .{ .effort = types.ReasoningEffort.literal("xhigh") },
+    };
+    defer app.deinit();
+    try app.selected_model.appendSlice(alloc, "anthropic/claude-opus-4.8");
+
+    var upgrade_status_buf: [64]u8 = undefined;
+
+    var waiting_note_buf: [128]u8 = undefined;
+    const steering: SteeringProjection = .{};
+    const ctx = Runtime(CoordinatorTestApp).footerContext(
+        &app,
+        (&app).agent(),
+        &upgrade_status_buf,
+        &waiting_note_buf,
+        0,
+        &steering,
+    );
+
+    // The listed model offers no levels, so the catalog's reload is not a reason to show the chosen one.
+    try std.testing.expect(!ctx.model_supports_effort);
+    try std.testing.expectEqual(types.ReasoningEffort.auto, ctx.effort);
+}
+
+test "core.app_render_runtime reads the active model's capabilities once for the footer" {
+    const alloc = std.testing.allocator;
+    var app = CoordinatorTestApp{
+        .alloc = alloc,
+        .shell = .{},
+        .statusline_context = true,
+    };
+    defer app.deinit();
+    try app.selected_model.appendSlice(alloc, "anthropic/claude-opus-4.8");
+
+    var upgrade_status_buf: [64]u8 = undefined;
+
+    var waiting_note_buf: [128]u8 = undefined;
+    const steering: SteeringProjection = .{};
+    _ = Runtime(CoordinatorTestApp).footerContext(
+        &app,
+        (&app).agent(),
+        &upgrade_status_buf,
+        &waiting_note_buf,
+        0,
+        &steering,
+    );
+
+    try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
+}
+
 test "core.app_render_runtime keeps Kimi fast indicator stable across catalog hydration" {
     const cases = [_]struct {
         model: []const u8,
@@ -5388,7 +5613,7 @@ test "core.app_render_runtime projects Opus 4.8 one million token context to foo
     const statusline = Runtime(CoordinatorTestApp).buildStatuslineItems(
         &app,
         (&app).agent(),
-        "anthropic/claude-opus-4.8",
+        model_capabilities.resolveForApp(CoordinatorTestApp, &app, "anthropic/claude-opus-4.8"),
     );
     try std.testing.expectEqual(@as(u64, 43_000), statusline.context_used);
     try std.testing.expectEqual(@as(?u32, 1_000_000), statusline.context_total);
@@ -5424,7 +5649,7 @@ test "core.app_render_runtime uses Gateway context window from resolved capabili
     const statusline = Runtime(CoordinatorTestApp).buildStatuslineItems(
         &app,
         (&app).agent(),
-        "provider/new-long-context",
+        model_capabilities.resolveForApp(CoordinatorTestApp, &app, "provider/new-long-context"),
     );
     try std.testing.expectEqual(@as(u64, 12_000), statusline.context_used);
     try std.testing.expectEqual(@as(?u32, 750_000), statusline.context_total);

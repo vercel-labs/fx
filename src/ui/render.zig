@@ -132,6 +132,21 @@ pub fn applyTheme(theme: shared_theme.Theme, terminal_bg: ?TerminalRgb) void {
     user_message_card.applyTheme(theme, terminal_bg, truecolor_enabled);
 }
 
+/// The background color the active theme was applied with.
+pub fn activeTerminalBackground() ?TerminalRgb {
+    return active_terminal_background;
+}
+
+/// The `message_background` setting: whether sent and queued messages draw
+/// on a fill. Off draws them with the rail only.
+pub fn setMessageBackground(enabled: bool) void {
+    user_message_card.setFillEnabled(enabled);
+}
+
+pub fn messageBackgroundEnabled() bool {
+    return user_message_card.fillEnabled();
+}
+
 pub fn themeNeedsUpdate(light: bool, terminal_bg: ?TerminalRgb) bool {
     if (light != is_light) return true;
     const background = terminal_bg orelse return false;

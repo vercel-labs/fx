@@ -947,3 +947,7 @@ test "a setup API reply parses or is refused, and a parsed id is non-empty and b
         .corpus = &(@import("fuzz_seed").slices(reply_seeds) ++ @import("fuzz_corpus").vercel_setup_reply.*),
     });
 }
+
+test "every saved input of the vercel_setup_reply fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vercel_setup_reply);
+}
