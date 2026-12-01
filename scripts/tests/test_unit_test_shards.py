@@ -5,6 +5,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 from scripts import unit_test_shards as shards
@@ -85,6 +86,47 @@ def session_manager_src(root: pathlib.Path) -> pathlib.Path:
     for name in ("storage", "storage_fault", "trace"):
         write_zig(src, f"core/session_manager/{name}.zig", f'test "{name}" {{}}\n')
     return src
+
+
+IMPORTS_WRITE = "python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig"
+SHARD_BUILD = 'zig build "$step"'
+SHARD_CHECK = "python3 -m scripts.unit_test_shards check"
+
+
+def with_line_commented(ci: str, needle: str) -> str:
+    """`ci` with the one line that holds `needle` commented out."""
+    lines = [line for line in ci.splitlines(keepends=True) if needle in line]
+    if len(lines) != 1:
+        raise AssertionError(f"expected one line with {needle!r}, found {len(lines)}")
+    return ci.replace(lines[0], "# " + lines[0])
+
+
+def write_and_build_offsets(ci: str) -> tuple[int, int]:
+    """The offsets of the imports write and the shard build in the Test step, with
+    `#` comments removed; -1 for one that is missing."""
+    ci = shards._without_comments(ci, shards._YAML_COMMENT)
+    test_step = ci[ci.index("  zig_mode:\n") :]
+    test_step = test_step[test_step.index("      - name: Test\n") :]
+    return test_step.find(IMPORTS_WRITE), test_step.find(SHARD_BUILD)
+
+
+def shard_run_problems(ci: str) -> list[str]:
+    """What the CI workflow lacks to run every unit shard and the check, with `#`
+    comments removed. An empty list means it has all of them."""
+    ci = shards._without_comments(ci, shards._YAML_COMMENT)
+    found = []
+    if "scripts.tests.test_unit_test_shards" not in ci:
+        found.append("does not run scripts.tests.test_unit_test_shards")
+    if SHARD_CHECK not in ci:
+        found.append(f"does not run {SHARD_CHECK!r}")
+    count = re.search(r"UNIT_SHARD_COUNT: (\d+)", ci)
+    if count is None:
+        found.append("does not set UNIT_SHARD_COUNT")
+    else:
+        indexes = re.findall(r"^          - shard: (\d+)$", ci, re.MULTILINE)
+        if indexes != [str(i) for i in range(int(count.group(1)))]:
+            found.append(f"runs shards {indexes}, not every one of {count.group(1)}")
+    return found
 
 
 class UnitTestShardTests(unittest.TestCase):
@@ -235,13 +277,17 @@ class UnitTestShardTests(unittest.TestCase):
 
     def test_each_unit_shard_writes_the_imports_file_before_it_builds(self) -> None:
         ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        test_step = ci[ci.index("  zig_mode:\n") :]
-        test_step = test_step[test_step.index("      - name: Test\n") :]
-        write = test_step.find("python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig")
-        build = test_step.find('zig build "$step"')
+        write, build = write_and_build_offsets(ci)
         self.assertNotEqual(-1, write)
         self.assertNotEqual(-1, build)
         self.assertLess(write, build)
+
+    def test_a_commented_out_write_or_build_line_does_not_count(self) -> None:
+        ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        for line in (IMPORTS_WRITE, SHARD_BUILD):
+            with self.subTest(line=line):
+                write, build = write_and_build_offsets(with_line_commented(ci, line))
+                self.assertEqual(-1, write if line == IMPORTS_WRITE else build)
 
     def test_the_real_imports_file_names_no_gone_file_and_skips_other_builds(self) -> None:
         self.assertEqual([], shards.imports_problems())
@@ -323,12 +369,13 @@ class UnitTestShardTests(unittest.TestCase):
 
     def test_ci_runs_each_shard_and_the_check(self) -> None:
         ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        self.assertIn("scripts.tests.test_unit_test_shards", ci)
-        self.assertIn("python3 -m scripts.unit_test_shards check", ci)
-        count = re.search(r"UNIT_SHARD_COUNT: (\d+)", ci)
-        self.assertIsNotNone(count)
-        indexes = re.findall(r"^          - shard: (\d+)$", ci, re.MULTILINE)
-        self.assertEqual([str(i) for i in range(int(count.group(1)))], indexes)
+        self.assertEqual([], shard_run_problems(ci))
+
+    def test_a_commented_out_ci_line_does_not_run_the_shards_or_the_check(self) -> None:
+        ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        for needle in ("scripts.tests.test_unit_test_shards", SHARD_CHECK, "- shard: 1"):
+            with self.subTest(needle=needle):
+                self.assertNotEqual([], shard_run_problems(with_line_commented(ci, needle)))
 
     def test_valid_outside_entry_passes_build_proof(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -418,6 +465,20 @@ class UnitTestShardTests(unittest.TestCase):
         ci_yml = 'echo "# not a comment"; if [ "$UNIT_SHARD" = 0 ]; then\n  step="test"\nzig build "$step"\n'
         found = shards.outside_problems({}, build_zig_text=SESSION_BUILD_ZIG, ci_yml_text=ci_yml)
         self.assertEqual([], found)
+
+    def test_a_hash_inside_a_single_quoted_string_does_not_hide_the_check(self) -> None:
+        ci_yml = 'if [ "$UNIT_SHARD" = 0 ]; then\n  echo \'a # b\'; step="test"\nfi\nzig build "$step"\n'
+        found = shards.outside_problems({}, build_zig_text=SESSION_BUILD_ZIG, ci_yml_text=ci_yml)
+        self.assertEqual([], found)
+
+    def test_a_longer_name_does_not_satisfy_the_shard_zero_check(self) -> None:
+        for ci_yml in (
+            'if [ "$UNIT_SHARD" = 0 ]; then\n  mystep="test"\nfi\nzig build "$step"\n',
+            'if [ "$UNIT_SHARD" = 0 ]; then\n  step="test"\nfi\nmyzig build "$step"\n',
+        ):
+            with self.subTest(ci_yml=ci_yml):
+                found = shards.outside_problems({}, build_zig_text=SESSION_BUILD_ZIG, ci_yml_text=ci_yml)
+                self.assertEqual([CI_MESSAGE], found)
 
     def test_a_missing_build_zig_snippet_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -576,6 +637,30 @@ class UnitTestShardTests(unittest.TestCase):
             write_zig(src, "core/b.zig", 'test "b" {}\n')
             reachable = shards._reachable_zig_files(src, "core/a.zig")
         self.assertEqual({"core/a.zig", "core/b.zig"}, reachable)
+
+    def test_a_char_literal_quote_does_not_hide_a_comment_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp) / "src"
+            write_zig(src, "core/a.zig", 'const q = \'"\'; // @import("dead.zig")\ntest "a" {}\n')
+            write_zig(src, "core/dead.zig", 'test "dead" {}\n')
+            reachable = shards._reachable_zig_files(src, "core/a.zig")
+        self.assertEqual({"core/a.zig"}, reachable)
+
+    def test_comment_stripping_is_linear_on_unclosed_quotes(self) -> None:
+        # Each input is one line of 50,000 unclosed quote pairs. A pattern that
+        # retries from every quote in the line takes seconds, so one generous
+        # bound catches that without flaking on a busy CI runner.
+        cases = {
+            "unclosed double quotes": '"\\' * 50_000 + "\n",
+            "a single quote before each double quote": "'\"\\" * 50_000 + "\n",
+        }
+        for label, text in cases.items():
+            for name, pattern in (("zig", shards._ZIG_COMMENT), ("yaml", shards._YAML_COMMENT)):
+                with self.subTest(label=label, pattern=name):
+                    start = time.perf_counter()
+                    shards._without_comments(text, pattern)
+                    elapsed = time.perf_counter() - start
+                    self.assertLess(elapsed, 2.0, f"{name} on {label} took {elapsed:.2f} s")
 
 
 if __name__ == "__main__":
