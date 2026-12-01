@@ -1951,16 +1951,16 @@ pub fn Bindings(comptime App: type) type {
                 const InputRuntime = @TypeOf(app.input_runtime);
                 if (comptime @hasField(InputRuntime, "model_picker_draft")) {
                     if (app.input_runtime.card_model_picker_draft != null) return;
-                    if (app.input_runtime.model_picker_draft != null) {
-                        // Main's own Ctrl+P picker already serves main's
-                        // worker. A hidden subagent's prompt takes the
-                        // composer, so the Ctrl+P flow gives its draft back.
-                        if (agent.role != .subagent) return;
-                        debug_trace.logf("input", "model picker closed and its query cleared reason={s} query_bytes={d}", .{ reason, app.input_runtime.edit_state.input.items.len });
-                        _ = app.input_runtime.restoreShortcutModelPickerDraft(app.alloc);
-                    }
+                    // Main's own Ctrl+P picker already serves main's worker.
+                    if (app.input_runtime.model_picker_draft != null and agent.role != .subagent) return;
                 }
                 input_completion_runtime.CompletionRuntime(App).closeComposerMenusForPicker(app, reason);
+                // A hidden subagent's prompt takes the composer, so a Ctrl+P
+                // flow gives its draft back once its query is cleared above,
+                // as `openModelPickerForAgent` does.
+                if (comptime @hasField(InputRuntime, "model_picker_draft")) {
+                    if (app.input_runtime.model_picker_draft != null) _ = app.input_runtime.restoreShortcutModelPickerDraft(app.alloc);
+                }
                 try provider_picker_runtime.Runtime(App).openGoogleApiKeyPrompt(app);
             }
         }

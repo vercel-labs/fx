@@ -141,6 +141,8 @@ Crash ==
 \* does not hold (D107).
 Repair(s) ==
     /\ MaxTurns > 0
+    /\ s \in Indexed
+    /\ dir[s] = "live"
     /\ s \in dropped
     /\ index' = Append(index, [id |-> s, op |-> "put", turns |-> logTurns[s]])
     /\ dropped' = dropped \ {s}

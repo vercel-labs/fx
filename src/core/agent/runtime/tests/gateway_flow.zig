@@ -5025,6 +5025,75 @@ test "cancelled automatic compaction is retried by the next prompt" {
     try std.testing.expectEqualStrings("AUTOMATIC_COMPACTION_FOLLOW_UP_OK", hooks.finish_assistant_text.?);
 }
 
+test "a cancel during the compaction's follow-up keeps the compaction and the cancelled prompt" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(result_dir);
+
+    const model = "provider/cancelled-follow-up";
+    const available_overrides = [_]ModelCapabilityOverride{.{
+        .model = model,
+        .capabilities = .{ .context_window = 45_000 },
+    }};
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    hooks.available_capability_overrides = &available_overrides;
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.tool_result_dir = result_dir;
+    // A tool call is work the notes must cover, and its large output puts
+    // the first request past the compaction point.
+    const output = "FOLLOW_UP_BUILD_OUTPUT\n" ++ text_utils.repeat("b", 150_000);
+    var calls = [_]ToolCall{toolCall("build-1", "shell", "{\"command\":\"make\"}")};
+    var results = [_]types.PersistedToolResult{.{
+        .tool_call_id = @constCast("build-1"),
+        .tool_name = @constCast("shell"),
+        .status = .success,
+        .output = @constCast(output),
+        .output_bytes = output.len,
+        .stored_output_bytes = output.len,
+    }};
+    var old_steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
+    var history = [_]HistoryTurn{
+        .{ .assistant = .{
+            .user = .{ .text = @constCast("FOLLOW_UP_HISTORY_USER") },
+            .assistant = @constCast("FOLLOW_UP_HISTORY_FINAL"),
+            .execution = .{ .tool_steps = &old_steps },
+        } },
+        .{ .assistant = .{
+            .user = .{ .text = @constCast("FOLLOW_UP_RECENT_USER") },
+            .assistant = @constCast("FOLLOW_UP_RECENT_ASSISTANT"),
+        } },
+    };
+    var job = fixture.job();
+    job.prompt = @constCast("FOLLOW_UP_CANCELLED_PROMPT");
+    job.model = @constCast(model);
+    job.history = &history;
+    // The first notes skip turn 1, so fx asks a follow-up for it, and the
+    // person cancels while that request waits.
+    const completions = [_]FakeCompletion{
+        .{ .content = "Facts:\nF1 (T1): the build ran" },
+        .{ .cancel_before_output = true },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    // No request of the turn's own went out after the summary.
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try expectNotesAfterConversation(&gateway, 0, 0);
+    try expectBodyContains(&gateway, 1, "left some out");
+    try std.testing.expectEqual(@as(usize, 2), hooks.history_turns.items.len);
+    try std.testing.expect(hooks.history_turns.items[0] == .compacted_summary);
+    const cancelled = hooks.history_turns.items[1];
+    try std.testing.expect(cancelled == .interrupted);
+    try std.testing.expectEqualStrings("FOLLOW_UP_CANCELLED_PROMPT", cancelled.interrupted.user.text);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
+}
+
 test "retained context automatic compaction archives oversized parallel results intact" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

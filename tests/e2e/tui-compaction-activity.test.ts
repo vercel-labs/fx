@@ -91,7 +91,8 @@ async function until(predicate: () => boolean, label: string, timeout = 20_000) 
   }
 }
 
-async function fixture(trigger: Trigger, outcome: Outcome = "success", longResume = false, overflowDelayMs = 0) {
+/// `heldSummary` is the summary request of the attempt that waits for `summaryHold`.
+async function fixture(trigger: Trigger, outcome: Outcome = "success", longResume = false, overflowDelayMs = 0, heldSummary = 1) {
   // Ctrl+O includes the recording path; keep it free of forbidden notice words.
   const root = mkdtempSync(join(tmpdir(), "fx-activity-"));
   const home = join(root, "home");
@@ -128,7 +129,7 @@ async function fixture(trigger: Trigger, outcome: Outcome = "success", longResum
       if (phase === "attempt" && outcome === "provider-error") {
         return Response.json({ error: { message: "Synthetic summary rejection for Bearer abcdef0123456789xyz" } }, { status: 400 });
       }
-      if (phase === "attempt" && summaries === 1) return summaryHold.response;
+      if (phase === "attempt" && summaries === heldSummary) return summaryHold.response;
       // Each chunk/retry needs a fresh Response, not a consumed held body.
       return fakeGatewayFinalText(phase === "attempt" && outcome === "empty" ? "" : HANDOFF);
     }
@@ -551,6 +552,29 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
       } finally { await f.cleanup(passed); }
     }, 120_000);
   }
+
+  test("auto: Esc during the summary's follow-up saves the summary, keeps the prompt, and the message sent meanwhile does not compact again", async () => {
+    const f = await fixture("auto", "success", false, 0, 2);
+    let passed = false;
+    try {
+      const terminal = await f.launch();
+      await terminal.sendText("Continue the current turn.");
+      // The first notes hold only facts, so fx asks a follow-up; it is held.
+      await until(() => f.counts().summaries === 2, "follow-up request in flight");
+      await terminal.waitForText(ACTIVITY, 10_000);
+      f.phase("followup");
+      await terminal.sendText("Follow the latest request.");
+      await terminal.sendInterruptEscapePair(10_000);
+      await until(() => f.durable() === 1, "summary saved after the cancel");
+      await terminal.waitForPane((pane) => pane.includes(FOLLOWUP) && hasEmptyComposer(pane) && turnSettled(pane), 20_000);
+      // The next turn reads the saved summary and asks for none of its own.
+      expect(f.counts().summaries).toBe(2);
+      expect(f.lastRequest()).toContain("INTERNAL_HANDOFF_4e12");
+      expect(f.savedEvents()).toContain("Continue the current turn.");
+      await f.close();
+      passed = true;
+    } finally { await f.cleanup(passed); }
+  }, 120_000);
 
   test("manual: the row moves while the model reads, then counts the summary as it is written", async () => {
     const f = await fixture("manual", "success");

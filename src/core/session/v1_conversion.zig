@@ -144,8 +144,12 @@ pub fn kindProblem(store: *session_store.Store, alloc: Allocator, id: []const u8
         .too_large => {},
         .bytes => |bytes| {
             defer alloc.free(bytes);
-            if (!(std.json.validate(alloc, bytes) catch false)) return problem.set("session.json is not valid JSON", .{});
-            if (isConversationMetadata(alloc, bytes) catch false) return problem.set("its subagent marker can't be read ({s})", .{@errorName(err)});
+            // Running out of memory says nothing about the JSON, so it is
+            // reported as such, not as a malformed file.
+            const valid = std.json.validate(alloc, bytes) catch |check_err| return problem.set("session.json can't be checked ({s})", .{@errorName(check_err)});
+            if (!valid) return problem.set("session.json is not valid JSON", .{});
+            const conversation = isConversationMetadata(alloc, bytes) catch |check_err| return problem.set("session.json can't be checked ({s})", .{@errorName(check_err)});
+            if (conversation) return problem.set("its subagent marker can't be read ({s})", .{@errorName(err)});
         },
     }
     return problem.set("session.json can't be read in any format this fx knows ({s})", .{@errorName(err)});
@@ -1641,6 +1645,56 @@ test "FXC-2450: readMember returns OutOfMemory when validating session.json runs
             break;
         }
         try std.testing.expectError(error.OutOfMemory, res);
+        saw_oom = true;
+    }
+    try std.testing.expect(saw_oom);
+    try std.testing.expect(saw_non_oom);
+}
+
+test "FXC-2589: kindProblem never blames invalid JSON when its JSON check runs out of memory" {
+    const alloc = testing_allocator.no_resize;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".fx/sessions/v1oomkind1");
+    {
+        var file = try tmp.dir.createFile(io, ".fx/sessions/v1oomkind1/session.json", .{});
+        defer file.close(io);
+        // Closed nesting: valid JSON that no format reads, and validate's bit
+        // stack allocates on the way down.
+        const depth = 64;
+        var session: [9 + 2 * depth]u8 = undefined;
+        @memcpy(session[0..7], "{\"pad\":");
+        @memset(session[7 .. 7 + depth], '[');
+        session[7 + depth] = '1';
+        @memset(session[8 + depth .. 8 + 2 * depth], ']');
+        session[8 + 2 * depth] = '}';
+        try file.writeStreamingAll(io, &session);
+    }
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
+    defer store.deinit(alloc);
+
+    var saw_oom = false;
+    var saw_non_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 512) : (fail_index += 1) {
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        var failing = std.testing.FailingAllocator.init(arena.allocator(), .{ .fail_index = fail_index });
+        var problem: Problem = .{};
+        try std.testing.expectError(
+            error.InvalidSessionFormat,
+            kindProblem(&store, failing.allocator(), "v1oomkind1", error.InvalidSessionFormat, &problem),
+        );
+        if (!failing.has_induced_failure) {
+            try std.testing.expectEqualStrings("session.json can't be read in any format this fx knows (InvalidSessionFormat)", problem.text());
+            saw_non_oom = true;
+            break;
+        }
+        try std.testing.expect(std.mem.find(u8, problem.text(), "not valid JSON") == null);
+        try std.testing.expect(std.mem.find(u8, problem.text(), "OutOfMemory") != null);
         saw_oom = true;
     }
     try std.testing.expect(saw_oom);
