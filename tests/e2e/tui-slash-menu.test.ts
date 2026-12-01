@@ -4473,6 +4473,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
           },
           width: 140,
           height: 32,
+          startupWaitMs: 0,
         });
         await session.waitForComposer(10_000);
 
@@ -4546,6 +4547,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         },
         width: 140,
         height: 32,
+        startupWaitMs: 0,
       });
       await session.waitForComposer(10_000);
       await session.waitForPane(() => creditsReplies === 1, 10_000);
@@ -4581,6 +4583,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         },
         width: 140,
         height: 32,
+        startupWaitMs: 0,
       });
       await session.waitForComposer(10_000);
       await session.waitForPane((pane) => pane.includes("plain-model"), 5_000);
