@@ -422,7 +422,7 @@ const StdinManualCodeReader = struct {
         if ((fds[0].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.NVAL)) == 0) return null;
 
         var chunk: [512]u8 = undefined;
-        defer @memset(&chunk, 0);
+        defer std.crypto.secureZero(u8, &chunk);
         const read_len = std.posix.read(fd, &chunk) catch |err| {
             if (terminal_hangup.terminalGone(fd, err)) return error.TerminalHungUp;
             return err;
@@ -444,12 +444,12 @@ const StdinManualCodeReader = struct {
     }
 
     fn clear(self: *StdinManualCodeReader) void {
-        @memset(self.buffer[0..self.len], 0);
+        std.crypto.secureZero(u8, self.buffer[0..self.len]);
         self.len = 0;
     }
 
     fn deinit(self: *StdinManualCodeReader) void {
-        @memset(&self.buffer, 0);
+        std.crypto.secureZero(u8, &self.buffer);
         self.* = undefined;
     }
 };

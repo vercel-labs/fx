@@ -13330,6 +13330,49 @@ test "app_input_runtime a key paste refused for its size traces every byte it br
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "sign-in paste dropped bytes=193 reason=input_limit"));
 }
 
+test "app_input_runtime a sign-in paste dropped whole traces every byte it brought" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const Case = enum { stalled_into_full_field, control_bytes_over_device_sign_in };
+    for (std.enums.values(Case)) |case| {
+        const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, @tagName(case) });
+        defer alloc.free(trace_path);
+        debug_trace.resetForTest();
+        defer debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const expected = switch (case) {
+            .stalled_into_full_field => expected: {
+                app.auth.openApiKeyPicker(alloc);
+                const typed: [auth_runtime.max_api_key_entry_bytes]u8 = @splat('t');
+                try feedRoutingBytes(&app, &typed);
+                try feedRoutingBytes(&app, "\x1b[200~abcde");
+                try passStalledSignInPaste(&app);
+                break :expected "sign-in paste dropped bytes=5 reason=stalled";
+            },
+            .control_bytes_over_device_sign_in => expected: {
+                try enterPendingTestSignIn(&app, alloc, false);
+                try feedRoutingBytes(&app, "\x1b[200~\x03\x04\x01\x1b[201~");
+                break :expected "sign-in paste dropped bytes=3 reason=no_key_field";
+            },
+        };
+        debug_trace.shutdown();
+
+        try std.testing.expect(!app.input_runtime.paste.active());
+        const trace = try readTraceFileForTest(alloc, trace_path);
+        defer alloc.free(trace);
+        std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, expected)) catch |err| {
+            std.debug.print("case={s} trace:\n{s}\n", .{ @tagName(case), trace });
+            return err;
+        };
+    }
+}
+
 test "app_input_runtime control bytes in a key-field paste close nothing, and its text fills the field" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);

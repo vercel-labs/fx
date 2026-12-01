@@ -371,16 +371,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
             if (app.input_runtime.paste.overflow_bytes > 0) {
                 const attempted_bytes = app.input_runtime.paste.attemptedBytes();
                 const secret_owner = app.input_runtime.paste.owner;
-                if (secret_owner == .auth_code or secret_owner == .auth_picker) {
-                    app.input_runtime.paste.resetSecretWithTrace(.{ .input_limit = secret_owner });
-                    app.shell.render_requests.request(.footer);
-                    try app.writeDomainNotice(.{
-                        .topic = "auth",
-                        .tone = .@"error",
-                        .body = secretTooLongNotice(secret_owner),
-                    }, true);
-                    return;
-                }
+                if (secret_owner == .auth_code or secret_owner == .auth_picker) return refuseLongSecretPaste(app, secret_owner);
                 const owner: text_scalar.Owner = switch (app.input_runtime.paste.owner) {
                     .composer => .composer,
                     .question_freeform => .question_freeform,
@@ -539,26 +530,44 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 return;
             }
             if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "appendApiKeySlice")) {
-                const taken = app.auth.appendApiKeySlice(app.alloc, paste.buffer.items) catch |err| {
+                const result = app.auth.appendApiKeySlice(app.alloc, paste.buffer.items) catch |err| {
                     paste.resetSecretWithTrace(.{ .finalize_failed = .{
                         .owner = .auth_picker,
                         .error_name = @errorName(err),
                     } });
                     return err;
                 };
-                if (taken) {
-                    paste.beginHandling();
-                    paste.finishSecretHandled();
-                    app.shell.render_requests.request(.footer);
-                    return;
+                switch (result) {
+                    .taken => {
+                        paste.beginHandling();
+                        paste.finishSecretHandled();
+                        app.shell.render_requests.request(.footer);
+                        return;
+                    },
+                    // A key typed while a terminal paste event was read can
+                    // leave less room than the paste had when it began.
+                    .too_long => return refuseLongSecretPaste(app, .auth_picker),
+                    .no_key_field => {},
                 }
             }
             return dropAuthPickerPaste(app);
         }
 
+        /// Drops a sign-in paste that does not fit its entry, whole, with a
+        /// notice: a key or code is never cut.
+        fn refuseLongSecretPaste(app: *App, owner: paste_framing.Owner) !void {
+            app.input_runtime.paste.resetSecretWithTrace(.{ .input_limit = owner });
+            app.shell.render_requests.request(.footer);
+            try app.writeDomainNotice(.{
+                .topic = "auth",
+                .tone = .@"error",
+                .body = secretTooLongNotice(owner),
+            }, true);
+        }
+
         fn dropAuthPickerPaste(app: *App) !void {
             const paste = &app.input_runtime.paste;
-            debug_trace.logf("input", "sign-in paste dropped bytes={d} reason=no_key_field", .{paste.attemptedBytes()});
+            debug_trace.logf("input", "sign-in paste dropped bytes={d} reason=no_key_field", .{paste.carried_bytes});
             paste.beginHandling();
             paste.finishSecretHandled();
             app.shell.render_requests.request(.footer);

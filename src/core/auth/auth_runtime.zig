@@ -3544,7 +3544,7 @@ pub const Runtime = struct {
         }
         if (self.sign_in_code_input.capacity > 0) {
             self.sign_in_code_input.clearRetainingCapacity();
-            @memset(self.sign_in_code_input.allocatedSlice(), 0);
+            std.crypto.secureZero(u8, self.sign_in_code_input.allocatedSlice());
         }
         try self.sign_in_code_input.ensureTotalCapacityPrecise(alloc, login_flow.max_manual_code_bytes);
         self.sign_in_code_input.appendSliceAssumeCapacity(code);
@@ -3565,7 +3565,7 @@ pub const Runtime = struct {
     pub fn appendApiKeyByte(self: *Self, alloc: Allocator, byte: u8) !bool {
         if (!self.apiKeyEntryActive()) return false;
         if (self.api_key_input.items.len >= max_api_key_entry_bytes) return true;
-        if (byte < 0x20 or byte == 0x7f) return true;
+        if (!apiKeyTakesByte(byte)) return true;
         // Reserve the entry ceiling up front so growth never abandons an
         // unzeroed buffer holding part of the key.
         try self.api_key_input.ensureTotalCapacityPrecise(alloc, max_api_key_entry_bytes);
@@ -3573,12 +3573,24 @@ pub const Runtime = struct {
         return true;
     }
 
-    /// Adds pasted text to the key field. Bytes the field never takes, and
-    /// bytes past its ceiling, are dropped, as when typed.
-    pub fn appendApiKeySlice(self: *Self, alloc: Allocator, bytes: []const u8) !bool {
-        if (!self.apiKeyEntryActive()) return false;
+    pub const KeyPaste = enum { taken, too_long, no_key_field };
+
+    /// Adds pasted text to the key field whole, or not at all when the field
+    /// has no room for it. Bytes the field never takes are dropped, as when
+    /// typed.
+    pub fn appendApiKeySlice(self: *Self, alloc: Allocator, bytes: []const u8) !KeyPaste {
+        if (!self.apiKeyEntryActive()) return .no_key_field;
+        var kept: usize = 0;
+        for (bytes) |byte| {
+            if (apiKeyTakesByte(byte)) kept += 1;
+        }
+        if (kept > max_api_key_entry_bytes -| self.api_key_input.items.len) return .too_long;
         for (bytes) |byte| _ = try self.appendApiKeyByte(alloc, byte);
-        return true;
+        return .taken;
+    }
+
+    fn apiKeyTakesByte(byte: u8) bool {
+        return byte >= 0x20 and byte != 0x7f;
     }
 
     pub fn deleteApiKeyByte(self: *Self) bool {
