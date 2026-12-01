@@ -3964,6 +3964,16 @@ pub const Session = struct {
         return 0;
     }
 
+    /// Drops the open turn, if one is open, as a superseded turn: readers drop
+    /// it whole and nothing resumes it. A host calls this when it leaves a
+    /// turn out of its history, so the turn never closes as interrupted.
+    pub fn dropOpenTurn(self: *Session, reason: []const u8) !void {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        if (!self.turn_open) return;
+        try self.supersedeOpenTurn(reason);
+    }
+
     /// Closes the open turn as superseded, which readers drop whole; the
     /// next write starts the turn afresh, with its start captures again
     /// (D98).
@@ -12260,6 +12270,30 @@ test "a session with no interrupted turn has nothing to resume" {
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     defer s.close();
     try testing.expectEqual(@as(?Session.InterruptedRequest, null), try s.interruptedRequest());
+}
+
+test "a dropped open turn leaves no history entry and nothing to resume" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    try s.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("kept") }, .assistant = @constCast("done") } }, types.ConversationLanguage.default());
+    try s.appendProgress(.{ .text = @constCast("refused") }, .{}, .{});
+    try s.dropOpenTurn("dropped_failure");
+    try s.dropOpenTurn("dropped_failure");
+    try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, s.id(), superseded_type));
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    defer r.close();
+    var restored = try r.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), restored.history.len);
+    try testing.expectEqualStrings("kept", restored.history[0].assistant.user.text);
+    try testing.expectEqual(@as(?Session.InterruptedRequest, null), try r.interruptedRequest());
 }
 
 test "a crash while a tool runs keeps the text of the message that issued it (D51)" {
