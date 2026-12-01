@@ -1450,7 +1450,11 @@ fn appendDocumentMovement(
     if (document_append.start_pending_wrap) {
         try post_movement.writePendingWrapRestore(document_append.start_row, &bytes.writer);
     }
-    try bytes.writer.writeAll(document_append.bytes);
+    if (vt_emulator.colors_enabled) {
+        try bytes.writer.writeAll(document_append.bytes);
+    } else {
+        try vt_emulator.writeWithoutColors(&bytes.writer, document_append.bytes);
+    }
     if (!autowrap_was_enabled) try bytes.writer.writeAll("\x1b[?7l");
 
     const append_segment = try feedMovementSegment(bytes, post_movement, append_start);

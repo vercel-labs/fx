@@ -6233,10 +6233,31 @@ test "renderEntriesToBytes keeps current user rails scoped through reflow" {
     }
 }
 
-test "current compact rendering reflows user prompts with the fill after the rail" {
+test "current compact rendering reflows user prompts without card background" {
     const alloc = std.testing.allocator;
     user_message_card.setStyle(false, .{ .r = 20, .g = 80, .b = 140 });
     defer user_message_card.setStyle(false, null);
+
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+    try appendUserTestEntry(&entries, alloc, 1, "minimal prompt");
+
+    const out = try renderEntriesWithOverridesToBytes(alloc, entries.items, 80, .{}, &.{});
+    defer alloc.free(out);
+
+    try std.testing.expect(std.mem.startsWith(u8, out, "\x1b[38;5;255m┃\x1b[0m \x1b[1mminimal prompt"));
+    try std.testing.expect(std.mem.find(u8, out, "\x1b[48;") == null);
+    try std.testing.expect(std.mem.find(u8, out, "\x1b[K") == null);
+}
+
+test "current compact rendering reflows user prompts with the fill after the rail when the message background is on" {
+    const alloc = std.testing.allocator;
+    user_message_card.setStyle(false, .{ .r = 20, .g = 80, .b = 140 });
+    user_message_card.setFillEnabled(true);
+    defer {
+        user_message_card.setFillEnabled(false);
+        user_message_card.setStyle(false, null);
+    }
 
     var entries: std.ArrayList(TranscriptEntry) = .empty;
     defer deinitTestEntries(&entries, alloc);
@@ -6249,7 +6270,7 @@ test "current compact rendering reflows user prompts with the fill after the rai
     try std.testing.expect(std.mem.startsWith(
         u8,
         out,
-        "\x1b[38;5;255m┃\x1b[0m\x1b[48;2;38;94;149m \x1b[1mminimal prompt\x1b[K\x1b[0m\n",
+        "\x1b[38;5;255m┃\x1b[0m\x1b[48;2;38;94;149m \x1b[1mminimal prompt\x1b[63X\x1b[0m\n",
     ));
 }
 
