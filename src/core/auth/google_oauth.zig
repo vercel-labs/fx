@@ -2348,6 +2348,21 @@ test "Google refresh retries once on use_dpop_nonce, saves rotated nonce, clears
 
 test "Google concurrent loadAccess calls refresh only once" {
     if (builtin.single_threaded) return error.SkipZigTest;
+    try concurrentRefreshCase(.{});
+}
+
+// A check that fails after the workers end must still join each worker once
+// and free the tokens they saved; a second join of a thread is undefined and
+// aborts the test run on macOS.
+test "a failed check after the concurrent loadAccess workers end joins each worker once" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    try testing.expectError(error.CheckFailedAfterJoins, concurrentRefreshCase(.{ .fail_after_joins = true }));
+}
+
+/// Two loadAccess calls race for one stale token: the second waits on the
+/// refresh lock while the first refreshes. `fail_after_joins` fails the case
+/// right after both workers end, as a failed check there would.
+fn concurrentRefreshCase(opts: struct { fail_after_joins: bool = false }) !void {
     const alloc = testing.allocator;
     var home = try TestHome.initDefaultClient(alloc);
     defer home.deinit();
@@ -2394,34 +2409,33 @@ test "Google concurrent loadAccess calls refresh only once" {
     const transport: oauth_transport.Provider = .{ .context = &probe, .execute_fn = ConcurrentProbe.execute };
     var w1 = Worker{ .transport = transport };
     var w2 = Worker{ .transport = transport };
-    // Registered before the threads start, so they run after the errdefers
-    // below join them, and a failed wait frees the tokens the workers saved.
+    // Registered before the threads start, so they run after the block
+    // below joins them, and a failed wait or check frees the tokens the
+    // workers saved.
     defer if (w1.token) |t| secret.zeroAndFree(alloc, t);
     defer if (w2.token) |t| secret.zeroAndFree(alloc, t);
 
-    const t1 = try std.Thread.spawn(.{}, Worker.run, .{&w1});
-    var waiter_busy: std.Io.Event = .unset;
-    errdefer {
-        leased_lock.test_busy_event.store(null, .release);
-        probe.release.set(io_mod.getIo());
-        t1.join();
-    }
-    try testing.expect(testing_event.setInTime(&probe.entered));
-    leased_lock.test_busy_event.store(&waiter_busy, .release);
-    const t2 = try std.Thread.spawn(.{}, Worker.run, .{&w2});
-    {
-        errdefer {
+    const Release = struct {
+        fn workers(held: *ConcurrentProbe) void {
             leased_lock.test_busy_event.store(null, .release);
-            probe.release.set(io_mod.getIo());
-            t2.join();
+            held.release.set(io_mod.getIo());
         }
+    };
+    // Each thread is joined once, by its defer, on every way out of the
+    // block; the workers are let go before each join.
+    {
+        var waiter_busy: std.Io.Event = .unset;
+        const t1 = try std.Thread.spawn(.{}, Worker.run, .{&w1});
+        defer t1.join();
+        defer Release.workers(&probe);
+        try testing.expect(testing_event.setInTime(&probe.entered));
+        leased_lock.test_busy_event.store(&waiter_busy, .release);
+        const t2 = try std.Thread.spawn(.{}, Worker.run, .{&w2});
+        defer t2.join();
+        defer Release.workers(&probe);
         try testing.expect(testing_event.setInTime(&waiter_busy));
     }
-    leased_lock.test_busy_event.store(null, .release);
-    probe.release.set(io_mod.getIo());
-
-    t1.join();
-    t2.join();
+    if (opts.fail_after_joins) return error.CheckFailedAfterJoins;
 
     try testing.expect(w1.err == null);
     try testing.expect(w2.err == null);
