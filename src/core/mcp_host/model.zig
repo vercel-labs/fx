@@ -22,6 +22,7 @@ const tool_names = @import("../mcp/tool_names.zig");
 const tool_result = @import("../mcp/tool_result.zig");
 const tool_search = @import("../mcp/tool_search.zig");
 const tools_feature = @import("../mcp/features/tools.zig");
+const dropped_tools = @import("dropped_tools.zig");
 const elicitation = @import("../mcp/elicitation.zig");
 const elicitation_interaction = @import("../mcp/elicitation_interaction.zig");
 
@@ -160,20 +161,40 @@ pub const Catalog = struct {
     /// The has, validate, and call operations, for checks made outside a
     /// tool context.
     pub fn runtimeCapabilities(c: *Catalog) tool_mcp_runtime.RuntimeCapabilities {
-        return .{ .context = c, .has_tool = hasToolFn, .validate_tool = validateToolFn, .call_tool = callToolFn };
+        const ops = Operations(Catalog);
+        return .{ .context = c, .has_tool = ops.hasTool, .validate_tool = ops.validateTool, .call_tool = ops.callTool };
     }
 
-    /// Points a tool context's MCP operations at this catalog.
+    /// Points a tool context's MCP operations at this catalog. Every surface
+    /// gets its MCP answers through this and `wireVia`, and no other adapter.
     pub fn wire(c: *Catalog, tc: *tool_runtime.Context) void {
-        tc.mcp_ctx = c;
-        tc.mcp_has_tool = hasToolFn;
-        tc.mcp_access_changed = accessChangedFn;
-        tc.mcp_validate_tool = validateToolFn;
-        tc.mcp_call_tool = callToolFn;
-        tc.mcp_search_tools = searchToolsFn;
-        tc.mcp_tool_schema = toolSchemaFn;
-        tc.mcp_snapshot_tool = snapshotToolFn;
+        wireVia(Catalog, c, tc);
     }
+
+    /// `wire` for a source that may replace its host while contexts live, as
+    /// the terminal app does on a reload. Each operation asks `source` for the
+    /// catalog of the host it has when the operation runs, and gives it back
+    /// when the operation ends: `Source` has `pub fn acquireCatalog(*Source) ?*Catalog`
+    /// and `pub fn releaseCatalog(*Source, *Catalog) void`. With no catalog an
+    /// operation answers as a context with no MCP does.
+    pub fn wireVia(comptime Source: type, source: *Source, tc: *tool_runtime.Context) void {
+        const ops = Operations(Source);
+        tc.mcp_ctx = source;
+        tc.mcp_has_tool = ops.hasTool;
+        tc.mcp_access_changed = ops.accessChanged;
+        tc.mcp_validate_tool = ops.validateTool;
+        tc.mcp_call_tool = ops.callTool;
+        tc.mcp_search_tools = ops.searchTools;
+        tc.mcp_tool_schema = ops.toolSchema;
+        tc.mcp_snapshot_tool = ops.snapshotTool;
+    }
+
+    /// A catalog is its own source: it is always there, and nothing to give back.
+    fn acquireCatalog(c: *Catalog) ?*Catalog {
+        return c;
+    }
+
+    fn releaseCatalog(_: *Catalog, _: *Catalog) void {}
 
     pub fn hasTool(c: *Catalog, name: []const u8, access: Access) bool {
         if (!c.mayAllow(access)) return false;
@@ -247,7 +268,7 @@ pub const Catalog = struct {
             .ended => |e| if (e.outcome == .needs_auth) try c.runtime.refusedLogin(arena, server) else null,
             else => null,
         };
-        const result = render(arena, server, name, answer, max_tool_result_bytes, how, refused) catch |err| {
+        const result = render(arena, server, name, answer, max_tool_result_bytes, options.view, how, refused) catch |err| {
             if (observed) |call| call.end(.failure, @errorName(err));
             return err;
         };
@@ -465,11 +486,6 @@ pub const Catalog = struct {
             try servers.ensureUnusedCapacity(alloc, 1);
             servers.appendAssumeCapacity(.{
                 .name = try alloc.dupe(u8, s.name),
-                .source = s.source,
-                .scope = s.scope,
-                .connection_generation = l.generation,
-                .catalog_generation = l.generation,
-                .auth_generation = 0,
             });
             if (l.state != .loaded) continue;
             for (l.tools) |tool| {
@@ -549,11 +565,47 @@ pub const Catalog = struct {
     }
 
     fn load(c: *Catalog, name: []const u8, cancel: Cancel) !void {
-        for (c.currentServers()) |s| {
-            if (s.held != null or !tool_names.matchesServer(name, s.name)) continue;
-            try c.refresh(s.name, cancel);
-            if (c.known(name)) return;
+        const servers = c.currentServers();
+        switch (c.ownerOf(servers, name)) {
+            .server => |i| if (servers[i].held == null) try c.refresh(servers[i].name, cancel),
+            .gone => {},
+            // No list has held this name, so it can't say which server does: any server whose name prefixes it may,
+            // and each is loaded until one does.
+            .unknown => for (servers) |s| {
+                if (s.held != null or !tool_names.matchesServer(name, s.name)) continue;
+                try c.refresh(s.name, cancel);
+                if (c.known(name)) return;
+            },
         }
+    }
+
+    const Owner = union(enum) {
+        /// The server, as an index into the servers asked about.
+        server: usize,
+        /// The registry bound the name to a server these servers no longer have.
+        gone,
+        /// No list has ever held a tool of this name.
+        unknown,
+    };
+
+    /// Who `name` belongs to, by the session's name registry: the server whose list assigned the alias, which is what a
+    /// call finds a tool by. A name no list has held has no binding, and its spelling can't tell the servers apart
+    /// (`mcp_linear_dev_x` fits `linear` and `linear_dev`).
+    fn ownerOf(c: *Catalog, servers: []const config.Server, name: []const u8) Owner {
+        const bound = c.names.serverName(name) orelse return .unknown;
+        for (servers, 0..) |s, i| if (std.mem.eql(u8, s.name, bound)) return .{ .server = i };
+        return .gone;
+    }
+
+    /// The one server whose name prefixes `name`; none when no server does or when two or more do.
+    fn onlyPrefixMatch(servers: []const config.Server, name: []const u8) ?usize {
+        var only: ?usize = null;
+        for (servers, 0..) |s, i| {
+            if (!tool_names.matchesServer(name, s.name)) continue;
+            if (only != null) return null;
+            only = i;
+        }
+        return only;
     }
 
     fn known(c: *Catalog, name: []const u8) bool {
@@ -706,10 +758,10 @@ pub const Catalog = struct {
     fn build(c: *Catalog, a: Allocator, server_name: []const u8, listed: []const runtime_mod.Tool) Allocator.Error![]McpTool {
         var out: std.ArrayList(McpTool) = .empty;
         for (listed) |item| {
-            const parsed = tools_feature.parseToolJson(a, item.raw, .{}) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => {
-                    debug_trace.logf("mcp", "MCP tool left out server={s} tool={s} err={s}", .{ server_name, item.name, @errorName(err) });
+            const parsed = switch (try dropped_tools.read(a, item.raw)) {
+                .tool => |tool| tool,
+                .left_out => |left_out| {
+                    debug_trace.logf("mcp", "MCP tool left out server={s} tool={s} err={s}", .{ server_name, item.name, @errorName(left_out.err) });
                     continue;
                 },
             };
@@ -757,15 +809,18 @@ pub const Catalog = struct {
     }
 
     /// Why `name` can't be selected when its server's list didn't load, so
-    /// the model hears more than "not found". A server outside the caller's view says nothing.
+    /// the model hears more than "not found". The server is the one the name is bound to. A name no list has held may
+    /// be a tool of the one server it could belong to, but blames none when two could own it. A server outside the
+    /// caller's view says nothing.
     fn whyUnavailableLocked(c: *Catalog, alloc: Allocator, name: []const u8, access: Access) !?tool_mcp_runtime.ToolSchemaResult {
-        for (c.servers, c.lists, 0..) |s, l, i| {
-            if (!tool_names.matchesServer(name, s.name)) continue;
-            if (!c.allowsLocked(access, i, name)) continue;
-            const text = try c.unavailableText(alloc, s, l) orelse continue;
-            return .{ .rejected = .{ .model_output = text } };
-        }
-        return null;
+        const i = switch (c.ownerOf(c.servers, name)) {
+            .server => |bound| bound,
+            .gone => return null,
+            .unknown => onlyPrefixMatch(c.servers, name) orelse return null,
+        };
+        if (!c.allowsLocked(access, i, name)) return null;
+        const text = try c.unavailableText(alloc, c.servers[i], c.lists[i]) orelse return null;
+        return .{ .rejected = .{ .model_output = text } };
     }
 
     /// The answer for a search that names a server needing a login, or one
@@ -843,7 +898,7 @@ const Asking = struct {
         };
         self.origin = origin;
         const signal = question.url_wait orelse {
-            const answer = try self.respond(alloc, origin, .{ .input_requests_json = question.input_requests_json }, question.server);
+            const answer = try self.respond(alloc, origin, .{ .input_requests_json = question.input_requests_json, .requests = question.requests }, question.server);
             return @constCast(answer);
         };
         // A surface with no Retry control (ACP) waits for the server alone.
@@ -903,9 +958,18 @@ fn statusOf(statuses: []const runtime_mod.Status, name: []const u8) ?runtime_mod
     return null;
 }
 
-fn render(arena: Allocator, server: []const u8, name: []const u8, answer: runtime_mod.CallResult, max_bytes: usize, how: SignIn, refused: ?[]const u8) !?tool_mcp_runtime.CallResult {
+fn render(arena: Allocator, server: []const u8, name: []const u8, answer: runtime_mod.CallResult, max_bytes: usize, view: tool_mcp_runtime.ResultView, how: SignIn, refused: ?[]const u8) !?tool_mcp_runtime.CallResult {
     const response = switch (answer) {
-        .result => |r| if (r.structured) |structured|
+        .result => |r| if (view == .as_sent)
+            return try tool_result.commandData(arena, .{
+                .server_name = server,
+                .tool_name = name,
+                .content_json = r.content,
+                .structured_json = r.structured,
+                .is_error = r.is_error,
+                .max_bytes = max_bytes,
+            })
+        else if (r.structured) |structured|
             try arena.print("{{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{{\"content\":{s},\"structuredContent\":{s},\"isError\":{s}}}}}", .{ r.content, structured, if (r.is_error) "true" else "false" })
         else
             try arena.print("{{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{{\"content\":{s},\"isError\":{s}}}}}", .{ r.content, if (r.is_error) "true" else "false" }),
@@ -922,6 +986,7 @@ fn render(arena: Allocator, server: []const u8, name: []const u8, answer: runtim
         .response = response,
         .max_tool_result_bytes = max_bytes,
         .protocol = .modern,
+        .view = view,
     });
 }
 
@@ -990,39 +1055,66 @@ fn signInStep(alloc: Allocator, server: []const u8, how: SignIn) ![]u8 {
     };
 }
 
-fn catalog(raw: *anyopaque) *Catalog {
-    return @ptrCast(@alignCast(raw));
-}
+/// The operations `wire` installs, for contexts whose `mcp_ctx` is a `Source`.
+fn Operations(comptime Source: type) type {
+    return struct {
+        fn hasTool(raw: *anyopaque, name: []const u8, access: Access) bool {
+            const source = sourceOf(raw);
+            const c = source.acquireCatalog() orelse return false;
+            defer source.releaseCatalog(c);
+            return c.hasTool(name, access);
+        }
 
-fn hasToolFn(raw: *anyopaque, name: []const u8, access: Access) bool {
-    return catalog(raw).hasTool(name, access);
-}
+        fn accessChanged(raw: *anyopaque, access: Access) bool {
+            const source = sourceOf(raw);
+            const c = source.acquireCatalog() orelse return false;
+            defer source.releaseCatalog(c);
+            return c.accessChanged(access);
+        }
 
-fn accessChangedFn(raw: *anyopaque, access: Access) bool {
-    return catalog(raw).accessChanged(access);
-}
+        fn validateTool(raw: *anyopaque, arena: Allocator, name: []const u8, arguments_json: []const u8, access: Access) anyerror!tool_mcp_runtime.ValidationResult {
+            const source = sourceOf(raw);
+            const c = source.acquireCatalog() orelse return .not_available;
+            defer source.releaseCatalog(c);
+            return c.validateTool(arena, name, arguments_json, access);
+        }
 
-fn validateToolFn(raw: *anyopaque, arena: Allocator, name: []const u8, arguments_json: []const u8, access: Access) anyerror!tool_mcp_runtime.ValidationResult {
-    return catalog(raw).validateTool(arena, name, arguments_json, access);
-}
+        fn callTool(raw: *anyopaque, arena: Allocator, name: []const u8, arguments_json: []const u8, max_bytes: usize, options: tool_mcp_runtime.CallOptions) anyerror!?tool_mcp_runtime.CallResult {
+            const source = sourceOf(raw);
+            const c = source.acquireCatalog() orelse return null;
+            defer source.releaseCatalog(c);
+            return c.callTool(arena, name, arguments_json, max_bytes, options);
+        }
 
-fn callToolFn(raw: *anyopaque, arena: Allocator, name: []const u8, arguments_json: []const u8, max_bytes: usize, options: tool_mcp_runtime.CallOptions) anyerror!?tool_mcp_runtime.CallResult {
-    return catalog(raw).callTool(arena, name, arguments_json, max_bytes, options);
-}
+        fn searchTools(raw: *anyopaque, alloc: Allocator, request: tool_mcp_runtime.SearchRequest, rules: types.PermissionRuleSet, limits: context_limits.Values, access: Access, cancel: Cancel) anyerror!tool_mcp_runtime.SearchResult {
+            const source = sourceOf(raw);
+            const c = source.acquireCatalog() orelse return .{ .model_output = try alloc.dupe(u8, tool_mcp_runtime.unavailable_search_output) };
+            defer source.releaseCatalog(c);
+            return c.searchTools(alloc, request, rules, limits, access, cancel);
+        }
 
-fn searchToolsFn(raw: *anyopaque, alloc: Allocator, request: tool_mcp_runtime.SearchRequest, rules: types.PermissionRuleSet, limits: context_limits.Values, access: Access, cancel: Cancel) anyerror!tool_mcp_runtime.SearchResult {
-    return catalog(raw).searchTools(alloc, request, rules, limits, access, cancel);
-}
+        fn toolSchema(raw: *anyopaque, alloc: Allocator, name: []const u8, rules: types.PermissionRuleSet, limits: context_limits.Values, access: Access, cancel: Cancel) anyerror!?tool_mcp_runtime.ToolSchemaResult {
+            const source = sourceOf(raw);
+            const c = source.acquireCatalog() orelse return null;
+            defer source.releaseCatalog(c);
+            return c.toolSchema(alloc, name, rules, limits, access, cancel);
+        }
 
-fn toolSchemaFn(raw: *anyopaque, alloc: Allocator, name: []const u8, rules: types.PermissionRuleSet, limits: context_limits.Values, access: Access, cancel: Cancel) anyerror!?tool_mcp_runtime.ToolSchemaResult {
-    return catalog(raw).toolSchema(alloc, name, rules, limits, access, cancel);
-}
+        fn snapshotTool(raw: *anyopaque, alloc: Allocator, name: []const u8, known_binding: Binding, rules: types.PermissionRuleSet, limits: context_limits.Values, access: Access) anyerror!tool_mcp_runtime.DefinitionSnapshot {
+            const source = sourceOf(raw);
+            const c = source.acquireCatalog() orelse return .unavailable;
+            defer source.releaseCatalog(c);
+            return c.snapshotToolDefinition(alloc, name, known_binding, rules, limits, access);
+        }
 
-fn snapshotToolFn(raw: *anyopaque, alloc: Allocator, name: []const u8, known_binding: Binding, rules: types.PermissionRuleSet, limits: context_limits.Values, access: Access) anyerror!tool_mcp_runtime.DefinitionSnapshot {
-    return catalog(raw).snapshotToolDefinition(alloc, name, known_binding, rules, limits, access);
+        fn sourceOf(raw: *anyopaque) *Source {
+            return @ptrCast(@alignCast(raw));
+        }
+    };
 }
 
 const testing = std.testing;
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const Fixture = @import("fake_server.zig").Fixture;
 const login_words = @import("login_words.zig");
 const tool_lookup = @import("../mcp/tool_lookup.zig");
@@ -1053,7 +1145,7 @@ test "a subagent made before its parent's server starts may use the server's too
     try testing.expectEqual(@as(usize, 1), view.servers.len);
     try testing.expectEqualStrings("fake", view.servers[0].name);
     try testing.expectEqual(@as(usize, 0), view.tools.len);
-    const child: Access = .{ .scoped = .{ .captured = &view, .admission_authority_generation = 0, .live = undefined } };
+    const child: Access = .{ .scoped = .{ .captured = &view } };
     try testing.expect(c.hasTool("mcp_fake_echo", child));
     try testing.expectEqual(c.currentGeneration(), (try c.validateTool(a, "mcp_fake_echo", "{}", child)).valid);
     const result = (try c.callTool(a, "mcp_fake_echo", "{}", 4096, .{ .access = child })).?;
@@ -1063,7 +1155,7 @@ test "a subagent made before its parent's server starts may use the server's too
     var other = try view.clone(testing.allocator);
     defer other.deinit(testing.allocator);
     other.runtime_generation +%= 1;
-    const stale: Access = .{ .scoped = .{ .captured = &other, .admission_authority_generation = 0, .live = undefined } };
+    const stale: Access = .{ .scoped = .{ .captured = &other } };
     try testing.expect(!c.hasTool("mcp_fake_echo", stale));
     try testing.expectError(error.McpAccessDenied, c.callTool(a, "mcp_fake_echo", "{}", 4096, .{ .access = stale }));
 }
@@ -1162,7 +1254,7 @@ test "an MCP server's tools reach the model under fx's names" {
     var view = try c.snapshotAccessView(testing.allocator, "child", "parent");
     defer view.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 1), view.tools.len);
-    try testing.expect(Access.allowsTool(.{ .scoped = .{ .captured = &view, .admission_authority_generation = 0, .live = undefined } }, c.currentGeneration(), "mcp_fake_echo"));
+    try testing.expect(c.hasTool("mcp_fake_echo", .{ .scoped = .{ .captured = &view } }));
     const names = try c.serverNames(testing.allocator);
     defer {
         for (names) |name| testing.allocator.free(name);
@@ -1249,7 +1341,7 @@ test "a reload beside a call that is out and a reader of the access view ends on
     // A subagent's admission: the view it was given.
     var view = try c.snapshotAccessView(testing.allocator, "child", "parent");
     defer view.deinit(testing.allocator);
-    const child: Access = .{ .scoped = .{ .captured = &view, .admission_authority_generation = 0, .live = undefined } };
+    const child: Access = .{ .scoped = .{ .captured = &view } };
 
     // Its calls, one on each server, which never answer.
     const Caller = struct {
@@ -1415,7 +1507,7 @@ fn failureWith(code: i64, message: []const u8, data: ?[]const u8) runtime_mod.Ca
 }
 
 fn renderedFailure(a: Allocator, code: i64, message: []const u8, data: ?[]const u8, max_bytes: usize) ![]const u8 {
-    const out = (try render(a, "srv", "mcp_srv_tool", failureWith(code, message, data), max_bytes, .terminal, null)).?;
+    const out = (try render(a, "srv", "mcp_srv_tool", failureWith(code, message, data), max_bytes, .as_sent, .terminal, null)).?;
     try testing.expectEqual(tool_mcp_runtime.CallStatus.protocol_failure, out.status);
     return out.model_output;
 }
@@ -1497,9 +1589,141 @@ test "what the model got before stays the same: an error without data, a -32042,
     // A message with escapes is still the server's text, written as text.
     try testing.expectEqualStrings("MCP protocol error -32603: line one\nline two", try renderedFailure(a, -32603, "\"line one\\nline two\"", null, 4096));
     try testing.expectEqualStrings("MCP protocol error -32042: URL elicitation required", try renderedFailure(a, -32042, "\"URL elicitation required\"", null, 4096));
-    const ok = (try render(a, "srv", "mcp_srv_tool", .{ .result = .{ .content = "[{\"type\":\"text\",\"text\":\"hi\"}]", .structured = null, .is_error = false } }, 4096, .terminal, null)).?;
+    const ok = (try render(a, "srv", "mcp_srv_tool", .{ .result = .{ .content = "[{\"type\":\"text\",\"text\":\"hi\"}]", .structured = null, .is_error = false } }, 4096, .model, .terminal, null)).?;
     try testing.expectEqual(tool_mcp_runtime.CallStatus.success, ok.status);
     try testing.expectEqualStrings("{\"server\":\"srv\",\"tool\":\"mcp_srv_tool\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"isError\":false}}", ok.model_output);
+}
+
+/// The bridge's limit on one result (`src/core/tooling/mcp_call_capability.zig` `max_result_bytes`).
+const command_result_bytes: usize = 16 * 1024 * 1024;
+
+const CommandCase = struct {
+    content: []const u8,
+    structured: ?[]const u8 = null,
+    is_error: bool = false,
+    max_bytes: usize = command_result_bytes,
+    status: tool_mcp_runtime.CallStatus = .success,
+    data: []const u8,
+};
+
+fn expectCommandData(a: Allocator, case: CommandCase) !void {
+    const got = (try render(a, "srv", "mcp_srv_tool", .{ .result = .{ .content = case.content, .structured = case.structured, .is_error = case.is_error } }, case.max_bytes, .as_sent, .terminal, null)).?;
+    try testing.expectEqualStrings(case.data, got.model_output);
+    try testing.expectEqual(case.status, got.status);
+}
+
+test "a command gets the structured content, else the text items, else the whole result" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectCommandData(a, .{ .content = "[{\"type\":\"text\",\"text\":\"hi\"}]", .data = "hi\n" });
+    try expectCommandData(a, .{ .content = "[{\"type\":\"text\",\"text\":\"first\"},{\"type\":\"image\",\"data\":\"iVBORw0KGgo=\",\"mimeType\":\"image/png\"},{\"type\":\"text\",\"text\":\"second\\n\"}]", .data = "first\nsecond\n" });
+    try expectCommandData(a, .{ .content = "[{\"type\":\"text\",\"text\":\"line \\\"one\\\"\\n\\u00e9 \\ud83d\\ude00 \\/ tab\\t\"}]", .data = "line \"one\"\n\u{e9} \u{1f600} / tab\t\n" });
+    try expectCommandData(a, .{ .content = "[{\"type\":\"text\",\"text\":\"ignored\"}]", .structured = "{\"issues\":[1,2]}", .data = "{\"issues\":[1,2]}\n" });
+    try expectCommandData(a, .{ .content = "[]", .structured = "{ \"a\" : [ 1 , 2 ] , \"b\" : { } }", .data = "{\"a\":[1,2],\"b\":{}}\n" });
+    try expectCommandData(a, .{ .content = "[]", .structured = "[1,\"two\"]", .data = "[1,\"two\"]\n" });
+    try expectCommandData(a, .{ .content = "[{\"type\":\"text\",\"text\":\"t\"}]", .structured = "null", .data = "t\n" });
+    try expectCommandData(a, .{ .content = "[{\"type\":\"text\",\"text\":\"bad input\"}]", .is_error = true, .status = .tool_failure, .data = "bad input\n" });
+    // No text: the whole result, with each media item's data left out.
+    try expectCommandData(a, .{ .content = "[]", .data = "{\"content\":[],\"isError\":false}\n" });
+    try expectCommandData(a, .{ .content = "[{\"type\":\"image\",\"data\":\"iVBORw0KGgo=\",\"mimeType\":\"image/png\"}]", .data = "{\"content\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"delivery\":\"image content\"}],\"isError\":false}\n" });
+    try expectCommandData(a, .{ .content = "[{\"type\":\"resource\",\"resource\":{\"uri\":\"file:///x\",\"text\":\"r\",\"mimeType\":\"text/plain\"}}]", .data = "{\"content\":[{\"type\":\"resource\",\"resource\":{\"uri\":\"file:///x\",\"text\":\"r\",\"mimeType\":\"text/plain\"}}],\"isError\":false}\n" });
+}
+
+test "a command gets a structured result that is only one result string as that text" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // As DeepWiki answers: the text, and the same text wrapped as `result`.
+    try expectCommandData(a, .{ .content = "[{\"type\":\"text\",\"text\":\"# Page: Overview\\n\\nDocs.\"}]", .structured = "{\"result\":\"# Page: Overview\\n\\nDocs.\"}", .data = "# Page: Overview\n\nDocs.\n" });
+    // Anything more, or a result that is not text, stays JSON.
+    try expectCommandData(a, .{ .content = "[{\"type\":\"text\",\"text\":\"5\"}]", .structured = "{\"result\":5}", .data = "{\"result\":5}\n" });
+    try expectCommandData(a, .{ .content = "[]", .structured = "{\"result\":\"a\",\"more\":1}", .data = "{\"result\":\"a\",\"more\":1}\n" });
+    try expectCommandData(a, .{ .content = "[]", .structured = "{\"results\":\"a\"}", .data = "{\"results\":\"a\"}\n" });
+}
+
+test "a command gets text that is binary or not UTF-8 as a note, as the model does" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectCommandData(a, .{ .content = "[{\"type\":\"text\",\"text\":\"a\\u0000b\"}]", .data = "binary or non-utf8 tool output omitted (3 bytes)\n" });
+    try expectCommandData(a, .{ .content = "[]", .structured = "{\"s\":\"a\\u0000b\"}", .data = "{\"s\":\"binary or non-utf8 tool output omitted (3 bytes)\"}\n" });
+}
+
+test "a command gets the numbers a server wrote, as it wrote them" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectCommandData(a, .{
+        .content = "[]",
+        .structured = "{\"n\":1.10,\"neg\":-0.0,\"long\":0.12345678901234567890123,\"big\":12345678901234567890,\"e\":1e400,\"id\":1}",
+        .data = "{\"n\":1.10,\"neg\":-0.0,\"long\":0.12345678901234567890123,\"big\":12345678901234567890,\"e\":1e400,\"id\":1}\n",
+    });
+}
+
+test "a command's answer the host refuses gets the reason, as the model does" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const deep = try a.alloc(u8, 400);
+    @memset(deep[0..200], '[');
+    @memset(deep[200..], ']');
+    try expectCommandData(a, .{ .content = "[{\"text\":\"x\"}]", .status = .protocol_failure, .data = "MCP protocol failure: InvalidContent" });
+    try expectCommandData(a, .{ .content = "[{\"type\":\"text\",\"text\":\"x\\ud800y\"}]", .status = .protocol_failure, .data = "MCP protocol failure: InvalidEnvelope" });
+    try expectCommandData(a, .{ .content = "[]", .structured = deep, .status = .protocol_failure, .data = "MCP protocol failure: the server's reply is nested deeper than fx accepts (128 levels)" });
+}
+
+test "a command's answer whose envelope is over the limit gets its text, cut to fit like the model's" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A structured result and its text copy, with other spacing: the copy, as the server wrote it.
+    try expectCommandData(a, .{
+        .content = "[{\"type\":\"text\",\"text\":\"{ \\\"blob\\\": \\\"qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq\\\" }\"}]",
+        .structured = "{\"blob\":\"qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq\"}",
+        .max_bytes = 220,
+        .data = "{ \"blob\": \"qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq\" }\n",
+    });
+    try expectCommandData(a, .{
+        .content = "[{\"type\":\"text\",\"text\":\"0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789\"}]",
+        .max_bytes = 260,
+        .data = "0123456789012345678901234\n... [mcp tool result truncated for srv/mcp_srv_tool: original 293 bytes; cap is 260 bytes]\n",
+    });
+    try expectCommandData(a, .{
+        .content = "[{\"type\":\"text\",\"text\":\"0123456789012345678901234567890123456789\"}]",
+        .max_bytes = 10,
+        .data = "\n... [mcp tool result truncated for srv/mcp_srv_tool: original 143 bytes; cap is 10 bytes]\n",
+    });
+}
+
+/// A content array with one text item of `text_bytes` plain bytes, in `a`.
+fn plainTextContent(a: Allocator, text_bytes: usize) ![]const u8 {
+    const prefix = "[{\"type\":\"text\",\"text\":\"";
+    const suffix = "\"}]";
+    const content = try a.alloc(u8, prefix.len + text_bytes + suffix.len);
+    @memcpy(content[0..prefix.len], prefix);
+    @memset(content[prefix.len..][0..text_bytes], 'p');
+    @memcpy(content[prefix.len + text_bytes ..], suffix);
+    return content;
+}
+
+test "a command's data costs a small multiple of its answer, not a copy for each step" {
+    const text_bytes = 4 * 1024 * 1024;
+    const content = try plainTextContent(testing.allocator, text_bytes);
+    defer testing.allocator.free(content);
+    // Every byte the call's arena asks for, as the bridge's arena does.
+    var counted: testing_allocator.LiveBytes = .{ .child = std.heap.page_allocator };
+    var arena: std.heap.ArenaAllocator = .init(counted.allocator());
+    defer arena.deinit();
+    const got = (try render(arena.allocator(), "srv", "mcp_srv_tool", .{ .result = .{ .content = content, .structured = null, .is_error = false } }, command_result_bytes, .as_sent, .terminal, null)).?;
+    try expectPeakAtMost(counted.peak, 4 * text_bytes);
+    try testing.expectEqual(text_bytes + 1, got.model_output.len);
+}
+
+fn expectPeakAtMost(peak_bytes: usize, limit_bytes: usize) !void {
+    if (peak_bytes <= limit_bytes) return;
+    std.debug.print("the call's arena asked for {d} bytes, over its limit of {d}\n", .{ peak_bytes, limit_bytes });
+    return error.TestPeakOverLimit;
 }
 
 const RefusingSurface = struct {
@@ -1664,6 +1888,230 @@ test "a tool the rules or view of a caller with a limited view hide says nothing
         c.lists[0].state = state;
         try testing.expect((try c.whyUnavailableLocked(a, "mcp_keyed_list", in_view)) != null);
         try testing.expect((try c.whyUnavailableLocked(a, "mcp_keyed_list", outside)) == null);
+    }
+}
+
+test "a tool name is blamed on the server it is bound to, or the one server that could own it, and on none when two could" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    // `linear` never loads: it is held for a variable that is not set. `linear_dev` loads, and its name has `linear`'s as a prefix.
+    const configs = [_]mcp_contract.McpServerConfig{
+        .{ .name = "linear", .transport = .http, .url = "https://example.invalid/mcp", .bearer_token_env = @constCast("FX_MCP_HOST_TEST_UNSET") },
+        .{ .name = "linear_dev", .command = f.server },
+    };
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var c: Catalog = undefined;
+    try c.init(testing.allocator, testing.io, &r, .{});
+    defer c.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // linear_dev's own tool is found.
+    const listed = (try c.toolSchema(a, "mcp_linear_dev_echo", .{}, .{}, .unrestricted, null)).?;
+    try testing.expect(listed == .selected);
+    // A name that linear_dev's list lacks could be `gone` of linear_dev or `dev_gone` of linear. No list or alias binds it,
+    // so it is blamed on neither, though `linear` has a reason.
+    try testing.expect((try c.toolSchema(a, "mcp_linear_dev_gone", .{}, .{}, .unrestricted, null)) == null);
+    // A name only `linear` could own still hears why it is held.
+    const held = "MCP server 'linear' needs FX_MCP_HOST_TEST_UNSET set before fx starts.";
+    try testing.expectEqualStrings(held, (try c.toolSchema(a, "mcp_linear_list", .{}, .{}, .unrestricted, null)).?.rejected.model_output);
+
+    // A name the registry bound goes to its server alone, whichever server's name comes first. linear_dev listed `vanished`
+    // once and its list is loaded, so nothing keeps it from the model and `linear` is not asked.
+    _ = try c.names.name(a, .{}, "linear_dev", "vanished");
+    _ = try c.names.name(a, .{}, "linear", "dev_kept");
+    try testing.expect((try c.toolSchema(a, "mcp_linear_dev_vanished", .{}, .{}, .unrestricted, null)) == null);
+    // `linear` listed `dev_kept` once, so the same spelling is bound to `linear`, which is held.
+    try testing.expectEqualStrings(held, (try c.toolSchema(a, "mcp_linear_dev_kept", .{}, .{}, .unrestricted, null)).?.rejected.model_output);
+
+    // The login case: the same names with `linear` waiting for a login.
+    c.mutex.lockUncancelable(c.io);
+    defer c.mutex.unlock(c.io);
+    c.lists[0].state = .needs_login;
+    try testing.expect((try c.whyUnavailableLocked(a, "mcp_linear_dev_gone", .unrestricted)) == null);
+    try testing.expect((try c.whyUnavailableLocked(a, "mcp_linear_dev_vanished", .unrestricted)) == null);
+    const login = (try c.whyUnavailableLocked(a, "mcp_linear_list", .unrestricted)).?;
+    try testing.expectEqualStrings("MCP server 'linear' needs a login. Ask the user to run fx mcp login linear in a terminal, then try again.", login.rejected.model_output);
+}
+
+test "a name no list ever held is blamed on the one server whose name could own it, and on none when two could" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    // Three servers held for a variable that is not set, so none loads. `a_b` and `a` could each own `mcp_a_b_x`.
+    const unset = @constCast("FX_MCP_HOST_TEST_UNSET");
+    const configs = [_]mcp_contract.McpServerConfig{
+        .{ .name = "solo", .transport = .http, .url = "https://example.invalid/mcp", .bearer_token_env = unset },
+        .{ .name = "a", .transport = .http, .url = "https://example.invalid/mcp", .bearer_token_env = unset },
+        .{ .name = "a_b", .transport = .http, .url = "https://example.invalid/mcp", .bearer_token_env = unset },
+    };
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var c: Catalog = undefined;
+    try c.init(testing.allocator, testing.io, &r, .{});
+    defer c.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // One candidate: the server that could own it is blamed, even for a name nothing lists.
+    const solo = (try c.toolSchema(a, "mcp_solo_whatever", .{}, .{}, .unrestricted, null)).?;
+    try testing.expectEqualStrings("MCP server 'solo' needs FX_MCP_HOST_TEST_UNSET set before fx starts.", solo.rejected.model_output);
+    const only_a = (try c.toolSchema(a, "mcp_a_other", .{}, .{}, .unrestricted, null)).?;
+    try testing.expectEqualStrings("MCP server 'a' needs FX_MCP_HOST_TEST_UNSET set before fx starts.", only_a.rejected.model_output);
+    // Two candidates: `a` and `a_b` both fit, and the name says nothing of which, so neither is blamed.
+    try testing.expect((try c.toolSchema(a, "mcp_a_b_x", .{}, .{}, .unrestricted, null)) == null);
+    // No candidate.
+    try testing.expect((try c.toolSchema(a, "mcp_nobody_x", .{}, .{}, .unrestricted, null)) == null);
+}
+
+test "a name no list holds refreshes each server whose name could own it, and a bound name refreshes only its server" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    // Both serve `echo`: linear's tool is `mcp_linear_echo`, and linear_dev's is `mcp_linear_dev_echo`.
+    const configs = [_]mcp_contract.McpServerConfig{
+        .{ .name = "linear", .command = f.server },
+        .{ .name = "linear_dev", .command = f.server },
+    };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    {
+        // Nothing binds the name, so `linear` is asked first and does not hold it, and `linear_dev` is asked next and does.
+        var r: Runtime = undefined;
+        try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+        defer r.deinit();
+        var c: Catalog = undefined;
+        try c.init(testing.allocator, testing.io, &r, .{});
+        defer c.deinit();
+        try c.ensure("mcp_linear_dev_echo", null);
+        try testing.expect(c.known("mcp_linear_dev_echo"));
+        try testing.expect(c.lists[0].state == .loaded);
+        try testing.expect(c.lists[1].state == .loaded);
+    }
+    {
+        // The registry bound the name to `linear_dev` (an earlier list assigned it), so `linear` is not asked.
+        var r: Runtime = undefined;
+        try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+        defer r.deinit();
+        var c: Catalog = undefined;
+        try c.init(testing.allocator, testing.io, &r, .{});
+        defer c.deinit();
+        _ = try c.names.name(a, .{}, "linear_dev", "echo");
+        try c.ensure("mcp_linear_dev_echo", null);
+        try testing.expect(c.known("mcp_linear_dev_echo"));
+        try testing.expect(c.lists[0].state != .loaded);
+        try testing.expect(c.lists[1].state == .loaded);
+    }
+}
+
+test "a name the registry bound to a server a reload dropped belongs to no server: nothing is loaded or blamed for it" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    {
+        // `linear` loads, and its name prefixes `mcp_linear_dev_echo`, which the registry binds to `linear_dev`. A reload
+        // drops `linear_dev`, so the name is no tool of any server now. Looking for it must not load `linear`'s list.
+        const linear: mcp_contract.McpServerConfig = .{ .name = "linear", .command = f.server };
+        const linear_dev: mcp_contract.McpServerConfig = .{ .name = "linear_dev", .command = f.server };
+        var r: Runtime = undefined;
+        try r.start(testing.allocator, testing.io, &.{ linear, linear_dev }, &f.inherited, f.options());
+        defer r.deinit();
+        var c: Catalog = undefined;
+        try c.init(testing.allocator, testing.io, &r, .{});
+        defer c.deinit();
+        _ = try c.names.name(a, .{}, "linear_dev", "echo");
+        try c.reload(try r.reload(&.{linear}, &f.inherited));
+        try testing.expect(c.lists[0].state != .loaded);
+        try testing.expect((try c.toolSchema(a, "mcp_linear_dev_echo", .{}, .{}, .unrestricted, null)) == null);
+        try testing.expect(c.lists[0].state != .loaded);
+        try testing.expect(!c.known("mcp_linear_dev_echo"));
+    }
+    {
+        // The same with `linear` held for a variable that is not set: it has a reason, and the name is not blamed on it.
+        const unset = @constCast("FX_MCP_HOST_TEST_UNSET");
+        const linear: mcp_contract.McpServerConfig = .{ .name = "linear", .transport = .http, .url = "https://example.invalid/mcp", .bearer_token_env = unset };
+        const linear_dev: mcp_contract.McpServerConfig = .{ .name = "linear_dev", .command = f.server };
+        var r: Runtime = undefined;
+        try r.start(testing.allocator, testing.io, &.{ linear, linear_dev }, &f.inherited, f.options());
+        defer r.deinit();
+        var c: Catalog = undefined;
+        try c.init(testing.allocator, testing.io, &r, .{});
+        defer c.deinit();
+        _ = try c.names.name(a, .{}, "linear_dev", "echo");
+        try c.reload(try r.reload(&.{linear}, &f.inherited));
+        try testing.expect((try c.toolSchema(a, "mcp_linear_dev_echo", .{}, .{}, .unrestricted, null)) == null);
+        // A name only `linear` could own still hears why it is held.
+        const held = (try c.toolSchema(a, "mcp_linear_list", .{}, .{}, .unrestricted, null)).?;
+        try testing.expectEqualStrings("MCP server 'linear' needs FX_MCP_HOST_TEST_UNSET set before fx starts.", held.rejected.model_output);
+    }
+}
+
+test "what the catalog leaves out of a server's tools is what the count says was left out, from one decision" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const wide_schema = try dropped_tools.wide(gpa, 5000);
+    defer gpa.free(wide_schema);
+    const too_big = try gpa.print("{{\"name\":\"big\",\"inputSchema\":{s}}}", .{wide_schema});
+    defer gpa.free(too_big);
+    var list = try dropped_tools.listOf(gpa, &.{
+        "{\"name\":\"good\",\"inputSchema\":{\"type\":\"object\"}}",
+        too_big,
+        "{\"name\":\"odd\",\"description\":7,\"inputSchema\":{\"type\":\"object\"}}",
+        "{\"name\":\"fine\",\"description\":\"Says it\",\"inputSchema\":{\"type\":\"object\"}}",
+    });
+    defer list.deinit(gpa);
+    var listed: [4]runtime_mod.Tool = undefined;
+    for (&listed, 0..) |*item, k| item.* = .{ .name = list.get(k).name, .raw = list.get(k).raw };
+    var c: Catalog = undefined;
+    c.names = .init(gpa);
+    defer c.names.deinit();
+    c.builtins = .{};
+    const built = try c.build(a, "srv", &listed);
+    const counted = try dropped_tools.reading(gpa, &list);
+    // Every listed tool is in the catalog or in the count, and no tool is in both.
+    try testing.expectEqual(listed.len, built.len + counted.dropped.total());
+    try testing.expectEqual(@as(usize, 2), built.len);
+    try testing.expectEqual(@as(usize, counted.kept), built.len);
+    try testing.expectEqualStrings("good", built[0].original_name);
+    try testing.expectEqualStrings("fine", built[1].original_name);
+    try testing.expectEqual(@as(u32, 2), counted.dropped.total());
+}
+
+test "a tool the engine skips for its inputSchema takes no name: the model gets a later good tool of the name" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const skipped = [_][]const u8{ "{\"name\":\"a\"}", "{\"name\":\"a\",\"inputSchema\":null}", "{\"name\":\"a\",\"inputSchema\":[]}" };
+    for (skipped) |bad| {
+        var list = try dropped_tools.listOf(gpa, &.{
+            bad,
+            "{\"name\":\"a\",\"description\":\"the good one\",\"inputSchema\":{\"type\":\"object\"}}",
+        });
+        defer list.deinit(gpa);
+        var listed: [1]runtime_mod.Tool = undefined;
+        try testing.expectEqual(listed.len, list.len());
+        listed[0] = .{ .name = list.get(0).name, .raw = list.get(0).raw };
+        var c: Catalog = undefined;
+        c.names = .init(gpa);
+        defer c.names.deinit();
+        c.builtins = .{};
+        const built = try c.build(a, "srv", &listed);
+        try testing.expectEqual(@as(usize, 1), built.len);
+        try testing.expectEqualStrings("a", built[0].original_name);
+        try testing.expectEqualStrings("the good one", built[0].description);
     }
 }
 

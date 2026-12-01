@@ -71,7 +71,6 @@ pub const Store = struct {
         const dir = try std.Io.Dir.path.join(alloc, &.{ session_dir, relative_dir });
         errdefer alloc.free(dir);
         const store_id = try alloc.dupe(u8, dir);
-        errdefer alloc.free(store_id);
 
         return .{
             .allocator = alloc,

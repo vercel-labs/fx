@@ -9,7 +9,8 @@
 
 const std = @import("std");
 const server = @import("server.zig");
-const app_runtime_setup = @import("../core/app/app_runtime_setup.zig");
+const host_target = @import("../core/hosts/target.zig");
+const skill_loading = @import("../core/skills/skill_loading.zig");
 const builtin_skills = @import("../builtins/skills.zig");
 const config_runtime = @import("../core/config/config_runtime.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
@@ -32,7 +33,7 @@ pub const PrepareError = Allocator.Error || error{
 pub const Binding = struct {
     root: []u8,
     access: workspace_access.WorkspaceAccess,
-    skills: app_runtime_setup.LoadedSkills,
+    skills: skill_loading.LoadedSkills,
 
     pub fn deinit(self: *Binding, alloc: Allocator) void {
         alloc.free(self.root);
@@ -56,7 +57,7 @@ pub fn prepareErrorMessage(err: PrepareError) []const u8 {
 /// Stages the workspace named by `cwd`. Returns null when `cwd` is absent,
 /// names the current workspace, or the host pins the workspace root.
 pub fn prepare(state: *const server.ServerState, alloc: Allocator, params_raw: ?[]const u8) PrepareError!?Binding {
-    if (state.cfg.minimal_kernel or state.cfg.workspace_root_override != null) return null;
+    if (state.cfg.minimalKernel() or state.cfg.workspace_root_override != null) return null;
     const raw = params_raw orelse return null;
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -81,7 +82,7 @@ pub fn prepare(state: *const server.ServerState, alloc: Allocator, params_raw: ?
 
     var access = try loadAccess(state, alloc, root);
     errdefer access.deinit(alloc);
-    var skills = try app_runtime_setup.loadSkills(alloc, root, builtin_skills.root_policy);
+    var skills = try skill_loading.loadSkills(alloc, root, builtin_skills.root_policy);
     errdefer skills.deinit(alloc);
     skill_runtime.traceDiagnostics("acp_session_workspace", skills.diagnostics);
 
@@ -124,12 +125,17 @@ fn loadAccess(state: *const server.ServerState, alloc: Allocator, root: []const 
 /// because it borrows the server's workspace root.
 pub fn commit(state: *server.ServerState, binding: *Binding) Allocator.Error!void {
     std.debug.assert(state.active_session == null);
-    try state.skills.replaceLoaded(state.alloc, binding.skills.dir, binding.skills.skills, binding.skills.diagnostics);
+    try state.skills.replaceLoadedWithMods(state.alloc, binding.skills.dir, binding.skills.skills, binding.skills.diagnostics, binding.skills.mod_pins);
     binding.skills = .{};
     debug_trace.logf("acp", "session workspace rebound bytes={d}", .{binding.root.len});
     if (state.workspace_root.len > 0) state.alloc.free(state.workspace_root);
     state.workspace_root = binding.root;
     binding.root = &.{};
+    if (comptime !host_target.is_wasm) {
+        if (state.user_hooks) |*rt| rt.setWorkspace(state.workspace_root) catch |err| {
+            debug_trace.logf("hooks", "could not move hooks to the new workspace: {s}", .{@errorName(err)});
+        };
+    }
     state.workspace_access.deinit(state.alloc);
     state.workspace_access = binding.access;
     binding.access = .{};

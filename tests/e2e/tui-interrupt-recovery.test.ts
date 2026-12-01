@@ -13,18 +13,19 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { loadsPreloadedLibraries } from "./preloaded-libraries";
 import { findFooterBlocks, readTrace } from "./tui-render-assertions";
-import { savedSessionIds, sessionDir, storeRoot } from "./saved-sessions";
+import { parseCompleteJsonlLines, savedSessionIds, sessionDir, storeRoot } from "./saved-sessions";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   fakeGatewayToolCall,
   fakeShellRun,
   heldFakeGatewayFinalText,
+  shellQuote,
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
-  turnSettled,
 } from "./tmux-helpers";
 
 const SKIP = !tmuxAvailable();
@@ -53,22 +54,6 @@ type HoldState = {
 let session: TmuxSession | null = null;
 let gateway: GatewayHandle | null = null;
 let root: string | null = null;
-
-// A static Linux binary has no ELF interpreter, so nothing acts on
-// LD_PRELOAD. macOS binaries always load through dyld.
-function loadsPreloadedLibraries(binary: string): boolean {
-  if (process.platform !== "linux" || !existsSync(binary)) return true;
-  const elf = readFileSync(binary);
-  const PT_INTERP = 3;
-  if (elf.readUInt32BE(0) !== 0x7f454c46 || elf[4] !== 2 || elf[5] !== 1) return true;
-  const offset = Number(elf.readBigUInt64LE(0x20));
-  const size = elf.readUInt16LE(0x36);
-  const count = elf.readUInt16LE(0x38);
-  for (let i = 0; i < count; i++) {
-    if (elf.readUInt32LE(offset + i * size) === PT_INTERP) return true;
-  }
-  return false;
-}
 
 afterEach(async () => {
   if (session) {
@@ -113,8 +98,7 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       const saved = readFileSync(eventPath);
       const stderrPath = join(root, "stderr.log"), tracePath = join(root, "trace.log");
       const arm = join(root, "armed"), receipt = join(root, "injected.txt");
-      const quote = (text: string) => `'${text.replaceAll("'", "'\\''")}'`;
-      session = await TmuxSession.create({ cmd: `${quote(FX_BIN)} --resume ${quote(id)}`, cwd: workspace,
+      session = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume ${shellQuote(id)}`, cwd: workspace,
         isolated: true, remainOnExit: true, width: 110, height: 36, stderrPath,
         env: { ...env, [process.platform === "darwin" ? "DYLD_INSERT_LIBRARIES" : "LD_PRELOAD"]: library,
           FX_TEST_SYNC_TARGET: eventPath, FX_TEST_SYNC_ARM: arm, FX_TEST_SYNC_RECORD: receipt,
@@ -144,9 +128,9 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
     } finally { held.dispose(); }
   }, TIMEOUT * 3);
 
-  test(
-    "Ctrl-C clears the composer before cancelling an active response",
-    async () => {
+  test.each(["unbound", "bound raw", "bound CSI u"])(
+    "Ctrl-C clears the composer before cancelling, and a profile cannot bind it (%s)",
+    async (mode) => {
       root = realpathSync(mkdtempSync(join(tmpdir(), "fx-composer-interrupt-")));
       const home = join(root, "home");
       const workspace = join(root, "workspace");
@@ -155,7 +139,8 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       const tapePath = join(root, "render.fxtape");
       mkdirSync(join(home, ".fx"), { recursive: true });
       mkdirSync(workspace, { recursive: true });
-      writeFileSync(join(home, ".fx", "settings.json"), "{}");
+      const shortcuts = mode === "unbound" ? {} : { "ctrl+c": "/version" };
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ shortcuts }));
 
       const held: HoldState = { started: false, cancelled: false, cancelCount: 0, released: false };
       gateway = startFakeGateway([
@@ -168,6 +153,7 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
         isolated: true,
         env: {
           HOME: home,
+          FX_HOME: join(home, ".fx"),
           AI_GATEWAY_API_KEY: "fake-composer-interrupt-key",
           VERCEL_OIDC_TOKEN: undefined,
           FX_AUTO_UPGRADE: "0",
@@ -181,12 +167,16 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
         },
       });
       await session.waitForComposer(TIMEOUT);
+      const shell = session;
+      const pressCtrlC = () => mode === "bound CSI u"
+        ? shell.sendHexBytes(["1b", "5b", "39", "39", "3b", "35", "75"])
+        : shell.sendKeys("C-c");
       await session.sendText("Hold this response.");
       await waitForCondition(() => held.started, "response start");
       await session.sendLiteral("DISCARD_THIS_DRAFT");
       await session.waitForText("DISCARD_THIS_DRAFT", TIMEOUT);
 
-      await session.sendKeys("C-c");
+      await pressCtrlC();
       const cleared = (await session.capturePaneGrid()).join("\n");
       expect(cleared).not.toContain("DISCARD_THIS_DRAFT");
       expect(cleared).not.toContain("What can fx do differently?");
@@ -195,14 +185,14 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       expect(readTrace(tracePath)).not.toContain("event=cancel_requested");
       expect(session.isPaneAlive()).toBe(true);
 
-      await session.sendKeys("C-c");
+      await pressCtrlC();
       await waitForCondition(() => held.cancelled, "second Control-C cancellation");
       await session.waitForText("What can fx do differently?", TIMEOUT);
       expect(held.cancelCount).toBe(1);
       expect(session.isPaneAlive()).toBe(true);
 
       await session.sendText("Continue after cancellation.");
-      await session.waitForPane((pane) => pane.includes("COMPOSER_INTERRUPT_RECOVERED") && turnSettled(pane), TIMEOUT);
+      await session.waitForReplyAndTurnEnd("COMPOSER_INTERRUPT_RECOVERED", TIMEOUT);
       const scrollback = await session.captureFullScrollback();
       expect(countOccurrences(scrollback, "What can fx do differently?")).toBe(1);
       expect(scrollback).not.toContain("DISCARD_THIS_DRAFT");
@@ -213,6 +203,14 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       const replay = Bun.spawnSync([join(import.meta.dir, "../../zig-out/bin/fx"), "replay", tapePath]);
       expect(replay.exitCode).toBe(0);
       expect(replay.stdout.toString()).toContain("COMPOSER_INTERRUPT_RECOVERED");
+      if (mode !== "unbound") {
+        // Idle again: fx's own Ctrl+C arms its exit warning, and the profile's
+        // reserved binding never runs /version.
+        await pressCtrlC();
+        await session.waitForText("press ctrl+c again to exit", TIMEOUT);
+        expect((await session.capturePaneGrid()).join("\n")).not.toContain("* version:");
+        expect(session.isPaneAlive()).toBe(true);
+      }
     },
     TIMEOUT * 2,
   );
@@ -576,7 +574,7 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       expect(
         countOccurrences(interruptedScrollback, "What can fx do differently?"),
       ).toBe(1);
-      expect(interruptedScrollback).not.toContain("system: cancelled");
+      expect(interruptedScrollback).not.toContain("⊘ Cancelled");
       expect(interruptedScrollback).not.toContain("Cancelling");
 
       await session.waitForText(FOLLOW_UP_RESPONSE, TIMEOUT);
@@ -593,7 +591,7 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       expect(
         countOccurrences(finalScrollback, "What can fx do differently?"),
       ).toBe(1);
-      expect(finalScrollback).not.toContain("system: cancelled");
+      expect(finalScrollback).not.toContain("⊘ Cancelled");
       expect(finalScrollback).not.toContain("Cancelling");
       expect(gateway.requests).toHaveLength(2);
       expect(held.cancelCount).toBe(1);
@@ -639,11 +637,7 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       );
       expect(sessionIds).toHaveLength(1);
       const events = readFileSync(join(sessionDir(home, sessionIds[0]!), "log.jsonl"), "utf8");
-      const interruptedEvents = events
-        .trim()
-        .split("\n")
-        .filter(Boolean)
-        .map((line) => JSON.parse(line))
+      const interruptedEvents = parseCompleteJsonlLines<any>(events)
         .filter((line) => line.kind === "turn_interrupted");
       expect(interruptedEvents).toHaveLength(1);
       for (const chunk of PARTIAL_CHUNKS) {
@@ -748,7 +742,7 @@ while :; do sleep 1; done
       );
       expect(Date.now() - cancelStartedAt).toBeLessThan(500);
       expect(immediateCancellation).toContain("▪ Cancelled");
-      expect(immediateCancellation).not.toContain("system: cancelled");
+      expect(immediateCancellation).not.toContain("⊘ Cancelled");
       expect(immediateCancellation).not.toContain("Cancelling");
       await waitForTrace(
         tracePath,
@@ -950,7 +944,7 @@ while :; do sleep 1; done
       const scrollback = await session.captureFullScrollback();
       expect(scrollback).toContain(`Searched ${pattern}`);
       expect(countOccurrences(scrollback, "What can fx do differently?")).toBe(1);
-      expect(scrollback).not.toContain("system: cancelled");
+      expect(scrollback).not.toContain("⊘ Cancelled");
       expect(scrollback).not.toContain("Cancelling");
       expect(gateway.requests).toHaveLength(1);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -1008,11 +1002,11 @@ while :; do sleep 1; done
       // Race the finalization window on purpose: the follow-up must be
       // accepted even if the interrupted turn has not finished closing.
       await session.sendText("Send this right after the cancel.");
-      await session.waitForPane((pane) => pane.includes("SEND_AFTER_CANCEL_ACCEPTED") && turnSettled(pane), TIMEOUT);
+      await session.waitForReplyAndTurnEnd("SEND_AFTER_CANCEL_ACCEPTED", TIMEOUT);
 
       const scrollback = await session.captureFullScrollback();
       expect(scrollback).not.toContain("InvalidRecoveryCheckpoint");
-      expect(scrollback).not.toContain("request failed");
+      expect(scrollback).not.toContain("Request failed");
       expect(gateway.requests).toHaveLength(2);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
       expect(session.isPaneAlive()).toBe(true);

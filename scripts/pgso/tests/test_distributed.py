@@ -4,6 +4,7 @@ import unittest
 import hashlib
 import json
 import os
+import shlex
 import subprocess
 import tempfile
 import textwrap
@@ -259,7 +260,7 @@ class WorkflowContractTests(unittest.TestCase):
             expected = expected.replace(arm64, x86_64)
         self.assertEqual(expected, (workflows / "pgso-linux-x86_64.yml").read_text())
 
-    def test_linux_setup_pins_archives_for_each_runner_architecture(self) -> None:
+    def test_setup_pins_archives_for_each_runner(self) -> None:
         action = (
             pathlib.Path(__file__).resolve().parents[3] / ".github/actions/setup-pgso/action.yml"
         ).read_text()
@@ -284,27 +285,38 @@ class WorkflowContractTests(unittest.TestCase):
              "90875cb1db7a1d797c311174d061728361e58fc70e3b62262a00635ac3b1997c"),
             ("hyperfine-linux", "X64", f"{hyperfine}-x86_64-unknown-linux-gnu.tar.gz",
              "63ad53934062118f5b0be11785e0bb1603d4b91667d1921f2fd8df9a8712040a"),
+            ("hyperfine", "ARM64", f"{hyperfine}-aarch64-apple-darwin.tar.gz",
+             "8ee7067016620447c9d2d6234ec9a4680f958b7ad983549b56334668f63075b5"),
             ("llvm-linux", "X86", None, None),
             ("hyperfine-linux", "ARM", None, None),
         ):
-            with self.subTest(step=step_id, arch=arch), tempfile.TemporaryDirectory() as tmp:
+            # A space in every path catches a missing quote in the steps and in these stubs.
+            with self.subTest(step=step_id, arch=arch), tempfile.TemporaryDirectory(prefix="pgso setup ") as tmp:
                 root = pathlib.Path(tmp)
                 stubs = root / "bin"
                 stubs.mkdir()
                 calls = root / "calls.txt"
-                # The digest check fails on purpose, so the step stops before
-                # it would unpack or link anything.
-                for name, body in (
-                    ("sudo", "exit 0"),
-                    ("curl", f'echo "curl $*" >> {calls}'),
-                    ("sha256sum", f'echo "sha256sum $(cat)" >> {calls}; exit 1'),
+                # Each download fails on purpose, so the step stops before it
+                # would unpack or link anything. LLVM checks its digest with
+                # sha256sum; Hyperfine goes through scripts/download-verified.sh.
+                workspace = root / "workspace"
+                (workspace / "scripts").mkdir(parents=True)
+                log = shlex.quote(str(calls))
+                for path, body in (
+                    (stubs / "sudo", "exit 0"),
+                    (stubs / "curl", f'echo "curl $*" >> {log}'),
+                    (stubs / "sha256sum", f'echo "sha256sum $(cat)" >> {log}; exit 1'),
+                    # One line for each argument, so a split or joined argument shows.
+                    (workspace / "scripts" / "download-verified.sh",
+                     f'printf "%s\\n" download-verified.sh "$@" >> {log}; exit 1'),
                 ):
-                    (stubs / name).write_text(f"#!/bin/sh\n{body}\n")
-                    (stubs / name).chmod(0o755)
+                    path.write_text(f"#!/bin/sh\n{body}\n")
+                    path.chmod(0o755)
                 result = subprocess.run(
                     ["bash", "-euo", "pipefail", "-c", step_script(step_id)],
                     env={**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}",
-                         "RUNNER_ARCH": arch, "RUNNER_TEMP": tmp},
+                         "RUNNER_ARCH": arch, "RUNNER_TEMP": tmp, "GITHUB_WORKSPACE": str(workspace)},
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
                 )
@@ -314,6 +326,13 @@ class WorkflowContractTests(unittest.TestCase):
                     self.assertIn(f"::error::no pinned", result.stdout)
                     self.assertIn(arch, result.stdout)
                     self.assertEqual("", recorded)
+                elif step_id.startswith("hyperfine"):
+                    archive = f"{tmp}/{url.rsplit('/', 1)[1]}"
+                    self.assertEqual(
+                        ["download-verified.sh",
+                         f"https://github.com/sharkdp/hyperfine/releases/download/{url}", digest, archive],
+                        recorded.splitlines(),
+                    )
                 else:
                     self.assertIn(f"/releases/download/{url} ", recorded)
                     self.assertIn(f"sha256sum {digest}  ", recorded)
@@ -720,6 +739,34 @@ class ShardAggregationTests(unittest.TestCase):
                 expected_identity=self.identity,
                 expected_artifact_sha256="e" * 64,
                 expected_profile_linkage={"file-index-100k": linkage},
+            )
+
+    def test_heavy_aggregate_requires_each_workload_s_own_sample_count(self) -> None:
+        document = self.measurement("ui-activity")
+        document["phase"] = "heavy"
+        measurement = dict(document["measurement"])
+        measurement["argv"] = []
+        document["measurement"] = measurement
+
+        result = aggregate_measurement_shards(
+            (document,),
+            phase="heavy",
+            expected_names=("ui-activity",),
+            expected_identity=self.identity,
+            expected_artifact_sha256="e" * 64,
+        )
+        self.assertEqual("ui-activity", result[0]["name"])
+
+        measurement["requested_samples"] = 50
+        measurement["control_samples"] = [1.0] * 50
+        measurement["candidate_samples"] = [0.9] * 50
+        with self.assertRaisesRegex(PgsoError, "requires exactly 1000 samples: ui-activity"):
+            aggregate_measurement_shards(
+                (document,),
+                phase="heavy",
+                expected_names=("ui-activity",),
+                expected_identity=self.identity,
+                expected_artifact_sha256="e" * 64,
             )
 
     def test_measurement_aggregate_rejects_truncated_samples(self) -> None:

@@ -39,6 +39,10 @@ pub const Config = struct {
     auth: auth_client.Options = .{},
     /// This server's own limits; null for the engine's.
     timeouts: ?request.Timeouts = null,
+    /// Host-owned identifier passed back to `Host.slot_destroyed` when this
+    /// slot is destroyed (`tests/tla/mods/ModServe.tla` ServersPinned); ignored
+    /// by `same()`.
+    host_tag: u64 = 0,
 };
 
 pub const Options = struct {
@@ -48,6 +52,9 @@ pub const Options = struct {
     timeouts: request.Timeouts = .{},
     /// Listen for tool list changes on 2026 servers.
     listen_tools: bool = true,
+    /// The host's reading of each tool that passes the structure check: a tool it refuses is left out and takes no name,
+    /// so a later tool of the name can be kept. With none, the engine keeps every such tool.
+    judge: ?tools.Judge = null,
     trace: ?*trace.Writer = null,
 };
 
@@ -94,6 +101,15 @@ pub const Status = struct {
     /// `last_error` do not change. The words are lent from the server's buffer until its next refused page, so a
     /// reader that keeps them copies them.
     list_refusal: ?[]const u8 = null,
+    /// The HTTP status behind `list_refusal` when it says the server is temporarily unavailable (429, 503), else 0.
+    /// A number, so it copies like one. Only an HTTP server has one, and the shared owner runs stdio servers only.
+    list_unavailable: u16 = 0,
+    /// The first tool list of the server's process is on its way (`Server.listingFirstTools`): `tools` says 0 only
+    /// because none came yet.
+    tools_pending: bool = false,
+    /// How many tools of the list the server serves fx left out, by reason (`Server.droppedTools`). Plain counts: it
+    /// holds no words and copies like a number.
+    dropped: tools.Dropped = .{},
     /// How the last process ended, and the last stdout line that answered
     /// nothing since the server was last ready, until it starts again.
     exit: ?process.Exit,
@@ -226,6 +242,9 @@ pub const Engine = struct {
             .tools = if (slot.server) |s| s.toolList().len() else 0,
             .last_error = slot.last_error,
             .list_refusal = if (slot.server) |s| s.listRefusal() else null,
+            .list_unavailable = if (slot.server) |s| s.listUnavailable() else 0,
+            .tools_pending = if (slot.server) |s| s.listingFirstTools() else false,
+            .dropped = if (slot.server) |s| s.droppedTools() else .{},
             .exit = if (slot.server) |s| s.exitStatus() else null,
             .stray_line = if (slot.server) |s| s.strayLine() else null,
         };
@@ -489,6 +508,9 @@ pub const Engine = struct {
                     .needs_auth => "needs_auth",
                     .auth_unavailable => "auth_unavailable",
                 };
+                // A request whose trusted roots did not load never reached the
+                // server, so that is why it failed, not what fx made of the silence.
+                if (slot.server.?.rootsError()) |err| slot.last_error = @errorName(err);
                 // One that needs a sign-in is dropped, as the host would,
                 // and what waits ends needs_auth; once signed in, the next
                 // need starts it again.
@@ -619,7 +641,7 @@ pub const Engine = struct {
         errdefer e.gpa.destroy(s);
         try s.init(e.io, e.gpa, .{
             .link = switch (slot.config.transport) {
-                .http => |h| .{ .http = .{ .url = h.url, .headers = h.headers, .bell = &e.bell } },
+                .http => |h| .{ .http = .{ .url = h.url, .headers = h.headers, .bell = &e.bell, .prepare_tls = e.host.prepare_tls, .proxy = e.host.proxy } },
                 .stdio => |p| .{ .stdio = .{
                     .argv = p.argv,
                     .environ_map = p.environ_map,
@@ -633,6 +655,7 @@ pub const Engine = struct {
             .era = e.options.era,
             .auth = slot.config.auth,
             .listen_tools = e.options.listen_tools,
+            .judge = e.options.judge,
             .timeouts = slot.config.timeouts orelse e.options.timeouts,
             .trace = tracer,
         });
@@ -680,6 +703,7 @@ pub const Engine = struct {
             },
             .auth = c.auth,
             .timeouts = c.timeouts,
+            .host_tag = c.host_tag,
         };
         const auth = &slot.config.auth;
         auth.client_name = try a.dupe(u8, c.auth.client_name);
@@ -690,6 +714,7 @@ pub const Engine = struct {
     }
 
     fn destroySlot(e: *Engine, slot: *Slot) void {
+        const tag = slot.config.host_tag;
         if (slot.server) |s| {
             s.deinit();
             e.gpa.destroy(s);
@@ -698,6 +723,7 @@ pub const Engine = struct {
         slot.calls.deinit(e.gpa);
         slot.arena.deinit();
         e.gpa.destroy(slot);
+        if (e.host.slot_destroyed) |cb| cb(e.host.context, tag);
     }
 
     fn find(e: *Engine, name: []const u8) Error!*Slot {

@@ -2,12 +2,24 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { compactionRecordPath, logLines, logLinesAfterCompaction, sessionDir } from "./saved-sessions";
+import { compactionRecordPath, logLines, sessionDir } from "./saved-sessions";
+import { createConfiguredProviderFixture, toolCompletion } from "./fixtures/chat-completions";
 
 process.env.FX_E2E_DISABLE_DOTENV = "1";
-const { fakeGatewayFinalText, fakeGatewayToolCall, startDynamicFakeGateway } = await import("./tmux-helpers");
+const { fakeGatewayFinalText, fakeGatewaySse, fakeGatewayToolCall, startDynamicFakeGateway } = await import("./tmux-helpers");
 const binary = resolve(import.meta.dir, "../../zig-out/bin/fx");
 const checkpointMarker = "fx-compactor-v1\n";
+
+// A final reply with no usage. fakeGatewayFinalText reports 3 input tokens,
+// and a resumed fx scales its size estimates by the last usage the session
+// saved, so a large reply that reported it would never look large enough to
+// compact.
+function finalTextWithoutUsage(text: string) {
+  return fakeGatewaySse([
+    { type: "text-delta", id: "answer_1", delta: text },
+    { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+  ]);
+}
 
 for (const userHeavy of [false, true]) test(`automatic compaction ${userHeavy ? "clips a user message too large for the room, whole in its saved turn" : "keeps user messages exact and clips only a reply too large for the room"}`, async () => {
   const root = mkdtempSync(join(tmpdir(), "fx-policy-")), home = join(root, "home"), cwd = join(root, "workspace");
@@ -28,7 +40,7 @@ for (const userHeavy of [false, true]) test(`automatic compaction ${userHeavy ? 
       summaryCalls++;
       return fakeGatewayFinalText("Turn 1\nIn between: none");
     }
-    return fakeGatewayFinalText(phase === "seed" ? assistant : "CONTINUED_FROM_COMMITTED_MEMORY");
+    return phase === "seed" ? finalTextWithoutUsage(assistant) : fakeGatewayFinalText("CONTINUED_FROM_COMMITTED_MEMORY");
   }, { models: [{ id: model, type: "language", tags: ["tool-use"], context_window: userHeavy ? 256000 : 128000, max_tokens: 8192 }] });
   const env = {
     PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
@@ -130,7 +142,7 @@ const BIG_REPLY = Array.from({ length: 14_000 }, (_, n) => `Reference line ${n}:
 
 type Script = (request: any, raw: string, phase: string) => Response;
 
-async function toolboxRun(model: string, label: string, phases: { phase: string; prompt: string; resume: boolean; env?: Record<string, string> }[], script: Script, readLog = logLines, exitCode = 0) {
+async function toolboxRun(model: string, label: string, phases: { phase: string; prompt: string; resume: boolean; env?: Record<string, string>; before?: (home: string) => void }[], script: Script, exitCode = 0) {
   const root = mkdtempSync(join(tmpdir(), "fx-toolbox-menu-")), home = join(root, "home"), cwd = join(root, "workspace");
   mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
   mkdirSync(cwd, { mode: 0o700 });
@@ -157,6 +169,7 @@ async function toolboxRun(model: string, label: string, phases: { phase: string;
   let passed = false;
   try {
     for (const step of phases) {
+      step.before?.(home);
       phase = step.phase;
       const out = join(root, `${step.phase}.stdout`), err = join(root, `${step.phase}.stderr`);
       const args = ["ask", "--json", "--full-access", ...(step.resume ? ["--resume", sessionId] : []), step.prompt];
@@ -173,7 +186,7 @@ async function toolboxRun(model: string, label: string, phases: { phase: string;
       const found = request.prompt.find((message: any) => message.role === "system" && typeof message.content === "string" && message.content.startsWith(TOOLBOX_MENU));
       return found?.content ?? null;
     });
-    const result = { home, sessionId, bodies: agentBodies, menus, outputs, errors, compactions: readLog(home, sessionId).filter((line: any) => line.kind === "compacted").length };
+    const result = { home, sessionId, bodies: agentBodies, menus, outputs, errors, compactions: logLines(home, sessionId).filter((line: any) => line.kind === "compacted").length };
     passed = true;
     return result;
   } finally {
@@ -197,7 +210,7 @@ for (const model of ["anthropic/claude-sonnet-5.5", "openai/gpt-6.1-sol", "fixtu
     { phase: "after", prompt: "One more turn.", resume: true },
   ], (_request, _raw, phase) => {
     if (phase === "summary") return fakeGatewayFinalText("Turn 1\nIn between: none");
-    return fakeGatewayFinalText(phase === "seed" ? `SEED_DONE\n${BIG_REPLY}` : `${phase.toUpperCase()}_DONE`);
+    return phase === "seed" ? finalTextWithoutUsage(`SEED_DONE\n${BIG_REPLY}`) : fakeGatewayFinalText(`${phase.toUpperCase()}_DONE`);
   });
   expect(run.compactions).toBe(1);
   // Claude 4.6 and later and GPT-6 and later first ask the provider for its
@@ -219,10 +232,42 @@ test("two automatic compactions in one session keep the toolbox menu the convers
     { phase: "after", prompt: "One more turn.", resume: true },
   ], (_request, _raw, phase) => {
     if (phase === "summary") return fakeGatewayFinalText("Turn 1\nIn between: none");
-    return fakeGatewayFinalText(phase === "after" ? "AFTER_DONE" : `${phase.toUpperCase()}_DONE\n${BIG_REPLY}`);
+    return phase === "after" ? fakeGatewayFinalText("AFTER_DONE") : finalTextWithoutUsage(`${phase.toUpperCase()}_DONE\n${BIG_REPLY}`);
   });
   expect(run.compactions).toBe(2);
   expectMenuKept(run);
+}, 120_000);
+
+// How a toolbox change note opens (src/core/tooling/toolbox.zig renderChangeNote).
+const TOOLBOX_CHANGE_NOTE = "The toolbox now holds something other than the toolbox menu above lists.";
+
+function writeProfileSkill(home: string, name: string) {
+  const dir = join(home, ".fx", "skills", name);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: The ${name} steps.\n---\n\n# ${name}\n`);
+}
+
+// The compaction saves the menu with its summary, so a resume after it sends
+// that menu and notes a skill added since, as one process would
+// (tests/tla/toolbox/Toolbox.tla MenuFixed and Informed).
+test("a resume after a compaction sends the toolbox menu the conversation sent first and notes a skill added since", async () => {
+  const run = await toolboxRun("fixture/compaction", "resume after compaction", [
+    { phase: "seed", prompt: "Start the work.", resume: false },
+    { phase: "continue", prompt: "Continue the work.", resume: true },
+    { phase: "after", prompt: "One more turn.", resume: true, before: (home) => writeProfileSkill(home, "menu-added") },
+    { phase: "last", prompt: "Last turn.", resume: true },
+  ], (_request, _raw, phase) => {
+    if (phase === "summary") return fakeGatewayFinalText("Turn 1\nIn between: none");
+    return phase === "seed" ? finalTextWithoutUsage(`SEED_DONE\n${BIG_REPLY}`) : fakeGatewayFinalText(`${phase.toUpperCase()}_DONE`);
+  });
+  expect(run.compactions).toBe(1);
+  expect(run.bodies.length).toBe(4);
+  expectMenuKept(run);
+  expect(run.bodies[0]).not.toContain("menu-added");
+  const noted = JSON.stringify(JSON.parse(run.bodies[2]!).prompt.at(-1));
+  expect(noted).toContain(TOOLBOX_CHANGE_NOTE);
+  expect(noted).toContain("menu-added");
+  expect(run.bodies[3]!.split(TOOLBOX_CHANGE_NOTE).length - 1).toBe(1);
 }, 120_000);
 
 test("overflow recovery in the middle of a turn keeps the toolbox menu the conversation sent first", async () => {
@@ -246,9 +291,9 @@ test("overflow recovery in the middle of a turn keeps the toolbox menu the conve
 
 // A tool call's arguments stay in the conversation, so one larger than the
 // model's whole window leaves only compaction, whose request clips them to
-// fit. That compaction folds the turn's own call, so the streamed turn is
-// written again once (tests/tla/session/TurnStream.tla SupersedeExplained),
-// and the turn ends either way.
+// fit. That compaction folds the turn's own call, which the session log
+// keeps (tests/tla/session/TurnStream.tla LogKeepsCutResults), and the turn
+// ends either way.
 for (const refuseFirst of [false, true]) test(`automatic compaction clips a tool call argument larger than the context window${refuseFirst ? " after the provider refuses the first compaction request" : ""}`, async () => {
   const content = "BIG_ARGUMENT_START\n" + "x".repeat(1_000_000) + "\nBIG_ARGUMENT_END";
   const summaries: string[] = [];
@@ -263,7 +308,7 @@ for (const refuseFirst of [false, true]) test(`automatic compaction clips a tool
     }
     agentRequests += 1;
     return agentRequests === 1 ? fakeGatewayToolCall("big-write", "write_file", { path: "big.txt", content }) : fakeGatewayFinalText("BIG_ARGUMENT_DONE");
-  }, logLinesAfterCompaction);
+  });
   expect(run.outputs).toEqual(["BIG_ARGUMENT_DONE"]);
   expect(run.compactions).toBe(1);
   // A refused compaction request is sent again; the one accepted keeps the
@@ -302,7 +347,7 @@ for (const [model, refusal] of Object.entries(tooLongRefusals)) test(`a compacti
     }
     agentRequests += 1;
     return agentRequests === 1 ? fakeGatewayToolCall("big-write", "write_file", { path: "big.txt", content }) : fakeGatewayFinalText("TOO_LONG_RECOVERED");
-  }, logLinesAfterCompaction);
+  });
   expect(run.outputs).toEqual(["TOO_LONG_RECOVERED"]);
   expect(run.compactions).toBe(1);
   // The refused request is followed by a smaller one that fits.
@@ -332,8 +377,134 @@ for (const [label, refusal, requests] of boundCases) test(`a compaction request 
     }
     agentRequests += 1;
     return agentRequests === 1 ? fakeGatewayToolCall("big-write", "write_file", { path: "big.txt", content }) : fakeGatewayFinalText("NOT_REACHED");
-  }, logLinesAfterCompaction, 1);
+  }, 1);
   expect(run.errors).toEqual(["ModelFailed"]);
   expect(summaries.length).toBe(requests);
   expect(run.compactions).toBe(0);
 }, 120_000);
+
+// A cancel while the compaction's follow-up waits keeps the finished first
+// notes and their summary, then ends the turn as interrupted without
+// building or sending its request: on a custom connection, whose build does
+// not look at the cancel, also when the request would not fit even after the
+// summary, and on the Gateway after a request that showed a retry
+// (tests/tla/compaction/CompactionCancel.tla NothingSentAfterCancel and
+// RecoveryNeverFailsOnCancel).
+// `cutReply`: the first attempt writes part of its reply and loses its
+// connection, in place of a 503; the turn keeps that text when it ends.
+type FollowUpCancelCase = { label: string; provider: "custom" | "gateway"; retried: boolean; prompt: string; window?: number; cutReply?: string };
+const followUpCancelCases: FollowUpCancelCase[] = [
+  { label: "on a custom connection", provider: "custom", retried: false, prompt: "CANCEL_IN_FOLLOW_UP go on." },
+  { label: "on a custom connection whose request would not fit after the summary", provider: "custom", retried: false, prompt: "CANCEL_IN_FOLLOW_UP " + "z".repeat(70_000), window: 16_000 },
+  { label: "on the Gateway after the request showed a retry", provider: "gateway", retried: true, prompt: "CANCEL_IN_FOLLOW_UP go on." },
+  { label: "on the Gateway after an attempt wrote part of its reply and was cut off", provider: "gateway", retried: true, prompt: "CANCEL_IN_FOLLOW_UP go on.", cutReply: "PARTIAL_BEFORE_THE_CUT" },
+];
+for (const testCase of followUpCancelCases) test(`a cancel during the compaction's follow-up ends the turn as interrupted with nothing sent ${testCase.label}`, async () => {
+  const longReply = "alpha beta gamma ".repeat(14_000);
+  const isNotes = (body: string) => body.includes("Write the compaction notes");
+  const isFollowUp = (body: string) => body.includes("left some out");
+  const seen = { followUp: 0, afterNotes: 0, beforeNotes: 0 };
+  let phase: "seed" | "turn" = "seed", seedSteps = 0, notesSeen = false;
+  // Requests in each provider's own wire format, with no usage, so a
+  // resumed turn does not calibrate its estimate.
+  const customText = (text: string) => new Response([
+    { id: "chat-local", model: "local-model", choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }] },
+    { id: "chat-local", model: "local-model", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+  ].map((value) => `data: ${JSON.stringify(value)}\n\n`).join("") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
+  const text = (value: string) => testCase.provider === "custom" ? customText(value) : finalTextWithoutUsage(value);
+  const readNote = () => testCase.provider === "custom" ? toolCompletion("local-model", "read_file", { path: "note.txt" }, "seed_read") : fakeGatewayToolCall("seed_read", "read_file", { path: "note.txt" });
+  const reply = (body: string): Response | Promise<Response> => {
+    if (phase === "seed") return ++seedSteps === 1 ? readNote() : text(longReply);
+    if (isFollowUp(body)) {
+      seen.followUp += 1;
+      return new Promise<Response>(() => {});
+    }
+    if (isNotes(body)) {
+      notesSeen = true;
+      return text("Facts:\nF1 (T1): the note was read");
+    }
+    if (notesSeen) {
+      seen.afterNotes += 1;
+      return text("UNEXPECTED_AFTER_CANCEL");
+    }
+    // The request fails once, which shows its retry, and is then refused
+    // for its size, so the compaction follows them.
+    seen.beforeNotes += 1;
+    if (seen.beforeNotes === 1 && testCase.cutReply) return fakeGatewaySse([{ type: "text-delta", id: "cut_1", delta: testCase.cutReply }]);
+    if (seen.beforeNotes === 1) return new Response(JSON.stringify({ error: { message: "upstream unavailable" } }), { status: 503, headers: { "content-type": "application/json", "retry-after": "0" } });
+    return Response.json({ error: { type: "invalid_request_error", code: "context_length_exceeded", message: "maximum context length exceeded" } }, { status: 400 });
+  };
+  let home: string, close: () => void, env: Record<string, string>;
+  let setWindow = (_tokens: number) => {};
+  if (testCase.provider === "custom") {
+    const fixture = createConfiguredProviderFixture((body: unknown) => reply(JSON.stringify(body)));
+    home = fixture.home;
+    close = () => fixture.close();
+    env = {};
+    for (const [key, value] of Object.entries(fixture.env)) if (typeof value === "string") env[key] = value;
+    env.PATH = process.env.PATH ?? "/usr/bin:/bin";
+    env.FX_DISABLE_KEYCHAIN = "1";
+    env.FX_E2E_DISABLE_DOTENV = "1";
+    setWindow = (tokens) => {
+      fixture.settings.providers.local.model_metadata["local-model"].context_window = tokens;
+      fixture.save();
+    };
+    setWindow(200_000);
+  } else {
+    const root = mkdtempSync(join(tmpdir(), "fx-follow-up-cancel-"));
+    home = join(root, "home");
+    mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+    const model = "fixture/compaction";
+    writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({ model, auto_upgrade: false }), { mode: 0o600 });
+    const gateway = startDynamicFakeGateway((body: string) => reply(body), { models: [{ id: model, type: "language", tags: ["tool-use"], context_window: 200_000, max_tokens: 8192 }] });
+    close = () => { gateway.stop(); rmSync(root, { recursive: true, force: true }); };
+    env = {
+      PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
+      AI_GATEWAY_API_KEY: "synthetic-follow-up-cancel", FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1",
+      FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_MODEL: model,
+      FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    };
+  }
+  const cwd = join(home, "workspace");
+  mkdirSync(cwd, { recursive: true });
+  writeFileSync(join(cwd, "note.txt"), "a short note\n");
+  const ask = (percent: number, args: string[], prompt: string) => Bun.spawn([binary, "ask", "--json", "--auto", ...args, prompt], { cwd, env: { ...env, FX_AUTO_COMPACT_PERCENT: String(percent) }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  try {
+    const seed = ask(80, [], "Read note.txt, then write the long reply.");
+    const seedOut = await new Response(seed.stdout).text();
+    expect(await seed.exited, await new Response(seed.stderr).text()).toBe(0);
+    const id = (JSON.parse(seedOut) as { session_id: string }).session_id;
+    if (testCase.window) setWindow(testCase.window);
+    phase = "turn";
+    const turn = ask(testCase.retried ? 80 : 10, ["--resume", id], testCase.prompt);
+    const deadline = Date.now() + 30_000;
+    while (seen.followUp === 0 && Date.now() < deadline) await Bun.sleep(20);
+    expect(seen.followUp).toBe(1);
+    // fx reads the held request's stream by now.
+    await Bun.sleep(200);
+    turn.kill("SIGINT");
+    const stderr = await new Response(turn.stderr).text();
+    expect(await turn.exited, stderr).toBe(130);
+
+    const lines = logLines(home, id) as any[];
+    const promptAt = lines.findIndex((line) => line.kind === "item" && JSON.stringify(line).includes("CANCEL_IN_FOLLOW_UP"));
+    expect(promptAt).toBeGreaterThan(0);
+    const turnLines = lines.slice(promptAt);
+    expect(lines.some((line) => line.kind === "compacted")).toBe(true);
+    const end = turnLines.find((line) => line.kind === "turn_committed" || line.kind === "turn_interrupted");
+    expect(end?.kind).toBe("turn_interrupted");
+    expect(end?.reason).not.toBe("failed");
+    // No request of the turn's own after the summary, reached or recorded.
+    expect(seen.afterNotes).toBe(0);
+    const turnCalls = turnLines.filter((line) => line.kind === "item" && line.type === "model_call" && line.data?.purpose === "turn");
+    expect(turnCalls.length).toBe(seen.beforeNotes);
+    const statuses = turnLines.filter((line) => line.kind === "item" && line.type === "model_recovery").map((line) => line.data?.state);
+    if (testCase.retried) expect(statuses.length).toBeGreaterThan(0);
+    expect(statuses).not.toContain("failed");
+    // The text the cut attempt wrote is saved with the turn.
+    if (testCase.cutReply) expect(turnLines.some((line) => line.kind === "item" && line.type !== "model_call" && JSON.stringify(line).includes(testCase.cutReply!))).toBe(true);
+  } finally {
+    close();
+  }
+}, 90_000);

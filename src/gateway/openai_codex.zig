@@ -9,6 +9,7 @@ const types = @import("../core/shared/types.zig");
 const gateway_client = @import("client.zig");
 const chat_completions_protocol = @import("chat_completions_protocol.zig");
 const responses_protocol = @import("responses_protocol.zig");
+const vercel_model_policy = @import("vercel_model_policy.zig");
 const tool_call_ids = @import("tool_call_ids.zig");
 const sse_stream = @import("sse.zig");
 const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
@@ -41,6 +42,9 @@ pub const agent_stream_provider = stream_provider.Provider{
     .stream_fn = streamCompletion,
     .build_request_fn = buildRequestForProvider,
     .project_replay_fn = responses_protocol.selectReplayParts,
+    // Codex sends its replies' encrypted reasoning back, and GPT-6 and later
+    // keep it only after the exact messages it was written after.
+    .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
 };
 
 fn validateModel(model: []const u8) !void {
@@ -52,8 +56,12 @@ fn validateModel(model: []const u8) !void {
 
 /// The capabilities every Codex provider bundle declares, in the CLI and in
 /// libfx. `buildRequest` never writes an output limit, so a resend that only
-/// raises the limit would repeat the request.
-pub const bundle_capabilities: provider_set.Bundle.Capabilities = .{ .sends_output_limit = false };
+/// raises the limit would repeat the request. The Codex models catalog lists
+/// every model the account can use, so it checks subagent overrides.
+pub const bundle_capabilities: provider_set.Bundle.Capabilities = .{
+    .sends_output_limit = false,
+    .authoritative_model_catalog = true,
+};
 
 pub fn buildRequest(
     alloc: Allocator,
@@ -458,6 +466,12 @@ fn mapReducerError(err: anyerror) anyerror {
         error.ResourceLimitExceeded => error.OpenAICodexResourceLimitExceeded,
         else => err,
     };
+}
+
+test "OpenAI Codex replies bind their reasoning from GPT-6 on, and Codex writes no compaction block" {
+    try std.testing.expect(agent_stream_provider.bindsReasoning("gpt-6.1-sol"));
+    try std.testing.expect(!agent_stream_provider.bindsReasoning("gpt-5.4-mini"));
+    try std.testing.expect(agent_stream_provider.providerCompaction("gpt-6.1-sol") == null);
 }
 
 test "OpenAI Codex request uses Responses input and converts AI SDK tool schemas" {
@@ -1094,4 +1108,35 @@ test "a Codex event that is not JSON resends, and a duplicate key still ends the
     try std.testing.expect(gateway_client.networkFailureEvidence(error.MalformedOpenAICodexSseEvent, .possibly_sent) != null);
     try expectOpenAICodexSseError(error.InvalidOpenAICodexSseEvent, partial ++ "data: {\"type\":\"a\",\"type\":\"b\"}\n\n", .{});
     try std.testing.expect(gateway_client.networkFailureEvidence(error.InvalidOpenAICodexSseEvent, .possibly_sent) == null);
+}
+
+test "eb03: ChatMessage.input_id leaves Codex request body byte-identical" {
+    const alloc = std.testing.allocator;
+    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "Be concise." }};
+    const without_id = [_]types.ChatMessage{
+        .{ .role = .user, .content = "initial prompt" },
+        .{ .role = .assistant, .content = "working" },
+        .{ .role = .user, .content = "follow up steer", .restored_steering = true },
+    };
+    var with_id = without_id;
+    with_id[0].input_id = 42;
+    with_id[2].input_id = 43;
+
+    const body_without = try buildRequest(alloc, .{
+        .model = "gpt-5",
+        .instructions = &instructions,
+        .messages = &without_id,
+        .tool_choice = .auto,
+        .provider_options = .{},
+    });
+    defer alloc.free(body_without);
+    const body_with = try buildRequest(alloc, .{
+        .model = "gpt-5",
+        .instructions = &instructions,
+        .messages = &with_id,
+        .tool_choice = .auto,
+        .provider_options = .{},
+    });
+    defer alloc.free(body_with);
+    try std.testing.expectEqualStrings(body_without, body_with);
 }

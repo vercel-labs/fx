@@ -11,6 +11,7 @@ const oauth = @import("oauth.zig");
 const oauth_transport = @import("oauth_transport.zig");
 const secret = @import("secret.zig");
 const subscription_logout = @import("subscription_logout.zig");
+const terminal_hangup = @import("../shared/terminal_hangup.zig");
 
 const Allocator = std.mem.Allocator;
 const FormBody = oauth.FormBody;
@@ -337,7 +338,7 @@ fn completeSignIn(
 fn saveSignIn(_: ?*anyopaque, alloc: Allocator, completion: login_flow.SignInCompletion) !void {
     const session = switch (completion) {
         .grok => |session| session,
-        .vercel, .chatgpt => return error.InvalidSignInCompletion,
+        .vercel, .chatgpt, .google => return error.InvalidSignInCompletion,
     };
     try grok_session.saveNewSession(alloc, session);
 }
@@ -363,6 +364,7 @@ pub fn runLogin(
     try writeStdout(authorization_url);
     try writeStdout("\n\nWaiting for browser authorization...\n");
     try writeStdout("Paste the code shown by xAI and press enter if the browser doesn't return.\n");
+    if (terminal_hangup.terminalHungUp(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
     if (io_mod.getenv("FX_NO_OPEN_BROWSER") == null) {
         _ = url_opener.open(alloc, authorization_url) catch false;
     }
@@ -375,7 +377,10 @@ pub fn runLogin(
             stdin_code.clear();
         }
         switch (runtime.pollTransition(alloc)) {
-            .none => try io_mod.getIo().sleep(.fromMilliseconds(50), .awake),
+            .none => {
+                try login_flow.failIfTerminalHungUp(if (stdin_code.closed) std.posix.STDIN_FILENO else null, std.posix.STDOUT_FILENO);
+                try io_mod.getIo().sleep(.fromMilliseconds(50), .awake);
+            },
             .succeeded => |completion| {
                 var owned = completion;
                 defer owned.deinit(alloc);
@@ -393,20 +398,37 @@ const StdinManualCodeReader = struct {
     closed: bool = false,
 
     fn poll(self: *StdinManualCodeReader) !?[]const u8 {
+        return self.pollFd(std.posix.STDIN_FILENO);
+    }
+
+    fn pollFd(self: *StdinManualCodeReader, fd: std.posix.fd_t) !?[]const u8 {
         if (self.closed) return null;
         var fds = [_]std.posix.pollfd{.{
-            .fd = std.posix.STDIN_FILENO,
+            .fd = fd,
             .events = std.posix.POLL.IN,
             .revents = 0,
         }};
-        const ready = try std.posix.poll(&fds, 0);
-        if (ready == 0 or
-            (fds[0].revents & (std.posix.POLL.IN | std.posix.POLL.HUP)) == 0) return null;
+        const ready = std.posix.poll(&fds, 0) catch |err| {
+            if (terminal_hangup.terminalGone(fd, err)) return error.TerminalHungUp;
+            return err;
+        };
+        if (ready == 0) return null;
+        if ((fds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0 and
+            terminal_hangup.terminalInputGone(fd))
+        {
+            return error.TerminalHungUp;
+        }
+        // POLLNVAL is what macOS reports for /dev/null, an open device, so read it to see end of file.
+        if ((fds[0].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.NVAL)) == 0) return null;
 
         var chunk: [512]u8 = undefined;
-        defer @memset(&chunk, 0);
-        const read_len = try std.posix.read(std.posix.STDIN_FILENO, &chunk);
+        defer std.crypto.secureZero(u8, &chunk);
+        const read_len = std.posix.read(fd, &chunk) catch |err| {
+            if (terminal_hangup.terminalGone(fd, err)) return error.TerminalHungUp;
+            return err;
+        };
         if (read_len == 0) {
+            if (terminal_hangup.terminalInputGone(fd)) return error.TerminalHungUp;
             self.closed = true;
             return if (self.len == 0) null else self.buffer[0..self.len];
         }
@@ -422,12 +444,12 @@ const StdinManualCodeReader = struct {
     }
 
     fn clear(self: *StdinManualCodeReader) void {
-        @memset(self.buffer[0..self.len], 0);
+        std.crypto.secureZero(u8, self.buffer[0..self.len]);
         self.len = 0;
     }
 
     fn deinit(self: *StdinManualCodeReader) void {
-        @memset(&self.buffer, 0);
+        std.crypto.secureZero(u8, &self.buffer);
         self.* = undefined;
     }
 };
@@ -493,12 +515,21 @@ fn refreshSession(
     session: *grok_session.Session,
 ) !void {
     try mutation.requireWritable();
-    var body: std.Io.Writer.Allocating = .init(alloc);
+    var wiping: secret.Wiping = .init(alloc);
+    var body: std.Io.Writer.Allocating = .init(wiping.allocator());
     defer body.deinit();
     var form: FormBody = .{};
     try form.append(&body.writer, "grant_type", "refresh_token");
     try form.append(&body.writer, "client_id", client_id);
     try form.append(&body.writer, "refresh_token", session.refresh_token);
+    appendTeamPrincipal(alloc, &form, &body.writer, session.access_token) catch |err| switch (err) {
+        error.InvalidGrokAccessToken => {
+            debug_trace.logf("auth", "retiring Grok session whose saved token names no usable Team", .{});
+            try retireRefreshSession(mutation);
+            return error.CredentialRefreshRejected;
+        },
+        else => return err,
+    };
     // Each request has its whole budget from a fresh stamp, so another fx
     // waits for this one however slowly xAI answers.
     mutation.restamp();
@@ -550,10 +581,12 @@ fn refreshReplacement(
     if (!std.mem.eql(u8, account_id, current.account_id)) {
         return error.GrokAccountChanged;
     }
-    const refresh_token = if (token.refresh_token) |rotated|
-        rotated
-    else
-        try alloc.dupe(u8, current.refresh_token);
+    // Taking the rotated token out of the reply leaves the errdefer below its
+    // only owner, so a failed check frees it once.
+    const refresh_token = if (token.refresh_token) |rotated| blk: {
+        token.refresh_token = null;
+        break :blk rotated;
+    } else try alloc.dupe(u8, current.refresh_token);
     errdefer secret.zeroAndFree(alloc, refresh_token);
     const expires_in = token.expires_in orelse return error.InvalidGrokOAuthResponse;
     const duration_ms = std.math.mul(i64, expires_in, std.time.ms_per_s) catch
@@ -567,7 +600,6 @@ fn refreshReplacement(
         .account_id = account_id,
     };
     token.access_token = &.{};
-    if (token.refresh_token != null) token.refresh_token = null;
     return replacement;
 }
 
@@ -611,7 +643,8 @@ fn requestRefreshToken(
     }
     const bytes = response.takeBody();
     defer secret.zeroAndFree(alloc, bytes);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = try std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidGrokOAuthResponse;
     const object = parsed.value.object;
@@ -644,7 +677,8 @@ fn exchangeAuthorizationCodeForRedirectWithBounds(
     deadline: ?std.Io.Clock.Timestamp,
 ) !TokenSet {
     var form: FormBody = .{};
-    var body: std.Io.Writer.Allocating = .init(alloc);
+    var wiping: secret.Wiping = .init(alloc);
+    var body: std.Io.Writer.Allocating = .init(wiping.allocator());
     defer body.deinit();
     try form.append(&body.writer, "grant_type", "authorization_code");
     try form.append(&body.writer, "client_id", client_id);
@@ -685,6 +719,7 @@ fn configuredEndpoint(alloc: Allocator, env_name: []const u8, default_url: []con
     };
 }
 
+/// The account `access_token` belongs to. Caller owns the returned id. Pass
 /// `outlives_cancel` for a refresh, which has already retired the old
 /// refresh token by the time it asks (`oauth_transport.Request`).
 fn fetchAccountId(
@@ -693,6 +728,9 @@ fn fetchAccountId(
     access_token: []const u8,
     outlives_cancel: bool,
 ) ![]u8 {
+    // userinfo has no personal identity for a Team token (#461).
+    if (try teamPrincipalId(alloc, access_token)) |team_id| return team_id;
+
     const endpoint_url = try configuredEndpoint(alloc, e2e_userinfo_url_env, userinfo_url);
     defer alloc.free(endpoint_url);
     const authorization = try alloc.print("Bearer {s}", .{access_token});
@@ -714,6 +752,61 @@ fn fetchAccountId(
     errdefer alloc.free(account_id);
     if (!grok_session.validAccountId(account_id)) return error.InvalidGrokUserInfoResponse;
     return account_id;
+}
+
+const team_principal_type = "Team";
+
+/// The Grok Team `access_token` was issued for, from its `principal_type`
+/// and `principal_id` claims, or null for a personal account or a token
+/// without them. A Team token with no usable id is
+/// `error.InvalidGrokAccessToken`. The token comes straight from xAI's token
+/// endpoint over TLS, so its signature is not checked here. Caller owns the
+/// returned id. (`tests/tla/grok_oauth/GrokIdentity.tla` UsableSignInCompletes)
+fn teamPrincipalId(alloc: Allocator, access_token: []const u8) !?[]u8 {
+    var parts = std.mem.splitScalar(u8, access_token, '.');
+    _ = parts.next(); // the header
+    const encoded = parts.next() orelse return null;
+    _ = parts.next() orelse return null; // the signature
+    if (parts.next() != null) return null;
+
+    const decoder = std.base64.url_safe_no_pad.Decoder;
+    const payload = try alloc.alloc(u8, decoder.calcSizeForSlice(encoded) catch return null);
+    defer secret.zeroAndFree(alloc, payload);
+    decoder.decode(payload, encoded) catch return null;
+    // The parse's arena holds the token's claims, so every block it gives back is wiped.
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), payload, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const claims = parsed.value.object;
+
+    const principal_type = claims.get("principal_type") orelse claims.get("principalType") orelse return null;
+    if (principal_type != .string or !std.mem.eql(u8, principal_type.string, team_principal_type)) return null;
+    const principal_id = claims.get("principal_id") orelse claims.get("principalId") orelse
+        return error.InvalidGrokAccessToken;
+    if (principal_id != .string or !grok_session.validAccountId(principal_id.string)) {
+        return error.InvalidGrokAccessToken;
+    }
+    return try alloc.dupe(u8, principal_id.string);
+}
+
+/// Names the Team `access_token` was issued for in a refresh form. Without
+/// it xAI refreshes into the person's own account, which fx then rejects as
+/// another account. A personal token adds nothing.
+/// (`tests/tla/grok_oauth/GrokIdentity.tla` RefreshKeepsAccount)
+fn appendTeamPrincipal(
+    alloc: Allocator,
+    form: *FormBody,
+    writer: *std.Io.Writer,
+    access_token: []const u8,
+) !void {
+    const team_id = (try teamPrincipalId(alloc, access_token)) orelse return;
+    defer alloc.free(team_id);
+    try form.append(writer, "principal_type", team_principal_type);
+    try form.append(writer, "principal_id", team_id);
 }
 
 pub fn revokeToken(
@@ -822,7 +915,11 @@ fn queryValueAlloc(alloc: Allocator, query: []const u8, key: []const u8) ![]u8 {
 }
 
 fn writeStdout(text: []const u8) !void {
-    try std.Io.File.stdout().writeStreamingAll(io_mod.getIo(), text);
+    std.Io.File.stdout().writeStreamingAll(io_mod.getIo(), text) catch |err| {
+        if (err == error.BrokenPipe) return error.OutputReaderGone;
+        if (terminal_hangup.terminalGone(std.posix.STDOUT_FILENO, err)) return error.TerminalHungUp;
+        return err;
+    };
 }
 
 test "Grok E2E OAuth endpoint overrides accept only loopback HTTP" {
@@ -871,6 +968,227 @@ test "Grok account identity rejects unsafe userinfo bytes" {
     );
 }
 
+/// Writes an access token whose payload is `payload`, between a header and a
+/// signature that fx never checks.
+fn writeTestAccessToken(writer: *std.Io.Writer, payload: []const u8) !void {
+    try writer.writeAll("eyJhbGciOiJSUzI1NiJ9.");
+    try std.base64.url_safe_no_pad.Encoder.encodeWriter(writer, payload);
+    try writer.writeAll(".signature");
+}
+
+fn testAccessToken(alloc: Allocator, payload: []const u8) ![]u8 {
+    var token: std.Io.Writer.Allocating = .init(alloc);
+    errdefer token.deinit();
+    try writeTestAccessToken(&token.writer, payload);
+    return token.toOwnedSlice();
+}
+
+/// A userinfo endpoint that counts its requests. With `refuse_all` it answers
+/// 403, as the reporters of #461 say xAI's does for a Team token.
+const TestUserInfo = struct {
+    refuse_all: bool,
+    requests: usize = 0,
+
+    fn execute(raw: ?*anyopaque, alloc: Allocator, _: oauth_transport.Request) !oauth_transport.Response {
+        const self: *TestUserInfo = @ptrCast(@alignCast(raw.?));
+        self.requests += 1;
+        if (self.refuse_all) {
+            return .{ .disposition = .rejected, .body = try alloc.dupe(u8, "{\"error\":\"insufficient_scope\"}") };
+        }
+        return .{ .disposition = .accepted, .body = try alloc.dupe(u8, "{\"sub\":\"user_from_userinfo\"}") };
+    }
+
+    fn transport(self: *TestUserInfo) oauth_transport.Provider {
+        return .{ .context = self, .execute_fn = execute };
+    }
+};
+
+test "a Grok Team account is named by the principal in its access token, not userinfo" {
+    const alloc = std.testing.allocator;
+    const text_utils = @import("../shared/text_utils.zig");
+    const longest_id = text_utils.repeat("t", 1024);
+    const payloads = [_][]const u8{
+        "{\"principal_type\":\"Team\",\"principal_id\":\"team_test\"}",
+        "{\"principalType\":\"Team\",\"principalId\":\"team_test\"}",
+        "{\"sub\":\"user\",\"principal_type\":\"Team\",\"principal_id\":\"team_test\",\"exp\":1}",
+        "{\"principal_type\":\"Team\",\"principal_id\":\"" ++ longest_id ++ "\"}",
+    };
+    const ids = [_][]const u8{ "team_test", "team_test", "team_test", longest_id };
+    for (payloads, ids) |payload, id| {
+        const token = try testAccessToken(alloc, payload);
+        defer alloc.free(token);
+        var userinfo: TestUserInfo = .{ .refuse_all = true };
+        const account_id = try fetchAccountId(alloc, userinfo.transport(), token, false);
+        defer alloc.free(account_id);
+        try std.testing.expectEqualStrings(id, account_id);
+        try std.testing.expectEqual(@as(usize, 0), userinfo.requests);
+    }
+}
+
+test "a Grok Team token without a usable principal_id is refused" {
+    const alloc = std.testing.allocator;
+    const text_utils = @import("../shared/text_utils.zig");
+    const payloads = [_][]const u8{
+        "{\"principal_type\":\"Team\"}",
+        "{\"principal_type\":\"Team\",\"principal_id\":\"\"}",
+        "{\"principal_type\":\"Team\",\"principal_id\":\"team test\"}",
+        "{\"principal_type\":\"Team\",\"principal_id\":\"team\\ninjected\"}",
+        "{\"principal_type\":\"Team\",\"principal_id\":42}",
+        "{\"principal_type\":\"Team\",\"principal_id\":\"" ++ text_utils.repeat("t", 1025) ++ "\"}",
+    };
+    for (payloads) |payload| {
+        const token = try testAccessToken(alloc, payload);
+        defer alloc.free(token);
+        var userinfo: TestUserInfo = .{ .refuse_all = true };
+        try std.testing.expectError(error.InvalidGrokAccessToken, fetchAccountId(alloc, userinfo.transport(), token, false));
+        try std.testing.expectEqual(@as(usize, 0), userinfo.requests);
+    }
+}
+
+test "Grok personal and claimless tokens keep the userinfo path" {
+    const alloc = std.testing.allocator;
+    const payloads = [_][]const u8{
+        "{\"principal_type\":\"User\",\"principal_id\":\"user_from_claim\"}",
+        "{\"principal_type\":\"team\",\"principal_id\":\"user_from_claim\"}",
+        "{\"sub\":\"user_from_claim\"}",
+        "[\"principal_type\",\"Team\"]",
+        "not json",
+    };
+    for (payloads) |payload| {
+        const token = try testAccessToken(alloc, payload);
+        defer alloc.free(token);
+        var userinfo: TestUserInfo = .{ .refuse_all = false };
+        const account_id = try fetchAccountId(alloc, userinfo.transport(), token, false);
+        defer alloc.free(account_id);
+        try std.testing.expectEqualStrings("user_from_userinfo", account_id);
+        try std.testing.expectEqual(@as(usize, 1), userinfo.requests);
+    }
+    // Tokens that are not a three-part JWT, or whose payload is not base64url.
+    for ([_][]const u8{ "access-token", "header.payload", "a.b.c.d", "header.!!!.signature", "header..signature" }) |token| {
+        var userinfo: TestUserInfo = .{ .refuse_all = false };
+        const account_id = try fetchAccountId(alloc, userinfo.transport(), token, false);
+        defer alloc.free(account_id);
+        try std.testing.expectEqualStrings("user_from_userinfo", account_id);
+        try std.testing.expectEqual(@as(usize, 1), userinfo.requests);
+    }
+}
+
+test "a Grok Team refresh names its Team, and a personal one names no principal" {
+    const alloc = std.testing.allocator;
+    const team_form = "refresh_token=r&principal_type=Team&principal_id=team-test";
+    const cases = [_]struct { payload: []const u8, form: []const u8 }{
+        .{ .payload = "{\"principal_type\":\"Team\",\"principal_id\":\"team-test\"}", .form = team_form },
+        .{ .payload = "{\"principalType\":\"Team\",\"principalId\":\"team-test\"}", .form = team_form },
+        .{ .payload = "{\"principal_type\":\"User\",\"principal_id\":\"user_test\"}", .form = "refresh_token=r" },
+        .{ .payload = "{\"sub\":\"user_test\"}", .form = "refresh_token=r" },
+    };
+    for (cases) |case| {
+        const token = try testAccessToken(alloc, case.payload);
+        defer alloc.free(token);
+        var body: std.Io.Writer.Allocating = .init(alloc);
+        defer body.deinit();
+        var form: FormBody = .{};
+        try form.append(&body.writer, "refresh_token", "r");
+        try appendTeamPrincipal(alloc, &form, &body.writer, token);
+        try std.testing.expectEqualStrings(case.form, body.written());
+    }
+
+    var body: std.Io.Writer.Allocating = .init(alloc);
+    defer body.deinit();
+    var form: FormBody = .{};
+    try appendTeamPrincipal(alloc, &form, &body.writer, "access-token");
+    try std.testing.expectEqualStrings("", body.written());
+
+    const unusable = try testAccessToken(alloc, "{\"principal_type\":\"Team\",\"principal_id\":\"team test\"}");
+    defer alloc.free(unusable);
+    try std.testing.expectError(error.InvalidGrokAccessToken, appendTeamPrincipal(alloc, &form, &body.writer, unusable));
+}
+
+test "reading the Team from a Grok access token gives back no block that still holds its claims" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    const team = try testAccessToken(std.testing.allocator, "{\"sub\":\"SECRET_MARK\",\"principal_type\":\"Team\",\"principal_id\":\"team_test\"}");
+    defer std.testing.allocator.free(team);
+    const personal = try testAccessToken(std.testing.allocator, "{\"sub\":\"SECRET_MARK\",\"principal_type\":\"User\"}");
+    defer std.testing.allocator.free(personal);
+    const unusable = try testAccessToken(std.testing.allocator, "{\"sub\":\"SECRET_MARK\",\"principal_type\":\"Team\",\"principal_id\":\"team test\"}");
+    defer std.testing.allocator.free(unusable);
+    {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        const alloc = scan.allocator();
+        {
+            const team_id = (try teamPrincipalId(alloc, team)) orelse return error.TestUnexpectedResult;
+            defer alloc.free(team_id);
+            try std.testing.expectEqualStrings("team_test", team_id);
+        }
+        try scan.expectWiped();
+    }
+    {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        try std.testing.expect((try teamPrincipalId(scan.allocator(), personal)) == null);
+        try scan.expectWiped();
+    }
+    {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        try std.testing.expectError(error.InvalidGrokAccessToken, teamPrincipalId(scan.allocator(), unusable));
+        try scan.expectWiped();
+    }
+}
+
+fn fuzzTeamPrincipal(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    var raw: [256]u8 = undefined;
+    const bytes = raw[0..smith.slice(&raw)];
+    var token: std.Io.Writer.Allocating = .init(alloc);
+    defer token.deinit();
+    // What a token built from chosen claims must give.
+    var want: ?enum { none, team, refused } = null;
+    switch (smith.valueRangeAtMost(u8, 0, 2)) {
+        // Arbitrary bytes as the whole token.
+        0 => try token.writer.writeAll(bytes),
+        // Arbitrary bytes as the payload of a three-part token.
+        1 => try writeTestAccessToken(&token.writer, bytes),
+        // Claims with a chosen principal_type, spelled either way, and an
+        // ASCII principal_id, so it survives JSON unchanged.
+        else => {
+            for (bytes) |*byte| byte.* &= 0x7f;
+            const types = [_][]const u8{ team_principal_type, "User", "team", "" };
+            const principal_type = types[smith.valueRangeAtMost(u8, 0, types.len - 1)];
+            var claims: std.Io.Writer.Allocating = .init(alloc);
+            defer claims.deinit();
+            if (smith.valueRangeAtMost(u8, 0, 1) == 0) {
+                try std.json.Stringify.value(.{ .principal_type = principal_type, .principal_id = bytes }, .{}, &claims.writer);
+            } else {
+                try std.json.Stringify.value(.{ .principalType = principal_type, .principalId = bytes }, .{}, &claims.writer);
+            }
+            try writeTestAccessToken(&token.writer, claims.written());
+            want = if (!std.mem.eql(u8, principal_type, team_principal_type))
+                .none
+            else if (grok_session.validAccountId(bytes)) .team else .refused;
+        },
+    }
+
+    const team_id = teamPrincipalId(alloc, token.written()) catch |err| {
+        try std.testing.expect(err == error.InvalidGrokAccessToken);
+        if (want) |expected| try std.testing.expect(expected == .refused);
+        return;
+    } orelse {
+        if (want) |expected| try std.testing.expect(expected == .none);
+        return;
+    };
+    defer alloc.free(team_id);
+    try std.testing.expect(grok_session.validAccountId(team_id));
+    if (want) |expected| {
+        try std.testing.expect(expected == .team);
+        try std.testing.expectEqualStrings(bytes, team_id);
+    }
+}
+
+test "a Grok access token gives its Team, none, or a refusal on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzTeamPrincipal, .{
+        .corpus = &(@import("fuzz_seed").slices(.{""}) ++ @import("fuzz_corpus").grok_access_token.*),
+    });
+}
+
 test "Grok refresh uses form encoding and accepts omitted token rotation" {
     const State = struct {
         method: ?oauth_transport.Method = null,
@@ -909,6 +1227,119 @@ test "Grok refresh uses form encoding and accepts omitted token rotation" {
     try std.testing.expect(std.mem.find(u8, state.payload[0..state.payload_len], "grant_type=refresh_token") != null);
     try std.testing.expect(response.refresh_token == null);
     try std.testing.expectEqual(@as(?i64, 3600), response.expires_in);
+}
+
+/// The saved login a refresh in these tests starts from, owned by the caller.
+fn savedSession(alloc: Allocator) !grok_session.Session {
+    const access_token = try alloc.dupe(u8, "old-access");
+    errdefer alloc.free(access_token);
+    const refresh_token = try alloc.dupe(u8, "old-refresh");
+    errdefer alloc.free(refresh_token);
+    return .{
+        .access_token = access_token,
+        .refresh_token = refresh_token,
+        .expires_at_ms = 0,
+        .account_id = try alloc.dupe(u8, "acct_grok"),
+    };
+}
+
+test "Grok refresh frees each token once when the reply's lifetime is unusable" {
+    const UserInfo = struct {
+        fn execute(_: ?*anyopaque, alloc: Allocator, _: oauth_transport.Request) !oauth_transport.Response {
+            return .{ .disposition = .accepted, .body = try alloc.dupe(u8, "{\"sub\":\"acct_grok\"}") };
+        }
+    };
+    const alloc = std.testing.allocator;
+    var current = try savedSession(alloc);
+    defer current.deinit(alloc);
+
+    // A missing lifetime, one whose milliseconds overflow, and one that
+    // overflows when added to now, with and without a rotated refresh token.
+    const lifetimes = [_]?i64{ null, std.math.maxInt(i64), @divTrunc(std.math.maxInt(i64), std.time.ms_per_s) };
+    for (lifetimes) |expires_in| {
+        for ([_]bool{ true, false }) |rotated| {
+            var token = RefreshTokenResponse{
+                .access_token = try alloc.dupe(u8, "new-access"),
+                .refresh_token = if (rotated) try alloc.dupe(u8, "rotated-refresh") else null,
+                .expires_in = expires_in,
+            };
+            // refreshSession releases the reply the same way after a failure.
+            defer token.deinit(alloc);
+            try std.testing.expectError(
+                error.InvalidGrokOAuthResponse,
+                refreshReplacement(alloc, .{ .execute_fn = UserInfo.execute }, &token, current),
+            );
+        }
+    }
+
+    // A usable lifetime moves the rotated token into the new session.
+    var token = RefreshTokenResponse{
+        .access_token = try alloc.dupe(u8, "new-access"),
+        .refresh_token = try alloc.dupe(u8, "rotated-refresh"),
+        .expires_in = 3600,
+    };
+    defer token.deinit(alloc);
+    var replacement = try refreshReplacement(alloc, .{ .execute_fn = UserInfo.execute }, &token, current);
+    defer replacement.deinit(alloc);
+    try std.testing.expectEqualStrings("rotated-refresh", replacement.refresh_token);
+    try std.testing.expect(token.refresh_token == null);
+}
+
+fn fuzzRefreshReply(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    var body: std.Io.Writer.Allocating = .init(alloc);
+    defer body.deinit();
+    if (smith.valueRangeAtMost(u8, 0, 3) == 0) {
+        // Bytes that need not be a reply at all.
+        var raw: [192]u8 = undefined;
+        try body.writer.writeAll(raw[0..smith.slice(&raw)]);
+    } else {
+        try body.writer.writeAll("{\"access_token\":\"new-access\"");
+        if (smith.value(bool)) try body.writer.writeAll(",\"refresh_token\":\"rotated-refresh\"");
+        switch (smith.valueRangeAtMost(u8, 0, 3)) {
+            0 => {},
+            1 => try body.writer.print(",\"expires_in\":{d}", .{smith.value(i64)}),
+            // Lifetimes whose sum with now is close to overflowing.
+            2 => try body.writer.print(",\"expires_in\":{d}", .{@divTrunc(std.math.maxInt(i64), std.time.ms_per_s) - smith.valueRangeAtMost(i64, -1000, 1000)}),
+            else => try body.writer.print(",\"expires_in\":{d}", .{smith.valueRangeAtMost(i64, 1, 1 << 40)}),
+        }
+        try body.writer.writeAll("}");
+    }
+    const Issuer = struct {
+        reply: []const u8,
+        account: []const u8,
+
+        fn execute(raw: ?*anyopaque, a: Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const text = if (request.method == .get)
+                try a.print("{{\"sub\":\"{s}\"}}", .{self.account})
+            else
+                try a.dupe(u8, self.reply);
+            return .{ .disposition = .accepted, .body = text };
+        }
+    };
+    var issuer = Issuer{ .reply = body.written(), .account = if (smith.value(bool)) "acct_grok" else "acct_other" };
+    const transport: oauth_transport.Provider = .{ .context = &issuer, .execute_fn = Issuer.execute };
+
+    var token = requestRefreshToken(alloc, transport, "grant_type=refresh_token") catch return;
+    // refreshSession releases the reply the same way whatever happens next.
+    defer token.deinit(alloc);
+    // The refresh token the new session must hold: the rotated one, or a
+    // copy of the saved one.
+    const want = try alloc.dupe(u8, token.refresh_token orelse "old-refresh");
+    defer alloc.free(want);
+    var current = try savedSession(alloc);
+    defer current.deinit(alloc);
+    var replacement = refreshReplacement(alloc, transport, &token, current) catch return;
+    defer replacement.deinit(alloc);
+    try std.testing.expect(token.refresh_token == null);
+    try std.testing.expectEqualStrings(want, replacement.refresh_token);
+}
+
+test "a Grok refresh frees each token once on fuzzed replies" {
+    try std.testing.fuzz({}, fuzzRefreshReply, .{
+        .corpus = &(@import("fuzz_seed").slices(.{""}) ++ @import("fuzz_corpus").grok_refresh_reply.*),
+    });
 }
 
 test "Grok browser authorization URL uses PKCE without device authentication" {
@@ -1027,4 +1458,64 @@ test "a Grok refresh's account lookup is never cut off by a cancel" {
     });
     defer replacement.deinit(alloc);
     try std.testing.expect(state.outlives_cancel);
+}
+
+test "Grok StdinManualCodeReader returns TerminalHungUp on a closed TestPty" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+
+    const pty = try test_pty.TestPty.open();
+    var master: ?std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
+    defer if (master) |f| f.close(io_mod.getIo());
+    const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
+    defer slave.close(io_mod.getIo());
+    master.?.close(io_mod.getIo());
+    master = null;
+
+    var reader: StdinManualCodeReader = .{};
+    defer reader.deinit();
+    try std.testing.expectError(error.TerminalHungUp, reader.pollFd(slave.handle));
+}
+
+test "a Grok refresh reply, code exchange, or revocation gives back no block that still holds a secret" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    const Issuer = struct {
+        reply: []const u8,
+
+        fn execute(raw: ?*anyopaque, alloc: Allocator, _: oauth_transport.Request) !oauth_transport.Response {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            return .{ .disposition = .accepted, .body = try alloc.dupe(u8, self.reply) };
+        }
+    };
+    {
+        var issuer: Issuer = .{ .reply = "{\"access_token\":\"SECRET_MARK_access\",\"refresh_token\":\"SECRET_MARK_refresh\",\"expires_in\":3600}" };
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        const alloc = scan.allocator();
+        var token = try requestRefreshToken(alloc, .{ .context = &issuer, .execute_fn = Issuer.execute }, "grant_type=refresh_token");
+        token.deinit(alloc);
+        try scan.expectWiped();
+    }
+    {
+        var issuer: Issuer = .{ .reply = "{\"access_token\":\"new-access\",\"refresh_token\":\"new-refresh\",\"expires_in\":3600}" };
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        const alloc = scan.allocator();
+        var set = try exchangeAuthorizationCodeForRedirectWithBounds(
+            alloc,
+            .{ .context = &issuer, .execute_fn = Issuer.execute },
+            "http://127.0.0.1:1/oauth2/token",
+            "SECRET_MARK_code",
+            "SECRET_MARK_verifier",
+            "http://127.0.0.1:1/callback",
+            null,
+            null,
+        );
+        set.deinit(alloc);
+        try scan.expectWiped();
+    }
+    {
+        var issuer: Issuer = .{ .reply = "{}" };
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        try revokeToken(scan.allocator(), .{ .context = &issuer, .execute_fn = Issuer.execute }, "SECRET_MARK_refresh");
+        try scan.expectWiped();
+    }
 }

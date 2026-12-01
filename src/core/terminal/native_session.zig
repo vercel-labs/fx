@@ -18,6 +18,7 @@ const command_admission = @import("../permissions/command_admission.zig");
 const command_runner = @import("../execution/command_runner.zig");
 const execution_router = @import("../execution/router.zig");
 const io_mod = @import("../shared/io.zig");
+const env_settings = @import("../config/env_settings.zig");
 const self_exe = @import("../shared/self_exe.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const types = @import("../shared/types.zig");
@@ -147,6 +148,9 @@ const LauncherControl = struct {
     command_path: ?[]const u8,
     child_pid: std.posix.pid_t,
     watchdog: *LauncherWatchdog,
+    /// Where the launcher reports to the host. Null means its standard error,
+    /// which `acceptMarker` names; a test sets a pipe to read the reports.
+    report_fd: ?std.posix.fd_t = null,
     done: std.atomic.Value(bool) = .init(false),
     phase: ControlPhase = .awaiting_shell,
     failed: bool = false,
@@ -198,7 +202,16 @@ const LauncherControl = struct {
                     self.control_path,
                 ) catch {};
             }
-            try writeAllFd(stream.socket.handle, &.{1}, false);
+            writeAllFd(stream.socket.handle, &.{1}, false) catch |err| {
+                // The marker helper waits only `marker_ack_timeout_ms` for
+                // this answer. When the host holds the release longer, the
+                // helper gives up and its socket closes, the shell ends, and
+                // the release wait above returns because `done` is set.
+                // Failing here would report the shell's real end as a failed
+                // start (`failed`, which `LauncherControl.run` records).
+                if (self.done.load(.acquire)) return;
+                return err;
+            };
             if (finished) {
                 return;
             }
@@ -209,6 +222,7 @@ const LauncherControl = struct {
         self: *LauncherControl,
         kind: MarkerKind,
     ) !bool {
+        const report_fd = self.report_fd orelse std.posix.STDERR_FILENO;
         switch (kind) {
             .shell_ready => {
                 if (self.phase != .awaiting_shell) return false;
@@ -218,7 +232,7 @@ const LauncherControl = struct {
                     self.bootstrap_path,
                 ) catch {};
                 try writeControlFd(
-                    std.posix.STDERR_FILENO,
+                    report_fd,
                     .shell_ready,
                     @intCast(self.child_pid),
                 );
@@ -232,7 +246,7 @@ const LauncherControl = struct {
                     self.command_path.?,
                 ) catch {};
                 try writeControlFd(
-                    std.posix.STDERR_FILENO,
+                    report_fd,
                     .command_started,
                     @intCast(self.child_pid),
                 );
@@ -240,6 +254,12 @@ const LauncherControl = struct {
                     if (self.watchdog.host_closed.load(.acquire)) {
                         return error.LauncherHostClosed;
                     }
+                    // `done` is set when the shell has ended: no release is
+                    // coming, and the launcher joins this thread before it
+                    // closes the PTY slave (`tests/tla/terminal/TerminalLifecycle.tla`
+                    // NoHolderAfterCleanExit). The command did start, so the
+                    // launcher goes on to report how the shell ended.
+                    if (self.done.load(.acquire)) break;
                     io_mod.sleep(wait_poll_ns);
                 }
                 self.phase = .command_started;
@@ -636,6 +656,10 @@ const UnsupportedRegistry = struct {
         return true;
     }
 
+    pub fn hasLiveSession(_: *UnsupportedRegistry) bool {
+        return false;
+    }
+
     pub fn deinit(self: *UnsupportedRegistry) void {
         self.* = undefined;
     }
@@ -694,8 +718,9 @@ const SupportedRegistry = struct {
 
     /// Ends every terminal this process owns, without a prompt. Each live
     /// process group is hung up and given at most `exit_grace_ms` in total,
-    /// then killed, and its record is marked lost so a resumed session shows
-    /// it as ended. Backend threads are joined within `exit_join_ms`.
+    /// then killed along with what is left in the terminal's session, and its
+    /// record is marked lost so a resumed session shows it as ended. Backend
+    /// threads are joined within `exit_join_ms`.
     ///
     /// Returns whether every backend finished, which `deinit` requires.
     /// Otherwise the registry must stay allocated until process exit.
@@ -796,6 +821,17 @@ const SupportedRegistry = struct {
         return self.exiting;
     }
 
+    pub fn hasLiveSession(self: *SupportedRegistry) bool {
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        defer self.mutex.unlock(zio);
+        for (self.sessions) |maybe_session| {
+            const session = maybe_session orelse continue;
+            if (session.isLive()) return true;
+        }
+        return false;
+    }
+
     pub fn deinit(self: *SupportedRegistry) void {
         const zio = io_mod.getIo();
         self.mutex.lockUncancelable(zio);
@@ -858,7 +894,7 @@ const SupportedRegistry = struct {
             return;
         }
 
-        if (io_mod.getenv("FX_TEST_TERMINAL_FAIL_CANCELLATION_OPEN") != null) {
+        if (cancellationOpenFails(io_mod.getenv("FX_TEST_TERMINAL_FAIL_CANCELLATION_OPEN"))) {
             return error.InjectedCancellationOpenFailure;
         }
         const durable = try self.profile.open_terminal(session_id);
@@ -913,6 +949,7 @@ const SupportedRegistry = struct {
             return self.failure(.inspect, .session_not_found, request.session_id);
         };
         defer self.profile.release_terminal(durable);
+        reachedGap(.copy_held, request.session_id);
         const authorization = durable.authorize(
             request.authority.?,
             .inspect,
@@ -998,6 +1035,11 @@ const SupportedRegistry = struct {
         const session_id = try session_layout.generateTerminalSessionId(self.alloc);
         var session_id_owned = true;
         defer if (session_id_owned) self.alloc.free(session_id);
+        // The record is on disk before the registry can find the session, so
+        // no other call of this process may see the id until this call returns.
+        const in_flight = try self.profile.begin_start(session_id);
+        var mark_handed_over = false;
+        defer if (!mark_handed_over) self.profile.end_start(in_flight);
         const session = try self.alloc.create(Session);
         var session_owned = true;
         defer if (session_owned) self.alloc.destroy(session);
@@ -1030,10 +1072,18 @@ const SupportedRegistry = struct {
             );
         };
         session_id_owned = false;
-        self.profile.register_resident(&session.durable) catch {
+        reachedGap(.record_saved, session.id);
+        self.profile.register_resident(&session.durable) catch |err| {
+            debug_trace.logf(
+                "terminal_host",
+                "resident registration failed id={s} err={s}",
+                .{ session.id, @errorName(err) },
+            );
             session.deinitUnlaunched();
-            return error.OutOfMemory;
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            return self.failure(.start, .startup_failed, null);
         };
+        reachedGap(.resident_registered, session.id);
 
         const slot = self.reserve(session) orelse {
             session.deinitUnlaunched();
@@ -1077,6 +1127,7 @@ const SupportedRegistry = struct {
             _ = session.hangUpForExit();
             session.killForExit();
         }
+        reachedGap(.launched, session.id);
 
         const condition = request.return_when orelse .started;
         const ceiling = request.wait_ceiling_ms orelse 5_000;
@@ -1086,10 +1137,12 @@ const SupportedRegistry = struct {
             return self.failure(.start, code, session.id);
         };
         if (returnOutcomeIsTerminal(outcome)) session.finalizeBackend();
-        return session.startResult(outcome, .{
+        const result = try session.startResult(outcome, .{
             .actor = persistence.grant.actor,
             .controls = persistence.grant.controls,
         });
+        mark_handed_over = request.retain_in_flight;
+        return result;
     }
 
     fn write(
@@ -1319,12 +1372,14 @@ const SupportedRegistry = struct {
         defer recovered.deinit();
         for (recovered.sessions.items) |*durable| {
             if (!(try durable.close_cleanup_pending())) continue;
-            try finalizeRecoveredClose(
+            switch (try finalizeRecoveredClose(
                 self.alloc,
                 self.profile.process_provider,
                 durable.record,
-            );
-            try durable.finish_close(io_mod.milliTimestamp());
+            )) {
+                .finished => try durable.finish_close(io_mod.milliTimestamp()),
+                .pending => {},
+            }
         }
     }
 
@@ -1433,25 +1488,43 @@ const SupportedRegistry = struct {
     }
 };
 
+const RecoveredClose = enum { finished, pending };
+
+/// Ends what a recovered terminal left running, and says whether its close can
+/// finish. A process that cannot be read, such as a root-owned one on macOS,
+/// is never signalled and never taken for gone, so the close stays pending and
+/// the next `list` tries again. The same holds when the signal finds the process
+/// unreadable, or reaches none of it. It is no error: `list` goes on working.
 fn finalizeRecoveredClose(
     alloc: Allocator,
     process_provider: process_provider_mod.Provider,
     record: terminal_store.Record,
-) !void {
-    const pid = record.pid orelse return;
-    const token_text = record.process_token orelse return;
+) !RecoveredClose {
+    const pid = record.pid orelse return .finished;
+    const token_text = record.process_token orelse return .finished;
     const token = process_identity.ProcessInstanceToken.parse(token_text) catch
         return error.ProcessIdentityUnavailable;
     switch (process_provider.matchToken(alloc, pid, token)) {
-        .missing, .mismatched => return,
-        .unavailable => return error.ProcessIdentityUnavailable,
+        .missing, .mismatched => return .finished,
+        .unavailable => return keepRecoveredClosePending(record.session_id, "process_identity_unavailable"),
         .matched => {},
     }
     process_provider.signalProcess(alloc, pid, token) catch |err| switch (err) {
-        error.ProcessIdentityMismatch, error.ProcessNotFound => return,
-        error.ProcessIdentityIndeterminate => return error.ProcessIdentityUnavailable,
+        error.ProcessIdentityMismatch, error.ProcessNotFound => return .finished,
+        error.ProcessIdentityUnavailable => return keepRecoveredClosePending(record.session_id, "process_identity_unavailable"),
+        error.ProcessIdentityIndeterminate => return keepRecoveredClosePending(record.session_id, "process_identity_indeterminate"),
         else => return err,
     };
+    return .finished;
+}
+
+fn keepRecoveredClosePending(session_id: []const u8, reason: []const u8) RecoveredClose {
+    debug_trace.logf(
+        "terminal_store",
+        "recovered close kept pending id={s} reason={s}",
+        .{ session_id, reason },
+    );
+    return .pending;
 }
 
 fn requireCloseCandidate(
@@ -1509,7 +1582,15 @@ const Session = struct {
     shell_ready_seen: bool = false,
     start_failure: ?contracts.StructuredErrorCode = null,
     master_fd: ?std.posix.fd_t = null,
+    /// The host's handle on the launcher, until `reapLauncher` collects it. An
+    /// ended launcher is kept uncollected on purpose, see `awaitLauncherEnd`.
     launcher: ?std.process.Child = null,
+    /// Set under `mutex` once the control thread has seen the launcher end.
+    /// Only then may `reapLauncher` collect it.
+    launcher_ended: bool = false,
+    /// Set under `mutex` once the exit close has ended what was left in the
+    /// terminal's session. Only the exit close sets it.
+    exit_swept: bool = false,
     control_file: ?std.Io.File = null,
     liveness_file: ?std.Io.File = null,
     output_thread: ?std.Thread = null,
@@ -1536,6 +1617,12 @@ const Session = struct {
     /// up, so processes outside the shell's process group can be killed
     /// after the shell itself exits. Used only by the exit path.
     exit_tree: ?process_tree.Tracker = null,
+    /// The launcher, as it was when it started. It leads the terminal's
+    /// session, and the exit path ends what is left in that session only
+    /// while this identity still matches the process at its pid. The host
+    /// keeps an ended launcher uncollected until its session is empty, so the
+    /// pid stays the launcher's (`awaitLauncherEnd`).
+    launcher_target: ?SignalTarget = null,
     engine: terminal_engine.Grid,
     screen_available: bool = true,
     durable: terminal_store.DurableSession,
@@ -1750,6 +1837,7 @@ const Session = struct {
         });
         var child_owned = true;
         errdefer if (child_owned) child.kill(io_mod.getIo());
+        self.recordLauncher(child.id);
         closeFd(pty.slave);
         slave_open = false;
 
@@ -1821,6 +1909,30 @@ const Session = struct {
         self.child_released = true;
     }
 
+    /// Keeps the launcher's identity while it still waits for its
+    /// configuration. Without it, the exit path ends nothing in its session.
+    fn recordLauncher(self: *Session, launcher_pid: ?std.posix.pid_t) void {
+        const pid = launcher_pid orelse return;
+        var pid_buffer: [32]u8 = undefined;
+        const pid_text = std.mem.print(&pid_buffer, "{d}", .{pid}) catch return;
+        const token = self.durable.profile.process_provider.captureToken(
+            self.alloc,
+            pid_text,
+        ) catch |err| {
+            debug_trace.logf(
+                "terminal_host",
+                "terminal launcher identity unavailable id={s} err={s}",
+                .{ self.id, @errorName(err) },
+            );
+            return;
+        };
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        self.launcher_target = .{ .pid = pid, .token = token };
+        self.mutex.unlock(zio);
+        self.launcherEvent(.started, pid);
+    }
+
     fn deinit(self: *Session) void {
         self.shutdown();
         if (self.exit_tree) |*tree| {
@@ -1835,9 +1947,11 @@ const Session = struct {
             if (self.master_fd) |fd| closeFd(fd);
             if (self.control_file) |file| file.close(io_mod.getIo());
             if (self.liveness_file) |file| file.close(io_mod.getIo());
-            if (self.launcher) |*child| {
-                if (child.id != null) child.kill(io_mod.getIo());
-            }
+        }
+        self.reapLauncher();
+        // A launcher that is still here was not seen to end, so end it.
+        if (self.launcher) |*child| {
+            if (child.id != null) child.kill(io_mod.getIo());
         }
         self.markNotLive();
         self.deinitUnlaunched();
@@ -1916,6 +2030,9 @@ const Session = struct {
         self.mutex.unlock(zio);
         if (!live) return false;
         self.exit_tree = self.recordProcessTreeForExit();
+        if (builtin.is_test) if (test_after_exit_record) |hook| {
+            hook(self.id, if (self.launcherTarget()) |launcher| launcher.pid else null);
+        };
         _ = self.signalProcess(.hangup);
         if (self.exit_tree) |*tree| {
             if (tree.root) |root| {
@@ -1927,7 +2044,7 @@ const Session = struct {
 
     fn recordProcessTreeForExit(self: *Session) ?process_tree.Tracker {
         const target = self.signalTarget() orelse return null;
-        if (!self.matchesSignalTarget(target)) return null;
+        if (!self.matchesSignalTarget(target, "exit_tree")) return null;
         var tree = process_tree.Tracker.init(self.alloc) catch |err| {
             debug_trace.logf("terminal", "exit process tree unavailable id={s} err={s}", .{ self.id, @errorName(err) });
             return null;
@@ -1960,6 +2077,188 @@ const Session = struct {
             tree.deinit();
             self.exit_tree = null;
         }
+        if (builtin.is_test) if (test_before_session_end) |hook| hook(self.id);
+        self.endLauncherSession();
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        self.exit_swept = true;
+        self.mutex.unlock(zio);
+        self.reapLauncher();
+    }
+
+    fn launcherTarget(self: *Session) ?SignalTarget {
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        defer self.mutex.unlock(zio);
+        return self.launcher_target;
+    }
+
+    /// Kills what is left in the launcher's session: a process the shell
+    /// started after `recordProcessTreeForExit` read the tree, or one that
+    /// outlived the shell, which holds the PTY open and keeps the backend from
+    /// draining. A program that moved to its own session with `setsid` is not
+    /// in it. The launcher must still be the process it was: its pid names a
+    /// session only while the launcher exists, and a launcher that is gone
+    /// leaves nothing to check it by, so nothing is signalled then
+    /// (`tests/tla/terminal/TerminalLifecycle.tla` NoHolderAfterCleanExit; the
+    /// test `closing owned terminals for exit ends a child the shell started
+    /// after the process tree was recorded` in `src/core/terminal/client.zig`).
+    /// A launcher that has exited but is not collected yet still counts, and
+    /// the host keeps it that way while its session has a process, so this
+    /// finds it however early the PTY's output ended (`awaitLauncherEnd`).
+    /// A launcher whose identity cannot be read, or names another process,
+    /// leaves the session alone, and the trace says why. A launcher that is
+    /// gone and collected left nothing to end, so it says nothing.
+    fn endLauncherSession(self: *Session) void {
+        const target = self.launcherTarget() orelse return;
+        const launcher_is_ours = switch (self.signalTargetMatch(target)) {
+            .matched => true,
+            .missing => process_tree.exitedUncollectedSince(target.pid, target.token),
+            .mismatched => return self.traceExitSweepSkipped("launcher_identity_mismatched"),
+            .unavailable => return self.traceExitSweepSkipped("launcher_identity_unavailable"),
+        };
+        if (!launcher_is_ours) return;
+        const summary = process_tree.endSession(self.alloc, target.pid) catch |err| {
+            debug_trace.logf(
+                "terminal",
+                "terminal session not ended at exit id={s} err={s}",
+                .{ self.id, @errorName(err) },
+            );
+            return;
+        };
+        if (summary.delivered != 0 or summary.incomplete) {
+            debug_trace.logf(
+                "terminal",
+                "ended {d} process(es) left in the terminal session id={s} incomplete={any}",
+                .{ summary.delivered, self.id, summary.incomplete },
+            );
+        }
+    }
+
+    /// Nothing is signalled when the sweep is skipped, so the trace is the
+    /// only record that it did not run.
+    fn traceExitSweepSkipped(self: *const Session, reason: []const u8) void {
+        debug_trace.logf(
+            "terminal",
+            "terminal session not ended at exit id={s} reason={s}",
+            .{ self.id, reason },
+        );
+    }
+
+    /// Waits for the launcher to end and records how it ended, but leaves it
+    /// uncollected. The launcher leads the terminal's session, and collecting
+    /// it frees its pid, which then names no session: the exit path could not
+    /// tell any more which processes left in that session are the terminal's.
+    /// macOS makes that the usual case, because it ends the PTY's output as
+    /// soon as the session leader exits, even while a late child holds the
+    /// PTY, so nothing keeps the host from collecting the launcher at once.
+    /// The entry is collected by `reapLauncher`, when `settleEndedLauncher`
+    /// finds the session empty, or the terminal is closed or freed, or the exit
+    /// path has ended what is left in it (`tests/tla/terminal/TerminalLifecycle.tla`
+    /// `LauncherHeldWhileSessionHasMembers`).
+    fn awaitLauncherEnd(self: *Session) void {
+        const pid = (self.launcher orelse return).id orelse return;
+        const end = process_tree.waitUntilExitedUncollected(pid) catch |err| {
+            // Not known to have ended, so nothing may collect it: `deinit` ends it.
+            debug_trace.logf(
+                "terminal",
+                "terminal launcher end not read id={s} err={s}",
+                .{ self.id, @errorName(err) },
+            );
+            self.markLost();
+            return;
+        };
+        self.recordLauncherEnd(switch (end) {
+            .exited => |code| code == 0,
+            .signaled => false,
+        });
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        self.launcher_ended = true;
+        self.mutex.unlock(zio);
+        self.settleEndedLauncher();
+    }
+
+    /// A launcher that ended badly, with nothing reported yet, loses the terminal.
+    fn recordLauncherEnd(self: *Session, clean: bool) void {
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        const reported = self.term != null or self.lifecycle == .lost;
+        self.mutex.unlock(zio);
+        if (!reported and !clean) self.markLost();
+    }
+
+    /// Decides what happens to a launcher that has just ended. The exit close
+    /// ends the terminal's session and collects the launcher itself, so while
+    /// it runs this leaves the launcher to it, or collects it when the close
+    /// has already ended the session. That keeps a process list off the exit's
+    /// time budget, and a late child that is still dying after the close
+    /// killed it would show up in one as a member. Otherwise the launcher is
+    /// collected as soon as its session holds no live process: nothing can
+    /// join an empty session, so nothing is left for the entry to prove.
+    fn settleEndedLauncher(self: *Session) void {
+        const target = self.launcherTarget() orelse {
+            // Without its identity the exit path ends nothing in the session.
+            self.reapLauncher();
+            return;
+        };
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        const exiting = self.ending_with_owner;
+        const swept = self.exit_swept;
+        self.mutex.unlock(zio);
+        if (exiting) {
+            if (swept) self.reapLauncher() else self.launcherEvent(.kept, target.pid);
+            return;
+        }
+        const empty = process_tree.sessionIsEmpty(self.alloc, target.pid) catch |err| {
+            debug_trace.logf(
+                "terminal",
+                "terminal launcher kept, its session was not read id={s} err={s}",
+                .{ self.id, @errorName(err) },
+            );
+            self.launcherEvent(.kept, target.pid);
+            return;
+        };
+        if (!empty) {
+            debug_trace.logf(
+                "terminal",
+                "terminal launcher kept until its session ends id={s}",
+                .{self.id},
+            );
+            self.launcherEvent(.kept, target.pid);
+            return;
+        }
+        self.reapLauncher();
+    }
+
+    /// The only place that collects an ended launcher: it does nothing before
+    /// the launcher has ended, and it collects at most once.
+    fn reapLauncher(self: *Session) void {
+        var child = self.takeEndedLauncher() orelse return;
+        const pid = child.id orelse return;
+        _ = child.wait(io_mod.getIo()) catch |err| {
+            debug_trace.logf(
+                "terminal",
+                "terminal launcher not collected id={s} err={s}",
+                .{ self.id, @errorName(err) },
+            );
+        };
+        self.launcherEvent(.collected, pid);
+    }
+
+    fn launcherEvent(self: *Session, event: LauncherEvent, pid: std.posix.pid_t) void {
+        if (builtin.is_test) if (test_launcher_event) |hook| hook(event, self.id, pid);
+    }
+
+    fn takeEndedLauncher(self: *Session) ?std.process.Child {
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        defer self.mutex.unlock(zio);
+        if (!self.launcher_ended) return null;
+        const child = self.launcher orelse return null;
+        self.launcher = null;
+        return child;
     }
 
     fn markLive(self: *Session) void {
@@ -2137,18 +2436,46 @@ const Session = struct {
         };
     }
 
-    fn matchesSignalTarget(self: *Session, target: SignalTarget) bool {
+    /// Whether `target` is still the process it was. When that is false or
+    /// unknown, the step goes without signalling, and the trace names `step`.
+    fn matchesSignalTarget(self: *Session, target: SignalTarget, step: []const u8) bool {
+        const match = self.signalTargetMatch(target);
+        self.traceSignalSkipped(step, match);
+        return match == .matched;
+    }
+
+    /// Nothing is signalled when the child's identity is unavailable or names
+    /// another process, so the trace is the only record of the skipped step. A
+    /// child that is gone has nothing left to signal, and says nothing.
+    fn traceSignalSkipped(
+        self: *const Session,
+        step: []const u8,
+        match: process_identity.TokenMatch,
+    ) void {
+        const reason = switch (match) {
+            .mismatched => "child_identity_mismatched",
+            .unavailable => "child_identity_unavailable",
+            .matched, .missing => return,
+        };
+        debug_trace.logf(
+            "terminal",
+            "terminal child not signalled id={s} step={s} reason={s}",
+            .{ self.id, step, reason },
+        );
+    }
+
+    fn signalTargetMatch(self: *Session, target: SignalTarget) process_identity.TokenMatch {
         var pid_buffer: [32]u8 = undefined;
         const pid_text = std.mem.print(
             &pid_buffer,
             "{d}",
             .{target.pid},
-        ) catch return false;
+        ) catch return .unavailable;
         return self.durable.profile.process_provider.matchToken(
             self.alloc,
             pid_text,
             target.token,
-        ) == .matched;
+        );
     }
 
     fn signalTerminalProcesses(
@@ -2156,7 +2483,7 @@ const Session = struct {
         signal: contracts.Signal,
     ) !?bool {
         const target = self.signalTarget() orelse return null;
-        if (!self.matchesSignalTarget(target)) return false;
+        if (!self.matchesSignalTarget(target, "tree")) return false;
         if (failSignalStageForTest("refresh")) {
             return error.ProcessIdentityUnavailable;
         }
@@ -2167,7 +2494,7 @@ const Session = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.ProcessIdentityUnavailable,
         };
-        if (!self.matchesSignalTarget(target)) return false;
+        if (!self.matchesSignalTarget(target, "tree_recheck")) return false;
         // Killing the process group ends the launcher, which hangs up the
         // terminal's foreground job, and a shell outside the group that sees
         // its job end runs its next command. Stopped first, nothing can.
@@ -2184,10 +2511,16 @@ const Session = struct {
         if (failSignalStageForTest("outside_group")) {
             descendants_delivery.incomplete = true;
         }
+        // A process the scan could not read is never signalled. Only the trace
+        // says so: it does not change the result of the signal.
         debug_trace.logf(
             "terminal_host",
             "session signal reached outside-group descendants id={s} count={d} incomplete={any}",
-            .{ self.id, descendants_delivery.delivered, descendants_delivery.incomplete },
+            .{
+                self.id,
+                descendants_delivery.delivered,
+                descendants_delivery.incomplete or descendants.scan_incomplete,
+            },
         );
         return terminalSignalCompleted(
             descendants_delivery,
@@ -2200,7 +2533,7 @@ const Session = struct {
         target: SignalTarget,
         signal: contracts.Signal,
     ) ProcessGroupDelivery {
-        if (!self.matchesSignalTarget(target)) {
+        if (!self.matchesSignalTarget(target, "group")) {
             return if (processGroupMissing(target.pid)) .missing else .failed;
         }
         while (true) switch (std.c.errno(std.c.kill(
@@ -2225,11 +2558,15 @@ const Session = struct {
         var pid_buffer: [32]u8 = undefined;
         const pid_text = std.mem.print(&pid_buffer, "{d}", .{pid.?}) catch
             return false;
-        if (self.durable.profile.process_provider.matchToken(
+        const match = self.durable.profile.process_provider.matchToken(
             self.alloc,
             pid_text,
             token.?,
-        ) != .matched) return false;
+        );
+        if (match != .matched) {
+            self.traceSignalSkipped("process", match);
+            return false;
+        }
         return std.c.kill(-pid.?, signal) == 0;
     }
 
@@ -2343,7 +2680,7 @@ const Session = struct {
         const payload_len = std.math.cast(u32, payload.len) orelse
             return error.CheckpointTooLarge;
         const envelope = contracts.CheckpointEnvelope{
-            .engine_schema_revision = terminal_engine.checkpoint_schema_revision,
+            .engine_schema_revision = self.engine.checkpointRevision(),
             .applied_cursor = applied_cursor,
             .payload_len = payload_len,
             .checksum = contracts.checkpoint_checksum(payload),
@@ -2706,6 +3043,7 @@ const Session = struct {
     }
 
     fn releaseCommandEvaluation(self: *Session) bool {
+        if (builtin.is_test and test_hold_release) return true;
         const zio = io_mod.getIo();
         self.write_mutex.lockUncancelable(zio);
         defer self.write_mutex.unlock(zio);
@@ -3398,6 +3736,23 @@ test "terminal signaling accepts a process group that exited during descendant d
     ));
 }
 
+test "a terminal signal whose scan skipped an unreadable process still completes" {
+    var tracker = try process_tree.Tracker.init(std.testing.allocator);
+    defer tracker.deinit();
+    tracker.scan_incomplete = true;
+
+    const delivery = tracker.signalOutsideProcessGroupChecked(std.posix.SIG.TERM, 1);
+
+    try std.testing.expect(terminalSignalCompleted(delivery, .delivered));
+}
+
+/// Whether `raw`, the value of `FX_TEST_TERMINAL_FAIL_CANCELLATION_OPEN`,
+/// makes the next cancellation fail to open its session. Only an on value such
+/// as `1` turns it on.
+fn cancellationOpenFails(raw: ?[]const u8) bool {
+    return env_settings.testSwitchOn(raw);
+}
+
 fn failSignalStageForTest(stage: []const u8) bool {
     const requested = io_mod.getenv("FX_TEST_TERMINAL_FAIL_SIGNAL_STAGE") orelse
         return false;
@@ -3488,6 +3843,7 @@ fn closeAction(
     session.lifecycle = .closed;
     session.mutex.unlock(zio);
     session.finalizeBackend();
+    session.reapLauncher();
     try session.durable.finish_close(io_mod.milliTimestamp());
     if (force_signal_attempted and forceCloseSignalIncomplete(force_tree_complete)) {
         return contracts.OwnedResult.init(
@@ -3713,28 +4069,15 @@ fn controlMain(session: *Session) void {
             .startup_failed,
             .invalid_term,
             => {
-                session.output_done.waitUncancelable(io_mod.getIo());
+                if (!(builtin.is_test and test_end_before_drain)) {
+                    session.output_done.waitUncancelable(io_mod.getIo());
+                }
             },
             .prepared, .shell_ready, .command_started => {},
         }
         session.handleControl(frame);
     }
-    if (session.launcher) |*child| {
-        const term = child.wait(io_mod.getIo()) catch blk: {
-            session.markLost();
-            break :blk null;
-        };
-        const zio = io_mod.getIo();
-        session.mutex.lockUncancelable(zio);
-        const reported = session.term != null or session.lifecycle == .lost;
-        session.mutex.unlock(zio);
-        if (!reported and term != null) {
-            switch (term.?) {
-                .exited => |code| if (code != 0) session.markLost(),
-                .signal, .stopped, .unknown => session.markLost(),
-            }
-        }
-    }
+    session.awaitLauncherEnd();
 
     session.output_done.waitUncancelable(io_mod.getIo());
     if (session.output_thread) |thread| {
@@ -3753,7 +4096,6 @@ fn controlMain(session: *Session) void {
     session.master_fd = null;
     session.control_file = null;
     session.liveness_file = null;
-    session.launcher = null;
     session.mutex.unlock(zio);
     if (master_fd) |fd| closeFd(fd);
     if (control_file) |file| file.close(zio);
@@ -3840,6 +4182,61 @@ test "terminal output drain reads final bytes after peer close" {
         readAvailableFd(handles[0], &buffer, 0),
     );
 }
+
+/// The places where a test holds a call to run another while a start has not returned: the record is saved, the resident is registered, the command runs and the start waits for it, and an `inspect` holds the copy that `open_terminal` made.
+pub const GapPoint = enum { record_saved, resident_registered, launched, copy_held };
+
+/// Test builds only, as `test_after_listing` in `doctor_probes.zig`: a test sets it to hold a call at a `GapPoint`.
+pub var test_gap: if (builtin.is_test) ?*const fn (point: GapPoint, session_id: []const u8) void else void = if (builtin.is_test) null else {};
+
+fn reachedGap(point: GapPoint, session_id: []const u8) void {
+    if (builtin.is_test) if (test_gap) |hook| hook(point, session_id);
+}
+
+/// Test builds only: a test sets it to run code once the exit close has
+/// recorded a terminal's process tree and before it hangs the terminal up, so
+/// a process can start in that gap. It gets the terminal's id and its
+/// launcher's pid.
+pub var test_after_exit_record: if (builtin.is_test) ?*const fn (
+    session_id: []const u8,
+    launcher_pid: ?std.posix.pid_t,
+) void else void = if (builtin.is_test) null else {};
+
+/// Test builds only: a test sets it to run code once the exit close has killed
+/// a terminal's recorded processes and before it ends what is left in the
+/// terminal's session. It gets the terminal's id.
+pub var test_before_session_end: if (builtin.is_test) ?*const fn (session_id: []const u8) void else void =
+    if (builtin.is_test) null else {};
+
+/// What happens to a terminal's launcher on the host's side.
+pub const LauncherEvent = enum {
+    /// It started and its identity is recorded.
+    started,
+    /// It ended, and the host keeps it uncollected because its session may
+    /// still hold a process.
+    kept,
+    /// The host collected it.
+    collected,
+};
+
+/// Test builds only: a test sets it to see each `LauncherEvent`, with the
+/// terminal's id and the launcher's pid.
+pub var test_launcher_event: if (builtin.is_test) ?*const fn (
+    event: LauncherEvent,
+    session_id: []const u8,
+    launcher_pid: std.posix.pid_t,
+) void else void = if (builtin.is_test) null else {};
+
+/// Test builds only: when set, the control thread handles a terminal's end
+/// without waiting for its PTY to drain. macOS ends a PTY's output once the
+/// session leader exits, even while a late child still holds the PTY, and
+/// Linux does not, so a test sets this to get the macOS order on either OS.
+pub var test_end_before_drain: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
+
+/// Test builds only: when set, the host never writes the release byte that
+/// lets the launcher run the terminal's command, so the launcher keeps waiting
+/// for it.
+pub var test_hold_release: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
 
 fn maybeDelayForTest(name: []const u8) void {
     const value = io_mod.getenv(name) orelse return;
@@ -4492,14 +4889,37 @@ test "resize recovery never reflows raw output at final dimensions" {
     try session.engine.rowTextTrimmed(1, &row);
     try std.testing.expectEqualStrings("abcd", row.items);
 
-    // The previous revision ends before the flag for saved last-column
-    // cells, which this session does not have.
+    // Outside an escape, the checkpoint names revision three in its envelope
+    // and its payload, which fx before revision four restores too.
+    const revision_three: u16 = 3;
+    {
+        var written = (try session.durable.load_checkpoint(alloc)).?;
+        defer written.deinit(alloc);
+        try std.testing.expectEqual(revision_three, written.envelope.engine_schema_revision);
+        try std.testing.expectEqual(revision_three, std.mem.readInt(u16, written.payload[4..6], .little));
+    }
+    try session.durable.store_checkpoint(.{
+        .engine_schema_revision = revision_three,
+        .applied_cursor = session.durable.output_cursor(),
+        .payload_len = @intCast(live_payload.len),
+        .checksum = contracts.checkpoint_checksum(live_payload),
+    }, live_payload, 5);
+    try std.testing.expect(!session.durable.record.raw_replay_exact);
+    var revision_three_recovered = try reconstructEngine(alloc, &session.durable);
+    defer revision_three_recovered.deinit();
+    const revision_three_payload = try revision_three_recovered.checkpointPayload(alloc);
+    defer alloc.free(revision_three_payload);
+    try std.testing.expectEqualSlices(u8, live_payload, revision_three_payload);
+
+    // Revision two ends before the flag for saved last-column cells, which
+    // this session does not have.
+    const revision_two: u16 = 2;
     try std.testing.expectEqual(@as(u8, 0), live_payload[live_payload.len - 1]);
     const legacy_payload = try alloc.dupe(u8, live_payload[0 .. live_payload.len - 1]);
     defer alloc.free(legacy_payload);
-    std.mem.writeInt(u16, legacy_payload[4..6], terminal_engine.checkpoint_schema_revision - 1, .little);
+    std.mem.writeInt(u16, legacy_payload[4..6], revision_two, .little);
     try session.durable.store_checkpoint(.{
-        .engine_schema_revision = terminal_engine.checkpoint_schema_revision - 1,
+        .engine_schema_revision = revision_two,
         .applied_cursor = session.durable.output_cursor(),
         .payload_len = @intCast(legacy_payload.len),
         .checksum = contracts.checkpoint_checksum(legacy_payload),
@@ -4539,6 +4959,47 @@ test "resize recovery never reflows raw output at final dimensions" {
         contracts.ScreenRecovery{ .unavailable = .unsupported_schema },
         reopened.facts().screen_recovery,
     );
+}
+
+test "a checkpoint inside ESC ( names revision four and restores the escape" {
+    const alloc = std.testing.allocator;
+    var fixture = try TestDurableFixture.init(alloc);
+    defer fixture.deinit();
+    const id = try alloc.dupe(u8, "terminal-charset-checkpoint");
+    var session = try Session.init(
+        alloc,
+        .{ .context = null, .update_fn = ignoreWorkUpdate },
+        &fixture.profile,
+        "test-host",
+        id,
+        .{
+            .cwd = "/workspace",
+            .shell = .{ .executable = .{ .path = "/bin/zsh" } },
+            .dimensions = .{ .rows = 1, .columns = 8 },
+        },
+        testPersistence("/workspace"),
+    );
+    defer session.deinitUnlaunched();
+
+    try session.durable.append("A\x1b(", 2);
+    var feed = try session.engine.feedMode("A\x1b(", .native_live);
+    feed.deinit(alloc);
+    try session.checkpointLocked(session.durable.output_cursor(), 3);
+    {
+        var written = (try session.durable.load_checkpoint(alloc)).?;
+        defer written.deinit(alloc);
+        try std.testing.expectEqual(@as(u16, 4), written.envelope.engine_schema_revision);
+        try std.testing.expectEqual(@as(u16, 4), std.mem.readInt(u16, written.payload[4..6], .little));
+    }
+
+    var recovered = try reconstructEngine(alloc, &session.durable);
+    defer recovered.deinit();
+    var recovered_feed = try recovered.feedMode("BC", .journal_replay);
+    recovered_feed.deinit(alloc);
+    var row: std.ArrayList(u8) = .empty;
+    defer row.deinit(alloc);
+    try recovered.rowTextTrimmed(1, &row);
+    try std.testing.expectEqualStrings("AC", row.items);
 }
 
 test "native protocol replies are independent of either durable write lease" {
@@ -4936,6 +5397,292 @@ test "exit close skips sessions that already ended" {
     registry.sessions[0] = null;
 }
 
+/// A process provider for the recovered-close tests. The owner's process is
+/// gone, the terminal's process answers as the test says, and every signal is
+/// counted.
+const RecoveredCloseProvider = struct {
+    const owner_pid = "4243";
+    var terminal_answer: process_identity.TokenMatch = .missing;
+    var signal_error: ?process_provider_mod.ProviderError = null;
+    var signals: usize = 0;
+
+    fn capture(
+        _: ?*anyopaque,
+        _: Allocator,
+        _: []const u8,
+    ) process_provider_mod.ProviderError!process_identity.ProcessInstanceToken {
+        return error.Unsupported;
+    }
+
+    fn match(
+        _: ?*anyopaque,
+        _: Allocator,
+        pid: []const u8,
+        _: process_identity.ProcessInstanceToken,
+    ) process_identity.TokenMatch {
+        return if (std.mem.eql(u8, pid, owner_pid)) .missing else terminal_answer;
+    }
+
+    fn signal(
+        _: ?*anyopaque,
+        _: Allocator,
+        _: []const u8,
+        _: process_identity.ProcessInstanceToken,
+    ) process_provider_mod.ProviderError!void {
+        signals += 1;
+        if (signal_error) |err| return err;
+    }
+
+    const provider: process_provider_mod.Provider = .{
+        .capture_token_fn = capture,
+        .match_token_fn = match,
+        .signal_process_fn = signal,
+    };
+};
+
+const recovered_close_id = "terminal-recovered-close";
+
+/// What one `list` did to the recovered terminal.
+const RecoveredCloseList = struct {
+    /// The close the dead owner began is still unfinished.
+    pending: bool = false,
+    /// Signals the provider was asked to send during this `list`.
+    signals: usize = 0,
+    /// The `terminal_store` lines of this `list`, one trace file for each.
+    trace: []u8 = &.{},
+    /// Why this `list` failed, or null when it succeeded.
+    failure: ?contracts.StructuredErrorCode = null,
+};
+
+/// A `list` that fails is no list that keeps working.
+fn expectListed(list: RecoveredCloseList) !void {
+    try std.testing.expectEqual(@as(?contracts.StructuredErrorCode, null), list.failure);
+}
+
+/// Starts a terminal for an owner whose process is gone, begins its close and
+/// leaves it unfinished, as an fx that was killed during the close would. Then
+/// lists the owner's terminals once for each of `answers`, with `answers[i]` as
+/// what the identity check says about the terminal's own process during the
+/// i-th `list`. The caller frees each `trace`.
+fn listRecoveredClose(
+    alloc: Allocator,
+    answers: []const process_identity.TokenMatch,
+    signal_error: ?process_provider_mod.ProviderError,
+    lists: []RecoveredCloseList,
+) !void {
+    const session_child_store = @import("../session/session_child_store.zig");
+    var fixture = try TestDurableFixture.init(alloc);
+    defer fixture.deinit();
+    fixture.profile.process_provider = RecoveredCloseProvider.provider;
+    RecoveredCloseProvider.signal_error = signal_error;
+    defer RecoveredCloseProvider.signal_error = null;
+
+    const persistence = testPersistence("/workspace");
+    const authority = contracts.AuthorityClaim{
+        .principal = persistence.grant.principal,
+        .actor = persistence.grant.actor,
+        .generation = persistence.grant.generation,
+        .proof = persistence.proof,
+    };
+    const token = try process_identity.ProcessInstanceToken.parse(
+        "macos:00000000000000000000000000000000:1:2",
+    );
+    var owner_buffer: [256]u8 = undefined;
+    const owner_identity = try terminal_store.formatOwnerIdentity(
+        &owner_buffer,
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        4243,
+        token,
+    );
+    {
+        var durable = try terminal_store.DurableSession.create(&fixture.profile, .{
+            .session_id = recovered_close_id,
+            .host_identity = owner_identity,
+            .shell = "/bin/zsh",
+            .cwd = "/workspace",
+            .command = "sleep 30",
+            .backend = .native,
+            .dimensions = .{ .rows = 24, .columns = 80 },
+            .persistence = persistence,
+            .now_ms = 1,
+        });
+        defer durable.deinit();
+        try durable.mark_started("424242", token, 2);
+        try requireCloseCandidate(recovered_close_id, durable.begin_close(authority, 3));
+    }
+
+    const io = io_mod.getIo();
+    var owner_dir = try fixture.profile.sessions_dir.dir.openDir(
+        io,
+        "terminal-test-owner",
+        .{ .iterate = true, .follow_symlinks = false },
+    );
+    defer owner_dir.close(io);
+    const display_path = try session_layout.sessionDirPath(
+        alloc,
+        fixture.profile.display_sessions_path,
+        "terminal-test-owner",
+    );
+    defer alloc.free(display_path);
+    var owner = try session_child_store.SessionChildCapability.init(
+        alloc,
+        owner_dir,
+        display_path,
+        .writable,
+    );
+    defer owner.deinit();
+    var claim = try terminal_store.loadOrCreateOwnerCatalogClaim(alloc, &owner, .{
+        .profile_user = "terminal-test",
+        .durable_session_id = "terminal-test-owner",
+        .workspace_root = "/workspace",
+        .transport_role = .interactive,
+        .actor = .agent,
+    });
+    defer claim.deinit();
+    var probe: WorkProbe = .{};
+    var registry = SupportedRegistry.init(
+        alloc,
+        .{ .context = &probe, .update_fn = WorkProbe.update },
+        &fixture.profile,
+        "test-host",
+    );
+
+    for (answers, lists, 0..) |answer, *list, run| {
+        RecoveredCloseProvider.terminal_answer = answer;
+        RecoveredCloseProvider.signals = 0;
+        var name_buffer: [32]u8 = undefined;
+        const name = try std.mem.print(&name_buffer, "trace-{d}.log", .{run});
+        const trace_path = try std.Io.Dir.path.join(alloc, &.{ fixture.home, name });
+        defer alloc.free(trace_path);
+        debug_trace.resetForTest();
+        defer debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(alloc, trace_path, "terminal_store");
+        var result = try registry.list(.{ .owner_authority = claim.view() });
+        defer result.deinit(alloc);
+        debug_trace.shutdown();
+        switch (result.view()) {
+            .success => |success| switch (success) {
+                .list => |listed| try std.testing.expectEqual(@as(usize, 1), listed.sessions.len),
+                else => return error.TestUnexpectedResult,
+            },
+            .failure => |failure| list.failure = failure.code,
+        }
+
+        var trace_file = try std.Io.Dir.openFileAbsolute(io, trace_path, .{});
+        defer trace_file.close(io);
+        list.trace = try io_mod.readFileToEnd(alloc, &trace_file, 1 << 20);
+        list.signals = RecoveredCloseProvider.signals;
+        const durable = try fixture.profile.open_terminal(recovered_close_id);
+        defer fixture.profile.release_terminal(durable);
+        list.pending = try durable.close_cleanup_pending();
+    }
+}
+
+const kept_pending_unavailable =
+    " [terminal_store] recovered close kept pending id=terminal-recovered-close reason=process_identity_unavailable\n";
+const kept_pending_indeterminate =
+    " [terminal_store] recovered close kept pending id=terminal-recovered-close reason=process_identity_indeterminate\n";
+
+test "a recovered close whose process cannot be read stays pending, and list keeps working" {
+    if (!isSupported()) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var lists: [2]RecoveredCloseList = .{ .{}, .{} };
+    defer for (lists) |list| alloc.free(list.trace);
+    try listRecoveredClose(alloc, &.{ .unavailable, .missing }, null, &lists);
+    for (lists) |list| try expectListed(list);
+
+    // The process cannot be read: nothing is signalled, the close is not
+    // finished, and the trace says why, once.
+    try std.testing.expect(lists[0].pending);
+    try std.testing.expectEqual(@as(usize, 0), lists[0].signals);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, lists[0].trace, kept_pending_unavailable));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, lists[0].trace, "recovered close kept pending"));
+
+    // Once the process is gone, the next list finishes the close, and says nothing.
+    try std.testing.expect(!lists[1].pending);
+    try std.testing.expectEqual(@as(usize, 0), lists[1].signals);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, lists[1].trace, "recovered close kept pending"));
+}
+
+test "a recovered close whose process is gone or is another one finishes without a signal" {
+    if (!isSupported()) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var lists: [1]RecoveredCloseList = .{.{}};
+    defer for (lists) |list| alloc.free(list.trace);
+    for ([_]process_identity.TokenMatch{ .missing, .mismatched }) |answer| {
+        alloc.free(lists[0].trace);
+        lists[0] = .{};
+        try listRecoveredClose(alloc, &.{answer}, null, &lists);
+        try expectListed(lists[0]);
+        try std.testing.expect(!lists[0].pending);
+        try std.testing.expectEqual(@as(usize, 0), lists[0].signals);
+        try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, lists[0].trace, "recovered close kept pending"));
+    }
+}
+
+test "a recovered close signals the process it still matches, and finishes" {
+    if (!isSupported()) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var lists: [1]RecoveredCloseList = .{.{}};
+    defer for (lists) |list| alloc.free(list.trace);
+    try listRecoveredClose(alloc, &.{.matched}, null, &lists);
+    try expectListed(lists[0]);
+    try std.testing.expect(!lists[0].pending);
+    try std.testing.expectEqual(@as(usize, 1), lists[0].signals);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, lists[0].trace, "recovered close kept pending"));
+}
+
+test "a recovered close whose signal cannot confirm the process stays pending" {
+    if (!isSupported()) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var lists: [1]RecoveredCloseList = .{.{}};
+    defer for (lists) |list| alloc.free(list.trace);
+    try listRecoveredClose(alloc, &.{.matched}, error.ProcessIdentityIndeterminate, &lists);
+    try expectListed(lists[0]);
+    try std.testing.expect(lists[0].pending);
+    try std.testing.expectEqual(@as(usize, 1), lists[0].signals);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, lists[0].trace, kept_pending_indeterminate));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, lists[0].trace, "recovered close kept pending"));
+}
+
+test "a recovered close whose signal cannot read the process stays pending, and list keeps working" {
+    if (!isSupported()) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var lists: [2]RecoveredCloseList = .{ .{}, .{} };
+    defer for (lists) |list| alloc.free(list.trace);
+    try listRecoveredClose(alloc, &.{ .matched, .missing }, error.ProcessIdentityUnavailable, &lists);
+    for (lists) |list| try expectListed(list);
+
+    try std.testing.expect(lists[0].pending);
+    try std.testing.expectEqual(@as(usize, 1), lists[0].signals);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, lists[0].trace, kept_pending_unavailable));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, lists[0].trace, "recovered close kept pending"));
+
+    // Once the process is gone, the next list finishes the close, and says nothing.
+    try std.testing.expect(!lists[1].pending);
+    try std.testing.expectEqual(@as(usize, 0), lists[1].signals);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, lists[1].trace, "recovered close kept pending"));
+}
+
+test "a recovered close whose signal finds the process gone or another one finishes" {
+    if (!isSupported()) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var lists: [1]RecoveredCloseList = .{.{}};
+    defer for (lists) |list| alloc.free(list.trace);
+    for ([_]process_provider_mod.ProviderError{
+        error.ProcessNotFound,
+        error.ProcessIdentityMismatch,
+    }) |signal_error| {
+        alloc.free(lists[0].trace);
+        lists[0] = .{};
+        try listRecoveredClose(alloc, &.{.matched}, signal_error, &lists);
+        try expectListed(lists[0]);
+        try std.testing.expect(!lists[0].pending);
+        try std.testing.expectEqual(@as(usize, 1), lists[0].signals);
+        try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, lists[0].trace, "recovered close kept pending"));
+    }
+}
+
 test "durable release and exit wait survive resident session removal" {
     if (!isSupported()) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -5074,4 +5821,579 @@ test "a referenced slot is never recycled out from under its holder" {
     const reservation = registry.reserve(&incoming) orelse
         return error.TestExpectedRecycle;
     try std.testing.expectEqual(@as(?*Session, &resident), reservation.evicted);
+}
+
+/// Reads whether a start's id is in flight at each point of `start`.
+const InFlightProbe = struct {
+    var profile: ?*terminal_store.ProfileStore = null;
+    var id_buf: [128]u8 = undefined;
+    var id_len: usize = 0;
+    var saved_in_flight = false;
+    var registered_in_flight = false;
+
+    fn arm(armed: *terminal_store.ProfileStore) void {
+        profile = armed;
+        id_len = 0;
+        saved_in_flight = false;
+        registered_in_flight = false;
+        test_gap = &hook;
+    }
+
+    fn disarm() void {
+        test_gap = null;
+        profile = null;
+    }
+
+    fn id() []const u8 {
+        return id_buf[0..id_len];
+    }
+
+    fn hook(point: GapPoint, session_id: []const u8) void {
+        const armed = profile orelse return;
+        switch (point) {
+            .record_saved => {
+                id_len = @min(session_id.len, id_buf.len);
+                @memcpy(id_buf[0..id_len], session_id[0..id_len]);
+                saved_in_flight = armed.is_starting(session_id);
+            },
+            .resident_registered => registered_in_flight = armed.is_starting(session_id),
+            .launched, .copy_held => {},
+        }
+    }
+};
+
+test "start in flight: a start that cannot reserve a slot leaves nothing in flight" {
+    if (!isSupported()) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture = try TestDurableFixture.init(alloc);
+    defer fixture.deinit();
+    var probe: WorkProbe = .{};
+    var registry = SupportedRegistry.init(
+        alloc,
+        .{ .context = &probe, .update_fn = WorkProbe.update },
+        &fixture.profile,
+        "test-host",
+    );
+    // A registry that is exiting refuses the slot after the record is saved
+    // and the resident is registered.
+    registry.exiting = true;
+    InFlightProbe.arm(&fixture.profile);
+    defer InFlightProbe.disarm();
+
+    const cancelled: std.atomic.Value(bool) = .init(false);
+    var result = try registry.start(.{
+        .cwd = "/workspace",
+        .command = "true",
+        .shell = .{ .executable = .{ .path = "/bin/zsh" } },
+        .return_when = .started,
+        .persistence = testPersistence("/workspace"),
+    }, &cancelled);
+    defer result.deinit(alloc);
+
+    try std.testing.expect(result.view() == .failure);
+    try std.testing.expect(InFlightProbe.id_len != 0);
+    try std.testing.expect(InFlightProbe.saved_in_flight);
+    try std.testing.expect(InFlightProbe.registered_in_flight);
+    try std.testing.expect(!fixture.profile.is_starting(InFlightProbe.id()));
+}
+
+/// What the identity check of the launcher answers in a test.
+const LauncherIdentity = struct {
+    var answer: process_identity.TokenMatch = .mismatched;
+
+    fn match(_: []const u8, _: process_identity.ProcessInstanceToken) process_identity.TokenMatch {
+        return answer;
+    }
+};
+
+test "a release wait that ends with the shell is not a failed start when the marker helper already gave up" {
+    if (!isSupported()) return error.SkipZigTest;
+    if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const io = std.testing.io;
+    var path_buffer: [96]u8 = undefined;
+    const path = try std.mem.print(&path_buffer, "/tmp/fx-launcher-ack-{d}.sock", .{std.c.getpid()});
+    var command_buffer: [96]u8 = undefined;
+    const command_path = try std.mem.print(&command_buffer, "/tmp/fx-launcher-ack-{d}.command", .{std.c.getpid()});
+    // Clears a socket that an earlier crashed run left behind. It is absent
+    // in a normal run, and then there is nothing to clear.
+    std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+    const address = try std.Io.net.UnixAddress.init(path);
+    var server = try address.listen(io, .{});
+    defer server.deinit(io);
+    // The launcher removes the socket's path once the start has finished, so
+    // it may be gone already.
+    defer std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+    var report: [2]c_int = undefined;
+    if (std.c.pipe(&report) != 0) return error.PipeFailed;
+    defer closeFd(report[0]);
+    defer closeFd(report[1]);
+
+    // The launcher waits for the shell's `command_started` marker, answered by
+    // the host's release, which never comes in this test.
+    var watchdog = LauncherWatchdog{ .child_pid = 1 };
+    const nonce = "0123456789abcdef0123456789abcdef";
+    var control = LauncherControl{
+        .server = &server,
+        .control_path = path,
+        .bootstrap_path = command_path,
+        .nonce = nonce,
+        .command_path = command_path,
+        .child_pid = 1,
+        .watchdog = &watchdog,
+        .report_fd = report[1],
+        .phase = .shell_ready,
+    };
+    const thread = try std.Thread.spawn(.{}, LauncherControl.run, .{&control});
+    var joined = false;
+    defer if (!joined) {
+        control.done.store(true, .release);
+        thread.join();
+    };
+
+    var helper = try address.connect(io);
+    var helper_open = true;
+    defer if (helper_open) helper.close(io);
+    var marker: [marker_frame_len]u8 = undefined;
+    @memcpy(marker[0..control_nonce_len], nonce);
+    marker[control_nonce_len] = @backingInt(MarkerKind.command_started);
+    try writeAllFd(helper.socket.handle, &marker, false);
+    var reported: [control_frame_len]u8 = undefined;
+    var fds = [_]std.posix.pollfd{.{ .fd = report[0], .events = std.posix.POLL.IN, .revents = 0 }};
+    if ((try std.posix.poll(&fds, 5_000)) == 0) return error.TestLauncherNeverReported;
+    try readExactFd(report[0], &reported);
+    try std.testing.expectEqual(@as(u8, @backingInt(ControlKind.command_started)), reported[0]);
+
+    // The helper gives up on its answer, and its socket closes. Then the
+    // shell ends.
+    helper.close(io);
+    helper_open = false;
+    control.done.store(true, .release);
+    thread.join();
+    joined = true;
+    try std.testing.expect(!control.failed);
+    try std.testing.expectEqual(ControlPhase.command_started, control.phase);
+}
+
+test "the exit close ends a launcher's session only while the launcher is the process it was" {
+    if (!isSupported()) return error.SkipZigTest;
+    if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var fixture = try TestDurableFixture.init(alloc);
+    defer fixture.deinit();
+    const id = try alloc.dupe(u8, "terminal-launcher-identity");
+    var session = try Session.init(
+        alloc,
+        .{ .context = null, .update_fn = ignoreWorkUpdate },
+        &fixture.profile,
+        "test-host",
+        id,
+        .{
+            .cwd = "/workspace",
+            .shell = .{ .executable = .{ .path = "/bin/zsh" } },
+        },
+        testPersistence("/workspace"),
+    );
+    defer session.deinitUnlaunched();
+
+    // A session leader with one member. The member is the last holder of the
+    // pipe that the test reads, so the pipe's end says when it is gone. It
+    // leaves by itself once the leader is gone, which closes the only write
+    // end of its life pipe, so the test leaves nothing.
+    const script =
+        \\import os, signal, sys
+        \\os.setsid()
+        \\life_r, life_w = os.pipe()
+        \\member = os.fork()
+        \\if member == 0:
+        \\    os.close(life_w)
+        \\    signal.alarm(30)
+        \\    os.read(life_r, 1)
+        \\    os._exit(0)
+        \\sys.stdout.write("%d\n" % member); sys.stdout.flush()
+        \\os.close(1)
+        \\signal.alarm(30); signal.pause()
+    ;
+    var leader = try std.process.spawn(io, .{
+        .argv = &.{ "python3", "-c", script },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    defer leader.kill(io);
+    const reports = leader.stdout.?.handle;
+    var fds = [_]std.posix.pollfd{.{ .fd = reports, .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expect(try std.posix.poll(&fds, 15_000) != 0);
+    var line: [32]u8 = undefined;
+    _ = try std.posix.read(reports, &line);
+
+    session.launcher_target = .{
+        .pid = leader.id.?,
+        .token = try process_identity.ProcessInstanceToken.parse(
+            "linux:00112233445566778899aabbccddeeff:1",
+        ),
+    };
+    process_identity.process_token_match_for_test = &LauncherIdentity.match;
+    defer process_identity.process_token_match_for_test = null;
+
+    // The launcher's pid may name another process by now: nothing is signalled.
+    for ([_]process_identity.TokenMatch{ .missing, .mismatched, .unavailable }) |answer| {
+        LauncherIdentity.answer = answer;
+        session.endLauncherSession();
+        fds[0].revents = 0;
+        try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&fds, 200));
+    }
+
+    LauncherIdentity.answer = .matched;
+    session.endLauncherSession();
+    fds[0].revents = 0;
+    try std.testing.expect(try std.posix.poll(&fds, 15_000) != 0);
+    try std.testing.expectEqual(@as(usize, 0), try std.posix.read(reports, &line));
+}
+
+test "the exit close traces why it did not end a launcher's session" {
+    if (!isSupported()) return error.SkipZigTest;
+    if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture = try TestDurableFixture.init(alloc);
+    defer fixture.deinit();
+    const id = try alloc.dupe(u8, "terminal-launcher-skip");
+    var session = try Session.init(
+        alloc,
+        .{ .context = null, .update_fn = ignoreWorkUpdate },
+        &fixture.profile,
+        "test-host",
+        id,
+        .{
+            .cwd = "/workspace",
+            .shell = .{ .executable = .{ .path = "/bin/zsh" } },
+        },
+        testPersistence("/workspace"),
+    );
+    defer session.deinitUnlaunched();
+    // No process has this pid, so no answer below can signal anything.
+    session.launcher_target = .{
+        .pid = std.math.maxInt(std.posix.pid_t),
+        .token = try process_identity.ProcessInstanceToken.parse(
+            "linux:00112233445566778899aabbccddeeff:1",
+        ),
+    };
+    process_identity.process_token_match_for_test = &LauncherIdentity.match;
+    defer process_identity.process_token_match_for_test = null;
+
+    // Each answer that leaves the session alone for want of an identity says
+    // so, in a line of its own that names the terminal and that answer's reason.
+    const skipped = "terminal session not ended at exit id=terminal-launcher-skip reason=";
+    const answers = [_]struct { answer: process_identity.TokenMatch, line: []const u8 }{
+        .{ .answer = .unavailable, .line = skipped ++ "launcher_identity_unavailable\n" },
+        .{ .answer = .mismatched, .line = skipped ++ "launcher_identity_mismatched\n" },
+    };
+    for (answers) |expected| {
+        const trace = try traceOfExitClose(alloc, &session, fixture.home, expected.answer);
+        defer alloc.free(trace);
+        try expectOneTraceLine(trace, expected.line);
+    }
+
+    // A launcher that is gone and collected has left nothing to end, so the
+    // trace stays empty.
+    const missing = try traceOfExitClose(alloc, &session, fixture.home, .missing);
+    defer alloc.free(missing);
+    try std.testing.expectEqualStrings("", missing);
+
+    // A launcher that is still the process it was goes on to end its session,
+    // which is not a skip.
+    const matched = try traceOfExitClose(alloc, &session, fixture.home, .matched);
+    defer alloc.free(matched);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, matched, "terminal session not ended"));
+}
+
+/// Runs the exit close once, with `answer` as the result of the launcher's
+/// identity check, and returns what that run traced. Every run traces to a
+/// file of its own, so no line of an earlier run is in the result.
+fn traceOfExitClose(
+    alloc: Allocator,
+    session: *Session,
+    dir: []const u8,
+    answer: process_identity.TokenMatch,
+) ![]u8 {
+    LauncherIdentity.answer = answer;
+    return traceOfAction(alloc, session, dir, @tagName(answer), &Session.endLauncherSession);
+}
+
+/// Runs `action` on the session once and returns what that run traced. The
+/// trace goes to a file named for `name`, so no line of another run is in the
+/// result.
+fn traceOfAction(
+    alloc: Allocator,
+    session: *Session,
+    dir: []const u8,
+    name: []const u8,
+    action: *const fn (*Session) void,
+) ![]u8 {
+    var name_buffer: [96]u8 = undefined;
+    const file_name = try std.mem.print(&name_buffer, "trace-{s}.log", .{name});
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ dir, file_name });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "terminal");
+    action(session);
+    debug_trace.shutdown();
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer trace_file.close(io_mod.getIo());
+    return io_mod.readFileToEnd(alloc, &trace_file, 1 << 20);
+}
+
+/// Checks that `trace` is exactly one terminal line, a time stamp and then
+/// `message`, which ends in a newline.
+fn expectOneTraceLine(trace: []const u8, message: []const u8) !void {
+    const scope = " [terminal] ";
+    const at = std.mem.find(u8, trace, scope) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(at > 0);
+    for (trace[0..at]) |digit| try std.testing.expect(std.ascii.isDigit(digit));
+    try std.testing.expectEqualStrings(message, trace[at + scope.len ..]);
+}
+
+/// What the identity check answers in a test, one answer for each call and the
+/// last answer for every call after them.
+const AnswersInOrder = struct {
+    var answers: []const process_identity.TokenMatch = &.{};
+    var calls: usize = 0;
+
+    fn match(_: []const u8, _: process_identity.ProcessInstanceToken) process_identity.TokenMatch {
+        const at = @min(calls, answers.len - 1);
+        calls += 1;
+        return answers[at];
+    }
+};
+
+/// A step of the terminal's signal family that checks the terminal child's
+/// identity before it signals, and the call that reaches it.
+const SkipStep = struct {
+    /// The `step=` that the trace names for this step.
+    step: []const u8,
+    /// The answers of the checks that come before this one in the same call.
+    /// They all match, so the call gets as far as this step.
+    earlier: []const process_identity.TokenMatch = &.{},
+    run: *const fn (*Session) void,
+};
+
+fn recordExitTreeForSkipTest(session: *Session) void {
+    var tree = session.recordProcessTreeForExit() orelse return;
+    tree.deinit();
+}
+
+fn signalTreeForSkipTest(session: *Session) void {
+    // Only the trace matters. The step under test ends in a result or in an
+    // error that the trace of another test covers.
+    _ = session.signalTerminalProcesses(.kill) catch null;
+}
+
+fn signalGroupForSkipTest(session: *Session) void {
+    const target = session.signalTarget() orelse return;
+    _ = session.signalVerifiedProcessGroup(target, .kill);
+}
+
+fn signalProcessForSkipTest(session: *Session) void {
+    _ = session.signalNative(std.c.SIG.KILL);
+}
+
+/// A session whose terminal child has a valid identity token. Each test sets
+/// the pid.
+fn initSkipSession(alloc: Allocator, fixture: *TestDurableFixture) !Session {
+    const id = try alloc.dupe(u8, "terminal-signal-skip");
+    var session = try Session.init(
+        alloc,
+        .{ .context = null, .update_fn = ignoreWorkUpdate },
+        &fixture.profile,
+        "test-host",
+        id,
+        .{
+            .cwd = "/workspace",
+            .shell = .{ .executable = .{ .path = "/bin/zsh" } },
+        },
+        testPersistence("/workspace"),
+    );
+    session.child_token = try process_identity.ProcessInstanceToken.parse(
+        "linux:00112233445566778899aabbccddeeff:1",
+    );
+    return session;
+}
+
+/// Makes the identity check answer `skip`'s earlier checks with a match and
+/// the check that it names with `answer`. `buffer` holds the answers, so it
+/// must outlive the run.
+fn answerSkipStep(
+    comptime skip: SkipStep,
+    buffer: *[skip.earlier.len + 1]process_identity.TokenMatch,
+    answer: process_identity.TokenMatch,
+) void {
+    @memcpy(buffer[0..skip.earlier.len], skip.earlier);
+    buffer[skip.earlier.len] = answer;
+    AnswersInOrder.answers = buffer;
+    AnswersInOrder.calls = 0;
+}
+
+/// Runs `skip` once with `answer` as the result of the check that it names,
+/// and returns what that run traced.
+fn traceOfSkipStep(
+    alloc: Allocator,
+    session: *Session,
+    dir: []const u8,
+    comptime skip: SkipStep,
+    answer: process_identity.TokenMatch,
+) ![]u8 {
+    var answers: [skip.earlier.len + 1]process_identity.TokenMatch = undefined;
+    answerSkipStep(skip, &answers, answer);
+    defer AnswersInOrder.answers = &.{};
+    var name_buffer: [64]u8 = undefined;
+    const name = try std.mem.print(&name_buffer, "{s}-{s}", .{ skip.step, @tagName(answer) });
+    return traceOfAction(alloc, session, dir, name, skip.run);
+}
+
+/// Checks the trace of `skip` for each answer of the identity check. A child
+/// whose identity is unavailable or names another process is not signalled, and
+/// the trace says which step was skipped and why, in one line. A child that is
+/// gone has nothing to signal and says nothing. A child that matches goes on to
+/// signal, which is not a skip. No process has the child's pid, so no answer
+/// can signal anything.
+fn expectSkipTraces(comptime skip: SkipStep) !void {
+    if (!isSupported()) return error.SkipZigTest;
+    if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture = try TestDurableFixture.init(alloc);
+    defer fixture.deinit();
+    var session = try initSkipSession(alloc, &fixture);
+    defer session.deinitUnlaunched();
+    session.child_pid = std.math.maxInt(std.posix.pid_t);
+    process_identity.process_token_match_for_test = &AnswersInOrder.match;
+    defer process_identity.process_token_match_for_test = null;
+
+    const skipped = "terminal child not signalled id=terminal-signal-skip step=" ++ skip.step ++ " reason=";
+    const answers = [_]struct { answer: process_identity.TokenMatch, line: []const u8 }{
+        .{ .answer = .unavailable, .line = skipped ++ "child_identity_unavailable\n" },
+        .{ .answer = .mismatched, .line = skipped ++ "child_identity_mismatched\n" },
+    };
+    for (answers) |expected| {
+        const trace = try traceOfSkipStep(alloc, &session, fixture.home, skip, expected.answer);
+        defer alloc.free(trace);
+        try expectOneTraceLine(trace, expected.line);
+    }
+
+    const missing = try traceOfSkipStep(alloc, &session, fixture.home, skip, .missing);
+    defer alloc.free(missing);
+    try std.testing.expectEqualStrings("", missing);
+
+    const matched = try traceOfSkipStep(alloc, &session, fixture.home, skip, .matched);
+    defer alloc.free(matched);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, matched, "terminal child not signalled"));
+}
+
+/// Checks that `skip` signals the terminal child's group only when its identity
+/// check matches. The child here is a real process that leads a group of its
+/// own and ends on a kill, so a signal sent after a skipped check shows as its
+/// end.
+fn expectSkipSendsNothing(comptime skip: SkipStep) !void {
+    if (!isSupported()) return error.SkipZigTest;
+    if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var fixture = try TestDurableFixture.init(alloc);
+    defer fixture.deinit();
+    var session = try initSkipSession(alloc, &fixture);
+    defer session.deinitUnlaunched();
+
+    // The leader reports once it leads its own session, then waits for a
+    // signal. Its output pipe closes when it ends, so the pipe says when it is
+    // gone.
+    const script =
+        \\import os, signal, sys
+        \\os.setsid()
+        \\sys.stdout.write("1\n"); sys.stdout.flush()
+        \\signal.alarm(30); signal.pause()
+    ;
+    var leader = try std.process.spawn(io, .{
+        .argv = &.{ "python3", "-c", script },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    defer leader.kill(io);
+    const reports = leader.stdout.?.handle;
+    var fds = [_]std.posix.pollfd{.{ .fd = reports, .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expect(try std.posix.poll(&fds, 15_000) != 0);
+    var line: [8]u8 = undefined;
+    _ = try std.posix.read(reports, &line);
+    session.child_pid = leader.id.?;
+    process_identity.process_token_match_for_test = &AnswersInOrder.match;
+    defer process_identity.process_token_match_for_test = null;
+    var answers: [skip.earlier.len + 1]process_identity.TokenMatch = undefined;
+    defer AnswersInOrder.answers = &.{};
+
+    for ([_]process_identity.TokenMatch{ .unavailable, .mismatched, .missing }) |answer| {
+        answerSkipStep(skip, &answers, answer);
+        skip.run(&session);
+        fds[0].revents = 0;
+        try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&fds, 200));
+    }
+
+    answerSkipStep(skip, &answers, .matched);
+    skip.run(&session);
+    fds[0].revents = 0;
+    try std.testing.expect(try std.posix.poll(&fds, 15_000) != 0);
+    try std.testing.expectEqual(@as(usize, 0), try std.posix.read(reports, &line));
+}
+
+const exit_tree_step: SkipStep = .{ .step = "exit_tree", .run = &recordExitTreeForSkipTest };
+const tree_step: SkipStep = .{ .step = "tree", .run = &signalTreeForSkipTest };
+const tree_recheck_step: SkipStep = .{
+    .step = "tree_recheck",
+    .earlier = &.{.matched},
+    .run = &signalTreeForSkipTest,
+};
+const group_step: SkipStep = .{ .step = "group", .run = &signalGroupForSkipTest };
+const process_step: SkipStep = .{ .step = "process", .run = &signalProcessForSkipTest };
+
+test "the exit close traces why it did not record the terminal's process tree" {
+    try expectSkipTraces(exit_tree_step);
+}
+
+test "a tree signal traces why it did not read the terminal's process tree" {
+    try expectSkipTraces(tree_step);
+}
+
+test "a tree signal traces why it stopped after it read the terminal's process tree" {
+    try expectSkipTraces(tree_recheck_step);
+}
+
+test "a process group signal traces why it did not signal the terminal's group" {
+    try expectSkipTraces(group_step);
+}
+
+test "a process signal traces why it did not signal the terminal's child" {
+    try expectSkipTraces(process_step);
+}
+
+test "a tree signal reaches the terminal's child only when its identity matches" {
+    try expectSkipSendsNothing(tree_step);
+}
+
+test "a tree signal that stops after it read the tree sends nothing" {
+    try expectSkipSendsNothing(tree_recheck_step);
+}
+
+test "a process group signal reaches the terminal's group only when its identity matches" {
+    try expectSkipSendsNothing(group_step);
+}
+
+test "a process signal reaches the terminal's child only when its identity matches" {
+    try expectSkipSendsNothing(process_step);
+}
+
+test "only an on value fails the next terminal cancellation open" {
+    try std.testing.expect(!cancellationOpenFails(null));
+    try std.testing.expect(!cancellationOpenFails("0"));
+    try std.testing.expect(!cancellationOpenFails(""));
+    try std.testing.expect(!cancellationOpenFails("false"));
+    try std.testing.expect(cancellationOpenFails("1"));
 }

@@ -1,15 +1,16 @@
 // Walks fx's quiet notice (src/core/execution/quiet_notice.zig) along its
 // model, tests/tla/managed_execution/QuietWait.tla.
 //
-// TLC writes the model's state graph. Two of its variables, under and
-// outDuring, and the last result are history the code does not keep. Edges
-// that look the same to the code, the same action from the same visible
-// state to the same visible state, are walked once: the driver walks to each
-// such edge along a shortest path, so every transition the code can tell
-// apart is checked at least once, and then follows seeded random paths. Each
-// model step becomes operations for lab.zig, which runs the real module at
+// TLC writes the model's state graph. Four of its variables (`under`,
+// `outDuring`, `spellCrosses`, `heldLate`) and the last result are history the
+// code does not keep. Edges that look the same to the code, the same action from
+// the same visible state to the same visible state, are walked once: the driver
+// walks to each such edge along a shortest path, so every transition the code
+// can tell apart is checked at least once, and then follows seeded random paths.
+// Each model step becomes operations for lab.zig, which runs the real module at
 // the times the driver's clock gives. After every step the lab's state, and
-// the end, arm, and notice of every wait that ends, must match the model.
+// the end, crossing, arm, and notice of every wait that ends, must match the
+// model.
 //
 // Usage (from the repository root):
 //   bun tests/tla/drivers/managed_execution/walk.ts
@@ -32,8 +33,10 @@ type Result = {
   running: boolean;
   waiting: boolean;
   armed: boolean;
+  held: boolean;
   quiet_ms: number;
   end: string | null;
+  crossed: boolean | null;
   ended_armed: boolean | null;
   times: Times | null;
   error: string | null;
@@ -138,7 +141,7 @@ async function loadGraph(out: string): Promise<Graph> {
 
 // What the code can see of a model state: everything but the ghosts and the
 // last result.
-const codeView = (s: Model) => JSON.stringify([s.cmd, s.quiet, s.waiting, s.ceil, s.waitAge, s.armed, s.polled]);
+const codeView = (s: Model) => JSON.stringify([s.cmd, s.quiet, s.waiting, s.ceil, s.waitAge, s.armed, s.polled, s.held, s.steerDue]);
 
 // The operations one model step becomes, at the driver's clock `now` after
 // the step's time has passed.
@@ -146,8 +149,11 @@ function opsFor(label: string, t: Model, now: number): Op[] {
   switch (label) {
     case "Output": return [{ op: "output", now }];
     case "Finish": return [{ op: "finish", now }];
+    case "Hold": return [{ op: "hold", now }];
+    case "Release": return [{ op: "release", now }];
     case "Begin": return [{ op: "begin", now, ceiling: t.ceil * TickMs }];
     case "Poll": return [{ op: "poll", now }];
+    case "Steer": return [{ op: "steer", now }];
     case "Tick": return [];
     default: throw new Error(`no mapping for model action ${label}`);
   }
@@ -272,12 +278,14 @@ function check(walks: Walk[], graph: Graph, results: Result[], tamper: boolean):
       if (step.label === "Init") return;
       expect("running", t.cmd === "running", real.running);
       expect("waiting", t.waiting, real.waiting);
+      expect("held", t.held, real.held);
       expect("quiet ticks", t.quiet, Math.min(Math.floor(real.quiet_ms / TickMs), QSat));
       if (t.waiting) expect("armed", t.armed, real.armed);
-      if (step.label !== "Poll") return;
+      if (step.label !== "Poll" && step.label !== "Steer") return;
       const ended = s.waiting && !t.waiting;
       expect("wait ended", ended ? t.result.end : null, real.end);
       if (!ended) return;
+      expect("crossed", t.result.crossed, real.crossed);
       expect("arm at the end", t.result.armed, real.ended_armed);
       expect("time fields", t.result.running, real.times !== null);
       const notice = tamper ? t.result.running && t.quiet >= Limit - 1 : t.result.notice;
@@ -321,15 +329,21 @@ if (options.selfCheck) {
   const mutants = [
     { name: "never arms a wait on new output", target: "if (!due) next.armed = true;", planted: "if (!due) next.armed = wait.armed;" },
     {
-      name: "ends a wait that began past the limit",
-      target: "if (next.armed and due) return .{ .wait = next, .end = .quiet };",
-      planted: "if (due) return .{ .wait = next, .end = .quiet };",
+      name: "ends a wait early at the quiet crossing",
+      target: "if (elapsedMs(wait.started_ms, now_ms) >= wait.ceiling_ms) {",
+      planted: "if (next.armed and due) return .{ .wait = next, .end = .ceiling, .crossed = true };\n    if (elapsedMs(wait.started_ms, now_ms) >= wait.ceiling_ms) {",
     },
+    {
+      name: "reports a crossing for an unarmed wait",
+      target: "return wait.armed and noticeDue(quietMs(now_ms, last_output_ms), limit_ms);",
+      planted: "return (wait.armed or true) and noticeDue(quietMs(now_ms, last_output_ms), limit_ms);",
+    },
+    { name: "never reports a crossing", target: ".crossed = crossedAt(next, now_ms, last_output_ms, limit_ms),", planted: ".crossed = false," },
     { name: "asks for a check one tick late", target: "return quiet_ms >= limit_ms;", planted: "return quiet_ms > limit_ms;" },
     {
       name: "runs a wait past its ceiling",
-      target: "if (elapsedMs(wait.started_ms, now_ms) >= wait.ceiling_ms)",
-      planted: "if (elapsedMs(wait.started_ms, now_ms) > wait.ceiling_ms)",
+      target: "if (elapsedMs(wait.started_ms, now_ms) >= wait.ceiling_ms) {",
+      planted: "if (elapsedMs(wait.started_ms, now_ms) > wait.ceiling_ms) {",
     },
   ];
   let mutantsCaught = true;

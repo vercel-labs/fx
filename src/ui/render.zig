@@ -21,7 +21,7 @@ pub const ask_activity_label = "⏺ Asking";
 
 const user_message_card = @import("assistant/user_message_card.zig");
 
-pub const welcome_message_reserved_rows: u16 = 11;
+pub const welcome_message_reserved_rows: u16 = 2;
 
 pub var is_light: bool = false;
 pub var divider_style: []const u8 = shared_theme.fx_dark.divider_style;
@@ -129,7 +129,22 @@ pub fn applyTheme(theme: shared_theme.Theme, terminal_bg: ?TerminalRgb) void {
         diff_removed_marker_style = theme.diff_removed_marker_fallback;
     }
 
-    user_message_card.applyTheme(theme, terminal_bg);
+    user_message_card.applyTheme(theme, terminal_bg, truecolor_enabled);
+}
+
+/// The background color the active theme was applied with.
+pub fn activeTerminalBackground() ?TerminalRgb {
+    return active_terminal_background;
+}
+
+/// The `message_background` setting: whether sent and queued messages draw
+/// on a fill. Off draws them with the rail only.
+pub fn setMessageBackground(enabled: bool) void {
+    user_message_card.setFillEnabled(enabled);
+}
+
+pub fn messageBackgroundEnabled() bool {
+    return user_message_card.fillEnabled();
 }
 
 pub fn themeNeedsUpdate(light: bool, terminal_bg: ?TerminalRgb) bool {
@@ -259,6 +274,8 @@ pub const StatuslineItems = struct {
     context_used: u64 = 0,
     context_total: ?u32 = null,
     session_title: ?[]const u8 = null,
+    /// The main agent's running monitors, shown as "1 monitor" or "2 monitors".
+    monitor_count: usize = 0,
 };
 
 /// Cell budget for the session title segment. The title is capped at 8 words
@@ -462,6 +479,10 @@ fn appendSessionStatusSegments(
     } else if (fast_indicator_active) {
         appendStatusSegment(out, end, "⚡︎");
     }
+    if (statusline.monitor_count > 0) {
+        var monitor_buf: [32]u8 = undefined;
+        appendStatusSegment(out, end, monitorCountLabel(statusline.monitor_count, &monitor_buf));
+    }
     if (statusline.session_title) |title| {
         appendStatusSegment(out, end, display_width.prefixByWidth(title, max_session_title_cells));
     }
@@ -481,6 +502,10 @@ fn appendSessionStatusSegments(
     appendWorkspaceIdentity(out, end, status_limit, statusline);
 }
 
+fn monitorCountLabel(count: usize, out: []u8) []const u8 {
+    return std.mem.print(out, "{d} {s}", .{ count, if (count == 1) "monitor" else "monitors" }) catch "";
+}
+
 pub const subagent_status_width: u16 = 200;
 
 pub fn buildSessionStatusLine(
@@ -498,6 +523,8 @@ pub fn buildSessionStatusLine(
     return display_width.prefixByWidthIgnoringAnsi(out[0..end], width);
 }
 
+/// Builds the hint line from the segments that suit `width` columns. It is not
+/// cut to `width`: the caller cuts it, so it can mark the cut.
 pub fn buildHintLine(
     awaiting_permission: bool,
     has_api_key: bool,
@@ -524,10 +551,7 @@ pub fn buildHintLine(
         appendStatusSegment(out, &end, permission_label);
     }
     appendSessionStatusSegments(out, &end, status_limit, model, effort, model_supports_effort, fast_indicator_active, statusline);
-
-    const width_usize: usize = width;
-    if (width_usize == 0) return "";
-    return display_width.prefixByWidthIgnoringAnsi(out[0..end], width_usize);
+    return out[0..end];
 }
 
 pub fn buildInputLine(input: []const u8, cursor: usize, width: u16, out: []u8) InputLineView {
@@ -1166,10 +1190,6 @@ test "buildHintLine uses one vivid yellow lightning marker for Ultrafast in both
             }
             try std.testing.expectEqual(@as(usize, 1), markers);
             try std.testing.expect(grid.current_style.fg.eql(.{ .indexed = if (light) 241 else 245 }));
-            for (0..32) |width| {
-                const clipped = buildHintLine(false, true, "openai/gpt-6-astra", .auto, false, types.ReasoningEffort.literal("xhigh"), true, .{ .ultrafast_indicator_active = true }, @intCast(width), &buf);
-                try std.testing.expect(display_width.visibleWidthIgnoringAnsi(clipped) <= width);
-            }
         }
     }
 }
@@ -1217,6 +1237,22 @@ test "buildHintLine clips an overlong session title on a character boundary" {
     const title = line["ask · gpt-5 · ".len..];
     try std.testing.expect(std.unicode.utf8ValidateSlice(title));
     try std.testing.expectEqual(@as(usize, 32), display_width.visibleWidth(title));
+}
+
+test "buildHintLine counts the running monitors, and shows none when no monitor runs" {
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "ask · gpt-5 · 1 monitor",
+        buildHintLine(false, true, "openai/gpt-5", .ask, false, .auto, false, .{ .monitor_count = 1 }, 80, &buf),
+    );
+    try std.testing.expectEqualStrings(
+        "ask · gpt-5 · 3 monitors · fix the build",
+        buildHintLine(false, true, "openai/gpt-5", .ask, false, .auto, false, .{ .monitor_count = 3, .session_title = "fix the build" }, 80, &buf),
+    );
+    try std.testing.expectEqualStrings(
+        "ask · gpt-5",
+        buildHintLine(false, true, "openai/gpt-5", .ask, false, .auto, false, .{ .monitor_count = 0 }, 80, &buf),
+    );
 }
 
 test "buildHintLine omits the session segment when no title is cached" {
@@ -1344,7 +1380,7 @@ test "buildHintLine renders full access with subdued permission styling" {
     try std.testing.expectEqualStrings(expected, line);
 }
 
-test "buildHintLine clips styled auto mode by visible width" {
+test "buildHintLine fits styled auto mode by visible width" {
     initTheme(false, null);
     defer initTheme(false, null);
 

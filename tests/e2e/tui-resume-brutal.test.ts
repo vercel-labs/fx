@@ -25,6 +25,7 @@ import {
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
+  shellQuote,
 } from "./tmux-helpers";
 
 const TIMEOUT = 30_000;
@@ -232,7 +233,7 @@ async function seedRealSession(paths: Paths, config: Config): Promise<IndexedSum
   let session: TmuxSession | null = null;
   try {
     session = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       cwd: realpathSync(paths.workspace),
       env: {
         ...gatewayEnv(paths.home, gateway),
@@ -274,7 +275,8 @@ async function seedRealSession(paths: Paths, config: Config): Promise<IndexedSum
   return {
     id: sessionIds[0]!,
     created_at_ms: lines[0].ts,
-    updated_at_ms: lines.at(-1).ts,
+    // The listing's time is the newest turn or item line, not `closed` (D104).
+    updated_at_ms: lines.findLast((line) => ["turn_started", "item", "turn_committed", "turn_interrupted"].includes(line.kind)).ts,
     workspace_root: created.workspace,
     origin_workspace_root: created.workspace,
     conversation_language: "en",
@@ -519,7 +521,7 @@ async function runStress(config: Config): Promise<Paths> {
     rmSync(cachePath, { force: true });
     const buildStarted = performance.now();
     session = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       cwd: realpathSync(paths.workspace),
       env: { ...gatewayEnv(paths.home, gateway), FX_TRACE_LOG: paths.trace, FX_TRACE_SCOPES: "core,session" },
       stderrPath: paths.stderr, width: 112, height: 32, minimumHistoryLines: 50_000,
@@ -542,7 +544,7 @@ async function runStress(config: Config): Promise<Paths> {
     writeFileSync(paths.stderr, "");
     const coldStarted = performance.now();
     session = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       cwd: realpathSync(paths.workspace),
       env: {
         ...gatewayEnv(paths.home, gateway),

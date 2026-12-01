@@ -7,13 +7,16 @@
 //! events at the same times always produce the same plans.
 //!
 //! Only `succeeded` finishes a request successfully, and only `user_cancel`
-//! finishes it any other way. Every failure waits instead: for time, or for
-//! the user when only they can fix it (`tests/tla/recovery/Recovery.tla`
-//! NeverGivesUp, Heals). A wait for a sign-in also resends now and then on
+//! or an `fx ask` retry budget (`retry_budget_ms`) finishes it any other way.
+//! Otherwise every failure waits: for time, or for the user when only they can
+//! fix it (`tests/tla/recovery/Recovery.tla` NeverGivesUp, Heals, BudgetEnds).
+//! A wait for a sign-in also resends now and then on
 //! its own, since a login can work again without the user (SignInPoll). A
 //! reply the content filter blocks is resent at once a few times before the
-//! request needs the user (FilterBounded). Comments below name the model
-//! property that pins each rule.
+//! request needs the user (FilterBounded). A send whose effort update
+//! messages the provider refuses goes again at once without them, once per
+//! request (DropsUpdatesOnce). Comments below name the model property that
+//! pins each rule.
 //!
 //! Outside code imports only this file, and this file imports only `std`.
 //! `scripts/check-recovery-boundary.sh` enforces both in CI.
@@ -70,6 +73,16 @@ pub const Start = struct {
     /// dated in the future, with or without a record. fx reads the wall
     /// clock, which the module never does.
     stale: bool = false,
+    /// The request continues a turn that fx stopped between steps for its
+    /// host's restart, at the save before this send, so nothing went out for
+    /// it. The record's questions and death count still apply; then the
+    /// planned send goes out with no new attempt and nothing on the status
+    /// line (`tests/tla/recovery/Recovery.tla` NoFalseAlarm).
+    continues: bool = false,
+    /// Optional retry budget in milliseconds from the request's first failure;
+    /// null keeps retrying transient failures without a time cap. Only `fx ask`
+    /// sets this (`tests/tla/recovery/Recovery.tla` BudgetEnds).
+    retry_budget_ms: ?u64 = null,
 };
 
 pub const Failure = struct {
@@ -77,6 +90,16 @@ pub const Failure = struct {
     /// The server's Retry-After, for `rate_limited` and `server`. Zero counts
     /// as absent.
     retry_after_ms: ?u32 = null,
+    /// With `rejected`: the server refused the effort update messages this
+    /// send carried, as a provider the AI Gateway falls back to that takes
+    /// none does. Sending again without them is then a real option.
+    updates_refused: bool = false,
+    /// fx's own words for what failed, such as a custom connection that sent
+    /// no first response within its bound. The status line shows them in
+    /// place of the kind's name until the next failure. Borrowed for the
+    /// `step` call; text longer than `max_cause_text_bytes` is left out. The
+    /// record never holds them, so a resumed request names its kind.
+    cause_text: ?[]const u8 = null,
 
     pub const Kind = enum(u8) {
         /// No path to the gateway; nothing was sent.
@@ -93,6 +116,7 @@ pub const Failure = struct {
         /// Auth refresh failed, or there are no credentials.
         sign_in,
         quota,
+        daily_limit,
         content_filter,
         /// The server answered with a stream fx could not read. Waits and
         /// resends as `dropped` does, under its own name.
@@ -120,9 +144,12 @@ pub const Plan = struct {
 pub const Send = packed struct {
     compact_first: bool = false,
     no_fast: bool = false,
+    /// Leave out the request's effort update messages and name the turn's
+    /// own effort instead.
+    no_effort_updates: bool = false,
 };
 
-pub const Finish = enum { succeeded, cancelled };
+pub const Finish = enum { succeeded, cancelled, failed };
 
 /// Opaque saved state. fx stores the bytes and hands them back unchanged.
 pub const Record = [32]u8;
@@ -148,6 +175,7 @@ pub const Status = struct {
         crash_loop,
         /// The request resumes from a record more than a day old.
         stale,
+        daily_limit,
     };
 };
 
@@ -155,7 +183,9 @@ pub const Text = struct {
     len: u8 = 0,
     bytes: [capacity]u8 = @splat(0),
 
-    pub const capacity = 95;
+    /// The most `len` counts. A status that starts with a cause text of
+    /// `max_cause_text_bytes` still fits with any countdown and attempt.
+    pub const capacity = std.math.maxInt(u8);
 
     pub fn slice(text: *const Text) []const u8 {
         return text.bytes[0..text.len];
@@ -172,6 +202,8 @@ pub const State = struct {
     attempt: u16 = 0,
     /// The most recent failure, which the status line names.
     cause: ?Failure.Kind = null,
+    /// Its `Failure.cause_text`, empty when it had none. Never saved.
+    cause_text: Text = .{},
     /// Consecutive failures of `streak_kind`; offline never counts. A
     /// content filter's blocks count here too.
     streak: u8 = 0,
@@ -189,9 +221,10 @@ pub const State = struct {
     wait_until_ms: u64 = 0,
     // The rest is never saved.
     fast: bool = false,
+    /// The rest of this request goes without its effort update messages. A
+    /// new process builds the request again, with them.
+    no_effort_updates: bool = false,
     flowing: bool = false,
-    /// When the latest resend went out.
-    sent_ms: u64 = 0,
     retry_label: RetryLabel = .after_failure,
     /// Key of the status line fx is showing; 0 means clear.
     shown: u32 = 0,
@@ -202,6 +235,10 @@ pub const State = struct {
     polling: bool = false,
     /// The user continued while that resend was on the wire.
     continue_pending: bool = false,
+    /// Optional budget in milliseconds from `first_failure_ms` (`fx ask`).
+    retry_budget_ms: ?u64 = null,
+    /// When the first failure of this request happened, for `retry_budget_ms`.
+    first_failure_ms: ?u64 = null,
 };
 
 const Phase = enum(u8) { idle = 0, sending = 1, waiting = 2, need_user = 3 };
@@ -214,7 +251,7 @@ const Flags = packed struct(u8) {
     unused: u5 = 0,
 };
 
-const RetryLabel = enum { after_failure, compacting, resuming, after_sign_in, after_user, after_content_filter };
+const RetryLabel = enum { after_failure, compacting, resuming, after_sign_in, after_user, after_content_filter, without_effort_updates };
 
 // Policy.
 
@@ -227,14 +264,6 @@ const offline_ms = [_]u32{ 1_000, 2_000, 5_000 };
 /// Waits keep 80 to 100 percent of their table value, so retries from many
 /// processes spread out without ever passing the 30-second cap.
 const jitter_floor_percent: u32 = 80;
-/// How long a resend shows its retry status before fx's thinking row takes
-/// the line back. A model can think for a minute before its first byte, and
-/// the gateway sends no headers until then, so holding the status until the
-/// first byte would keep "Connection lost" on screen over a healthy
-/// connection. Two seconds still lets a quick refusal go straight to its
-/// countdown without a flash of the thinking row
-/// (`tests/tla/recovery/RecoveryTimed.tla` HandsOff).
-const handoff_ms: u64 = 2_000;
 /// Consecutive same-kind failures before trying another way. Public so a
 /// host that asks a copy of `State` how it would send next can look this far
 /// ahead.
@@ -254,6 +283,24 @@ const max_sign_in_wait_seconds: u64 = 999 * 3600 + 59 * 60;
 const record_version: u8 = 1;
 /// Short forms must fit a 48-column row after the two-column status sign.
 const short_columns = 46;
+/// The longest `Failure.cause_text` the status line shows. A custom
+/// connection's longest one is 147 bytes: a 64-byte name, a bound such as
+/// `86399999 ms`, and its setting.
+pub const max_cause_text_bytes = 160;
+/// Default retry budget for `fx ask`: 5 minutes from the request's first
+/// failure (`tests/tla/recovery/Recovery.tla` BudgetEnds).
+pub const default_retry_budget_ms: u64 = 5 * 60 * 1_000;
+/// Shortest budget `FX_TEST_RECOVERY_RETRY_BUDGET_MS` may set.
+pub const min_test_retry_budget_ms: u64 = 100;
+
+/// Returns `default_retry_budget_ms`, or `value` when it is a whole number of
+/// milliseconds from `min_test_retry_budget_ms` to the default.
+pub fn retryBudgetFromValue(value: ?[]const u8) u64 {
+    const text = value orelse return default_retry_budget_ms;
+    const parsed = std.fmt.parseInt(u64, text, 10) catch return default_retry_budget_ms;
+    if (parsed < min_test_retry_budget_ms or parsed > default_retry_budget_ms) return default_retry_budget_ms;
+    return parsed;
+}
 
 // Events.
 
@@ -269,6 +316,7 @@ fn onStart(state: *State, start: Start, now_ms: u64) Plan {
         .seed = seedFrom(now_ms),
         .started_ms = now_ms,
         .fast = start.fast,
+        .retry_budget_ms = start.retry_budget_ms,
     };
     if (start.stale) return askUser(state, .stale, now_ms);
     return .{ .save = encode(state, now_ms), .send = .{} };
@@ -284,6 +332,8 @@ fn resumeFrom(state: *State, saved: State, start: Start, now_ms: u64) Plan {
     state.* = saved;
     state.fast = start.fast;
     state.started_ms = now_ms;
+    state.retry_budget_ms = start.retry_budget_ms;
+    state.first_failure_ms = null;
     const abrupt = saved.phase == .sending and !saved.flags.clean_exit;
     state.flags.clean_exit = false;
     if (abrupt) state.abrupt_deaths +|= 1;
@@ -293,6 +343,7 @@ fn resumeFrom(state: *State, saved: State, start: Start, now_ms: u64) Plan {
         // decode guarantees a need for need_user; resending is the safe fallback.
         if (saved.need) |need| return askUser(state, need, now_ms);
     }
+    if (start.continues) return sendPlanned(state, now_ms);
     state.retry_label = .resuming;
     return sendNow(state, now_ms, .{});
 }
@@ -339,7 +390,10 @@ fn onFailed(state: *State, failure: Failure, now_ms: u64) Plan {
         else
             waitAfter(state, failure, now_ms),
         .too_long => if (state.flags.compacted) askUser(state, .too_long, now_ms) else compactAndSend(state, now_ms),
-        .rejected => askUser(state, .rejected, now_ms),
+        .rejected => if (failure.updates_refused and !state.no_effort_updates)
+            resendWithoutEffortUpdates(state, now_ms)
+        else
+            askUser(state, .rejected, now_ms),
         // The user signed in while a resend with the old login was on the
         // wire: resend at once with theirs.
         .sign_in => if (signed_in)
@@ -349,15 +403,17 @@ fn onFailed(state: *State, failure: Failure, now_ms: u64) Plan {
         else
             askSignIn(state, now_ms),
         .quota => askUser(state, .quota, now_ms),
+        .daily_limit => askDailyLimit(state, failure.retry_after_ms, now_ms),
         .content_filter => resendAfterContentFilter(state, now_ms),
     };
 }
 
 /// While waiting, the countdown changes every second. A resend keeps its
-/// retry status for `handoff_ms`, then clears it so fx shows its thinking
-/// row until the answer arrives. A wait for a sign-in counts its time and
-/// resends at its end; that resend keeps the sign-in status
-/// (`tests/tla/recovery/RecoveryTimed.tla` StatusFresh, PollBounded).
+/// retry status until its first byte, however long the model is silent, so
+/// a retry on a slow link never reads as plain thinking. A wait for a
+/// sign-in counts its time and resends at its end; that resend keeps the
+/// sign-in status (`tests/tla/recovery/RecoveryTimed.tla` StatusFresh,
+/// PollBounded; `tests/tla/recovery/Recovery.tla` RetryStaysUntilAnswer).
 fn onTick(state: *State, now_ms: u64) Plan {
     return switch (state.phase) {
         .waiting => if (now_ms >= state.wait_until_ms)
@@ -366,8 +422,6 @@ fn onTick(state: *State, now_ms: u64) Plan {
             refresh(state, waitingStatus(state, now_ms)),
         .sending => if (state.polling)
             refresh(state, signInStatus(state, now_ms))
-        else if (state.shown != 0 and !state.flowing and now_ms -| state.sent_ms >= handoff_ms)
-            .{ .status = show(state, .{ .kind = .clear }) }
         else
             .{},
         .need_user => if (state.need != .sign_in)
@@ -386,9 +440,21 @@ fn onTick(state: *State, now_ms: u64) Plan {
 /// an answer that would not, since that drops what the user did.
 pub fn usesAnswer(state: *const State, event: Event) bool {
     return switch (event) {
-        .user_continue => state.phase == .need_user or (state.phase == .sending and state.polling),
+        .user_continue => (state.phase == .need_user and state.need != .daily_limit) or (state.phase == .sending and state.polling),
         .sign_in_closed => state.phase == .need_user and state.need == .sign_in,
         else => true,
+    };
+}
+
+/// The try number of the send the module makes on its own after a failure:
+/// the resend on the wire, or the one at the end of the wait. Null for the
+/// first send, a wait for the user, and an idle request. fx names it on a
+/// failed call's line in Ctrl+O.
+pub fn nextAutomaticTry(state: *const State) ?u16 {
+    return switch (state.phase) {
+        .sending => if (state.attempt > 1 and !state.polling) state.attempt else null,
+        .waiting => state.attempt +| 1,
+        .idle, .need_user => null,
     };
 }
 
@@ -404,7 +470,7 @@ fn onUserContinue(state: *State, now_ms: u64) Plan {
         state.continue_pending = true;
         return .{};
     }
-    if (state.phase != .need_user) return .{};
+    if (state.phase != .need_user or state.need == .daily_limit) return .{};
     // The user's answer starts the content filter's count over, so the
     // blocks after it get `content_filter_resends` resends again
     // (`tests/tla/recovery/Recovery.tla` AnswerGivesResends).
@@ -413,6 +479,7 @@ fn onUserContinue(state: *State, now_ms: u64) Plan {
         .crash_loop, .stale => .resuming,
         .sign_in => .after_sign_in,
         .quota, .content_filter, .rejected, .too_long => .after_user,
+        .daily_limit => unreachable,
     } else .after_user;
     if (state.need == .crash_loop) state.abrupt_deaths = 0;
     state.need = null;
@@ -444,11 +511,11 @@ fn onClosing(state: *State, now_ms: u64) Plan {
 fn sendNow(state: *State, now_ms: u64, extra: Send) Plan {
     state.phase = .sending;
     state.flowing = false;
-    state.sent_ms = now_ms;
     state.attempt +|= 1;
     const send: Send = .{
         .compact_first = extra.compact_first,
         .no_fast = state.flags.no_fast,
+        .no_effort_updates = state.no_effort_updates,
     };
     return .{
         .save = encode(state, now_ms),
@@ -457,17 +524,43 @@ fn sendNow(state: *State, now_ms: u64, extra: Send) Plan {
     };
 }
 
-/// A transient failure always waits before the next send
-/// (`tests/tla/recovery/Recovery.tla` NoHotRetry).
+/// Sends the request a host's restart stopped before it went out: its
+/// attempt stays, and the status line shows nothing, as for a new
+/// request (`tests/tla/recovery/Recovery.tla` NoFalseAlarm).
+fn sendPlanned(state: *State, now_ms: u64) Plan {
+    state.phase = .sending;
+    state.flowing = false;
+    return .{ .save = encode(state, now_ms), .send = .{ .no_fast = state.flags.no_fast, .no_effort_updates = state.no_effort_updates } };
+}
+
+/// A transient failure waits before the next send, unless a budgeted host
+/// (`fx ask`) would pass its budget (`tests/tla/recovery/Recovery.tla`
+/// NoHotRetry, BudgetEnds).
 fn waitAfter(state: *State, failure: Failure, now_ms: u64) Plan {
+    if (state.first_failure_ms == null) state.first_failure_ms = now_ms;
     state.phase = .waiting;
-    state.cause = failure.kind;
+    noteCause(state, failure.kind, failure.cause_text);
     state.retry_label = .after_failure;
     const delay_ms = switch (failure.kind) {
         .offline => offlineDelay(state),
         .dropped, .unreadable, .server, .rate_limited, .refused => transientDelay(state, failure),
-        .too_long, .rejected, .sign_in, .quota, .content_filter => unreachable, // routed by onFailed
+        .too_long, .rejected, .sign_in, .quota, .daily_limit, .content_filter => unreachable, // routed by onFailed
     };
+    const requested_delay_ms: u64 = if (failure.kind != .offline) blk: {
+        if (failure.retry_after_ms) |hint| if (hint > 0) break :blk hint;
+        break :blk delay_ms;
+    } else delay_ms;
+    if (state.retry_budget_ms) |budget_ms| {
+        const elapsed_ms = now_ms -| state.first_failure_ms.?;
+        if (elapsed_ms +| requested_delay_ms > budget_ms) {
+            const plan: Plan = .{
+                .status = if (state.shown != 0) Status{ .kind = .clear } else null,
+                .finish = .failed,
+            };
+            state.* = .{};
+            return plan;
+        }
+    }
     state.wait_until_ms = now_ms +| delay_ms;
     return .{
         .save = encode(state, now_ms),
@@ -499,9 +592,19 @@ fn transientDelay(state: *State, failure: Failure) u32 {
 /// request, not a resend of the one that failed.
 fn compactAndSend(state: *State, now_ms: u64) Plan {
     state.flags.compacted = true;
-    state.cause = .too_long;
+    noteCause(state, .too_long, null);
     state.retry_label = .compacting;
     return sendNow(state, now_ms, .{ .compact_first = true });
+}
+
+fn askDailyLimit(state: *State, reset_after_ms: ?u32, now_ms: u64) Plan {
+    state.phase = .need_user;
+    state.need = .daily_limit;
+    state.flowing = false;
+    return .{
+        .save = encode(state, now_ms),
+        .status = show(state, dailyLimitStatus(reset_after_ms)),
+    };
 }
 
 fn askUser(state: *State, need: Status.Need, now_ms: u64) Plan {
@@ -537,8 +640,7 @@ fn waitForSignInAgain(state: *State, now_ms: u64) Plan {
 
 /// Resends while waiting for a sign-in, in case the saved login works again:
 /// the gateway stopped refusing it, or another fx process signed in. The
-/// send keeps the sign-in status, so fx opens no second sign-in for it, and
-/// it never hands the line back to the thinking row
+/// send keeps the sign-in status, so fx opens no second sign-in for it
 /// (`tests/tla/recovery/Recovery.tla` SignInPoll, StatusHonest). A failure
 /// the same way waits again.
 fn poll(state: *State, now_ms: u64) Plan {
@@ -547,11 +649,10 @@ fn poll(state: *State, now_ms: u64) Plan {
     state.polling = true;
     state.continue_pending = false;
     state.flowing = false;
-    state.sent_ms = now_ms;
     state.attempt +|= 1;
     return .{
         .save = encode(state, now_ms),
-        .send = .{ .no_fast = state.flags.no_fast },
+        .send = .{ .no_fast = state.flags.no_fast, .no_effort_updates = state.no_effort_updates },
         .status = show(state, signInStatus(state, now_ms)),
     };
 }
@@ -567,8 +668,21 @@ fn poll(state: *State, now_ms: u64) Plan {
 fn resendAfterContentFilter(state: *State, now_ms: u64) Plan {
     noteStreak(state, .content_filter);
     if (state.streak > content_filter_resends) return askUser(state, .content_filter, now_ms);
-    state.cause = .content_filter;
+    noteCause(state, .content_filter, null);
     state.retry_label = .after_content_filter;
+    return sendNow(state, now_ms, .{});
+}
+
+/// A provider the AI Gateway falls back to, when the model's own provider
+/// fails, can refuse a request's effort update messages, while the request
+/// without them is one it answers. So the module sends it again at once
+/// without them, and every later send of this request goes without them too.
+/// A second refusal needs the user, as any rejected request does
+/// (`tests/tla/recovery/Recovery.tla` DropsUpdatesOnce).
+fn resendWithoutEffortUpdates(state: *State, now_ms: u64) Plan {
+    state.no_effort_updates = true;
+    noteCause(state, .rejected, null);
+    state.retry_label = .without_effort_updates;
     return sendNow(state, now_ms, .{});
 }
 
@@ -576,6 +690,17 @@ fn resendAfterSignIn(state: *State, now_ms: u64) Plan {
     state.need = null;
     state.retry_label = .after_sign_in;
     return sendNow(state, now_ms, .{});
+}
+
+/// Records the failure the status line names, with fx's own words for it
+/// when they fit.
+fn noteCause(state: *State, kind: Failure.Kind, cause_text: ?[]const u8) void {
+    state.cause = kind;
+    state.cause_text = .{};
+    const text = cause_text orelse return;
+    if (text.len > max_cause_text_bytes) return;
+    @memcpy(state.cause_text.bytes[0..text.len], text);
+    state.cause_text.len = @intCast(text.len);
 }
 
 fn noteStreak(state: *State, kind: Failure.Kind) void {
@@ -595,7 +720,7 @@ fn escalate(state: *State, kind: Failure.Kind) void {
         .server => if (state.fast) {
             state.flags.no_fast = true;
         },
-        .offline, .dropped, .unreadable, .rate_limited, .too_long, .rejected, .sign_in, .quota, .content_filter, .refused => {},
+        .offline, .dropped, .unreadable, .rate_limited, .too_long, .rejected, .sign_in, .quota, .daily_limit, .content_filter, .refused => {},
     }
 }
 
@@ -624,6 +749,7 @@ fn elapsedMs(state: *const State, now_ms: u64) u64 {
 // Wording.
 
 fn reasonText(state: *const State) []const u8 {
+    if (state.cause_text.len > 0) return state.cause_text.slice();
     const cause = state.cause orelse return "Retrying";
     return switch (cause) {
         .offline => "Offline",
@@ -633,7 +759,7 @@ fn reasonText(state: *const State) []const u8 {
         .refused => "Gateway refused the login",
         .rate_limited => "Rate limited",
         .too_long => "Conversation too long",
-        .rejected, .sign_in, .quota, .content_filter => "Retrying",
+        .rejected, .sign_in, .quota, .daily_limit, .content_filter => "Retrying",
     };
 }
 
@@ -641,7 +767,7 @@ fn waitingStatus(state: *const State, now_ms: u64) Status {
     const remaining_ms = state.wait_until_ms -| now_ms;
     const next = Clock.of(@max(1, (remaining_ms +| 999) / 1000));
     const text = if (state.cause == .offline)
-        textOf("Offline · next try in {s}", .{next.slice()})
+        textOf("{s} · next try in {s}", .{ reasonText(state), next.slice() })
     else
         textOf("{s} · next try in {s} · attempt {d}", .{ reasonText(state), next.slice(), state.attempt });
     return .{ .kind = .waiting, .text = text };
@@ -651,17 +777,19 @@ fn retryingStatus(state: *const State) Status {
     const text = switch (state.retry_label) {
         .compacting => constText("Conversation too long · compacting, then retrying"),
         .resuming => textOf("Resuming the interrupted request · attempt {d}", .{state.attempt}),
-        .after_sign_in => textOf("Signed in · retrying · attempt {d}", .{state.attempt}),
-        .after_user => textOf("Retrying · attempt {d}", .{state.attempt}),
+        .after_sign_in => textOf("Signed in · retrying (try {d})", .{state.attempt}),
+        .after_user => textOf("Retrying (try {d})", .{state.attempt}),
+        // 34 columns, so it needs no short form.
+        .without_effort_updates => constText("Retrying without the effort change"),
         // 46 columns, so it needs no short form.
         .after_content_filter => textOf("Blocked by the content filter · retrying ({d}/{d})", .{
             state.streak,
             content_filter_resends,
         }),
         .after_failure => if (state.cause == .server and state.flags.no_fast)
-            textOf("Gateway error · retrying without Fast · attempt {d}", .{state.attempt})
+            textOf("Gateway error · retrying without Fast (try {d})", .{state.attempt})
         else
-            textOf("{s} · retrying · attempt {d}", .{ reasonText(state), state.attempt }),
+            textOf("{s} · retrying (try {d})", .{ reasonText(state), state.attempt }),
     };
     return .{ .kind = .retrying, .text = text };
 }
@@ -684,11 +812,32 @@ fn signInStatus(state: *const State, now_ms: u64) Status {
     };
 }
 
+fn dailyLimitStatus(reset_after_ms: ?u32) Status {
+    const ms = reset_after_ms orelse return needStatus(.daily_limit);
+    if (ms == 0) return needStatus(.daily_limit);
+    const secs: u64 = @max(1, (@as(u64, ms) +| 999) / 1000);
+    const text = if (secs < 60)
+        constText("Daily limit reached · resets in under a minute")
+    else blk: {
+        const hours = secs / 3_600;
+        const minutes = (secs % 3_600) / 60;
+        break :blk if (hours > 0 and minutes > 0)
+            textOf("Daily limit reached · resets in {d} h {d} min", .{ hours, minutes })
+        else if (hours > 0)
+            textOf("Daily limit reached · resets in {d} h", .{hours})
+        else
+            textOf("Daily limit reached · resets in {d} min", .{minutes});
+    };
+    const short: Text = if (text.len > 46) constText("Daily limit reached") else .{};
+    return .{ .kind = .need_user, .need = .daily_limit, .text = text, .short = short };
+}
+
 fn needStatus(need: Status.Need) Status {
     return switch (need) {
         // askUser routes a sign-in to signInStatus, which counts the wait.
         .sign_in => needOf(need, "Sign-in expired", ""),
         .quota => needOf(need, "Out of credits", ""),
+        .daily_limit => needOf(need, "Daily limit reached", ""),
         .content_filter => needOf(
             need,
             "Blocked by the content filter · press Esc and rephrase",
@@ -893,6 +1042,38 @@ fn startsWith(text: []const u8, prefix: []const u8) bool {
     return std.mem.startsWith(u8, text, prefix);
 }
 
+test "a failure's own words name it in the wait and the resend, and a failure without them keeps its kind's name" {
+    const words = "local did not send a first response within 120 s; raise timeouts.first_response_ms";
+    var state: State = .{};
+    _ = startNew(&state, 10_000, false);
+
+    const named = step(&state, .{ .failed = .{ .kind = .dropped, .cause_text = words } }, 19_000);
+    try testing.expectEqual(Status.Kind.waiting, named.status.?.kind);
+    try testing.expectEqualStrings(words ++ " · next try in 1s · attempt 1", named.status.?.text.slice());
+    const named_retry = tickUntilSend(&state, 19_000);
+    try testing.expectEqualStrings(words ++ " · retrying (try 2)", named_retry.plan.status.?.text.slice());
+    // The record never holds the words.
+    const restored = decode(encode(&state, named_retry.at_ms)) orelse return error.TestExpectedRecord;
+    try testing.expectEqual(@as(?Failure.Kind, .dropped), restored.cause);
+    try testing.expectEqual(@as(u8, 0), restored.cause_text.len);
+
+    const dropped = fail(&state, .dropped, named_retry.at_ms + 500);
+    try testing.expect(startsWith(dropped.status.?.text.slice(), "Connection lost · next try in "));
+    const dropped_retry = tickUntilSend(&state, named_retry.at_ms + 500);
+    try testing.expectEqualStrings("Connection lost · retrying (try 3)", dropped_retry.plan.status.?.text.slice());
+
+    const server = fail(&state, .server, dropped_retry.at_ms + 500);
+    try testing.expect(startsWith(server.status.?.text.slice(), "Gateway error · next try in "));
+}
+
+test "words longer than the status line takes leave the kind's name" {
+    const words: [max_cause_text_bytes + 1]u8 = @splat('w');
+    var state: State = .{};
+    _ = startNew(&state, 10_000, false);
+    const failed = step(&state, .{ .failed = .{ .kind = .dropped, .cause_text = &words } }, 19_000);
+    try testing.expectEqualStrings("Connection lost · next try in 1s · attempt 1", failed.status.?.text.slice());
+}
+
 test "an unreadable reply waits and resends as a dropped connection does, under its own name" {
     var state: State = .{};
     _ = startNew(&state, 10_000, false);
@@ -900,7 +1081,7 @@ test "an unreadable reply waits and resends as a dropped connection does, under 
     try testing.expect(failed.send == null);
     try testing.expectEqualStrings("Unreadable reply · next try in 1s · attempt 1", failed.status.?.text.slice());
     const retry = tickUntilSend(&state, 19_000);
-    try testing.expectEqualStrings("Unreadable reply · retrying · attempt 2", retry.plan.status.?.text.slice());
+    try testing.expectEqualStrings("Unreadable reply · retrying (try 2)", retry.plan.status.?.text.slice());
     // A relaunch reads the cause back from the record.
     const restored = decode(encode(&state, retry.at_ms)) orelse return error.TestExpectedRecord;
     try testing.expectEqual(@as(?Failure.Kind, .unreadable), restored.cause);
@@ -922,7 +1103,7 @@ test "a dropped connection waits, retries, and clears at the first byte" {
     const retry = tickUntilSend(&state, 19_000);
     try testing.expect(retry.plan.save != null);
     try testing.expectEqual(Send{}, retry.plan.send.?);
-    try testing.expectEqualStrings("Connection lost · retrying · attempt 2", retry.plan.status.?.text.slice());
+    try testing.expectEqualStrings("Connection lost · retrying (try 2)", retry.plan.status.?.text.slice());
 
     const flowing = step(&state, .responding, retry.at_ms + 300);
     try testing.expectEqual(Status.Kind.clear, flowing.status.?.kind);
@@ -945,22 +1126,36 @@ test "the countdown updates once a second while waiting" {
     try testing.expectEqualStrings("Rate limited · next try in 4s · attempt 1", later.status.?.text.slice());
 }
 
-test "a resend hands the line back to the thinking row after two seconds" {
+test "a resend keeps its retry status while the model is silent, until the first byte" {
     var state: State = .{};
     _ = startNew(&state, 0, false);
     _ = fail(&state, .dropped, 1_000);
     const retry = tickUntilSend(&state, 1_000);
-    try testing.expectEqual(Status.Kind.retrying, retry.plan.status.?.kind);
-    // The retry status holds still for the first second.
-    try testing.expectEqual(Plan{}, step(&state, .tick, retry.at_ms + 1_000));
-
-    const handed = step(&state, .tick, retry.at_ms + handoff_ms);
-    try testing.expectEqual(Status.Kind.clear, handed.status.?.kind);
-    try testing.expectEqual(Plan{}, step(&state, .tick, retry.at_ms + 30_000));
-    // Nothing is left to clear when the answer starts or finishes.
-    try testing.expectEqual(Plan{}, step(&state, .responding, retry.at_ms + 50_000));
-    const done = step(&state, .succeeded, retry.at_ms + 51_000);
+    try testing.expectEqualStrings("Connection lost · retrying (try 2)", retry.plan.status.?.text.slice());
+    // A slow link keeps the resend silent for a minute; the line stays.
+    var now_ms = retry.at_ms;
+    while (now_ms < retry.at_ms + 70_000) : (now_ms += 1_000) {
+        try testing.expectEqual(Plan{}, step(&state, .tick, now_ms));
+    }
+    const flowing = step(&state, .responding, retry.at_ms + 70_500);
+    try testing.expectEqual(Status.Kind.clear, flowing.status.?.kind);
+    const done = step(&state, .succeeded, retry.at_ms + 71_000);
     try testing.expectEqual(Plan{ .finish = .succeeded }, done);
+}
+
+test "the next automatic try is the resend on the wire or the one after the wait" {
+    var state: State = .{};
+    try testing.expectEqual(@as(?u16, null), nextAutomaticTry(&state));
+    _ = startNew(&state, 0, false);
+    // The first send is no retry.
+    try testing.expectEqual(@as(?u16, null), nextAutomaticTry(&state));
+    _ = fail(&state, .dropped, 1_000);
+    try testing.expectEqual(@as(?u16, 2), nextAutomaticTry(&state));
+    _ = tickUntilSend(&state, 1_000);
+    try testing.expectEqual(@as(?u16, 2), nextAutomaticTry(&state));
+    // A failure only the user can fix makes no try on its own.
+    _ = fail(&state, .quota, 9_000);
+    try testing.expectEqual(@as(?u16, null), nextAutomaticTry(&state));
 }
 
 test "a quick refusal goes from the retry status straight to its countdown" {
@@ -974,12 +1169,12 @@ test "a quick refusal goes from the retry status straight to its countdown" {
     try testing.expectEqualStrings("Rate limited · next try in 2s · attempt 2", refused.status.?.text.slice());
 }
 
-test "a resend that fails after the hand-off shows its countdown again" {
+test "a resend that fails after a long silence shows its countdown again" {
     var state: State = .{};
     _ = startNew(&state, 0, false);
     _ = fail(&state, .dropped, 1_000);
     const retry = tickUntilSend(&state, 1_000);
-    _ = step(&state, .tick, retry.at_ms + handoff_ms);
+    _ = step(&state, .tick, retry.at_ms + 2_000);
     // The dead-peer probes fail a silent connection after 45 seconds.
     const failed = fail(&state, .dropped, retry.at_ms + 45_000);
     try testing.expectEqual(Status.Kind.waiting, failed.status.?.kind);
@@ -1063,7 +1258,7 @@ test "repeated drops keep retrying the same way" {
         now_ms = retry.at_ms;
     }
     try testing.expectEqual(Send{}, last.send.?);
-    try testing.expect(startsWith(last.status.?.text.slice(), "Connection lost · retrying · attempt 6"));
+    try testing.expect(startsWith(last.status.?.text.slice(), "Connection lost · retrying (try 6)"));
 }
 
 test "a server's Retry-After sets the wait, capped at the ceiling" {
@@ -1091,9 +1286,9 @@ test "three gateway errors drop Fast only when Fast is on" {
         try testing.expectEqual(fast, last.send.?.no_fast);
         const text = last.status.?.text.slice();
         if (fast) {
-            try testing.expect(startsWith(text, "Gateway error · retrying without Fast · attempt 4"));
+            try testing.expect(startsWith(text, "Gateway error · retrying without Fast (try 4)"));
         } else {
-            try testing.expect(startsWith(text, "Gateway error · retrying · attempt 4"));
+            try testing.expect(startsWith(text, "Gateway error · retrying (try 4)"));
         }
     }
 }
@@ -1123,7 +1318,27 @@ test "out of credits waits for the user and continues after Enter" {
     const resumed = step(&state, .user_continue, 64_000);
     try testing.expect(resumed.save != null);
     try testing.expectEqual(Send{}, resumed.send.?);
-    try testing.expectEqualStrings("Retrying · attempt 2", resumed.status.?.text.slice());
+    try testing.expectEqualStrings("Retrying (try 2)", resumed.status.?.text.slice());
+}
+
+test "daily limit formats reset time and refuses retry" {
+    var state: State = .{};
+    _ = startNew(&state, 0, false);
+    const ask = step(&state, .{ .failed = .{ .kind = .daily_limit, .retry_after_ms = 19_104 * 1000 } }, 1_000);
+    try testing.expect(ask.send == null);
+    try testing.expectEqual(Status.Kind.need_user, ask.status.?.kind);
+    try testing.expectEqual(Status.Need.daily_limit, ask.status.?.need.?);
+    try testing.expectEqualStrings("Daily limit reached · resets in 5 h 18 min", ask.status.?.text.slice());
+    try testing.expect(!usesAnswer(&state, .user_continue));
+    try testing.expectEqual(Plan{}, step(&state, .user_continue, 2_000));
+    try testing.expectEqual(Plan{}, step(&state, .tick, 60_000));
+    const cancelled = step(&state, .user_cancel, 3_000);
+    try testing.expectEqual(Finish.cancelled, cancelled.finish.?);
+
+    var no_reset: State = .{};
+    _ = startNew(&no_reset, 0, false);
+    const ask_plain = fail(&no_reset, .daily_limit, 1_000);
+    try testing.expectEqualStrings("Daily limit reached", ask_plain.status.?.text.slice());
 }
 
 test "sign-in waits, then names the retry" {
@@ -1135,7 +1350,7 @@ test "sign-in waits, then names the retry" {
     try testing.expectEqualStrings("Sign-in expired · waiting 0s · next try in 3m 00s", ask.status.?.text.slice());
     try testing.expectEqualStrings("Sign-in expired · waiting 0s", ask.status.?.short.slice());
     const resumed = step(&state, .user_continue, 64_000);
-    try testing.expectEqualStrings("Signed in · retrying · attempt 2", resumed.status.?.text.slice());
+    try testing.expectEqualStrings("Signed in · retrying (try 2)", resumed.status.?.text.slice());
 }
 
 test "a wait for a sign-in resends on its own after three minutes and keeps the sign-in status" {
@@ -1161,7 +1376,7 @@ test "a wait for a sign-in resends on its own after three minutes and keeps the 
     try testing.expectEqual(Phase.sending, saved.phase);
     try testing.expect(saved.need == null);
 
-    // The resend never hands the line back to the thinking row.
+    // The resend keeps the sign-in status.
     const later = step(&state, .tick, 190_000);
     if (later.status) |status| try testing.expectEqual(Status.Kind.need_user, status.kind);
     // A refusal waits again, and the status counts the whole wait.
@@ -1197,7 +1412,7 @@ test "a sign-in that finishes during a resend sends again at once when the resen
     try testing.expect(early.send == null and early.status == null);
     const resent = fail(&state, .sign_in, 182_000);
     try testing.expectEqual(Send{}, resent.send.?);
-    try testing.expectEqualStrings("Signed in · retrying · attempt 3", resent.status.?.text.slice());
+    try testing.expectEqualStrings("Signed in · retrying (try 3)", resent.status.?.text.slice());
     // Without a continue, the same failure waits.
     var other: State = .{};
     _ = startNew(&other, 0, false);
@@ -1270,7 +1485,7 @@ test "the sign-in fx opened closing resends once and keeps the sign-in status" {
     try testing.expectEqual(Status.Need.sign_in, closed.status.?.need.?);
     // Only a wait for a sign-in resends.
     try testing.expect(step(&state, .sign_in_closed, 601_500).send == null);
-    for ([_]Failure.Kind{ .quota, .rejected, .content_filter }) |kind| {
+    for ([_]Failure.Kind{ .quota, .daily_limit, .rejected, .content_filter }) |kind| {
         var asked: State = .{};
         _ = startNew(&asked, 0, false);
         // A block asks only after its resends.
@@ -1299,7 +1514,7 @@ test "a refused login waits and resends like a gateway error, and keeps Fast" {
         if (i == 0) try testing.expect(state.wait_until_ms - now_ms >= 800 and state.wait_until_ms - now_ms <= 1_000);
         const retry = tickUntilSend(&state, now_ms);
         try testing.expect(!retry.plan.send.?.no_fast);
-        try testing.expect(startsWith(retry.plan.status.?.text.slice(), "Gateway refused the login · retrying · attempt "));
+        try testing.expect(startsWith(retry.plan.status.?.text.slice(), "Gateway refused the login · retrying (try "));
         now_ms = retry.at_ms;
     }
     try testing.expect(!state.flags.no_fast);
@@ -1386,6 +1601,65 @@ test "a closed window resumes without a question" {
         try testing.expect(startsWith(resumed.status.?.text.slice(), "Resuming the interrupted request · attempt "));
         try testing.expectEqual(@as(u8, 0), state.abrupt_deaths);
     }
+}
+
+test "a request that continues a turn stopped for a restart shows nothing and keeps its attempt" {
+    var state: State = .{};
+    _ = startNew(&state, 0, false);
+    // fx stops the turn at the save before this send, for its restart.
+    const record = step(&state, .closing, 100).save.?;
+    state = .{};
+    const continued = step(&state, .{ .start = .{ .resume_from = record, .continues = true } }, 5_000);
+    try testing.expect(continued.save != null);
+    try testing.expect(continued.send != null);
+    try testing.expect(continued.status == null);
+    try testing.expectEqual(@as(u8, 1), state.attempt);
+    try testing.expectEqual(@as(u8, 0), state.abrupt_deaths);
+
+    // A paused retry's resend that a restart stopped keeps its attempt too.
+    state = .{};
+    _ = startNew(&state, 0, false);
+    _ = fail(&state, .dropped, 1_000);
+    _ = tickUntilSend(&state, 1_000);
+    const attempt = state.attempt;
+    const resend = step(&state, .closing, 5_000).save.?;
+    state = .{};
+    const again = step(&state, .{ .start = .{ .resume_from = resend, .continues = true } }, 9_000);
+    try testing.expect(again.send != null);
+    try testing.expect(again.status == null);
+    try testing.expectEqual(attempt, state.attempt);
+}
+
+test "a continued request still asks first when its record is a day old" {
+    var state: State = .{};
+    _ = startNew(&state, 0, false);
+    const record = step(&state, .closing, 100).save.?;
+    state = .{};
+    const asked = step(&state, .{ .start = .{ .resume_from = record, .stale = true, .continues = true } }, 50);
+    try testing.expect(asked.send == null);
+    try testing.expectEqual(Status.Need.stale, asked.status.?.need.?);
+}
+
+test "a continued request keeps its death count, so the next abrupt death asks" {
+    var state: State = .{};
+    var record = startNew(&state, 0, false).save.?;
+    // One abrupt death with the send in flight.
+    state = .{};
+    const first = step(&state, .{ .start = .{ .resume_from = record } }, 50);
+    try testing.expect(first.send != null);
+    try testing.expectEqual(@as(u8, 1), state.abrupt_deaths);
+    // fx stops the resent request for a restart and continues it.
+    record = step(&state, .closing, 60).save.?;
+    state = .{};
+    const continued = step(&state, .{ .start = .{ .resume_from = record, .continues = true } }, 70);
+    try testing.expect(continued.send != null);
+    try testing.expectEqual(@as(u8, 1), state.abrupt_deaths);
+    // A second abrupt death with that send in flight asks once.
+    record = continued.save.?;
+    state = .{};
+    const asked = step(&state, .{ .start = .{ .resume_from = record } }, 80);
+    try testing.expect(asked.send == null);
+    try testing.expectEqual(Status.Need.crash_loop, asked.status.?.need.?);
 }
 
 test "a record more than a day old asks before resending" {
@@ -1545,6 +1819,10 @@ test "every status fits, and every short form fits 46 columns" {
     try testing.expect(!std.mem.eql(u8, "Recovering", waitingStatus(&state, 0).text.slice()));
     state.retry_label = .after_failure;
     try testing.expect(!std.mem.eql(u8, "Recovering", retryingStatus(&state).text.slice()));
+    const longest_words: [max_cause_text_bytes]u8 = @splat('w');
+    noteCause(&state, .dropped, &longest_words);
+    try testing.expect(startsWith(waitingStatus(&state, 0).text.slice(), &longest_words));
+    try testing.expect(startsWith(retryingStatus(&state).text.slice(), &longest_words));
     for ([_]bool{ false, true }) |polling| {
         const longest: State = .{ .phase = .need_user, .need = .sign_in, .polling = polling, .wait_until_ms = std.math.maxInt(u64) };
         const status = signInStatus(&longest, std.math.maxInt(u64));
@@ -1588,6 +1866,66 @@ fn blockTimes(state: *State, blocks: usize, now_ms: u64) Plan {
     return plan;
 }
 
+fn refuseUpdates(state: *State, now_ms: u64) Plan {
+    return step(state, .{ .failed = .{ .kind = .rejected, .updates_refused = true } }, now_ms);
+}
+
+test "a refused effort update sends the request again at once without it" {
+    var state: State = .{};
+    _ = startNew(&state, 10_000, false);
+    const plan = refuseUpdates(&state, 11_000);
+    try testing.expect(plan.save != null);
+    try testing.expectEqual(Send{ .no_effort_updates = true }, plan.send.?);
+    try testing.expectEqualStrings("Retrying without the effort change", plan.status.?.text.slice());
+    try testing.expectEqual(@as(u16, 2), state.attempt);
+    // The first byte clears the status, as for any resend, and the answer
+    // finishes the request.
+    _ = step(&state, .responding, 11_500);
+    try testing.expectEqual(Finish.succeeded, step(&state, .succeeded, 12_000).finish.?);
+}
+
+test "every later send of the request goes without its effort updates" {
+    var state: State = .{};
+    _ = startNew(&state, 10_000, false);
+    _ = refuseUpdates(&state, 11_000);
+    // The resend fails on the way, and the one after the wait still leaves
+    // the updates out.
+    try testing.expect(fail(&state, .server, 12_000).send == null);
+    const retry = tickUntilSend(&state, 12_000);
+    try testing.expect(retry.plan.send.?.no_effort_updates);
+    // A rejected request that the user sends again leaves them out too.
+    try testing.expect(fail(&state, .rejected, retry.at_ms + 100).send == null);
+    try testing.expect(step(&state, .user_continue, retry.at_ms + 200).send.?.no_effort_updates);
+}
+
+test "a second refusal of effort updates needs the user, as any rejected request does" {
+    var state: State = .{};
+    _ = startNew(&state, 10_000, false);
+    _ = refuseUpdates(&state, 11_000);
+    const again = refuseUpdates(&state, 12_000);
+    try testing.expect(again.send == null);
+    try testing.expectEqual(Status.Kind.need_user, again.status.?.kind);
+    try testing.expectEqual(@as(?Status.Need, .rejected), again.status.?.need);
+}
+
+test "a rejected request whose effort updates no one refused asks the user, and a relaunch sends them again" {
+    var state: State = .{};
+    _ = startNew(&state, 10_000, false);
+    const rejected = fail(&state, .rejected, 11_000);
+    try testing.expect(rejected.send == null);
+    try testing.expectEqual(@as(?Status.Need, .rejected), rejected.status.?.need);
+
+    // The flag is not saved: a new process builds the request again, with
+    // its updates, and a refusal there drops them once more.
+    var dropped: State = .{};
+    _ = startNew(&dropped, 10_000, false);
+    const record = refuseUpdates(&dropped, 11_000).save.?;
+    var resumed: State = .{};
+    const relaunch = step(&resumed, .{ .start = .{ .resume_from = record } }, 20_000);
+    try testing.expect(!relaunch.send.?.no_effort_updates);
+    try testing.expect(refuseUpdates(&resumed, 21_000).send.?.no_effort_updates);
+}
+
 test "a blocked reply is resent at once three times, then the request needs the user" {
     var state: State = .{};
     _ = startNew(&state, 0, false);
@@ -1625,7 +1963,7 @@ test "after the user continues, the blocks after it get the resends again" {
     _ = blockTimes(&state, content_filter_resends + 1, 1_000);
     try testing.expectEqual(Phase.need_user, state.phase);
     const resent = step(&state, .user_continue, 10_000);
-    try testing.expectEqualStrings("Retrying · attempt 5", resent.status.?.text.slice());
+    try testing.expectEqualStrings("Retrying (try 5)", resent.status.?.text.slice());
     // Enter starts the count over, so its blocks are resent at once again.
     var now_ms: u64 = 11_000;
     for (1..content_filter_resends + 1) |count| {
@@ -1716,8 +2054,6 @@ const SimHost = struct {
     /// When the latest wait for a sign-in began; its own resend waits
     /// `sign_in_poll_ms` after it.
     sign_in_wait_ms: ?u64 = null,
-    /// When the outstanding send went out.
-    sent_ms: ?u64 = null,
 
     fn deliver(host: *SimHost, event: Event) !void {
         const was_outstanding = host.outstanding;
@@ -1742,6 +2078,7 @@ const SimHost = struct {
         if (plan.finish) |finish| switch (finish) {
             .succeeded => try testing.expect(event == .succeeded and was_outstanding),
             .cancelled => try testing.expect(event == .user_cancel),
+            .failed => try testing.expect(event == .failed and was_outstanding),
         };
         if (!was_outstanding) switch (event) {
             .responding, .succeeded, .failed => try testing.expectEqual(Plan{}, plan),
@@ -1774,7 +2111,7 @@ const SimHost = struct {
                         try testing.expectEqual(Status.Need.content_filter, plan.status.?.need.?);
                     }
                 },
-                .too_long, .rejected, .sign_in, .quota => {},
+                .too_long, .rejected, .sign_in, .quota, .daily_limit => {},
             }
         }
         if (plan.send != null and event == .tick) {
@@ -1811,7 +2148,6 @@ const SimHost = struct {
             host.outstanding = true;
             host.flowing = false;
             host.transient_failure_ms = null;
-            host.sent_ms = host.now_ms;
         }
         if (plan.status) |status| {
             host.status = status.kind;
@@ -1826,18 +2162,18 @@ const SimHost = struct {
         if (event == .responding and was_outstanding and !was_flowing) {
             try testing.expectEqual(Status.Kind.clear, host.status);
         }
-        // A resend's retry status gives the line back to the thinking row
-        // after `handoff_ms`, and not before.
-        if (event == .tick and host.outstanding and !host.flowing) {
-            const age = host.now_ms - (host.sent_ms orelse return error.TestUnexpectedResult);
-            if (age >= handoff_ms) try testing.expect(host.status != .retrying);
-            if (plan.status) |status| {
-                if (status.kind == .clear) try testing.expect(age >= handoff_ms);
-            }
+        // A tick never clears a resend's retry status while it is silent
+        // (`tests/tla/recovery/Recovery.tla` RetryStaysUntilAnswer).
+        if (event == .tick and was_outstanding and !was_flowing) {
+            if (plan.status) |status| try testing.expect(status.kind != .clear);
         }
     }
 
     fn userContinue(host: *SimHost) !void {
+        if (host.status == .need_user and host.need == .daily_limit) {
+            try host.deliver(.user_cancel);
+            return;
+        }
         if (host.status == .need_user and host.need == .crash_loop) host.inflight_deaths = 0;
         try host.deliver(.user_continue);
     }
@@ -1856,7 +2192,6 @@ const SimHost = struct {
         host.need = null;
         host.transient_failure_ms = null;
         host.sign_in_wait_ms = null;
-        host.sent_ms = null;
         host.now_ms += 5_000;
         const record = host.saved orelse return;
         try host.deliver(.{ .start = .{ .resume_from = record, .fast = host.fast } });
@@ -1867,9 +2202,9 @@ const SimHost = struct {
 
 fn randomFailure(random: std.Random) Failure {
     const kinds = [_]Failure.Kind{
-        .dropped,      .dropped,  .server,   .server,  .offline, .offline,        .unreadable,
-        .rate_limited, .too_long, .rejected, .sign_in, .quota,   .content_filter, .refused,
-        .sign_in,
+        .dropped,      .dropped,  .server,   .server,  .offline, .offline,     .unreadable,
+        .rate_limited, .too_long, .rejected, .sign_in, .quota,   .daily_limit, .content_filter,
+        .refused,      .sign_in,
     };
     const kind = kinds[random.uintLessThan(usize, kinds.len)];
     const hint: ?u32 = if (kind == .rate_limited and random.boolean())
@@ -1943,5 +2278,78 @@ test "simulation: the rules hold across random hosts and faults" {
             std.debug.print("recovery simulation failed with seed {d}\n", .{seed});
             return err;
         };
+    }
+}
+
+test "with a retry budget, transient failures end once the budget passes and keep the cause" {
+    const causes = [_]Failure.Kind{ .offline, .dropped, .server, .rate_limited, .unreadable };
+    for (causes) |kind| {
+        var state: State = .{};
+        const started = step(&state, .{ .start = .{ .retry_budget_ms = 1_500 } }, 10_000);
+        try testing.expect(started.send != null);
+
+        // First failure at 10_000: waits <= 1_000 ms, within the 1_500 ms budget.
+        const first = step(&state, .{ .failed = .{ .kind = kind } }, 10_000);
+        try testing.expect(first.finish == null);
+        try testing.expectEqual(Phase.waiting, state.phase);
+        try testing.expectEqual(@as(?Failure.Kind, kind), state.cause);
+
+        const resend = tickUntilSend(&state, 10_000);
+        try testing.expect(resend.plan.send != null);
+
+        // Second failure at 11_000: elapsed 1_000 + next delay > 1_500, so it ends.
+        const second = step(&state, .{ .failed = .{ .kind = kind } }, resend.at_ms);
+        try testing.expectEqual(@as(?Finish, .failed), second.finish);
+        try testing.expectEqual(Status.Kind.clear, second.status.?.kind);
+        try testing.expectEqual(Phase.idle, state.phase);
+    }
+
+    // A Retry-After longer than the remaining budget ends at once with rate_limited.
+    var rate_state: State = .{};
+    _ = step(&rate_state, .{ .start = .{ .retry_budget_ms = 300_000 } }, 20_000);
+    const over_budget = step(&rate_state, .{ .failed = .{ .kind = .rate_limited, .retry_after_ms = 300_001 } }, 20_000);
+    try testing.expectEqual(@as(?Finish, .failed), over_budget.finish);
+    try testing.expect(over_budget.status == null);
+    try testing.expectEqual(Phase.idle, rate_state.phase);
+
+    // A success resets the failure clock for the next request.
+    var next_state: State = .{};
+    _ = step(&next_state, .{ .start = .{ .retry_budget_ms = 1_500 } }, 30_000);
+    _ = step(&next_state, .{ .failed = .{ .kind = .server } }, 30_000);
+    const ok = tickUntilSend(&next_state, 30_000);
+    try testing.expectEqual(@as(?Finish, .succeeded), step(&next_state, .succeeded, ok.at_ms).finish);
+    _ = step(&next_state, .{ .start = .{ .retry_budget_ms = 1_500 } }, 100_000);
+    const fresh_wait = step(&next_state, .{ .failed = .{ .kind = .server } }, 100_000);
+    try testing.expect(fresh_wait.finish == null);
+    try testing.expectEqual(Phase.waiting, next_state.phase);
+}
+
+test "retryBudgetFromValue takes whole milliseconds in range" {
+    try testing.expectEqual(default_retry_budget_ms, retryBudgetFromValue(null));
+    try testing.expectEqual(default_retry_budget_ms, retryBudgetFromValue(""));
+    try testing.expectEqual(default_retry_budget_ms, retryBudgetFromValue("fast"));
+    try testing.expectEqual(default_retry_budget_ms, retryBudgetFromValue("-5"));
+    try testing.expectEqual(default_retry_budget_ms, retryBudgetFromValue("99"));
+    try testing.expectEqual(@as(u64, 100), retryBudgetFromValue("100"));
+    try testing.expectEqual(@as(u64, 1_500), retryBudgetFromValue("1500"));
+    try testing.expectEqual(default_retry_budget_ms, retryBudgetFromValue("300000"));
+    try testing.expectEqual(default_retry_budget_ms, retryBudgetFromValue("300001"));
+    try testing.expectEqual(default_retry_budget_ms, retryBudgetFromValue("18446744073709551616"));
+}
+
+test "without a retry budget, transient failures never end on time" {
+    var state: State = .{};
+    var now_ms: u64 = 10_000;
+    _ = step(&state, .{ .start = .{} }, now_ms);
+    const kinds = [_]Failure.Kind{ .offline, .dropped, .server, .rate_limited, .unreadable };
+    for (0..50) |i| {
+        const kind = kinds[i % kinds.len];
+        const hint: ?u32 = if (kind == .rate_limited) 600_000 else null;
+        const plan = step(&state, .{ .failed = .{ .kind = kind, .retry_after_ms = hint } }, now_ms);
+        try testing.expect(plan.finish == null);
+        try testing.expectEqual(Phase.waiting, state.phase);
+        const resend = tickUntilSend(&state, now_ms);
+        try testing.expect(resend.plan.send != null);
+        now_ms = resend.at_ms;
     }
 }

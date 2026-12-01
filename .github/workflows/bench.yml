@@ -20,12 +20,15 @@ on:
         type: string
         default: ""
       pgso_candidate_artifact:
-        description: Qualified PR merge PGSO artifact ID
+        description: Qualified candidate PGSO artifact ID, from a dispatched branch run
         type: string
         default: ""
   push:
     branches: [main]
   pull_request:
+  # The merge queue runs the required checks on each pull request on top of
+  # the newest main before it merges.
+  merge_group:
 
 concurrency:
   group: bench-${{ github.event_name == 'workflow_dispatch' && 'dispatch-' || '' }}${{ github.ref }}${{ (inputs.pgso_control_artifact != '' || inputs.pgso_candidate_artifact != '') && '-pgso-artifacts' || '' }}
@@ -39,6 +42,7 @@ jobs:
     if: inputs.signed_run == '' && inputs.pgso_control_artifact == '' && inputs.pgso_candidate_artifact == ''
     name: Startup Latency
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -52,10 +56,33 @@ jobs:
       - name: Build (ReleaseSafe)
         run: zig build -Doptimize=ReleaseSafe
 
+      # A cache from main and a retried, checksum-pinned download keep a
+      # brief GitHub releases outage from failing this check by itself.
+      - name: Restore hyperfine
+        id: hyperfine-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/hyperfine
+          key: hyperfine-1.19.0-amd64-5ffe6996aefbbf547f383116eea53569263cc7cf6598ee53f0081e37b702055d
+
       - name: Install hyperfine
         run: |
-          wget -q https://github.com/sharkdp/hyperfine/releases/download/v1.19.0/hyperfine_1.19.0_amd64.deb
-          sudo dpkg -i hyperfine_1.19.0_amd64.deb
+          mkdir -p "$RUNNER_TEMP/hyperfine"
+          deb="$RUNNER_TEMP/hyperfine/hyperfine_1.19.0_amd64.deb"
+          scripts/download-verified.sh \
+            https://github.com/sharkdp/hyperfine/releases/download/v1.19.0/hyperfine_1.19.0_amd64.deb \
+            5ffe6996aefbbf547f383116eea53569263cc7cf6598ee53f0081e37b702055d \
+            "$deb"
+          sudo dpkg -i "$deb"
+          test "$(hyperfine --version)" = "hyperfine 1.19.0"
+
+      # Only main saves the cache, so pull requests never fill the quota.
+      - name: Save hyperfine
+        if: github.event_name == 'push' && steps.hyperfine-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/hyperfine
+          key: ${{ steps.hyperfine-cache.outputs.cache-primary-key }}
 
       - name: Run benchmarks
         run: ./benchmarks/startup.sh --ci
@@ -135,26 +162,61 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      # A pull request, and its merge queue run, runs this benchmark only when
+      # it changes the shell tool, the command runner, the tooling runtime,
+      # the fx mcp call bridge the MCP run counts, the benchmark, or the
+      # build. Every push to main runs it.
+      # benchmarks/shell_command_overhead_test.py runs this step.
+      - name: Decide whether this change needs the benchmark
+        id: need
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != pull_request ] && [ "$GITHUB_EVENT_NAME" != merge_group ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # The merge commit's first parent on a pull request, the queue's
+          # base on a merge queue run.
+          base="$(scripts/ci-diff-base.sh)"
+          # --no-renames lists a moved file's old path too, and -z prints every
+          # path unquoted. git writes to a file first, so a git failure stops
+          # the step instead of hiding behind a pipe.
+          names="$RUNNER_TEMP/changed-files"
+          git diff --name-only --no-renames -z "$base" HEAD > "$names"
+          changed="$(tr '\0' '\n' < "$names")"
+          pattern='^(src/tools/shell/|src/core/execution/|src/core/shell_command/|src/core/tooling/|src/core/mcp_host/mcp_call|benchmarks/shell_command_overhead|\.github/workflows/bench\.yml$|scripts/ci-diff-base\.sh$|build\.zig$|build\.zig\.zon$)'
+          if grep -Eq "$pattern" <<<"$changed"; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "No shell tool change; this benchmark runs on main after the merge." >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Setup Zig
+        if: steps.need.outputs.run == 'true'
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
           cache-key: bench-ReleaseSafe
 
       - name: Build (ReleaseSafe)
+        if: steps.need.outputs.run == 'true'
         run: zig build -Doptimize=ReleaseSafe
 
       - name: Run shell command overhead benchmark
+        if: steps.need.outputs.run == 'true'
         run: python3 benchmarks/shell_command_overhead.py --binary ./zig-out/bin/fx --output ${{ runner.temp }}/shell-command-overhead --calls 100 --timeout 480
 
       # The 60 ms per-call median budget is provisional, set from local macOS
       # runs. Linux runners use bash as the login shell, so this job measures bash.
       - name: Enforce shell command overhead budget
+        if: steps.need.outputs.run == 'true'
         run: jq -e '.completed == true and .rc_loads == 1 and .per_call_ms.median <= 60 and .total_ms <= (.rc_delay_ms + 100*60 + 1000)' ${{ runner.temp }}/shell-command-overhead/measurements.json
 
       - name: Upload shell command overhead evidence
-        if: always()
+        if: always() && steps.need.outputs.run == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: shell-command-overhead-${{ github.sha }}
@@ -165,10 +227,32 @@ jobs:
             ${{ runner.temp }}/shell-command-overhead/home/rc-loads.log
           if-no-files-found: warn
 
+      - name: Run shell command overhead benchmark (with MCP)
+        if: steps.need.outputs.run == 'true'
+        run: python3 benchmarks/shell_command_overhead.py --binary ./zig-out/bin/fx --output ${{ runner.temp }}/shell-command-overhead-with-mcp --calls 100 --timeout 480 --with-mcp
+
+      - name: Enforce shell command overhead budget (with MCP)
+        if: steps.need.outputs.run == 'true'
+        run: jq -e '.completed == true and .rc_loads == 1 and .per_call_ms.median <= 60 and .total_ms <= (.rc_delay_ms + 100*60 + 1000) and .bridge_registrations == (.calls + 1) and .mcp_owner_starts == 0' ${{ runner.temp }}/shell-command-overhead-with-mcp/measurements.json
+
+      - name: Upload shell command overhead evidence (with MCP)
+        if: always() && steps.need.outputs.run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: shell-command-overhead-with-mcp-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/shell-command-overhead-with-mcp/measurements.json
+            ${{ runner.temp }}/shell-command-overhead-with-mcp/stderr.log
+            ${{ runner.temp }}/shell-command-overhead-with-mcp/stdout.json
+            ${{ runner.temp }}/shell-command-overhead-with-mcp/fx-trace.log
+            ${{ runner.temp }}/shell-command-overhead-with-mcp/home/rc-loads.log
+          if-no-files-found: warn
+
   libfx-ttft:
     if: github.event_name == 'workflow_dispatch' && inputs.libfx_runtime && inputs.signed_run == '' && inputs.pgso_control_artifact == '' && inputs.pgso_candidate_artifact == ''
     name: libfx Runtime
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -195,14 +279,14 @@ jobs:
           zig build -Dwasm-surface=core -Doptimize=ReleaseSmall
 
       - name: Install pinned Pi benchmark target
-        run: npm install --prefix /tmp/libfx-pi @earendil-works/pi-coding-agent@0.84.4
+        run: npm install --prefix "$RUNNER_TEMP/libfx-pi" @earendil-works/pi-coding-agent@0.84.4
 
       - name: Build external inference fixture
         run: zig build-exe benchmarks/libfx/fake-inference-server.zig -O ReleaseSafe -femit-bin=${{ runner.temp }}/libfx-fake-inference-server
 
       - name: Measure libfx and Pi
         run: |
-          node benchmarks/libfx/bench-suite.mjs --samples 100 --pi-root /tmp/libfx-pi --out benchmarks/results/libfx
+          node benchmarks/libfx/bench-suite.mjs --samples 100 --pi-root "$RUNNER_TEMP/libfx-pi" --out benchmarks/results/libfx
           node benchmarks/libfx/bench-bridge.mjs --backend native --samples 100 > benchmarks/results/libfx/bridge-node-native.json
           node --experimental-wasm-jspi benchmarks/libfx/bench-bridge.mjs --backend wasm --samples 100 > benchmarks/results/libfx/bridge-node-wasm.json
           bun benchmarks/libfx/bench-bridge.mjs --backend native --samples 100 > benchmarks/results/libfx/bridge-bun-native.json
@@ -215,7 +299,7 @@ jobs:
           node --experimental-wasm-jspi --expose-gc benchmarks/libfx/bench-capacity.mjs --backend wasm --count 25 > benchmarks/results/libfx/capacity-node-wasm.json
           bun benchmarks/libfx/bench-capacity.mjs --backend native --count 25 > benchmarks/results/libfx/capacity-bun-native.json
           bun benchmarks/libfx/bench-capacity.mjs --backend wasm --count 25 > benchmarks/results/libfx/capacity-bun-wasm.json
-          node benchmarks/libfx/bench-competitive.mjs --server ${{ runner.temp }}/libfx-fake-inference-server --pi-root /tmp/libfx-pi --out benchmarks/results/libfx --samples 100 --warmups 3 --rounds 3
+          node benchmarks/libfx/bench-competitive.mjs --server ${{ runner.temp }}/libfx-fake-inference-server --pi-root "$RUNNER_TEMP/libfx-pi" --out benchmarks/results/libfx --samples 100 --warmups 3 --rounds 3
 
       - name: Enforce deterministic libfx contracts
         run: node benchmarks/libfx/check-results.mjs --dir benchmarks/results/libfx

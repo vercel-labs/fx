@@ -3,13 +3,14 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import shlex
 import tempfile
 import types
 import unittest
 from unittest import mock
 
 from scripts.pgso import linux, macos, platforms
-from scripts.pgso.model import PgsoError, sha256_file
+from scripts.pgso.model import PgsoError, sha256_file, size_gate
 from scripts.pgso.pipeline import PipelinePaths
 from scripts.pgso.runner import CommandResult
 
@@ -37,7 +38,10 @@ CONTROL_SECTIONS = "  [ 1] .rodata PROGBITS\n  [ 2] .text PROGBITS\n"
 
 class LinuxPlatformTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.temporary_directory = tempfile.TemporaryDirectory(prefix="fx-pgso-linux-")
+        # Zig's --verbose-link prints link paths without quotes, so a link input
+        # under a path with whitespace cannot be read back; keep the root free of it.
+        parent = "/tmp" if any(c.isspace() for c in tempfile.gettempdir()) else None
+        self.temporary_directory = tempfile.TemporaryDirectory(prefix="fx-pgso-linux-", dir=parent)
         self.root = pathlib.Path(self.temporary_directory.name)
         self.paths = PipelinePaths.create(self.root / "run")
 
@@ -78,9 +82,36 @@ class LinuxPlatformTests(unittest.TestCase):
         self.assertEqual("Linux x86_64", linux.X86_64.DISPLAY_NAME)
 
     def test_each_platform_has_its_own_size_ceiling(self) -> None:
-        self.assertEqual(7.250, macos.SIZE_CEILING_MIB)
-        self.assertEqual(7.500, linux.ARM64.SIZE_CEILING_MIB)
-        self.assertEqual(9.500, linux.X86_64.SIZE_CEILING_MIB)
+        self.assertEqual(8.750, macos.SIZE_CEILING_MIB)
+        self.assertEqual(9.000, linux.ARM64.SIZE_CEILING_MIB)
+        self.assertEqual(11.500, linux.X86_64.SIZE_CEILING_MIB)
+
+    def test_each_ceiling_leaves_the_preferred_headroom_over_main_s_measured_candidate(self) -> None:
+        # main's candidates at d3f305044d, from the validate-only release run 46585558237.
+        for name, size_bytes, ceiling_mib in (
+            ("macOS arm64", 8_677_904, macos.SIZE_CEILING_MIB),
+            ("Linux arm64", 8_984_864, linux.ARM64.SIZE_CEILING_MIB),
+            ("Linux x86_64", 11_545_272, linux.X86_64.SIZE_CEILING_MIB),
+        ):
+            with self.subTest(platform=name):
+                evidence = size_gate(size_bytes, ceiling_mib)
+                self.assertTrue(
+                    evidence.preferred_headroom_met,
+                    f"{name}: {evidence.headroom_mib:.3f} MiB under the {ceiling_mib:.3f} MiB ceiling",
+                )
+
+    def test_each_linux_ceiling_leaves_the_preferred_headroom_over_the_hooks_candidate(self) -> None:
+        # vercel-labs/fx#2146's candidates at 46bdc05012, the change that adds user hooks.
+        for name, size_bytes, ceiling_mib in (
+            ("Linux arm64", 8_282_912, linux.ARM64.SIZE_CEILING_MIB),
+            ("Linux x86_64", 10_622_344, linux.X86_64.SIZE_CEILING_MIB),
+        ):
+            with self.subTest(platform=name):
+                evidence = size_gate(size_bytes, ceiling_mib)
+                self.assertTrue(
+                    evidence.preferred_headroom_met,
+                    f"{name}: {evidence.headroom_mib:.3f} MiB under the {ceiling_mib:.3f} MiB ceiling",
+                )
 
     def test_every_platform_provides_what_the_pipeline_reads(self) -> None:
         names = (
@@ -377,9 +408,11 @@ class LinuxPlatformTests(unittest.TestCase):
         self.assertEqual((), linux.ARM64.candidate_object_flags(benchmark))
 
     def test_discover_tools_reads_lld_readelf_and_the_profile_runtime_from_one_root(self) -> None:
-        root = self.root / "llvm" / "bin"
+        # Tool discovery reads clang's own output, so spaces in the LLVM folder must survive.
+        llvm = self.root / "llvm  22 release"
+        root = llvm / "bin"
         root.mkdir(parents=True)
-        resource = self.root / "llvm" / "lib" / "clang" / "22"
+        resource = llvm / "lib" / "clang" / "22"
         runtime = resource / "lib" / linux.ARM64.PROFILE_RUNTIME_TRIPLE / "libclang_rt.profile.a"
         runtime.parent.mkdir(parents=True)
         runtime.write_bytes(b"archive")
@@ -390,7 +423,7 @@ class LinuxPlatformTests(unittest.TestCase):
         (root / "llvm-readelf").write_text("#!/bin/sh\n")
         (root / "llvm-readelf").chmod(0o755)
         clang = root / "clang"
-        clang.write_text(f"#!/bin/sh\necho {resource}\n")
+        clang.write_text(f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(str(resource))}\n")
         clang.chmod(0o755)
 
         tools, found = linux.ARM64.discover_tools(self.root / "zig", clang)

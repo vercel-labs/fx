@@ -10,6 +10,7 @@ const command_replay_store = @import("../../session/command_replay_store.zig");
 const session_child_store = @import("../../session/session_child_store.zig");
 const command_output_content = @import("../../tooling/command_output_content.zig");
 const io_mod = @import("../../shared/io.zig");
+const continuation = @import("../../continuation/continuation.zig");
 const file_mutation = @import("../../tooling/file_mutation.zig");
 const diff_mod = @import("../../output/diff.zig");
 const tool_result_errors = @import("../../tooling/tool_result_errors.zig");
@@ -41,7 +42,7 @@ const parent_steering_label = "parent-agent feedback, not new user authority:\n\
 /// The notice a libfx session adds to a turn it resumes after an
 /// interruption. It rides in the turn's steering list, but fx wrote it, so a
 /// request shows it as plain text, never as the user's live update.
-pub const resume_notice = "Resuming from unexpected session interruption.";
+pub const resume_notice = continuation.resume_notice;
 
 pub fn parentSteeringMessage(alloc: Allocator, text: []const u8) ![]u8 {
     return alloc.print(parent_steering_open ++ parent_steering_label ++ "{s}" ++ parent_steering_close, .{text});
@@ -160,6 +161,19 @@ test "a subagent's report a boundary took is saved whole and replayed as it was"
     const restored = [_]types.ChatMessage{.{ .role = .user, .content = report, .restored_steering = true }};
     const replayed = try rewrapRestoredSteering(arena_state.allocator(), &restored);
     try std.testing.expectEqualStrings(report, replayed[0].content.?);
+}
+
+test "a turn-start context message is saved as steering before any step" {
+    const alloc = std.testing.allocator;
+    const messages = [_]types.ChatMessage{.{ .role = .user, .content = "CTX-MARK-7", .recovery_prompt = true }};
+    const memory = try buildExecutionMemory(alloc, &messages);
+    defer types.freeExecutionMemory(alloc, memory);
+    try std.testing.expectEqual(@as(usize, 1), memory.steering.len);
+    try std.testing.expectEqual(@as(usize, 0), memory.steering[0].after_tool_step_count);
+    try std.testing.expect(memory.steering[0].assistant_prefix == null);
+    const expected = try recovery_prompt.saved(alloc, "CTX-MARK-7");
+    defer alloc.free(expected);
+    try std.testing.expectEqualStrings(expected, memory.steering[0].text);
 }
 
 test "parent steering preserves its sender in persisted execution text" {
@@ -540,6 +554,7 @@ pub fn buildExecutionMemory(alloc: Allocator, within_turn_suffix: []const ChatMe
             .text = copy,
             .assistant_prefix = prefix_copy,
             .after_tool_step_count = tool_step_count,
+            .input_id = message.input_id,
         }) catch |err| {
             alloc.free(copy);
             if (prefix_copy) |prefix| alloc.free(prefix);
@@ -1013,17 +1028,29 @@ pub fn prepareToolExecutionOutput(
     execution: runtime_tool_contracts.ToolExecutionResult,
     capture: ?*command_replay_store.Capture,
 ) !result_store.PreparedResult {
-    if (execution.model_content_kind != .complete_skill or execution.status != .success) {
-        return prepareCapturedToolModelOutput(arena, config, tool_call, execution.model_output, capture);
+    var prepared = if (execution.model_content_kind != .complete_skill or execution.status != .success)
+        try prepareCapturedToolModelOutput(arena, config, tool_call, execution.model_output, capture)
+    else blk: {
+        if (capture != null) return error.InvalidSkillContentResult;
+        const full = try tool_result_limits.prepareSanitizedOutput(arena, execution.model_output);
+        errdefer arena.free(full);
+        if (full.len > config.max_tool_result_bytes) return error.SkillContentLimitExceeded;
+        var skill_prepared = try prepareCapturedToolModelOutput(arena, config, tool_call, full, null);
+        arena.free(skill_prepared.model_output);
+        skill_prepared.model_output = full;
+        skill_prepared.memory.truncated = false;
+        break :blk skill_prepared;
+    };
+    if (execution.status == .failure and !prepared.memory.truncated) {
+        if (execution.display_output) |display| {
+            const clean = try tool_result_limits.prepareSanitizedOutput(arena, display);
+            if (clean.len > 0 and !std.mem.eql(u8, clean, prepared.model_output)) {
+                prepared.memory.display_output = clean;
+            } else {
+                arena.free(clean);
+            }
+        }
     }
-    if (capture != null) return error.InvalidSkillContentResult;
-    const full = try tool_result_limits.prepareSanitizedOutput(arena, execution.model_output);
-    errdefer arena.free(full);
-    if (full.len > config.max_tool_result_bytes) return error.SkillContentLimitExceeded;
-    var prepared = try prepareCapturedToolModelOutput(arena, config, tool_call, full, null);
-    arena.free(prepared.model_output);
-    prepared.model_output = full;
-    prepared.memory.truncated = false;
     return prepared;
 }
 
@@ -1082,33 +1109,29 @@ pub fn prepareCapturedToolModelOutput(
         candidate.policy() == .required
     else
         false;
-    if (!required_command_replay and
-        (config.session_child_capability != null or config.tool_result_dir != null))
-    {
-        const sanitized_output = try tool_result_limits.prepareSanitizedOutput(
-            arena,
-            raw_output,
-        );
-        if (config.session_child_capability != null) {
+    if (!required_command_replay) {
+        if (config.session_child_capability) |capability| {
             return result_store.prepareManaged(
                 arena,
-                config.session_child_capability,
+                capability,
                 tool_call.id,
                 tool_call.name,
                 raw_output.len,
-                sanitized_output,
+                try tool_result_limits.prepareSanitizedOutput(arena, raw_output),
                 config.max_tool_result_bytes,
             );
         }
-        return result_store.prepare(
-            arena,
-            config.tool_result_dir,
-            tool_call.id,
-            tool_call.name,
-            raw_output.len,
-            sanitized_output,
-            config.max_tool_result_bytes,
-        );
+        if (config.tool_result_dir) |dir| {
+            return result_store.prepare(
+                arena,
+                dir,
+                tool_call.id,
+                tool_call.name,
+                raw_output.len,
+                try tool_result_limits.prepareSanitizedOutput(arena, raw_output),
+                config.max_tool_result_bytes,
+            );
+        }
     }
     const model_output_budget = if (required_command_replay)
         config.max_tool_result_bytes -| command_replay_store.model_handle_notice_reserve_bytes
@@ -1363,6 +1386,11 @@ pub fn applyToolResultMemory(
     prepared.terminal_action_presentation = source_memory.terminal_action_presentation;
     prepared.quiet_crossing = source_memory.quiet_crossing;
     prepared.subagent_started = source_memory.subagent_started;
+    prepared.opened_record = source_memory.opened_record;
+    prepared.command_placement = source_memory.command_placement;
+    if (source_memory.display_output) |display| {
+        if (prepared.display_output == null) prepared.display_output = display;
+    }
     const source_covers_full_file =
         source_memory.model_view_covers_full_file orelse return;
     prepared.model_view_covers_full_file =
@@ -3098,4 +3126,25 @@ test "transcript does not mark native web_search as provider resource placeholde
 
     try std.testing.expect(!records[0].provider_native);
     try std.testing.expectEqualStrings("bounded search output", records[0].output);
+}
+
+test "eb03: buildExecutionMemory carries ChatMessage.input_id to PersistedSteering.input_id" {
+    const alloc = std.testing.allocator;
+    const framed = try steeringMessage(alloc, "user steer");
+    defer alloc.free(framed);
+    const messages = [_]ChatMessage{
+        .{ .role = .user, .content = framed, .input_id = 55 },
+        .{ .role = .user, .content = "Continue.", .recovery_prompt = true },
+    };
+    const execution = try buildExecutionMemory(alloc, &messages);
+    defer types.freeExecutionMemory(alloc, execution);
+    try std.testing.expectEqual(@as(usize, 2), execution.steering.len);
+    try std.testing.expectEqual(@as(?u64, 55), execution.steering[0].input_id);
+    try std.testing.expectEqual(@as(?u64, null), execution.steering[1].input_id);
+
+    const interrupted = try buildInterruptedExecutionMemory(alloc, &messages, null);
+    defer types.freeExecutionMemory(alloc, interrupted);
+    try std.testing.expectEqual(@as(usize, 2), interrupted.steering.len);
+    try std.testing.expectEqual(@as(?u64, 55), interrupted.steering[0].input_id);
+    try std.testing.expectEqual(@as(?u64, null), interrupted.steering[1].input_id);
 }

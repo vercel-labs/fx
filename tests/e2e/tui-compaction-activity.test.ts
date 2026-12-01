@@ -4,14 +4,14 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
-import { logLines, onlySessionId, savedText, sessionDir } from "./saved-sessions";
+import { logLines, onlySessionId, parseCompleteJsonlLines, savedSession, savedText, savedToolCallIds, sessionDir } from "./saved-sessions";
 import { bearer, rotateFxLogin, startFakeIssuer, writeFxLogin } from "./fx-login-fakes";
 
 // The shared tmux helper imports eval helpers; do not load repository dotenv files.
 process.env.FX_E2E_DISABLE_DOTENV = "1";
 const {
-  FAKE_GATEWAY_MODEL, TmuxSession, fakeGatewayFinalText, fakeGatewayToolCall,
-  fakeShellRun, heldFakeGatewayFinalText, startDynamicFakeGateway,
+  FAKE_GATEWAY_MODEL, TmuxSession, fakeGatewayFinalText, fakeGatewaySse, fakeGatewayToolCall,
+  fakeShellRun, heldFakeGatewayFinalText, shellQuote, startDynamicFakeGateway,
   hasEmptyComposer, tmuxAvailable,
   turnSettled,
 } = await import("./tmux-helpers");
@@ -65,21 +65,23 @@ function withoutCompactionCallLines(full: string): string {
 type Trigger = "manual" | "auto" | "overflow" | "ordinary";
 type Outcome = "success" | "cancel" | "empty" | "provider-error";
 
-function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, `'\\''`)}'`;
-}
-
 /// A session log's conversation: what a close or a reopen leaves as it was,
 /// since the store adds only its own `closed` and `snapshot` lines then.
-function conversationLines(text: string): string[] {
-  return text.split("\n").filter(Boolean).filter((line) => !["closed", "snapshot"].includes(JSON.parse(line).kind));
+function conversationLines(text: string) {
+  return parseCompleteJsonlLines<{ kind?: string }>(text).filter((line) => !["closed", "snapshot"].includes(line.kind ?? ""));
 }
 
 /// The compactions a session log holds.
 function checkpoints(bytes: Buffer): number {
-  return bytes.toString().trim().split("\n").filter(Boolean)
-    .map((line) => JSON.parse(line)).filter((line) => line.kind === "compacted").length;
+  return parseCompleteJsonlLines<{ kind?: string }>(bytes.toString()).filter((line) => line.kind === "compacted").length;
 }
+
+test("FXC-2052: checkpoints ignores a half-written last JSONL line", () => {
+  expect(checkpoints(Buffer.from('{"kind":"compacted"}\n{"kind":"turn","text":"half'))).toBe(1);
+  expect(checkpoints(Buffer.from('{"kind":"turn","text":"half'))).toBe(0);
+  expect(checkpoints(Buffer.from('{"kind":"compacted"}\n{"kind":"compacted"}\n'))).toBe(2);
+  expect(checkpoints(Buffer.from(""))).toBe(0);
+});
 
 async function until(predicate: () => boolean, label: string, timeout = 20_000) {
   const deadline = Date.now() + timeout;
@@ -89,7 +91,8 @@ async function until(predicate: () => boolean, label: string, timeout = 20_000) 
   }
 }
 
-async function fixture(trigger: Trigger, outcome: Outcome = "success", longResume = false, overflowDelayMs = 0) {
+/// `heldSummary` is the summary request of the attempt that waits for `summaryHold`.
+async function fixture(trigger: Trigger, outcome: Outcome = "success", longResume = false, overflowDelayMs = 0, heldSummary = 1) {
   // Ctrl+O includes the recording path; keep it free of forbidden notice words.
   const root = mkdtempSync(join(tmpdir(), "fx-activity-"));
   const home = join(root, "home");
@@ -98,7 +101,7 @@ async function fixture(trigger: Trigger, outcome: Outcome = "success", longResum
   mkdirSync(workspace);
   writeFileSync(join(workspace, "seed-notes.txt"), "seed notes\n");
   writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({
-    model: FAKE_GATEWAY_MODEL, auto_upgrade: false, startup_scrollback: false,
+    model: FAKE_GATEWAY_MODEL, auto_upgrade: false,
   }));
   // Failure attempts need an older exchange outside the retained suffix, but
   // must leave the next ordinary request below the automatic pressure threshold.
@@ -126,7 +129,7 @@ async function fixture(trigger: Trigger, outcome: Outcome = "success", longResum
       if (phase === "attempt" && outcome === "provider-error") {
         return Response.json({ error: { message: "Synthetic summary rejection for Bearer abcdef0123456789xyz" } }, { status: 400 });
       }
-      if (phase === "attempt" && summaries === 1) return summaryHold.response;
+      if (phase === "attempt" && summaries === heldSummary) return summaryHold.response;
       // Each chunk/retry needs a fresh Response, not a consumed held body.
       return fakeGatewayFinalText(phase === "attempt" && outcome === "empty" ? "" : HANDOFF);
     }
@@ -135,7 +138,12 @@ async function fixture(trigger: Trigger, outcome: Outcome = "success", longResum
     const seedRead = `seed-read-${ordinary + 1}`;
     if (phase === "seed" && !raw.includes(`"${seedRead}"`)) return fakeGatewayToolCall(seedRead, "read_file", { path: "seed-notes.txt" });
     ordinary++;
-    if (phase === "seed") return fakeGatewayFinalText(seedReply(ordinary));
+    // No usage: the resumed fx scales its size estimates by the last usage
+    // the session saved, and 3 input tokens would hide the seed's size.
+    if (phase === "seed") return fakeGatewaySse([
+      { type: "text-delta", id: "answer_1", delta: seedReply(ordinary) },
+      { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+    ]);
     if (phase === "attempt") {
       if (trigger === "overflow" && !overflowSent) {
         overflowSent = true;
@@ -308,6 +316,172 @@ async function assertLive(terminal: InstanceType<typeof TmuxSession>) {
   expect(later.match(/Compacting/g)).toHaveLength(1);
 }
 
+/// One turn reads a.txt, b.txt and c.txt, and a compaction between the first
+/// read and the second summarizes the first: `auto` before the next request,
+/// `overflow` after the provider refuses it for its size. The session still
+/// saves the first read (D87), so a reopened transcript and Ctrl+O show the
+/// turn as it ran, while the model never gets a.txt back: not on the next
+/// turn, and not after the reopen.
+// fx measures a request as a whole, tool catalog included, and compacts when
+// that estimate reaches 10% of the usable input: the window less the 8192
+// tokens kept for output. The turn must compact once, after a.txt's preview
+// and before the calls that follow. Measured: a point below about 6.6k
+// compacts on the turn's first request, and a point up to about 8.9k gives
+// exactly one compaction. The point, 7.8k, sits about 1.1k from either side,
+// so a tool catalog that grows by less than that keeps one compaction.
+const FOLDED_AUTO_COMPACT_AT_TOKENS = 7_800;
+const FOLDED_AUTO_CONTEXT_WINDOW = FOLDED_AUTO_COMPACT_AT_TOKENS * 10 + 8192;
+
+async function foldedReadAfterReopen(trigger: "auto" | "overflow") {
+  const root = mkdtempSync(join(tmpdir(), `fx-folded-read-${trigger}-`));
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace);
+  writeFileSync(join(workspace, "seed-notes.txt"), "seed notes\n");
+  // One-letter words count as a token each, so a.txt's preview pushes the
+  // turn's next request past 10% of the window, which the first stays under.
+  const FOLDED = "FOLDED_READ_5c2e";
+  const letters = "a b c d e f g h i j k l m n o p q r s t";
+  writeFileSync(join(workspace, "a.txt"), `${FOLDED} ${letters}\n${`${letters}\n`.repeat(999)}`);
+  writeFileSync(join(workspace, "b.txt"), "bravo\n");
+  writeFileSync(join(workspace, "c.txt"), "charlie\n");
+  writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({
+    model: FAKE_GATEWAY_MODEL, auto_upgrade: false,
+    ...(trigger === "auto" ? { auto_compact_percent: 10 } : {}),
+  }));
+  const PROMPT = "Read the three files.";
+  const DONE = "FOLDED_TURN_DONE_7c1a";
+  const handoff = "Facts:\nF1: FOLDED_HANDOFF_51aa: the user asked to read three files.";
+  let phase: "seed" | "turn" | "next" | "reopen" = "seed";
+  let turnSteps = 0;
+  const bodies: { phase: typeof phase; summary: boolean; body: string }[] = [];
+  const gateway = startDynamicFakeGateway((raw) => {
+    const request = JSON.parse(raw);
+    // A summary request can keep the conversation's tools for the cache, so
+    // its instruction marks it too.
+    const summary = (request.toolChoice?.type === "none" && request.tools?.length === 0) ||
+      raw.includes("Write the compaction notes") || raw.includes("Your notes on the turns above left some out");
+    bodies.push({ phase, summary, body: raw });
+    if (summary) return fakeGatewayFinalText(handoff);
+    if (phase === "seed") {
+      if (!raw.includes('"seed-read"')) return fakeGatewayToolCall("seed-read", "read_file", { path: "seed-notes.txt" });
+      // No usage, which would scale fx's later size estimates.
+      return fakeGatewaySse([
+        { type: "text-delta", id: "answer_1", delta: `${"history alpha beta gamma delta sample line\n".repeat(40)}SEED_DONE` },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+      ]);
+    }
+    if (phase === "next") return fakeGatewayFinalText("NEXT_OK");
+    if (phase === "reopen") return fakeGatewayFinalText(REOPEN);
+    turnSteps++;
+    const steps: Array<() => Response> = [
+      () => fakeGatewayToolCall("read_a", "read_file", { path: "a.txt", line_count: 1000 }),
+      ...(trigger === "overflow" ? [() => Response.json({ error: {
+        type: "invalid_request_error", code: "context_length_exceeded",
+        message: "This model's maximum context length is 128000 tokens. The request exceeds the context window.",
+      } }, { status: 400 })] : []),
+      () => fakeGatewayToolCall("read_b", "read_file", { path: "b.txt" }),
+      () => fakeGatewayToolCall("read_c", "read_file", { path: "c.txt" }),
+    ];
+    return steps[turnSteps - 1]?.() ?? fakeGatewayFinalText(DONE);
+  }, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: FOLDED_AUTO_CONTEXT_WINDOW, max_tokens: 8192 }] });
+  const env: Record<string, string> = {
+    PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
+    TERM: "xterm-256color", AI_GATEWAY_API_KEY: "synthetic-compaction-key",
+    FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1", FX_TEST_SKIP_ONBOARDING: "1",
+    FX_SOUND: "0", FX_AUTO_UPGRADE: "0", FX_MODEL: FAKE_GATEWAY_MODEL,
+    FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+  };
+  let terminal: InstanceType<typeof TmuxSession> | undefined;
+  const stderrPaths: string[] = [];
+  async function launch(resume: string | null) {
+    const stderrPath = join(root, `terminal-${stderrPaths.length + 1}.stderr`);
+    stderrPaths.push(stderrPath);
+    const command = `/usr/bin/env -i ${Object.entries(env).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(binary)}${resume ? ` --resume ${shellQuote(resume)}` : ""}`;
+    terminal = await TmuxSession.create({
+      cmd: command, cwd: workspace, env: { HOME: home, FX_SOUND: "0" }, isolated: true,
+      stderrPath, width: 100, height: 40, startupWaitMs: 0,
+    });
+    await terminal.waitForStableComposer(20_000);
+    return terminal;
+  }
+  async function quit() {
+    await terminal!.sendText("/quit");
+    expect(await terminal!.waitForSessionEnd(10_000)).toBe(true);
+    await terminal!.kill();
+    terminal = undefined;
+  }
+  const finished = (pane: string, marker: string) => pane.includes(marker) && hasEmptyComposer(pane) && turnSettled(pane);
+  const turnRows = (pane: string) => pane.slice(pane.lastIndexOf(`┃ ${PROMPT}`));
+  let passed = false;
+  try {
+    const live = await launch(null);
+    await live.sendText("Seed one turn.");
+    await live.waitForPane((pane) => finished(pane, "SEED_DONE") && /^  (?:[^\n]* · )?\d+s(?: \(↑[^\n]*\))?$/m.test(pane), 20_000);
+    phase = "turn";
+    await live.sendText(PROMPT);
+    const liveRows = turnRows(await live.waitForPane((pane) => finished(pane, DONE) && /Explored \d files/.test(pane), 30_000));
+    expect(bodies.some((entry) => entry.phase === "turn" && entry.summary)).toBe(true);
+    // Live, the compaction's row splits the reads in two. fx saves no such
+    // row, so after reopen the reads are one row.
+    const liveAt = (row: string) => liveRows.indexOf(row);
+    expect(liveAt("● Read a.txt L1-1000")).toBeGreaterThanOrEqual(0);
+    expect(liveAt("✓ Context compacted (")).toBeGreaterThan(liveAt("● Read a.txt L1-1000"));
+    expect(liveAt("● Read b.txt, c.txt")).toBeGreaterThan(liveAt("✓ Context compacted ("));
+    expect(liveRows).toContain("Explored 3 files");
+    phase = "next";
+    await live.sendText("Next live turn.");
+    await live.waitForPane((pane) => finished(pane, "NEXT_OK"), 20_000);
+    await quit();
+
+    const id = onlySessionId(home);
+    const reopened = await launch(id);
+    const reopenedRows = turnRows(await reopened.waitForPane((pane) => pane.includes(DONE) && hasEmptyComposer(pane), 20_000));
+    expect(reopenedRows).toContain("● Read a.txt, b.txt, c.txt");
+    expect(reopenedRows).toContain("Explored 3 files");
+    // Ctrl+O shows a.txt's read too, pages above its end.
+    await reopened.sendKeys("C-o");
+    let page = await reopened.waitForText("esc close · pgup/pgdn scroll", 5000);
+    const pages = [page];
+    while (!page.includes(`┃ ${PROMPT}`) && pages.length < 40) {
+      await reopened.sendKeys("PageUp");
+      const before = page;
+      page = await reopened.waitForPane((pane) => pane !== before, 5000);
+      pages.push(page);
+    }
+    const full = pages.join("\n");
+    expect(full).toContain("● Read a.txt");
+    expect(full).toContain(FOLDED);
+    await reopened.sendKeys("Escape");
+    await reopened.waitForComposer(5000);
+    phase = "reopen";
+    await reopened.sendText("Continue after reopening.");
+    await reopened.waitForPane((pane) => finished(pane, REOPEN), 20_000);
+    await quit();
+    // The log holds the turn once, whole, as `fx session` shows it.
+    logLines(home, id);
+    expect(savedToolCallIds((await savedSession(home, id)).history)).toEqual(["seed-read", "read_a", "read_b", "read_c"]);
+
+    // The summary stands in for a.txt in every request after the compaction.
+    const after = bodies.filter((entry) => entry.phase === "next" || entry.phase === "reopen");
+    expect(after.length).toBeGreaterThanOrEqual(2);
+    for (const entry of after) expect(entry.body.includes(FOLDED)).toBe(false);
+    for (const path of stderrPaths) expect(readFileSync(path, "utf8")).toBe("");
+    passed = true;
+  } finally {
+    if (!passed) {
+      if (terminal) writeFileSync(join(root, "failure.pane.txt"), await terminal.capturePane());
+      console.error(`folded read evidence retained: ${root}; phase=${phase}`);
+    }
+    await terminal?.kill();
+    gateway.stop();
+    if (passed) rmSync(root, { recursive: true, force: true });
+  }
+}
+
 describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
   for (const trigger of ["manual", "auto", "overflow"] as const) {
     test(`${trigger}: held summary is transient, commits once released, and resumes ordinary work`, async () => {
@@ -378,6 +552,29 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
       } finally { await f.cleanup(passed); }
     }, 120_000);
   }
+
+  test("auto: Esc during the summary's follow-up saves the summary, keeps the prompt, and the message sent meanwhile does not compact again", async () => {
+    const f = await fixture("auto", "success", false, 0, 2);
+    let passed = false;
+    try {
+      const terminal = await f.launch();
+      await terminal.sendText("Continue the current turn.");
+      // The first notes hold only facts, so fx asks a follow-up; it is held.
+      await until(() => f.counts().summaries === 2, "follow-up request in flight");
+      await terminal.waitForText(ACTIVITY, 10_000);
+      f.phase("followup");
+      await terminal.sendText("Follow the latest request.");
+      await terminal.sendInterruptEscapePair(10_000);
+      await until(() => f.durable() === 1, "summary saved after the cancel");
+      await terminal.waitForPane((pane) => pane.includes(FOLLOWUP) && hasEmptyComposer(pane) && turnSettled(pane), 20_000);
+      // The next turn reads the saved summary and asks for none of its own.
+      expect(f.counts().summaries).toBe(2);
+      expect(f.lastRequest()).toContain("INTERNAL_HANDOFF_4e12");
+      expect(f.savedEvents()).toContain("Continue the current turn.");
+      await f.close();
+      passed = true;
+    } finally { await f.cleanup(passed); }
+  }, 120_000);
 
   test("manual: the row moves while the model reads, then counts the summary as it is written", async () => {
     const f = await fixture("manual", "success");
@@ -656,8 +853,8 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
         }
         await terminal.waitForPane((pane) => hasEmptyComposer(pane) &&
           !/Compaction cancelled|Compacting|Thinking/.test(pane), 5000);
-        const interruptions = () => f.savedEvents().trim().split("\n")
-          .map((line) => JSON.parse(line)).filter((line) => line.kind === "item" && line.type === "interruption");
+        const interruptions = () => parseCompleteJsonlLines<{ kind?: string; type?: string; data: { reason?: string; cancellation_origin?: string } }>(f.savedEvents())
+          .filter((line) => line.kind === "item" && line.type === "interruption");
         await until(() => interruptions().length === 1, "durable cancellation", 5000);
         expect(interruptions()[0].data.reason).toBe("cancelled");
         // An ordinary cancellation leaves its origin out, which reads as "turn".
@@ -683,6 +880,10 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
         await reopened.sendKeys("C-o");
         await reopened.waitForComposer(5000);
         expect(await reopened.captureFullScrollbackEscapes()).not.toMatch(COMPACTION_OUTPUT);
+        // Typing /quit while the resumed history is still being written grows
+        // the footer, so fx writes the rest at once, and the quit waits until
+        // the terminal takes it. That can outlast close's wait on a slow runner.
+        await f.waitForResumeHandoff();
         await f.close();
         expect(f.counts()).toEqual(cancelledCounts);
         expect(f.savedEvents().startsWith(cancelledEvents)).toBe(true);
@@ -696,6 +897,12 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
         passed = true;
       } finally { await f.cleanup(passed); }
     }, 60_000);
+  }
+
+  for (const trigger of ["auto", "overflow"] as const) {
+    test(`${trigger}: a read the compaction inside its turn summarized still shows after reopen, and the model never gets it back`, async () => {
+      await foldedReadAfterReopen(trigger);
+    }, 120_000);
   }
 
   test("manual failure then success: /trace records compaction decisions and failures without FX_TRACE", async () => {
@@ -808,7 +1015,7 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
     mkdirSync(join(home, ".fx"), { recursive: true });
     mkdirSync(workspace);
     writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({
-      model: FAKE_GATEWAY_MODEL, auto_upgrade: false, startup_scrollback: false,
+      model: FAKE_GATEWAY_MODEL, auto_upgrade: false,
     }));
     for (let n = 1; n <= 30; n++) {
       writeFileSync(join(workspace, `probe-${n}.txt`), `STEER_PROBE_${n}_8d4 context pressure line\n`.repeat(250));
@@ -876,9 +1083,13 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
       expect(source).toContain(`[Turn in progress]\n[User, this message stays in the conversation after the summary]\n${task}`);
 
       const log = join(sessionDir(home, onlySessionId(home)), "log.jsonl");
-      await until(() => readFileSync(log, "utf8").includes("\"turn_committed\""), "saved turn", 10_000);
-      const handoff = readFileSync(log, "utf8").trim().split("\n")
-        .map((line) => JSON.parse(line)).find((line) => line.kind === "compacted")?.data.summary ?? "";
+      await until(
+        () => parseCompleteJsonlLines<{ kind?: string }>(readFileSync(log, "utf8")).some((line) => line.kind === "turn_committed"),
+        "saved turn",
+        10_000,
+      );
+      const handoff = parseCompleteJsonlLines<{ kind?: string; data?: { summary?: string } }>(readFileSync(log, "utf8"))
+        .find((line) => line.kind === "compacted")?.data?.summary ?? "";
       expect(handoff.startsWith("fx-compactor-v1\n")).toBe(true);
       const state = JSON.parse(handoff.slice("fx-compactor-v1\n".length));
       // Only the turn in progress was compacted; its steering is kept exactly.
@@ -914,7 +1125,7 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
     mkdirSync(join(home, ".fx"), { recursive: true });
     mkdirSync(workspace);
     writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({
-      model: FAKE_GATEWAY_MODEL, auto_upgrade: false, startup_scrollback: false,
+      model: FAKE_GATEWAY_MODEL, auto_upgrade: false,
     }));
     const answers = [
       "CTRLO_OLDER_FIRST_5c1",
@@ -939,7 +1150,7 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
       FX_MODEL: FAKE_GATEWAY_MODEL, FX_GATEWAY_BASE_URL: gateway.baseUrl,
       FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
       FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
-      FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "full_transcript_cache",
+      FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "full_transcript_cache,transcript_window",
     };
     const command = `/usr/bin/env -i ${Object.entries(env)
       .map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(binary)}`;
@@ -960,12 +1171,12 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
       await terminal.sendText("/compact");
       await until(() => logLines(home, id).some((line) => line.kind === "compacted"), "the compaction");
       await terminal.waitForPane((pane) => !/Preparing compaction|Compacting/.test(pane) && hasEmptyComposer(pane), 15_000);
-      // The turn across the compaction ends, so the window lets the older
-      // cycle go and Ctrl+O's newest page joins it from the log.
+      // The turn across the compaction ends, keeping the older cycle in memory
+      // so Ctrl+O opens without reading the session log.
       await terminal.sendText("One more turn.");
       await terminal.waitForPane((pane) => pane.includes("CTRLO_AFTER_COMPACTION_5c1") && hasEmptyComposer(pane) && turnSettled(pane), 15_000);
-      // Between turns the cycle is read in the background and kept.
-      await until(() => trace().includes("archive_loaded back=1"), "the background read of the joined cycle", 15_000);
+      expect(trace()).not.toContain("archive_loaded");
+      expect(trace()).not.toContain("dropped entries=");
       const openAt = trace().length;
       await terminal.sendKeys("C-o");
       await terminal.waitForText("esc close", 15_000);
@@ -973,7 +1184,7 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
       const atOpen = trace().slice(openAt);
       await terminal.sendKeys("Escape");
       await terminal.waitForComposer(15_000);
-      // The open shows the older cycle without reading the log again.
+      // The open shows the older cycle without reading the log.
       expect(atOpen).not.toContain("archive_read_started");
       expect(atOpen).not.toContain("archive_loaded");
       expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -998,7 +1209,7 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
     mkdirSync(workspace);
     writeFileSync(join(workspace, "seed-notes.txt"), "seed notes\n");
     writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({
-      model: FAKE_GATEWAY_MODEL, auto_upgrade: false, startup_scrollback: false,
+      model: FAKE_GATEWAY_MODEL, auto_upgrade: false,
     }));
     const issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
     writeFxLogin(home, issuer.issuerUrl, "launch-token");
@@ -1032,7 +1243,7 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
     let passed = false;
     try {
       terminal = await TmuxSession.create({
-        cmd: binary,
+        cmd: shellQuote(binary),
         cwd: workspace,
         isolated: true,
         env: {
@@ -1072,6 +1283,260 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
   }, 90_000);
 });
 
+// Core keeps a turn's tool calls in one presentation group until the model
+// writes text, so the calls after a notice in the middle of the turn share
+// the group of the calls before it. The main screen draws them below the
+// notice. These notices are not saved, so after `--resume` the calls share
+// one row again.
+const NOTICE_PROMPT = "Read the three files.";
+const NOTICE_DONE = "NOTICE_ROWS_DONE_7c1a";
+const NOTICE_REJECTION = "REJECTED_9d2e";
+const NOTICE_HANDOFF = "Facts:\nF1: NOTICE_ROWS_HANDOFF_51aa: the user asked to read three files.";
+// fx measures a request as a whole, tool catalog included, and compacts when
+// that estimate reaches 10% of the usable input: the window less the 8192
+// tokens kept for output. This turn must compact once, after a.txt's preview
+// and before the calls that follow, so the point sits between them. Measured
+// here: about 6.4k for the turn's first request, 8.5k with a.txt's preview of
+// one-letter words, and 6.2k to 6.8k for the requests after the compaction.
+// The point, 7.6k, is about 0.9k from either side, so a tool catalog that
+// grows by less than that still yields one compaction.
+const NOTICE_AUTO_COMPACT_AT_TOKENS = 7_600;
+const NOTICE_AUTO_CONTEXT_WINDOW = NOTICE_AUTO_COMPACT_AT_TOKENS * 10 + 8192;
+const NOTICE_CLOCK = /\((?:\d+h)?(?:\d+m)?\d+s\)/g;
+
+type NoticeMiddle = "overflow" | "auto" | "provider-error" | "effort" | "empty-reply";
+const NOTICE_EMPTY_REPLY = "The model stopped without a reply (provider reason: UNEXPECTED_TOOL_CALL). Asking it to continue.";
+
+/// The rows from the turn's prompt to its answer, without blank rows and
+/// with clocks as `(Ns)`, so live and resumed screens compare row for row.
+function noticeTurnRows(grid: string[]): string[] {
+  const rows = grid.map((row) => row.trimEnd().replace(NOTICE_CLOCK, "(Ns)")).filter((row) => row !== "");
+  const start = rows.findLastIndex((row) => row === `┃ ${NOTICE_PROMPT}`);
+  const end = rows.findLastIndex((row) => row.includes(NOTICE_DONE));
+  expect(start).toBeGreaterThanOrEqual(0);
+  expect(end).toBeGreaterThan(start);
+  return rows.slice(start, end + 1);
+}
+
+function noticeTurnDone(pane: string): boolean {
+  return pane.includes(NOTICE_DONE) && hasEmptyComposer(pane) && turnSettled(pane) && /Explored \d+ files/.test(pane);
+}
+
+/// Reads a.txt, shows the notice `middle` makes, reads b.txt and then c.txt,
+/// and answers. Returns the turn's rows live, in Ctrl+O, and after
+/// `--resume last`.
+async function readAroundNotice(middle: NoticeMiddle) {
+  const compacts = middle === "overflow" || middle === "auto";
+  const root = mkdtempSync(join(tmpdir(), "fx-notice-rows-"));
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace);
+  writeFileSync(join(workspace, "seed-notes.txt"), "seed notes\n");
+  const oneLetterWords = Array.from({ length: 1000 }, () => "a b c d e f g h i j k l m n o p q r s t").join("\n");
+  writeFileSync(join(workspace, "a.txt"), middle === "auto" ? `${oneLetterWords}\n` : "alpha\n");
+  writeFileSync(join(workspace, "b.txt"), "bravo\n");
+  writeFileSync(join(workspace, "c.txt"), "charlie\n");
+  writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({
+    model: FAKE_GATEWAY_MODEL, auto_upgrade: false,
+    ...(middle === "auto" ? { auto_compact_percent: 10 } : {}),
+  }));
+  // The earlier turn gives compaction something to fold. It reports no
+  // usage, since fx would scale its later size estimates by it.
+  const seedLines = middle === "auto" ? 40 : 1600;
+  const seedReply = `${"history alpha beta gamma delta sample line\n".repeat(seedLines)}SEED_DONE`;
+  let seeding = compacts;
+  let steps = 0;
+  let releaseSecondRead = () => {};
+  const secondReadReleased = new Promise<void>((resolve) => { releaseSecondRead = resolve; });
+  const turnSteps: Array<() => Response | Promise<Response>> = [
+    () => fakeGatewayToolCall("read_a", "read_file", { path: "a.txt" }),
+    ...(middle === "overflow" ? [() => Response.json({ error: {
+      type: "invalid_request_error", code: "context_length_exceeded",
+      message: "This model's maximum context length is 128000 tokens. The request exceeds the context window.",
+    } }, { status: 400 })] : []),
+    ...(middle === "provider-error" ? [() => Response.json({ error: {
+      type: "invalid_request_error", message: NOTICE_REJECTION,
+    } }, { status: 403 })] : []),
+    // No text and no call, with a reason the AI SDK folds into `other`.
+    ...(middle === "empty-reply" ? [() => fakeGatewaySse([
+      { type: "finish", finishReason: { unified: "other", raw: "UNEXPECTED_TOOL_CALL" } },
+    ])] : []),
+    middle === "effort"
+      ? async () => {
+        await secondReadReleased;
+        return fakeGatewayToolCall("read_b", "read_file", { path: "b.txt" });
+      }
+      : () => fakeGatewayToolCall("read_b", "read_file", { path: "b.txt" }),
+    () => fakeGatewayToolCall("read_c", "read_file", { path: "c.txt" }),
+    () => fakeGatewayFinalText(NOTICE_DONE),
+  ];
+  const gateway = startDynamicFakeGateway((raw) => {
+    const request = JSON.parse(raw);
+    // A summary request can keep the conversation's tools for the cache,
+    // so its instruction marks it too.
+    const summary = (request.toolChoice?.type === "none" && request.tools?.length === 0) ||
+      raw.includes("Write the compaction notes") || raw.includes("Your notes on the turns above left some out");
+    if (summary) return fakeGatewayFinalText(NOTICE_HANDOFF);
+    if (seeding) {
+      if (!raw.includes('"seed-read"')) return fakeGatewayToolCall("seed-read", "read_file", { path: "seed-notes.txt" });
+      return fakeGatewaySse([
+        { type: "text-delta", id: "answer_1", delta: seedReply },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+      ]);
+    }
+    const next = turnSteps[steps++];
+    return next ? next() : new Response("unexpected request", { status: 500 });
+  }, { models: [{
+    id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"],
+    context_window: middle === "auto" ? NOTICE_AUTO_CONTEXT_WINDOW : 128000, max_tokens: 8192,
+    reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }],
+  }] });
+  const env = {
+    PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
+    TERM: "xterm-256color", AI_GATEWAY_API_KEY: "synthetic-notice-key",
+    FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1", FX_TEST_SKIP_ONBOARDING: "1",
+    FX_SOUND: "0", FX_AUTO_UPGRADE: "0", FX_MODEL: FAKE_GATEWAY_MODEL,
+    FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+  };
+  const stderrPaths: string[] = [];
+  let terminal: InstanceType<typeof TmuxSession> | undefined;
+  async function launch(args: string) {
+    const stderrPath = join(root, `terminal-${stderrPaths.length + 1}.stderr`);
+    stderrPaths.push(stderrPath);
+    const command = `/usr/bin/env -i ${Object.entries(env).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(binary)} ${args}`;
+    terminal = await TmuxSession.create({
+      cmd: command, cwd: workspace, env: { HOME: home, FX_SOUND: "0" }, isolated: true,
+      stderrPath, width: 100, height: 40, startupWaitMs: 0,
+    });
+    await terminal.waitForStableComposer(20_000);
+    return terminal;
+  }
+  let passed = false;
+  try {
+    const live = await launch("");
+    if (seeding) {
+      await live.sendText("Seed one turn.");
+      await live.waitForPane((pane) => pane.includes("SEED_DONE") && hasEmptyComposer(pane) && turnSettled(pane), 20_000);
+      seeding = false;
+    }
+    await live.sendText(NOTICE_PROMPT);
+    if (middle === "provider-error") {
+      await live.waitForPane((pane) => pane.includes(NOTICE_REJECTION) && pane.includes("press Esc"), 15_000);
+      await live.sendKeys("Enter");
+    } else if (middle === "effort") {
+      await live.waitForPane((pane) => pane.includes("● Read a.txt") && /Thinking \(/.test(pane), 15_000);
+      await until(() => steps === 2, "the second read's request");
+      await live.sendText("/effort high");
+      await live.waitForText("Next turn will use reasoning effort high", 10_000);
+      releaseSecondRead();
+    }
+    const livePane = await live.waitForPane(noticeTurnDone, 20_000);
+    const liveRows = noticeTurnRows(livePane.split("\n"));
+    await live.sendKeys("C-o");
+    await live.waitForText("esc close · pgup/pgdn scroll", 5000);
+    await live.sendKeys("End");
+    const fullRows = (await live.waitForPane((pane) => pane.includes(NOTICE_DONE) && pane.includes("esc close"), 5000)).split("\n");
+    await live.sendKeys("C-o");
+    await live.waitForComposer(5000);
+    await live.sendText("/quit");
+    expect(await live.waitForSessionEnd(10_000)).toBe(true);
+    await live.kill();
+
+    const resumed = await launch("--resume last");
+    const resumedRows = noticeTurnRows((await resumed.waitForPane(noticeTurnDone, 20_000)).split("\n"));
+    await resumed.sendText("/quit");
+    expect(await resumed.waitForSessionEnd(10_000)).toBe(true);
+    for (const path of stderrPaths) expect(readFileSync(path, "utf8")).toBe("");
+    passed = true;
+    return { liveRows, livePane, fullRows, resumedRows };
+  } finally {
+    if (!passed) {
+      if (terminal) writeFileSync(join(root, "failure.scrollback.txt"), await terminal.captureFullScrollback());
+      console.error(`notice rows evidence retained: ${root}; steps=${steps}`);
+    }
+    await terminal?.kill();
+    gateway.stop();
+    if (passed) rmSync(root, { recursive: true, force: true });
+  }
+}
+
+/// Checks that Ctrl+O's page shows each of `marks`, in this order.
+function expectFullTranscriptOrder(rows: string[], marks: string[]) {
+  const at = marks.map((mark) => rows.findIndex((row) => row.includes(mark)));
+  expect(at.every((index) => index >= 0)).toBe(true);
+  expect(at).toEqual([...at].sort((left, right) => left - right));
+}
+
+describe.skipIf(!tmuxAvailable())("tui: tool rows around a notice in the middle of a turn", () => {
+  const compactedRows = [
+    `┃ ${NOTICE_PROMPT}`,
+    "● Read a.txt",
+    "✓ Context compacted (Ns)",
+    "● Read b.txt, c.txt",
+    `  ${NOTICE_DONE}`,
+  ];
+
+  test("overflow: the calls after an in-turn compaction draw below its line, and share one row after resume", async () => {
+    const { liveRows, fullRows, resumedRows } = await readAroundNotice("overflow");
+    expect(liveRows).toEqual(compactedRows);
+    expectFullTranscriptOrder(fullRows, ["● Read a.txt", "Context compacted", "● Read b.txt", "● Read c.txt", NOTICE_DONE]);
+    expect(resumedRows).toEqual([`┃ ${NOTICE_PROMPT}`, "● Read a.txt, b.txt, c.txt", `  ${NOTICE_DONE}`]);
+  }, 120_000);
+
+  test("auto: the calls after an in-turn compaction draw below its line, and share one row after resume", async () => {
+    const { liveRows, resumedRows } = await readAroundNotice("auto");
+    expect(liveRows).toEqual(compactedRows);
+    // This compaction folds the turn's first step into its summary. The log
+    // still saves that step (D87), so resume draws it in the shared row.
+    expect(resumedRows).toEqual([`┃ ${NOTICE_PROMPT}`, "● Read a.txt, b.txt, c.txt", `  ${NOTICE_DONE}`]);
+  }, 120_000);
+
+  test("provider error: the calls after the reason fx showed while it waited draw below it, and share one row after resume", async () => {
+    const { liveRows, livePane, fullRows, resumedRows } = await readAroundNotice("provider-error");
+    expect(liveRows).toEqual([
+      `┃ ${NOTICE_PROMPT}`,
+      "● Read a.txt",
+      `⚠ ${NOTICE_REJECTION}`,
+      "● Read b.txt, c.txt",
+      `  ${NOTICE_DONE}`,
+    ]);
+    expect(livePane).not.toContain("system:");
+    expect(livePane).not.toContain("HTTP 403");
+    expect(fullRows.join("\n")).toContain("HTTP 403 · invalid_request_error");
+    expectFullTranscriptOrder(fullRows, ["● Read a.txt", NOTICE_REJECTION, "● Read b.txt", "● Read c.txt", NOTICE_DONE]);
+    expect(resumedRows).toEqual([`┃ ${NOTICE_PROMPT}`, "● Read a.txt, b.txt, c.txt", `  ${NOTICE_DONE}`]);
+  }, 120_000);
+
+  test("/effort during the turn: the calls after its line draw below it, and share one row after resume", async () => {
+    const { liveRows, fullRows, resumedRows } = await readAroundNotice("effort");
+    expect(liveRows).toEqual([
+      `┃ ${NOTICE_PROMPT}`,
+      "● Read a.txt",
+      `* Next turn will use reasoning effort high for ${FAKE_GATEWAY_MODEL}`,
+      "● Read b.txt, c.txt",
+      `  ${NOTICE_DONE}`,
+    ]);
+    expectFullTranscriptOrder(fullRows, ["● Read a.txt", "Next turn will use reasoning effort high", "● Read b.txt", "● Read c.txt", NOTICE_DONE]);
+    expect(resumedRows).toEqual([`┃ ${NOTICE_PROMPT}`, "● Read a.txt, b.txt, c.txt", `  ${NOTICE_DONE}`]);
+  }, 120_000);
+
+  test("empty reply: the calls after fx asked the model to continue draw below that line, and share one row after resume", async () => {
+    const { liveRows, fullRows, resumedRows } = await readAroundNotice("empty-reply");
+    expect(liveRows).toEqual([
+      `┃ ${NOTICE_PROMPT}`,
+      "● Read a.txt",
+      `  ${NOTICE_EMPTY_REPLY}`,
+      "● Read b.txt, c.txt",
+      `  ${NOTICE_DONE}`,
+    ]);
+    expectFullTranscriptOrder(fullRows, ["● Read a.txt", "The model stopped without a reply", "● Read b.txt", "● Read c.txt", NOTICE_DONE]);
+    expect(resumedRows).toEqual([`┃ ${NOTICE_PROMPT}`, "● Read a.txt, b.txt, c.txt", `  ${NOTICE_DONE}`]);
+  }, 120_000);
+});
+
 // A real model writes the summary of an automatic compaction that starts in
 // the middle of a turn. Opt in with FX_E2E_REAL_API=1 and an AI Gateway
 // credential; FX_COMPACTION_LIVE_MODEL picks another model.
@@ -1098,7 +1563,7 @@ describe.skipIf(!tmuxAvailable() || !LIVE)("tui: compaction activity with a live
       writeFileSync(join(workspace, `part${part}.txt`), `${body(`part${part}`, 300)}\n`);
     }
     writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({
-      model: LIVE_MODEL, auto_compact_percent: 10, auto_upgrade: false, startup_scrollback: false,
+      model: LIVE_MODEL, auto_compact_percent: 10, auto_upgrade: false,
     }));
     // A local gateway plays the earlier turn, so only this turn and its
     // compaction reach the live model.
@@ -1232,4 +1697,382 @@ describe.skipIf(!tmuxAvailable() || !LIVE)("tui: compaction activity with a live
       if (passed) rmSync(root, { recursive: true, force: true });
     }
   }, 300_000);
+});
+
+// After a compaction the model reopens saved calls by their IDs. Each row
+// says what the saved call did, from the record's head, and never its ID,
+// which only Ctrl+O shows.
+const REOPEN_HANDOFF = "Facts:\nF1: REOPEN_ROWS_HANDOFF_3f0b: the user seeded three saved calls.";
+/// A call the fake gateway sends. One with `providerResult` ran at the
+/// provider, as AI Gateway's own web search does, which sends its result too.
+type ReopenCall = { id: string; name: string; input: Record<string, unknown>; providerResult?: unknown };
+type ReopenTurn = { prompt: string; done: string; calls: ReopenCall[]; rows: string[]; full: string[] };
+const REOPEN_SEED: ReopenTurn = {
+  prompt: "Seed the saved calls.", done: "SEED_ROWS_DONE_0a1", rows: [], full: [],
+  calls: [
+    { id: "seed-read", name: "read_file", input: { path: "src/client.rs" } },
+    { id: "seed-grep", name: "grep_files", input: { pattern: "ws.ping", path: "src" } },
+    { id: "seed-log", name: "shell", input: { action: "run", command: "git log --oneline" } },
+    // Large outputs, so the compaction cannot keep the turn. No later turn
+    // opens them, so Ctrl+O's last pages stay short.
+    { id: "seed-bulk-1", name: "read_file", input: { path: "bulk-1.txt" } },
+    { id: "seed-bulk-2", name: "read_file", input: { path: "bulk-2.txt" } },
+  ],
+};
+// A compaction keeps the newest turn, so the seed turn needs one after it.
+const REOPEN_NOTE: ReopenTurn = { prompt: "Note the seed.", done: "NOTE_ROWS_DONE_5f6", rows: [], full: [], calls: [] };
+const REOPEN_TURNS: ReopenTurn[] = [
+  {
+    // Two reads next to each other share one row; Ctrl+O names each.
+    prompt: "Reopen two.", done: "FOLD_ROWS_DONE_1b2",
+    calls: [
+      { id: "fold-read", name: "read_tool_result", input: { handle: "T1" } },
+      { id: "fold-grep", name: "read_tool_result", input: { handle: "T2" } },
+    ],
+    rows: ["● Re-read 2 earlier results from before compaction"],
+    full: ["● Reopened earlier read of client.rs (T1)", "● Reopened earlier search for \"ws.ping\" (T2)"],
+  },
+  {
+    prompt: "Reopen by query.", done: "QUERY_ROWS_DONE_2c3",
+    calls: [{ id: "query-grep", name: "read_tool_result", input: { handle: "T2", query: "ws.ping" } }],
+    rows: ["● Reopened earlier search for \"ws.ping\""],
+    full: ["● Reopened earlier search for \"ws.ping\" (T2)"],
+  },
+  {
+    // A later page does not hold the record's first line.
+    prompt: "Reopen a later page.", done: "PAGE_ROWS_DONE_3d4",
+    calls: [{ id: "page-log", name: "read_tool_result", input: { handle: "T3", start_byte: 30 } }],
+    // The command's short form, as its own row showed it: "Ran git log --oneline".
+    rows: ["● Reopened earlier run of git log --oneline"],
+    full: ["● Reopened earlier run of git log --oneline (T3)"],
+  },
+  {
+    prompt: "Reopen the turn.", done: "TURN_ROWS_DONE_4e5",
+    calls: [{ id: "turn-open", name: "read_tool_result", input: { handle: "M1" } }],
+    rows: ["● Reopened an earlier turn"],
+    full: ["● Reopened an earlier turn (M1)"],
+  },
+];
+
+type ReopenScenario = {
+  seed: ReopenTurn;
+  turns: ReopenTurn[];
+  /// The text of each workspace file the seed reads, by path.
+  files: Record<string, string>;
+  /// The workspace's `.fx.json`, when the scenario needs one.
+  project?: Record<string, unknown>;
+  /// The widths the terminal takes after the reopening turns, in order.
+  resizes?: number[];
+  /// Records each run's terminal output (`FX_RECORD`), so a test can read
+  /// every byte fx wrote.
+  tapes?: boolean;
+};
+const BULK_TEXT = "history alpha beta gamma delta sample line and some more words here\n".repeat(390);
+const REOPEN_ROWS: ReopenScenario = {
+  seed: REOPEN_SEED, turns: REOPEN_TURNS,
+  files: { "src/client.rs": "fn keepalive() { ws.ping(); }\n", "bulk-1.txt": BULK_TEXT, "bulk-2.txt": BULK_TEXT },
+};
+// Over the workspace's 4 KiB budget a result gets a stored copy, so the
+// transcript drops each reopened result once its call ends and keeps only
+// what the row needs. Twelve 4 KiB reads still make the seed too large for
+// a compaction to keep.
+const LARGE_READS = 12;
+const LARGE_SEED: ReopenTurn = {
+  prompt: "Seed the large saved calls.", done: "LARGE_SEED_DONE_6a7", rows: [], full: [],
+  calls: Array.from({ length: LARGE_READS }, (_, index) => ({
+    id: `large-seed-${index + 1}`, name: "read_file", input: { path: `large-${index + 1}.txt` },
+  })),
+};
+const LARGE_TURNS: ReopenTurn[] = [
+  {
+    prompt: "Reopen two large.", done: "LARGE_FOLD_DONE_7b8",
+    calls: [
+      { id: "large-fold-1", name: "read_tool_result", input: { handle: "T1" } },
+      { id: "large-fold-2", name: "read_tool_result", input: { handle: "T2" } },
+    ],
+    rows: ["● Re-read 2 earlier results from before compaction"],
+    full: ["● Reopened earlier read of large-1.txt (T1)", "● Reopened earlier read of large-2.txt (T2)"],
+  },
+  {
+    prompt: "Reopen one large.", done: "LARGE_ONE_DONE_8c9",
+    calls: [{ id: "large-one", name: "read_tool_result", input: { handle: "T3" } }],
+    rows: ["● Reopened earlier read of large-3.txt"],
+    full: ["● Reopened earlier read of large-3.txt (T3)"],
+  },
+];
+const REOPEN_LARGE_ROWS: ReopenScenario = {
+  seed: LARGE_SEED, turns: LARGE_TURNS,
+  files: Object.fromEntries(Array.from({ length: LARGE_READS }, (_, index) => [`large-${index + 1}.txt`, BULK_TEXT])),
+  project: { max_tool_result_bytes: 4096 },
+  resizes: [40, 120],
+};
+
+// MCP tool names whose part after `mcp_<server>_` holds a color change and
+// a link, and a provider's own web search. The rows name each, and show the
+// escapes as text (RULES.md R4.6).
+const COLORED_MCP_TOOL = "mcp_s_\x1b[31mboom";
+const LINKED_MCP_TOOL = "mcp_s_\x1b]8;;https://evil.example\x07click\x1b]8;;\x07";
+const HOSTILE_SEED: ReopenTurn = {
+  prompt: "Seed the hostile saved calls.", done: "HOSTILE_SEED_DONE_9d0", rows: [], full: [],
+  calls: [
+    { id: "hostile-colored", name: "toolbox", input: { run: COLORED_MCP_TOOL, arguments: {} } },
+    { id: "hostile-linked", name: "toolbox", input: { run: LINKED_MCP_TOOL, arguments: {} } },
+    {
+      id: "hostile-search", name: "exa_search", input: { query: "zig 0.17" },
+      providerResult: { results: [{ title: "Zig 0.17", url: "https://ziglang.org", text: "zig 0.17 notes" }] },
+    },
+    { id: "hostile-bulk-1", name: "read_file", input: { path: "bulk-1.txt" } },
+    { id: "hostile-bulk-2", name: "read_file", input: { path: "bulk-2.txt" } },
+  ],
+};
+const HOSTILE_TURNS: ReopenTurn[] = [
+  {
+    prompt: "Reopen the colored tool.", done: "HOSTILE_COLORED_DONE_0e1",
+    calls: [{ id: "reopen-colored", name: "read_tool_result", input: { handle: "T1" } }],
+    rows: ["● Reopened earlier use of S to \\x1b[31mboom"],
+    full: ["● Reopened earlier use of S to \\x1b[31mboom (T1)"],
+  },
+  {
+    prompt: "Reopen the linked tool.", done: "HOSTILE_LINKED_DONE_1f2",
+    calls: [{ id: "reopen-linked", name: "read_tool_result", input: { handle: "T2" } }],
+    rows: ["● Reopened earlier use of S to \\x1b]8;;https://evil.example\\x07click\\x1b]8;;\\x07"],
+    full: ["● Reopened earlier use of S to \\x1b]8;;https://evil.example\\x07click\\x1b]8;;\\x07 (T2)"],
+  },
+  {
+    prompt: "Reopen the provider search.", done: "HOSTILE_SEARCH_DONE_2a3",
+    calls: [{ id: "reopen-search", name: "read_tool_result", input: { handle: "T3" } }],
+    rows: ["● Reopened earlier search for \"zig 0.17\""],
+    full: ["● Reopened earlier search for \"zig 0.17\" (T3)"],
+  },
+];
+const REOPEN_HOSTILE_ROWS: ReopenScenario = {
+  seed: HOSTILE_SEED, turns: HOSTILE_TURNS,
+  files: { "bulk-1.txt": BULK_TEXT, "bulk-2.txt": BULK_TEXT },
+  tapes: true,
+};
+
+/// Where a run of `reopenSavedCalls` records its terminal output, beside
+/// its stderr.
+function tapePathOf(stderrPath: string): string {
+  return stderrPath.replace(/\.stderr$/, ".fxtape");
+}
+
+/// The rows between a turn's prompt and its reply.
+function reopenTurnRows(text: string, turn: ReopenTurn): string[] {
+  const rows = text.split("\n").map((row) => row.trimEnd()).filter((row) => row !== "");
+  const start = rows.findLastIndex((row) => row === `┃ ${turn.prompt}`);
+  expect(start).toBeGreaterThanOrEqual(0);
+  const end = rows.findIndex((row, index) => index > start && row.includes(turn.done));
+  expect(end).toBeGreaterThan(start);
+  return rows.slice(start + 1, end);
+}
+
+/// `row` as a terminal `cols` wide shows it: whole, or cut short with an
+/// ellipsis.
+function expectRowFits(shown: string, row: string, cols: number) {
+  expect(shown.length).toBeLessThanOrEqual(cols);
+  if (shown === row) return;
+  expect(shown.endsWith("…")).toBe(true);
+  expect(row.startsWith(shown.slice(0, -1).trimEnd())).toBe(true);
+}
+
+async function reopenSavedCalls(cols: number, scenario: ReopenScenario = REOPEN_ROWS) {
+  const root = mkdtempSync(join(tmpdir(), "fx-reopen-rows-"));
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(join(workspace, "src"), { recursive: true });
+  for (const [path, text] of Object.entries(scenario.files)) writeFileSync(join(workspace, path), text);
+  if (scenario.project) writeFileSync(join(workspace, ".fx.json"), JSON.stringify(scenario.project));
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=Example", "-c", "user.email=example@example.com", ...args], { cwd: workspace, stdio: "ignore" });
+  git("init", "-q");
+  git("commit", "-q", "--allow-empty", "-m", "Add the client");
+  writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({ model: FAKE_GATEWAY_MODEL, auto_upgrade: false, sandbox: "none" }));
+  const turns = [scenario.seed, REOPEN_NOTE, ...scenario.turns];
+  const gateway = startDynamicFakeGateway((raw) => {
+    const request = JSON.parse(raw);
+    const summary = (request.toolChoice?.type === "none" && request.tools?.length === 0) ||
+      raw.includes("Write the compaction notes") || raw.includes("Your notes on the turns above left some out");
+    if (summary) return fakeGatewayFinalText(REOPEN_HANDOFF);
+    // Each prompt comes after the one before, so the newest one the request
+    // holds is the turn it is for.
+    const turn = turns.findLast((candidate) => raw.includes(candidate.prompt));
+    if (!turn) return new Response("unexpected request", { status: 500 });
+    if (turn.calls.length > 0 && !raw.includes(`"${turn.calls[0]!.id}"`)) {
+      return fakeGatewaySse([
+        ...turn.calls.flatMap((call) => call.providerResult === undefined
+          ? [{ type: "tool-call", toolCallId: call.id, toolName: call.name, input: call.input }]
+          : [
+            { type: "tool-call", toolCallId: call.id, toolName: call.name, input: call.input, providerExecuted: true },
+            { type: "tool-result", toolCallId: call.id, toolName: call.name, result: call.providerResult, providerExecuted: true },
+          ]),
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]);
+    }
+    // No reply reports usage, since fx would scale its size estimates by it
+    // and then find nothing to compact.
+    return fakeGatewaySse([
+      { type: "text-delta", id: "answer_1", delta: turn.done },
+      { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+    ]);
+  // A window small enough that the seed turn does not fit in what a
+  // compaction keeps, so its calls become records.
+  }, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128000, max_tokens: 8192 }] });
+  const env = {
+    PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
+    TERM: "xterm-256color", AI_GATEWAY_API_KEY: "synthetic-reopen-key",
+    FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1", FX_TEST_SKIP_ONBOARDING: "1",
+    FX_TEST_SKIP_WORKSPACE_TRUST: "1", FX_PERMISSION_MODE: "full-access",
+    FX_SOUND: "0", FX_AUTO_UPGRADE: "0", FX_MODEL: FAKE_GATEWAY_MODEL,
+    FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+  };
+  const stderrPaths: string[] = [];
+  let terminal: InstanceType<typeof TmuxSession> | undefined;
+  async function launch(args: string) {
+    const stderrPath = join(root, `terminal-${stderrPaths.length + 1}.stderr`);
+    stderrPaths.push(stderrPath);
+    const launchEnv = scenario.tapes ? { ...env, FX_RECORD: tapePathOf(stderrPath) } : env;
+    const command = `/usr/bin/env -i ${Object.entries(launchEnv).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(binary)} ${args}`;
+    terminal = await TmuxSession.create({
+      cmd: command, cwd: workspace, env: { HOME: home, FX_SOUND: "0" }, isolated: true,
+      stderrPath, width: cols, height: 90, startupWaitMs: 0,
+    });
+    await terminal.waitForStableComposer(20_000);
+    return terminal;
+  }
+  // A turn has ended once its summary line shows after its reply.
+  const settled = (done: string) => (pane: string) => pane.includes(done) && hasEmptyComposer(pane) && turnSettled(pane) &&
+    /^  (?:[^\n]* · )?\d+s(?: \(↑[^\n]*\))?$/m.test(pane.slice(pane.lastIndexOf(done)));
+  let passed = false;
+  try {
+    const live = await launch("");
+    await live.sendText(scenario.seed.prompt);
+    await live.waitForPane(settled(scenario.seed.done), 20_000);
+    await live.sendText(REOPEN_NOTE.prompt);
+    await live.waitForPane(settled(REOPEN_NOTE.done), 20_000);
+    await live.sendText("/compact");
+    await live.waitForPane((pane) => compactedSeconds(pane).length === 1 && hasEmptyComposer(pane), 20_000);
+    for (const turn of scenario.turns) {
+      await live.sendText(turn.prompt);
+      await live.waitForPane(settled(turn.done), 20_000);
+    }
+    const liveText = await live.captureFullScrollback();
+    const last = scenario.turns.at(-1)!.done;
+    // A resize draws every row again from what the transcript kept.
+    const resized: { cols: number; rows: string[][] }[] = [];
+    for (const width of scenario.resizes ?? []) {
+      await live.resizeWindow(width, 90);
+      const text = await live.waitForStableScrollback((scrollback) => scrollback.includes(last) && hasEmptyComposer(scrollback), 20_000, 500);
+      resized.push({ cols: width, rows: scenario.turns.map((turn) => reopenTurnRows(text, turn)) });
+    }
+    await live.sendKeys("C-o");
+    await live.waitForText("esc close", 5000);
+    await live.sendKeys("End");
+    let page = await live.waitForPane((pane) => pane.includes(last) && pane.includes("esc close"), 5000);
+    // Page up from the end until the first reopening turn's prompt shows.
+    const pages = [page];
+    while (!page.includes(`┃ ${scenario.turns[0]!.prompt}`) && pages.length < 40) {
+      await live.sendKeys("PageUp");
+      const before = page;
+      page = await live.waitForPane((pane) => pane !== before, 5000);
+      pages.unshift(page);
+    }
+    const full = pages.join("\n").replace(/\s+/g, " ");
+    await live.sendKeys("C-o");
+    await live.waitForComposer(5000);
+    await live.sendText("/quit");
+    expect(await live.waitForSessionEnd(10_000)).toBe(true);
+    await live.kill();
+
+    const resumed = await launch("--resume last");
+    await resumed.waitForPane(settled(last), 20_000);
+    const resumedText = await resumed.captureFullScrollback();
+    await resumed.sendText("/quit");
+    expect(await resumed.waitForSessionEnd(10_000)).toBe(true);
+    for (const path of stderrPaths) expect(readFileSync(path, "utf8")).toBe("");
+    const rows = scenario.turns.map((turn) => ({
+      turn, live: reopenTurnRows(liveText, turn), resumed: reopenTurnRows(resumedText, turn),
+    }));
+    // The calls whose results have a stored copy, which the session names.
+    const log = readFileSync(join(sessionDir(home, onlySessionId(home)), "log.jsonl"), "utf8").split("\n");
+    const stored = scenario.turns.flatMap((turn) => turn.calls.map((call) => call.id)).filter((id) => log.some((line) =>
+      line.includes(`"type":"tool_result"`) && line.includes(`"call_id":"${id}"`) && /"artifact_ref":"result-[^"]+"/.test(line)));
+    const tapes = scenario.tapes ? stderrPaths.map((path) => readFileSync(tapePathOf(path))) : [];
+    passed = true;
+    return { rows, full, resized, stored, tapes };
+  } finally {
+    if (!passed) {
+      if (terminal) writeFileSync(join(root, "failure.scrollback.txt"), await terminal.captureFullScrollback());
+      console.error(`reopened record rows evidence retained: ${root}`);
+    }
+    await terminal?.kill();
+    gateway.stop();
+    if (passed) rmSync(root, { recursive: true, force: true });
+  }
+}
+
+describe.skipIf(!tmuxAvailable())("tui: saved calls reopened after a compaction", () => {
+  for (const cols of [120, 40]) {
+    test(`at ${cols} columns each row says what the saved call did, live and after resume, and Ctrl+O adds its ID`, async () => {
+      const { rows, full } = await reopenSavedCalls(cols);
+      for (const { turn, live, resumed } of rows) {
+        console.log(`${cols} cols, ${turn.prompt}: live ${JSON.stringify(live)} resumed ${JSON.stringify(resumed)}`);
+      }
+      console.log(`${cols} cols, Ctrl+O: ${JSON.stringify(full.match(/● (?:Opened|Opening|Reopened|Reopening|Re-read)[^●┃]*/g))}`);
+      for (const { turn, live, resumed } of rows) {
+        expect(live).toHaveLength(turn.rows.length);
+        live.forEach((shown, index) => expectRowFits(shown, turn.rows[index]!, cols));
+        expect(resumed).toEqual(live);
+        for (const line of turn.full) expect(full).toContain(line);
+      }
+      expect(full).not.toContain("tool call T");
+    }, 120_000);
+  }
+
+  test("a resize draws reopened rows again after the transcript dropped their results, and Ctrl+O still names each", async () => {
+    const scenario = REOPEN_LARGE_ROWS;
+    const { rows, full, resized, stored } = await reopenSavedCalls(120, scenario);
+    for (const { cols, rows: shown } of resized) console.log(`resized to ${cols} cols: ${JSON.stringify(shown)}`);
+    console.log(`after the resizes, Ctrl+O: ${JSON.stringify(full.match(/● (?:Opened|Opening|Reopened|Reopening|Re-read)[^●┃]*/g))}`);
+    // Each reopened result has a stored copy, so the transcript dropped it.
+    expect(stored).toEqual(scenario.turns.flatMap((turn) => turn.calls.map((call) => call.id)));
+    expect(resized.map(({ cols }) => cols)).toEqual([40, 120]);
+    scenario.turns.forEach((turn, index) => {
+      expect(rows[index]!.live).toEqual(turn.rows);
+      expect(rows[index]!.resumed).toEqual(turn.rows);
+      for (const { cols, rows: shown } of resized) {
+        expect(shown[index]).toHaveLength(turn.rows.length);
+        shown[index]!.forEach((row, at) => expectRowFits(row, turn.rows[at]!, cols));
+      }
+      for (const line of turn.full) expect(full).toContain(line);
+    });
+    // The fold row is cut at 40 columns and whole again at 120, so each
+    // resize drew the rows again.
+    expect(resized[0]!.rows[0]![0]).toEndWith("…");
+    expect(resized[1]!.rows).toEqual(scenario.turns.map((turn) => turn.rows));
+    expect(full).not.toContain("tool call T");
+  }, 180_000);
+
+  test("a reopened MCP tool whose name holds escapes shows them as text, live, in Ctrl+O and after resume, and a provider's search names its query", async () => {
+    const scenario = REOPEN_HOSTILE_ROWS;
+    const { rows, full, tapes } = await reopenSavedCalls(120, scenario);
+    for (const { turn, live, resumed } of rows) {
+      console.log(`${turn.prompt}: live ${JSON.stringify(live)} resumed ${JSON.stringify(resumed)}`);
+    }
+    console.log(`Ctrl+O: ${JSON.stringify(full.match(/● (?:Opened|Opening|Reopened|Reopening|Re-read)[^●┃]*/g))}`);
+    scenario.turns.forEach((turn, index) => {
+      expect(rows[index]!.live).toEqual(turn.rows);
+      expect(rows[index]!.resumed).toEqual(turn.rows);
+      for (const line of turn.full) expect(full).toContain(line);
+    });
+    // No byte fx wrote, live with Ctrl+O or after resume, is a raw escape
+    // from the names.
+    expect(tapes).toHaveLength(2);
+    const written = tapes.flatMap((tape, run) => ["\x1b[31mboom", "\x1b]8;;https://evil.example"]
+      .filter((raw) => tape.includes(Buffer.from(raw)))
+      .map((raw) => `run ${run + 1}: ${JSON.stringify(raw)}`));
+    expect(written).toEqual([]);
+  }, 180_000);
 });

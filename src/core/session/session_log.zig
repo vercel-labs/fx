@@ -16,6 +16,8 @@ const session_replay = @import("session_replay.zig");
 const result_store = @import("result_store.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
 const json_decode = @import("../shared/json_decode.zig");
+const json_depth = @import("../shared/json_depth.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const private_file_permissions = std.Io.File.Permissions.fromMode(0o600);
 
 const Allocator = std.mem.Allocator;
@@ -43,7 +45,7 @@ pub const ConversationProgress = struct {
             const standalone = switch (event) {
                 .assistant, .context_checkpoint, .interrupted => true,
                 // A note counts no step, as steering does (D93, D94).
-                .steering, .context_note, .runtime_context, .model_call => assistant.has_replay,
+                .steering, .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .model_call => assistant.has_replay,
                 else => false,
             };
             if (standalone) {
@@ -162,7 +164,7 @@ const ReplayState = struct {
             .interrupted => self.clearPendingToolCalls(),
             .user, .assistant, .steering, .turn_completed => {},
             // Only a v2 session saves a context note or runtime context (D93, D94).
-            .context_note, .runtime_context, .model_call => return error.InvalidConversationFrame,
+            .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .model_call => return error.InvalidConversationFrame,
         }
         self.last_seq = seq;
         self.turn_open = turn_open;
@@ -177,7 +179,7 @@ fn nextConversationTurnOpen(open: bool, event: session_event.ConversationEvent) 
         .context_checkpoint => open,
         // v1 logs never hold a context note or runtime context; only a v2
         // session saves them (D93, D94). Every v1 reader below refuses both.
-        .context_note, .runtime_context, .model_call => error.InvalidConversationFrame,
+        .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .model_call => error.InvalidConversationFrame,
     };
 }
 
@@ -633,6 +635,15 @@ pub fn readConversationMetadata(
 ) !?session_codec.DecodedSessionMetadata {
     const bytes = (try readConversationMetadataBytes(alloc, dir)) orelse return null;
     defer alloc.free(bytes);
+    return decodeConversationMetadata(alloc, bytes);
+}
+
+/// The conversation metadata in `session.json` bytes, or null when they hold
+/// another format. The caller owns the decoded value.
+pub fn decodeConversationMetadata(
+    alloc: Allocator,
+    bytes: []const u8,
+) !?session_codec.DecodedSessionMetadata {
     if (!try isConversationMetadata(alloc, bytes)) return null;
     return session_codec.decodeSessionMetadata(alloc, bytes) catch |err| switch (err) {
         error.SessionMetadataTooLarge => error.InvalidSessionFormat,
@@ -640,7 +651,9 @@ pub fn readConversationMetadata(
     };
 }
 
-fn readConversationMetadataBytes(alloc: Allocator, dir: *io_mod.VerifiedDir) !?[]u8 {
+/// `session.json` as the conversation check reads it, or null when it is
+/// missing or too large. The caller owns the bytes.
+pub fn readConversationMetadataBytes(alloc: Allocator, dir: *io_mod.VerifiedDir) !?[]u8 {
     const bytes = readManagedFileAlloc(
         alloc,
         dir,
@@ -887,7 +900,7 @@ fn replayConversationHistory(
             .tool_call => |value| try turn.appendToolCall(value),
             .tool_result => |value| try turn.appendToolResult(value),
             .steering => |value| try turn.appendSteering(value.text),
-            .context_note, .runtime_context, .model_call => return error.InvalidConversationFrame,
+            .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .model_call => return error.InvalidConversationFrame,
             .turn_completed => |value| {
                 const completed = try turn.finishAssistant(value);
                 checkpoint_turn_open = false;
@@ -979,7 +992,7 @@ const ConversationHistoryReader = struct {
                     try self.builder.appendSteering(value.text);
                     break :blk null;
                 },
-                .context_note, .runtime_context, .model_call => return error.InvalidConversationFrame,
+                .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .model_call => return error.InvalidConversationFrame,
                 .turn_completed => |value| try self.builder.finishAssistant(value),
                 .interrupted => |value| try self.builder.finishInterrupted(value),
                 .context_checkpoint => blk: {
@@ -1084,7 +1097,7 @@ fn load_conversation_archive_from_source(
                 try builder.appendSteering(value.text);
                 break :blk null;
             },
-            .context_note, .runtime_context, .model_call => return error.InvalidConversationFrame,
+            .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .model_call => return error.InvalidConversationFrame,
             .turn_completed => |value| try builder.finishAssistant(value),
             .interrupted => |value| try builder.finishInterrupted(value),
             .context_checkpoint => |value| blk: {
@@ -1159,7 +1172,7 @@ const ConversationReplayScan = struct {
                     .coverage = checkpoint.covers_through_seq,
                 };
             },
-            .context_note, .runtime_context, .model_call => return error.InvalidConversationFrame,
+            .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .model_call => return error.InvalidConversationFrame,
             else => {},
         }
     }
@@ -1224,6 +1237,10 @@ pub const ConversationTurnBuilder = struct {
     steering: std.ArrayList(types.PersistedSteering) = .empty,
     context_notes: std.ArrayList(types.PersistedContextNote) = .empty,
     runtime_context: ?[][]u8 = null,
+    toolbox_menu: ?types.SavedToolboxMenu = null,
+    toolbox_noted: ?types.ToolboxNoted = null,
+    turn_effort: ?types.ReasoningEffort = null,
+    effort_update: ?types.ReasoningEffort = null,
     model_calls: std.ArrayList(types.ModelCallRecord) = .empty,
     bridge_calls: std.ArrayList(types.BridgeCallRecord) = .empty,
     /// The call a `cancelled_command` item names: the turn's command that
@@ -1271,6 +1288,7 @@ pub const ConversationTurnBuilder = struct {
         for (self.context_notes.items) |item| types.freePersistedContextNote(self.alloc, item);
         self.context_notes.deinit(self.alloc);
         if (self.runtime_context) |texts| types.freeRuntimeContext(self.alloc, texts);
+        if (self.toolbox_menu) |menu| self.alloc.free(menu.text);
         for (self.model_calls.items) |record| types.freeModelCallRecordStrings(self.alloc, record);
         self.model_calls.deinit(self.alloc);
         for (self.bridge_calls.items) |record| types.freeBridgeCallRecordStrings(self.alloc, record);
@@ -1343,7 +1361,10 @@ pub const ConversationTurnBuilder = struct {
             self.steps.items.len == 0 and
             self.steering.items.len == 0 and
             self.context_notes.items.len == 0 and
-            self.runtime_context == null;
+            self.runtime_context == null and
+            self.toolbox_menu == null and
+            self.toolbox_noted == null and
+            self.turn_effort == null;
     }
 
     pub fn begin(
@@ -1389,11 +1410,12 @@ pub const ConversationTurnBuilder = struct {
         for (self.calls.items) |call| {
             if (std.mem.eql(u8, call.id, value.call_id)) return error.InvalidConversationFrame;
         }
+        const saved = types.savedArguments(value.arguments_json, value.argument_integrity);
         const call = try types.dupeToolCall(self.alloc, .{
             .id = value.call_id,
             .name = value.tool_name,
-            .arguments_json = value.arguments_json,
-            .argument_integrity = value.argument_integrity,
+            .arguments_json = saved.arguments_json,
+            .argument_integrity = saved.argument_integrity,
             .provisional_id = value.provisional_id,
             .provider_result = value.provider_result,
             .final_identity = value.final_identity,
@@ -1465,6 +1487,25 @@ pub const ConversationTurnBuilder = struct {
         return true;
     }
 
+    /// Gives the `read_tool_result` result of `call_id`, already appended in
+    /// this turn, what the saved call it reopened did (D105). Copies
+    /// `record`. False, keeping nothing, when the turn has no such result or
+    /// it already has one.
+    pub fn attachOpenedRecord(self: *ConversationTurnBuilder, call_id: []const u8, record: types.OpenedRecord) !bool {
+        const result = self.findResult(call_id) orelse return false;
+        if (!std.mem.eql(u8, result.tool_name, "read_tool_result") or result.opened_record != null) return false;
+        result.opened_record = try types.dupeOpenedRecord(self.alloc, record);
+        return true;
+    }
+
+    pub fn attachDisplayOutput(self: *ConversationTurnBuilder, call_id: []const u8, display_output: []const u8) !bool {
+        const result = self.findResult(call_id) orelse return false;
+        if (result.status != .failure or result.display_output != null) return false;
+        if (display_output.len == 0 or std.mem.eql(u8, display_output, result.output)) return false;
+        result.display_output = try self.alloc.dupe(u8, display_output);
+        return true;
+    }
+
     /// The result of `call_id` in the open step or in a step this turn
     /// already finished.
     fn findResult(self: *ConversationTurnBuilder, call_id: []const u8) ?*types.PersistedToolResult {
@@ -1523,17 +1564,46 @@ pub const ConversationTurnBuilder = struct {
         self.pending_assistant = null;
     }
 
-    /// The runtime context a turn captured comes right after its user message,
-    /// once (D94).
-    pub fn setRuntimeContext(self: *ConversationTurnBuilder, messages: []const []const u8) !void {
-        if (self.user == null or self.runtime_context != null or self.steps.items.len != 0 or
-            self.calls.items.len != 0 or self.results.items.len != 0 or self.pending_assistant != null or
-            self.pending_replay != null or self.steering.items.len != 0 or self.context_notes.items.len != 0)
+    /// The effort a turn asked for comes right after its user message, once,
+    /// ahead of its toolbox records and its runtime context (D106).
+    pub fn setTurnEffort(self: *ConversationTurnBuilder, effort: types.ReasoningEffort, update: ?types.ReasoningEffort) !void {
+        if (!self.holdsOnlyTurnStart() or self.turn_effort != null or self.runtime_context != null or
+            self.toolbox_menu != null or self.toolbox_noted != null)
         {
             return error.InvalidConversationFrame;
         }
+        self.turn_effort = effort;
+        self.effort_update = update;
+    }
+
+    /// The runtime context a turn captured comes right after its user message,
+    /// once (D94).
+    pub fn setRuntimeContext(self: *ConversationTurnBuilder, messages: []const []const u8) !void {
+        if (!self.holdsOnlyTurnStart() or self.runtime_context != null) return error.InvalidConversationFrame;
         if (messages.len == 0) return error.InvalidConversationFrame;
         self.runtime_context = try types.dupeRuntimeContext(self.alloc, messages);
+    }
+
+    /// The toolbox menu a turn kept comes right after its user message, once
+    /// (D103).
+    pub fn setToolboxMenu(self: *ConversationTurnBuilder, text: []const u8, entries_hash: u64) !void {
+        if (!self.holdsOnlyTurnStart() or self.toolbox_menu != null) return error.InvalidConversationFrame;
+        self.toolbox_menu = .{ .text = try self.alloc.dupe(u8, text), .entries_hash = entries_hash };
+    }
+
+    /// What the turn's toolbox change note told comes right after its user
+    /// message, once (D103).
+    pub fn setToolboxNoted(self: *ConversationTurnBuilder, noted: types.ToolboxNoted) !void {
+        if (!self.holdsOnlyTurnStart() or self.toolbox_noted != null) return error.InvalidConversationFrame;
+        self.toolbox_noted = noted;
+    }
+
+    /// The turn holds its user message, and at most the records saved right
+    /// after it.
+    fn holdsOnlyTurnStart(self: *const ConversationTurnBuilder) bool {
+        return self.user != null and self.steps.items.len == 0 and self.calls.items.len == 0 and
+            self.results.items.len == 0 and self.pending_assistant == null and self.pending_replay == null and
+            self.steering.items.len == 0 and self.context_notes.items.len == 0;
     }
 
     /// A note sits at a step boundary: after the user's message or a step's
@@ -1691,12 +1761,24 @@ pub const ConversationTurnBuilder = struct {
         const bridge_calls = try self.bridge_calls.toOwnedSlice(self.alloc);
         const runtime_context = self.runtime_context;
         self.runtime_context = null;
+        const toolbox_menu = self.toolbox_menu;
+        self.toolbox_menu = null;
+        const toolbox_noted = self.toolbox_noted;
+        self.toolbox_noted = null;
+        const turn_effort = self.turn_effort;
+        self.turn_effort = null;
+        const effort_update = self.effort_update;
+        self.effort_update = null;
         return .{
             .tool_steps = steps,
             .files = files,
             .steering = steering,
             .context_notes = context_notes,
             .runtime_context = runtime_context,
+            .toolbox_menu = toolbox_menu,
+            .toolbox_noted = toolbox_noted,
+            .turn_effort = turn_effort,
+            .effort_update = effort_update,
             .turn_summary = turn_summary,
             .model_calls = model_calls,
             .bridge_calls = bridge_calls,
@@ -1896,6 +1978,21 @@ test "a subagent start marks only the turn's subagent result it names (D101)" {
     try std.testing.expect(!results[1].subagent_started);
 }
 
+test "a saved tool call nested past the stringify limit loads as malformed JSON" {
+    const alloc = std.testing.allocator;
+    const at_limit = text_utils.repeat("[", json_depth.stringify_max_depth) ++ text_utils.repeat("]", json_depth.stringify_max_depth);
+    const past_limit = text_utils.repeat("[", json_depth.stringify_max_depth + 1) ++ text_utils.repeat("]", json_depth.stringify_max_depth + 1);
+    var builder = ConversationTurnBuilder.init(alloc);
+    defer builder.deinit();
+    try builder.begin(.{ .text = "question" });
+    try builder.appendToolCall(.{ .call_id = "past", .tool_name = "tool", .arguments_json = past_limit });
+    try builder.appendToolCall(.{ .call_id = "limit", .tool_name = "tool", .arguments_json = at_limit });
+    try std.testing.expectEqualStrings("{}", builder.calls.items[0].arguments_json);
+    try std.testing.expectEqual(types.ToolArgumentIntegrity.malformed_json, builder.calls.items[0].argument_integrity);
+    try std.testing.expectEqualStrings(at_limit, builder.calls.items[1].arguments_json);
+    try std.testing.expectEqual(types.ToolArgumentIntegrity.valid, builder.calls.items[1].argument_integrity);
+}
+
 test "reasoning-only checkpoint coverage and replay count the same completed unit" {
     const alloc = std.testing.allocator;
     const replay = types.ProviderReplay{ .source = .{ .provider = .gateway, .model = "test" }, .parts_json = "[{\"type\":\"reasoning\",\"text\":\"\"}]" };
@@ -2019,6 +2116,10 @@ fn dupeConversationToolResult(
         usize,
         value.output_bytes orelse value.stored_bytes,
     ) orelse return error.ConversationSizeOverflow;
+    const opened_record = try types.dupeOpenedRecord(alloc, value.opened_record);
+    errdefer types.freeOpenedRecord(alloc, opened_record);
+    const display_output = if (value.display_output) |d| try alloc.dupe(u8, d) else null;
+    errdefer if (display_output) |d| alloc.free(d);
     return .{
         .tool_call_id = call_id,
         .tool_name = tool_name,
@@ -2039,6 +2140,8 @@ fn dupeConversationToolResult(
         .command_process_presentation = value.command_process_presentation,
         .terminal_action_presentation = value.terminal_action_presentation,
         .subagent_started = value.subagent_started,
+        .opened_record = opened_record,
+        .display_output = display_output,
     };
 }
 
@@ -2061,6 +2164,8 @@ fn freeConversationToolResult(
     if (result.command_output_replay) |replay| {
         types.freeCommandOutputReplay(alloc, replay);
     }
+    types.freeOpenedRecord(alloc, result.opened_record);
+    if (result.display_output) |d| alloc.free(d);
 }
 
 fn latestConversationCheckpointIndex(history: []const session.HistoryTurn) usize {
@@ -2189,6 +2294,7 @@ pub const OpenMode = enum {
 pub const CommitPosition = session_replay.CommitPosition;
 
 test {
+    _ = history_snapshot;
     _ = session_replay;
     _ = session_permission_state;
 }
