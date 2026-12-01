@@ -3270,6 +3270,27 @@ fn withSavedImagesNamed(
     return routed;
 }
 
+test "a message the image names would make too long keeps its text" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const catalog = [_]types.ImageAttachment{.{
+        .id = 1,
+        .path = @constCast("/Users/example/shot.png"),
+        .media_type = @constCast("image/png"),
+        .blob_path = @constCast("/Users/example/.fx/sessions/v2/s/blobs/b1"),
+    }};
+    // Within the limit as written, and past it once each placeholder grows
+    // into its note.
+    const placeholder = "[Image #1]";
+    const count = subagent_model_contract.max_message_bytes / placeholder.len;
+    const text = try arena.alloc(u8, count * placeholder.len);
+    for (0..count) |index| @memcpy(text[index * placeholder.len ..][0..placeholder.len], placeholder);
+    const routed = try withSavedImagesNamed(arena, .{ .message = .{ .agent = @constCast("polish"), .message = text } }, &catalog);
+    try std.testing.expectEqual(text.ptr, routed.message.message.ptr);
+    try std.testing.expectEqual(text.len, routed.message.message.len);
+}
+
 test "a message to a subagent names the caller's saved images, and one to the parent keeps its text" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();

@@ -1326,6 +1326,8 @@ const ParentRouteFixture = struct {
     sent: ?[]u8 = null,
     agent: ?[]u8 = null,
     refuse: bool = false,
+    /// A run with no subagent provider, which has no way to reach a parent.
+    no_provider: bool = false,
     asked_user: bool = false,
 
     fn execute(raw: ?*anyopaque, alloc: Allocator, request: *subagent_model_contract.Request, _: []const u8) @import("../../core/subagent/tool_provider.zig").ExecuteError!@import("../../core/subagent/tool_provider.zig").Result {
@@ -1365,7 +1367,7 @@ const ParentRouteFixture = struct {
             .ask_question_ctx = self,
             .ask_question_batch = askUser,
             .questions_go_to_parent = true,
-            .subagent_provider = .{ .context = self, .execute_fn = execute },
+            .subagent_provider = if (self.no_provider) null else .{ .context = self, .execute_fn = execute },
         }, input);
     }
 };
@@ -1399,4 +1401,27 @@ test "a subagent's question its parent cannot take reads why, and a bad batch re
     defer invalid.deinit(std.testing.allocator);
     try std.testing.expect(bad.sent == null and !bad.asked_user);
     try std.testing.expectEqualStrings("(ask_user_question: question 1: provide 2 to 6 options)", invalid.success);
+}
+
+test "a subagent's question with no way to its parent, or too long to send, reads why and is never sent" {
+    var unreachable_parent: ParentRouteFixture = .{ .no_provider = true };
+    defer unreachable_parent.deinit();
+    const unreached = try unreachable_parent.run("{\"questions\":[{\"question\":\"Proceed?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}]}");
+    defer unreached.deinit(std.testing.allocator);
+    try std.testing.expect(unreachable_parent.sent == null and !unreachable_parent.asked_user);
+    try std.testing.expectEqualStrings(not_sent_lead ++ "this run has no way to reach it." ++ not_sent_tail, unreached.success);
+
+    // One question past the limit of a message to the parent.
+    const alloc = std.testing.allocator;
+    const long_question = try alloc.alloc(u8, subagent_model_contract.max_message_bytes + 1);
+    defer alloc.free(long_question);
+    @memset(long_question, 'q');
+    const args = try std.mem.concat(alloc, u8, &.{ "{\"questions\":[{\"question\":\"", long_question, "\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}]}" });
+    defer alloc.free(args);
+    var long: ParentRouteFixture = .{};
+    defer long.deinit();
+    const too_long = try long.run(args);
+    defer too_long.deinit(alloc);
+    try std.testing.expect(long.sent == null and !long.asked_user);
+    try std.testing.expectEqualStrings(not_sent_lead ++ "the question is too long to send; ask a shorter one." ++ not_sent_tail, too_long.success);
 }
