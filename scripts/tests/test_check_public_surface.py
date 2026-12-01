@@ -23,6 +23,15 @@ ZERO_TEAM_ID = "team_" + "0" * 24
 ARCHIVE_GUEST_PATH = "/Users/" + "guest/"
 
 
+def utf8_locale() -> str:
+    """A UTF-8 locale this machine has: CI runs with C.UTF-8, and macOS has en_US.UTF-8."""
+    names = subprocess.run(["locale", "-a"], capture_output=True, text=True).stdout.split()
+    for name in ("C.UTF-8", "C.utf8", "en_US.UTF-8", "en_US.utf8"):
+        if name in names:
+            return name
+    raise unittest.SkipTest("no UTF-8 locale")
+
+
 class CheckPublicSurfaceTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
@@ -58,12 +67,12 @@ class CheckPublicSurfaceTests(unittest.TestCase):
                 tar.addfile(info, io.BytesIO(content))
         self.write(CAPTURE, buffer.getvalue())
 
-    def check(self) -> tuple[int, str]:
+    def check(self, **env: str) -> tuple[int, str]:
         subprocess.run(["git", "add", "-A"], cwd=self.root, env=self.env, check=True)
         result = subprocess.run(
             ["bash", str(SCRIPT_PATH)],
             cwd=self.root,
-            env=self.env,
+            env={**self.env, **env},
             capture_output=True,
         )
         return result.returncode, (result.stdout + result.stderr).decode("utf-8", "replace")
@@ -104,6 +113,37 @@ class CheckPublicSurfaceTests(unittest.TestCase):
         code, output = self.check()
         self.assertEqual(1, code, output)
         self.assertIn(PERSONAL_PATH, output)
+
+
+    def test_a_personal_path_right_after_an_allowed_one_fails(self) -> None:
+        self.write("notes.md", ("see /Users/example" + PERSONAL_PATH + "\n").encode())
+        code, output = self.check()
+        self.assertEqual(1, code, output)
+        self.assertIn("notes.md:1:" + PERSONAL_PATH[1:], output)
+
+    def test_a_personal_path_right_after_an_allowed_one_in_the_archive_fails(self) -> None:
+        self.archive({"final-grid.txt": ("sanitized-v1 " + ARCHIVE_GUEST_PATH[:-1] + PERSONAL_PATH + "\n").encode()})
+        code, output = self.check()
+        self.assertEqual(1, code, output)
+        self.assertIn(PERSONAL_PATH[1:], output)
+
+    def test_a_personal_path_in_a_binary_file_fails_in_a_utf8_locale_too(self) -> None:
+        self.write("corpus/input", b"\x00\x01/Users/example/ " + PERSONAL_PATH.encode() + b" \xff\n")
+        code, output = self.check(LC_ALL=utf8_locale())
+        self.assertEqual(1, code, output)
+        self.assertIn(PERSONAL_PATH, output)
+
+    def test_a_user_name_with_a_byte_that_is_not_utf8_fails_in_a_utf8_locale_too(self) -> None:
+        self.write("corpus/input", b"\x00/Users/" + b"al\xffice/\n")
+        code, output = self.check(LC_ALL=utf8_locale())
+        self.assertEqual(1, code, output)
+        self.assertIn("corpus/input:1:/Users/al", output)
+
+    def test_a_match_in_the_archive_is_named_by_its_path_inside_the_archive(self) -> None:
+        self.archive({"final-grid.txt": b"sanitized-v1\n", "frames/one.txt": ("a " + PERSONAL_PATH + "\n").encode()})
+        code, output = self.check()
+        self.assertEqual(1, code, output)
+        self.assertIn("\nfx-render-bug-20260510-075848/frames/one.txt:1:" + PERSONAL_PATH, output)
 
 
 if __name__ == "__main__":
