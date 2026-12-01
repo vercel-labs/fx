@@ -590,9 +590,8 @@ function creditsGate(): { wait: Promise<void>; open: () => void } {
 }
 
 /// A credits reply for a team with Token Pass, or for one without
-/// (`token_pass: null`). It waits for `hold`: a number of milliseconds, or a
-/// gate the test opens.
-function tokenPassCredits(hasPass: () => boolean, hold: number | Promise<void> = 0, onRequest?: () => void) {
+/// (`token_pass: null`). When `hold` is given, the reply waits for that gate.
+function tokenPassCredits(hasPass: () => boolean, hold?: Promise<void>, onRequest?: () => void) {
   return (url: URL) => {
     if (url.pathname !== "/coding-agent/v1/credits") return null;
     onRequest?.();
@@ -601,8 +600,7 @@ function tokenPassCredits(hasPass: () => boolean, hold: number | Promise<void> =
       total_used: "1.25",
       token_pass: hasPass() ? { remaining: "79.92906", resets_at: "2026-12-05T08:00:00.000Z" } : null,
     });
-    if (typeof hold !== "number") return hold.then(reply);
-    return hold > 0 ? Bun.sleep(hold).then(reply) : reply();
+    return hold ? hold.then(reply) : reply();
   };
 }
 
@@ -1587,7 +1585,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendText("Print the deterministic slash footer transcript fixture.");
       await session.waitForText("SLASH_FOOTER_E2E_082", 30_000);
       await session.waitForPane(
-        (pane) => !pane.includes("esc interrupt") && !pane.includes("Thinking"),
+        (pane) => !pane.includes("esc interrupt") && turnSettled(pane),
         5_000,
       );
       await Bun.sleep(300);
@@ -3718,6 +3716,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         env: tokenPassEnv(fixture, gateway, apiKey, tracePath),
         width: 160,
         height: 40,
+        startupWaitMs: 0,
       });
       await session.waitForComposer(10_000);
       await waitForTokenPassAnswer(tracePath, "no_pass");
@@ -3793,6 +3792,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         env: tokenPassEnv(fixture, gateway, apiKey, tracePath),
         width: 160,
         height: 40,
+        startupWaitMs: 0,
       });
       await session.waitForComposer(10_000);
 
@@ -4130,18 +4130,12 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         const tracePath = join(fixture.home, "trace.log");
         let creditsResponded = false;
         let creditsRespondedAtFirstRequest: boolean | null = null;
-        let resolveCreditsGate: (() => void) | null = null;
-        const creditsGate = new Promise<void>((resolve) => {
-          resolveCreditsGate = resolve;
-        });
+        const credits = creditsGate();
         let resolveCreditsSeen: (() => void) | null = null;
         const creditsSeen = new Promise<void>((resolve) => {
           resolveCreditsSeen = resolve;
         });
-        const releaseCredits = () => {
-          resolveCreditsGate?.();
-          resolveCreditsGate = null;
-        };
+        const releaseCredits = credits.open;
         if (mode === "settings") {
           writeFileSync(fixture.settingsPath, JSON.stringify({ model: "provider/fast-model" }));
         } else if (mode === "profile") {
@@ -4164,7 +4158,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
             if (url.pathname !== "/coding-agent/v1/credits") return null;
             resolveCreditsSeen?.();
             resolveCreditsSeen = null;
-            return creditsGate.then(() => {
+            return credits.wait.then(() => {
               creditsResponded = true;
               return Response.json({
                 balance: "12.50",
@@ -4299,6 +4293,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         env: { ...tokenPassEnv(fixture, gateway, apiKey, tracePath), FX_MODEL: "provider/fast-model" },
         width: 160,
         height: 40,
+        startupWaitMs: 0,
       });
       await session.waitForComposer(10_000);
       await waitForTokenPassAnswer(tracePath, "has_pass");
@@ -4348,6 +4343,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         env: tokenPassEnv(fixture, gateway, apiKey, tracePath),
         width: 160,
         height: 40,
+        startupWaitMs: 0,
       });
       await session.waitForComposer(10_000);
       const savedDeadline = Date.now() + 10_000;
@@ -4390,7 +4386,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         ],
         // The launch check and the first /credits see Token Pass; the
         // second /credits says the team no longer has an active one.
-        usage: tokenPassCredits(() => creditsReplies <= 2, 0, () => { creditsReplies += 1; }),
+        usage: tokenPassCredits(() => creditsReplies <= 2, undefined, () => { creditsReplies += 1; }),
       });
       session = await TmuxSession.create({
         cwd: fixture.workspace,
@@ -4398,6 +4394,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         env: { ...tokenPassEnv(fixture, gateway, apiKey, tracePath), FX_MODEL: "provider/plain-model" },
         width: 140,
         height: 32,
+        startupWaitMs: 0,
       });
       await session.waitForComposer(10_000);
       await waitForTokenPassAnswer(tracePath, "has_pass");
@@ -4634,6 +4631,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         env: { ...tokenPassEnv(fixture, gateway, "fake-model-columns-key", tracePath), FX_MODEL: "amazon/nova-pro" },
         width: 120,
         height: 32,
+        startupWaitMs: 0,
       });
       await session.waitForComposer(10_000);
       await waitForTokenPassAnswer(tracePath, "has_pass");

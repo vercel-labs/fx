@@ -2072,7 +2072,7 @@ pub fn handlePromptWithInputId(
         .custom_tool_guidance = tool_projection.custom_guidance,
     });
     agent_config.session_child_capability = sessionChildCapability(session);
-    agent_config.toolbox_behind = state.toolbox_behind.slice();
+    agent_config.toolbox_behind = tool_projection.toolbox_builtins;
     // The toolbox menu lists the configured MCP servers, by name. The host's
     // own tools stay in the tools fx sends: a durable session reruns them by
     // their name after a crash, which a call through toolbox wouldn't carry.
@@ -2323,7 +2323,7 @@ pub fn runSubagentChild(
         .gateway_team = route.gateway_team,
     };
     return subagent_agent_adapter.run(.{
-        .toolbox_behind = state.toolbox_behind.slice(),
+        .toolbox_behind = child_projection.toolbox_builtins,
         .host = subagent_host,
         .tool_context = ctx.toolContextWithSignIn(subagent_sign_in, &.{}),
         .provider_set = state.cfg.provider_set,

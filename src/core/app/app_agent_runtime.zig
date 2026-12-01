@@ -576,9 +576,8 @@ pub fn Runtime(comptime App: type) type {
                     agent.managed_executions.replayStore()
                 else
                     null,
-                // Only the main conversation runs monitors; a subagent has none.
-                .monitors = if (comptime agents.hasAgentField(App, "monitors") and @hasField(App, "monitor_enabled"))
-                    (if (agent.child_run == null and app.monitor_enabled) &agent.monitors else null)
+                .monitors = if (comptime agents.hasAgentField(App, "monitors") and @hasDecl(App, "runsMonitors"))
+                    (if (app.runsMonitors(agent)) &agent.monitors else null)
                 else
                     null,
                 .session = &agent.session,
@@ -1437,7 +1436,7 @@ pub fn Runtime(comptime App: type) type {
                 const toolbox_arena = toolbox_arena_state.allocator();
                 config.toolbox_mcp_servers = try allowedMcpServers(toolbox_arena, try app.mcpServerNames(toolbox_arena), instanceMcpProfile(agent));
             }
-            if (comptime @hasField(App, "toolbox_behind")) config.toolbox_behind = app.toolbox_behind.slice();
+            if (comptime @hasField(App, "toolbox_behind")) config.toolbox_behind = tool_projection.toolbox_builtins;
             // A subagent is shown only the built-in tools its run was admitted
             // with, the ones its live authority lets it call.
             var child_tools = std.heap.ArenaAllocator.init(std.heap.c_allocator);
@@ -2514,10 +2513,13 @@ const FakeApp = struct {
         errdefer alloc.free(advertised_names);
         const advertised_functions = try alloc.alloc(model_tool_schema.FunctionSchema, 0);
         errdefer alloc.free(advertised_functions);
+        const toolbox_builtins = try alloc.alloc([]const u8, 0);
+        errdefer alloc.free(toolbox_builtins);
         return .{
             .advertised_names = advertised_names,
             .advertised_functions = advertised_functions,
             .custom_guidance = try alloc.dupe(u8, self.snapshot_custom_guidance),
+            .toolbox_builtins = toolbox_builtins,
         };
     }
 
@@ -2540,10 +2542,13 @@ const FakeApp = struct {
         errdefer alloc.free(advertised_names);
         const advertised_functions = try alloc.alloc(model_tool_schema.FunctionSchema, 0);
         errdefer alloc.free(advertised_functions);
+        const toolbox_builtins = try alloc.alloc([]const u8, 0);
+        errdefer alloc.free(toolbox_builtins);
         return .{
             .advertised_names = advertised_names,
             .advertised_functions = advertised_functions,
             .custom_guidance = try alloc.dupe(u8, self.snapshot_custom_guidance),
+            .toolbox_builtins = toolbox_builtins,
         };
     }
 
@@ -4428,6 +4433,7 @@ test "app agent runtime queued prompt config uses captured job settings over sta
         .advertised_names = try alloc.alloc([]const u8, 0),
         .advertised_functions = try alloc.alloc(model_tool_schema.FunctionSchema, 0),
         .custom_guidance = custom_guidance,
+        .toolbox_builtins = try alloc.alloc([]const u8, 0),
     };
     defer tool_projection.deinit(alloc);
     const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), job, .{ .skills = &.{} }, &.{}, 1, test_gateway_chat_url, &tool_projection, null);

@@ -450,7 +450,11 @@ pub const Client = struct {
             .redirect_behavior = .unhandled,
         }, body)) orelse return .{ .how = .broken };
         defer endRequest(&req);
-        var response = req.receiveHead(&.{}) catch return .{ .how = .broken };
+        var response = req.receiveHead(&.{}) catch |err| {
+            const read_err = if (req.connection) |conn| conn.stream_reader.err else null;
+            if (headEndsAsCancel(err, read_err)) return error.Canceled;
+            return .{ .how = .broken };
+        };
         const status: u16 = @backingInt(response.head.status);
         // The head's bytes don't outlive reading the body.
         var challenge: std.ArrayList(u8) = .empty;
@@ -662,7 +666,11 @@ pub const Client = struct {
             .redirect_behavior = .unhandled,
         }, body)) orelse return none;
         defer endRequest(&req);
-        var response = req.receiveHead(&.{}) catch return none;
+        var response = req.receiveHead(&.{}) catch |err| {
+            const read_err = if (req.connection) |conn| conn.stream_reader.err else null;
+            if (headEndsAsCancel(err, read_err)) return error.Canceled;
+            return none;
+        };
         var got: @FieldType(Posted, "fetched") = .{ .key = key, .status = @backingInt(response.head.status) };
         var challenge: std.ArrayList(u8) = .empty;
         defer challenge.deinit(c.gpa);
@@ -1299,9 +1307,11 @@ fn readRequest(r: *Io.Reader) !void {
 
 /// Answers each request on `stream` with a result, keeping the connection
 /// for the next, until `drop` ends it after the first answer. One the client
-/// ends is held open, unanswered, until the test does.
-fn answerKept(stream: Io.net.Stream, drop: Drop, requests: *std.atomic.Value(u32)) !void {
-    defer stream.close(testing.io);
+/// ends is held open, unanswered, until the test does. `dropped` is set once
+/// the connection is closed, so a test waits for that instead of a sleep.
+fn answerKept(stream: Io.net.Stream, drop: Drop, requests: *std.atomic.Value(u32), dropped: *std.Io.Event) !void {
+    var closed = false;
+    defer if (!closed) stream.close(testing.io);
     var in: [4096]u8 = undefined;
     var r = stream.reader(testing.io, &in);
     var out: [1024]u8 = undefined;
@@ -1315,24 +1325,32 @@ fn answerKept(stream: Io.net.Stream, drop: Drop, requests: *std.atomic.Value(u32
         try w.interface.flush();
         switch (drop) {
             .keep => {},
-            .close => return,
+            .close => {
+                closed = true;
+                stream.close(testing.io);
+                dropped.set(testing.io);
+                return;
+            },
             .reset => {
                 // Once the client has read the answer: a reset, not an end.
                 try Io.sleep(testing.io, .fromMilliseconds(50), .awake);
                 try std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.LINGER, std.mem.asBytes(&std.posix.linger{ .onoff = 1, .linger = 0 }));
+                closed = true;
+                stream.close(testing.io);
+                dropped.set(testing.io);
                 return;
             },
         }
     }
 }
 
-fn serveKept(server: *Io.net.Server, drop: Drop, connections: *std.atomic.Value(u32), requests: *std.atomic.Value(u32)) !void {
+fn serveKept(server: *Io.net.Server, drop: Drop, connections: *std.atomic.Value(u32), requests: *std.atomic.Value(u32), dropped: *std.Io.Event) !void {
     var answering: [4]?Io.Future(@typeInfo(@TypeOf(answerKept)).@"fn".return_type.?) = @splat(null);
     defer for (&answering) |*a| if (a.*) |*f| f.cancel(testing.io) catch {};
     for (&answering) |*a| {
         const stream = try server.accept(testing.io);
         _ = connections.fetchAdd(1, .monotonic);
-        a.* = try testing.io.concurrent(answerKept, .{ stream, drop, requests });
+        a.* = try testing.io.concurrent(answerKept, .{ stream, drop, requests, dropped });
     }
     try Io.sleep(testing.io, .fromSeconds(30), .awake);
 }
@@ -1343,6 +1361,8 @@ const Kept = struct {
     server: Io.net.Server,
     connections: std.atomic.Value(u32) = .init(0),
     requests: std.atomic.Value(u32) = .init(0),
+    /// Set each time the server closed the connection it answered on.
+    dropped: std.Io.Event = .unset,
     serving: ?Io.Future(@typeInfo(@TypeOf(serveKept)).@"fn".return_type.?) = null,
     url_buffer: [64]u8 = undefined,
     url: []const u8 = "",
@@ -1357,7 +1377,28 @@ const Kept = struct {
     fn serve(k: *Kept, server: Io.net.Server, drop: Drop) !void {
         k.* = .{ .server = server };
         k.url = try std.mem.print(&k.url_buffer, "http://{f}/mcp", .{k.server.socket.address});
-        k.serving = try testing.io.concurrent(serveKept, .{ &k.server, drop, &k.connections, &k.requests });
+        k.serving = try testing.io.concurrent(serveKept, .{ &k.server, drop, &k.connections, &k.requests, &k.dropped });
+    }
+
+    /// Waits until the server dropped the connection it answered on and the
+    /// client's kept connection can see that, so no test guesses with a
+    /// sleep (RULES.md R7.3). The connection is the one the client keeps for
+    /// its next request.
+    fn waitForDrop(k: *Kept, c: *Client) !void {
+        k.dropped.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch return error.TestConnectionNotDropped;
+        k.dropped.reset();
+        const node = c.http.connection_pool.free.last orelse return error.TestConnectionNotKept;
+        const connection: *std.http.Client.Connection = @alignCast(@fieldParentPtr("pool_node", node));
+        var fds = [_]std.posix.pollfd{.{
+            .fd = connection.stream_reader.stream.socket.handle,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+        var waited_ms: u32 = 0;
+        while (waited_ms < 5_000) : (waited_ms += 20) {
+            if (try std.posix.poll(&fds, 20) > 0) return;
+        }
+        return error.TestConnectionNotDropped;
     }
 
     fn stop(k: *Kept) void {
@@ -1395,10 +1436,10 @@ test "a kept connection the server reset or closed while idle isn't sent on agai
         try testing.expectEqual(Ending.complete, try endingOf(&c));
         // The server drops each connection after one answer, so the next
         // request and the sign-in request after it find theirs gone.
-        try Io.sleep(testing.io, .fromMilliseconds(300), .awake);
+        try kept.waitForDrop(&c);
         try c.send(2, .post, "{}", &.{});
         try testing.expectEqual(Ending.complete, try endingOf(&c));
-        try Io.sleep(testing.io, .fromMilliseconds(300), .awake);
+        try kept.waitForDrop(&c);
         try c.fetch(3, .post, kept.url, "{}", "application/json", &.{});
         try testing.expectEqual(@as(u16, 200), try fetchedStatus(&c));
         try testing.expectEqual(@as(u32, 3), kept.connections.load(.monotonic));
@@ -1430,7 +1471,7 @@ test "with a proxy set, a kept connection to a server that goes direct is still 
         try c.send(1, .post, "{}", &.{});
         try testing.expectEqual(Ending.complete, try endingOf(&c));
         // The server drops the connection after one answer.
-        try Io.sleep(testing.io, .fromMilliseconds(300), .awake);
+        try kept.waitForDrop(&c);
         try c.send(2, .post, "{}", &.{});
         try testing.expectEqual(Ending.complete, try endingOf(&c));
         try testing.expectEqual(@as(u32, 2), kept.connections.load(.monotonic));
@@ -1442,6 +1483,17 @@ fn canceledRequest(_: *std.http.Client, _: std.http.Method, _: std.Uri, _: std.h
     return error.Canceled;
 }
 
+/// Asserts that `key` ended with no word in the queue, as a canceled request
+/// does: it posts no `ended` and no `fetched`. What the cancel takes ends its
+/// task before it returns, so everything the task posted is here already.
+fn expectNoWord(c: *Client, key: u64) !void {
+    while (c.poll()) |incoming| switch (incoming) {
+        .ended => |e| if (e.key == key) return error.TestUnexpectedEnding,
+        .fetched => |f| if (f.key == key) return error.TestUnexpectedFetch,
+        else => {},
+    };
+}
+
 test "a request whose send path is canceled ends as a cancel, with no ending" {
     var kept: Kept = undefined;
     try kept.start(.keep);
@@ -1450,13 +1502,101 @@ test "a request whose send path is canceled ends as a cancel, with no ending" {
     try c.init(testing.io, testing.allocator, .{ .url = kept.url, .proxy = .{ .request = canceledRequest } });
     defer c.deinit();
     try c.send(1, .post, "{}", &.{});
-    // A cancel ends a request without a word: no `broken` ending comes.
-    while (true) switch (try c.next(300)) {
-        .ended => return error.TestUnexpectedEnding,
-        .timeout => break,
-        else => {},
-    };
+    try expectNoWord(&c, 1);
     try testing.expectEqual(@as(u32, 0), kept.requests.load(.monotonic));
+}
+
+/// Whether a failed reply head is a cancel. `receiveHead` reports a read the
+/// cancel interrupted as `ReadFailed`, and the connection's reader keeps the
+/// cancel it saw; a connect it makes itself returns the cancel as it is. A
+/// cancel ends the request with no word (RULES.md R2.4), not as a broken
+/// connection.
+fn headEndsAsCancel(err: anyerror, read_err: ?Io.net.Stream.Reader.Error) bool {
+    if (err != error.ReadFailed) return err == error.Canceled;
+    const seen = read_err orelse return false;
+    return seen == error.Canceled;
+}
+
+/// Accepts one connection, reads its request head, and answers nothing until
+/// the test lets it go: a server whose reply never comes.
+fn serveSilent(server: *Io.net.Server, reading: *std.Io.Event, released: *std.Io.Event) !void {
+    const stream = try server.accept(testing.io);
+    defer stream.close(testing.io);
+    var in: [4096]u8 = undefined;
+    var r = stream.reader(testing.io, &in);
+    readRequest(&r.interface) catch return;
+    reading.set(testing.io);
+    // A cancel from `Silent.stop` ends the wait, which is how the server
+    // closes once the test has its result.
+    released.wait(testing.io) catch {};
+}
+
+/// A server that takes the request and never answers it. It must not move
+/// once started.
+const Silent = struct {
+    server: Io.net.Server,
+    /// Set once the server has read a request head.
+    reading: std.Io.Event = .unset,
+    /// Set by the test to let the server close.
+    released: std.Io.Event = .unset,
+    serving: ?Io.Future(@typeInfo(@TypeOf(serveSilent)).@"fn".return_type.?) = null,
+    url_buffer: [64]u8 = undefined,
+    url: []const u8 = "",
+
+    fn start(s: *Silent) !void {
+        var address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        s.* = .{ .server = try address.listen(testing.io, .{ .reuse_address = true }) };
+        s.url = try std.mem.print(&s.url_buffer, "http://{f}/mcp", .{s.server.socket.address});
+        s.serving = try testing.io.concurrent(serveSilent, .{ &s.server, &s.reading, &s.released });
+    }
+
+    fn stop(s: *Silent) void {
+        s.released.set(testing.io);
+        // The test has its result; a server thread that does not stop in time
+        // fails no assertion.
+        if (s.serving) |*f| f.cancel(testing.io) catch {};
+        s.server.deinit(testing.io);
+    }
+};
+
+test "a reply head that fails on a canceled read ends the request as a cancel" {
+    // A connect inside `receiveHead` returns the cancel as it is.
+    try testing.expect(headEndsAsCancel(error.Canceled, null));
+    // A read the cancel interrupted comes back as ReadFailed, with the cancel
+    // kept on the connection's reader.
+    try testing.expect(headEndsAsCancel(error.ReadFailed, error.Canceled));
+    // Every other failed head is a broken connection.
+    try testing.expect(!headEndsAsCancel(error.ReadFailed, error.ConnectionResetByPeer));
+    try testing.expect(!headEndsAsCancel(error.ReadFailed, null));
+    try testing.expect(!headEndsAsCancel(error.HttpHeadersInvalid, error.Canceled));
+}
+
+test "a request canceled while it waits for the server's reply head ends as a cancel, with no ending" {
+    var silent: Silent = undefined;
+    try silent.start();
+    defer silent.stop();
+    var c: Client = undefined;
+    try c.init(testing.io, testing.allocator, .{ .url = silent.url });
+    defer c.deinit();
+    try c.send(1, .post, "{}", &.{});
+    // The server has the whole request and says nothing, so the request waits
+    // for its reply head until the cancel reaches it.
+    silent.reading.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch return error.TestServerNeverRead;
+    c.cancel(1);
+    try expectNoWord(&c, 1);
+}
+
+test "a fetch canceled while it waits for the server's reply head posts no result" {
+    var silent: Silent = undefined;
+    try silent.start();
+    defer silent.stop();
+    var c: Client = undefined;
+    try c.init(testing.io, testing.allocator, .{ .url = silent.url });
+    defer c.deinit();
+    try c.fetch(2, .post, silent.url, "{}", "application/json", &.{});
+    silent.reading.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch return error.TestServerNeverRead;
+    c.cancel(2);
+    try expectNoWord(&c, 2);
 }
 
 test "a request whose send fails goes out once more, on a new connection, and reaches the server once" {

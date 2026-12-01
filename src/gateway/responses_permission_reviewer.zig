@@ -263,6 +263,8 @@ fn sendReview(
     }, payload) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         if (err == error.Cancelled or cancel_flag.load(.seq_cst)) return .cancelled;
+        // A proxy that rejects its credentials (407) is no network failure,
+        // so the review is not sent again through the same refused tunnel.
         const failure = permission_auto_classifier.TransportFailure.ofError(err, gateway_client.networkFailureCause(err));
         debug_trace.logf(
             "permission",
@@ -360,6 +362,18 @@ test "direct review maps every post-admission outcome" {
                 request.delivery.markPossiblySent();
                 return error.Timeout;
             }
+            if (std.mem.eql(u8, payload, "proxy_407")) {
+                request.delivery.markPossiblySent();
+                return error.ProxyAuthenticationRequired;
+            }
+            if (std.mem.eql(u8, payload, "proxy_407_after_cancel")) {
+                request.cancel_flag.store(true, .seq_cst);
+                return error.ProxyAuthenticationRequired;
+            }
+            if (std.mem.eql(u8, payload, "proxy_refused")) {
+                request.delivery.markPossiblySent();
+                return error.ProxyConnectFailed;
+            }
             if (std.mem.eql(u8, payload, "provider_failure")) {
                 return .{ .failed = .{ .kind = .unauthorized } };
             }
@@ -388,6 +402,11 @@ test "direct review maps every post-admission outcome" {
     }{
         .{ .payload = "cancelled", .outcome = .cancelled },
         .{ .payload = "timed_out", .outcome = .failed, .kind = .timed_out },
+        // The proxy rejects the same credentials again, so a 407 is not sent
+        // again, while a refused tunnel still is.
+        .{ .payload = "proxy_407", .outcome = .failed, .kind = .rejected },
+        .{ .payload = "proxy_407_after_cancel", .outcome = .cancelled },
+        .{ .payload = "proxy_refused", .outcome = .failed, .kind = .dropped },
         .{ .payload = "provider_failure", .outcome = .failed, .kind = .sign_in },
         .{ .payload = "malformed", .outcome = .completion },
         .{ .payload = "cancel_after_completion", .outcome = .cancelled },

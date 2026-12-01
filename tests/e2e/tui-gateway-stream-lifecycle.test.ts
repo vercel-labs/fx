@@ -2207,6 +2207,69 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     }
   }, TIMEOUT * 2);
 
+  test("a slow first model catalog load does not hold the first prompt's request", async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-catalog-slow-")));
+    const home = join(root, "home");
+    const workspacePath = join(root, "workspace");
+    const stderrPath = join(root, "stderr.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspacePath, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    const workspace = realpathSync(workspacePath);
+
+    // On a slow link the startup catalog load can take far longer than the
+    // turn should wait. This one answers only when the test lets it.
+    let releaseCatalog: (() => void) | null = null;
+    const catalogGateway = startFakeGateway([fakeGatewayFinalText("SLOW_CATALOG_PROMPT_OK")], {
+      models: () => new Promise<Response>((resolve) => {
+        releaseCatalog = () => resolve(Response.json({ data: [{ id: MODEL, type: "language", tags: ["tool-use"] }] }));
+      }),
+    });
+    gateway = catalogGateway;
+
+    session = await TmuxSession.create({
+      cwd: workspace,
+      stderrPath,
+      width: 120,
+      height: 40,
+      env: {
+        HOME: home,
+        TMPDIR: root,
+        AI_GATEWAY_API_KEY: "fake-catalog-slow-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_PERMISSION_MODE: "auto",
+        FX_GATEWAY_BASE_URL: catalogGateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: catalogGateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: catalogGateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${catalogGateway.baseUrl}/coding-agent/v1/models`,
+        FX_MODEL: MODEL,
+      },
+    });
+    try {
+      await session.waitForComposer(TIMEOUT);
+      await waitForCondition(() => catalogGateway.modelRequests.length === 1, "startup catalog request");
+
+      // The request goes out within the bound fx waits for the catalog, with
+      // the catalog still loading.
+      const sentAt = Date.now();
+      await session.sendText("Prompt while the catalog loads.");
+      await waitForCondition(() => catalogGateway.requests.length === 1, "first prompt request");
+      expect(Date.now() - sentAt).toBeLessThan(10_000);
+      expect(releaseCatalog).not.toBeNull();
+      await session.waitForReplyAndTurnEnd("SLOW_CATALOG_PROMPT_OK", 10_000);
+      expect(catalogGateway.modelRequests).toHaveLength(1);
+
+      await session.waitForStableComposer(TIMEOUT);
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    } finally {
+      releaseCatalog?.();
+    }
+  }, TIMEOUT * 2);
+
   test("the transcript names the connection failure once when the model catalog cannot connect", async () => {
     root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-catalog-refused-")));
     const home = join(root, "home");

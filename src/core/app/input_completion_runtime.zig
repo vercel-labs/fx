@@ -1407,7 +1407,7 @@ pub fn CompletionRuntime(comptime App: type) type {
             if (comptime @hasDecl(InputRuntime, "cancelEffortMenu")) _ = app.input_runtime.cancelEffortMenu(app.alloc, reason);
             if (comptime @hasField(InputRuntime, "usage_menu")) app_commands.Handlers(App).closeUsageMenu(app, reason);
             if (comptime @hasDecl(InputRuntime, "closeHelpMenu")) {
-                _ = app.input_runtime.closeHelpMenu(app.alloc, reason, false);
+                _ = app.input_runtime.closeHelpMenu(app.alloc, reason);
             } else if (comptime @hasField(InputRuntime, "help_menu")) app.input_runtime.help_menu.close();
             if (comptime @hasField(InputRuntime, "settings_menu")) app.input_runtime.settings_menu.close();
             if (comptime @hasField(InputRuntime, "statusline_menu")) app.input_runtime.statusline_menu.close();
