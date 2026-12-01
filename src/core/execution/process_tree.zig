@@ -1231,8 +1231,9 @@ fn captureDarwinPipeIdentity(
     return captureDarwinPipeIdentityWith(LibcPidInfo, pid, fd);
 }
 
-/// Reads the pipe behind `fd` in `pid`. A zero return reads errno: ESRCH means
-/// the process is gone, and any other errno means the pipe cannot be read.
+/// Reads the pipe behind `fd` in `pid`. A zero or negative return reads errno:
+/// ESRCH means the process is gone, and any other errno means the pipe cannot
+/// be read.
 fn captureDarwinPipeIdentityWith(
     comptime Raw: type,
     pid: std.posix.pid_t,
@@ -1241,7 +1242,7 @@ fn captureDarwinPipeIdentityWith(
     var info: Darwin.PipeFdInfo = undefined;
     Raw.clearErrno();
     const read_len = Raw.fdCall(pid, fd, Darwin.proc_pid_fd_pipe_info, std.mem.asBytes(&info));
-    if (read_len == 0) {
+    if (read_len <= 0) {
         return switch (errnoFromCode(Raw.readErrno())) {
             .SRCH => error.ProcessNotFound,
             else => error.ProcessIdentityUnavailable,
@@ -3709,10 +3710,10 @@ fn errnoFromCode(code: c_int) std.c.E {
     return @fromBackingInt(backing);
 }
 
-/// Reads one `proc_pidinfo` flavor into `buffer`. A zero return says why in
-/// errno: ESRCH means the process is gone. Anything else, such as EPERM for a
-/// process that a setuid program such as `sudo` owns, means it exists and this
-/// user cannot read it, so it must not count as gone.
+/// Reads one `proc_pidinfo` flavor into `buffer`. A zero or negative return
+/// says why in errno: ESRCH means the process is gone. Anything else, such as
+/// EPERM for a process that a setuid program such as `sudo` owns, means it
+/// exists and this user cannot read it, so it must not count as gone.
 fn readPidInfo(
     comptime Libproc: type,
     pid: std.posix.pid_t,
@@ -3988,20 +3989,23 @@ test "a proc_pidinfo errno outside the range of the error enum is unknown, not a
     }
 }
 
-/// A libc whose `fdCall` returns 0 and writes `code_after_call` into errno, if
-/// the test set one. Otherwise errno keeps the value the test left in it.
+/// A libc whose `fdCall` returns `len_after_call` (0 unless the test sets it)
+/// and writes `code_after_call` into errno, if the test set one. Otherwise errno
+/// keeps the value the test left in it.
 const PipeFdLibproc = struct {
     var errno: c_int = 0;
     var code_after_call: ?c_int = null;
+    var len_after_call: c_int = 0;
 
     fn reset() void {
         errno = 0;
         code_after_call = null;
+        len_after_call = 0;
     }
 
     fn fdCall(_: std.posix.pid_t, _: std.posix.fd_t, _: c_int, _: []u8) c_int {
         if (code_after_call) |code| errno = code;
-        return 0;
+        return len_after_call;
     }
 
     fn clearErrno() void {
@@ -4034,6 +4038,26 @@ test "a zero proc_pidfdinfo that reports ESRCH is a process that is gone" {
 test "a zero proc_pidfdinfo that reports another errno is a pipe that cannot be read" {
     PipeFdLibproc.reset();
     PipeFdLibproc.code_after_call = @backingInt(std.c.E.BADF);
+    try std.testing.expectError(
+        error.ProcessIdentityUnavailable,
+        captureDarwinPipeIdentityWith(PipeFdLibproc, 7, 3),
+    );
+}
+
+test "FXC-2495: a negative proc_pidfdinfo that reports ESRCH is a process that is gone" {
+    PipeFdLibproc.reset();
+    PipeFdLibproc.len_after_call = -1;
+    PipeFdLibproc.code_after_call = @backingInt(std.c.E.SRCH);
+    try std.testing.expectError(
+        error.ProcessNotFound,
+        captureDarwinPipeIdentityWith(PipeFdLibproc, 7, 3),
+    );
+}
+
+test "FXC-2495: a negative proc_pidfdinfo that reports EPERM is a pipe that cannot be read" {
+    PipeFdLibproc.reset();
+    PipeFdLibproc.len_after_call = -1;
+    PipeFdLibproc.code_after_call = @backingInt(std.c.E.PERM);
     try std.testing.expectError(
         error.ProcessIdentityUnavailable,
         captureDarwinPipeIdentityWith(PipeFdLibproc, 7, 3),
