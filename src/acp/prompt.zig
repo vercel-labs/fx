@@ -5606,7 +5606,7 @@ test "FXC-2427: recordToolCallFailed passes OutOfMemory up when its card cannot 
     var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
     defer ctx.deinitPublishedToolCalls();
     const call: ToolCall = .{ .id = "call_1", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" };
-    try std.testing.expectError(error.OutOfMemory, recordToolCallFailed(&ctx, failing.allocator(), call, "failed", null));
+    try std.testing.expectError(error.OutOfMemory, recordToolCallFailed(&ctx, failing.allocator(), call, "failed", null, null));
 }
 
 test "FXC-2427: recordToolCallRejected passes OutOfMemory up when its card cannot be announced" {
@@ -5622,7 +5622,7 @@ test "FXC-2427: recordToolCallRejected passes OutOfMemory up when its card canno
     var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
     defer ctx.deinitPublishedToolCalls();
     const call: ToolCall = .{ .id = "call_1", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" };
-    try std.testing.expectError(error.OutOfMemory, recordToolCallRejected(&ctx, failing.allocator(), call, "refused", null));
+    try std.testing.expectError(error.OutOfMemory, recordToolCallRejected(&ctx, failing.allocator(), call, "refused", null, null));
 }
 
 test "FXC-2427: executeToolCall passes OutOfMemory up when its card cannot be announced" {
