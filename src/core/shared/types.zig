@@ -553,8 +553,8 @@ pub fn plainErrorText(raw: []const u8, buf: []u8) []const u8 {
         // A write to fx's own stdout or stderr, which a command reports in
         // place of `WriteFailed` (`cli_surface.runIfRequested`).
         .{ "OutputWriteFailed", "couldn't write the output" },
-        // A turn that needed a new summary a PreCompact hook blocked.
-        .{ "CompactionBlockedByHook", "a hook blocked the summary this session needs" },
+        // A turn that needed a new summary a PreCompact hook stopped, whether it denied or had changed since trust.
+        .{ "CompactionBlockedByHook", "a PreCompact hook stopped the summary this session needs" },
     };
     inline for (pairs) |pair| {
         if (std.mem.eql(u8, raw, pair[0])) return pair[1];
