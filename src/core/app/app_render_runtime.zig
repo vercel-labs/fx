@@ -489,9 +489,22 @@ pub fn Runtime(comptime App: type) type {
                     .{@errorName(failure)},
                 );
             };
+            // The reset hides every inline entry, an unpainted notice too, so
+            // it is written again after the reset.
+            const unpainted_save_failure = app_session_runtime.Runtime(App).takeUnpaintedSaveFailure(app);
+            errdefer if (unpainted_save_failure) |failure| {
+                debug_trace.logf(
+                    "session",
+                    "save failure notice dropped kind=semantic_notice size=1 reason=visual_epoch_reset_failed save_err={s}",
+                    .{@errorName(failure)},
+                );
+            };
             app.pacer.discardDeferredPresentationForVisualEpoch(app.alloc);
 
             try app.shell.resetVisualEpoch(app.alloc, welcome);
+            if (unpainted_save_failure) |failure| {
+                app_session_runtime.Runtime(App).writeDroppedSaveFailureNotice(app, failure, "visual_epoch");
+            }
             if (dropped_save_failure) |failure| {
                 app_session_runtime.Runtime(App).writeDroppedSaveFailureNotice(app, failure, "visual_epoch");
             }
@@ -1959,6 +1972,7 @@ pub fn Runtime(comptime App: type) type {
             if (result.is_committed() and presentation_commits_transcript) {
                 restore_footer_prepare_state = false;
                 presentation_shell.has_committed_frame = true;
+                app_session_runtime.Runtime(App).notePaintedSaveFailure(app, agent);
                 presentation_shell.terminal_reset_pending = false;
                 if (footer_frame.paint.reset_terminal) {
                     app.shell.terminal_reset_pending = false;
