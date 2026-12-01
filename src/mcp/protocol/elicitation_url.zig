@@ -77,8 +77,9 @@ fn isPort(digits: []const u8) bool {
 }
 
 /// Whether `url` writes its port with anything but digits, for a host that is not bracketed: `https://x.test:+80/x`
-/// and `https://x.test:8_0/x` read as a URL to `std.Uri.parse`, and `discovery.parseUrl` refuses them.
-fn authorityPortIsBad(url: []const u8) bool {
+/// and `https://x.test:8_0/x` read as a URL to `std.Uri.parse`, and `discovery.parseUrl` refuses them. Every rule that
+/// reads a URL by `std.Uri.parse` asks this too, and `core/mcp_host/wire_tests.zig` checks that core's copy agrees.
+pub fn authorityPortIsBad(url: []const u8) bool {
     const separator = std.mem.find(u8, url, "://") orelse return false;
     const after = url[separator + 3 ..];
     const authority = after[0 .. std.mem.findAny(u8, after, "/?#") orelse after.len];

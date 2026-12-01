@@ -87,6 +87,17 @@ fn parseInto(route: *Route, value: []const u8) Parsed {
         value
     else
         std.mem.print(&url_buf, "http://{s}", .{value}) catch return .invalid;
+    // A port is digits: `std.Uri.parse` takes `:+80` and `:8_0`, and no proxy
+    // is reached through one.
+    if (!std.mem.containsAtLeast(u8, url, 1, "://[")) {
+        const after = url[(std.mem.find(u8, url, "://") orelse 0) + 3 ..];
+        const authority = after[0 .. std.mem.findAny(u8, after, "/?#") orelse after.len];
+        if (std.mem.findScalarLast(u8, authority, ':')) |colon| {
+            const port = authority[colon + 1 ..];
+            if (port.len == 0) return .invalid;
+            for (port) |byte| if (!std.ascii.isDigit(byte)) return .invalid;
+        }
+    }
     const uri = std.Uri.parse(url) catch return .invalid;
     const protocol = Protocol.fromUri(uri) orelse return .{ .unsupported_scheme = uri.scheme };
     // TLS to the proxy itself would need TLS inside TLS for an HTTPS request,

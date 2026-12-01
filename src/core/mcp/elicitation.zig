@@ -1361,7 +1361,7 @@ fn validUri(value: []const u8) bool {
     _ = std.Uri.parse(value) catch return false;
     const colon = std.mem.findScalar(u8, value, ':') orelse return true;
     if (!std.mem.startsWith(u8, value[colon + 1 ..], "//")) return true;
-    return !url_authority.bracketedAuthorityIsBad(value);
+    return !url_authority.bracketedAuthorityIsBad(value) and !url_authority.authorityPortIsBad(value);
 }
 
 fn simpleEmail(value: []const u8) bool {
