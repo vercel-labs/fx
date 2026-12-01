@@ -19,7 +19,18 @@ pub const TextEmission = union(enum) {
     assistant_source: []const u8,
     assistant_rendered: []const u8,
     assistant_restarted: []const u8,
+    /// fx's own text about the turn, such as a notice that it resends.
     operational: []const u8,
+    /// Operational text that says why the turn failed, sent as the turn
+    /// ends. A front end shows it as `operational` text; ACP keeps it an
+    /// agent message even for a client that shows notices, since a client
+    /// may ignore notices (`tests/tla/acp/AcpNotices.tla` FailureReportIsMessage).
+    turn_failure: []const u8,
+    /// Operational text fx saves as the assistant's reply, such as "Done."
+    /// for a reply with no text. A front end shows it as `operational` text;
+    /// ACP keeps it an agent message so the turn matches what session/load
+    /// replays (`tests/tla/acp/AcpNotices.tla` ConversationStaysMessages).
+    saved_reply: []const u8,
 };
 
 /// A notice, with the plain text a front end that doesn't show semantic
@@ -31,6 +42,28 @@ pub const Notice = struct {
     /// The text for a front end that doesn't. Null: such a front end shows
     /// nothing.
     plain: ?[]const u8 = null,
+};
+
+/// A warning notice: a front end that shows semantic notices shows it with
+/// the warning tone, and one that doesn't shows the text.
+pub fn warningNotice(text: []const u8) Notice {
+    return .{ .semantic = .{ .topic = "", .tone = .warning, .body = text }, .plain = text };
+}
+
+/// The tone a hook's notice shows with. A failure or a dropped answer is a warning; the rest are neutral.
+pub const HookNoticeTone = enum { neutral, warning };
+
+/// One hook notice with the tone it shows with.
+pub const HookNotice = struct {
+    tone: HookNoticeTone,
+    text: []const u8,
+};
+
+/// A notice the person should see once in a live session. The topic labels
+/// the notice where the front end shows it, such as `effort`.
+pub const SessionNotice = struct {
+    topic: []const u8,
+    text: []const u8,
 };
 
 /// A model request that failed with an HTTP status.
@@ -54,6 +87,15 @@ pub const TurnEvent = union(enum) {
     /// reasoning drops it.
     reasoning_delta: []const u8,
     notice: Notice,
+    /// The text that ends a turn on an error, such as a provider's error
+    /// event. ACP keeps `plain` an agent message, since a client may ignore
+    /// a notice and this text is then the only reason the turn ended
+    /// (`tests/tla/acp/AcpNotices.tla` NoTurnEndingNotice). Every other front
+    /// end shows it as it shows `notice`.
+    turn_failure_notice: Notice,
+    /// A hook's notice, under topic `hooks`. A front end that doesn't show
+    /// hook notices apart shows the text as a plain notice.
+    hook_notice: HookNotice,
     /// A source-limit notice, which a front end with a session drops when it
     /// has shown the same text already. One without shows it as a plain
     /// notice.
@@ -61,6 +103,6 @@ pub const TurnEvent = union(enum) {
     /// A notice the person should see once in a live session, however many
     /// turns repeat its cause. A front end with no session to remember it in
     /// drops it.
-    session_notice: []const u8,
+    session_notice: SessionNotice,
     http_error: HttpError,
 };

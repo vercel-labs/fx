@@ -1,0 +1,32 @@
+[
+  {
+    "description": "The owner serves without taking the lock, so two copies of the server run (OneOwner)",
+    "old": "    /\\ owners >= 1 /\\ lock = None\n",
+    "new": "    /\\ owners >= 1\n",
+    "invariant": "OneOwner"
+  },
+  {
+    "description": "A 2025 question, which names no call, shows in a session that may not be its caller",
+    "old": "       ELSE /\\ q' = \"declined\"\n            /\\ qTo' = None",
+    "new": "       ELSE /\\ q' = \"shown\"\n            /\\ qTo' \\in Sessions",
+    "invariant": "QuestionToCaller"
+  },
+  {
+    "description": "The idle timer counts only the session whose quiet armed it, so another session's call is cut",
+    "old": "    /\\ IF phase = \"ready\" /\\ Quiet\n",
+    "new": "    /\\ IF phase = \"ready\" /\\ QuietFor(armed)\n",
+    "invariant": "IdleEndsNothing"
+  },
+  {
+    "description": "The owner sends ready before it listens, so a client connects before any owner serves (ReadyMeansServing)",
+    "old": "    /\\ wait' = [wait EXCEPT ![x] = \"waiting\"]\n",
+    "new": "    /\\ wait' = [wait EXCEPT ![x] = \"ready\"]\n",
+    "invariant": "ReadyMeansServing"
+  },
+  {
+    "description": "The session ignores EOF on its ready pipe and keeps waiting (WaitEnds)",
+    "old": "WaitEof(x) ==\n    /\\ alive[x] /\\ wait[x] = \"eof\"\n",
+    "new": "WaitEof(x) ==\n    /\\ alive[x] /\\ wait[x] = \"eof\" /\\ FALSE\n",
+    "property": "WaitEnds"
+  }
+]

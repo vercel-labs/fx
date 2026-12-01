@@ -3,6 +3,8 @@ const build_options = @import("build_options");
 const jsonrpc = @import("jsonrpc.zig");
 const core_types = @import("../core/shared/types.zig");
 const io_mod = @import("../core/shared/io.zig");
+const local_time = @import("../core/shared/local_time.zig");
+const debug_trace = @import("../core/shared/debug_trace.zig");
 
 const Allocator = std.mem.Allocator;
 const writeJsonStr = jsonrpc.writeJsonStr;
@@ -89,6 +91,28 @@ pub const StopReason = enum {
             .refused => "refused",
             .cancelled => "cancelled",
             .yielded => "yielded",
+        };
+    }
+};
+
+/// Who reads a prompt response. ACP v1 clients get the protocol's stop
+/// reasons; libfx keeps the names its result type documents
+/// (`tests/tla/acp/AcpStopReasons.tla` AcpStopReasonValid, LibfxKeepsNames).
+pub const PromptProtocol = enum {
+    acp,
+    libfx,
+
+    pub fn of(minimal_kernel: bool) PromptProtocol {
+        return if (minimal_kernel) .libfx else .acp;
+    }
+
+    fn stopReasonString(self: PromptProtocol, reason: StopReason) []const u8 {
+        if (self == .libfx) return reason.jsonString();
+        return switch (reason) {
+            .max_output_tokens => "max_tokens",
+            .max_model_turns => "max_turn_requests",
+            .refused => "refusal",
+            .end_turn, .cancelled, .yielded => reason.jsonString(),
         };
     }
 };
@@ -268,8 +292,12 @@ pub fn writeToolCall(
     try w.writeAll(",\"status\":");
     try writeJsonStr(status.jsonString(), w);
     if (raw_input) |value| {
-        try w.writeAll(",\"rawInput\":");
-        try std.json.Stringify.value(value, .{}, w);
+        if (jsonrpc.exceedsValueDepth(value)) {
+            debug_trace.logf("acp", "tool call rawInput left out call_id={s} reason=nests deeper than {d} levels", .{ tool_call_id, jsonrpc.max_value_depth });
+        } else {
+            try w.writeAll(",\"rawInput\":");
+            try std.json.Stringify.value(value, .{}, w);
+        }
     }
     if (meta) |value| try writeToolCallMeta(w, value);
     try w.writeAll("}");
@@ -388,6 +416,15 @@ pub fn writeToolCallUpdateWithDiff(
     try w.writeAll("}");
 }
 
+/// Content only: the client keeps the status it already has for the call.
+pub fn writeToolCallContentUpdate(w: *std.Io.Writer, tool_call_id: []const u8, content_text: []const u8) !void {
+    try w.writeAll("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":");
+    try writeJsonStr(tool_call_id, w);
+    try w.writeAll(",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":");
+    try writeJsonStr(content_text, w);
+    try w.writeAll("}}]}");
+}
+
 /// The leader socket's answer, written as `_meta["sh.fx/leader"]`: this
 /// process's pid and the sessions it leads.
 pub const LeaderMeta = struct {
@@ -477,9 +514,9 @@ fn writeExtensionList(w: *std.Io.Writer, extensions: sh_fx.Set) !void {
     try w.writeByte('}');
 }
 
-pub fn writePromptResponse(w: *std.Io.Writer, reason: StopReason) !void {
+pub fn writePromptResponse(w: *std.Io.Writer, reason: StopReason, protocol: PromptProtocol) !void {
     try w.writeAll("{\"stopReason\":");
-    try writeJsonStr(reason.jsonString(), w);
+    try writeJsonStr(protocol.stopReasonString(reason), w);
     try w.writeAll("}");
 }
 
@@ -494,9 +531,14 @@ pub const SteeringDelivery = enum {
 /// Answers a steering prompt with its receiving turn's stop reason. Usage is
 /// reported once, on the response to the prompt that started the turn.
 /// `delivery` is null for a client that doesn't list `sh.fx/promptDelivery`.
-pub fn writeSteeringPromptResponse(w: *std.Io.Writer, reason: StopReason, delivery: ?SteeringDelivery) !void {
+pub fn writeSteeringPromptResponse(
+    w: *std.Io.Writer,
+    reason: StopReason,
+    delivery: ?SteeringDelivery,
+    protocol: PromptProtocol,
+) !void {
     try w.writeAll("{\"stopReason\":");
-    try writeJsonStr(reason.jsonString(), w);
+    try writeJsonStr(protocol.stopReasonString(reason), w);
     if (delivery) |value| {
         try w.writeAll(",\"_meta\":{\"sh.fx/steeringDelivery\":");
         try writeJsonStr(@tagName(value), w);
@@ -566,10 +608,10 @@ test "steering replay and responses carry no sh.fx key for a client that doesn't
         out.written(),
     );
     out.clearRetainingCapacity();
-    try writeSteeringPromptResponse(&out.writer, .end_turn, null);
+    try writeSteeringPromptResponse(&out.writer, .end_turn, null, .acp);
     try std.testing.expectEqualStrings("{\"stopReason\":\"end_turn\"}", out.written());
     out.clearRetainingCapacity();
-    try writeSteeringPromptResponse(&out.writer, .end_turn, .absorbed);
+    try writeSteeringPromptResponse(&out.writer, .end_turn, .absorbed, .acp);
     try std.testing.expectEqualStrings("{\"stopReason\":\"end_turn\",\"_meta\":{\"sh.fx/steeringDelivery\":\"absorbed\"}}", out.written());
 }
 
@@ -587,9 +629,10 @@ pub fn writePromptResponseWithUsage(
     usage: core_types.Usage,
     summary: ?core_types.TurnSummary,
     timing: bool,
+    protocol: PromptProtocol,
 ) !void {
     try w.writeAll("{\"stopReason\":");
-    try writeJsonStr(reason.jsonString(), w);
+    try writeJsonStr(protocol.stopReasonString(reason), w);
     const progress: ?core_types.TurnTokenProgress = if (summary) |value| value.token_progress else null;
     const input: ?u64 = usage.input_tokens orelse if (progress) |value| value.input_tokens else null;
     const output: ?u64 = usage.output_tokens orelse if (progress) |value| value.output_tokens else null;
@@ -616,15 +659,17 @@ pub fn writePromptResponseWithUsage(
 }
 
 /// A time in milliseconds since the epoch as an ISO 8601 UTC time to the
-/// second, as ACP's timestamps are. Caller owns the result.
-pub fn formatIso8601(alloc: Allocator, timestamp_ms: i64) ![]u8 {
-    const epoch_secs: u64 = @intCast(@divTrunc(@max(timestamp_ms, 0), 1000));
+/// second, as ACP's timestamps are, or null when it is outside the years 1970
+/// to 9999. Caller owns the result.
+pub fn formatIso8601(alloc: Allocator, timestamp_ms: i64) !?[]u8 {
+    if (timestamp_ms < 0 or timestamp_ms > local_time.max_timestamp_ms) return null;
+    const epoch_secs: u64 = @intCast(@divTrunc(timestamp_ms, 1000));
     const epoch = std.time.epoch.EpochSeconds{ .secs = epoch_secs };
     const day = epoch.getDaySeconds();
     const year_day = epoch.getEpochDay().calculateYearDay();
     const month_day = year_day.calculateMonthDay();
 
-    return alloc.print("{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
+    return try alloc.print("{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
         year_day.year,
         @backingInt(month_day.month),
         month_day.day_index + 1,
@@ -690,7 +735,7 @@ pub fn writeModelCallParams(alloc: Allocator, w: *std.Io.Writer, session_id: []c
     if (call.retry_after_s) |value| try w.print(",\"retryAfterSeconds\":{d}", .{value});
     if (call.input_tokens) |value| try w.print(",\"inputTokens\":{d}", .{value});
     if (call.output_tokens) |value| try w.print(",\"outputTokens\":{d}", .{value});
-    const ended_at = try formatIso8601(alloc, call.at_ms);
+    const ended_at = (try formatIso8601(alloc, std.math.clamp(call.at_ms, 0, local_time.max_timestamp_ms))) orelse return error.TimestampOutOfRange;
     defer alloc.free(ended_at);
     try w.writeAll(",\"endedAt\":");
     try writeJsonStr(ended_at, w);
@@ -756,6 +801,23 @@ test "writeAgentMessageChunk produces valid json" {
     try std.testing.expectEqualStrings(expected, out.writer.buffered());
 }
 
+test "writeToolCall leaves out a rawInput nested 257 levels deep" {
+    const alloc = std.testing.allocator;
+    const text = try alloc.alloc(u8, 2 * 257);
+    defer alloc.free(text);
+    @memset(text[0..257], '[');
+    @memset(text[257..], ']');
+    var raw_input = try std.json.parseFromSlice(std.json.Value, alloc, text, .{});
+    defer raw_input.deinit();
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try writeToolCall(&out.writer, "call_001", "read_file", "Reading file", .read, .pending, raw_input.value, .{});
+    try std.testing.expect(std.mem.find(u8, out.writer.buffered(), "rawInput") == null);
+    const frame = try std.json.parseFromSlice(std.json.Value, alloc, out.writer.buffered(), .{});
+    defer frame.deinit();
+}
+
 test "writeToolCall produces valid json" {
     const alloc = std.testing.allocator;
     var out: std.Io.Writer.Allocating = .init(alloc);
@@ -797,8 +859,55 @@ test "writePromptResponse produces valid json" {
     const alloc = std.testing.allocator;
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try writePromptResponse(&out.writer, .end_turn);
+    try writePromptResponse(&out.writer, .end_turn, .acp);
     try std.testing.expectEqualStrings("{\"stopReason\":\"end_turn\"}", out.writer.buffered());
+}
+
+test "prompt responses send ACP stop reasons and keep libfx's names" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { reason: StopReason, acp: []const u8, libfx: []const u8 }{
+        .{ .reason = .end_turn, .acp = "end_turn", .libfx = "end_turn" },
+        .{ .reason = .max_output_tokens, .acp = "max_tokens", .libfx = "max_output_tokens" },
+        .{ .reason = .max_model_turns, .acp = "max_turn_requests", .libfx = "max_model_turns" },
+        .{ .reason = .refused, .acp = "refusal", .libfx = "refused" },
+        .{ .reason = .cancelled, .acp = "cancelled", .libfx = "cancelled" },
+        .{ .reason = .yielded, .acp = "yielded", .libfx = "yielded" },
+    };
+    comptime std.debug.assert(cases.len == std.enums.values(StopReason).len);
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    for (cases) |case| {
+        for ([_]PromptProtocol{ .acp, .libfx }) |protocol| {
+            const expected = if (protocol == .acp) case.acp else case.libfx;
+
+            out.clearRetainingCapacity();
+            try writePromptResponse(&out.writer, case.reason, protocol);
+            const plain = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
+            defer plain.deinit();
+            try std.testing.expectEqualStrings(expected, plain.value.object.get("stopReason").?.string);
+
+            out.clearRetainingCapacity();
+            try writePromptResponseWithUsage(&out.writer, case.reason, .{ .input_tokens = 3, .output_tokens = 2 }, null, false, protocol);
+            const used = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
+            defer used.deinit();
+            try std.testing.expectEqualStrings(expected, used.value.object.get("stopReason").?.string);
+            try std.testing.expectEqual(@as(i64, 3), used.value.object.get("usage").?.object.get("inputTokens").?.integer);
+
+            for ([_]SteeringDelivery{ .absorbed, .next_turn }) |delivery| {
+                out.clearRetainingCapacity();
+                try writeSteeringPromptResponse(&out.writer, case.reason, delivery, protocol);
+                const steered = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
+                defer steered.deinit();
+                try std.testing.expectEqualStrings(expected, steered.value.object.get("stopReason").?.string);
+                try std.testing.expectEqualStrings(
+                    @tagName(delivery),
+                    steered.value.object.get("_meta").?.object.get("sh.fx/steeringDelivery").?.string,
+                );
+            }
+        }
+    }
+    try std.testing.expectEqual(PromptProtocol.libfx, PromptProtocol.of(true));
+    try std.testing.expectEqual(PromptProtocol.acp, PromptProtocol.of(false));
 }
 
 test "StopReason jsonString values" {
@@ -929,6 +1038,23 @@ test "writeToolCallUpdate without content" {
     try writeToolCallUpdate(&out.writer, "call_003", .in_progress, null);
     try std.testing.expect(std.mem.find(u8, out.writer.buffered(), "\"in_progress\"") != null);
     try std.testing.expect(std.mem.find(u8, out.writer.buffered(), "content") == null);
+}
+
+test "writeToolCallContentUpdate omits the status and keeps the content" {
+    const alloc = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try writeToolCallContentUpdate(&out.writer, "call_004", "LATE_STDOUT");
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.writer.buffered(), .{});
+    defer parsed.deinit();
+
+    const update = parsed.value.object;
+    try std.testing.expectEqualStrings("tool_call_update", update.get("sessionUpdate").?.string);
+    try std.testing.expectEqualStrings("call_004", update.get("toolCallId").?.string);
+    try std.testing.expect(update.get("status") == null);
+    const block = update.get("content").?.array.items[0].object.get("content").?.object;
+    try std.testing.expectEqualStrings("text", block.get("type").?.string);
+    try std.testing.expectEqualStrings("LATE_STDOUT", block.get("text").?.string);
 }
 
 test "writeInitializeResponse contains required fields" {
@@ -1079,7 +1205,7 @@ test "writePromptResponseWithUsage uses ACP's usage names and adds sh.fx/usage o
         .thinking_duration_ms = 640,
         .token_progress = .{ .input_tokens = 1700, .output_tokens = 400, .input_exact = false, .output_exact = false },
     };
-    try writePromptResponseWithUsage(&out.writer, .end_turn, .{ .input_tokens = 1820, .output_tokens = 412, .cache_read_tokens = 1536, .reasoning_tokens = 30 }, summary, true);
+    try writePromptResponseWithUsage(&out.writer, .end_turn, .{ .input_tokens = 1820, .output_tokens = 412, .cache_read_tokens = 1536, .reasoning_tokens = 30 }, summary, true, .acp);
     try std.testing.expectEqualStrings(
         "{\"stopReason\":\"end_turn\",\"usage\":{\"inputTokens\":1820,\"outputTokens\":412,\"totalTokens\":2232,\"thoughtTokens\":30,\"cachedReadTokens\":1536}," ++
             "\"_meta\":{\"sh.fx/usage\":{\"durationMs\":4210,\"thinkingMs\":640,\"inputExact\":true,\"outputExact\":true}}}",
@@ -1087,7 +1213,7 @@ test "writePromptResponseWithUsage uses ACP's usage names and adds sh.fx/usage o
     );
     out.clearRetainingCapacity();
     // A provider that reports no counts: fx's estimate stands in, flagged.
-    try writePromptResponseWithUsage(&out.writer, .end_turn, .{}, summary, true);
+    try writePromptResponseWithUsage(&out.writer, .end_turn, .{}, summary, true, .acp);
     try std.testing.expectEqualStrings(
         "{\"stopReason\":\"end_turn\",\"usage\":{\"inputTokens\":1700,\"outputTokens\":400,\"totalTokens\":2100}," ++
             "\"_meta\":{\"sh.fx/usage\":{\"durationMs\":4210,\"thinkingMs\":640,\"inputExact\":false,\"outputExact\":false}}}",
@@ -1096,10 +1222,10 @@ test "writePromptResponseWithUsage uses ACP's usage names and adds sh.fx/usage o
     out.clearRetainingCapacity();
     // No counts and no summary: no usage, and no sh.fx/usage for a client
     // that doesn't list it.
-    try writePromptResponseWithUsage(&out.writer, .cancelled, .{}, null, false);
+    try writePromptResponseWithUsage(&out.writer, .cancelled, .{}, null, false, .acp);
     try std.testing.expectEqualStrings("{\"stopReason\":\"cancelled\"}", out.written());
     out.clearRetainingCapacity();
-    try writePromptResponseWithUsage(&out.writer, .end_turn, .{ .input_tokens = 5, .output_tokens = 2 }, summary, false);
+    try writePromptResponseWithUsage(&out.writer, .end_turn, .{ .input_tokens = 5, .output_tokens = 2 }, summary, false, .acp);
     try std.testing.expectEqualStrings("{\"stopReason\":\"end_turn\",\"usage\":{\"inputTokens\":5,\"outputTokens\":2,\"totalTokens\":7}}", out.written());
 }
 

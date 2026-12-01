@@ -96,6 +96,7 @@ pub const method = struct {
     pub const session_steer = "_sh.fx/session/steer";
     pub const session_withdraw_steer = "_sh.fx/session/withdraw_steer";
     pub const session_end_turn_for_steer = "_sh.fx/session/end_turn_for_steer";
+    pub const session_yield = "_sh.fx/session/yield";
     pub const session_follow_up = "_sh.fx/session/follow_up";
     pub const session_checkpoint = "_sh.fx/session/checkpoint";
     pub const session_restore = "_sh.fx/session/restore";

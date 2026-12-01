@@ -44,9 +44,9 @@ export function toolCompletion(model: string, name: string, args: unknown, callI
 
 // Not backed by a capture: the recorded server's models do not think. The
 // `thinking` block and its two delta types follow the public API reference.
-export function reasoningCompletion(model: string, reasoning: string, text: string) {
-  const thinking = { start: { type: "thinking", thinking: "" }, deltas: [{ type: "thinking_delta", thinking: reasoning }, { type: "signature_delta", signature: "signature-local" }] };
-  return stream(model, [thinking, textBlock(text)], "end_turn");
+export function reasoningCompletion(model: string, reasoning: string, text: string, signature = "signature-local", usage?: Usage) {
+  const thinking = { start: { type: "thinking", thinking: "" }, deltas: [{ type: "thinking_delta", thinking: reasoning }, { type: "signature_delta", signature }] };
+  return stream(model, [thinking, textBlock(text)], "end_turn", usage);
 }
 
 // Not backed by a capture: no reply was recorded with the limit reached. The

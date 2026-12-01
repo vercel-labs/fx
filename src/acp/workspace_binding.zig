@@ -11,7 +11,7 @@
 
 const std = @import("std");
 const server = @import("server.zig");
-const app_runtime_setup = @import("../core/app/app_runtime_setup.zig");
+const skill_loading = @import("../core/skills/skill_loading.zig");
 const builtin_skills = @import("../builtins/skills.zig");
 const config_runtime = @import("../core/config/config_runtime.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
@@ -34,7 +34,7 @@ pub const PrepareError = Allocator.Error || error{
 pub const Binding = struct {
     root: []u8,
     access: workspace_access.WorkspaceAccess,
-    skills: app_runtime_setup.LoadedSkills,
+    skills: skill_loading.LoadedSkills,
 
     pub fn deinit(self: *Binding, alloc: Allocator) void {
         alloc.free(self.root);
@@ -68,7 +68,7 @@ pub fn prepare(state: *const server.ServerState, alloc: Allocator, params_raw: ?
 
     var access = try loadAccess(state, alloc, root);
     errdefer access.deinit(alloc);
-    var skills = try app_runtime_setup.loadSkills(alloc, root, builtin_skills.root_policy);
+    var skills = try skill_loading.loadSkills(alloc, root, builtin_skills.root_policy);
     errdefer skills.deinit(alloc);
     skill_runtime.traceDiagnostics("acp_session_workspace", skills.diagnostics);
 
@@ -79,7 +79,7 @@ pub fn prepare(state: *const server.ServerState, alloc: Allocator, params_raw: ?
 /// The workspace root a session request names, as `prepare` stages it,
 /// owned by the caller; null for the libfx kernel.
 pub fn resolveRoot(state: *const server.ServerState, alloc: Allocator, params_raw: ?[]const u8) PrepareError!?[]u8 {
-    if (state.host.cfg.minimal_kernel) return null;
+    if (state.host.cfg.minimalKernel()) return null;
     const cwd = try requestedCwd(alloc, params_raw);
     defer if (cwd) |path| alloc.free(path);
     if (state.host.cfg.workspace_root_override != null or cwd == null) return try alloc.dupe(u8, state.launch.root);
@@ -140,7 +140,7 @@ fn loadAccess(state: *const server.ServerState, alloc: Allocator, root: []const 
 /// `binding` empty, so its owner may still call `deinit`.
 pub fn install(alloc: Allocator, workspace: *server.Workspace, binding: *Binding) Allocator.Error!void {
     std.debug.assert(workspace.root.len == 0);
-    try workspace.skills.replaceLoaded(alloc, binding.skills.dir, binding.skills.skills, binding.skills.diagnostics);
+    try workspace.skills.replaceLoadedWithMods(alloc, binding.skills.dir, binding.skills.skills, binding.skills.diagnostics, binding.skills.mod_pins);
     binding.skills = .{};
     debug_trace.logf("acp", "session workspace bound bytes={d}", .{binding.root.len});
     workspace.root = binding.root;

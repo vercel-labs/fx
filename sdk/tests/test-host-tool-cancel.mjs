@@ -2,6 +2,7 @@
 import { strict as assert } from "node:assert";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createFxEngine } from "../node.js";
@@ -142,12 +143,106 @@ async function exerciseCancellation(settlement, closeBeforeSettle) {
   }
 }
 
+/**
+ * The client answers the host tool and cancels the turn in the same breath. A gate around the native core holds
+ * both frames, then writes them in one buffer in the order a trial asks for, so the core reads them back to back.
+ * An answer read before the cancel is a finished result and stays in the history; one read after it is dropped.
+ */
+async function exerciseAnswerWithCancel(order) {
+  modelRequests = 0;
+  requestBodies = [];
+  const native = createRequire(import.meta.url)(resolve(scriptDir, "../../zig-out/lib/libfx.node"));
+  const marker = `answered ${order}`;
+  const held = { answer: null, cancel: null };
+  let answerId;
+  let gating = false;
+  let core;
+  let answerHeld;
+  const answerArrived = new Promise((resolveHeld) => { answerHeld = resolveHeld; });
+  let cancelHeld;
+  const cancelArrived = new Promise((resolveHeld) => { cancelHeld = resolveHeld; });
+  const gate = {
+    ...native,
+    writeCore(handle, buffer) {
+      core = handle;
+      if (!gating) return native.writeCore(handle, buffer);
+      for (const line of Buffer.from(buffer).toString("utf8").split("\n").filter(Boolean)) {
+        const message = JSON.parse(line);
+        const answers = message.method === undefined && message.result !== undefined && message.id === answerId;
+        if (answers || message.method === "session/cancel") {
+          held[answers ? "answer" : "cancel"] = `${line}\n`;
+          (answers ? answerHeld : cancelHeld)();
+        } else native.writeCore(handle, Buffer.from(`${line}\n`));
+      }
+    },
+  };
+  let toolStartedResolve;
+  const toolStarted = new Promise((resolveStarted) => { toolStartedResolve = resolveStarted; });
+  let answerTool;
+  const controller = new AbortController();
+  const agent = await createFxEngine({
+    backend: "native",
+    nativeAddon: gate,
+    fetch(input, init) {
+      const url = init.method === "GET" ? `http://127.0.0.1:${server.address().port}/models` : input;
+      return fetch(url, init);
+    },
+    onEvent(event) {
+      if (event.type === "acp.receive" && event.message?.method === "libfx/tool_call") answerId = event.message.id;
+    },
+    tools: [{
+      name: "wait",
+      description: "Wait for the test to answer",
+      inputSchema: { type: "object", properties: {} },
+      execute() {
+        return new Promise((resolveTool) => {
+          answerTool = () => resolveTool(marker);
+          toolStartedResolve();
+        });
+      },
+    }],
+    apiKey: "cancel-key",
+    gatewayChatUrl: `http://127.0.0.1:${server.address().port}/chat`,
+    model: "cancel/model",
+  });
+  try {
+    const turn = agent.prompt("wait", { signal: controller.signal });
+    const drain = (async () => { for await (const _event of turn) {} })();
+    await withTimeout(toolStarted, "tool start");
+    gating = true;
+    answerTool();
+    await withTimeout(answerArrived, "the held answer");
+    controller.abort();
+    await withTimeout(cancelArrived, "the held cancel");
+    gating = false;
+    const frames = order === "answer-first" ? [held.answer, held.cancel] : [held.cancel, held.answer];
+    native.writeCore(core, Buffer.from(frames.join("")));
+    const [result] = await withTimeout(Promise.all([turn.result, drain]), "cancelled turn and event stream");
+    assert.equal(result.stopReason, "cancelled");
+    assert.equal(modelRequests, 1, "no model request follows a cancelled turn");
+
+    const followup = agent.prompt("continue after cancellation");
+    await withTimeout((async () => { for await (const _event of followup) {} })(), "follow-up prompt");
+    assert.equal(modelRequests, 2);
+    assert.ok(requestBodies[1].includes("<turn_aborted>"));
+    assert.equal(requestBodies[1].includes(marker), order === "answer-first", `${order}: the result is kept only when its answer came first`);
+    console.log(`native host tool answer with cancel passed: ${order}`);
+  } finally {
+    answerTool?.();
+    await withTimeout(agent.close().catch(() => {}), "cleanup");
+  }
+}
+
 try {
   await exerciseCancellation("cooperative", false);
   await exerciseCancellation("before-start", false);
   for (const settlement of ["resolve", "reject"]) {
     await exerciseCancellation(settlement, false);
     await exerciseCancellation(settlement, true);
+  }
+  if (backend === "native") {
+    await exerciseAnswerWithCancel("answer-first");
+    await exerciseAnswerWithCancel("cancel-first");
   }
 } finally {
   server.closeAllConnections();

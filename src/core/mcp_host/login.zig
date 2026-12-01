@@ -146,9 +146,11 @@ fn readReply(stream: std.Io.net.Stream, out: []u8) []const u8 {
             var fds = [_]std.posix.pollfd{.{ .fd = stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
             if ((std.posix.poll(&fds, 5000) catch 0) == 0) break;
         }
+        const want = out.len - n;
         const got = reader.interface.readSliceShort(out[n..]) catch break;
-        if (got == 0) break;
         n += got;
+        // A short read means the stream ended, on a socket too.
+        if (got < want) break;
     }
     return out[0..n];
 }

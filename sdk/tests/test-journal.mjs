@@ -505,6 +505,8 @@ test("a call that a crash cut off is answered as possibly run, and its turn show
   assert.deepEqual({ ...ends[0], content: undefined }, { type: "tool_end", id: intent.data[0].id, name: "lookup", content: undefined, isError: true });
   assert.ok(ends[0].content.includes("may have partly run"));
   assert.ok(JSON.stringify(requests[0]).includes(JSON.stringify(ends[0].content).slice(1, -1)), "the turn shows what the model heard");
+  const continuePrompt = "Continue from the confirmed tool result above without repeating the tool.";
+  assert.equal(requests[0].filter((message) => message.role === "user" && textOf(message) === continuePrompt).length, 0, "the model is told no confirmed tool");
   assert.equal(events[0], ends[0], "before anything the resumed turn does");
 });
 
@@ -532,6 +534,28 @@ test("a crash before a response's calls are stored asks the model again", async 
   // reconciling calls it cannot see with tools turned off.
   assert.notEqual(requests[0].toolChoice, "none", "the resumed request may call tools");
   assert.equal(toolResults(requests[0]).length, 0, "no call is answered: none was recorded");
+});
+
+test("a crash between a finished tool step and the next request resumes with no confirmed-tool prompt", async () => {
+  const journal = eventJournal();
+  const agent = await createFxEngine(options(sourceBackend, journal));
+  assert.equal((await run(agent, "use the tool")).text, "tool said beta");
+  await agent.close();
+  // The process died after the call's result, before the progress that starts
+  // the next request. Its tool state is confirmed, as a provider-run call's is
+  // once its result is admitted.
+  const step = journal.events.findIndex((event) => event.type === "tool_result");
+  const next = journal.events.findIndex((event, index) => index > step && event.type === "turn_progress");
+  const crashed = eventJournal(journal.events.slice(0, next + 1));
+  crashed.events.at(-1).data.tool_state = "confirmed";
+  const resumed = await createFxEngine(options(targetBackend, crashed));
+  requests.length = 0;
+  const turn = resumed.resume();
+  for await (const _ of turn) {}
+  assert.equal((await turn.result).stopReason, "end_turn");
+  await resumed.close();
+  const continuePrompt = "Continue from the confirmed tool result above without repeating the tool.";
+  assert.equal(requests[0].filter((message) => message.role === "user" && textOf(message) === continuePrompt).length, 0, "the model is not told to continue from a confirmed tool");
 });
 
 test("resume continues a crashed turn and tells the model", async () => {
@@ -566,6 +590,36 @@ test("resume continues a crashed turn and tells the model", async () => {
   assert.equal(commits.at(-1).data.kind, "assistant");
   assert.equal(commits.at(-1).data.user.text, "remember plums");
   assertContiguous(crashed.events);
+});
+
+test("a turn resumed after each of several crashes tells the model once", async () => {
+  const notice = "Resuming from unexpected session interruption.";
+  const journal = eventJournal();
+  const agent = await createFxEngine(options(sourceBackend, journal));
+  await run(agent, "first");
+  await run(agent, "use the tool");
+  await agent.close();
+  // The process died during the request after the turn's tool step.
+  const step = journal.events.findIndex((event) => event.type === "tool_result");
+  let events = journal.events.slice(0, journal.events.findIndex((event, index) => index > step && event.type === "turn_progress") + 1);
+  const isNotice = (message) => message.role === "user" && textOf(message) === notice;
+  for (const resume of [1, 2, 3]) {
+    const store = eventJournal(events);
+    const resumed = await createFxEngine(options(targetBackend, store));
+    requests.length = 0;
+    const turn = resumed.resume();
+    for await (const _ of turn) {}
+    assert.equal((await turn.result).stopReason, "end_turn");
+    await resumed.close();
+    const prompt = requests[0];
+    assert.equal(prompt.filter(isNotice).length, 1, `resume ${resume} tells the model once`);
+    assert.ok(prompt.findIndex(isNotice) > prompt.findIndex((message) => message.role === "tool"), "after the step it followed");
+    // The process died again during that resume's first request: only the
+    // progress before it, which holds the notice, was stored.
+    assert.equal(store.events[events.length].type, "turn_progress");
+    events = store.events.slice(0, events.length + 1);
+    if (resume === 3) assertContiguous(store.events);
+  }
 });
 
 test("a crash after the final reply, before its turn ends, delivers the saved reply without asking the model again", async () => {
@@ -2244,6 +2298,53 @@ test("a yielded turn resumed in place after its checkpoint reopens from any cut"
     });
     await reopened.close();
   }
+});
+
+test("a turn the host asks to yield stops before its next model request, and resume() continues it", async () => {
+  let turn;
+  // Asked while its tool runs: the turn's first request is out, so the save
+  // before its next one is its first safe point.
+  const asking = { ...lookup, execute: async (input) => { await turn.yield(); return lookup.execute(input); } };
+  const agent = await createFxEngine(options(sourceBackend, undefined, { persistence: createMemoryPersistence(), tools: [asking] }));
+  const before = requests.length;
+  turn = agent.prompt("use the tool");
+  for await (const _ of turn) {}
+  assert.equal((await turn.result).stopReason, "yielded");
+  assert.equal(requests.length - before, 1, "the request after the tool never went out");
+  const resumed = agent.resume();
+  let text = "";
+  for await (const update of resumed) if (update.type === "text_delta") text += update.delta;
+  assert.equal((await resumed.result).stopReason, "end_turn");
+  assert.equal(text, "tool said beta");
+  assert.equal(requests.length - before, 2, "the resumed turn sent its next request once");
+  assert.equal(toolResults(requests.at(-1)).length, 1, "the model sees the tool's result once");
+  assert.equal(lastUserText(requests.at(-1)), "use the tool", "the model is not told the turn stopped");
+  await agent.close();
+});
+
+test("a yield asked before a turn's first model request lets that request out", async () => {
+  const agent = await createFxEngine(options(sourceBackend, undefined, { persistence: createMemoryPersistence() }));
+  const before = requests.length;
+  // A turn whose only request is its first ends as usual.
+  const answer = agent.prompt("hello there");
+  await answer.yield();
+  for await (const _ of answer) {}
+  assert.equal((await answer.result).stopReason, "end_turn");
+  const tool = agent.prompt("use the tool");
+  await tool.yield();
+  for await (const _ of tool) {}
+  assert.equal((await tool.result).stopReason, "yielded");
+  assert.equal(requests.length - before, 2, "each turn sent its first request, and nothing after the tool");
+  await agent.close();
+});
+
+test("a yield needs persistence to keep the turn in", async () => {
+  const agent = await createFxEngine(options(sourceBackend, undefined));
+  const turn = agent.prompt("hello there");
+  assert.throws(() => turn.yield(), { name: "TypeError", message: "a yield needs persistence to keep the turn in" });
+  for await (const _ of turn) {}
+  assert.equal((await turn.result).stopReason, "end_turn");
+  await agent.close();
 });
 try {
   for (const { name, body } of cases) {

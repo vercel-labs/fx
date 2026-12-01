@@ -4,6 +4,7 @@
 const std = @import("std");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const io_mod = @import("../core/shared/io.zig");
+const runtime_profile = @import("../core/hosts/runtime_profile.zig");
 const jsonrpc = @import("jsonrpc.zig");
 const connection = @import("connection.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
@@ -36,6 +37,8 @@ const Entry = struct {
     from: connection.ConnectionId = connection.no_connection,
     /// The libfx input id a journaled session records the text under.
     input_id: ?[]u8 = null,
+    /// The v2 session log id recorded when an ACP steer enters the queue.
+    v2_input_id: ?u64 = null,
 };
 
 /// Steering drained at one boundary, allocated in the caller's allocator.
@@ -45,6 +48,11 @@ pub const Drained = struct {
     input_ids: []?[]u8 = &.{},
     /// The connection that sent each steer, in the same order.
     senders: []connection.ConnectionId = &.{},
+    v2_input_ids: []?u64 = &.{},
+};
+
+pub const QueuedRequest = struct {
+    v2_input_id: ?u64 = null,
 };
 
 /// A libfx input id: 1 to 128 letters, digits, `.`, `_`, or `-`.
@@ -374,7 +382,17 @@ pub const Runtime = struct {
     /// Queues a libfx input under `input_id`, which no queued entry may share.
     pub fn enqueueInput(self: *Runtime, alloc: Allocator, text: []const u8, input_id: []const u8) InputError!void {
         if (!validInputId(input_id)) return error.InvalidInputId;
-        return self.enqueueEntry(alloc, text, null, connection.no_connection, input_id);
+        return self.enqueueEntry(alloc, text, null, connection.no_connection, input_id, null);
+    }
+
+    pub fn hasInput(self: *Runtime, input_id: []const u8) bool {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        for (self.messages.items) |entry| {
+            const id = entry.input_id orelse continue;
+            if (std.mem.eql(u8, id, input_id)) return true;
+        }
+        return false;
     }
 
     /// Removes the queued input `input_id`. False when it is not queued: the
@@ -393,6 +411,47 @@ pub const Runtime = struct {
         return false;
     }
 
+    /// The queued ACP steer that connection `from` sent with request `request_id`,
+    /// matched as `withdrawRequest` matches it. Null when it is not queued.
+    pub fn findQueuedRequest(self: *Runtime, from: connection.ConnectionId, request_id: RequestId) ?QueuedRequest {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        for (self.messages.items) |entry| {
+            const id = entry.request_id orelse continue;
+            if (!connection.sameConnection(entry.from, from) or !jsonrpc.requestIdsEqual(id, request_id)) continue;
+            return .{ .v2_input_id = entry.v2_input_id };
+        }
+        return null;
+    }
+
+    pub fn collectV2InputIdsChunk(self: *Runtime, start_index: *usize, out: []u64) []const u64 {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        var count: usize = 0;
+        while (start_index.* < self.messages.items.len and count < out.len) {
+            const entry = self.messages.items[start_index.*];
+            start_index.* += 1;
+            if (entry.v2_input_id) |id| {
+                out[count] = id;
+                count += 1;
+            }
+        }
+        return out[0..count];
+    }
+
+    pub fn validateEnqueue(self: *Runtime, text_len: usize) EnqueueError!void {
+        if (text_len == 0) return error.EmptySteeringMessage;
+        if (text_len > max_message_bytes) return error.SteeringMessageTooLarge;
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        if (!self.accepting) return error.SteeringNotActive;
+        if (self.messages.items.len >= max_messages or
+            self.queued_bytes > max_queued_bytes - text_len)
+        {
+            return error.SteeringQueueFull;
+        }
+    }
+
     /// Queues text for the running turn. A supplied request ID is copied and
     /// reported by `finishTurn`, with `from`, the connection that sent it.
     pub fn enqueueRequest(
@@ -402,7 +461,20 @@ pub const Runtime = struct {
         request_id: ?RequestId,
         from: connection.ConnectionId,
     ) EnqueueError!void {
-        return self.enqueueEntry(alloc, text, request_id, from, null) catch |err| switch (err) {
+        return self.enqueueRequestWithV2Id(alloc, text, request_id, from, null);
+    }
+
+    /// Queues text as `enqueueRequest` does, with the v2 session log id the
+    /// steer was accepted under.
+    pub fn enqueueRequestWithV2Id(
+        self: *Runtime,
+        alloc: Allocator,
+        text: []const u8,
+        request_id: ?RequestId,
+        from: connection.ConnectionId,
+        v2_input_id: ?u64,
+    ) EnqueueError!void {
+        return self.enqueueEntry(alloc, text, request_id, from, null, v2_input_id) catch |err| switch (err) {
             // Only an input id can be invalid, and none is given here.
             error.InvalidInputId => unreachable,
             else => |other| other,
@@ -416,6 +488,7 @@ pub const Runtime = struct {
         request_id: ?RequestId,
         from: connection.ConnectionId,
         input_id: ?[]const u8,
+        v2_input_id: ?u64,
     ) InputError!void {
         if (text.len == 0) return error.EmptySteeringMessage;
         if (text.len > max_message_bytes) return error.SteeringMessageTooLarge;
@@ -440,7 +513,13 @@ pub const Runtime = struct {
         const owned_input = if (input_id) |id| try alloc.dupe(u8, id) else null;
         errdefer if (owned_input) |id| alloc.free(id);
         const owned_id = if (request_id) |id| try dupeRequestId(alloc, id) else null;
-        self.messages.appendAssumeCapacity(.{ .text = owned, .request_id = owned_id, .input_id = owned_input, .from = from });
+        self.messages.appendAssumeCapacity(.{
+            .text = owned,
+            .request_id = owned_id,
+            .input_id = owned_input,
+            .from = from,
+            .v2_input_id = v2_input_id,
+        });
         self.queued_bytes += owned.len;
     }
 
@@ -474,6 +553,11 @@ pub const Runtime = struct {
         errdefer result_alloc.free(input_ids);
         const senders = try result_alloc.alloc(connection.ConnectionId, count);
         errdefer result_alloc.free(senders);
+        const v2_input_ids: []?u64 = if (comptime runtime_profile.host.durable_sessions)
+            try result_alloc.alloc(?u64, count)
+        else
+            &.{};
+        errdefer if (comptime runtime_profile.host.durable_sessions) result_alloc.free(v2_input_ids);
         var copied: usize = 0;
         errdefer for (0..copied) |index| {
             result_alloc.free(texts[index]);
@@ -487,6 +571,9 @@ pub const Runtime = struct {
             errdefer if (input_ids[index]) |id| result_alloc.free(id);
             request_ids[index] = if (entry.request_id) |id| try dupeRequestId(result_alloc, id) else null;
             senders[index] = entry.from;
+            if (comptime runtime_profile.host.durable_sessions) {
+                v2_input_ids[index] = entry.v2_input_id;
+            }
             copied += 1;
         }
         // Capacity for every queued request was reserved at enqueue.
@@ -497,7 +584,13 @@ pub const Runtime = struct {
         }
         self.messages.clearRetainingCapacity();
         self.queued_bytes = 0;
-        return .{ .texts = texts, .request_ids = request_ids, .input_ids = input_ids, .senders = senders };
+        return .{
+            .texts = texts,
+            .request_ids = request_ids,
+            .input_ids = input_ids,
+            .senders = senders,
+            .v2_input_ids = v2_input_ids,
+        };
     }
 
     /// Stops accepting steering for the finished turn and reports the
@@ -675,6 +768,9 @@ pub fn freeDrained(alloc: Allocator, drained: Drained) void {
     for (drained.input_ids) |maybe_id| if (maybe_id) |id| alloc.free(id);
     if (drained.input_ids.len > 0) alloc.free(drained.input_ids);
     if (drained.senders.len > 0) alloc.free(drained.senders);
+    if (comptime runtime_profile.host.durable_sessions) {
+        if (drained.v2_input_ids.len > 0) alloc.free(drained.v2_input_ids);
+    }
 }
 
 fn freeEntry(alloc: Allocator, entry: Entry) void {
@@ -1055,4 +1151,31 @@ test "markAnsweredFrom marks one client's steers that started a turn, once" {
 
     try markAnsweredFrom(alloc, &senders, 2, &marked);
     try std.testing.expectEqual(@as(usize, 2), marked.items.len);
+}
+
+test "eb03: steering runtime carries v2_input_id, peeks ids, and withdraws request ids" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    runtime.open(alloc);
+
+    try runtime.enqueueRequestWithV2Id(alloc, "first", .{ .integer = 11 }, 1, 101);
+    try runtime.enqueueRequestWithV2Id(alloc, "second", .{ .string = "req-2" }, 1, 102);
+
+    var chunk_buf: [1]u64 = undefined;
+    var cursor: usize = 0;
+    try std.testing.expectEqualSlices(u64, &.{101}, runtime.collectV2InputIdsChunk(&cursor, &chunk_buf));
+    try std.testing.expectEqualSlices(u64, &.{102}, runtime.collectV2InputIdsChunk(&cursor, &chunk_buf));
+    try std.testing.expectEqual(@as(usize, 0), runtime.collectV2InputIdsChunk(&cursor, &chunk_buf).len);
+
+    try std.testing.expectEqual(@as(?u64, 101), runtime.findQueuedRequest(1, .{ .integer = 11 }).?.v2_input_id);
+    try std.testing.expect(runtime.withdrawRequest(alloc, 1, .{ .integer = 11 }));
+    try std.testing.expect(!runtime.withdrawRequest(alloc, 1, .{ .integer = 11 }));
+    try std.testing.expect(runtime.findQueuedRequest(1, .{ .integer = 11 }) == null);
+
+    const drained = try runtime.takeAll(alloc, alloc, false);
+    defer freeDrained(alloc, drained);
+    try std.testing.expectEqual(@as(usize, 1), drained.texts.len);
+    try std.testing.expectEqualStrings("second", drained.texts[0]);
+    try std.testing.expectEqual(@as(?u64, 102), drained.v2_input_ids[0]);
 }

@@ -53,6 +53,8 @@ pub const Lookup = union(enum) {
 
 pub const Capability = struct {
     context: *anyopaque,
+    /// The agent whose tool call lends this capability: 0 for the main agent, else the subagent's id.
+    agent: u64,
     /// Decides `tool` with `arguments_json` as call `request_id`. May prompt
     /// the user and block until they answer. Allocates in `arena`.
     authorize_fn: *const fn (

@@ -59,6 +59,8 @@ const PLANS: Plan[] = [
 ];
 
 const KIND: Record<Label, "plain" | "steer" | "queue"> = { P: "plain", M: "plain", S1: "steer", S2: "steer", I: "steer", Q1: "queue", Q2: "queue" };
+// The model's NoDelivery: an answer with no sh.fx/delivery result.
+const NO_DELIVERY = "no delivery result";
 const marker = (label: string) => `${label}-mk7`;
 
 function promptParams(sessionId: string, label: Label): Record<string, unknown> {
@@ -73,7 +75,7 @@ function promptParams(sessionId: string, label: Label): Record<string, unknown> 
 function answerOf(response: any): Answer {
   if (response?.error) return { kind: "err", stop: "", delivery: "", code: Number(response.error.code) };
   const meta = response?.result?._meta ?? {};
-  const delivery = meta["sh.fx/steeringDelivery"] ?? "none";
+  const delivery = meta["sh.fx/steeringDelivery"] ?? NO_DELIVERY;
   return { kind: "ok", stop: String(response?.result?.stopReason ?? ""), delivery: String(delivery), code: 0 };
 }
 
@@ -145,6 +147,7 @@ async function runPlan(plan: Plan, dir: string) {
         });
         requestIds.set(label, acp.lastRequestId);
         outstanding.set(label, pendingAnswer);
+        let cut = false;
         if (!running) {
           // No turn runs: the prompt starts one.
           await waitForRequest(requests + 1);
@@ -153,7 +156,10 @@ async function runPlan(plan: Plan, dir: string) {
         } else if (KIND[label] === "steer" && label !== "I" && phase === "gen") {
           // The steer cuts the streaming reply short; the turn's next request holds it.
           await waitFor(`fx to take ${label}`, () => settled || fixture.holds.length > requests);
-          if (!settled) await waitForRequest(requests + 1);
+          if (!settled) {
+            await waitForRequest(requests + 1);
+            cut = true;
+          }
         } else if (KIND[label] === "queue") {
           await waitFor(`fx to queue ${label}`, () => settled || fixture.queuedPrompts() > promptsBefore);
         } else {
@@ -161,7 +167,14 @@ async function runPlan(plan: Plan, dir: string) {
           await waitFor(`fx to take ${label}`, () => settled || fixture.queuedSteers() > steersBefore);
         }
         if (settled) outstanding.delete(label);
-        observe("send", label, { answers: true, ctx: currentCtx() });
+        if (cut) {
+          // In the model the steer ends the stream and waits, and the turn's
+          // next request takes it (ReplyEnd with steers waiting).
+          observe("send", label, { answers: true });
+          observe("reply_end", "none", { ctx: currentCtx() });
+        } else {
+          observe("send", label, { answers: true, ctx: currentCtx() });
+        }
       } else if (step.op === "tool") {
         fixture.holds[holdIndex - 1]!.end("tool");
         const files = fixture.toolFiles(fixture.toolCount);
@@ -271,7 +284,7 @@ function syntheticTrace(): Observation[] {
     step("stream_end", "none", null, null),
     step("reply_end", "none", null, null),
     step("stop_input", "none", null, null),
-    step("finish", "none", { P: ok("end_turn", "none"), S1: ok("end_turn", "absorbed") }, null),
+    step("finish", "none", { P: ok("end_turn", NO_DELIVERY), S1: ok("end_turn", "absorbed") }, null),
   ];
 }
 

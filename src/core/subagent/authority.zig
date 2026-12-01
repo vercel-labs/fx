@@ -7,8 +7,10 @@ const session_permission_state = @import("../permissions/session_permission_stat
 const session_store = @import("../session/session_store.zig");
 const types = @import("../shared/types.zig");
 const profiles = @import("../profiles/profiles.zig");
+const profile_paths = @import("../shared/profile_paths.zig");
 const started_with_mod = @import("../profiles/started_with.zig");
 const tool_placement = @import("../config/tool_placement.zig");
+const tool_admission = @import("../tooling/tool_admission.zig");
 const toolbox = @import("../tooling/toolbox.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -302,24 +304,45 @@ pub const ProfileCache = struct {
         const facts = try started_with_mod.dupe(arena, saved);
         var profile = started_with_mod.toProfile(facts, try arena.dupe(u8, name));
         var prompt: []const u8 = "none";
-        if (saved.source != .builtin) {
-            const roots = try profiles.Roots.init(
-                arena,
-                if (saved.source == .home) home else null,
-                if (saved.source == .project) workspace_root else null,
-            );
-            var failure: ?[]const u8 = null;
-            if (profiles.load(arena, roots, name, &failure)) |loaded| {
-                // With one folder to look in, only a built-in of the same name can answer instead.
-                if (loaded.source == saved.source) {
-                    profile.prompt = loaded.prompt;
-                    profile.prompt_mode = loaded.prompt_mode;
-                    prompt = "read";
-                } else prompt = "not_in_source";
-            } else |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => prompt = "not_loaded",
-            }
+        switch (saved.source) {
+            .builtin => {},
+            .mod => {
+                if (saved.mod_name) |mod_name| {
+                    const mods_dir = if (home) |h| try profile_paths.modsDir(arena, h) else null;
+                    var failure: ?[]const u8 = null;
+                    if (profiles.loadFromMod(arena, mods_dir, mod_name, name, &failure)) |loaded| {
+                        profile.prompt = loaded.prompt;
+                        profile.prompt_mode = loaded.prompt_mode;
+                        prompt = "read";
+                    } else |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => prompt = "not_loaded",
+                    }
+                } else {
+                    prompt = "not_in_source";
+                }
+            },
+            .home, .project => {
+                var roots = try profiles.Roots.init(
+                    arena,
+                    if (saved.source == .home) home else null,
+                    if (saved.source == .project) workspace_root else null,
+                );
+                // Restore reads only the saved source, never mods.
+                roots.mods_dir = null;
+                var failure: ?[]const u8 = null;
+                if (profiles.load(arena, roots, name, &failure)) |loaded| {
+                    // With one folder to look in, only a built-in of the same name can answer instead.
+                    if (loaded.source == saved.source) {
+                        profile.prompt = loaded.prompt;
+                        profile.prompt_mode = loaded.prompt_mode;
+                        prompt = "read";
+                    } else prompt = "not_in_source";
+                } else |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => prompt = "not_loaded",
+                }
+            },
         }
         held.* = .{ .arena = next, .profile = profile };
         self.clearFailure(child_id);
@@ -630,11 +653,7 @@ pub fn decideToolAuthority(
         return .unavailable;
     }
     if (live.permission_mode == .yolo) return .allow;
-    const permission_name = if (target_kind == .command_cwd and
-        std.mem.eql(u8, tool_name, "shell"))
-        "terminal"
-    else
-        tool_name;
+    const permission_name = tool_admission.permissionNameForTool(tool_name, target_kind);
     return switch (try permissions.ruleDecisionFor(
         alloc,
         live.rules,
@@ -677,7 +696,7 @@ fn hostGeneration(
     mcp_view: ?*const mcp_access.View,
 ) u64 {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    hash.update("fx.subagent.host-authority.v3\x00");
+    hash.update("fx.subagent.host-authority.v4\x00");
     for (tools) |tool| hashString(&hash, tool);
     for (integrations) |integration| hashString(&hash, integration);
     for (rules.rules) |rule| {
@@ -688,6 +707,7 @@ fn hostGeneration(
     for (grants) |grant| {
         hashString(&hash, grant.tool_name);
         hashString(&hash, grant.target_path);
+        hashU64(&hash, grant.shell_epoch);
     }
     hashU64(&hash, permission_state.version);
     hashU64(&hash, permission_state.next_generation);
@@ -898,7 +918,7 @@ test "a session approval lets an asked action run, and never a tool the child la
     const arena = arena_state.allocator();
     const target = "/tmp/workspace/app/page.tsx";
     // The grants a file change's approval offers: the workspace tree.
-    const approved = try permissions.suggestedSessionGrants(arena, "/tmp/workspace", "write_file", target, .path_create_parent);
+    const approved = try permissions.suggestedSessionGrants(arena, "/tmp/workspace", "write_file", target, .path_create_parent, 0);
     const asking = LiveAuthority{
         .generation = 1,
         .root_id = "root",
@@ -942,12 +962,157 @@ test "a session approval lets an asked action run, and never a tool the child la
     );
 }
 
+test "FXC-2119: decideToolAuthority maps shell run to run_command and shell interact/stop to terminal" {
+    const alloc = std.testing.allocator;
+    const workspace = "/tmp/workspace";
+    const run_target = "/tmp/workspace::echo hello";
+    const cases = [_]struct {
+        label: []const u8,
+        rules: [2]types.PermissionRule,
+        expected_run: ToolAuthorityDecision,
+        expected_terminal: ToolAuthorityDecision,
+    }{
+        .{
+            .label = "allow terminal, deny run_command",
+            .rules = .{
+                .{ .permission = @constCast("terminal"), .pattern = @constCast("*"), .action = .allow },
+                .{ .permission = @constCast("run_command"), .pattern = @constCast("*"), .action = .deny },
+            },
+            .expected_run = .deny,
+            .expected_terminal = .allow,
+        },
+        .{
+            .label = "deny terminal, allow run_command",
+            .rules = .{
+                .{ .permission = @constCast("terminal"), .pattern = @constCast("*"), .action = .deny },
+                .{ .permission = @constCast("run_command"), .pattern = @constCast("*"), .action = .allow },
+            },
+            .expected_run = .allow,
+            .expected_terminal = .deny,
+        },
+        .{
+            .label = "ask terminal, allow run_command",
+            .rules = .{
+                .{ .permission = @constCast("terminal"), .pattern = @constCast("*"), .action = .ask },
+                .{ .permission = @constCast("run_command"), .pattern = @constCast("*"), .action = .allow },
+            },
+            .expected_run = .allow,
+            .expected_terminal = .ask,
+        },
+        .{
+            .label = "allow terminal, ask run_command",
+            .rules = .{
+                .{ .permission = @constCast("terminal"), .pattern = @constCast("*"), .action = .allow },
+                .{ .permission = @constCast("run_command"), .pattern = @constCast("*"), .action = .ask },
+            },
+            .expected_run = .ask,
+            .expected_terminal = .allow,
+        },
+    };
+    for (cases) |case| {
+        var rules = case.rules;
+        const live = LiveAuthority{
+            .generation = 1,
+            .root_id = "root",
+            .tools = &.{"shell"},
+            .integrations = &.{},
+            .rules = .{ .rules = &rules },
+            .grants = &.{},
+            .permission_mode = .ask,
+        };
+        try std.testing.expectEqual(
+            case.expected_run,
+            try decideToolAuthority(alloc, live, workspace, "shell", run_target, .command_cwd),
+        );
+        // shell interact and shell stop both arrive with target_kind = .none
+        try std.testing.expectEqual(
+            case.expected_terminal,
+            try decideToolAuthority(alloc, live, workspace, "shell", "", .none),
+        );
+    }
+}
+
+test "FXC-2262: decideToolAuthority separates run_command and terminal grants and maps renamed command tools" {
+    const shell_snapshot = @import("../terminal/shell_snapshot.zig");
+    const alloc = std.testing.allocator;
+    const workspace = "/tmp/workspace";
+    const run_target = "/tmp/workspace::echo hi";
+    const epoch = shell_snapshot.processOwner().approvalEpoch();
+
+    const run_grant = [_]types.PermissionGrant{
+        .{ .tool_name = @constCast("run_command"), .target_path = @constCast("echo hi"), .shell_epoch = epoch },
+    };
+    const live_run_grant = LiveAuthority{
+        .generation = 1,
+        .root_id = "root",
+        .tools = &.{"shell"},
+        .integrations = &.{},
+        .rules = .{},
+        .grants = &run_grant,
+        .permission_mode = .ask,
+    };
+    try std.testing.expectEqual(
+        ToolAuthorityDecision.allow,
+        try decideToolAuthority(alloc, live_run_grant, workspace, "shell", run_target, .command_cwd),
+    );
+    try std.testing.expectEqual(
+        ToolAuthorityDecision.ask,
+        try decideToolAuthority(alloc, live_run_grant, workspace, "shell", "", .none),
+    );
+
+    const terminal_grant = [_]types.PermissionGrant{
+        .{ .tool_name = @constCast("terminal"), .target_path = @constCast("*"), .shell_epoch = epoch },
+    };
+    const live_terminal_grant = LiveAuthority{
+        .generation = 1,
+        .root_id = "root",
+        .tools = &.{"shell"},
+        .integrations = &.{},
+        .rules = .{},
+        .grants = &terminal_grant,
+        .permission_mode = .ask,
+    };
+    try std.testing.expectEqual(
+        ToolAuthorityDecision.ask,
+        try decideToolAuthority(alloc, live_terminal_grant, workspace, "shell", run_target, .command_cwd),
+    );
+    try std.testing.expectEqual(
+        ToolAuthorityDecision.allow,
+        try decideToolAuthority(alloc, live_terminal_grant, workspace, "shell", "", .none),
+    );
+
+    // A renamed command-authority tool with .command_cwd maps to run_command/bash,
+    // not to its tool name or terminal; with .none it uses its own name.
+    var renamed_rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("terminal"), .pattern = @constCast("*"), .action = .allow },
+        .{ .permission = @constCast("custom_exec"), .pattern = @constCast("*"), .action = .allow },
+        .{ .permission = @constCast("run_command"), .pattern = @constCast("*"), .action = .deny },
+    };
+    const live_renamed = LiveAuthority{
+        .generation = 1,
+        .root_id = "root",
+        .tools = &.{"custom_exec"},
+        .integrations = &.{},
+        .rules = .{ .rules = &renamed_rules },
+        .grants = &.{},
+        .permission_mode = .ask,
+    };
+    try std.testing.expectEqual(
+        ToolAuthorityDecision.deny,
+        try decideToolAuthority(alloc, live_renamed, workspace, "custom_exec", run_target, .command_cwd),
+    );
+    try std.testing.expectEqual(
+        ToolAuthorityDecision.allow,
+        try decideToolAuthority(alloc, live_renamed, workspace, "custom_exec", "", .none),
+    );
+}
+
 test "narrowing an MCP view to a profile's servers leaves it whole when an allocation fails" {
     const Narrow = struct {
         fn run(alloc: Allocator, profile: *const profiles.Profile) !void {
             var servers = [_]mcp_access.ServerIdentity{
-                .{ .name = @constCast("github"), .source = .profile, .scope = .profile, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 },
-                .{ .name = @constCast("slack"), .source = .profile, .scope = .profile, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 },
+                .{ .name = @constCast("github") },
+                .{ .name = @constCast("slack") },
             };
             var tools = [_]mcp_access.ToolIdentity{
                 .{ .name = @constCast("github_issue"), .server_name = @constCast("github") },
@@ -1132,8 +1297,8 @@ test "a subagent's profile narrows its tools, integrations, MCP view, and mode, 
     const Host = struct {
         fn resolve(_: ?*anyopaque, alloc: Allocator, root_id: []const u8) HostResolveError!HostAuthority {
             var servers = [_]mcp_access.ServerIdentity{
-                .{ .name = @constCast("github"), .source = .profile, .scope = .profile, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 },
-                .{ .name = @constCast("slack"), .source = .profile, .scope = .profile, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 },
+                .{ .name = @constCast("github") },
+                .{ .name = @constCast("slack") },
             };
             var tools = [_]mcp_access.ToolIdentity{
                 .{ .name = @constCast("github_issue"), .server_name = @constCast("github") },
@@ -1222,7 +1387,7 @@ test "a profile that sets tools or MCP servers decides them from fx's own, and o
             var servers: [2]mcp_access.ServerIdentity = undefined;
             var server_tools: [2]mcp_access.ToolIdentity = undefined;
             for (server_names, 0..) |name, index| {
-                servers[index] = .{ .name = @constCast(name), .source = .profile, .scope = .profile, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 };
+                servers[index] = .{ .name = @constCast(name) };
                 server_tools[index] = .{ .name = @constCast(if (std.mem.eql(u8, name, "github")) "github_issue" else "slack_post"), .server_name = @constCast(name) };
             }
             const view = mcp_access.View{
@@ -1537,8 +1702,8 @@ const LiveHost = struct {
     fn resolve(raw: ?*anyopaque, alloc: Allocator, root_id: []const u8) HostResolveError!HostAuthority {
         const self: *const LiveHost = @ptrCast(@alignCast(raw.?));
         var servers = [_]mcp_access.ServerIdentity{
-            .{ .name = @constCast("github"), .source = .profile, .scope = .profile, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 },
-            .{ .name = @constCast("slack"), .source = .profile, .scope = .profile, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 },
+            .{ .name = @constCast("github") },
+            .{ .name = @constCast("slack") },
         };
         var tools = [_]mcp_access.ToolIdentity{
             .{ .name = @constCast("github_issue"), .server_name = @constCast("github") },
@@ -1811,6 +1976,49 @@ test "a saved profile reads its prompt from the folder of the source it started 
     try std.testing.expectEqualStrings("Mine.", (try elsewhere.get("mine", "reviewer", .{ .source = .home })).prompt);
 }
 
+test "a child started from a mod restores its prompt from that mod only" {
+    if (comptime @import("build_options").libfx) return error.SkipZigTest;
+    const mods_mod = @import("../mods/mods.zig");
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try profiles.writeTestFile(tmp.dir, "home/.fx/agents/reviewer/profile.json", "{\"description\": \"Home\"}");
+    try profiles.writeTestFile(tmp.dir, "home/.fx/agents/reviewer/prompt.md", "Home prompt.");
+    try profiles.writeTestFile(tmp.dir, "src-alpha/mod.json", "{\"name\":\"alpha\",\"version\":\"1.0.0\"}");
+    try profiles.writeTestFile(tmp.dir, "src-alpha/agents/reviewer/profile.json", "{\"description\": \"Alpha\"}");
+    try profiles.writeTestFile(tmp.dir, "src-alpha/agents/reviewer/prompt.md", "Alpha v1 prompt.");
+    try profiles.writeTestFile(tmp.dir, "src-beta/mod.json", "{\"name\":\"beta\",\"version\":\"1.0.0\"}");
+    try profiles.writeTestFile(tmp.dir, "src-beta/agents/reviewer/profile.json", "{\"description\": \"Beta\"}");
+    try profiles.writeTestFile(tmp.dir, "src-beta/agents/reviewer/prompt.md", "Beta prompt.");
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/mods");
+    const fx_home = try io_mod.dirRealpathAlloc(arena, tmp.dir, "home");
+    const mods_dir = try std.Io.Dir.path.join(arena, &.{ fx_home, ".fx", "mods" });
+    try std.testing.expect((try mods_mod.add(arena, mods_dir, "alpha", try io_mod.dirRealpathAlloc(arena, tmp.dir, "src-alpha"))) == .ok);
+    try std.testing.expect((try mods_mod.add(arena, mods_dir, "beta", try io_mod.dirRealpathAlloc(arena, tmp.dir, "src-beta"))) == .ok);
+
+    var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = fx_home, .workspace_root = null } };
+    defer cache.deinit();
+    // Even though home and beta also define `reviewer`, `alpha` restores its own prompt.
+    try std.testing.expectEqualStrings("Alpha v1 prompt.", (try cache.get("kid-a", "reviewer", .{ .source = .mod, .mod_name = "alpha" })).prompt);
+
+    // Updating `alpha` applies to a subsequent restore.
+    try profiles.writeTestFile(tmp.dir, "src-alpha/mod.json", "{\"name\":\"alpha\",\"version\":\"2.0.0\"}");
+    try profiles.writeTestFile(tmp.dir, "src-alpha/agents/reviewer/prompt.md", "Alpha v2 prompt.");
+    try std.testing.expect((try mods_mod.update(arena, mods_dir, "alpha", try io_mod.dirRealpathAlloc(arena, tmp.dir, "src-alpha"))) == .ok);
+    try std.testing.expectEqualStrings("Alpha v2 prompt.", (try cache.get("kid-a2", "reviewer", .{ .source = .mod, .mod_name = "alpha" })).prompt);
+
+    // Disabling `alpha` keeps the child working with saved tools and empty prompt.
+    try std.testing.expect((try mods_mod.setOn(arena, mods_dir, "alpha", false)) == .ok);
+    const disabled = try cache.get("kid-off", "reviewer", .{ .source = .mod, .mod_name = "alpha", .tools = &.{"read_file"} });
+    try std.testing.expectEqualStrings("", disabled.prompt);
+    try std.testing.expect(profiles.setsTools(disabled));
+}
+
 test "a profile that could not be loaded keeps its message until a load works" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -1865,7 +2073,7 @@ test "a child's integrations follow the mode it runs in, not its host's: a deny 
     const Host = struct {
         fn resolve(_: ?*anyopaque, alloc: Allocator, root_id: []const u8) HostResolveError!HostAuthority {
             var servers = [_]mcp_access.ServerIdentity{
-                .{ .name = @constCast("github"), .source = .profile, .scope = .profile, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 },
+                .{ .name = @constCast("github") },
             };
             var tools = [_]mcp_access.ToolIdentity{
                 .{ .name = @constCast("github_issue"), .server_name = @constCast("github") },
@@ -1924,4 +2132,15 @@ test "a child's integrations follow the mode it runs in, not its host's: a deny 
     defer in_full.deinit(alloc);
     try std.testing.expectEqual(types.PermissionMode.yolo, in_full.permission_mode);
     try std.testing.expectEqual(@as(usize, 2), in_full.integrations.len);
+}
+
+test "a host generation changes when only a grant's shell epoch changes" {
+    const tools = [_][]const u8{"read_file"};
+    const rules: types.PermissionRuleSet = .{};
+    const state: session_permission_state.State = .{};
+    const made_at_zero = [_]types.PermissionGrant{.{ .tool_name = @constCast("bash"), .target_path = @constCast("npm test"), .shell_epoch = 0 }};
+    const made_at_one = [_]types.PermissionGrant{.{ .tool_name = @constCast("bash"), .target_path = @constCast("npm test"), .shell_epoch = 1 }};
+
+    try std.testing.expect(hostGeneration(&tools, &.{}, rules, &made_at_zero, state, null) !=
+        hostGeneration(&tools, &.{}, rules, &made_at_one, state, null));
 }

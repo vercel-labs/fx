@@ -44,6 +44,15 @@ specs="${*:-$all}"
 work="$(mktemp -d "${TMPDIR:-/tmp}/session-manager-tlc.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 
+# A spec whose own config cannot hold the whole state space keeps a second,
+# smaller config for the properties that need one; both must pass.
+extra_configs() {
+    case "$1" in
+        Catalog) echo "Catalog.mutants" ;;
+        *) ;;
+    esac
+}
+
 status=0
 for spec in $specs; do
     echo "== $spec"
@@ -56,5 +65,14 @@ for spec in $specs; do
         -config "$spec.cfg" "$spec.tla"; then
         status=1
     fi
+    for config in $(extra_configs "$spec"); do
+        echo "== $spec ($config)"
+        if ! "$java" -XX:+UseParallelGC -cp "$jar" tlc2.TLC \
+            -deadlock -workers auto -cleanup \
+            -metadir "$work/$config" \
+            -config "$config.cfg" "$spec.tla"; then
+            status=1
+        fi
+    done
 done
 exit "$status"

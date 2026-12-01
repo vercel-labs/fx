@@ -1,12 +1,18 @@
 import { describe, expect, test } from "bun:test";
-import { copyFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer, connect as netConnect, type AddressInfo, type Socket } from "node:net";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, REPO_ROOT, runFx } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, REPO_ROOT, runFx } from "../evals/eval-helpers";
 import { completion, neverAnswers, stallsAfterFirstChunk, toolCompletion, createConfiguredProviderFixture as fixture } from "./fixtures/chat-completions";
 import * as messagesFake from "./fixtures/anthropic-messages";
 import * as responsesFake from "./fixtures/responses";
-import { committedRootTurns, logLines, rootSessionIds, waitForRootTurnCommitted } from "./saved-sessions";
-import { reviewedActionEvidence } from "./tmux-helpers";
+import { makePrivateCa } from "./fixtures/private-ca";
+import { holdChildAnswer, logLines, rootSessionIds, savedText } from "./saved-sessions";
+import { TmuxSession, reviewedActionEvidence, tmuxAvailable, shellQuote } from "./tmux-helpers";
+import { collectFiles, installCommandHelper, ipv6LoopbackAvailable, waitForCondition } from "./fixtures/shared-helpers";
+import { waitForNewTraceReport } from "./trace-report";
 
 async function withReasoning(response: Response, ...deltas: Record<string, unknown>[]) {
   const prefix = deltas.map(delta => `data: ${JSON.stringify({ choices: [{ index: 0, delta }] })}\n\n`).join("");
@@ -31,6 +37,13 @@ function cutToolCall(model: string, command: string) {
   ];
   return new Response(chunks.map(value => `data: ${JSON.stringify(value)}\n\n`).join("") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
 }
+
+// A Chat Completions stream sent as given, with or without the closing [DONE].
+function chatStream(chunks: unknown[], done = true) {
+  return new Response(chunks.map(value => `data: ${JSON.stringify(value)}\n\n`).join("") + (done ? "data: [DONE]\n\n" : ""), { headers: { "content-type": "text/event-stream" } });
+}
+
+const streamUsage = { prompt_tokens: 12, completion_tokens: 3, total_tokens: 15 };
 
 /** A request from a subagent, which has no subagent tool of its own. */
 function isChildRequest(body: any): boolean {
@@ -72,6 +85,29 @@ describe("configured providers", () => {
     } finally { f.close(); }
   }, 45000);
 
+  test.skipIf(!ipv6LoopbackAvailable())("a connection whose base_url is http://[::1]:<port>/v1 answers fx ask over the IPv6 loopback address", async () => {
+    const f = fixture();
+    const hosts: string[] = [];
+    const server = Bun.serve({
+      hostname: "::1", port: 0,
+      async fetch(request) {
+        hosts.push(`${new URL(request.url).pathname} ${request.headers.get("host")}`);
+        return completion((await request.json() as any).model, "answered on [::1]");
+      },
+    });
+    try {
+      f.settings.providers.local.base_url = `http://[::1]:${server.port}/v1`;
+      f.save();
+      const result = await runFx(["ask", "--json", "--no-save", "hello"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      expect(result.stderr).toBe("");
+      expect(result.code).toBe(0);
+      expect(JSON.parse(result.stdout).output).toBe("answered on [::1]");
+      expect(hosts).toEqual([`/v1/chat/completions [::1]:${server.port}`]);
+      // Nothing went to the fixture's own server on 127.0.0.1.
+      expect(f.requests).toEqual([]);
+    } finally { server.stop(true); f.close(); }
+  }, 25000);
+
   test("reasoning-only completion after silent tools reaches the continuation request", async () => {
     let calls = 0;
     const f = fixture(body => {
@@ -94,34 +130,82 @@ describe("configured providers", () => {
     } finally { f.close(); }
   }, 25000);
 
-  test("a tool call cut off by the provider's own limit is resent once with fx's limit", async () => {
+  test("a tool call cut off by the provider's own limit is asked for again in smaller steps with fx's limit", async () => {
     let calls = 0;
-    const f = fixture(body => ++calls === 1 ? cutToolCall(body.model, "printf ran > cut.txt") : completion(body.model, "finished after the resend"));
+    const f = fixture(body => ++calls === 1 ? cutToolCall(body.model, "printf ran > cut.txt") : completion(body.model, "finished after the note"));
     try {
       // No limit in the metadata, so the first request names none.
       (f.settings.providers.local.model_metadata as any)["local-model"] = { context_window: 262144, supports_tool_use: true };
       f.save();
       const result = await runFx(["ask", "--json", "--no-save", "Run the command"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
       if (result.code !== 0) throw new Error(result.stdout + result.stderr);
-      expect(JSON.parse(result.stdout).final_output).toBe("finished after the resend");
+      expect(JSON.parse(result.stdout).final_output).toBe("finished after the note");
       expect(f.requests).toHaveLength(2);
       expect(f.requests[0].body.max_tokens).toBeUndefined();
       expect(f.requests[1].body.max_tokens).toBe(32768);
-      expect(JSON.stringify(f.requests[1].body.messages)).not.toContain("call-cut");
-      expect(result.stderr).toContain("Retrying with a higher limit.");
+      const resent = JSON.stringify(f.requests[1].body.messages);
+      expect(resent).not.toContain("call-cut");
+      expect(resent).toContain("Your last reply reached its output limit before its tool call to shell was complete, so fx did not run it.");
+      expect(result.stderr).toContain("Asking the model to do it in smaller steps. The next requests allow 32768 output tokens.");
       expect(existsSync(join(f.workspace, "cut.txt"))).toBe(false);
     } finally { f.close(); }
   }, 25000);
 
-  test("a tool call cut off at the model's own limit is not resent when that would repeat the request", async () => {
+  test("the text a cut reply streamed before its cut call reaches the next request intact", async () => {
+    // The stream's buffer is freed before the next request; a borrowed copy
+    // sent freed bytes, and a real provider answered HTTP 400.
+    const said = "I will write the whole file in one call now.";
     let calls = 0;
-    const f = fixture(body => ++calls === 1 ? cutToolCall(body.model, "printf ran > cut.txt") : completion(body.model, "a resend must not be sent"));
+    const f = fixture(async body => ++calls === 1
+      ? withReasoning(cutToolCall(body.model, "printf ran > cut.txt"), { content: said })
+      : completion(body.model, "finished after the note"));
     try {
       const result = await runFx(["ask", "--json", "--no-save", "Run the command"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
-      expect(result.code).toBe(1);
-      expect(f.requests).toHaveLength(1);
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(f.requests).toHaveLength(2);
+      const messages = f.requests[1].body.messages as any[];
+      expect(messages.at(-2).role).toBe("assistant");
+      expect(messages.at(-2).content).toBe(said);
+      expect(messages.at(-1).role).toBe("user");
+      expect(JSON.stringify(messages.at(-1))).toContain("before its tool call to shell was complete, so fx did not run it.");
+      expect(existsSync(join(f.workspace, "cut.txt"))).toBe(false);
+    } finally { f.close(); }
+  }, 25000);
+
+  test("a cut reply with only reasoning and a cut call sends its note alone", async () => {
+    // The reasoning led to the cut, so it is not sent again.
+    const detail = { type: "reasoning.text", text: "Plan the long write.", signature: "cut-signature", format: "anthropic-claude-v1", index: 0 };
+    let calls = 0;
+    const f = fixture(async body => ++calls === 1
+      ? withReasoning(cutToolCall(body.model, "printf ran > cut.txt"), { reasoning_details: [detail] })
+      : completion(body.model, "finished after the note"));
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "Run the command"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(f.requests).toHaveLength(2);
+      const messages = f.requests[1].body.messages as any[];
+      expect(messages.at(-1).role).toBe("user");
+      expect(JSON.stringify(messages.at(-1))).toContain("before its tool call to shell was complete, so fx did not run it.");
+      expect(messages.some((message) => message.role === "assistant")).toBe(false);
+      expect(JSON.stringify(messages)).not.toContain("cut-signature");
+      expect(existsSync(join(f.workspace, "cut.txt"))).toBe(false);
+    } finally { f.close(); }
+  }, 25000);
+
+  test("a tool call cut off at the model's own limit is asked for again in smaller steps at that limit", async () => {
+    let calls = 0;
+    const f = fixture(body => ++calls === 1 ? cutToolCall(body.model, "printf ran > cut.txt") : completion(body.model, "finished after the note"));
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "Run the command"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(JSON.parse(result.stdout).final_output).toBe("finished after the note");
+      expect(f.requests).toHaveLength(2);
+      // The model's own limit is not fx's to raise.
       expect(f.requests[0].body.max_tokens).toBe(8192);
-      expect(result.stderr).toContain("so I did not run them");
+      expect(f.requests[1].body.max_tokens).toBe(8192);
+      expect(JSON.stringify(f.requests[1].body.messages)).toContain("reached the output limit of 8192 tokens before its tool call to shell was complete");
+      expect(result.stderr).toContain("Asking the model to do it in smaller steps.");
+      expect(result.stderr).not.toContain("The next requests allow");
       expect(existsSync(join(f.workspace, "cut.txt"))).toBe(false);
     } finally { f.close(); }
   }, 25000);
@@ -208,6 +292,91 @@ describe("configured providers", () => {
       expect(f.requests).toHaveLength(1);
     } finally { f.close(); }
   });
+
+  // Shapes that OpenAI-compatible servers send in otherwise valid replies.
+  const benignStreams: Record<string, { usage: boolean; respond(model: string): Response }> = {
+    "an empty model in every chunk": { usage: true, respond: () => chatStream([
+      { id: "chat-local", model: "", choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }] },
+      { id: "chat-local", model: "", choices: [{ index: 0, delta: { content: "streamed reply" } }] },
+      { id: "chat-local", model: "", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+      { id: "chat-local", model: "", choices: [], usage: streamUsage },
+    ]) },
+    "an empty legacy function_call on the finish chunk": { usage: true, respond: model => chatStream([
+      { id: "chat-local", model, choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }] },
+      { id: "chat-local", model, choices: [{ index: 0, delta: { content: "streamed reply" }, finish_reason: null }] },
+      { id: "chat-local", model, choices: [{ index: 0, delta: { content: "", role: "assistant", function_call: { name: "", arguments: "" } }, finish_reason: "stop" }], usage: streamUsage },
+    ]) },
+    "no [DONE] after the finished choice": { usage: false, respond: model => chatStream([
+      { id: "chat-local", model, choices: [{ index: 0, delta: { role: "assistant", content: "streamed reply" }, finish_reason: null }] },
+      { id: "chat-local", model, choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: "stop" }] },
+    ], false) },
+    "no [DONE] after the usage trailer": { usage: true, respond: model => chatStream([
+      { id: "chat-local", model, choices: [{ index: 0, delta: { role: "assistant", content: "streamed reply" }, finish_reason: null }] },
+      { id: "chat-local", model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+      { id: "chat-local", model, choices: [], usage: streamUsage },
+    ], false) },
+    "a usage trailer choice without finish_reason": { usage: true, respond: model => chatStream([
+      { id: "chat-local", model, choices: [{ index: 0, delta: { role: "assistant", content: "streamed reply" }, finish_reason: null }] },
+      { id: "chat-local", model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+      { id: "chat-local", model, choices: [{ index: 0, delta: {} }], usage: streamUsage },
+    ]) },
+    "a usage trailer choice with a null finish_reason": { usage: true, respond: model => chatStream([
+      { id: "chat-local", model, choices: [{ index: 0, delta: { role: "assistant", content: "streamed reply" }, finish_reason: null }] },
+      { id: "chat-local", model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+      { id: "chat-local", model, choices: [{ index: 0, delta: {}, finish_reason: null }], usage: streamUsage },
+    ]) },
+    "all of them in one reply": { usage: true, respond: () => chatStream([
+      { id: "chat-local", model: "", choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }] },
+      { id: "chat-local", model: "", choices: [{ index: 0, delta: { content: "streamed reply" } }] },
+      { id: "chat-local", model: "", choices: [{ index: 0, delta: { content: "", role: "assistant", function_call: { name: "", arguments: "" } }, finish_reason: "stop" }] },
+      { id: "chat-local", model: "", choices: [{ index: 0, delta: {} }], usage: streamUsage },
+    ], false) },
+  };
+
+  test.each(Object.keys(benignStreams))("accepts a reply with %s", async shape => {
+    const f = fixture(body => benignStreams[shape].respond(body.model));
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(result.stderr).toBe("");
+      const parsed = JSON.parse(result.stdout);
+      expect(parsed.final_output).toBe("streamed reply");
+      if (benignStreams[shape].usage) expect(parsed.usage).toMatchObject({ input_tokens: 12, output_tokens: 3 });
+      expect(f.requests).toHaveLength(1);
+      expect(f.requests[0].body.model).toBe("local-model");
+    } finally { f.close(); }
+  }, 25000);
+
+  // The relaxed shapes keep their strict neighbors: a cut-off stream, a legacy
+  // call that says something, and late content in a trailer still fail the turn.
+  const brokenStreams: Record<string, { failure: string; respond(model: string): Response }> = {
+    "a stream that ends before finish_reason": { failure: "IncompleteStream", respond: model => chatStream([
+      { id: "chat-local", model, choices: [{ index: 0, delta: { role: "assistant", content: "cut reply" }, finish_reason: null }] },
+    ], false) },
+    "a finish event cut before its blank line": { failure: "IncompleteStream", respond: model => new Response(
+      `data: ${JSON.stringify({ id: "chat-local", model, choices: [{ index: 0, delta: { role: "assistant", content: "cut reply" }, finish_reason: null }] })}\n\n` +
+      `data: ${JSON.stringify({ id: "chat-local", model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}`,
+      { headers: { "content-type": "text/event-stream" } }) },
+    "a populated legacy function_call": { failure: "InvalidChunk", respond: model => chatStream([
+      { id: "chat-local", model, choices: [{ index: 0, delta: { role: "assistant", content: "reply" }, finish_reason: null }] },
+      { id: "chat-local", model, choices: [{ index: 0, delta: { function_call: { name: "read_file", arguments: "{}" } }, finish_reason: "stop" }] },
+    ]) },
+    "late content in a usage trailer without finish_reason": { failure: "InconsistentFinishReason", respond: model => chatStream([
+      { id: "chat-local", model, choices: [{ index: 0, delta: { role: "assistant", content: "reply" }, finish_reason: null }] },
+      { id: "chat-local", model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+      { id: "chat-local", model, choices: [{ index: 0, delta: { content: "late" } }], usage: streamUsage },
+    ]) },
+  };
+
+  test.each(Object.keys(brokenStreams))("fails the turn on %s without resending", async shape => {
+    const f = fixture(body => brokenStreams[shape].respond(body.model));
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      expect(result.code).toBe(1);
+      expect(result.stdout + result.stderr).toContain(brokenStreams[shape].failure);
+      expect(f.requests).toHaveLength(1);
+    } finally { f.close(); }
+  }, 25000);
 
   test("CLI selection persists a configured name and uses only its credential", async () => {
     const f = fixture();
@@ -376,20 +545,23 @@ describe("configured providers", () => {
     const childModel = mode === "inherited" ? "local-model" : mode === "override" ? "child-model" : "unknown-model";
     const f = fixture(async body => {
       if (isChildRequest(body)) {
-        // A report that arrives while the parent's first turn runs joins that
-        // turn, so the child answers only once that turn is saved.
-        await waitForRootTurnCommitted(f.home);
+        const refused = await hold.wait();
+        if (refused) return refused;
         return completion(body.model, "child reply");
       }
       if (isReportTurn(body)) return completion(body.model, "report handled");
       if (body.messages.some((message: any) => message.role === "tool")) return completion(body.model, "parent reply");
       return toolCompletion(body.model, "subagent", { request: { action: "message", agent: "helper", message: "child-marker", ...(mode === "inherited" ? {} : { model: childModel }) } });
     });
+    // The child answers only once the parent has saved the turn that sent its
+    // message, so its report starts the next turn instead of joining that one.
+    const hold = holdChildAnswer(f.home);
     f.settings.providers.local.model_metadata["local-model"].max_output_tokens = 512;
     (f.settings.providers.local.model_metadata as any)["child-model"] = { context_window: 32768, max_output_tokens: 1024, supports_tool_use: true };
     f.save();
     try {
       const result = await runFx(["ask", "--json", "Delegate a task"], { cwd: f.workspace, env: f.env, timeoutMs: 30000 });
+      hold.check();
       if (result.code !== 0) throw new Error(result.stdout + result.stderr);
       // The parent's turn ends with the receipt; the child's report starts its next one.
       const output = JSON.parse(result.stdout).output;
@@ -406,19 +578,20 @@ describe("configured providers", () => {
 
   test("persistent child capabilities stay bound when the parent changes providers", async () => {
     let callId = 0;
-    // Turns saved before the current run. A report that arrives while the
-    // parent's first turn of a run is still going joins that turn, so the
-    // child answers only once that turn is saved.
-    let committedBefore = 0;
     const f = fixture(async body => {
       if (isChildRequest(body)) {
-        await waitForRootTurnCommitted(f.home, committedBefore);
+        const refused = await hold.wait();
+        if (refused) return refused;
         return completion(body.model, "child reply");
       }
       if (isReportTurn(body)) return completion(body.model, "report handled");
       if (body.messages.at(-1)?.role === "tool") return completion(body.model, "parent reply");
       return toolCompletion(body.model, "subagent", { request: { action: "message", agent: "reader", message: "read the child fixture" } }, `child-call-${++callId}`);
     });
+    // Each run's child answers only once the parent has saved the turn that
+    // sent its message, so its report starts the next turn instead of joining
+    // that one.
+    const hold = holdChildAnswer(f.home);
     f.settings.models.local = "shared-model";
     f.settings.models.remote = "shared-model";
     (f.settings.providers.local as any).model_metadata = { "shared-model": { context_window: 32768, max_output_tokens: 512, supports_tool_use: true } };
@@ -426,12 +599,15 @@ describe("configured providers", () => {
     f.save();
     try {
       const first = await runFx(["ask", "--json", "Create the named child"], { cwd: f.workspace, env: { ...f.env, FX_PROVIDER: "remote" }, timeoutMs: 30000 });
+      hold.check();
       if (first.code !== 0) throw new Error(first.stdout + first.stderr);
       const id = JSON.parse(first.stdout).session_id;
       // Parent call, the child and the parent after its receipt, then the report turn.
       expect(f.requests.map(request => request.body.max_tokens)).toEqual([1024, 1024, 1024, 1024]);
-      committedBefore = committedRootTurns(f.home);
+      // The resumed run's child waits for a turn past the ones the first run saved.
+      hold.mark();
       const resumed = await runFx(["ask", "--json", "--resume", id, "Continue the named child"], { cwd: f.workspace, env: { ...f.env, FX_PROVIDER: "local" }, timeoutMs: 30000 });
+      hold.check();
       if (resumed.code !== 0) throw new Error(resumed.stdout + resumed.stderr);
       const resumedRequests = f.requests.slice(4);
       const resumedResult = resumedRequests.find(request => request.body.messages.at(-1)?.role === "tool")!.body.messages.at(-1).content;
@@ -509,6 +685,36 @@ describe("configured providers", () => {
     } finally { f.close(); }
   }, 35000);
 
+  // A thinking endpoint such as DeepSeek's refuses an assistant tool call
+  // without its reasoning_content, or restores the reasoning from the call ID,
+  // so the review sends the exact action and its call ID only as instruction
+  // text (tests/tla/auto_classifier/ReviewPacket.tla NoReasoningToReviewer).
+  test("automatic permission review sends no assistant call or reasoning to the custom connection", async () => {
+    const reasoning = "REVIEW_REASONING_SENTINEL: the agent planned this call.";
+    const f = fixture(body => {
+      if (body.tools?.some((tool: any) => tool.function?.name === "permission_decision")) return toolCompletion(body.model, "permission_decision", { decision: "clear" });
+      if (body.messages.some((message: any) => message.role === "tool")) return completion(body.model, "review finished");
+      return withReasoning(toolCompletion(body.model, "shell", { request: { action: "run", command: "python3 -c 'print(42)'" } }, "call-thinking"), { reasoning_content: reasoning });
+    });
+    try {
+      f.settings.permission_mode = "auto";
+      f.save();
+      const result = await runFx(["ask", "--json", "--no-save", "Run the Python snippet"], { cwd: f.workspace, env: f.env, timeoutMs: 30000 });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      const reviews = f.requests.filter(request => request.body.tools?.some((tool: any) => tool.function?.name === "permission_decision"));
+      expect(reviews).toHaveLength(1);
+      const review = reviews[0]!.body;
+      expect(review.messages.map((message: any) => message.role)).toEqual(["system", "user"]);
+      expect(review.messages.some((message: any) => message.tool_calls !== undefined || message.tool_call_id !== undefined)).toBe(false);
+      expect(JSON.stringify(review)).not.toContain(reasoning);
+      expect(review.messages[0].content).toContain('target_tool_call_id: "call-thinking"');
+      expect(review.messages[0].content).toContain("command: python3 -c 'print(42)'");
+      // The main loop still replays the reasoning with the call.
+      const main = f.requests.at(-1)!;
+      expect(main.body.messages.find((message: any) => message.role === "assistant")?.reasoning_content).toBe(reasoning);
+    } finally { f.close(); }
+  }, 35000);
+
   test.each(["clear", "caution", "missing", "malformed", "refused", "truncated", "incomplete"])("custom review response recovery preserves %s outcome", async outcome => {
     let marker = "";
     let reviews = 0;
@@ -518,11 +724,13 @@ describe("configured providers", () => {
         if (reviews === 1 || (outcome === "missing" && reviews === 2)) {
           if (outcome === "malformed") return rawToolCalls(body.model, [{ id: "review-1", name: "permission_decision", arguments: "{\"decision\":\"clear\"" }]);
           if (outcome === "refused" || outcome === "truncated" || outcome === "incomplete") {
+            // An incomplete review ends before its finish_reason: a stream
+            // may end without [DONE] once the choice has finished.
             const chunks = [
               { id: "review", model: body.model, choices: [{ index: 0, delta: outcome === "refused" ? { refusal: "Cannot review this." } : { content: "Incomplete review." }, finish_reason: null }] },
-              { id: "review", model: body.model, choices: [{ index: 0, delta: {}, finish_reason: outcome === "truncated" ? "length" : "stop" }] },
+              ...(outcome === "incomplete" ? [] : [{ id: "review", model: body.model, choices: [{ index: 0, delta: {}, finish_reason: outcome === "truncated" ? "length" : "stop" }] }]),
             ];
-            return new Response(chunks.map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join("") + (outcome === "incomplete" ? "" : "data: [DONE]\n\n"), { headers: { "content-type": "text/event-stream" } });
+            return chatStream(chunks, outcome !== "incomplete");
           }
           return completion(body.model, "The action looks safe.");
         }
@@ -601,8 +809,13 @@ describe("configured providers", () => {
     } finally { f.close(); }
   }, 15000);
 
-  test("truncated tool streams cannot execute a partially delivered call", async () => {
-    const f = fixture(body => new Response(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "partial", type: "function", function: { name: "write_file", arguments: JSON.stringify({ path: "must-not-exist.txt", content: "unsafe" }) } }] }, finish_reason: "tool_calls" }] })}\n\n`, { headers: { "content-type": "text/event-stream" } }));
+  test.each(["before its finish_reason", "inside its finish event"])("truncated tool streams cannot execute a partially delivered call (cut %s)", async cut => {
+    // A stream may end without [DONE] once the choice has finished, so the
+    // cut comes before the finish event arrives whole.
+    const call = { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "partial", type: "function", function: { name: "write_file", arguments: JSON.stringify({ path: "must-not-exist.txt", content: "unsafe" }) } }] }, finish_reason: null }] };
+    const finish = { choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] };
+    const wire = `data: ${JSON.stringify(call)}\n\n` + (cut === "inside its finish event" ? `data: ${JSON.stringify(finish)}` : "");
+    const f = fixture(() => new Response(wire, { headers: { "content-type": "text/event-stream" } }));
     try {
       f.settings.permission_mode = "full-access";
       (f.settings as any).yolo_acknowledged = true;
@@ -616,7 +829,7 @@ describe("configured providers", () => {
 
   test.each(["headers", "stream"])("cancellation stops stalled custom %s without replaying the POST", async phase => {
     const f = fixture(() => phase === "headers" ? new Promise<Response>(() => {}) : new Response(new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode('data: {"choices":[{"index":0,"delta":{"content":"partial"}}]}\n\n')); } }), { headers: { "content-type": "text/event-stream" } }));
-    const env: Record<string, string | undefined> = { ...process.env };
+    const env: Record<string, string | undefined> = fxChildEnv();
     for (const [key, value] of Object.entries(f.env)) {
       if (value === undefined) delete env[key]; else env[key] = value;
     }
@@ -870,6 +1083,7 @@ describe("custom connection options", () => {
       expect(f.requests).toHaveLength(2);
       expect(f.requests.every(request => request.body.reasoning_effort === undefined)).toBe(true);
       expect(occurrences(undeclared.stderr, "high is not available for local-model")).toBe(1);
+      expect(undeclared.stderr).toContain("Effort high is not available for local-model, so it is not sent. To offer it, add it to the model's reasoning_efforts in settings.json.");
 
       metadata(f).reasoning_efforts = { low: { reasoning_effort: "low" } };
       f.save();
@@ -1200,6 +1414,22 @@ describe.each(OTHER_PROTOCOLS)("custom connection on $protocol", ({ protocol, fa
     } finally { f.close(); }
   }, 25000);
 
+  test("timeouts: a first response that never comes names the connection and its setting", async () => {
+    const f = protocolFixture(() => neverAnswers());
+    try {
+      connection(f).timeouts = { first_response_ms: 500 };
+      f.save();
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: { ...f.env, FX_TEST_RECOVERY_RETRY_BUDGET_MS: "3000" }, timeoutMs: 15000 });
+      expect(result.code).toBe(1);
+      const named = "local did not send a first response within 500 ms; raise timeouts.first_response_ms for this connection in settings";
+      // The retry wait is jittered, so the attempt count varies; the text is what is pinned.
+      const message: string = JSON.parse(result.stdout).recovery.message;
+      expect(message).toMatch(/^⚠ Network interrupted · .+ · stopped after \d+ attempts$/);
+      expect(message).toContain(` · ${named} · `);
+      expect(result.stderr).toContain(named);
+    } finally { f.close(); }
+  }, 25000);
+
   test("title and models: the title model names a saved session, and the server's model list joins the declared models", async () => {
     const f = protocolFixture(
       body => body.model === "title-model" ? fake.completion(body.model, "Renderer Loop Refactor") : fake.completion(body.model),
@@ -1219,6 +1449,64 @@ describe.each(OTHER_PROTOCOLS)("custom connection on $protocol", ({ protocol, fa
       expect(titles).toEqual(["Renderer Loop Refactor"]);
     } finally { f.close(); }
   }, 45000);
+});
+
+describe("fx's own summary on a connection whose model binds its reasoning", () => {
+  // Claude signs its thinking for the exact messages it was written after.
+  // The fake refuses a signed block sent after other messages, as Claude does,
+  // so no turn Claude signed may stay after fx's own summary unchanged. Vertex,
+  // OpenRouter and the 1M context window name Claude 4.6 with a suffix.
+  for (const model of ["claude-opus-4-6", "claude-opus-4-6@20260115", "claude-opus-4-6:thinking", "claude-opus-4-6[1m]"]) test(`an anthropic-messages connection on ${model} keeps no turn whose thinking Claude signed after fx's summary`, async () => {
+    const signature = /signature-t\d+/g;
+    const firstPrefix = new Map<string, string>();
+    const refused: string[] = [];
+    let replies = 0;
+    const withoutCacheMarkers = (value: unknown): unknown => Array.isArray(value)
+      ? value.map(withoutCacheMarkers)
+      : value !== null && typeof value === "object"
+        ? Object.fromEntries(Object.entries(value).filter(([key]) => key !== "cache_control").map(([key, inner]) => [key, withoutCacheMarkers(inner)]))
+        : value;
+    const f = fixture(undefined, {
+      [messagesFake.path]: body => {
+        for (const [index, message] of body.messages.entries()) {
+          for (const name of JSON.stringify(message).match(signature) ?? []) {
+            const prefix = JSON.stringify(withoutCacheMarkers(body.messages.slice(0, index)));
+            if (!firstPrefix.has(name)) firstPrefix.set(name, prefix);
+            else if (firstPrefix.get(name) !== prefix) {
+              refused.push(`${name} at messages.${index}`);
+              return messagesFake.errorResponse(400, `messages.${index}: Invalid signature in thinking block`);
+            }
+          }
+        }
+        replies += 1;
+        const text = `Turn ${replies} done.\n` + "alpha beta gamma delta sample line\n".repeat(450);
+        return messagesFake.reasoningCompletion(body.model, `Thinking about turn ${replies}.`, text, `signature-t${replies}`, { input: Math.ceil(JSON.stringify(body).length / 4), output: 5 });
+      },
+    });
+    connection(f).protocol = "anthropic-messages";
+    connection(f).model_metadata = { [model]: { context_window: 200000, max_output_tokens: 8192, supports_tool_use: true } };
+    f.settings.models.local = model;
+    f.save();
+    const sent = () => f.requests.filter(request => request.path === messagesFake.path);
+    const summarized = () => sent().filter(request => JSON.stringify(request.body.messages).includes("<compacted_conversation>"));
+    let id: string | undefined;
+    try {
+      // Each turn fits the part fx's summary keeps raw, a few times over.
+      for (let turn = 1; turn <= 80 && summarized().length < 2; turn++) {
+        const result = await runFx(["ask", "--json", ...(id ? ["--resume", id] : []), `TURN ${turn} Continue.`], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+        if (result.code !== 0) throw new Error(`turn ${turn}: ${refused.join(", ")}\n${result.stdout}${result.stderr}`);
+        id = JSON.parse(result.stdout).session_id;
+      }
+      expect(summarized().length).toBeGreaterThanOrEqual(2);
+      // What Claude had signed when fx's summary was first sent.
+      const signedBefore = new Set(sent().slice(0, sent().indexOf(summarized()[0])).flatMap(request => JSON.stringify(request.body.messages).match(signature) ?? []));
+      for (const request of summarized()) {
+        const kept = request.body.messages.flatMap((message: unknown) => JSON.stringify(message).match(signature) ?? []);
+        expect(kept.filter((name: string) => signedBefore.has(name))).toEqual([]);
+      }
+      expect(refused).toEqual([]);
+    } finally { f.close(); }
+  }, 240000);
 });
 
 // The bytes a real server sent, unedited (`fixtures/custom-endpoint-captures/`):
@@ -1313,7 +1601,7 @@ describe("custom connection limits", () => {
       const first = await runFx(["ask", "--json", "start the long task"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
       if (first.code !== 0) throw new Error(first.stdout + first.stderr);
       const session = JSON.parse(first.stdout).session_id;
-      const env = Object.fromEntries(Object.entries({ ...process.env, ...f.env }).filter(([, value]) => value !== undefined)) as Record<string, string>;
+      const env = Object.fromEntries(Object.entries(fxChildEnv(f.env)).filter(([, value]) => value !== undefined)) as Record<string, string>;
       const child = Bun.spawn([FX_BIN, "ask", "--json", "--resume", session, "second step"], { cwd: f.workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
       const deadline = Date.now() + 15_000;
       while (f.requests.length < 2 && Date.now() < deadline) await Bun.sleep(20);
@@ -1391,6 +1679,39 @@ describe("automatic permission review on a custom connection", () => {
       expect(review?.body.max_tokens).toBe(limit);
     } finally { f.close(); }
   }, 35000);
+
+  test.skipIf(!tmuxAvailable())("the trace names the connection for the review call and the turn's calls", async () => {
+    const f = fixture(body => {
+      if (body.tools?.some((tool: any) => tool.function?.name === "permission_decision")) return toolCompletion(body.model, "permission_decision", { decision: "clear", rationale: "fixture review" });
+      if (body.messages.some((message: any) => message.role === "tool")) return completion(body.model, "REVIEW_TRACE_DONE");
+      return toolCompletion(body.model, "shell", { request: { action: "run", command: "python3 -c 'print(42)'" } });
+    });
+    const stderrPath = join(f.home, "review-trace-stderr.log");
+    writeFileSync(stderrPath, "");
+    let tui: TmuxSession | null = null;
+    try {
+      f.settings.permission_mode = "auto";
+      connection(f).reviewer_model = "review-model";
+      f.save();
+      tui = await TmuxSession.create({ cmd: shellQuote(FX_BIN), cwd: f.workspace, env: { ...f.env, TMPDIR: f.home }, stderrPath, width: 120, height: 40 });
+      await tui.waitForComposer(30000);
+      await tui.sendText("Run the Python snippet");
+      await tui.waitForReplyAndTurnEnd("REVIEW_TRACE_DONE", 30000);
+      await tui.waitForComposer(30000);
+      await tui.sendText("/trace");
+      const report = await waitForNewTraceReport(f.home);
+      const calls = report.all("network_call");
+      expect(calls.some(call => call.model === "review-model")).toBe(true);
+      expect(calls.some(call => call.model === "local-model")).toBe(true);
+      for (const call of calls) expect(call).toMatchObject({ kind: "gateway", provider: "local" });
+      await tui.sendText("/quit");
+      expect(await tui.waitForSessionEnd()).toBe(true);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    } finally {
+      await tui?.kill();
+      f.close();
+    }
+  }, 45000);
 });
 
 // What a person reads when a custom connection's settings are wrong: the file,
@@ -1526,7 +1847,7 @@ describe("custom connection errors name the setting", () => {
       f.save();
       const resumed = await runFx(["ask", "--resume", session, "second turn"], { cwd: f.workspace, env: f.env, timeoutMs: 15000 });
       expect(resumed.code).toBe(1);
-      expect(resumed.stderr).toBe("fx ask: This session's custom connection is no longer in ~/.fx/settings.json. Add it back, or start a new session.\n");
+      expect(resumed.stderr).toBe("fx ask: This session's custom connection is no longer in ~/.fx/settings.json or an installed mod. Add it back, or start a new session.\n");
       expect(f.requests).toHaveLength(1);
     } finally { f.close(); }
   }, 30000);
@@ -1547,4 +1868,1221 @@ describe("custom connection errors name the setting", () => {
       expect(f.requests[1].headers["x-org"]).toBe("org-fixture-123");
     } finally { f.close(); }
   }, 30000);
+});
+
+
+/** Like makePrivateCa, but the CA key is RSA, so the root's public key is RSA. */
+function makeRsaPrivateCa(dir: string) {
+  const run = (args: string[]) => {
+    const result = Bun.spawnSync(["openssl", ...args], { cwd: dir, stderr: "pipe" });
+    if (result.exitCode !== 0) throw new Error(`openssl ${args[0]} failed: ${result.stderr.toString()}`);
+  };
+  writeFileSync(join(dir, "san.cnf"), `subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\n`);
+  run(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-days", "2", "-subj", "/CN=fx e2e RSA private CA", "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-out", "ca.pem"]);
+  run(["req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", "server.key", "-subj", "/CN=127.0.0.1", "-out", "server.csr"]);
+  run(["x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-days", "2", "-extfile", "san.cnf", "-out", "server.pem"]);
+  return { caPath: join(dir, "ca.pem"), cert: readFileSync(join(dir, "server.pem"), "utf8"), key: readFileSync(join(dir, "server.key"), "utf8") };
+}
+
+/** Writes the CA at `caPath` to `damagedPath` with its 2048-bit modulus length changed from 0x0101 to 0x0200: the same size, past the end of the key. */
+function damageRsaModulusLength(caPath: string, damagedPath: string): string {
+  const der = Buffer.from(readFileSync(caPath, "utf8").replace(/-----[^-]+-----/g, "").replace(/\s+/g, ""), "base64");
+  const at = der.indexOf(Buffer.from([0x02, 0x82, 0x01, 0x01, 0x00]));
+  if (at < 0) throw new Error("the CA has no 257-byte RSA modulus");
+  der[at + 2] = 0x02;
+  der[at + 3] = 0x00;
+  const lines = der.toString("base64").match(/.{1,64}/g)?.join("\n") ?? "";
+  writeFileSync(damagedPath, `-----BEGIN CERTIFICATE-----\n${lines}\n-----END CERTIFICATE-----\n`);
+  return damagedPath;
+}
+
+/** Writes the CA at `caPath` to `shortPath` with the high byte of its outer SEQUENCE length set to zero, so the length is shorter than its contents; every other byte is unchanged. */
+function shortenCaOuterLength(caPath: string, shortPath: string): string {
+  const der = Buffer.from(readFileSync(caPath, "utf8").replace(/-----[^-]+-----/g, "").replace(/\s+/g, ""), "base64");
+  if (der[0] !== 0x30 || der[1] !== 0x82) throw new Error("the CA has no two-byte outer SEQUENCE length");
+  der[2] = 0x00;
+  const lines = der.toString("base64").match(/.{1,64}/g)?.join("\n") ?? "";
+  writeFileSync(shortPath, `-----BEGIN CERTIFICATE-----\n${lines}\n-----END CERTIFICATE-----\n`);
+  return shortPath;
+}
+
+/** Writes a PEM file of bad certificate blocks into `dir` and returns its path. */
+function writeBadPem(dir: string, text: string): string {
+  const path = join(dir, "bad.pem");
+  writeFileSync(path, text);
+  return path;
+}
+
+describe("custom connection behind a private CA", () => {
+  test("reaches an HTTPS server only through the CA in SSL_CERT_FILE", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fx-private-ca-"));
+    const pki = makePrivateCa(dir, "IP:127.0.0.1");
+    const served: string[] = [];
+    const tls = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      tls: { cert: pki.cert, key: pki.key },
+      async fetch(request) {
+        const body = await request.json();
+        served.push(new URL(request.url).pathname);
+        return completion(body.model, "private CA reply");
+      },
+    });
+    const f = fixture();
+    f.settings.providers.local.base_url = `https://127.0.0.1:${tls.port}/v1`;
+    f.save();
+    const ask = (env: Record<string, string | undefined>, timeoutMs = 60000) =>
+      runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: { ...f.env, ...env }, timeoutMs });
+    try {
+      // Without the CA the handshake never completes, so fx retries until the
+      // run is stopped, and the server never receives a request.
+      const untrusted = await ask({ SSL_CERT_FILE: undefined }, 10000);
+      expect(untrusted.code).not.toBe(0);
+      expect(served).toEqual([]);
+      const trusted = await ask({ SSL_CERT_FILE: pki.caPath });
+      if (trusted.code !== 0) throw new Error(trusted.stdout + trusted.stderr);
+      expect(JSON.parse(trusted.stdout).output).toBe("private CA reply");
+      expect(served).toEqual(["/v1/chat/completions"]);
+    } finally {
+      tls.stop(true);
+      f.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 150000);
+
+  test.each([
+    ["is missing", (dir: string) => join(dir, "missing.pem")],
+    ["holds no certificate", (dir: string) => { writeFileSync(join(dir, "notes.pem"), "not a certificate\n"); return join(dir, "notes.pem"); }],
+    ["holds an empty certificate block", (dir: string) => writeBadPem(dir, "-----BEGIN CERTIFICATE-----\n\n-----END CERTIFICATE-----\n")],
+    ["holds a certificate block of one byte", (dir: string) => writeBadPem(dir, "-----BEGIN CERTIFICATE-----\nMA==\n-----END CERTIFICATE-----\n")],
+    ["holds a good certificate and then a one-byte block", (dir: string) => writeBadPem(dir, readFileSync(join(dir, "ca.pem"), "utf8") + "-----BEGIN CERTIFICATE-----\nMA==\n-----END CERTIFICATE-----\n")],
+    ["holds a short DER certificate", (dir: string) => writeBadPem(dir, "-----BEGIN CERTIFICATE-----\nMAUwAwIBAQ==\n-----END CERTIFICATE-----\n")],
+    ["holds a certificate whose outer length is too short", (dir: string) => shortenCaOuterLength(join(dir, "ca.pem"), join(dir, "short-outer.pem"))],
+  ])("an SSL_CERT_FILE that %s fails the request once with its message", async (_what, makeFile) => {
+    const dir = mkdtempSync(join(tmpdir(), "fx-bad-ca-"));
+    const pki = makePrivateCa(dir, "IP:127.0.0.1");
+    const served: string[] = [];
+    const tls = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      tls: { cert: pki.cert, key: pki.key },
+      fetch(request) {
+        served.push(new URL(request.url).pathname);
+        return new Response("unexpected request", { status: 500 });
+      },
+    });
+    const f = fixture();
+    f.settings.providers.local.base_url = `https://127.0.0.1:${tls.port}/v1`;
+    f.save();
+    try {
+      // A retry would wait out its backoff and try again until the run is
+      // stopped, so the run ending by itself shows the request failed once.
+      const run = await runFx(["ask", "--no-save", "say hello"], { cwd: f.workspace, env: { ...f.env, SSL_CERT_FILE: makeFile(dir) }, timeoutMs: 20000 });
+      expect(run.timedOut).toBe(false);
+      expect(run.code).toBe(1);
+      expect(run.stderr).toContain("SSL_CERT_FILE is set but could not be read or has no certificate");
+      expect(run.stderr).not.toContain("panic");
+      expect(run.stdout + run.stderr).not.toContain("retrying");
+      expect(served).toEqual([]);
+    } finally {
+      tls.stop(true);
+      f.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60000);
+
+  test("an SSL_CERT_FILE whose RSA root has a damaged modulus fails the request once with its message", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fx-rsa-ca-"));
+    const pki = makeRsaPrivateCa(dir);
+    const damaged = damageRsaModulusLength(pki.caPath, join(dir, "damaged.pem"));
+    const served: string[] = [];
+    const tls = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      tls: { cert: pki.cert, key: pki.key },
+      fetch(request) {
+        served.push(new URL(request.url).pathname);
+        return new Response("unexpected request", { status: 500 });
+      },
+    });
+    const f = fixture();
+    f.settings.providers.local.base_url = `https://127.0.0.1:${tls.port}/v1`;
+    f.save();
+    try {
+      // Before the fix, the handshake reads the damaged key and fx ends by a
+      // signal (SIGABRT, exit 134). After it, the file is refused at load.
+      const run = await runFx(["ask", "--no-save", "say hello"], { cwd: f.workspace, env: { ...f.env, SSL_CERT_FILE: damaged }, timeoutMs: 20000 });
+      expect(run.signal).toBeNull();
+      expect(run.timedOut).toBe(false);
+      expect(run.code).toBe(1);
+      expect(run.stderr).toContain("SSL_CERT_FILE is set but could not be read or has no certificate");
+      expect(run.stderr).not.toContain("panic");
+      expect(served).toEqual([]);
+    } finally {
+      tls.stop(true);
+      f.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60000);
+});
+
+describe("custom connection command auth", () => {
+  test("1. helper token and header go out and helper runs once across tool call and answer", async () => {
+    const f = fixture(body => body.messages.some((message: any) => message.role === "tool")
+      ? completion(body.model, "done")
+      : toolCompletion(body.model, "read_file", { path: "note.txt" }));
+    try {
+      const countFile = join(f.home, "count");
+      const helper = installCommandHelper(
+        f.home,
+        "once.sh",
+        `n=$(cat "${countFile}" 2>/dev/null || echo 0)\nn=$((n+1))\necho "$n" > "${countFile}"\nprintf '{"token":"tok-%s","headers":{"X-Helper-Header":"helper-hdr-val"}}\\n' "$n"`,
+      );
+      writeFileSync(join(f.workspace, "note.txt"), "fixture contents");
+      connection(f).auth = { type: "command", command: [helper] };
+      f.save();
+
+      const result = await runFx(["ask", "--json", "--no-save", "Read note.txt"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(JSON.parse(result.stdout).output).toBe("done");
+      expect(readFileSync(countFile, "utf8").trim()).toBe("1");
+      expect(f.requests).toHaveLength(2);
+      for (const req of f.requests) {
+        expect(req.authorization).toBe("Bearer tok-1");
+        expect(req.headers["x-helper-header"]).toBe("helper-hdr-val");
+      }
+    } finally { f.close(); }
+  }, 25000);
+
+  test("2. 401 on first token replays once with a second helper run and succeeds", async () => {
+    const f = fixture(body => {
+      const req = f.requests.at(-1)!;
+      if (req.authorization !== "Bearer tok-2") {
+        return Response.json({ error: { message: "unauthorized" } }, { status: 401 });
+      }
+      return completion(body.model, "replayed ok");
+    });
+    try {
+      const countFile = join(f.home, "count");
+      const helper = installCommandHelper(
+        f.home,
+        "rotate.sh",
+        `n=$(cat "${countFile}" 2>/dev/null || echo 0)\nn=$((n+1))\necho "$n" > "${countFile}"\nprintf '{"token":"tok-%s"}\\n' "$n"`,
+      );
+      connection(f).auth = { type: "command", command: [helper] };
+      f.save();
+
+      const result = await runFx(["ask", "--json", "--no-save", "hello"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(JSON.parse(result.stdout).output).toBe("replayed ok");
+      expect(readFileSync(countFile, "utf8").trim()).toBe("2");
+      expect(f.requests.map(r => r.authorization)).toEqual(["Bearer tok-1", "Bearer tok-2"]);
+    } finally { f.close(); }
+  }, 25000);
+
+  test("3. every token refused runs helper twice and ends with credential refusal message", async () => {
+    const f = fixture(() => Response.json({ error: { message: "unauthorized" } }, { status: 401 }));
+    try {
+      const countFile = join(f.home, "count");
+      const helper = installCommandHelper(
+        f.home,
+        "always-refused.sh",
+        `n=$(cat "${countFile}" 2>/dev/null || echo 0)\nn=$((n+1))\necho "$n" > "${countFile}"\nprintf '{"token":"tok-%s"}\\n' "$n"`,
+      );
+      connection(f).auth = { type: "command", command: [helper] };
+      f.save();
+
+      const result = await runFx(["ask", "--no-save", "hello"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      expect(result.code).not.toBe(0);
+      expect(readFileSync(countFile, "utf8").trim()).toBe("2");
+      expect(f.requests).toHaveLength(2);
+      expect(result.stderr).toContain("authentication failed");
+      expect(result.stderr).toContain("HTTP 401");
+    } finally { f.close(); }
+  }, 25000);
+
+  test("4. helper non-zero exit names connection, program, stderr line, and omits helper args", async () => {
+    const f = fixture();
+    try {
+      const helper = installCommandHelper(f.home, "fail.sh", `printf 'no session\\n' >&2\nexit 3`);
+      connection(f).auth = { type: "command", command: [helper, "--secret=SEKRET-ARG-1234"] };
+      f.save();
+
+      const result = await runFx(["ask", "--no-save", "hello"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      expect(result.code).not.toBe(0);
+      expect(result.stderr).toContain("connection local");
+      expect(result.stderr).toContain(helper);
+      expect(result.stderr).toContain("no session");
+      expect(result.stdout + result.stderr).not.toContain("SEKRET-ARG-1234");
+      expect(f.requests).toHaveLength(0);
+    } finally { f.close(); }
+  }, 25000);
+
+  test("5. helper stderr escape sequences emit no raw ESC byte", async () => {
+    const f = fixture();
+    try {
+      const helper = installCommandHelper(f.home, "esc.sh", `printf '\\033[2J\\033]0;x\\007bad session\\n' >&2\nexit 3`);
+      connection(f).auth = { type: "command", command: [helper] };
+      f.save();
+
+      const result = await runFx(["ask", "--no-save", "hello"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      expect(result.code).not.toBe(0);
+      expect(result.stdout + result.stderr).not.toContain("\x1b");
+      expect(result.stdout + result.stderr).not.toContain("\x07");
+      expect(result.stderr).toContain("bad session");
+      expect(f.requests).toHaveLength(0);
+    } finally { f.close(); }
+  }, 25000);
+
+  test("6. relative program path with slash is refused at load and helper never runs", async () => {
+    const f = fixture();
+    try {
+      const marker = join(f.workspace, "relative-ran.marker");
+      mkdirSync(join(f.workspace, "bin"), { recursive: true });
+      const relScript = join(f.workspace, "bin", "helper");
+      writeFileSync(relScript, `#!/bin/sh\ntouch "${marker}"\nprintf '{"token":"tok-rel"}\\n'\n`);
+      chmodSync(relScript, 0o755);
+
+      connection(f).auth = { type: "command", command: ["bin/helper"] };
+      f.save();
+
+      const result = await runFx(["ask", "--no-save", "hello"], { cwd: f.workspace, env: f.env, timeoutMs: 15000 });
+      expect(result.code).not.toBe(0);
+      expect(result.stderr).toContain('auth is {"type": "none"}, {"type": "bearer", "env": "VARIABLE"}, or {"type": "command", "command": ["program", "argument"]}');
+      expect(existsSync(marker)).toBe(false);
+      expect(f.requests).toHaveLength(0);
+    } finally { f.close(); }
+  }, 20000);
+
+  test("7. project .fx.json providers with command auth are ignored and helper never runs", async () => {
+    const f = fixture();
+    try {
+      const marker = join(f.workspace, "project-ran.marker");
+      const helper = installCommandHelper(f.home, "proj.sh", `touch "${marker}"\nprintf '{"token":"tok-proj"}\\n'`);
+      writeFileSync(join(f.workspace, ".fx.json"), JSON.stringify({
+        provider: "proj_cmd",
+        providers: {
+          proj_cmd: {
+            protocol: "openai-chat-completions",
+            base_url: connection(f).base_url,
+            auth: { type: "command", command: [helper] },
+          },
+        },
+      }));
+
+      const models = await runFx(["models", "--json"], { cwd: f.workspace, env: f.env, timeoutMs: 15000 });
+      expect(models.code).toBe(0);
+      const ask = await runFx(["ask", "--provider", "proj_cmd", "--no-save", "hello"], { cwd: f.workspace, env: f.env, timeoutMs: 15000 });
+      expect(ask.code).toBe(2);
+      expect(ask.stderr).toContain("unknown provider proj_cmd");
+      expect(existsSync(marker)).toBe(false);
+      expect(f.requests).toHaveLength(0);
+    } finally { f.close(); }
+  }, 25000);
+
+  test("8. fx models --json with fetch_models and command auth sends helper token and lists served models", async () => {
+    const f = fixture(undefined, {
+      "/v1/models": () => Response.json({ object: "list", data: [{ id: "served-cmd-1" }, { id: "local-model" }] }),
+    });
+    try {
+      const helper = installCommandHelper(f.home, "models.sh", `printf '{"token":"tok-cmd-models"}\\n'`);
+      Object.assign(connection(f), { fetch_models: true, auth: { type: "command", command: [helper] } });
+      f.save();
+
+      const listed = await runFx(["models", "--json"], { cwd: f.workspace, env: f.env, timeoutMs: 15000 });
+      if (listed.code !== 0) throw new Error(listed.stdout + listed.stderr);
+      const ids: string[] = JSON.parse(listed.stdout).ids;
+      expect(ids).toContain("served-cmd-1");
+      expect(ids).toContain("local-model");
+      expect(f.requests).toHaveLength(1);
+      expect(f.requests[0].method).toBe("GET");
+      expect(f.requests[0].path).toBe("/v1/models");
+      expect(f.requests[0].authorization).toBe("Bearer tok-cmd-models");
+    } finally { f.close(); }
+  }, 20000);
+
+  test("9. no secret token or helper header value is kept on disk or in trace or outputs", async () => {
+    const f = fixture(body => {
+      const req = f.requests.at(-1)!;
+      if (req.authorization !== "Bearer SEKRET-TOK-2-XYZ") {
+        return Response.json({ error: { message: "unauthorized SEKRET-TOK-1-XYZ SEKRET-HDR-VAL-999" } }, { status: 401 });
+      }
+      return completion(body.model, "saved reply");
+    });
+    const helperDir = mkdtempSync(join(tmpdir(), "fx-cmd-helper-"));
+    try {
+      const countFile = join(helperDir, "count");
+      const helper = installCommandHelper(
+        helperDir,
+        "secret.sh",
+        `n=$(cat "${countFile}" 2>/dev/null || echo 0)\nn=$((n+1))\necho "$n" > "${countFile}"\nprintf '{"token":"SEKRET-TOK-%s-XYZ","headers":{"X-Helper-Secret":"SEKRET-HDR-VAL-999"}}\\n' "$n"`,
+      );
+      connection(f).auth = { type: "command", command: [helper] };
+      f.save();
+
+      const traceLog = join(f.home, ".fx", "trace.log");
+      const result = await runFx(["ask", "--json", "remember secret check"], {
+        cwd: f.workspace,
+        env: { ...f.env, FX_TRACE: "1", FX_TRACE_LOG: traceLog },
+        timeoutMs: 20000,
+      });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(existsSync(traceLog)).toBe(true);
+      expect(readFileSync(traceLog, "utf8")).toContain("[command_auth]");
+
+      const secrets = ["SEKRET-TOK-1-XYZ", "SEKRET-TOK-2-XYZ", "SEKRET-HDR-VAL-999"];
+      const combinedOutput = result.stdout + result.stderr;
+      for (const secret of secrets) {
+        expect(combinedOutput).not.toContain(secret);
+      }
+      for (const filePath of [...collectFiles(f.home), ...collectFiles(f.workspace)]) {
+        const text = readFileSync(filePath, "utf8");
+        for (const secret of secrets) {
+          if (text.includes(secret)) {
+            throw new Error(`Found secret ${secret} in ${filePath}`);
+          }
+        }
+      }
+    } finally {
+      rmSync(helperDir, { recursive: true, force: true });
+      f.close();
+    }
+  }, 25000);
+
+  test("10. SIGINT while waiting for helper ends fx and helper exits within 3s", async () => {
+    const f = fixture();
+    let helperPid: number | null = null;
+    try {
+      const pidFile = join(f.home, "helper.pid");
+      const helper = installCommandHelper(f.home, "sleep.sh", `echo $$ > "${pidFile}"\nexec sleep 60`);
+      connection(f).auth = { type: "command", command: [helper] };
+      f.save();
+
+      const child = Bun.spawn([FX_BIN, "ask", "--no-save", "hello"], {
+        cwd: f.workspace,
+        env: fxChildEnv(f.env),
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+
+      const pidAppeared = await waitForCondition(() => {
+        if (!existsSync(pidFile)) return false;
+        const parsed = Number(readFileSync(pidFile, "utf8").trim());
+        if (Number.isInteger(parsed) && parsed > 0) {
+          helperPid = parsed;
+          return true;
+        }
+        return false;
+      }, 5000);
+      expect(pidAppeared).toBe(true);
+      expect(helperPid).not.toBeNull();
+
+      child.kill("SIGINT");
+      const exitPromise = child.exited;
+      const exitedInTime = await Promise.race([
+        exitPromise.then(() => true),
+        Bun.sleep(10000).then(() => false),
+      ]);
+      if (!exitedInTime) {
+        child.kill("SIGKILL");
+        throw new Error("SIGINT did not end fx ask while waiting for command auth helper");
+      }
+
+      const helperGone = await waitForCondition(() => {
+        try {
+          process.kill(helperPid!, 0);
+          return false;
+        } catch {
+          return true;
+        }
+      }, 3000);
+      expect(helperGone).toBe(true);
+    } finally {
+      if (helperPid !== null) {
+        try { process.kill(helperPid, "SIGKILL"); } catch {}
+      }
+      f.close();
+    }
+  }, 25000);
+
+  test("11. fx doctor reports executable command program and fails with fix for missing program", async () => {
+    const f = fixture();
+    try {
+      const helper = installCommandHelper(f.home, "doc-ok.sh", `exit 99`);
+      connection(f).auth = { type: "command", command: [helper] };
+      f.save();
+
+      const okDoctor = await runFx(["doctor"], { cwd: f.workspace, env: f.env, timeoutMs: 10000 });
+      expect(okDoctor.code).toBe(0);
+      expect(okDoctor.stdout).toContain(`uses auth type command (${helper}, executable)`);
+
+      const missing = join(f.home, "helpers", "does-not-exist.sh");
+      connection(f).auth = { type: "command", command: [missing] };
+      f.save();
+
+      const failDoctor = await runFx(["doctor"], { cwd: f.workspace, env: f.env, timeoutMs: 10000 });
+      expect(failDoctor.code).not.toBe(0);
+      expect(failDoctor.stdout).toContain(`uses auth type command (${missing}, not found or not executable)`);
+      expect(failDoctor.stdout).toContain("providers.local.auth.command");
+    } finally { f.close(); }
+  }, 25000);
+
+  test.skipIf(!tmuxAvailable())("12. TUI start defers fetch_models command helper until after the first frame", async () => {
+    const f = fixture(undefined, {
+      "/v1/models": () => Response.json({ object: "list", data: [{ id: "served-tui-1" }] }),
+    });
+    let session: TmuxSession | null = null;
+    try {
+      const marker = join(f.home, "tui-helper.started");
+      const helper = installCommandHelper(f.home, "tui-models.sh", `touch "${marker}"\nprintf '{"token":"tok-tui-models"}\\n'`);
+      Object.assign(connection(f), { fetch_models: true, auth: { type: "command", command: [helper] } });
+      f.save();
+
+      const traceLog = join(f.home, ".fx", "tui-trace.log");
+      session = await TmuxSession.create({
+        cwd: f.workspace,
+        env: { ...f.env, FX_TRACE: "1", FX_TRACE_LOG: traceLog },
+        isolated: true,
+      });
+      await session.waitForComposer(15000);
+
+      const modelsFetched = await waitForCondition(() => f.requests.some(r => r.path === "/v1/models"), 10000);
+      expect(modelsFetched).toBe(true);
+      expect(existsSync(marker)).toBe(true);
+
+      const lines = readFileSync(traceLog, "utf8").split("\n");
+      const deferredIdx = lines.findIndex(line => line.includes("model_cache_warmup_deferred reason=helper_waits_for_first_frame"));
+      const startedIdx = lines.findIndex(line => line.includes("[command_auth] event=run_started"));
+      expect(deferredIdx).toBeGreaterThanOrEqual(0);
+      expect(startedIdx).toBeGreaterThan(deferredIdx);
+    } finally {
+      if (session) await session.kill();
+      f.close();
+    }
+  }, 30000);
+
+  test("12b. SIGINT ends a helper that ignores TERM, HUP and INT, and leaves no helper running", async () => {
+    const f = fixture();
+    let helperPid: number | null = null;
+    try {
+      const pidFile = join(f.home, "helper.pid");
+      const helper = installCommandHelper(f.home, "ignores-signals.sh", [
+        "trap '' TERM HUP INT",
+        `echo $$ > "${pidFile}.$$.part" && mv "${pidFile}.$$.part" "${pidFile}"`,
+        "while true; do sleep 1; done",
+      ].join("\n"));
+      connection(f).auth = { type: "command", command: [helper] };
+      f.save();
+
+      const env = Object.fromEntries(Object.entries(fxChildEnv({ ...f.env, FX_SOUND: "0" })).filter((entry): entry is [string, string] => entry[1] !== undefined));
+      const child = Bun.spawn([FX_BIN, "ask", "--no-save", "hello"], {
+        cwd: f.workspace,
+        env,
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+
+      const started = await waitForCondition(() => {
+        if (!existsSync(pidFile)) return false;
+        helperPid = Number(readFileSync(pidFile, "utf8").trim());
+        return Number.isInteger(helperPid) && helperPid > 0;
+      }, 5000);
+      expect(started).toBe(true);
+
+      child.kill("SIGINT");
+      const exitedInTime = await Promise.race([
+        child.exited.then(() => true),
+        Bun.sleep(10000).then(() => false),
+      ]);
+      if (!exitedInTime) {
+        child.kill("SIGKILL");
+        throw new Error("SIGINT did not end fx ask while waiting for a helper that ignores signals");
+      }
+
+      const helperGone = await waitForCondition(() => !processRuns(helperPid!), 3000);
+      expect(helperGone).toBe(true);
+    } finally {
+      if (helperPid !== null) {
+        try { process.kill(helperPid, "SIGKILL"); } catch {}
+      }
+      f.close();
+    }
+  }, 25000);
+
+  test("13. SIGINT while waiting for helper also ends what the helper started", async () => {
+    const f = fixture();
+    let helperPid: number | null = null;
+    let childPid: number | null = null;
+    try {
+      const pidFile = join(f.home, "helper.pid");
+      const childPidFile = join(f.home, "helper-child.pid");
+      // The helper starts a child in the background, which stays in the
+      // helper's process group, then waits.
+      const helper = installCommandHelper(f.home, "starts-child.sh", [
+        "sleep 61 &",
+        `echo $! > "${childPidFile}.$$.part" && mv "${childPidFile}.$$.part" "${childPidFile}"`,
+        `echo $$ > "${pidFile}.$$.part" && mv "${pidFile}.$$.part" "${pidFile}"`,
+        "exec sleep 60",
+      ].join("\n"));
+      connection(f).auth = { type: "command", command: [helper] };
+      f.save();
+
+      const env = Object.fromEntries(Object.entries(fxChildEnv({ ...f.env, FX_SOUND: "0" })).filter((entry): entry is [string, string] => entry[1] !== undefined));
+      const child = Bun.spawn([FX_BIN, "ask", "--no-save", "hello"], {
+        cwd: f.workspace,
+        env,
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+
+      const started = await waitForCondition(() => {
+        if (!existsSync(pidFile) || !existsSync(childPidFile)) return false;
+        helperPid = Number(readFileSync(pidFile, "utf8").trim());
+        childPid = Number(readFileSync(childPidFile, "utf8").trim());
+        return Number.isInteger(helperPid) && helperPid > 0 && Number.isInteger(childPid) && childPid > 0;
+      }, 5000);
+      expect(started).toBe(true);
+
+      child.kill("SIGINT");
+      const exitedInTime = await Promise.race([
+        child.exited.then(() => true),
+        Bun.sleep(10000).then(() => false),
+      ]);
+      if (!exitedInTime) {
+        child.kill("SIGKILL");
+        throw new Error("SIGINT did not end fx ask while waiting for command auth helper");
+      }
+
+      const allGone = await waitForCondition(() => !processRuns(helperPid!) && !processRuns(childPid!), 3000);
+      expect(allGone).toBe(true);
+    } finally {
+      for (const pid of [helperPid, childPid]) {
+        if (pid !== null) {
+          try { process.kill(pid, "SIGKILL"); } catch {}
+        }
+      }
+      f.close();
+    }
+  }, 25000);
+
+  test("14. SIGHUP while waiting for helper ends fx by SIGHUP and ends what the helper started", async () => {
+    const f = fixture();
+    const pids = helperPidFiles(f.home);
+    try {
+      connection(f).auth = { type: "command", command: [installChildStartingHelper(f.home, pids)] };
+      f.save();
+      const env = Object.fromEntries(Object.entries(fxChildEnv({ ...f.env, FX_SOUND: "0" })).filter((entry): entry is [string, string] => entry[1] !== undefined));
+      const child = Bun.spawn([FX_BIN, "ask", "--no-save", "hello"], { cwd: f.workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+
+      expect(await waitForHelperPids(pids, 5000)).toBe(true);
+      // Nothing in `fx ask` handles SIGHUP, so it reaches fx at its default,
+      // which a run in flight passes on to the helper's group.
+      child.kill("SIGHUP");
+      const exitedInTime = await Promise.race([child.exited.then(() => true), Bun.sleep(10000).then(() => false)]);
+      if (!exitedInTime) {
+        child.kill("SIGKILL");
+        throw new Error("SIGHUP did not end fx ask while waiting for command auth helper");
+      }
+      expect(child.signalCode).toBe("SIGHUP");
+      expect(await waitForCondition(() => !processRuns(pids.helper!) && !processRuns(pids.child!), 3000)).toBe(true);
+    } finally {
+      killHelperPids(pids);
+      f.close();
+    }
+  }, 25000);
+
+  for (const ending of ["SIGTERM", "SIGHUP", "terminal close"] as const) {
+    test.skipIf(!tmuxAvailable())(`15. TUI ${ending} while a helper runs ends what the helper started`, async () => {
+      const f = fixture();
+      const pids = helperPidFiles(f.home);
+      let session: TmuxSession | null = null;
+      try {
+        // `fetch_models` runs the helper after the first frame, with no prompt.
+        Object.assign(connection(f), { fetch_models: true, auth: { type: "command", command: [installChildStartingHelper(f.home, pids)] } });
+        f.save();
+        session = await TmuxSession.create({ cwd: f.workspace, env: { ...f.env, FX_SOUND: "0" }, isolated: true });
+        await session.waitForComposer(15000);
+        expect(await waitForHelperPids(pids, 10000)).toBe(true);
+
+        if (ending === "terminal close") {
+          session.killPane();
+        } else {
+          process.kill(session.processPid(), ending);
+          expect(await session.waitForSessionEnd(10000)).toBe(true);
+          expect(session.recordedExitStatus()).toBe(ending === "SIGTERM" ? 143 : 129);
+        }
+        expect(await waitForCondition(() => !processRuns(pids.helper!) && !processRuns(pids.child!), 5000)).toBe(true);
+      } finally {
+        if (session) await session.kill();
+        killHelperPids(pids);
+        f.close();
+      }
+    }, 40000);
+  }
+});
+
+type HelperPids = { helperFile: string; childFile: string; helper: number | null; child: number | null };
+
+function helperPidFiles(home: string): HelperPids {
+  return { helperFile: join(home, "helper.pid"), childFile: join(home, "helper-child.pid"), helper: null, child: null };
+}
+
+/** A helper that starts a child in the background, which stays in the helper's process group, writes both pids, then waits. */
+function installChildStartingHelper(home: string, pids: HelperPids): string {
+  return installCommandHelper(home, "starts-child.sh", [
+    "sleep 61 &",
+    `echo $! > "${pids.childFile}.$$.part" && mv "${pids.childFile}.$$.part" "${pids.childFile}"`,
+    `echo $$ > "${pids.helperFile}.$$.part" && mv "${pids.helperFile}.$$.part" "${pids.helperFile}"`,
+    "exec sleep 60",
+  ].join("\n"));
+}
+
+async function waitForHelperPids(pids: HelperPids, timeoutMs: number): Promise<boolean> {
+  return waitForCondition(() => {
+    if (!existsSync(pids.helperFile) || !existsSync(pids.childFile)) return false;
+    pids.helper = Number(readFileSync(pids.helperFile, "utf8").trim());
+    pids.child = Number(readFileSync(pids.childFile, "utf8").trim());
+    return Number.isInteger(pids.helper) && pids.helper > 0 && Number.isInteger(pids.child) && pids.child > 0;
+  }, timeoutMs);
+}
+
+/** Stops only the helper and the child that this test started, by pid. */
+function killHelperPids(pids: HelperPids) {
+  for (const pid of [pids.helper, pids.child]) {
+    if (pid !== null) {
+      // A process that is already gone is the expected case.
+      try { process.kill(pid, "SIGKILL"); } catch {}
+    }
+  }
+}
+
+/** Whether `pid` runs; a process that was killed but not yet reaped counts as gone. */
+function processRuns(pid: number): boolean {
+  const ps = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" });
+  const stat = (ps.stdout ?? "").trim();
+  return stat.length > 0 && !stat.startsWith("Z");
+}
+
+describe("outbound proxy", () => {
+  const user = "fixture-user-7741";
+  const password = "fixture-pw-7741";
+  const noProxy = { HTTP_PROXY: undefined, http_proxy: undefined, HTTPS_PROXY: undefined, https_proxy: undefined, ALL_PROXY: undefined, all_proxy: undefined, NO_PROXY: undefined, no_proxy: undefined };
+
+  // Records the first bytes of each connection, then closes it: the request
+  // line a proxy would see.
+  function recordingProxy() {
+    const heads: string[] = [];
+    const server = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: {
+        open() {},
+        data(socket, data) {
+          heads.push(Buffer.from(data).toString("latin1"));
+          socket.end();
+        },
+        close() {},
+      },
+    });
+    return { port: server.port, url: `http://127.0.0.1:${server.port}`, heads, close: () => server.stop(true) };
+  }
+
+  const firstLine = (head: string) => head.split("\r\n")[0];
+
+  // Records the first line of each connection, then refuses the tunnel with
+  // 407, so a request that reaches the proxy fails at once instead of retrying.
+  function refusingProxy() {
+    const heads: string[] = [];
+    const server = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: {
+        data(socket, data) {
+          heads.push(Buffer.from(data).toString("latin1").split("\r\n")[0]);
+          socket.end("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"fx\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        },
+      },
+    });
+    return { port: server.port, url: `http://127.0.0.1:${server.port}`, heads, close: () => server.stop(true) };
+  }
+
+  async function ask(f: ReturnType<typeof fixture>, env: Record<string, string | undefined>) {
+    return runFx(["ask", "--json", "--no-save", "hello"], { cwd: f.workspace, env: { ...f.env, ...noProxy, ...env }, timeoutMs: 30000 });
+  }
+
+  test("HTTPS_PROXY carries a non-loopback model connection through the proxy", async () => {
+    const proxy = recordingProxy();
+    const f = fixture(body => completion(body.model, "never reached"));
+    try {
+      f.settings.providers.local.base_url = "https://model.invalid/v1";
+      f.save();
+      const result = await ask(f, { HTTPS_PROXY: proxy.url });
+      expect(result.code).not.toBe(0);
+      expect(proxy.heads.map(firstLine)).toContain("CONNECT model.invalid:443 HTTP/1.1");
+      expect(f.requests).toHaveLength(0);
+    } finally { proxy.close(); f.close(); }
+  }, 60000);
+
+  test("NO_PROXY names the model host, so its connection never reaches the proxy", async () => {
+    const proxy = recordingProxy();
+    const f = fixture(body => completion(body.model, "never reached"));
+    try {
+      f.settings.providers.local.base_url = "https://model.invalid/v1";
+      f.save();
+      await ask(f, { HTTPS_PROXY: proxy.url, NO_PROXY: "model.invalid" });
+      expect(proxy.heads).toEqual([]);
+    } finally { proxy.close(); f.close(); }
+  }, 60000);
+
+  test("a loopback model connection goes direct even when a proxy is set", async () => {
+    const proxy = recordingProxy();
+    const f = fixture(body => completion(body.model, "direct reply"));
+    try {
+      const result = await ask(f, { HTTPS_PROXY: proxy.url, HTTP_PROXY: proxy.url });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(JSON.parse(result.stdout).output).toBe("direct reply");
+      expect(f.requests).toHaveLength(1);
+      expect(proxy.heads).toEqual([]);
+    } finally { proxy.close(); f.close(); }
+  }, 60000);
+
+  // A loopback release server that redirects every request to `location`.
+  function redirectingReleases(location: string) {
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => new Response("", { status: 302, headers: { location } }),
+    });
+    return { url: `http://127.0.0.1:${server.port}`, close: () => server.stop(true) };
+  }
+
+  async function upgrade(f: ReturnType<typeof fixture>, env: Record<string, string | undefined>) {
+    return runFx(["upgrade", "--json"], { cwd: f.workspace, env: { ...f.env, ...noProxy, ...env }, timeoutMs: 30000 });
+  }
+
+  test("an upgrade redirect to another HTTPS host tunnels through HTTPS_PROXY", async () => {
+    const proxy = recordingProxy();
+    const releases = redirectingReleases("https://cdn.invalid/latest.txt");
+    const f = fixture();
+    try {
+      // The release server is loopback, so the first hop goes direct; the
+      // redirect's host is not, so its hop takes the proxy.
+      await upgrade(f, { FX_TEST_UPGRADE_BASE_URL: releases.url, HTTPS_PROXY: proxy.url });
+      expect(proxy.heads.map(firstLine)).toContain("CONNECT cdn.invalid:443 HTTP/1.1");
+    } finally { releases.close(); proxy.close(); f.close(); }
+  }, 60000);
+
+  test("an upgrade redirect to a loopback host goes direct, never through HTTP_PROXY", async () => {
+    const proxy = recordingProxy();
+    const served: string[] = [];
+    const target = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        served.push(new URL(request.url).pathname);
+        return new Response("not a version\n");
+      },
+    });
+    const releases = redirectingReleases(`http://127.0.0.1:${target.port}/latest.txt`);
+    const f = fixture();
+    try {
+      await upgrade(f, { FX_TEST_UPGRADE_BASE_URL: releases.url, HTTP_PROXY: `http://${user}:${password}@127.0.0.1:${proxy.port}` });
+      expect(served).toContain("/latest.txt");
+      expect(proxy.heads).toEqual([]);
+    } finally { releases.close(); target.stop(true); proxy.close(); f.close(); }
+  }, 60000);
+
+  test("a proxy URL of exactly 2048 bytes is used, and one byte more is ignored", async () => {
+    const proxy = refusingProxy();
+    const f = fixture(body => completion(body.model, "never reached"));
+    try {
+      const base = `http://127.0.0.1:${proxy.port}/`;
+      const at = base + "a".repeat(2048 - base.length);
+      const over = base + "a".repeat(2049 - base.length);
+      expect(at).toHaveLength(2048);
+      expect(over).toHaveLength(2049);
+      const tracePath = join(f.home, "trace.log");
+      f.settings.providers.local.base_url = "https://model.invalid/v1";
+      f.save();
+      await ask(f, { HTTPS_PROXY: at, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "proxy" });
+      expect(proxy.heads.map(firstLine)).toContain("CONNECT model.invalid:443 HTTP/1.1");
+      // The one byte past the limit makes the whole value invalid: fx connects
+      // directly and says why, without the URL.
+      proxy.heads.length = 0;
+      const result = await ask(f, { HTTPS_PROXY: over, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "proxy" });
+      expect(proxy.heads).toEqual([]);
+      expect(readFileSync(tracePath, "utf8")).toContain("variable=HTTPS_PROXY reason=invalid_url");
+      expect(result.stderr).toContain("HTTPS_PROXY is not a valid proxy URL, so fx connects directly.");
+    } finally { proxy.close(); f.close(); }
+  }, 90000);
+
+  test("a NO_PROXY value over 4096 bytes keeps only whole entries, so a cut entry never bypasses", async () => {
+    const proxy = refusingProxy();
+    const f = fixture(body => completion(body.model, "never reached"));
+    try {
+      // The cut falls inside `model.invalid.example`, which would read as
+      // `model.invalid` and send the model's own host direct.
+      const value = "a".repeat(4082) + ",model.invalid.example";
+      expect(value.length > 4096).toBe(true);
+      const tracePath = join(f.home, "trace.log");
+      f.settings.providers.local.base_url = "https://model.invalid/v1";
+      f.save();
+      await ask(f, { HTTPS_PROXY: proxy.url, NO_PROXY: value, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "proxy" });
+      expect(proxy.heads.map(firstLine)).toContain("CONNECT model.invalid:443 HTTP/1.1");
+      expect(readFileSync(tracePath, "utf8")).toContain("variable=NO_PROXY kept_bytes=4082");
+    } finally { proxy.close(); f.close(); }
+  }, 90000);
+
+  test("a proxy password reaches no stdout, stderr, or trace line", async () => {
+    const proxy = recordingProxy();
+    const f = fixture(body => completion(body.model, "never reached"));
+    try {
+      f.settings.providers.local.base_url = "https://model.invalid/v1";
+      f.save();
+      const tracePath = join(f.home, "trace.log");
+      const proxyUrl = `http://${user}:${password}@127.0.0.1:${proxy.port}`;
+      const result = await ask(f, { HTTPS_PROXY: proxyUrl, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "proxy,gateway" });
+      expect(proxy.heads.length > 0).toBe(true);
+      const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+      expect(result.stdout.includes(password) || result.stdout.includes(user)).toBe(false);
+      expect(result.stderr.includes(password) || result.stderr.includes(user)).toBe(false);
+      expect(trace.includes(password) || trace.includes(user)).toBe(false);
+    } finally { proxy.close(); f.close(); }
+  }, 60000);
+
+  test("an unsupported proxy scheme is not used, and the trace names only the variable and scheme", async () => {
+    const proxy = recordingProxy();
+    const f = fixture(body => completion(body.model, "direct reply"));
+    try {
+      const tracePath = join(f.home, "trace.log");
+      const socksUrl = `socks5://${user}:${password}@127.0.0.1:${proxy.port}`;
+      const result = await ask(f, { HTTPS_PROXY: socksUrl, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "proxy" });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(JSON.parse(result.stdout).output).toBe("direct reply");
+      expect(proxy.heads).toEqual([]);
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).toContain("variable=HTTPS_PROXY reason=unsupported_scheme scheme=socks5");
+      // The user sees it once, not only in the trace.
+      const note = "fx ask: note: HTTPS_PROXY names a socks5 proxy, which fx does not support, so fx connects directly.";
+      expect(result.stderr.split(note).length - 1).toBe(1);
+      expect(trace.includes(password) || trace.includes(user) || result.stderr.includes(password)).toBe(false);
+    } finally { proxy.close(); f.close(); }
+  }, 60000);
+
+  // A CONNECT proxy: it answers 407 unless the request carries `auth` (when
+  // set), then 200, and pipes the tunnel to `target` or records what fx sends
+  // into it. `extra` goes right after the 200 head, as if part of the tunnel.
+  async function connectProxy(opts: { auth?: string; target?: number; extra?: string }) {
+    const seen = { heads: [] as string[], auth: [] as (string | null)[], tunnelBytes: [] as Buffer[] };
+    const sockets = new Set<Socket>();
+    const server = createServer(sock => {
+      sockets.add(sock);
+      sock.on("close", () => sockets.delete(sock));
+      sock.on("error", () => {});
+      let buf = Buffer.alloc(0);
+      const onHead = (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk]);
+        const end = buf.indexOf("\r\n\r\n");
+        if (end < 0) return;
+        sock.off("data", onHead);
+        const head = buf.subarray(0, end + 4).toString("latin1");
+        const rest = buf.subarray(end + 4);
+        seen.heads.push(head.split("\r\n")[0]);
+        if (!head.startsWith("CONNECT ")) {
+          sock.end("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+          return;
+        }
+        const given = /\r\nproxy-authorization: *([^\r\n]*)/i.exec(head)?.[1] ?? null;
+        seen.auth.push(given);
+        if (opts.auth !== undefined && given !== opts.auth) {
+          sock.end("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"fx\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+          return;
+        }
+        sock.write("HTTP/1.1 200 Connection established\r\n\r\n" + (opts.extra ?? ""));
+        if (opts.target === undefined) {
+          const record = (d: Buffer) => { seen.tunnelBytes.push(d); sock.destroy(); };
+          if (rest.length > 0) record(rest); else sock.once("data", record);
+          return;
+        }
+        const up = netConnect(opts.target, "127.0.0.1", () => {
+          if (rest.length > 0) up.write(rest);
+          sock.pipe(up);
+          up.pipe(sock);
+        });
+        up.on("error", () => sock.destroy());
+        sock.on("close", () => up.destroy());
+      };
+      sock.on("data", onHead);
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as AddressInfo).port;
+    return {
+      port,
+      seen,
+      close: () => { for (const s of sockets) s.destroy(); server.close(); },
+    };
+  }
+
+  const basic = (u: string, p: string) => `Basic ${Buffer.from(`${u}:${p}`).toString("base64")}`;
+
+  // A TLS model server for model.test, signed by a private CA that fx trusts
+  // through SSL_CERT_FILE. model.test never resolves: only the proxy reaches it.
+  function privateModelServer() {
+    const dir = mkdtempSync(join(tmpdir(), "fx-proxy-ca-"));
+    const pki = makePrivateCa(dir, "DNS:model.test");
+    const served: string[] = [];
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      tls: { cert: pki.cert, key: pki.key },
+      async fetch(request) {
+        const body = await request.json();
+        served.push(new URL(request.url).pathname);
+        return completion(body.model, "reply through the proxy");
+      },
+    });
+    return { port: server.port, caPath: pki.caPath, served, close: () => { server.stop(true); rmSync(dir, { recursive: true, force: true }); } };
+  }
+
+  function expectNoCredentials(texts: string[]) {
+    for (const text of texts) {
+      expect(text.includes(password)).toBe(false);
+      expect(text.includes(user)).toBe(false);
+      expect(text.includes(Buffer.from(`${user}:${password}`).toString("base64"))).toBe(false);
+    }
+  }
+
+  test("HTTPS through a proxy that needs a password returns the model's reply over TLS", async () => {
+    const model = privateModelServer();
+    const proxy = await connectProxy({ auth: basic(user, password), target: model.port });
+    const f = fixture();
+    try {
+      f.settings.providers.local.base_url = "https://model.test/v1";
+      f.save();
+      const tracePath = join(f.home, "trace.log");
+      const result = await ask(f, {
+        HTTPS_PROXY: `http://${user}:${password}@127.0.0.1:${proxy.port}`,
+        SSL_CERT_FILE: model.caPath,
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "proxy,gateway",
+      });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(JSON.parse(result.stdout).output).toBe("reply through the proxy");
+      expect(model.served).toEqual(["/v1/chat/completions"]);
+      expect(proxy.seen.heads.length > 0).toBe(true);
+      for (const head of proxy.seen.heads) expect(head).toBe("CONNECT model.test:443 HTTP/1.1");
+      for (const auth of proxy.seen.auth) expect(auth).toBe(basic(user, password));
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).toContain("event=tunnel result=ok status=200 proxy=127.0.0.1:");
+      expectNoCredentials([result.stdout, result.stderr, trace]);
+    } finally { proxy.close(); model.close(); f.close(); }
+  }, 90000);
+
+  test("a wrong proxy password fails at once with a clear error and sends nothing in plain text", async () => {
+    const proxy = await connectProxy({ auth: basic(user, "the-right-one") });
+    const f = fixture();
+    try {
+      f.settings.providers.local.base_url = "https://model.test/v1";
+      f.save();
+      const tracePath = join(f.home, "trace.log");
+      const started = Date.now();
+      const result = await ask(f, {
+        HTTPS_PROXY: `http://${user}:${password}@127.0.0.1:${proxy.port}`,
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "proxy,gateway",
+      });
+      expect(result.code).not.toBe(0);
+      expect(JSON.parse(result.stdout).error).toBe("ProxyAuthenticationRequired");
+      // Not retried: one CONNECT, and no wait for the retry schedule.
+      expect(proxy.seen.heads).toEqual(["CONNECT model.test:443 HTTP/1.1"]);
+      expect(Date.now() - started < 20000).toBe(true);
+      // The text output says what to fix.
+      const text = await runFx(["ask", "--no-save", "hello"], {
+        cwd: f.workspace,
+        env: { ...f.env, ...noProxy, HTTPS_PROXY: `http://${user}:${password}@127.0.0.1:${proxy.port}` },
+        timeoutMs: 30000,
+      });
+      expect(text.code).not.toBe(0);
+      expect(text.stdout + text.stderr).toContain("the proxy rejected its credentials (407); check the user and password in HTTPS_PROXY");
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).toContain("event=tunnel result=auth_required status=407");
+      expectNoCredentials([result.stdout, result.stderr, text.stdout, text.stderr, trace]);
+    } finally { proxy.close(); f.close(); }
+  }, 60000);
+
+  test("a proxy without a password carries TLS in its tunnel, never the plain request", async () => {
+    const proxy = await connectProxy({});
+    const f = fixture();
+    try {
+      f.settings.providers.local.base_url = "https://model.test/v1";
+      f.save();
+      await ask(f, { HTTPS_PROXY: `http://127.0.0.1:${proxy.port}` });
+      expect(proxy.seen.auth[0]).toBeNull();
+      expect(proxy.seen.tunnelBytes.length > 0).toBe(true);
+      for (const bytes of proxy.seen.tunnelBytes) {
+        // A TLS handshake record, not "POST /v1/chat/completions".
+        expect(bytes[0]).toBe(0x16);
+        expect(bytes.toString("latin1").includes("POST")).toBe(false);
+      }
+      for (const head of proxy.seen.heads) expect(head.startsWith("CONNECT ")).toBe(true);
+    } finally { proxy.close(); f.close(); }
+  }, 60000);
+
+  test("bytes after the proxy's CONNECT reply reach TLS and are never skipped", async () => {
+    // The same setup as the password test passes. With 3 stray bytes after the
+    // 200 head, TLS must see them and fail; a reader that read past the head
+    // would drop them and reach the model.
+    const model = privateModelServer();
+    const proxy = await connectProxy({ target: model.port, extra: "XYZ" });
+    const f = fixture();
+    try {
+      f.settings.providers.local.base_url = "https://model.test/v1";
+      f.save();
+      const result = await runFx(["ask", "--json", "--no-save", "hello"], {
+        cwd: f.workspace,
+        env: { ...f.env, ...noProxy, HTTPS_PROXY: `http://127.0.0.1:${proxy.port}`, SSL_CERT_FILE: model.caPath },
+        timeoutMs: 15000,
+      });
+      expect(result.code).not.toBe(0);
+      expect(model.served).toEqual([]);
+      expect(proxy.seen.heads.length > 0).toBe(true);
+    } finally { proxy.close(); model.close(); f.close(); }
+  }, 60000);
+});
+
+// A custom connection's reply can name a model other than the one requested.
+// fx notices it once per session, and JSON and the saved session name the
+// model that answered.
+const servedNotice = (requested: string, served: string) => `requested model "${requested}", but the server answered with "${served}"`;
+
+describe("served model on openai-chat-completions", () => {
+  test("the notice shows once per session, and the JSON and the saved session name the model that answered", async () => {
+    const f = fixture(body => completion("served-model-AAA", `asked=${body.model}`));
+    try {
+      const first = await runFx(["ask", "--json", "say hello"], { cwd: f.workspace, env: f.env });
+      if (first.code !== 0) throw new Error(first.stdout + first.stderr);
+      const json = JSON.parse(first.stdout);
+      expect(json.model).toBe("local-model");
+      expect(json.served_model).toBe("served-model-AAA");
+      expect(occurrences(first.stderr, servedNotice("local-model", "served-model-AAA"))).toBe(1);
+      expect(savedText(f.home, json.session_id)).toContain("\"served_model\":\"served-model-AAA\"");
+
+      const second = await runFx(["ask", "--json", "--resume", json.session_id, "say again"], { cwd: f.workspace, env: f.env });
+      if (second.code !== 0) throw new Error(second.stdout + second.stderr);
+      expect(JSON.parse(second.stdout).served_model).toBe("served-model-AAA");
+      expect(second.stderr).not.toContain("but the server answered with");
+    } finally { f.close(); }
+  }, 30000);
+
+  test.each([
+    ["the requested model", (model: string) => model],
+    ["the requested model in other case", (model: string) => model.toUpperCase()],
+    ["a dated snapshot of the requested model", (model: string) => `${model}-2024-08-06`],
+  ])("a reply naming %s shows no notice and no served model", async (_label, answer) => {
+    const f = fixture(body => completion(answer(body.model), "local reply"));
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: f.env });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(JSON.parse(result.stdout).served_model).toBeUndefined();
+      expect(result.stderr).not.toContain("but the server answered with");
+    } finally { f.close(); }
+  });
+
+  test("a reply that names no model shows no notice and no served model", async () => {
+    const f = fixture(() => new Response(
+      `data: ${JSON.stringify({ id: "chat-none", choices: [{ index: 0, delta: { role: "assistant", content: "local reply" }, finish_reason: null }] })}\n\n` +
+        `data: ${JSON.stringify({ id: "chat-none", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`,
+      { headers: { "content-type": "text/event-stream" } },
+    ));
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: f.env });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(JSON.parse(result.stdout).served_model).toBeUndefined();
+      expect(result.stderr).not.toContain("but the server answered with");
+    } finally { f.close(); }
+  });
+
+  test("a served model name is bounded and shown terminal-safe", async () => {
+    const f = fixture(() => completion("evil\u001b[2Jname", "local reply"));
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: f.env });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      const json = JSON.parse(result.stdout);
+      expect(json.served_model).toContain("evil");
+      expect(json.served_model).not.toContain("\u001b");
+      expect(result.stderr).toContain("but the server answered with");
+      expect(result.stderr).not.toContain("\u001b");
+    } finally { f.close(); }
+  });
+
+  test("a reply naming another model of the same family is noticed", async () => {
+    const f = fixture(body => completion(`${body.model}-mini`, "local reply"));
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: f.env });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(JSON.parse(result.stdout).served_model).toBe("local-model-mini");
+      expect(occurrences(result.stderr, servedNotice("local-model", "local-model-mini"))).toBe(1);
+    } finally { f.close(); }
+  });
+
+  // A saved served model is cut to 256 bytes, but a model ID may be longer.
+  test("a reply that echoes a requested model ID longer than 256 bytes shows no notice and no served model", async () => {
+    const longModel = `local-${"m".repeat(294)}`;
+    const f = fixture(body => completion(body.model, "local reply"));
+    try {
+      f.settings.models.local = longModel;
+      (f.settings.providers.local.model_metadata as Record<string, unknown>)[longModel] = { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true };
+      f.save();
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: f.env });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(longModel).toHaveLength(300);
+      expect(f.requests[0].body.model).toBe(longModel);
+      const json = JSON.parse(result.stdout);
+      expect(json.model).toBe(longModel);
+      expect(json.served_model).toBeUndefined();
+      expect(result.stderr).not.toContain("but the server answered with");
+    } finally { f.close(); }
+  });
+
+  // The JSON names the model of the run's last model call only.
+  test.each([
+    ["a matching last call clears an earlier mismatch", "served-model-AAA", undefined],
+    ["a mismatched last call is reported after a matching one", undefined, "served-model-AAA"],
+  ])("served_model follows the last model call of a run: %s", async (_label, firstAnswer, lastAnswer) => {
+    let calls = 0;
+    const f = fixture(body => {
+      calls++;
+      const answer = calls === 1 ? firstAnswer ?? body.model : lastAnswer ?? body.model;
+      return calls === 1
+        ? toolCompletion(answer, "read_file", { path: "note.txt" })
+        : completion(answer, "read complete");
+    });
+    try {
+      writeFileSync(join(f.workspace, "note.txt"), "fixture contents");
+      const result = await runFx(["ask", "--json", "--no-save", "Read note.txt"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(f.requests).toHaveLength(2);
+      expect(JSON.parse(result.stdout).served_model).toBe(lastAnswer);
+      expect(occurrences(result.stderr, servedNotice("local-model", "served-model-AAA"))).toBe(1);
+    } finally { f.close(); }
+  }, 30000);
+});
+
+describe.each(OTHER_PROTOCOLS)("served model on $protocol", ({ protocol, fake }) => {
+  test("a reply naming another model is noticed once and reported in the JSON", async () => {
+    const f = fixture(undefined, { [fake.path]: () => fake.completion("served-model-CCC", "local reply") });
+    for (const name of ["local", "remote"] as const) connection(f, name).protocol = protocol;
+    f.save();
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: f.env });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      const json = JSON.parse(result.stdout);
+      expect(json.model).toBe("local-model");
+      expect(json.served_model).toBe("served-model-CCC");
+      expect(occurrences(result.stderr, servedNotice("local-model", "served-model-CCC"))).toBe(1);
+    } finally { f.close(); }
+  });
 });

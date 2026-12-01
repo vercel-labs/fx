@@ -374,6 +374,8 @@ async function checkTrace(observations: Obs[], dir: string): Promise<{ verdict: 
     `  MaxTurns = ${Math.max(1, turns)}`,
     "  Joins = TRUE",
     "  Commits = FALSE",
+    "  Handoff = FALSE",
+    "  HangUps = FALSE",
     `  Bug = "none"`,
     "INVARIANTS",
     "  NotAllMatched",

@@ -1,9 +1,16 @@
+const builtin = @import("builtin");
 const std = @import("std");
+const io_mod = @import("../../core/shared/io.zig");
+const child_wait = @import("../../core/shared/child_wait.zig");
 const types = @import("../../core/shared/types.zig");
+const terminal_hangup = @import("../../core/shared/terminal_hangup.zig");
 
-pub const interactive_mode_enable_sequence = "\x1b[>4;2m\x1b[>1u\x1b[?2004h\x1b[?7l";
+pub const interactive_mode_enable_sequence = "\x1b[>4;2m\x1b[>1u\x1b[?2004h\x1b[?5522h\x1b[?7l";
+pub const interactive_mode_enable_without_paste_events_sequence = "\x1b[>4;2m\x1b[>1u\x1b[?2004h\x1b[?7l";
 const tmux_interactive_mode_enable_sequence = "\x1b[>4;2m\x1b[?2004h\x1b[?7l";
 pub const bracketed_paste_enable_sequence = "\x1b[?2004h";
+pub const paste_events_disable_sequence = "\x1b[?5522l";
+const bracketed_and_paste_events_enable_sequence = "\x1b[?2004h\x1b[?5522h";
 pub const theme_notification_enable_sequence = "\x1b[?2031h";
 pub const theme_notification_disable_sequence = "\x1b[?2031l";
 pub const theme_color_scheme_query = "\x1b[?996n";
@@ -28,10 +35,20 @@ pub fn alternateScreenFrameRestoreSequence(mouse_tracking_active: bool) []const 
 }
 
 pub fn interactiveModeEnableSequence(tmux: ?[]const u8) []const u8 {
-    return if (tmux == null)
+    return interactiveModeEnableSequenceWithPasteEvents(tmux, true);
+}
+
+pub fn interactiveModeEnableSequenceWithPasteEvents(tmux: ?[]const u8, paste_events_enabled: bool) []const u8 {
+    if (tmux != null) return tmux_interactive_mode_enable_sequence;
+    return if (paste_events_enabled)
         interactive_mode_enable_sequence
     else
-        tmux_interactive_mode_enable_sequence;
+        interactive_mode_enable_without_paste_events_sequence;
+}
+
+pub fn bracketedPasteRearmSequence(tmux: ?[]const u8, paste_events_enabled: bool) []const u8 {
+    if (tmux == null and paste_events_enabled) return bracketed_and_paste_events_enable_sequence;
+    return bracketed_paste_enable_sequence;
 }
 
 pub fn queryLayout(fd: std.posix.fd_t, footer_rows: u16) !types.Layout {
@@ -40,6 +57,7 @@ pub fn queryLayout(fd: std.posix.fd_t, footer_rows: u16) !types.Layout {
     const req: c_int = @intCast(std.c.T.IOCGWINSZ);
     const rc = std.c.ioctl(fd, req, &ws);
     if (rc == -1 or ws.row == 0 or ws.col == 0) {
+        if (terminal_hangup.terminalHungUp(fd)) return error.TerminalHungUp;
         return error.UnableToReadTerminalSize;
     }
     return layoutFromSize(ws.row, ws.col, footer_rows);
@@ -118,6 +136,10 @@ test "interactive mode preserves direct terminal keyboard protocols" {
         interactive_mode_enable_sequence,
         interactiveModeEnableSequence(null),
     );
+    try std.testing.expect(std.mem.find(u8, interactiveModeEnableSequence(null), "\x1b[?5522h") != null);
+    try std.testing.expect(
+        std.mem.find(u8, interactiveModeEnableSequenceWithPasteEvents(null, false), "\x1b[?5522h") == null,
+    );
 }
 
 test "interactive mode leaves kitty keyboard negotiation to tmux" {
@@ -128,9 +150,16 @@ test "interactive mode leaves kitty keyboard negotiation to tmux" {
         sequence,
     );
     try std.testing.expect(std.mem.find(u8, sequence, "\x1b[>1u") == null);
+    try std.testing.expect(std.mem.find(u8, sequence, "\x1b[?5522h") == null);
     try std.testing.expect(std.mem.find(u8, sequence, "\x1b[>4;2m") != null);
     try std.testing.expect(std.mem.find(u8, sequence, "\x1b[?2004h") != null);
     try std.testing.expect(std.mem.find(u8, sequence, "\x1b[?7l") != null);
+}
+
+test "bracketed paste re-arm includes paste events only outside tmux when enabled" {
+    try std.testing.expectEqualStrings("\x1b[?2004h\x1b[?5522h", bracketedPasteRearmSequence(null, true));
+    try std.testing.expectEqualStrings("\x1b[?2004h", bracketedPasteRearmSequence(null, false));
+    try std.testing.expectEqualStrings("\x1b[?2004h", bracketedPasteRearmSequence("", true));
 }
 
 test "interactive mode leaves native terminal scrollback enabled" {
@@ -140,4 +169,375 @@ test "interactive mode leaves native terminal scrollback enabled" {
         try std.testing.expect(std.mem.find(u8, sequence, "\x1b[?1002h") == null);
         try std.testing.expect(std.mem.find(u8, sequence, "\x1b[?1006h") == null);
     }
+}
+
+test "terminalGone returns true for InputOutput on a closed TestPty" {
+    const test_pty = @import("../../core/shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+
+    const pty = try test_pty.TestPty.open();
+    var master: ?std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
+    defer if (master) |file| file.close(io_mod.getIo());
+    const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
+    defer slave.close(io_mod.getIo());
+
+    master.?.close(io_mod.getIo());
+    master = null;
+    try std.testing.expect(terminal_hangup.terminalGone(slave.handle, error.InputOutput));
+}
+
+test "terminalGone returns false for InputOutput on an open TestPty" {
+    const test_pty = @import("../../core/shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+
+    const pty = try test_pty.TestPty.open();
+    const master: std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
+    defer master.close(io_mod.getIo());
+    const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
+    defer slave.close(io_mod.getIo());
+
+    try std.testing.expect(!terminal_hangup.terminalGone(slave.handle, error.InputOutput));
+}
+
+test "terminalGone returns false for non-InputOutput errors" {
+    const test_pty = @import("../../core/shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+
+    const pty = try test_pty.TestPty.open();
+    var master: ?std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
+    defer if (master) |file| file.close(io_mod.getIo());
+    const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
+    defer slave.close(io_mod.getIo());
+
+    master.?.close(io_mod.getIo());
+    master = null;
+    try std.testing.expect(!terminal_hangup.terminalGone(slave.handle, error.BrokenPipe));
+}
+
+test "terminalInputGone returns true on a closed TestPty and false on an open TestPty or file" {
+    const test_pty = @import("../../core/shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+
+    const pty = try test_pty.TestPty.open();
+    var master: ?std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
+    defer if (master) |file| file.close(io_mod.getIo());
+    const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
+    defer slave.close(io_mod.getIo());
+
+    try std.testing.expect(!terminal_hangup.terminalInputGone(slave.handle));
+    master.?.close(io_mod.getIo());
+    master = null;
+    try std.testing.expect(terminal_hangup.terminalInputGone(slave.handle));
+    try std.testing.expect(terminal_hangup.terminalGone(slave.handle, error.InputOutput));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "regular.txt", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    try std.testing.expect(!terminal_hangup.terminalInputGone(file.handle));
+}
+
+test "terminalGone and terminalInputGone are false for a pipe whose writer closed" {
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer _ = std.c.close(pipe[0]);
+    _ = std.c.close(pipe[1]);
+
+    try std.testing.expect(!terminal_hangup.terminalGone(pipe[0], error.InputOutput));
+    try std.testing.expect(!terminal_hangup.terminalInputGone(pipe[0]));
+}
+
+test "terminalGone and terminalInputGone are false for a regular file" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "plain.txt", .{ .read = true });
+    defer file.close(io_mod.getIo());
+
+    try std.testing.expect(!terminal_hangup.terminalGone(file.handle, error.InputOutput));
+    try std.testing.expect(!terminal_hangup.terminalInputGone(file.handle));
+}
+
+test "a descriptor that was closed is gone, without a crash" {
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    _ = std.c.close(pipe[0]);
+    _ = std.c.close(pipe[1]);
+
+    try std.testing.expect(terminal_hangup.terminalGone(pipe[0], error.InputOutput));
+}
+
+test "terminalInputGone is false for /dev/zero, a character device that is not a terminal" {
+    // macOS poll reports POLLNVAL for /dev/zero, so it reads as a hang-up there, as it did before #2605.
+    if (comptime builtin.target.os.tag != .linux) return error.SkipZigTest;
+    const zero_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/zero", .{});
+    defer zero_file.close(io_mod.getIo());
+
+    try std.testing.expect(!terminal_hangup.terminalInputGone(zero_file.handle));
+}
+
+test "requireTerminals calls pipes and character devices that are not terminals not a terminal" {
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer _ = std.c.close(pipe[0]);
+    defer _ = std.c.close(pipe[1]);
+    try std.testing.expectError(error.NotATerminal, terminal_hangup.requireTerminals(pipe[0], pipe[1]));
+
+    const zero = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/zero", .{ .mode = .read_write });
+    defer zero.close(io_mod.getIo());
+    try std.testing.expectError(error.NotATerminal, terminal_hangup.requireTerminals(zero.handle, zero.handle));
+}
+
+test "requireTerminals calls a hung-up pty on either side a hang-up, never not a terminal" {
+    const test_pty = @import("../../core/shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+
+    const null_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/null", .{ .mode = .read_write });
+    defer null_file.close(io_mod.getIo());
+    const pty = try test_pty.TestPty.open();
+    defer _ = std.c.close(pty.slave);
+    try terminal_hangup.requireTerminals(pty.slave, pty.slave);
+    // While the master is open, a live terminal beside a non-terminal is never a hang-up.
+    const zero_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/zero", .{ .mode = .read_write });
+    defer zero_file.close(io_mod.getIo());
+    try std.testing.expectError(error.NotATerminal, terminal_hangup.requireTerminals(null_file.handle, pty.slave));
+    try std.testing.expectError(error.NotATerminal, terminal_hangup.requireTerminals(pty.slave, null_file.handle));
+    try std.testing.expectError(error.NotATerminal, terminal_hangup.requireTerminals(zero_file.handle, pty.slave));
+    try std.testing.expectError(error.NotATerminal, terminal_hangup.requireTerminals(pty.slave, zero_file.handle));
+    _ = std.c.close(pty.master);
+    // Linux no longer counts the slave as a terminal once the master closes;
+    // macOS still does. Either way a pair with the hung-up slave on one side
+    // must read as a hang-up, not as "not a terminal", which would let a
+    // command start work on a terminal that is gone, even when the other side
+    // is /dev/null.
+    try std.testing.expectError(error.TerminalHungUp, terminal_hangup.requireTerminals(null_file.handle, pty.slave));
+    try std.testing.expectError(error.TerminalHungUp, terminal_hangup.requireTerminals(pty.slave, null_file.handle));
+    // Both sides hung up: Linux sees no terminal and probes; macOS still sees
+    // two terminals, and the caller's own read or write then finds the hang-up.
+    if (comptime builtin.target.os.tag == .linux) {
+        try std.testing.expectError(error.TerminalHungUp, terminal_hangup.requireTerminals(pty.slave, pty.slave));
+    } else {
+        terminal_hangup.requireTerminals(pty.slave, pty.slave) catch |err| try std.testing.expectEqual(error.TerminalHungUp, err);
+    }
+}
+
+test "requireTerminals reads /dev/zero beside a live terminal at once, as not a terminal" {
+    const test_pty = @import("../../core/shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+
+    const pty = try test_pty.TestPty.open();
+    defer _ = std.c.close(pty.master);
+    defer _ = std.c.close(pty.slave);
+    const zero_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/zero", .{ .mode = .read_write });
+    defer zero_file.close(io_mod.getIo());
+
+    const zio = io_mod.getIo();
+    const started = std.Io.Clock.awake.now(zio).toNanoseconds();
+    const in_result = terminal_hangup.requireTerminals(zero_file.handle, pty.slave);
+    const out_result = terminal_hangup.requireTerminals(pty.slave, zero_file.handle);
+    const elapsed_ns = std.Io.Clock.awake.now(zio).toNanoseconds() - started;
+    try std.testing.expectError(error.NotATerminal, in_result);
+    try std.testing.expectError(error.NotATerminal, out_result);
+    try std.testing.expect(elapsed_ns < @as(@TypeOf(elapsed_ns), terminal_hangup.hangup_sign_wait_ms) * std.time.ns_per_ms);
+}
+
+test "requireTerminals beside a closed descriptor and a live terminal is not a terminal, not a hang-up" {
+    const test_pty = @import("../../core/shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+
+    const pty = try test_pty.TestPty.open();
+    defer _ = std.c.close(pty.master);
+    defer _ = std.c.close(pty.slave);
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    _ = std.c.close(pipe[0]);
+    _ = std.c.close(pipe[1]);
+
+    try std.testing.expectError(error.NotATerminal, terminal_hangup.requireTerminals(pipe[0], pty.slave));
+    try std.testing.expectError(error.NotATerminal, terminal_hangup.requireTerminals(pty.slave, pipe[1]));
+}
+
+test "terminalHungUp is true only for a pty whose master closed" {
+    const test_pty = @import("../../core/shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+
+    const pty = try test_pty.TestPty.open();
+    defer _ = std.c.close(pty.slave);
+    try std.testing.expect(!terminal_hangup.terminalHungUp(pty.slave));
+    _ = std.c.close(pty.master);
+    try std.testing.expect(terminal_hangup.terminalHungUp(pty.slave));
+
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer _ = std.c.close(pipe[0]);
+    _ = std.c.close(pipe[1]);
+    try std.testing.expect(!terminal_hangup.terminalHungUp(pipe[0]));
+
+    const null_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/null", .{ .mode = .read_write });
+    defer null_file.close(io_mod.getIo());
+    try std.testing.expect(!terminal_hangup.terminalHungUp(null_file.handle));
+
+    const zero_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/zero", .{ .mode = .read_write });
+    defer zero_file.close(io_mod.getIo());
+    try std.testing.expect(!terminal_hangup.terminalHungUp(zero_file.handle));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "plain.txt", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    try std.testing.expect(!terminal_hangup.terminalHungUp(file.handle));
+}
+
+test "terminalHungUp is false for a closed descriptor, and returns at once for /dev/zero" {
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    _ = std.c.close(pipe[0]);
+    _ = std.c.close(pipe[1]);
+    try std.testing.expect(!terminal_hangup.terminalHungUp(pipe[0]));
+
+    const zero_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/zero", .{ .mode = .read_write });
+    defer zero_file.close(io_mod.getIo());
+    const zio = io_mod.getIo();
+    const started = std.Io.Clock.awake.now(zio).toNanoseconds();
+    const hung = terminal_hangup.terminalHungUp(zero_file.handle);
+    const elapsed_ns = std.Io.Clock.awake.now(zio).toNanoseconds() - started;
+    try std.testing.expect(!hung);
+    try std.testing.expect(elapsed_ns < @as(@TypeOf(elapsed_ns), terminal_hangup.hangup_sign_wait_ms) * std.time.ns_per_ms);
+}
+
+test "queryLayout on a closed descriptor reports an unreadable size, not a hang-up" {
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    _ = std.c.close(pipe[0]);
+    _ = std.c.close(pipe[1]);
+    try std.testing.expectError(error.UnableToReadTerminalSize, queryLayout(pipe[0], 0));
+}
+
+test "queryLayout reports a 0x0 pty that hung up as a hang-up, and an open 0x0 pty as an unreadable size" {
+    const test_pty = @import("../../core/shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+
+    const pty = try test_pty.TestPty.open();
+    defer _ = std.c.close(pty.slave);
+    try std.testing.expectError(error.UnableToReadTerminalSize, queryLayout(pty.slave, 0));
+    _ = std.c.close(pty.master);
+    try std.testing.expectError(error.TerminalHungUp, queryLayout(pty.slave, 0));
+}
+
+test "tcsetattrOrHangUp reports a pty that hung up after its attributes were read as a hang-up" {
+    const test_pty = @import("../../core/shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+
+    const pty = try test_pty.TestPty.open();
+    defer _ = std.c.close(pty.slave);
+    const original = try io_mod.tcgetattr(pty.slave);
+    _ = std.c.close(pty.master);
+    terminal_hangup.tcsetattrOrHangUp(pty.slave, .FLUSH, original) catch |err| try std.testing.expectEqual(error.TerminalHungUp, err);
+}
+
+test "terminalInputGone is false for /dev/null, which macOS poll reports as POLLNVAL" {
+    const null_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/null", .{});
+    defer null_file.close(io_mod.getIo());
+
+    try std.testing.expect(!terminal_hangup.terminalGone(null_file.handle, error.InputOutput));
+    try std.testing.expect(!terminal_hangup.terminalInputGone(null_file.handle));
+}
+
+test "isNullDevice matches /dev/null by device number, so no pty counts as /dev/null" {
+    const test_pty = @import("../../core/shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+
+    const null_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/null", .{});
+    defer null_file.close(io_mod.getIo());
+    try std.testing.expect(terminal_hangup.isNullDevice(null_file.handle));
+
+    // Three ptys stay open, so one may share /dev/null's inode number on Linux: only the device number may tell them apart.
+    const first = try test_pty.TestPty.open();
+    defer {
+        _ = std.c.close(first.master);
+        _ = std.c.close(first.slave);
+    }
+    const second = try test_pty.TestPty.open();
+    defer {
+        _ = std.c.close(second.master);
+        _ = std.c.close(second.slave);
+    }
+    const third = try test_pty.TestPty.open();
+    defer {
+        _ = std.c.close(third.master);
+        _ = std.c.close(third.slave);
+    }
+    try std.testing.expect(!terminal_hangup.isNullDevice(first.slave));
+    try std.testing.expect(!terminal_hangup.isNullDevice(second.slave));
+    try std.testing.expect(!terminal_hangup.isNullDevice(third.slave));
+}
+
+test "terminalGone returns true when a foreign foreground group owns the terminal" {
+    const test_pty = @import("../../core/shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+
+    const ioctl_sctty: c_int = switch (builtin.target.os.tag) {
+        .macos => 0x20007461,
+        .linux => @intCast(std.os.linux.T.IOCSCTTY),
+        else => unreachable,
+    };
+    const pty = try test_pty.TestPty.open();
+    const master: std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
+    defer master.close(io_mod.getIo());
+    const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
+    defer slave.close(io_mod.getIo());
+
+    const res_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    errdefer {
+        _ = std.c.close(res_pipe[0]);
+        _ = std.c.close(res_pipe[1]);
+    }
+    const done_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    errdefer {
+        _ = std.c.close(done_pipe[0]);
+        _ = std.c.close(done_pipe[1]);
+    }
+
+    const p1 = std.c.fork();
+    if (p1 < 0) return error.Unexpected;
+    if (p1 == 0) {
+        _ = std.c.close(pty.master);
+        _ = std.c.close(res_pipe[0]);
+        _ = std.c.close(done_pipe[1]);
+        _ = std.c.setsid();
+        _ = std.c.ioctl(pty.slave, ioctl_sctty, @as(c_int, 0));
+
+        const p2 = std.c.fork();
+        if (p2 < 0) std.c._exit(2);
+        if (p2 == 0) {
+            _ = std.c.setpgid(0, 0);
+            const msg: []const u8 = if (terminal_hangup.terminalGone(pty.slave, error.InputOutput)) "OK" else "FAIL";
+            _ = std.c.write(res_pipe[1], msg.ptr, msg.len);
+            std.c._exit(0);
+        }
+        _ = std.c.close(res_pipe[1]);
+        child_wait.reapBlocking(p2);
+        var wait_done: [1]u8 = undefined;
+        while (true) {
+            const r = std.c.read(done_pipe[0], &wait_done, 1);
+            if (r == 0) break;
+            if (r < 0 and std.posix.errno(r) == .INTR) continue;
+            break;
+        }
+        _ = std.c.close(done_pipe[0]);
+        std.c._exit(0);
+    }
+
+    _ = std.c.close(res_pipe[1]);
+    _ = std.c.close(done_pipe[0]);
+
+    var msg_buf: [16]u8 = undefined;
+    var msg_len: usize = 0;
+    while (msg_len < msg_buf.len) {
+        const n = std.c.read(res_pipe[0], msg_buf[msg_len..].ptr, msg_buf.len - msg_len);
+        if (n == 0) break;
+        if (n < 0) {
+            if (std.posix.errno(n) == .INTR) continue;
+            break;
+        }
+        msg_len += @intCast(n);
+    }
+    _ = std.c.close(res_pipe[0]);
+    _ = std.c.close(done_pipe[1]);
+    child_wait.reapBlocking(p1);
+
+    try std.testing.expectEqualStrings("OK", msg_buf[0..msg_len]);
 }

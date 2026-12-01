@@ -5,6 +5,7 @@
 const std = @import("std");
 const types = @import("../../shared/types.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
+const served_model = @import("../../config/served_model.zig");
 
 /// Takes each settled request's record from a caller that makes model
 /// requests outside the turn loop, such as compaction. The record borrows
@@ -14,11 +15,37 @@ pub const Sink = struct {
     record_fn: *const fn (context: *anyopaque, record: types.ModelCallRecord) void,
     /// Who the requests go to, as the record names it.
     provider: []const u8,
+    /// Whether the requests go to a custom connection, the only kind whose
+    /// reply's model name fx compares with the requested one.
+    custom_connection: bool = false,
 
     pub fn record(self: Sink, value: types.ModelCallRecord) void {
         self.record_fn(self.context, value);
     }
 };
+
+/// Keeps a reply's model name on the record only for a custom connection.
+/// AI Gateway and the built-in providers name their own models, which fx
+/// does not compare.
+pub fn gateServedModel(record: *types.ModelCallRecord, custom_connection: bool) void {
+    if (!custom_connection) record.served_model = null;
+}
+
+/// `ofResult` for a request a sink makes, with its served model gated by the
+/// sink's connection kind.
+pub fn ofSinkResult(
+    sink: Sink,
+    model: []const u8,
+    purpose: types.ModelCallPurpose,
+    started_ms: i64,
+    settled_ms: i64,
+    result: *const agent_stream_provider.Result,
+    stop_requested: bool,
+) types.ModelCallRecord {
+    var record = ofResult(sink.provider, model, purpose, started_ms, settled_ms, result, stop_requested);
+    gateServedModel(&record, sink.custom_connection);
+    return record;
+}
 
 /// The record of a request that settled with a result, borrowing its
 /// strings. Provider text that `types.validModelCallText` refuses is left
@@ -46,6 +73,7 @@ pub fn ofResult(
             const completion = completed.completion;
             record.generation_id = checked(completion.generation_id);
             record.served_by = checked(completion.resolved_provider);
+            record.served_model = servedAnswer(model, completion.served_model);
             if (completion.finish_reason) |reason| record.finish = @tagName(reason);
             record.input_tokens = completion.usage.input_tokens;
             record.output_tokens = completion.usage.output_tokens;
@@ -92,6 +120,13 @@ fn checked(text: ?[]const u8) ?[]const u8 {
     return if (types.validModelCallText(value)) value else null;
 }
 
+/// The reply's model when it differs from the requested one, else null. The
+/// record keeps only a different answer, as the notice and `fx ask --json` do.
+fn servedAnswer(requested: []const u8, reply: ?[]const u8) ?[]const u8 {
+    const served = checked(reply) orelse return null;
+    return if (served_model.differs(requested, served)) served else null;
+}
+
 test "a settled request's record keeps its outcome, cost and checked provider ids" {
     var completed: agent_stream_provider.Result = .{ .completed = .{ .completion = .{
         .finish_reason = .stop,
@@ -132,6 +167,31 @@ test "a settled request's record leaves out provider text that could forge a lin
     try std.testing.expect(record.generation_id == null);
     try std.testing.expect(record.served_by == null);
     try std.testing.expect(record.finish == null);
+}
+
+test "a served model is kept only for a custom connection" {
+    var other: agent_stream_provider.Result = .{ .completed = .{ .completion = .{ .finish_reason = .stop, .served_model = "llama3" } } };
+    var gateway_record = ofResult("gateway", "gpt-4o", .turn, 0, 0, &other, false);
+    gateServedModel(&gateway_record, false);
+    try std.testing.expect(gateway_record.served_model == null);
+
+    var custom_record = ofResult("host1", "gpt-4o", .turn, 0, 0, &other, false);
+    gateServedModel(&custom_record, true);
+    try std.testing.expectEqualStrings("llama3", custom_record.served_model.?);
+}
+
+test "a record keeps the served model only when the reply named a different model" {
+    var other: agent_stream_provider.Result = .{ .completed = .{ .completion = .{ .finish_reason = .stop, .served_model = "llama3" } } };
+    try std.testing.expectEqualStrings("llama3", ofResult("gateway", "gpt-4o", .turn, 0, 0, &other, false).served_model.?);
+
+    var snapshot: agent_stream_provider.Result = .{ .completed = .{ .completion = .{ .finish_reason = .stop, .served_model = "gpt-4o-2024-08-06" } } };
+    try std.testing.expect(ofResult("gateway", "gpt-4o", .turn, 0, 0, &snapshot, false).served_model == null);
+
+    var same: agent_stream_provider.Result = .{ .completed = .{ .completion = .{ .finish_reason = .stop, .served_model = "GPT-4O" } } };
+    try std.testing.expect(ofResult("gateway", "gpt-4o", .turn, 0, 0, &same, false).served_model == null);
+
+    var unsafe: agent_stream_provider.Result = .{ .completed = .{ .completion = .{ .finish_reason = .stop, .served_model = "llama\x1b[2J" } } };
+    try std.testing.expect(ofResult("gateway", "gpt-4o", .turn, 0, 0, &unsafe, false).served_model == null);
 }
 
 test "a request that ends in an error is recorded as cancelled or failed" {

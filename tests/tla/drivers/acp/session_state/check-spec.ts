@@ -49,7 +49,7 @@ const MUTANTS: Mutant[] = [
   },
   {
     id: "hint-before-save",
-    note: "the list hint goes out when the turn starts, before the save that changes the list",
+    note: "a turn that ends and is saved sends no list-change hint, though its save changes the list",
     from: `    /\\ Write(s, "idle", stop, TRUE)`,
     to: `    /\\ Write(s, "idle", stop, FALSE)`,
     expect: "ListFresh",
@@ -94,6 +94,22 @@ const MUTANTS: Mutant[] = [
     to: `    IF Rules THEN [Truth(s) EXCEPT !.state = "none"]`,
     expect: "StatusTruthful",
     base: "clients",
+  },
+  {
+    id: "truth-no-state",
+    note: "the rules' answer for an open session leaves out its state",
+    from: `state |-> StateOf(s)]`,
+    to: `state |-> "none"]`,
+    expect: "StatusTruthful",
+    base: "clients",
+  },
+  {
+    id: "first-save-no-hint",
+    note: "the first prompt saves a session and changes its folder's list, but sends no list-change hint",
+    from: `    /\\ Write(s, "running", "none", ~saved[s])`,
+    to: `    /\\ Write(s, "running", "none", FALSE)`,
+    expect: "ListFresh",
+    base: "folders",
   },
 ];
 

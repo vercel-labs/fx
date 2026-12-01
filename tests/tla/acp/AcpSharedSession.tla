@@ -283,6 +283,9 @@ RequestReachesAll ==
 \* the others sent while it had the session open.
 EchoComplete == \A c \in Conns : (open[c] /\ ~PendingChunk(c)) => due[c] \subseteq got[c]
 
+\* A client holds only the prompts that others took while it had the session open.
+EchoOnlyWhileOpen == \A c \in Conns : got[c] \subseteq due[c]
+
 \* No client gets its own prompt back. A steer does reach its sender, so the
 \* steers a client holds are the others'.
 NoSelfEcho == \A c \in Conns : \A k \in got[c] : sentBy[k] # c
@@ -334,4 +337,14 @@ ChunkSenderGate ==
 \* Witnesses: each must be violated, which shows the model reaches the state.
 NoUnlistedOpen == \A c \in Conns \ Lists : ~open[c]
 NoSteerSent == ~(\E c \in Conns : Pending(c, "steer"))
+
+\* A request goes only to clients that have the session open.
+RequestOnlyOpen == \A d \in sentTo : open[d]
+
+\* A client that doesn't have the session open gets nothing more: no prompt,
+\* request, cancellation, or list of clients.
+ClosedQuiet == \A c \in Conns : ~open[c] => chan[c] = <<>>
+
+\* A session/cancel that comes from a client with the session open stops the turn.
+StopEffect == [][ (\E c \in Conns : open[c] /\ turn # None /\ Cancel(c)) => turn' = None ]_vars
 =============================================================================

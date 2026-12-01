@@ -7,24 +7,18 @@ const stream_provider = @import("../core/agent/stream_provider.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
 const versions = @import("../core/gateway/provider_versions.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
-const io_mod = @import("../core/shared/io.zig");
 const responses_protocol = @import("responses_protocol.zig");
 const gateway_client = @import("client.zig");
 const host_stream = @import("host_stream_provider.zig");
 const host_model_catalog = @import("host_model_catalog.zig");
 const xai_grok = @import("xai_grok.zig");
 const xai_grok_models = @import("xai_grok_models.zig");
-const version_lookup = @import("provider_versions.zig");
+const vercel_model_policy = @import("vercel_model_policy.zig");
 
 const Allocator = std.mem.Allocator;
-const max_version_bytes = 64 * 1024;
 
 pub const Context = struct {
     transport: host_stream.Transport,
-    /// The client version last fetched through the host, shared by streams and
-    /// the model list, so each request does not fetch it again.
-    version_mutex: std.Io.Mutex = .init,
-    version: ?versions.Cached = null,
 };
 
 /// The context must outlive every stream started through the provider.
@@ -34,6 +28,7 @@ pub fn provider(context: *Context) stream_provider.Provider {
         .stream_fn = stream,
         .build_request_fn = buildRequest,
         .project_replay_fn = responses_protocol.selectReplayParts,
+        .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
     };
 }
 
@@ -48,68 +43,15 @@ pub fn modelCatalogProvider(context: *Context) model_catalog.Provider {
     };
 }
 
-const VersionLookup = struct {
-    transport: host_stream.Transport,
-    cancel_flag: ?*std.atomic.Value(bool),
-
-    fn fetch(raw: ?*anyopaque, alloc: Allocator, which: versions.Provider) versions.Error!versions.Version {
-        const self: *VersionLookup = @ptrCast(@alignCast(raw.?));
-        const url = version_lookup.versionUrl(which) catch return error.ProviderVersionUnavailable;
-        const body = switch (try host_model_catalog.get(alloc, self.transport, url, &.{}, self.cancel_flag, max_version_bytes)) {
-            .body => |body| body,
-            .failure => |failure| return if (failure.category == .cancellation)
-                error.Cancelled
-            else
-                error.ProviderVersionUnavailable,
-        };
-        defer alloc.free(body);
-        return version_lookup.parseResponse(alloc, which, body) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            return error.ProviderVersionUnavailable;
-        };
-    }
-};
-
-fn loadVersion(raw: ?*anyopaque, _: Allocator, _: versions.Provider) anyerror!?versions.Cached {
-    const context: *Context = @ptrCast(@alignCast(raw.?));
-    return context.version;
-}
-
-fn saveVersion(raw: ?*anyopaque, _: Allocator, _: versions.Provider, cached: versions.Cached) anyerror!void {
-    const context: *Context = @ptrCast(@alignCast(raw.?));
-    context.version = cached;
-}
-
-/// The Grok client version, refetched through the host once the remembered
-/// one is a minute old, and kept when a refetch fails.
-fn clientVersion(context: *Context, alloc: Allocator, cancel_flag: ?*std.atomic.Value(bool)) versions.Error!versions.Version {
-    const io = io_mod.getIo();
-    context.version_mutex.lockUncancelable(io);
-    defer context.version_mutex.unlock(io);
-    var lookup = VersionLookup{ .transport = context.transport, .cancel_flag = cancel_flag };
-    return versions.resolveWithCache(
-        alloc,
-        .grok,
-        .{ .context = &lookup, .fetch = VersionLookup.fetch },
-        .{ .context = context, .load = loadVersion, .save = saveVersion },
-        io_mod.milliTimestamp(),
-    );
-}
-
 fn fetchCatalog(raw: ?*anyopaque, alloc: Allocator, input: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
     if (input.access != .host_managed) {
         return .{ .failure = .{ .category = .authentication, .http_status = .unauthorized } };
     }
     const context: *Context = @ptrCast(@alignCast(raw.?));
-    const version = clientVersion(context, alloc, input.cancel_flag) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Cancelled => return .{ .failure = .{ .category = .cancellation } },
-        error.ProviderVersionUnavailable => return .{ .failure = .{ .category = .transport, .retryable = true } },
-    };
     const headers = [_]std.http.Header{
         .{ .name = "accept", .value = "application/json" },
         .{ .name = "X-XAI-Token-Auth", .value = "xai-grok-cli" },
-        .{ .name = "x-grok-client-version", .value = version.slice() },
+        .{ .name = "x-grok-client-version", .value = versions.grok_client_version },
         .{ .name = "x-grok-client-identifier", .value = "fx" },
     };
     const models_url = xai_grok_models.modelsUrl(alloc) catch |err| {
@@ -160,15 +102,11 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
         try xai_grok.buildRequest(alloc, request.data());
     defer if (request.prepared_request_body == null) alloc.free(payload);
     const endpoint = xai_grok.responsesEndpoint() catch |err| return stream_provider.failResult(err);
-    const version = clientVersion(context, alloc, request.cancel_flag) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Cancelled, error.ProviderVersionUnavailable => return stream_provider.failResult(err),
-    };
 
     var extra_buf: [xai_grok.max_extra_headers]std.http.Header = undefined;
     const extra = xai_grok.extraHeaders(&extra_buf, .{
         .subscription = true,
-        .client_version = version.slice(),
+        .client_version = versions.grok_client_version,
         .model = request.model,
         .session_id = request.session_id,
     });
@@ -209,12 +147,23 @@ const reply_sse =
     "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"libfx on grok\"}\n\n" ++
     "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":23,\"output_tokens\":7}}}\n\n";
 
+test "host Grok replies bind their reasoning as native Grok replies do" {
+    var fake = FakeTransport{ .responses = &.{} };
+    defer fake.deinit();
+    var context = Context{ .transport = fake.transport() };
+    const adapter = provider(&context);
+    for ([_][]const u8{ "grok-4.20", "gemini-4-hydrogen", "claude-opus-4-6", "anthropic/claude-opus-4.6", "gpt-6.1-sol", "gpt-5.4-mini" }) |model| {
+        try std.testing.expectEqual(xai_grok.agent_stream_provider.bindsReasoning(model), adapter.bindsReasoning(model));
+    }
+    try std.testing.expect(adapter.bindsReasoning("claude-opus-4-6"));
+    try std.testing.expect(!adapter.bindsReasoning("grok-4.20"));
+}
+
 test "host Grok stream sends the CLI's request with subscription headers but no credentials" {
     var fake = FakeTransport{
         .model = "grok-4.5",
         .prepared_body = "{\"model\":\"grok-4.5\"}",
         .responses = &.{
-            .{ .status = 200, .body = "1.0.50\n" },
             .{ .status = 200, .body = reply_sse },
         },
     };
@@ -223,52 +172,29 @@ test "host Grok stream sends the CLI's request with subscription headers but no 
     var result = try provider(&context).stream(std.testing.allocator, fake.request(.host_managed));
     defer result.deinit(std.testing.allocator);
 
-    try std.testing.expectEqual(@as(usize, 2), fake.calls);
-    try std.testing.expectEqualStrings("GET", fake.methods[0]);
-    try std.testing.expectEqualStrings("https://x.ai/cli/stable", fake.urls[0]);
-    try std.testing.expectEqualStrings("POST", fake.methods[1]);
-    try std.testing.expectEqualStrings("https://cli-chat-proxy.grok.com/v1/responses", fake.urls[1]);
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    try std.testing.expectEqualStrings("POST", fake.methods[0]);
+    try std.testing.expectEqualStrings("https://cli-chat-proxy.grok.com/v1/responses", fake.urls[0]);
     try std.testing.expectEqualStrings(
         "[{\"name\":\"content-type\",\"value\":\"application/json\"}," ++
             "{\"name\":\"accept\",\"value\":\"text/event-stream\"}," ++
             "{\"name\":\"X-XAI-Token-Auth\",\"value\":\"xai-grok-cli\"}," ++
             "{\"name\":\"x-authenticateresponse\",\"value\":\"authenticate-response\"}," ++
-            "{\"name\":\"x-grok-client-version\",\"value\":\"1.0.50\"}," ++
+            "{\"name\":\"x-grok-client-version\",\"value\":\"" ++ versions.grok_client_version ++ "\"}," ++
             "{\"name\":\"x-grok-client-identifier\",\"value\":\"fx\"}," ++
             "{\"name\":\"x-grok-model-override\",\"value\":\"grok-4.5\"}," ++
             "{\"name\":\"x-grok-conv-id\",\"value\":\"session-1\"}]",
-        fake.headers[1],
+        fake.headers[0],
     );
-    try std.testing.expectEqualStrings(fake.prepared_body, fake.bodies[1]);
+    try std.testing.expectEqualStrings(fake.prepared_body, fake.bodies[0]);
     try std.testing.expectEqualStrings("libfx on grok", result.completed.completion.content.?);
     try std.testing.expectEqual(@as(usize, 1), fake.consumed);
-}
-
-test "host Grok streams reuse the client version for a minute" {
-    var fake = FakeTransport{
-        .model = "grok-4.5",
-        .prepared_body = "{\"model\":\"grok-4.5\"}",
-        .responses = &.{
-            .{ .status = 200, .body = "1.0.50\n" },
-            .{ .status = 200, .body = reply_sse },
-            .{ .status = 200, .body = reply_sse },
-        },
-    };
-    defer fake.deinit();
-    var context = Context{ .transport = fake.transport() };
-    for (0..2) |_| {
-        var result = try provider(&context).stream(std.testing.allocator, fake.request(.host_managed));
-        result.deinit(std.testing.allocator);
-    }
-    try std.testing.expectEqual(@as(usize, 3), fake.calls);
-    try std.testing.expectEqualStrings("https://cli-chat-proxy.grok.com/v1/responses", fake.urls[2]);
 }
 
 test "host Grok stream returns the error body of a rejected request" {
     var fake = FakeTransport{
         .model = "grok-4.5",
         .responses = &.{
-            .{ .status = 200, .body = "1.0.50\n" },
             .{ .status = 401, .body = "{\"error\":\"token expired\"}" },
         },
     };
@@ -281,18 +207,6 @@ test "host Grok stream returns the error body of a rejected request" {
     try std.testing.expectEqualStrings("{\"error\":\"token expired\"}", result.failed.detail.?);
     try std.testing.expectEqual(@as(usize, 0), fake.consumed);
     try std.testing.expectEqual(fake.calls, fake.closed);
-}
-
-test "host Grok stream fails without sending when the client version is unavailable" {
-    var fake = FakeTransport{ .model = "grok-4.5", .responses = &.{.{ .status = 503, .body = "" }} };
-    defer fake.deinit();
-    var context = Context{ .transport = fake.transport() };
-    try std.testing.expectError(
-        error.ProviderVersionUnavailable,
-        provider(&context).stream(std.testing.allocator, fake.request(.host_managed)),
-    );
-    try std.testing.expectEqual(@as(usize, 1), fake.calls);
-    try std.testing.expectEqualStrings("https://x.ai/cli/stable", fake.urls[0]);
 }
 
 test "host Grok stream refuses a Gateway credential and a header-unsafe model without sending" {
@@ -323,7 +237,6 @@ test "host Grok catalog joins the subscription list and modalities through the h
         \\{"models":[{"id":"grok-4.5","input_modalities":["text","image"],"output_modalities":["text"]}]}
     ;
     var fake = FakeTransport{ .responses = &.{
-        .{ .status = 200, .body = "1.0.50\n" },
         .{ .status = 200, .body = models },
         .{ .status = 200, .body = modalities },
     } };
@@ -337,16 +250,16 @@ test "host Grok catalog joins the subscription list and modalities through the h
     var catalog = result.catalog;
     defer model_catalog.freeModelCatalog(std.testing.allocator, &catalog);
 
-    try std.testing.expectEqual(@as(usize, 3), fake.calls);
-    try std.testing.expectEqualStrings("https://cli-chat-proxy.grok.com/v1/models", fake.urls[1]);
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
+    try std.testing.expectEqualStrings("https://cli-chat-proxy.grok.com/v1/models", fake.urls[0]);
     try std.testing.expectEqualStrings(
         "[{\"name\":\"accept\",\"value\":\"application/json\"}," ++
             "{\"name\":\"X-XAI-Token-Auth\",\"value\":\"xai-grok-cli\"}," ++
-            "{\"name\":\"x-grok-client-version\",\"value\":\"1.0.50\"}," ++
+            "{\"name\":\"x-grok-client-version\",\"value\":\"" ++ versions.grok_client_version ++ "\"}," ++
             "{\"name\":\"x-grok-client-identifier\",\"value\":\"fx\"}]",
-        fake.headers[1],
+        fake.headers[0],
     );
-    try std.testing.expectEqualStrings("https://api.x.ai/v1/language-models", fake.urls[2]);
+    try std.testing.expectEqualStrings("https://api.x.ai/v1/language-models", fake.urls[1]);
     try std.testing.expectEqual(@as(usize, 2), catalog.items.len);
     try std.testing.expectEqualStrings("grok-4.5", catalog.items[0].id);
 }
@@ -356,7 +269,6 @@ test "host Grok catalog loads without modalities and refuses unmanaged access" {
         \\{"data":[{"id":"grok-4.5","model":"grok-4.5","api_backend":"responses","context_window":500000,"supports_reasoning_effort":false,"reasoning_efforts":[]}]}
     ;
     var fake = FakeTransport{ .responses = &.{
-        .{ .status = 200, .body = "1.0.50\n" },
         .{ .status = 200, .body = models },
         .{ .status = 401, .body = "" },
     } };
@@ -369,5 +281,5 @@ test "host Grok catalog loads without modalities and refuses unmanaged access" {
 
     const refused = try modelCatalogProvider(&context).fetch_fn(&context, std.testing.allocator, .{ .endpoint = "" });
     try std.testing.expectEqual(model_catalog.FailureCategory.authentication, refused.failure.category);
-    try std.testing.expectEqual(@as(usize, 3), fake.calls);
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
 }

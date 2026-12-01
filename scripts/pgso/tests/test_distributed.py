@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import unittest
+import hashlib
 import json
 import os
+import shlex
 import subprocess
 import tempfile
 import textwrap
@@ -10,19 +12,19 @@ import textwrap
 import pathlib
 import dataclasses
 import re
-import types
 
 from scripts.pgso.corpus import Corpus, Scenario
 from scripts.pgso import linux, macos
 from scripts.pgso.distributed import (
     _load_documents,
-    _require_distributed_support,
     aggregate_measurement_shards,
     aggregate_scenario_shards,
+    collect_startup_profiles,
     matrix_payload,
     plan_shards,
     run_plan,
     select_corpus,
+    shard_startup_scenarios,
     validate_seed_identity,
 )
 from scripts.pgso.model import BuildIdentity, PgsoError
@@ -137,21 +139,67 @@ def scenario(name: str, timeout_seconds: float) -> Scenario:
     )
 
 
+def _job(workflow: str, job: str) -> str:
+    return re.split(r"\n  (?=\S)", workflow.split(f"\n  {job}:\n", 1)[1], maxsplit=1)[0]
+
+
 class WorkflowContractTests(unittest.TestCase):
+    workflows = pathlib.Path(__file__).resolve().parents[3] / ".github/workflows"
+
     def test_producer_uploads_scope_overwrite_to_the_run_attempt(self) -> None:
-        repo_root = pathlib.Path(__file__).resolve().parents[3]
-        workflow = (repo_root / ".github/workflows/pgso-macos-arm64.yml").read_text()
-        for job in ("seed", "train", "candidate", "behavior", "startup", "heavy", "aggregate"):
-            with self.subTest(job=job):
-                job_body = re.split(
-                    r"\n  (?=\S)", workflow.split(f"\n  {job}:\n", 1)[1], maxsplit=1
-                )[0]
-                upload = job_body.split("uses: actions/upload-artifact@", 1)[1]
-                self.assertRegex(
-                    upload,
-                    r"(?m)^          name: .+-attempt-\$\{\{ github\.run_attempt \}\}$",
+        jobs = ("seed", "train", "candidate", "behavior", "startup", "heavy", "aggregate")
+        for name, extra in (
+            ("pgso-macos-arm64.yml", ()),
+            ("pgso-linux-arm64.yml", ("unit-tests",)),
+            ("pgso-linux-x86_64.yml", ("unit-tests",)),
+        ):
+            workflow = (self.workflows / name).read_text()
+            for job in (*jobs, *extra):
+                with self.subTest(workflow=name, job=job):
+                    upload = _job(workflow, job).split("uses: actions/upload-artifact@", 1)[1]
+                    self.assertRegex(
+                        upload,
+                        r"(?m)^          name: .+-attempt-\$\{\{ github\.run_attempt \}\}$",
+                    )
+                    self.assertIn("          overwrite: true\n", upload)
+
+    def test_linux_artifacts_never_meet_another_platforms_artifacts(self) -> None:
+        # The release runs every PGSO workflow in one run, where artifact
+        # names and download patterns are shared.
+        for name, prefix in (
+            ("pgso-linux-arm64.yml", "pgso-linux-arm64-"),
+            ("pgso-linux-x86_64.yml", "pgso-linux-x86_64-"),
+        ):
+            workflow = (self.workflows / name).read_text()
+            names = re.findall(r"(?m)^          (?:name|pattern): (\S+)", workflow)
+            with self.subTest(workflow=name):
+                self.assertGreaterEqual(len(names), 12)
+                for artifact in names:
+                    self.assertTrue(artifact.startswith(prefix), artifact)
+
+    def test_linux_shards_carry_the_startup_profiles_and_the_control_link(self) -> None:
+        for name in ("pgso-linux-arm64.yml", "pgso-linux-x86_64.yml"):
+            workflow = (self.workflows / name).read_text()
+            with self.subTest(workflow=name):
+                seed = _job(workflow, "seed")
+                for path in (
+                    "fx-pgso-seed/logs\n",
+                    "fx-pgso-seed/cache/global/o/*/crt1.o\n",
+                    "fx-pgso-seed/cache/global/o/*/libc.a\n",
+                    "fx-pgso-seed/cache/global/o/*/libcompiler_rt.a\n",
+                ):
+                    self.assertIn(path, seed)
+                self.assertIn(
+                    "fx-pgso-training-${{ matrix.id }}/profiles/startup\n",
+                    _job(workflow, "train"),
                 )
-                self.assertIn("          overwrite: true\n", upload)
+                # The recorded link names the seed's files by absolute path.
+                for job in ("seed", "candidate"):
+                    self.assertIn("$RUNNER_TEMP/fx-pgso-seed", _job(workflow, job))
+                self.assertIn(
+                    "path: ${{ runner.temp }}/fx-pgso-seed\n",
+                    _job(workflow, "candidate"),
+                )
 
     def test_fx_jobs_upload_the_crash_reports_macos_wrote(self) -> None:
         repo_root = pathlib.Path(__file__).resolve().parents[3]
@@ -212,7 +260,7 @@ class WorkflowContractTests(unittest.TestCase):
             expected = expected.replace(arm64, x86_64)
         self.assertEqual(expected, (workflows / "pgso-linux-x86_64.yml").read_text())
 
-    def test_linux_setup_pins_archives_for_each_runner_architecture(self) -> None:
+    def test_setup_pins_archives_for_each_runner(self) -> None:
         action = (
             pathlib.Path(__file__).resolve().parents[3] / ".github/actions/setup-pgso/action.yml"
         ).read_text()
@@ -237,27 +285,38 @@ class WorkflowContractTests(unittest.TestCase):
              "90875cb1db7a1d797c311174d061728361e58fc70e3b62262a00635ac3b1997c"),
             ("hyperfine-linux", "X64", f"{hyperfine}-x86_64-unknown-linux-gnu.tar.gz",
              "63ad53934062118f5b0be11785e0bb1603d4b91667d1921f2fd8df9a8712040a"),
+            ("hyperfine", "ARM64", f"{hyperfine}-aarch64-apple-darwin.tar.gz",
+             "8ee7067016620447c9d2d6234ec9a4680f958b7ad983549b56334668f63075b5"),
             ("llvm-linux", "X86", None, None),
             ("hyperfine-linux", "ARM", None, None),
         ):
-            with self.subTest(step=step_id, arch=arch), tempfile.TemporaryDirectory() as tmp:
+            # A space in every path catches a missing quote in the steps and in these stubs.
+            with self.subTest(step=step_id, arch=arch), tempfile.TemporaryDirectory(prefix="pgso setup ") as tmp:
                 root = pathlib.Path(tmp)
                 stubs = root / "bin"
                 stubs.mkdir()
                 calls = root / "calls.txt"
-                # The digest check fails on purpose, so the step stops before
-                # it would unpack or link anything.
-                for name, body in (
-                    ("sudo", "exit 0"),
-                    ("curl", f'echo "curl $*" >> {calls}'),
-                    ("sha256sum", f'echo "sha256sum $(cat)" >> {calls}; exit 1'),
+                # Each download fails on purpose, so the step stops before it
+                # would unpack or link anything. LLVM checks its digest with
+                # sha256sum; Hyperfine goes through scripts/download-verified.sh.
+                workspace = root / "workspace"
+                (workspace / "scripts").mkdir(parents=True)
+                log = shlex.quote(str(calls))
+                for path, body in (
+                    (stubs / "sudo", "exit 0"),
+                    (stubs / "curl", f'echo "curl $*" >> {log}'),
+                    (stubs / "sha256sum", f'echo "sha256sum $(cat)" >> {log}; exit 1'),
+                    # One line for each argument, so a split or joined argument shows.
+                    (workspace / "scripts" / "download-verified.sh",
+                     f'printf "%s\\n" download-verified.sh "$@" >> {log}; exit 1'),
                 ):
-                    (stubs / name).write_text(f"#!/bin/sh\n{body}\n")
-                    (stubs / name).chmod(0o755)
+                    path.write_text(f"#!/bin/sh\n{body}\n")
+                    path.chmod(0o755)
                 result = subprocess.run(
                     ["bash", "-euo", "pipefail", "-c", step_script(step_id)],
                     env={**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}",
-                         "RUNNER_ARCH": arch, "RUNNER_TEMP": tmp},
+                         "RUNNER_ARCH": arch, "RUNNER_TEMP": tmp, "GITHUB_WORKSPACE": str(workspace)},
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
                 )
@@ -267,6 +326,13 @@ class WorkflowContractTests(unittest.TestCase):
                     self.assertIn(f"::error::no pinned", result.stdout)
                     self.assertIn(arch, result.stdout)
                     self.assertEqual("", recorded)
+                elif step_id.startswith("hyperfine"):
+                    archive = f"{tmp}/{url.rsplit('/', 1)[1]}"
+                    self.assertEqual(
+                        ["download-verified.sh",
+                         f"https://github.com/sharkdp/hyperfine/releases/download/{url}", digest, archive],
+                        recorded.splitlines(),
+                    )
                 else:
                     self.assertIn(f"/releases/download/{url} ", recorded)
                     self.assertIn(f"sha256sum {digest}  ", recorded)
@@ -675,6 +741,34 @@ class ShardAggregationTests(unittest.TestCase):
                 expected_profile_linkage={"file-index-100k": linkage},
             )
 
+    def test_heavy_aggregate_requires_each_workload_s_own_sample_count(self) -> None:
+        document = self.measurement("ui-activity")
+        document["phase"] = "heavy"
+        measurement = dict(document["measurement"])
+        measurement["argv"] = []
+        document["measurement"] = measurement
+
+        result = aggregate_measurement_shards(
+            (document,),
+            phase="heavy",
+            expected_names=("ui-activity",),
+            expected_identity=self.identity,
+            expected_artifact_sha256="e" * 64,
+        )
+        self.assertEqual("ui-activity", result[0]["name"])
+
+        measurement["requested_samples"] = 50
+        measurement["control_samples"] = [1.0] * 50
+        measurement["candidate_samples"] = [0.9] * 50
+        with self.assertRaisesRegex(PgsoError, "requires exactly 1000 samples: ui-activity"):
+            aggregate_measurement_shards(
+                (document,),
+                phase="heavy",
+                expected_names=("ui-activity",),
+                expected_identity=self.identity,
+                expected_artifact_sha256="e" * 64,
+            )
+
     def test_measurement_aggregate_rejects_truncated_samples(self) -> None:
         document = self.measurement("startup-help")
         measurement = dict(document["measurement"])
@@ -691,14 +785,94 @@ class ShardAggregationTests(unittest.TestCase):
             )
 
 
-class DistributedSupportTests(unittest.TestCase):
-    def test_platforms_with_a_startup_exemption_cannot_build_distributed(self) -> None:
-        _require_distributed_support(types.SimpleNamespace(platform=macos))
-        for platform in (linux.ARM64, linux.X86_64):
-            with self.subTest(target=platform.TARGET), self.assertRaisesRegex(
-                PgsoError, f"startup profiles that {platform.DISPLAY_NAME} candidates need"
-            ):
-                _require_distributed_support(types.SimpleNamespace(platform=platform))
+class StartupProfileShardTests(unittest.TestCase):
+    def test_each_shard_keeps_only_the_startup_scenarios_it_runs(self) -> None:
+        self.assertEqual(
+            ("direct-help", "direct-status"),
+            shard_startup_scenarios(
+                linux.STARTUP_SCENARIOS,
+                ("tui-resize", "direct-status", "direct-help"),
+            ),
+        )
+        self.assertEqual((), shard_startup_scenarios(linux.STARTUP_SCENARIOS, ("tui-resize",)))
+        self.assertEqual((), shard_startup_scenarios(macos.STARTUP_SCENARIOS, ("direct-help",)))
+
+    def write_shard(
+        self,
+        root: pathlib.Path,
+        shard: str,
+        profiles: dict[str, bytes],
+        recorded: dict[str, str] | None = None,
+    ) -> tuple[pathlib.Path, dict[str, object]]:
+        directory = root / f"pgso-linux-arm64-training-sha-{shard}-attempt-1"
+        (directory / "profiles" / "startup").mkdir(parents=True)
+        for name, content in profiles.items():
+            (directory / "profiles" / "startup" / f"{name}.profdata").write_bytes(content)
+        if recorded is None:
+            recorded = {
+                name: hashlib.sha256(content).hexdigest()
+                for name, content in profiles.items()
+            }
+        manifest = directory / "manifest.json"
+        document: dict[str, object] = {"startup_profiles": recorded}
+        manifest.write_text(json.dumps(document))
+        return manifest, document
+
+    def test_candidate_collects_every_startup_profile_from_the_shards(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            one = self.write_shard(root, "one", {"direct-help": b"help", "direct-version": b"version"})
+            two = self.write_shard(root, "two", {"direct-status": b"status"})
+            three = self.write_shard(root, "three", {})
+            destination = root / "candidate" / "profiles" / "startup"
+            hashes = collect_startup_profiles(
+                (one[0], two[0], three[0]),
+                (one[1], two[1], three[1]),
+                ("direct-help", "direct-version", "direct-status"),
+                destination,
+            )
+            self.assertEqual(
+                ["direct-help", "direct-version", "direct-status"],
+                list(hashes),
+            )
+            self.assertEqual(hashlib.sha256(b"status").hexdigest(), hashes["direct-status"])
+            self.assertEqual(b"help", (destination / "direct-help.profdata").read_bytes())
+
+    def test_macos_shards_without_startup_profiles_collect_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            manifest = root / "manifest.json"
+            self.assertEqual(
+                {},
+                collect_startup_profiles((manifest,), ({},), macos.STARTUP_SCENARIOS, root / "out"),
+            )
+
+    def test_candidate_rejects_missing_duplicate_unexpected_or_changed_profiles(self) -> None:
+        cases = (
+            ("missing startup profile: direct-version", [{"direct-help": b"help"}], None),
+            ("duplicate startup profile: direct-help",
+             [{"direct-help": b"help", "direct-version": b"v"}, {"direct-help": b"help"}], None),
+            ("unexpected startup profile: direct-doctor",
+             [{"direct-help": b"help", "direct-version": b"v", "direct-doctor": b"d"}], None),
+            ("direct-help startup profile hash mismatch",
+             [{"direct-help": b"changed", "direct-version": b"v"}],
+             {"direct-help": hashlib.sha256(b"help").hexdigest(),
+              "direct-version": hashlib.sha256(b"v").hexdigest()}),
+        )
+        for message, shards, recorded in cases:
+            with self.subTest(message=message), tempfile.TemporaryDirectory() as temporary:
+                root = pathlib.Path(temporary)
+                written = [
+                    self.write_shard(root, f"shard-{index}", profiles, recorded)
+                    for index, profiles in enumerate(shards)
+                ]
+                with self.assertRaisesRegex(PgsoError, message):
+                    collect_startup_profiles(
+                        [manifest for manifest, _ in written],
+                        [document for _, document in written],
+                        ("direct-help", "direct-version"),
+                        root / "out",
+                    )
 
 
 if __name__ == "__main__":

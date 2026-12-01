@@ -14,7 +14,15 @@ import {
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { FX_BIN, REPO_ROOT } from "../../evals/eval-helpers";
-import { fakeGatewayTitleDefault, isVolatileTokenStatusRow, TITLE_GENERATION_MARKER } from "../tmux-helpers";
+import {
+  DEFAULT_UNSET_ENV_KEYS,
+  fakeGatewayTitleDefault,
+  fxChildEnv,
+  isVolatileTokenStatusRow,
+  shellQuote,
+  TITLE_GENERATION_MARKER,
+  TMUX_NO_CONFIG,
+} from "../tmux-helpers";
 import {
   ACTIVE_TOOL_MARKER,
   analyzeRun,
@@ -22,6 +30,7 @@ import {
   findFooters,
   readQuiescence,
   TERMINAL_TOOL_MARKER,
+  PROMPT_TEXT,
   traceCountersFromTrace,
 } from "./analyzer";
 import type {
@@ -119,8 +128,7 @@ function permissionDecisionResponse(): Response {
 
 const SCENARIO = "same-shell-relaunch";
 const BUFFER_SYSTEM_FRAME_BENCH = "buffer-system-frame-bench";
-const STARTUP_SCROLLBACK_DISABLED_OVERFLOW = "startup-scrollback-disabled-overflow";
-const STARTUP_SCROLLBACK_ENABLED_OVERFLOW = "startup-scrollback-enabled-overflow";
+const STARTUP_OVERFLOW = "startup-overflow";
 const ACTIVE_TOOL_PLACEMENT = "active-tool-placement";
 const USER_CARD_RESIZE_REPLAY_SCROLLBACK = "user-card-resize-replay-scrollback";
 const TUI_OBSERVABILITY_GAUNTLET = "tui-observability-gauntlet";
@@ -140,7 +148,6 @@ const DEFAULT_BENCH_SIZES: RenderLabTerminalSize[] = [
 ];
 const BENCHMARK_COMBINED_P95_LIMIT_MS = 8;
 const BENCHMARK_P95_MIN_RUNS = 20;
-const PROMPT_TEXT = "FX_RENDER_LAB%";
 const TRACE_SCOPES =
   "render,paint,resize,scroll,footer.clean,input,permission,frame_layout,frame_plan,frame_diff,frame_commit,frame_owner_violation,frame_schedule,ui_activity";
 const QUIESCENCE_INTERVAL_MS = 300;
@@ -185,17 +192,8 @@ export async function runRenderLab(rawOptions: Partial<Options> = {}): Promise<R
       results.push(await runUserCardResizeReplayScrollback(options.out, i + 1));
     } else if (options.scenario === TUI_OBSERVABILITY_GAUNTLET) {
       results.push(await runTuiObservabilityGauntlet(options.out, i + 1));
-    } else if (
-      options.scenario === STARTUP_SCROLLBACK_DISABLED_OVERFLOW ||
-      options.scenario === STARTUP_SCROLLBACK_ENABLED_OVERFLOW
-    ) {
-      results.push(
-        await runStartupScrollbackOverflow(
-          options.out,
-          i + 1,
-          options.scenario === STARTUP_SCROLLBACK_ENABLED_OVERFLOW,
-        ),
-      );
+    } else if (options.scenario === STARTUP_OVERFLOW) {
+      results.push(await runStartupOverflow(options.out, i + 1));
     } else if (isNativeScenario(options.scenario)) {
       results.push(await runNativeRenderLab(options.scenario, options.out, i + 1));
     } else {
@@ -206,8 +204,7 @@ export async function runRenderLab(rawOptions: Partial<Options> = {}): Promise<R
           ACTIVE_TOOL_PLACEMENT,
           USER_CARD_RESIZE_REPLAY_SCROLLBACK,
           TUI_OBSERVABILITY_GAUNTLET,
-          STARTUP_SCROLLBACK_DISABLED_OVERFLOW,
-          STARTUP_SCROLLBACK_ENABLED_OVERFLOW,
+          STARTUP_OVERFLOW,
           ...nativeScenarioNames(),
         ].join(", ")}`,
       );
@@ -309,7 +306,7 @@ async function runSameShellRelaunch(outRoot: string, runNumber: number): Promise
     await runShellCommand(
       context,
       session,
-      `printf '%s\\n' ${shQuote(longLine(runId, "first"))}`,
+      `printf '%s\\n' ${shellQuote(longLine(runId, "first"))}`,
       "first-11",
       "shell-long-line-before-first",
     );
@@ -328,7 +325,7 @@ async function runSameShellRelaunch(outRoot: string, runNumber: number): Promise
     await runShellCommand(
       context,
       session,
-      `printf '%s\\n' ${shQuote(longLine(runId, "second"))}`,
+      `printf '%s\\n' ${shellQuote(longLine(runId, "second"))}`,
       "second-11",
       "shell-long-line-between-launches",
     );
@@ -836,7 +833,7 @@ async function runTuiObservabilityGauntlet(
     await runShellCommand(
       context,
       session,
-      `printf '%s\\n' ${shQuote(shellMarker)}`,
+      `printf '%s\\n' ${shellQuote(shellMarker)}`,
       shellMarker,
       "observability-shell-seed",
     );
@@ -1028,16 +1025,10 @@ function activeToolPlacement(
   return markerRows[0] === footer.topDivider - 1 ? "transient" : "transcript";
 }
 
-async function runStartupScrollbackOverflow(
-  outRoot: string,
-  runNumber: number,
-  startupScrollback: boolean,
-): Promise<RenderLabManifest> {
+async function runStartupOverflow(outRoot: string, runNumber: number): Promise<RenderLabManifest> {
   preflight();
 
-  const scenario = startupScrollback
-    ? STARTUP_SCROLLBACK_ENABLED_OVERFLOW
-    : STARTUP_SCROLLBACK_DISABLED_OVERFLOW;
+  const scenario = STARTUP_OVERFLOW;
   const startedAt = new Date();
   const markerSuffix = randomBytes(4).toString("hex");
   const runId = `${scenario}-${timestampForPath(startedAt)}-${runNumber}-${markerSuffix}`;
@@ -1085,7 +1076,7 @@ async function runStartupScrollbackOverflow(
   mkdirSync(join(fixture.home, ".fx"), { recursive: true });
   writeFileSync(
     join(fixture.home, ".fx", "settings.json"),
-    `${JSON.stringify({ startup_scrollback: startupScrollback })}\n`,
+    `${JSON.stringify({})}\n`,
   );
   const gateway = startLocalGatewayFixture(promptTail);
   let session: RenderLabTmux | null = null;
@@ -1101,7 +1092,7 @@ async function runStartupScrollbackOverflow(
     await runShellCommand(
       context,
       session,
-      `printf '%s\\n' ${shQuote(manifest.markers.shell[0]!)}`,
+      `printf '%s\\n' ${shellQuote(manifest.markers.shell[0]!)}`,
       manifest.markers.shell[0]!,
       "overflow-shell-start",
     );
@@ -1115,7 +1106,7 @@ async function runStartupScrollbackOverflow(
     await runShellCommand(
       context,
       session,
-      `printf '%s\\n%s\\n' ${shQuote(manifest.markers.shell[1]!)} ${shQuote(manifest.markers.shell[2]!)}`,
+      `printf '%s\\n%s\\n' ${shellQuote(manifest.markers.shell[1]!)} ${shellQuote(manifest.markers.shell[2]!)}`,
       manifest.markers.shell[2]!,
       "overflow-shell-end",
     );
@@ -1627,15 +1618,15 @@ async function launchFx(
   options: FxLaunchOptions = {},
 ): Promise<void> {
   const environment = [
-    options.gatewayApiKey ? `AI_GATEWAY_API_KEY=${shQuote(options.gatewayApiKey)}` : null,
-    options.gatewayChatUrl ? `FX_TEST_GATEWAY_CHAT_URL=${shQuote(options.gatewayChatUrl)}` : null,
-    options.gatewayModelsUrl ? `FX_TEST_GATEWAY_MODELS_URL=${shQuote(options.gatewayModelsUrl)}` : null,
-    options.permissionMode ? `FX_PERMISSION_MODE=${shQuote(options.permissionMode)}` : null,
+    options.gatewayApiKey ? `AI_GATEWAY_API_KEY=${shellQuote(options.gatewayApiKey)}` : null,
+    options.gatewayChatUrl ? `FX_TEST_GATEWAY_CHAT_URL=${shellQuote(options.gatewayChatUrl)}` : null,
+    options.gatewayModelsUrl ? `FX_TEST_GATEWAY_MODELS_URL=${shellQuote(options.gatewayModelsUrl)}` : null,
+    options.permissionMode ? `FX_PERMISSION_MODE=${shellQuote(options.permissionMode)}` : null,
   ].filter((entry): entry is string => entry !== null).join(" ");
   const environmentPrefix = environment.length > 0 ? `${environment} ` : "";
-  const stderrRedirect = options.stderrPath ? ` 2>${shQuote(options.stderrPath)}` : "";
+  const stderrRedirect = options.stderrPath ? ` 2>${shellQuote(options.stderrPath)}` : "";
   await session.sendText(
-    `${environmentPrefix}FX_RECORD=${shQuote(context.manifest.tapePath)} FX_RECORD_INPUT=1 ${shQuote(FX_BIN)}${stderrRedirect}`,
+    `${environmentPrefix}FX_RECORD=${shellQuote(context.manifest.tapePath)} FX_RECORD_INPUT=1 ${shellQuote(FX_BIN)}${stderrRedirect}`,
   );
   await capture(context, session, `${label}-fx-launch-requested`);
   await session.waitForPane((pane) => pane.includes("Run /help for commands"), 25_000);
@@ -2088,6 +2079,28 @@ async function writeReplaySummary(manifest: RenderLabManifest): Promise<void> {
   }
 }
 
+/// The command that starts `shell` in a render-lab pane. A pane inherits the
+/// tmux server's environment, so `env` first drops every name TmuxSession
+/// drops, then sets `assignments`, which therefore keep their values.
+export function renderLabPaneCommand(shell: string, assignments: Record<string, string>): string {
+  return [
+    "env",
+    ...DEFAULT_UNSET_ENV_KEYS.flatMap((key) => ["-u", key]),
+    ...Object.entries(assignments).map(([key, value]) => `${key}=${shellQuote(value)}`),
+    shellQuote(shell),
+    // The fixture owns ZDOTDIR, so runner-global startup files must not run.
+    "-d",
+    "-i",
+  ].join(" ");
+}
+
+/// The tmux arguments that start a render-lab session running `command`. A
+/// server they start loads no config, so a developer's tmux.conf cannot
+/// change what render-lab records.
+export function renderLabSessionArgs(name: string, width: number, height: number, cwd: string, command: string): string[] {
+  return [...TMUX_NO_CONFIG, "new-session", "-d", "-s", name, "-x", String(width), "-y", String(height), "-c", cwd, command];
+}
+
 class RenderLabTmux {
   readonly name: string;
   readonly fixture: Fixture;
@@ -2106,45 +2119,21 @@ class RenderLabTmux {
   }): Promise<RenderLabTmux> {
     const name = `fx-render-lab-${process.pid}-${randomBytes(4).toString("hex")}`;
     const env = testEnv(opts.fixture, opts.manifest);
-    const command = [
-      "env",
-      "-u",
-      "AI_GATEWAY_API_KEY",
-      "-u",
-      "VERCEL_OIDC_TOKEN",
-      "FX_DISABLE_KEYCHAIN=1",
-      "FX_TEST_SKIP_ONBOARDING=1",
-      `HOME=${shQuote(opts.fixture.home)}`,
-      `ZDOTDIR=${shQuote(opts.fixture.zdotdir)}`,
-      `HISTFILE=${shQuote(opts.fixture.histfile)}`,
-      `SHELL=${shQuote(zshPath())}`,
-      `FX_TRACE_LOG=${shQuote(opts.manifest.traceLogPath)}`,
-      `FX_TRACE_SCOPES=${shQuote(TRACE_SCOPES)}`,
-      `SHELL_A_BEFORE_FIRST=${shQuote(opts.manifest.markers.shell[0] ?? "")}`,
-      `SHELL_A_BETWEEN_LAUNCHES=${shQuote(opts.manifest.markers.shell[1] ?? "")}`,
-      `SHELL_A_BEFORE_THIRD=${shQuote(opts.manifest.markers.shell[2] ?? "")}`,
-      shQuote(zshPath()),
-      // The fixture owns ZDOTDIR, so runner-global startup files must not run.
-      "-d",
-      "-i",
-    ].join(" ");
+    const command = renderLabPaneCommand(zshPath(), {
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TEST_SKIP_ONBOARDING: "1",
+      HOME: opts.fixture.home,
+      ZDOTDIR: opts.fixture.zdotdir,
+      HISTFILE: opts.fixture.histfile,
+      SHELL: zshPath(),
+      FX_TRACE_LOG: opts.manifest.traceLogPath,
+      FX_TRACE_SCOPES: TRACE_SCOPES,
+      SHELL_A_BEFORE_FIRST: opts.manifest.markers.shell[0] ?? "",
+      SHELL_A_BETWEEN_LAUNCHES: opts.manifest.markers.shell[1] ?? "",
+      SHELL_A_BEFORE_THIRD: opts.manifest.markers.shell[2] ?? "",
+    });
 
-    tmux(
-      [
-        "new-session",
-        "-d",
-        "-s",
-        name,
-        "-x",
-        String(opts.width),
-        "-y",
-        String(opts.height),
-        "-c",
-        opts.fixture.work,
-        command,
-      ],
-      env,
-    );
+    tmux(renderLabSessionArgs(name, opts.width, opts.height, opts.fixture.work, command), env);
     const session = new RenderLabTmux(name, opts.fixture);
     await sleep(800);
     await session.waitForPane((pane) => pane.includes(PROMPT_TEXT), 10_000);
@@ -2316,9 +2305,7 @@ function preflightBinaryOnly(): void {
 }
 
 function testEnv(fixture: Fixture, manifest: RenderLabManifest): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  delete env.AI_GATEWAY_API_KEY;
-  delete env.VERCEL_OIDC_TOKEN;
+  const env: NodeJS.ProcessEnv = fxChildEnv();
   env.FX_DISABLE_KEYCHAIN = "1";
   env.FX_TEST_SKIP_ONBOARDING = "1";
   env.HOME = fixture.home;
@@ -2414,8 +2401,8 @@ function writeReproScript(manifest: RenderLabManifest): void {
   const script = [
     "#!/usr/bin/env bash",
     "set -euo pipefail",
-    `cd ${shQuote(join(REPO_ROOT, "tests", "e2e"))}`,
-    `${shQuote(bunPath())} run render-lab -- ${scenarioArgs.map(shQuote).join(" ")} --out ${shQuote(dirname(manifest.artifactDir))}`,
+    `cd ${shellQuote(join(REPO_ROOT, "tests", "e2e"))}`,
+    `${shellQuote(bunPath())} run render-lab -- ${scenarioArgs.map(shellQuote).join(" ")} --out ${shellQuote(dirname(manifest.artifactDir))}`,
     "",
   ].join("\n");
   writeFileSync(join(manifest.artifactDir, "repro.sh"), script, { mode: 0o755 });
@@ -2491,9 +2478,8 @@ function printHelp(): void {
       "benchmark scenarios:",
       `  ${BUFFER_SYSTEM_FRAME_BENCH}`,
       "",
-      "startup scrollback scenarios:",
-      `  ${STARTUP_SCROLLBACK_DISABLED_OVERFLOW}`,
-      `  ${STARTUP_SCROLLBACK_ENABLED_OVERFLOW}`,
+      "startup scenarios:",
+      `  ${STARTUP_OVERFLOW}`,
       "",
       "activity scenarios:",
       `  ${ACTIVE_TOOL_PLACEMENT}`,
@@ -2518,9 +2504,8 @@ function printScenarioList(): void {
       "benchmark scenarios:",
       `  ${BUFFER_SYSTEM_FRAME_BENCH}`,
       "",
-      "startup scrollback scenarios:",
-      `  ${STARTUP_SCROLLBACK_DISABLED_OVERFLOW}`,
-      `  ${STARTUP_SCROLLBACK_ENABLED_OVERFLOW}`,
+      "startup scenarios:",
+      `  ${STARTUP_OVERFLOW}`,
       "",
       "activity scenarios:",
       `  ${ACTIVE_TOOL_PLACEMENT}`,
@@ -2623,12 +2608,8 @@ function tmux(args: string[], env?: NodeJS.ProcessEnv): string {
   return execFileSync("tmux", args, {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
-    env: env ? { ...process.env, ...env } : process.env,
+    env: env ?? process.env,
   });
-}
-
-function shQuote(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
 function sleep(ms: number): Promise<void> {

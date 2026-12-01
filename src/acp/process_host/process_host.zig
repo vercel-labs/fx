@@ -8,7 +8,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("../../core/shared/io.zig");
-const acp_runner = @import("../../core/cli/acp_runner.zig");
+const acp_config = @import("../config.zig");
 const host_target = @import("../../core/hosts/target.zig");
 const session_adapter = @import("../../core/session/session_adapter.zig");
 const gateway_provider = @import("../../core/gateway/gateway_provider.zig");
@@ -20,6 +20,8 @@ const turn_capture = @import("../../core/workspace/turn_capture.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const leader_mod = @import("../leader.zig");
 const session_table = @import("session_table.zig");
+const sandbox_policy = if (host_target.is_wasm) struct {} else @import("../../core/runner/runner.zig");
+const token_pass_check = @import("../../core/gateway/token_pass_check.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -44,7 +46,7 @@ pub fn ProcessHost(comptime Session: type) type {
         const Self = @This();
 
         alloc: Allocator,
-        cfg: acp_runner.Config,
+        cfg: acp_config.Config,
         /// The store the process shares. Null when it did not open (no HOME), and
         /// always null on wasm, which keeps its sessions in the JS host.
         store: ?session_adapter.Store,
@@ -66,10 +68,18 @@ pub fn ProcessHost(comptime Session: type) type {
         /// Held while a session's credential is checked, refreshed or replaced. One
         /// lock for the process, so credential changes run one at a time.
         subagent_authority_mutex: std.Io.Mutex = .init,
+        /// The process's sandbox policy, loaded at the first `initialize` and
+        /// read by every turn that places a command. Freed after every session.
+        sandbox_policy: if (host_target.is_wasm) void else ?*sandbox_policy.Policy = if (host_target.is_wasm) {} else null,
+        /// The process's Token Pass check, started at the first `initialize`
+        /// that names a Token Pass login. A turn that outlives its connection
+        /// can still wait on it. Guarded by `token_pass_mutex`.
+        token_pass_run: ?token_pass_check.Check = null,
+        token_pass_mutex: std.Io.Mutex = .init,
 
         /// Builds the host for one process. The store opens here, once, for all
         /// connections. The host is returned by value and is then used by address.
-        pub fn open(alloc: Allocator, cfg: acp_runner.Config) Self {
+        pub fn open(alloc: Allocator, cfg: acp_config.Config) Self {
             var lifecycle_runtime = hooks.Runtime.init(alloc);
             const lifecycle_view = lifecycle_runtime.freeze();
             return .{
@@ -94,12 +104,20 @@ pub fn ProcessHost(comptime Session: type) type {
                     self.leader = null;
                 }
             }
+            // After every prompt's thread, which can wait on the check.
+            if (self.token_pass_run) |*check| check.finish(self.alloc, "shutdown");
+            self.token_pass_run = null;
             // A host `session/load` replaced may still be stopping its servers; they end before this process does.
-            if (comptime !host_target.is_wasm) mcp_host.waitRetired();
+            if (comptime !host_target.is_wasm) if (self.cfg.allowsAcpMcp()) mcp_host.waitRetired();
             // Retention's maintenance, if one runs, ends with the process.
             if (comptime turn_capture.supported) turn_capture.finishMaintenance();
+            // The prompts, subagents, and worker that could place a command have ended.
+            if (comptime !host_target.is_wasm) {
+                if (self.sandbox_policy) |loaded| loaded.destroy();
+                self.sandbox_policy = null;
+            }
             if (self.store) |*store| store.deinit(self.alloc);
-            self.managed_executions.deinit();
+            if (self.cfg.allowsNativeTools()) self.managed_executions.deinit();
             self.lifecycle_runtime.deinit();
             self.web_fetch_runtime.deinit(self.alloc);
             self.capability_resolver.deinit(self.alloc);
@@ -108,7 +126,7 @@ pub fn ProcessHost(comptime Session: type) type {
     };
 }
 
-fn openStore(alloc: Allocator, cfg: acp_runner.Config) ?session_adapter.Store {
+fn openStore(alloc: Allocator, cfg: acp_config.Config) ?session_adapter.Store {
     if (comptime host_target.is_wasm) return null;
     const opened = if (cfg.home_override) |home|
         session_adapter.Store.open(alloc, home)

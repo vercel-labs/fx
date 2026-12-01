@@ -49,11 +49,13 @@ test "a front end without interactive notices gets a notice's plain text, and no
 
     try deps.emit(.{ .notice = .{ .semantic = .{ .topic = "system", .tone = .warning, .body = "rich" }, .plain = "fallback" } });
     try deps.emit(.{ .notice = .{ .semantic = .{ .topic = "skills", .tone = .warning, .body = "details" } } });
-    // The fake shows neither session notices nor reasoning.
-    try deps.emit(.{ .session_notice = "once" });
+    // The fake keeps session notices apart from its log, and shows no reasoning.
+    try deps.emit(.{ .session_notice = .{ .topic = "effort", .text = "once" } });
     try deps.emit(.{ .reasoning_delta = "thinking" });
 
     try expectLog(&fake, &.{"system_notice:fallback"});
+    try std.testing.expectEqual(@as(usize, 1), fake.session_notices.items.len);
+    try std.testing.expectEqualStrings("effort", fake.session_notice_topics.items[0]);
 }
 
 test "a front end copies what it keeps of a lent event, and frees none of it" {

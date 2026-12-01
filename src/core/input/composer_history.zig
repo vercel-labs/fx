@@ -470,6 +470,11 @@ pub const State = struct {
             if (self.draft) |*draft| draft.deinit(alloc);
             self.* = .{};
         }
+
+        pub fn draftView(self: *const NavigationSnapshot) ?EntryView {
+            const draft = self.draft orelse return null;
+            return draft.view();
+        }
     };
 
     pub fn takeNavigation(self: *State) NavigationSnapshot {
@@ -502,7 +507,24 @@ pub const State = struct {
         first_image_id: usize,
         max_len: usize,
     ) !NavigationResult {
-        const target = navigationTarget(self.index, self.entries.items.len, delta);
+        return self.moveTo(alloc, navigationTarget(self.index, self.entries.items.len, delta), active, first_image_id, max_len);
+    }
+
+    /// Ends history browsing by bringing back the draft it set aside, as
+    /// Down past the newest entry does. `.unchanged` when not browsing.
+    pub fn returnToDraft(self: *State, alloc: Allocator, active: ActiveComposer, max_len: usize) !NavigationResult {
+        if (self.index == null) return .unchanged;
+        return self.moveTo(alloc, .draft, active, 1, max_len);
+    }
+
+    fn moveTo(
+        self: *State,
+        alloc: Allocator,
+        target: NavigationTarget,
+        active: ActiveComposer,
+        first_image_id: usize,
+        max_len: usize,
+    ) !NavigationResult {
         if (target == .unchanged) return .unchanged;
 
         const entering_history = self.index == null;

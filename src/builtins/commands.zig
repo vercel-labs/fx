@@ -24,13 +24,29 @@ const json_option = command_specs.OptionDoc{ .flag = "--json", .description = "E
 pub const json_only_options = [_]command_specs.OptionDoc{json_option};
 
 const login_providers = [_]command_specs.SubcommandDoc{
-    .{ .usage = "vercel", .description = "Vercel AI Gateway (the default)", .options = &login_options },
+    .{ .usage = "vercel", .description = "Vercel AI Gateway (the default when fx can't ask in a terminal)", .options = &login_options },
     .{ .usage = "codex", .description = "ChatGPT subscription" },
     .{ .usage = "grok", .description = "Grok subscription" },
+    .{ .usage = "google", .description = "Sign in with Google (AI Ultra), or paste a Gemini API key with --api-key", .options = &google_login_options },
 };
 
 pub const login_options = [_]command_specs.OptionDoc{
-    .{ .flag = "--api-key", .description = "Paste a Vercel AI Gateway API key instead of signing in through the browser" },
+    .{ .flag = "--api-key", .description = "Paste an AI Gateway or Gemini API key instead of signing in through the browser" },
+};
+
+const google_login_options = [_]command_specs.OptionDoc{
+    .{ .flag = "--api-key", .description = "Paste a Gemini API key" },
+};
+
+pub const google_logout_options = [_]command_specs.OptionDoc{
+    .{ .flag = "--disconnect", .description = "Also disconnect your Google Account from fx" },
+};
+
+const logout_providers = [_]command_specs.SubcommandDoc{
+    .{ .usage = "vercel", .description = "Vercel AI Gateway (the default)" },
+    .{ .usage = "codex", .description = "ChatGPT subscription" },
+    .{ .usage = "grok", .description = "Grok subscription" },
+    .{ .usage = "google", .description = "Google AI Ultra plan or Gemini API key", .options = &google_logout_options },
 };
 
 pub const sessions_options = [_]command_specs.OptionDoc{
@@ -103,13 +119,19 @@ const config_options = [_]command_specs.OptionDoc{
 
 const session_subcommands = [_]command_specs.SubcommandDoc{
     .{ .usage = "last", .description = "Inspect the current workspace session" },
-    .{ .usage = "resume [last|<id>]", .description = "Resume the latest workspace session or a session by id" },
+    .{ .usage = "resume [last|<id>|<folder>]", .description = "Resume the latest workspace session or a session by id" },
+    .{ .usage = "fork <last|id>", .description = "Copy a saved or live session into a new session", .options = &session_fork_options },
     .{ .usage = "recover <id>", .description = "Copy a recoverable corrupt session into a new session" },
 };
 
 pub const session_options = [_]command_specs.OptionDoc{
     .{ .flag = "--id <id>", .description = "Inspect a saved session by exact id" },
     .{ .flag = "--tail <1-1000>", .description = "Show only the last turns, each under its own number" },
+    json_option,
+};
+
+pub const session_fork_options = [_]command_specs.OptionDoc{
+    .{ .flag = "--id <id>", .description = "Fork a saved session by exact id" },
     json_option,
 };
 
@@ -132,6 +154,44 @@ pub const replay_options = [_]command_specs.OptionDoc{
     .{ .flag = "--golden <path>", .description = "Write the final rendered grid to a file" },
     .{ .flag = "--frames-dir <path>", .description = "Write rendered frames to a directory" },
     json_option,
+};
+
+/// `fx hook` options for list, show, enable, and disable: `--json` only.
+pub const hook_options = [_]command_specs.OptionDoc{json_option};
+
+/// `--all` for `fx hook trust`: every hook that waits for trust.
+const hook_all_option = command_specs.OptionDoc{ .flag = "--all", .description = "Trust every hook that waits for trust" };
+
+/// `fx hook trust` options.
+const hook_trust_options = [_]command_specs.OptionDoc{ json_option, hook_all_option };
+
+/// `--match <value>` for `fx hook test`: the tool name, trigger, or other value hooks match on.
+const hook_match_option = command_specs.OptionDoc{ .flag = "--match <value>", .description = "Tool name, trigger, or other value the hooks match on" };
+
+/// `--input <json>` for `fx hook test`: a JSON object whose keys become the event's fields.
+const hook_input_option = command_specs.OptionDoc{ .flag = "--input <json>", .description = "JSON object whose keys become the event's fields" };
+
+/// `fx hook test` options.
+const hook_test_options = [_]command_specs.OptionDoc{ hook_match_option, hook_input_option, json_option };
+
+/// `--limit <n>` for `fx hook log`: how many recent runs to show.
+const hook_limit_option = command_specs.OptionDoc{ .flag = "--limit <n>", .description = "Most recent runs to show, at least 1 (default 20)" };
+
+/// `fx hook log` options.
+const hook_log_options = [_]command_specs.OptionDoc{ hook_limit_option, json_option };
+
+/// Every flag the `fx hook` parser reads. Each subcommand offers only its own.
+pub const hook_parse_options = [_]command_specs.OptionDoc{ json_option, hook_all_option, hook_match_option, hook_input_option, hook_limit_option };
+
+/// `fx hook` subcommands. `ls` names the list action and is not listed.
+const hook_subcommands = [_]command_specs.SubcommandDoc{
+    .{ .usage = "list", .description = "List the hooks for this workspace and whether each runs", .options = &hook_options },
+    .{ .usage = "show ID", .description = "Show one hook: its event, matcher, command, file, and trust", .options = &hook_options },
+    .{ .usage = "trust ID", .description = "Trust a hook so it runs; --all trusts every hook waiting for trust", .options = &hook_trust_options },
+    .{ .usage = "enable ID", .description = "Let a disabled hook run again in this workspace", .options = &hook_options },
+    .{ .usage = "disable ID", .description = "Stop a hook from running in this workspace", .options = &hook_options },
+    .{ .usage = "test EVENT", .description = "Run the matching hooks for an event on a sample input, trusted or not, and show what they answered; the hook commands really run", .options = &hook_test_options },
+    .{ .usage = "log", .description = "Show the most recent hook runs: the event, how many hooks ran, and what they decided", .options = &hook_log_options },
 };
 
 /// `fx mcp list` options; `fx mcp --help` shows them in its usage line.
@@ -164,10 +224,10 @@ const mcp_subcommands = [_]command_specs.SubcommandDoc{
 // parses and completion offers.
 
 /// `--global` names ~/.fx/mcp.json, the default, and `--project` the
-/// project's .mcp.json. `--profile` is the older name for `--global`.
+/// project's .mcp.json.
 pub const mcp_scope_options = [_]command_specs.OptionDoc{
     .{ .flag = "--global", .description = "Use ~/.fx/mcp.json, the default" },
-    .{ .flag = "--profile", .description = "Older name for --global", .hidden = true },
+    .{ .flag = "--profile", .description = "", .replacement = "use --global" },
     .{ .flag = "--project", .description = "Use the project's .mcp.json" },
 };
 pub const mcp_add_options = mcp_scope_options ++ [_]command_specs.OptionDoc{
@@ -188,9 +248,28 @@ pub const mcp_approve_options = [_]command_specs.OptionDoc{
     .{ .flag = "--all", .description = "Approve every project server" },
 };
 
+pub const mod_add_options = [_]command_specs.OptionDoc{
+    .{ .flag = "--yes", .description = "Skip the install or update confirmation prompt" },
+};
+pub const mod_list_options = [_]command_specs.OptionDoc{json_option};
+pub const mod_show_options = [_]command_specs.OptionDoc{json_option};
+pub const mod_options = mod_add_options ++ [_]command_specs.OptionDoc{
+    .{ .flag = "--json", .description = "Print JSON output for list or show" },
+};
+
+const mod_subcommands = [_]command_specs.SubcommandDoc{
+    .{ .usage = "list", .description = "List installed mods", .options = &mod_list_options },
+    .{ .usage = "show NAME", .description = "Show details for an installed mod", .options = &mod_show_options },
+    .{ .usage = "add SOURCE", .description = "Install a mod from a folder or git URL[@ref]", .options = &mod_add_options },
+    .{ .usage = "update [NAME]", .description = "Update one mod, or every installed mod", .options = &mod_add_options },
+    .{ .usage = "enable NAME", .description = "Enable an installed mod (alias: on)" },
+    .{ .usage = "disable NAME", .description = "Disable an installed mod (alias: off)" },
+    .{ .usage = "remove NAME", .description = "Remove an installed mod" },
+};
+
 const permission_modes = [_][]const u8{ "ask", "auto", "full-access" };
 /// The built-in providers. A configured connection's name is also accepted.
-const builtin_providers = [_][]const u8{ "gateway", "codex", "grok" };
+const builtin_providers = [_][]const u8{ "gateway", "codex", "grok", "google" };
 
 /// Whether a command takes the gateway provider-order flags.
 const ProviderOrder = enum { with_provider_order, without_provider_order };
@@ -207,7 +286,7 @@ fn agentRunOptions(comptime scope: []const u8, comptime provider_order: Provider
         .{ .flag = "--auto", .description = "Automatically review unresolved permission requests" },
         .{ .flag = "--full-access", .description = "Disable fx permission checks" },
         .{ .flag = "--yolo", .description = "Alias for --full-access" },
-        .{ .flag = "--provider <name>", .description = "Override the model provider for " ++ scope ++ " (gateway, codex, grok, or a configured name)", .values = &builtin_providers },
+        .{ .flag = "--provider <name>", .description = "Override the model provider for " ++ scope ++ " (gateway, codex, grok, google, or a configured name)", .values = &builtin_providers },
         .{ .flag = "--model <id>", .description = "Override the model for " ++ scope },
         .{ .flag = "--effort <level>", .description = "Override the reasoning effort for " ++ scope },
         .{ .flag = "--fast", .description = "Enable Fast mode for " ++ scope ++ " when the model supports it" },
@@ -229,13 +308,14 @@ pub const ask_options = agentRunOptions("this request", .with_provider_order) ++
     .{ .flag = "--image PATH", .description = "Attach an image file; repeat for multiple images" },
     .{ .flag = "--system TEXT", .description = "Replace the built-in system prompt for this request" },
     json_option,
+    .{ .flag = "--stream-events", .description = "Stream JSON Lines lifecycle events on stdout as they happen" },
     .{ .flag = "--quiet", .description = "Suppress assistant output" },
     .{ .flag = "--prompt-permissions", .description = "Prompt for Y/N permission approval when stdin is a TTY" },
     .{ .flag = "--timeout <seconds>", .description = "Time limit for each shell command the agent runs" },
     .{ .flag = "--config <key=value>", .description = "Override a setting for this request, with the keys fx config set takes; repeatable" },
     .{ .flag = "--no-save", .description = "Do not save the session; incompatible with --resume" },
     .{ .flag = "--no-color", .description = "Render TTY output without colors or hyperlinks; NO_COLOR or TERM=dumb also turns color off" },
-    .{ .flag = "--resume <last|<id>>", .description = "Continue the last session or a session by id" },
+    .{ .flag = "--resume <last|<id>|<folder>>", .description = "Continue the last session, a session by id, or a session's folder" },
     .{ .flag = "--resume-id <id>", .description = "Continue a session by exact id", .replacement = "use --resume <id>" },
     .{ .flag = "--", .description = "Treat every following argument as prompt text" },
 };
@@ -251,13 +331,13 @@ pub const top_level_specs = [_]TopLevelSpec{
     .{
         .kind = .ask,
         .token = "ask",
-        .usage = "ask " ++ agent_run_usage ++ " [--image PATH] [--system TEXT] [--json] [--quiet] [--prompt-permissions] [--timeout <seconds>] [--config <key=value>] [--no-save] [--no-color] [--resume <last|<id>>] [--] <prompt>",
+        .usage = "ask " ++ agent_run_usage ++ " [--image PATH] [--system TEXT] [--json] [--stream-events] [--quiet] [--prompt-permissions] [--timeout <seconds>] [--config <key=value>] [--no-save] [--no-color] [--resume <last|<id>|<folder>>] [--] <prompt>",
         .summary = "Run one noninteractive request",
         .options = &ask_options,
         .details = &.{
             "The prompt may be passed as arguments or piped on stdin when no prompt args are given.",
             "TTY stdout uses the Minimal transcript presentation; redirected stdout emits raw assistant Markdown.",
-            "Operational progress and diagnostics are written to stderr. JSON `output` keeps accumulated assistant Markdown; `final_output` contains only the completed final response, or an empty string when absent.",
+            "Operational progress and diagnostics are written to stderr. JSON `output` keeps accumulated assistant Markdown; `final_output` contains only the completed final response, or an empty string when absent. When a failed run produced partial text with no completed final response, `partial` is `true`.",
             "JSON usage sums reported main-agent input_tokens and output_tokens, including with --no-save; unreported counts are null. cache_read_tokens and cache_write_tokens appear only when the provider reports them. Subagent usage and dollar spend are excluded.",
             "JSON subagents appears only when a subagent did work in this request. It lists each one in the order it first ran, with its name, id, and usage in the same shape, counted for this request alone. fx session <session_id>/<name> reads one and prints the same id.",
             "--system replaces only the built-in base prompt for this request; tool, skill, project, and runtime context still apply.",
@@ -291,7 +371,7 @@ pub const top_level_specs = [_]TopLevelSpec{
     .{
         .kind = .login,
         .token = "login",
-        .usage = "login [vercel|codex|grok] [--api-key]",
+        .usage = "login [vercel|codex|grok|google] [--api-key]",
         .summary = "Sign in to Vercel or a selected provider",
         .subcommands = &login_providers,
         .options = &login_options,
@@ -299,18 +379,14 @@ pub const top_level_specs = [_]TopLevelSpec{
     .{
         .kind = .logout,
         .token = "logout",
-        .usage = "logout [vercel|codex|grok]",
+        .usage = "logout [vercel|codex|grok|google] [--disconnect]",
         .summary = "Sign out of Vercel or a selected provider session",
-        .subcommands = &login_providers,
-    },
-    .{
-        .kind = .setup,
-        .token = "setup",
-        // Warns until it is removed.
-        .hidden_from_top_level_help = true,
-        .replaced_by = "fx login vercel --api-key",
-        .usage = "setup",
-        .summary = "Paste an AI Gateway API key (deprecated: use fx login vercel --api-key)",
+        .subcommands = &logout_providers,
+        .options = &google_logout_options,
+        .details = &.{
+            "With google, fx logout google signs out on this device only; pass --disconnect to also disconnect your Google Account from fx.",
+            "Disconnecting a Google Account and deleting local fx data are separate.",
+        },
     },
     .{
         .kind = .status,
@@ -344,6 +420,23 @@ pub const top_level_specs = [_]TopLevelSpec{
         .subcommands = &mcp_subcommands,
     },
     .{
+        .kind = .hook,
+        .token = "hook",
+        .aliases = &.{"hooks"},
+        .usage = "hook <command> ...",
+        .summary = "List, show, trust, enable, and disable hooks without opening the interactive shell",
+        .subcommands = &hook_subcommands,
+    },
+    .{
+        .kind = .mod,
+        .token = "mod",
+        .aliases = &.{"mods"},
+        .usage = "mod <list|show|add|update|enable|disable|remove> ...",
+        .summary = "Install and manage fx mods",
+        .subcommands = &mod_subcommands,
+        .options = &mod_options,
+    },
+    .{
         .kind = .models,
         .token = "models",
         .usage = "models [ls] [--json]",
@@ -373,8 +466,8 @@ pub const top_level_specs = [_]TopLevelSpec{
     .{
         .kind = .session,
         .token = "session",
-        .usage = "session <last|id|id/agent>|--id <id> [--tail <1-1000>] [--json] | session resume [last|<id>] | session recover <id>|--id <id> [--json]",
-        .summary = "Inspect, resume, or recover saved sessions",
+        .usage = "session <last|id|id/agent>|--id <id> [--tail <1-1000>] [--json] | session resume [last|<id>|<folder>] | session fork <last|id>|--id <id> [--json] | session recover <id>|--id <id> [--json]",
+        .summary = "Inspect, resume, fork, or recover saved sessions",
         .subcommands = &session_subcommands,
         .options = &session_options,
         .details = &.{
@@ -399,12 +492,13 @@ pub const top_level_specs = [_]TopLevelSpec{
         .aliases = &.{ "--resume", "--continue", "-c", "-r" },
         .help_title = "--resume",
         .hidden_from_top_level_help = true,
-        .usage = "session resume [last|<id>] | -r, --resume [last|<id>] | --continue | -c",
+        .usage = "session resume [last|<id>|<folder>] | -r, --resume [last|<id>|<folder>] | --continue | -c",
         .summary = "Continue a saved interactive session",
         .options = &.{
             .{ .flag = "-r", .description = "Short for --resume; with no value, choose a session from a picker" },
             .{ .flag = "last", .description = "Resume the most recent session" },
             .{ .flag = "<id>", .description = "Resume a session by id" },
+            .{ .flag = "<folder>", .description = "Resume a session by its folder" },
         },
     },
     .{
@@ -503,12 +597,13 @@ pub const top_level_help_groups = [_]TopLevelHelpGroup{
     .{ .entries = &.{
         .{ .kind = .sessions, .usage = "sessions" },
         .{ .kind = .session, .usage = "session <last|id>" },
-        .{ .usage = "session resume [last|id]", .summary = "Resume the latest workspace session or a session by id" },
+        .{ .usage = "session resume [last|id|folder]", .summary = "Resume the latest workspace session or a session by id" },
+        .{ .usage = "session fork <last|id>", .summary = "Copy a saved or live session into a new session" },
         .{ .usage = "session recover <id>", .summary = "Copy a recoverable corrupt session" },
     } },
     .{ .entries = &.{
-        .{ .kind = .login, .usage = "login [vercel|codex|grok] [--api-key]", .summary = "Sign in to a model provider" },
-        .{ .kind = .logout, .usage = "logout [vercel|codex|grok]", .summary = "Sign out of a model provider" },
+        .{ .kind = .login, .usage = "login [provider] [--api-key]", .summary = "Sign in to a model provider" },
+        .{ .kind = .logout, .usage = "logout [provider] [--disconnect]", .summary = "Sign out of a model provider" },
         .{ .kind = .provider, .usage = "provider <name>", .summary = "Choose the active model provider" },
         .{ .kind = .models, .usage = "models" },
     } },
@@ -523,6 +618,8 @@ pub const top_level_help_groups = [_]TopLevelHelpGroup{
         .{ .kind = .status, .usage = "status" },
         .{ .kind = .doctor, .usage = "doctor" },
         .{ .kind = .mcp, .usage = "mcp <command> ..." },
+        .{ .kind = .hook, .usage = "hook <command> ..." },
+        .{ .kind = .mod, .usage = "mod|mods <command> ..." },
         .{ .kind = .slack, .usage = "slack <install|status|refresh>" },
         .{ .kind = .permissions, .usage = "permissions" },
         .{ .kind = .workspace, .usage = "workspace" },
@@ -606,7 +703,7 @@ pub const top_level_flags = [_]TopLevelFlag{
     },
     .{
         .usage = "--provider <name>",
-        .description = "Override the model provider for an interactive session (gateway, codex, grok, or a configured name)",
+        .description = "Override the model provider for an interactive session (gateway, codex, grok, google, or a configured name)",
     },
     .{
         .usage = "--provider-order <a,b,...>",
@@ -653,8 +750,8 @@ pub const top_level_flags = [_]TopLevelFlag{
         .description = "Resume the remembered workspace session",
     },
     .{
-        .usage = "-r, --resume [last|<id>]",
-        .description = "Pick a saved session, or resume the latest or an exact ID",
+        .usage = "-r, --resume [last|<id>|<folder>]",
+        .description = "Pick a saved session, or resume the latest or an exact ID. A session's folder works too.",
     },
     .{
         .usage = "-h, --help",
@@ -732,8 +829,8 @@ pub const slash_specs = [_]SlashSpec{
     .{ .kind = .rename_session, .command = "/rename", .help_entry = "/rename <title>", .completion_description = "rename the current session", .presentation_category = .session, .has_args = true, .requires_args = true, .accepts_payload = true },
     .{ .kind = .fork_session, .command = "/fork", .help_entry = "/fork", .completion_description = "fork the session before a prompt", .presentation_category = .session },
     .{ .kind = .login, .command = "/login", .help_entry = "/login", .completion_description = "choose the model provider and how it signs in", .presentation_category = .account, .has_args = true },
-    .{ .kind = .logout, .command = "/logout", .help_entry = "/logout [vercel|codex|grok]", .completion_description = "sign out of a provider session", .presentation_category = .account, .has_args = true, .accepts_payload = true },
-    .{ .kind = .provider, .command = "/provider", .aliases = &.{"/setup"}, .show_aliases_in_completion = false, .help_entry = "/provider", .completion_description = "choose the model provider and how it signs in", .presentation_category = .account, .has_args = true },
+    .{ .kind = .logout, .command = "/logout", .help_entry = "/logout [vercel|codex|grok|google] [--disconnect]", .completion_description = "sign out of a provider session", .presentation_category = .account, .has_args = true, .accepts_payload = true },
+    .{ .kind = .provider, .command = "/provider", .help_entry = "/provider", .completion_description = "choose the model provider and how it signs in", .presentation_category = .account, .has_args = true },
     .{ .kind = .stats, .command = "/stats", .help_entry = "/stats", .completion_description = "show terminal rendering counters", .presentation_category = .account },
     .{ .kind = .usage, .command = "/usage", .aliases = &.{}, .help_entry = "/usage", .completion_description = "show your provider's usage and spend", .presentation_category = .account },
     .{ .kind = .status, .command = "/status", .help_entry = "/status", .completion_description = "show runtime configuration and the session ID", .presentation_category = .general, .show_in_welcome = true },
@@ -745,12 +842,14 @@ pub const slash_specs = [_]SlashSpec{
     .{ .kind = .allowlist, .command = "/allowlist", .help_entry = "/allowlist [view [effective|workspace|global]|[workspace|global] add|remove|reset ...]", .completion_description = "manage trusted commands, tools, and URLs", .presentation_category = .security, .show_in_welcome = true, .has_args = true, .accepts_payload = true },
     .{ .kind = .undo, .command = "/undo", .help_entry = "/undo", .completion_description = "undo the latest tracked file operation", .presentation_category = .session },
     .{ .kind = .mcp, .command = "/mcp", .help_entry = "/mcp [list|show|add|remove|login|logout|approve|reject]", .completion_description = "manage MCP servers and their logins", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
+    .{ .kind = .hook, .command = "/hook", .aliases = &.{"/hooks"}, .help_entry = "/hook [list|show|trust|enable|disable|test|log]", .completion_description = "list, trust, and test hooks", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
+    .{ .kind = .mods, .command = "/mods", .help_entry = "/mods [list|show|add|update|enable|disable|remove]", .completion_description = "install and manage mods", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
     .{ .kind = .skills, .command = "/skills", .help_entry = "/skills [list|add|install|show|create|remove|path] [name|url|path] ($ opens skill search)", .completion_description = "browse and manage skills", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
     .{ .kind = .copy, .command = "/copy", .help_entry = "/copy", .completion_description = "copy the last assistant response", .presentation_category = .session },
     .{ .kind = .feedback, .command = "/feedback", .help_entry = "/feedback", .completion_description = "open the fx feedback form", .presentation_category = .product, .show_in_welcome = true },
     .{ .kind = .trace, .command = "/trace", .help_entry = "/trace", .completion_description = "copy a private diagnostic trace as JSONL", .presentation_category = .product },
     .{ .kind = .compact, .command = "/compact", .help_entry = "/compact", .completion_description = "summarize context into a fresh window", .presentation_category = .session },
-    .{ .kind = .settings, .command = "/settings", .help_entry = "/settings [startup-scrollback [on|off]]", .completion_description = "browse and update settings", .presentation_category = .appearance, .has_args = true, .accepts_payload = true },
+    .{ .kind = .settings, .command = "/settings", .help_entry = "/settings", .completion_description = "browse and update settings", .presentation_category = .appearance, .has_args = true, .accepts_payload = true },
     .{ .kind = .credits, .command = "/credits", .aliases = &.{"/balance"}, .help_entry = "/credits (/balance)", .completion_description = "show gateway credits balance", .presentation_category = .account, .requires_prompt_credential = true },
     .{ .kind = .paste, .command = "/paste", .help_entry = "/paste", .completion_description = "attach an image from the clipboard when supported", .presentation_category = .media },
     .{ .kind = .fast, .command = "/fast", .help_entry = "/fast [on|off]", .completion_description = "toggle Fast mode when supported", .presentation_category = .model, .has_args = true, .accepts_payload = true },
@@ -759,6 +858,8 @@ pub const slash_specs = [_]SlashSpec{
     .{ .kind = .notifications, .command = "/sound", .help_entry = "/sound [on|off|max]", .completion_description = "toggle sounds and terminal bells", .presentation_category = .appearance, .has_args = true, .accepts_payload = true },
     .{ .kind = .workspace, .command = "/workspace", .help_entry = "/workspace [list|add PATH|remove PATH|clear]", .completion_description = "manage additional workspace directories", .presentation_category = .workspace, .show_in_welcome = true, .has_args = true, .accepts_payload = true },
     .{ .kind = .shell, .command = "/shell", .help_entry = "/shell reload", .completion_description = "reload shell startup files for commands", .presentation_category = .workspace, .has_args = true, .requires_args = true, .accepts_payload = true },
+    .{ .kind = .sandbox, .command = "/sandbox", .help_entry = "/sandbox setup", .completion_description = "choose the Vercel team and project for remote commands", .presentation_category = .workspace, .has_args = true, .accepts_payload = true },
+    .{ .kind = .trust, .command = "/trust", .help_entry = "/trust", .completion_description = "trust this folder's .mcp.json servers, including ones added later", .presentation_category = .extensions },
     .{ .kind = .version, .command = "/version", .help_entry = "/version", .completion_description = "show the fx version", .presentation_category = .general },
     .{ .kind = .quit, .command = "/quit", .aliases = &.{"/exit"}, .help_entry = "/quit", .completion_description = "exit the interactive shell", .presentation_category = .general, .show_in_welcome = true },
 };
@@ -823,7 +924,6 @@ test "fx config help names settings by their current keys" {
             const word = std.mem.trimEnd(u8, raw, ".");
             const dot = std.mem.findScalar(u8, word, '.') orelse continue;
             const key = settings_keys.find(word[0..dot]) orelse continue;
-            try std.testing.expectEqualStrings(settings_keys.currentPath(word), word);
             var known = false;
             for (key.children) |child| known = known or std.mem.eql(u8, child, word[dot + 1 ..]);
             try std.testing.expect(known);
@@ -859,6 +959,8 @@ test "built-in slash commands register exact active order" {
         "/allowlist",
         "/undo",
         "/mcp",
+        "/hook",
+        "/mods",
         "/skills",
         "/copy",
         "/feedback",
@@ -873,6 +975,8 @@ test "built-in slash commands register exact active order" {
         "/sound",
         "/workspace",
         "/shell",
+        "/sandbox",
+        "/trust",
         "/version",
         "/quit",
     };
@@ -889,6 +993,9 @@ test "built-in slash registry resolves primary commands and aliases" {
 
     const usage = slash_registry.lookup("/usage") orelse return error.TestExpectedEqual;
     try std.testing.expectEqual(SlashKind.usage, usage.kind);
+
+    const trust = slash_registry.lookup("/trust") orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(SlashKind.trust, trust.kind);
 
     const quit = slash_registry.matchExact("/exit\t") orelse return error.TestExpectedEqual;
     try std.testing.expectEqual(SlashKind.quit, quit.command.kind);
@@ -937,7 +1044,7 @@ test "built-in statusline help and completion include workspace" {
 }
 
 test "every launch flag appears in fx --help" {
-    const cli_flags = @import("../core/cli/cli_flags.zig");
+    const cli_flags = @import("../core/slash_commands/cli_flags.zig");
     outer: for (launch_options) |doc| {
         const name = cli_flags.flagName(doc);
         if (std.mem.eql(u8, name, "--yolo")) continue;

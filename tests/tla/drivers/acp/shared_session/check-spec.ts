@@ -29,6 +29,7 @@ const ROWS: Row[] = [
   { config: "AcpSharedSessionToday-request.cfg", expect: "RequestReachesAll" },
   { config: "AcpSharedSessionToday-joiner.cfg", expect: "JoinerListedBeforeAnswer" },
   { config: "AcpSharedSessionToday-sender.cfg", expect: "ChunkSenderGate" },
+  { config: "AcpSharedSessionToday-stop.cfg", expect: "StopEffect" },
 ];
 
 type Mutant = {
@@ -187,11 +188,64 @@ const MUTANTS: Mutant[] = [
     to: String.raw`s`,
     expect: "ChunkSenderGate",
   },
+  {
+    id: "cancel-ignored-while-asking",
+    note: "under the rules, a client that isn't the sender can't stop a turn that waits for a permission",
+    lists: "all",
+    from: String.raw`    /\ IF Rules \/ c = turn`,
+    to: String.raw`    /\ IF (Rules /\ ~Waiting) \/ c = turn`,
+    expect: "CancelStops",
+  },
+  {
+    id: "prompt-to-closed-client",
+    note: "a prompt goes to the other clients that don't have the session open too",
+    lists: "all",
+    from: String.raw`IF Rules /\ open[d] /\ d # c THEN Append(chan[d], Echo(k, c, d)) ELSE chan[d]]`,
+    to: String.raw`IF Rules /\ d # c THEN Append(chan[d], Echo(k, c, d)) ELSE chan[d]]`,
+    expect: "EchoOnlyWhileOpen",
+  },
+  {
+    id: "joiner-gets-others-old-prompts",
+    note: "a client that opens the session gets the prompts other clients sent before it opened",
+    lists: "all",
+    from: String.raw`IF d = c THEN chan[d] \o mine`,
+    to: String.raw`IF d = c THEN chan[d] \o (LET olds == SelectSeq([i \in 1..prompts |-> i], LAMBDA i : sentBy[i] # c) IN [j \in 1..Len(olds) |-> Echo(olds[j], sentBy[olds[j]], c)]) \o mine`,
+    expect: "EchoOnlyWhileOpen",
+  },
+  {
+    id: "close-keeps-sentTo",
+    note: "a client that closes the session still counts as one the request went to",
+    lists: "all",
+    from: String.raw`    /\ sentTo' = sentTo \ {c}`,
+    to: String.raw`    /\ sentTo' = sentTo`,
+    expect: "RequestOnlyOpen",
+  },
+  {
+    id: "cancel-keeps-turn",
+    note: "session/cancel from a client with the session open doesn't stop the turn",
+    lists: "all",
+    from: String.raw`       THEN /\ turn' = None`,
+    to: String.raw`       THEN /\ turn' = turn`,
+    expect: "StopEffect",
+  },
+  {
+    id: "roster-to-closed-client",
+    note: "fx sends the list of clients to a client that closed the session",
+    lists: "all",
+    from: String.raw`IF Rules /\ now[d] /\ d \in Lists THEN`,
+    to: String.raw`IF Rules /\ d \in Lists THEN`,
+    expect: "ClosedQuiet",
+  },
 ];
 
 const SPEC_FILES = [SPEC, MODULE, "MCAcpSharedSession.cfg", "MCAcpSharedSessionThree.cfg"];
 
+/// Checks a mutant against its target property alone, so a kill shows that
+/// property catches the mistake whichever one TLC would check first.
+const TEMPORAL_PROPERTIES = new Set(["StopEffect"]);
+
 function targetCfg(target: string, lists: "all" | "c1"): string {
+  const kind = TEMPORAL_PROPERTIES.has(target) ? "PROPERTY" : "INVARIANT";
   const listed = lists === "all" ? `{"c1", "c2"}` : `{"c1"}`;
   return [
     "CONSTANTS",
@@ -204,7 +258,7 @@ function targetCfg(target: string, lists: "all" | "c1"): string {
     "INIT Init",
     "NEXT Next",
     "CONSTRAINT ChanBound",
-    `INVARIANT ${target}`,
+    `${kind} ${target}`,
     "CHECK_DEADLOCK FALSE",
     "",
   ].join("\n");

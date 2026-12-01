@@ -19,13 +19,37 @@
 (* sign-in status, so fx never opens a second sign-in for it. Quota       *)
 (* trouble asks without resending; recovery.zig's own tests pin that.     *)
 (*                                                                         *)
+(* The provider's content filter may block the request's reply. On every *)
+(* host the module resends the blocked request at once, up to             *)
+(* FilterResends times in a row, and the next block needs the user         *)
+(* (FilterBounded). The interactive app then waits for the user            *)
+(* (AskingHostWaits). A host that cannot ask (`unattended`), such as       *)
+(* `fx ask`, ACP, a subagent, or libfx, has nobody to answer, so fx ends   *)
+(* the turn on its own error (HostEnds, CannotAskEnds). Such a host keeps  *)
+(* no record and never resumes a request, and the turn loop ends a sign-in *)
+(* or quota failure there before the module hears of it, so this model     *)
+(* gives it neither process deaths nor that trouble.                       *)
+(*                                                                         *)
 (* The turn loop routes each request's network, gateway, and rate-limit    *)
 (* failures through the module, and fx saves the module's record with the  *)
 (* session, so a closed window or a crash resumes on the next launch       *)
-(* (Resume.tla models that side). fx adds no stop of its own, so           *)
-(* NeverGivesUp holds for every transient failure fx reports, unclear ones *)
-(* included. tests/tla/drivers/recovery/driver.ts walks recovery.zig along *)
-(* this model.                                                             *)
+(* (Resume.tla models that side). fx stops on its own only after the third *)
+(* unreadable reply, or the third OS error that Zig has no name for, in    *)
+(* one request (ending the turn without reporting it to the module), or    *)
+(* when a budgeted host (`fx ask`) spends its retry budget (`BudgetEnds`,  *)
+(* ending with done_failed). Non-budgeted hosts (TUI, ACP, subagents,      *)
+(* libfx) add no time cap, and NeverGivesUp holds because `done_failed`    *)
+(* happens only on unattended hosts. tests/tla/drivers/recovery/driver.ts  *)
+(* walks recovery.zig along this model.                                    *)
+(*                                                                         *)
+(* The request carries effort update messages (GPT-6 and later). When the  *)
+(* model's own provider fails, the AI Gateway may send it on to a fallback *)
+(* that takes none and refuses the whole request (`refuses`). fx reports   *)
+(* that refusal, and the module sends the request again at once without    *)
+(* the updates, once: every later send of the request goes without them   *)
+(* (DropsUpdatesOnce). A request without updates never meets the refusal, *)
+(* so it is this model with no refusal. A new process builds the request   *)
+(* again with its updates, since the module saves no such flag.            *)
 (*                                                                         *)
 (* Bug selects one planted defect. Each is a bug fx has had or a promise   *)
 (* the API makes; check.sh names the rule that must catch it.              *)
@@ -39,21 +63,32 @@ CONSTANTS
 
 Bugs == {"none", "stall_stop", "no_wake", "stale_socket", "frozen_status",
          "no_closing", "never_ask", "hot_retry", "send_without_save",
-         "poll_reopens", "poll_drop_reasks",
+         "poll_reopens", "poll_drop_reasks", "yield_retry_status",
+         "filter_unbounded", "filter_asks_early", "cannot_ask_resends",
+         "asking_host_resends", "filter_answer_keeps_count",
+         "budget_on_unbudgeted", "budget_never_ends", "updates_return",
          \* Planted in RecoveryTimed.tla.
-         "unbounded_wait", "frozen_countdown", "no_handoff", "poll_hot",
+         "unbounded_wait", "frozen_countdown", "handoff", "poll_hot",
          "never_poll"}
 
 ASSUME /\ MaxFaults \in Nat /\ Ladder \in 1..4 /\ Bug \in Bugs
 
 Min(a, b) == IF a < b THEN a ELSE b
 
-Phases   == {"working", "waiting", "need_user", "done_ok", "done_cancel", "stopped"}
+\* done_failed: fx ended the turn on its own error, because the request
+\* needs the user on a host that cannot ask, or a budgeted host (fx ask)
+\* ended the turn because its retry budget ran out.
+Phases   == {"working", "waiting", "need_user", "done_ok", "done_cancel",
+             "done_failed", "stopped"}
 Active   == {"working", "waiting", "need_user"}
 Terminal == Phases \ Active
-Statuses == {"clear", "waiting", "retrying", "need_user", "stopped", "none"}
-Alarms   == {"waiting", "retrying", "need_user", "stopped"}
+\* failed: fx's own terminal status, which replaces the module's.
+Statuses == {"clear", "waiting", "retrying", "need_user", "stopped", "failed",
+             "none"}
+Alarms   == {"waiting", "retrying", "need_user", "stopped", "failed"}
 MaxAttempt == 3   \* attempts saturate here; status only distinguishes 1 from >1
+FilterResends == 3   \* recovery.zig content_filter_resends
+Budget == 2          \* transient failures before a budgeted host (`fx ask`) ends
 
 VARIABLES
     phase,          \* the request's phase inside the module
@@ -62,7 +97,7 @@ VARIABLES
     flowing,        \* the current send's response has started (`responding`)
     attempt,        \* sends for this request (saturating)
     sameFail,       \* consecutive counted failures (offline is not counted)
-    lastSendWaited, \* the latest send came after a wait, a relaunch, or the user
+    lastSendWaited, \* the latest send came after a wait, a relaunch, the user, or a block
     savedInflight,  \* the saved record says a send is outstanding
     savedClean,     \* the saved record was written by `closing`
     seenDeaths,     \* abrupt in-flight deaths the module counted from records
@@ -75,11 +110,31 @@ VARIABLES
     alive,          \* the fx process is running
     cancelled,      \* the user pressed Esc or quit fx
     askedSignIn,    \* the module waits for a sign-in, so it resends now and then
-    polling         \* the send on the wire is such a resend (SignInPoll)
+    polling,        \* the send on the wire is such a resend (SignInPoll)
+    unattended,     \* the host cannot ask the user (request_recovery.zig canAskUser)
+    budgeted,       \* the host bounds transient retries (`fx ask`)
+    budgetUsed,     \* transient failures counted toward `Budget`
+    filterRun,      \* blocks in a row the module counted (its streak)
+    blocked,        \* world: the content filter blocks the request's reply
+    yielded,        \* 0; 1 while fx is down after stopping the request for its own restart; 2 once it continued
+    dropped,        \* the rest of the request goes without its effort updates
+    drops,          \* times this process dropped them (saturating at 2)
+    refuses         \* world: a fallback that refuses effort updates answers the request
 
 vars == <<phase, status, inflight, flowing, attempt, sameFail, lastSendWaited,
           savedInflight, savedClean, seenDeaths, deaths, cleanExit, net,
-          gateway, needUser, faults, alive, cancelled, askedSignIn, polling>>
+          gateway, needUser, faults, alive, cancelled, askedSignIn, polling,
+          unattended, budgeted, budgetUsed, filterRun, blocked, yielded,
+          dropped, drops, refuses>>
+
+\* The variables only the content filter's steps change.
+filterVars == <<unattended, filterRun, blocked>>
+budgetVars == <<budgeted, budgetUsed>>
+\* The variables only the effort update refusal's steps change.
+updateVars == <<dropped, drops, refuses>>
+
+\* The send on the wire carries effort updates that the fallback refuses.
+Refusing == refuses /\ ~dropped
 
 TypeOK ==
     /\ phase \in Phases
@@ -102,8 +157,19 @@ TypeOK ==
     /\ cancelled \in BOOLEAN
     /\ askedSignIn \in BOOLEAN
     /\ polling \in BOOLEAN
+    /\ unattended \in BOOLEAN
+    /\ budgeted \in BOOLEAN
+    /\ (budgeted => unattended)
+    /\ budgetUsed \in 0..Budget
+    /\ filterRun \in 0..(FilterResends + 1)
+    /\ blocked \in BOOLEAN
+    /\ yielded \in 0..2
+    /\ dropped \in BOOLEAN
+    /\ drops \in 0..2
+    /\ refuses \in BOOLEAN
 
-\* start(null): the plan is save, send .{}.
+\* start(null): the plan is save, send .{}. Three host kinds: asking,
+\* unattended without budget, and unattended with budget (`fx ask`).
 Init ==
     /\ phase = "working"
     /\ status = "clear"
@@ -125,6 +191,15 @@ Init ==
     /\ cancelled = FALSE
     /\ askedSignIn = FALSE
     /\ polling = FALSE
+    /\ unattended \in BOOLEAN
+    /\ budgeted \in (IF unattended THEN BOOLEAN ELSE {FALSE})
+    /\ budgetUsed = 0
+    /\ filterRun = 0
+    /\ blocked = FALSE
+    /\ yielded = 0
+    /\ dropped = FALSE
+    /\ drops = 0
+    /\ refuses = FALSE
 
 -----------------------------------------------------------------------------
 (* Plan fragments. Each sets phase, status, inflight, flowing, attempt,    *)
@@ -132,7 +207,9 @@ Init ==
 (* every other variable.                                                   *)
 
 \* save, send, status. `waited` records whether time passed (or fx was
-\* relaunched, or the user acted) since the previous failure.
+\* relaunched, or the user acted) since the previous failure. A block's
+\* resend counts as waited too: a block is no transient failure, and no
+\* wait changes what the filter decides (FilterBounded bounds it).
 SendNow(waited) ==
     /\ phase' = "working"
     /\ inflight' = TRUE
@@ -151,24 +228,38 @@ SendNow(waited) ==
 \* on a broken gateway, waits for the sign-in again with its start kept
 \* (recovery.zig onFailed), so fx opens no second sign-in. Planted defect
 \* poll_drop_reasks: it waits as an ordinary retry instead, and the next
-\* sign-in failure opens a second sign-in.
+\* sign-in failure opens a second sign-in. A counted failure ends a run of
+\* content-filter blocks, since the module's streak now counts its kind
+\* (recovery.zig noteStreak); offline and a sign-in wait leave the run.
 OnFail(kind) ==
     /\ polling' = FALSE
     /\ IF kind = "need_user" \/ (polling /\ Bug # "poll_drop_reasks")
        THEN /\ phase' = "need_user" /\ status' = "need_user"
             /\ inflight' = FALSE /\ flowing' = FALSE /\ savedInflight' = FALSE
             /\ askedSignIn' = TRUE
-            /\ UNCHANGED <<attempt, sameFail, lastSendWaited>>
-       ELSE LET counted  == kind # "offline"
-                nextFail == IF counted THEN Min(sameFail + 1, Ladder) ELSE sameFail
+            /\ UNCHANGED <<attempt, sameFail, lastSendWaited, filterRun, budgetUsed>>
+       ELSE LET counted    == kind # "offline"
+                nextFail   == IF counted THEN Min(sameFail + 1, Ladder) ELSE sameFail
+                nextBudget == Min(budgetUsed + 1, Budget)
             IN /\ sameFail' = nextFail
+               /\ filterRun' = IF counted THEN 0 ELSE filterRun
                /\ askedSignIn' = FALSE
+               /\ budgetUsed' = nextBudget
                /\ IF Bug = "hot_retry"
                      \* Planted defect: resend at once, without waiting.
                      THEN SendNow(FALSE)
                   ELSE IF Bug = "stall_stop" /\ counted /\ nextFail >= Ladder
                      \* Planted defect: "kept failing at the same point".
                      THEN /\ phase' = "stopped" /\ status' = "stopped"
+                          /\ inflight' = FALSE /\ flowing' = FALSE
+                          /\ savedInflight' = FALSE
+                          /\ UNCHANGED <<attempt, lastSendWaited>>
+                  ELSE IF (budgeted \/ Bug = "budget_on_unbudgeted") /\ Bug # "budget_never_ends" /\ nextBudget >= Budget
+                     \* A budgeted host (`fx ask`) ends with done_failed once its
+                     \* retry budget is spent. Planted defects:
+                     \* budget_on_unbudgeted ends a non-budgeted host;
+                     \* budget_never_ends keeps waiting forever.
+                     THEN /\ phase' = "done_failed" /\ status' = "failed"
                           /\ inflight' = FALSE /\ flowing' = FALSE
                           /\ savedInflight' = FALSE
                           /\ UNCHANGED <<attempt, lastSendWaited>>
@@ -181,8 +272,8 @@ OnFail(kind) ==
 OnSuccess ==
     /\ phase' = "done_ok" /\ status' = "clear"
     /\ inflight' = FALSE /\ flowing' = FALSE /\ savedInflight' = FALSE
-    /\ askedSignIn' = FALSE /\ polling' = FALSE
-    /\ UNCHANGED <<attempt, sameFail, lastSendWaited>>
+    /\ askedSignIn' = FALSE /\ polling' = FALSE /\ budgetUsed' = 0
+    /\ UNCHANGED <<attempt, sameFail, lastSendWaited, filterRun>>
 
 -----------------------------------------------------------------------------
 (* The request on the wire.                                                *)
@@ -190,36 +281,77 @@ OnSuccess ==
 \* `responding`: the first byte arrived, so any retry status clears, and a
 \* sign-in resend that gets an answer no longer waits for a sign-in.
 Responding ==
-    /\ alive /\ phase = "working" /\ inflight /\ ~flowing
+    /\ alive /\ phase = "working" /\ inflight /\ ~flowing /\ ~Refusing
     /\ flowing' = TRUE
     /\ status' = IF Bug = "frozen_status" THEN status ELSE "clear"
     /\ askedSignIn' = FALSE /\ polling' = FALSE
     /\ UNCHANGED <<phase, inflight, attempt, sameFail, lastSendWaited,
                    savedInflight, savedClean, seenDeaths, deaths, cleanExit,
                    net, gateway, needUser, faults, alive, cancelled>>
+    /\ UNCHANGED filterVars
+    /\ UNCHANGED budgetVars
+    /\ UNCHANGED yielded
+    /\ UNCHANGED updateVars
 
-\* `tick` after a resend has shown its retry status for the hand-off time
-\* (recovery.zig handoff_ms): fx's thinking row takes the status line back
-\* while the model works, since a model can think for a minute before its
-\* first byte. RecoveryTimed.tla says when.
+\* Planted defect handoff, the way fx was: `tick` after a resend has shown
+\* its retry status for two seconds gives the line back to fx's thinking
+\* row, so a retry on a slow link reads as "Thinking" while the model is
+\* silent. RecoveryTimed.tla says when; RetryStaysUntilAnswer catches it.
 HandOff ==
+    /\ Bug = "handoff"
     /\ alive /\ phase = "working" /\ inflight /\ ~flowing /\ status = "retrying"
     /\ status' = "clear"
     /\ UNCHANGED <<phase, inflight, flowing, attempt, sameFail, lastSendWaited,
                    savedInflight, savedClean, seenDeaths, deaths, cleanExit,
                    net, gateway, needUser, faults, alive, cancelled,
                    askedSignIn, polling>>
+    /\ UNCHANGED filterVars
+    /\ UNCHANGED budgetVars
+    /\ UNCHANGED yielded
+    /\ UNCHANGED updateVars
 
 \* The gateway answers according to the world. These failures follow from
-\* conditions already counted as faults. A complete answer needs `responding`.
+\* conditions already counted as faults. A complete answer needs `responding`,
+\* and a reply the filter blocks is Blocked instead.
 Respond ==
     /\ alive /\ inflight
     /\ CASE net = "down"         -> OnFail("offline")
          [] needUser             -> OnFail("need_user")
          [] gateway = "broken"   -> OnFail("server")
-         [] OTHER                -> flowing /\ OnSuccess
+         [] OTHER                -> flowing /\ ~blocked /\ OnSuccess
     /\ UNCHANGED <<savedClean, seenDeaths, deaths, cleanExit, net, gateway,
-                   needUser, faults, alive, cancelled>>
+                   needUser, faults, alive, cancelled, unattended, blocked,
+                   budgeted>>
+    /\ UNCHANGED yielded
+    /\ UNCHANGED updateVars
+
+\* The provider answers, and its content filter blocks the reply (`failed`
+\* with content_filter). On every host the module resends at once while the
+\* run of blocks is at most FilterResends long, and the next block needs the
+\* user (recovery.zig resendAfterContentFilter). The run is the module's
+\* streak, so a streak of another kind ends it, and the user's answer starts
+\* it over (UserActs), so the blocks after that answer resend again. Planted
+\* defects: filter_unbounded resends every block, and filter_asks_early
+\* asks at the first block, as fx did before.
+Blocked ==
+    /\ alive /\ inflight /\ blocked
+    /\ net = "up" /\ ~needUser /\ gateway = "ok"
+    /\ LET run   == Min(filterRun + 1, FilterResends + 1)
+           limit == IF Bug = "filter_asks_early" THEN 0 ELSE FilterResends
+       IN /\ filterRun' = run
+          /\ sameFail' = 0
+          /\ IF run <= limit \/ Bug = "filter_unbounded"
+                THEN SendNow(TRUE)
+                ELSE /\ phase' = "need_user" /\ status' = "need_user"
+                     /\ inflight' = FALSE /\ flowing' = FALSE
+                     /\ savedInflight' = FALSE
+                     /\ askedSignIn' = FALSE /\ polling' = FALSE
+                     /\ UNCHANGED <<attempt, lastSendWaited>>
+    /\ UNCHANGED <<savedClean, seenDeaths, deaths, cleanExit, net, gateway,
+                   needUser, faults, alive, cancelled, unattended, blocked>>
+    /\ UNCHANGED budgetVars
+    /\ UNCHANGED yielded
+    /\ UNCHANGED updateVars
 
 \* A fresh transient disruption kills the in-flight send.
 Drop ==
@@ -227,7 +359,9 @@ Drop ==
     /\ faults' = faults + 1
     /\ OnFail("dropped")
     /\ UNCHANGED <<savedClean, seenDeaths, deaths, cleanExit, net, gateway,
-                   needUser, alive, cancelled>>
+                   needUser, alive, cancelled, unattended, blocked, budgeted>>
+    /\ UNCHANGED yielded
+    /\ UNCHANGED updateVars
 
 \* Planted defect: on a healthy world, the transport reports a dead pooled
 \* connection instead of retrying it silently on a fresh one.
@@ -237,7 +371,10 @@ StaleSocket ==
     /\ net = "up" /\ gateway = "ok" /\ ~needUser
     /\ OnFail("dropped")
     /\ UNCHANGED <<savedClean, seenDeaths, deaths, cleanExit, net, gateway,
-                   needUser, faults, alive, cancelled>>
+                   needUser, faults, alive, cancelled, unattended, blocked,
+                   budgeted>>
+    /\ UNCHANGED yielded
+    /\ UNCHANGED updateVars
 
 \* `tick` reaches the deadline: save, send, status retrying.
 TimerFires ==
@@ -246,6 +383,13 @@ TimerFires ==
     /\ SendNow(TRUE)
     /\ UNCHANGED <<sameFail, savedClean, seenDeaths, deaths, cleanExit, net,
                    gateway, needUser, faults, alive, cancelled>>
+    /\ UNCHANGED filterVars
+    /\ UNCHANGED budgetVars
+    /\ UNCHANGED yielded
+    \* Planted defect updates_return: the send after a wait carries the
+    \* updates again (recovery.zig sendNow forgets no_effort_updates).
+    /\ dropped' = IF Bug = "updates_return" THEN FALSE ELSE dropped
+    /\ UNCHANGED <<drops, refuses>>
 
 \* While the module waits for a sign-in, it resends after a long wait
 \* (recovery.zig sign_in_poll_ms), or at once when the sign-in fx opened
@@ -265,6 +409,29 @@ SignInPoll ==
     /\ polling' = TRUE
     /\ UNCHANGED <<askedSignIn, sameFail, savedClean, seenDeaths, deaths,
                    cleanExit, net, gateway, needUser, faults, alive, cancelled>>
+    /\ UNCHANGED filterVars
+    /\ UNCHANGED budgetVars
+    /\ UNCHANGED yielded
+    /\ UNCHANGED updateVars
+
+\* The fallback refuses the send's effort updates (HTTP 400): fx reports
+\* `failed` with rejected and updates_refused, and the module sends the
+\* request again at once without them, naming the turn's own effort
+\* (recovery.zig resendWithoutEffortUpdates). It is no transient failure,
+\* and the request it sends is another one, so no wait comes first, as for
+\* a compaction. The status shows the retry until fx's thinking row takes
+\* the line back.
+Refused ==
+    /\ alive /\ inflight /\ ~flowing /\ Refusing
+    /\ net = "up" /\ ~needUser /\ gateway = "ok"
+    /\ dropped' = TRUE
+    /\ drops' = Min(drops + 1, 2)
+    /\ SendNow(TRUE)
+    /\ UNCHANGED <<sameFail, savedClean, seenDeaths, deaths, cleanExit, net,
+                   gateway, needUser, faults, alive, cancelled, refuses>>
+    /\ UNCHANGED filterVars
+    /\ UNCHANGED budgetVars
+    /\ UNCHANGED yielded
 
 -----------------------------------------------------------------------------
 (* The world.                                                              *)
@@ -276,6 +443,10 @@ NetDown ==
                    lastSendWaited, savedInflight, savedClean, seenDeaths,
                    deaths, cleanExit, gateway, needUser, alive, cancelled,
                    askedSignIn, polling>>
+    /\ UNCHANGED filterVars
+    /\ UNCHANGED budgetVars
+    /\ UNCHANGED yielded
+    /\ UNCHANGED updateVars
 
 NetUp ==
     /\ net = "down"
@@ -284,6 +455,10 @@ NetUp ==
                    lastSendWaited, savedInflight, savedClean, seenDeaths,
                    deaths, cleanExit, gateway, needUser, faults, alive,
                    cancelled, askedSignIn, polling>>
+    /\ UNCHANGED filterVars
+    /\ UNCHANGED budgetVars
+    /\ UNCHANGED yielded
+    /\ UNCHANGED updateVars
 
 GatewayBreak ==
     /\ gateway = "ok" /\ faults < MaxFaults
@@ -292,6 +467,10 @@ GatewayBreak ==
                    lastSendWaited, savedInflight, savedClean, seenDeaths,
                    deaths, cleanExit, net, needUser, alive, cancelled,
                    askedSignIn, polling>>
+    /\ UNCHANGED filterVars
+    /\ UNCHANGED budgetVars
+    /\ UNCHANGED yielded
+    /\ UNCHANGED updateVars
 
 GatewayHeal ==
     /\ gateway = "broken"
@@ -300,14 +479,24 @@ GatewayHeal ==
                    lastSendWaited, savedInflight, savedClean, seenDeaths,
                    deaths, cleanExit, net, needUser, faults, alive, cancelled,
                    askedSignIn, polling>>
+    /\ UNCHANGED filterVars
+    /\ UNCHANGED budgetVars
+    /\ UNCHANGED yielded
+    /\ UNCHANGED updateVars
 
+\* Sign-in or quota trouble. On a host that cannot ask, the turn loop ends
+\* the turn on it before the module hears, so only the other host has it.
 NeedUserFault ==
-    /\ ~needUser /\ faults < MaxFaults
+    /\ ~needUser /\ ~unattended /\ faults < MaxFaults
     /\ needUser' = TRUE /\ faults' = faults + 1
     /\ UNCHANGED <<phase, status, inflight, flowing, attempt, sameFail,
                    lastSendWaited, savedInflight, savedClean, seenDeaths,
                    deaths, cleanExit, net, gateway, alive, cancelled,
                    askedSignIn, polling>>
+    /\ UNCHANGED filterVars
+    /\ UNCHANGED budgetVars
+    /\ UNCHANGED yielded
+    /\ UNCHANGED updateVars
 
 \* The trouble goes away without the user: the gateway stops refusing the
 \* login, or another fx process signs in. Only a resend finds out.
@@ -318,14 +507,69 @@ TroubleClears ==
                    lastSendWaited, savedInflight, savedClean, seenDeaths,
                    deaths, cleanExit, net, gateway, faults, alive, cancelled,
                    askedSignIn, polling>>
+    /\ UNCHANGED filterVars
+    /\ UNCHANGED budgetVars
+    /\ UNCHANGED yielded
+    /\ UNCHANGED updateVars
+
+\* The content filter starts blocking the request's reply.
+FilterFault ==
+    /\ ~blocked /\ faults < MaxFaults
+    /\ blocked' = TRUE /\ faults' = faults + 1
+    /\ UNCHANGED <<phase, status, inflight, flowing, attempt, sameFail,
+                   lastSendWaited, savedInflight, savedClean, seenDeaths,
+                   deaths, cleanExit, net, gateway, needUser, alive, cancelled,
+                   askedSignIn, polling, unattended, filterRun>>
+    /\ UNCHANGED budgetVars
+    /\ UNCHANGED yielded
+    /\ UNCHANGED updateVars
+
+\* The filter lets a try through: it does not decide the same way every time.
+\* Only a resend finds out.
+FilterClears ==
+    /\ blocked
+    /\ blocked' = FALSE
+    /\ UNCHANGED <<phase, status, inflight, flowing, attempt, sameFail,
+                   lastSendWaited, savedInflight, savedClean, seenDeaths,
+                   deaths, cleanExit, net, gateway, needUser, faults, alive,
+                   cancelled, askedSignIn, polling, unattended, filterRun>>
+    /\ UNCHANGED budgetVars
+    /\ UNCHANGED yielded
+    /\ UNCHANGED updateVars
+
+\* The model's own provider fails, and the AI Gateway's fallback, which
+\* takes no effort updates, answers the request in its place.
+RefusalFault ==
+    /\ ~refuses /\ faults < MaxFaults
+    /\ refuses' = TRUE /\ faults' = faults + 1
+    /\ UNCHANGED <<phase, status, inflight, flowing, attempt, sameFail,
+                   lastSendWaited, savedInflight, savedClean, seenDeaths,
+                   deaths, cleanExit, net, gateway, needUser, alive, cancelled,
+                   askedSignIn, polling, dropped, drops>>
+    /\ UNCHANGED filterVars
+    /\ UNCHANGED budgetVars
+    /\ UNCHANGED yielded
+
+\* The model's own provider answers again.
+RefusalClears ==
+    /\ refuses
+    /\ refuses' = FALSE
+    /\ UNCHANGED <<phase, status, inflight, flowing, attempt, sameFail,
+                   lastSendWaited, savedInflight, savedClean, seenDeaths,
+                   deaths, cleanExit, net, gateway, needUser, faults, alive,
+                   cancelled, askedSignIn, polling, dropped, drops>>
+    /\ UNCHANGED filterVars
+    /\ UNCHANGED budgetVars
+    /\ UNCHANGED yielded
 
 -----------------------------------------------------------------------------
 (* Process death and relaunch. The saved record survives; the in-flight    *)
-(* send and the screen do not.                                             *)
+(* send and the screen do not. Only a host that can ask keeps the record   *)
+(* and resumes a request.                                                  *)
 
 \* A crash: no event reaches the module.
 Crash ==
-    /\ alive /\ phase \in Active /\ faults < MaxFaults
+    /\ alive /\ ~unattended /\ phase \in Active /\ faults < MaxFaults
     /\ faults' = faults + 1
     /\ alive' = FALSE
     /\ cleanExit' = FALSE
@@ -335,10 +579,14 @@ Crash ==
     /\ UNCHANGED <<phase, attempt, sameFail, lastSendWaited, savedInflight,
                    savedClean, seenDeaths, net, gateway, needUser, cancelled,
                    askedSignIn>>
+    /\ UNCHANGED filterVars
+    /\ UNCHANGED budgetVars
+    /\ UNCHANGED yielded
+    /\ UNCHANGED updateVars
 
 \* SIGHUP or SIGTERM: fx sends `closing` and saves the plan before exiting.
 Close ==
-    /\ alive /\ phase \in Active /\ faults < MaxFaults
+    /\ alive /\ ~unattended /\ phase \in Active /\ faults < MaxFaults
     /\ faults' = faults + 1
     /\ alive' = FALSE
     /\ cleanExit' = TRUE
@@ -349,11 +597,17 @@ Close ==
     /\ UNCHANGED <<phase, attempt, sameFail, lastSendWaited, savedInflight,
                    seenDeaths, deaths, net, gateway, needUser, cancelled,
                    askedSignIn>>
+    /\ UNCHANGED filterVars
+    /\ UNCHANGED budgetVars
+    /\ UNCHANGED yielded
+    /\ UNCHANGED updateVars
 
 \* start(record). An abrupt death with a send in flight counts toward the
 \* crash-loop guard; the second one asks the user once. Otherwise: save, send.
+\* The record keeps the run of blocks; the host passes its own kind again.
 Relaunch ==
     /\ ~alive /\ phase \in Active
+    /\ yielded # 1
     /\ alive' = TRUE
     /\ savedClean' = FALSE
     /\ LET abrupt == savedInflight /\ ~savedClean
@@ -373,11 +627,76 @@ Relaunch ==
                 ELSE SendNow(TRUE)
     /\ UNCHANGED <<sameFail, deaths, cleanExit, net, gateway, needUser,
                    faults, cancelled>>
+    /\ UNCHANGED filterVars
+    \* A resume starts a new process whose monotonic clock does not carry
+    \* across processes (`recovery.zig` resumeFrom).
+    /\ budgetUsed' = 0 /\ UNCHANGED budgeted
+    /\ UNCHANGED yielded
+    \* The new process builds the request again, with its updates.
+    /\ dropped' = FALSE /\ drops' = 0 /\ UNCHANGED refuses
+
+\* fx stops the request for its own restart (Ctrl+G for an upgrade), at
+\* the save right before a send (src/core/quiesce/quiesce.zig): it sends
+\* `closing`, so the record is clean, and exits before the send leaves.
+\* A yield is not a fault: nothing went wrong in the world. Once is enough
+\* for every rule below.
+\* Like a close, it happens only in a host that keeps a record.
+Yield ==
+    /\ alive /\ ~unattended /\ phase = "working" /\ inflight /\ ~flowing /\ ~polling
+    /\ yielded = 0
+    /\ yielded' = 1
+    /\ alive' = FALSE
+    /\ cleanExit' = TRUE
+    /\ savedClean' = TRUE
+    /\ inflight' = FALSE /\ flowing' = FALSE /\ status' = "none"
+    /\ UNCHANGED <<phase, attempt, sameFail, lastSendWaited, savedInflight,
+                   seenDeaths, deaths, net, gateway, needUser, faults,
+                   cancelled, askedSignIn, polling>>
+    /\ UNCHANGED filterVars
+    /\ budgetUsed' = 0 /\ UNCHANGED budgeted
+    /\ UNCHANGED updateVars
+
+\* The new fx continues the stopped turn: start(record, continues). The
+\* record's questions and death count apply as for a relaunch; otherwise
+\* the send the yield stopped goes out as planned, with the same attempt
+\* and nothing on the status line (recovery.zig sendPlanned). Planted
+\* defect yield_retry_status: it resumes as a retry, the way fx showed
+\* "Resuming the interrupted request" and "attempt 2".
+Continue ==
+    /\ ~alive /\ yielded = 1 /\ phase \in Active
+    /\ yielded' = 2
+    /\ alive' = TRUE
+    /\ savedClean' = FALSE
+    /\ LET abrupt == savedInflight /\ ~savedClean
+           seen   == IF abrupt THEN Min(seenDeaths + 1, MaxFaults) ELSE seenDeaths
+           ask    == (seen >= 2 /\ Bug # "never_ask") \/ phase = "need_user"
+       IN /\ seenDeaths' = seen
+          /\ IF ask
+                THEN /\ phase' = "need_user" /\ status' = "need_user"
+                     /\ inflight' = FALSE /\ flowing' = FALSE
+                     /\ savedInflight' = FALSE
+                     /\ askedSignIn' = FALSE /\ polling' = FALSE
+                     /\ UNCHANGED <<attempt, lastSendWaited>>
+             ELSE IF Bug = "yield_retry_status"
+                THEN SendNow(TRUE)
+             ELSE /\ phase' = "working"
+                  /\ inflight' = TRUE /\ flowing' = FALSE
+                  /\ savedInflight' = TRUE
+                  /\ status' = "clear"
+                  /\ lastSendWaited' = TRUE
+                  /\ askedSignIn' = FALSE /\ polling' = FALSE
+                  /\ UNCHANGED attempt
+    /\ UNCHANGED <<sameFail, deaths, cleanExit, net, gateway, needUser,
+                   faults, cancelled>>
+    /\ UNCHANGED filterVars
+    /\ budgetUsed' = 0 /\ UNCHANGED budgeted
+    /\ dropped' = FALSE /\ drops' = 0 /\ UNCHANGED refuses
 
 -----------------------------------------------------------------------------
-(* The user.                                                               *)
+(* The user, and fx's own end of a request nobody can answer.              *)
 
-\* `user_cancel`: Esc, or quitting fx. The only way to end without success.
+\* `user_cancel`: Esc, or quitting fx. The only way to end without success
+\* on a host that can ask.
 UserCancels ==
     /\ alive /\ phase \in Active
     /\ phase' = "done_cancel" /\ status' = "clear" /\ cancelled' = TRUE
@@ -385,64 +704,126 @@ UserCancels ==
     /\ askedSignIn' = FALSE /\ polling' = FALSE
     /\ UNCHANGED <<attempt, sameFail, lastSendWaited, savedClean, seenDeaths,
                    deaths, cleanExit, net, gateway, needUser, faults, alive>>
+    /\ UNCHANGED filterVars
+    /\ UNCHANGED budgetVars
+    /\ UNCHANGED yielded
+    /\ UNCHANGED updateVars
 
-\* `user_continue`: Enter or a successful /login after fixing what was asked.
-\* Only answering the crash-loop question starts the death count over
-\* (recovery.zig onUserContinue): a sign-in says nothing about crashes. Two
-\* counted deaths while waiting for the user mean the crash-loop question.
+\* `user_continue`: Enter or a successful /login after fixing what was asked,
+\* such as a rephrased request after a block. Only a host that can ask has a
+\* user to answer; planted defect cannot_ask_resends resends on one that
+\* cannot, as if it had. Only answering the crash-loop question starts the death
+\* count over (recovery.zig onUserContinue): a sign-in says nothing about
+\* crashes. Two counted deaths while waiting for the user mean the
+\* crash-loop question.
+\* The answer also starts the content filter's run of blocks over
+\* (recovery.zig onUserContinue); planted defect filter_answer_keeps_count
+\* keeps it, as fx did before, so a block after the answer asks at once.
 UserActs ==
     LET loop == seenDeaths >= 2 IN
-    /\ alive /\ phase = "need_user"
+    /\ alive /\ (~unattended \/ Bug = "cannot_ask_resends") /\ phase = "need_user"
     /\ needUser' = FALSE
+    /\ blocked' = FALSE
     /\ seenDeaths' = IF loop THEN 0 ELSE seenDeaths
     /\ deaths' = IF loop THEN 0 ELSE deaths
+    /\ filterRun' = IF Bug = "filter_answer_keeps_count" THEN filterRun ELSE 0
     /\ SendNow(TRUE)
     /\ UNCHANGED <<sameFail, savedClean, cleanExit, net, gateway, faults,
-                   alive, cancelled>>
+                   alive, cancelled, unattended>>
+    /\ UNCHANGED budgetVars
+    /\ UNCHANGED yielded
+    /\ UNCHANGED updateVars
+
+\* The request needs the user on a host that cannot ask, which happens only
+\* after the content filter's last allowed block: fx ends the turn on its
+\* own content-filter error, as it did before the resends
+\* (orchestrator.zig), and that error replaces the module's question on the
+\* status line. Such a host keeps no record.
+HostEnds ==
+    /\ alive /\ unattended /\ phase = "need_user"
+    /\ phase' = "done_failed" /\ status' = "failed"
+    /\ UNCHANGED <<inflight, flowing, attempt, sameFail, lastSendWaited,
+                   savedInflight, savedClean, seenDeaths, deaths, cleanExit,
+                   net, gateway, needUser, faults, alive, cancelled,
+                   askedSignIn, polling>>
+    /\ UNCHANGED filterVars
+    /\ UNCHANGED budgetVars
+    /\ UNCHANGED yielded
+    /\ UNCHANGED updateVars
+
+\* Planted defect asking_host_resends: a host that can ask resends a request
+\* that waits for the user after a block without the user's answer.
+HostResends ==
+    /\ Bug = "asking_host_resends"
+    /\ alive /\ ~unattended /\ phase = "need_user" /\ ~askedSignIn
+    /\ SendNow(TRUE)
+    /\ UNCHANGED <<sameFail, savedClean, seenDeaths, deaths, cleanExit, net,
+                   gateway, needUser, faults, alive, cancelled>>
+    /\ UNCHANGED filterVars
+    /\ UNCHANGED budgetVars
+    /\ UNCHANGED yielded
+    /\ UNCHANGED updateVars
 
 \* A finished request stays finished.
 Finished ==
     /\ phase \in Terminal
     /\ UNCHANGED vars
+    /\ UNCHANGED yielded
 
 Next ==
-    \/ Responding \/ HandOff \/ Respond \/ Drop \/ StaleSocket \/ TimerFires
-    \/ SignInPoll
+    \/ Responding \/ HandOff \/ Respond \/ Blocked \/ Refused \/ Drop \/ StaleSocket
+    \/ TimerFires \/ SignInPoll
     \/ NetDown \/ NetUp \/ GatewayBreak \/ GatewayHeal \/ NeedUserFault
-    \/ TroubleClears
-    \/ Crash \/ Close \/ Relaunch
-    \/ UserCancels \/ UserActs
+    \/ TroubleClears \/ FilterFault \/ FilterClears \/ RefusalFault \/ RefusalClears
+    \/ Crash \/ Close \/ Relaunch \/ Yield \/ Continue
+    \/ UserCancels \/ UserActs \/ HostEnds \/ HostResends
     \/ Finished
 
 \* Time passes, answers arrive, the world heals, fx gets relaunched, and the
 \* user eventually does what was asked. Faults, deaths and Esc are never forced.
 \* A sign-in wait's own resends take the request out of need_user now and
 \* then, so the user's answer is strongly fair: a user who keeps being asked
-\* answers at last.
+\* answers at last. A filter that keeps blocking never clears by force.
 Fairness ==
-    /\ WF_vars(Responding) /\ WF_vars(Respond) /\ WF_vars(TimerFires)
-    /\ WF_vars(Relaunch) /\ SF_vars(UserActs)
-    /\ WF_vars(NetUp) /\ WF_vars(GatewayHeal)
+    /\ WF_vars(Responding) /\ WF_vars(Respond) /\ WF_vars(Blocked) /\ WF_vars(Refused)
+    /\ WF_vars(TimerFires) /\ WF_vars(Relaunch) /\ WF_vars(Continue) /\ SF_vars(UserActs)
+    /\ WF_vars(HostEnds)
+    /\ (~budgeted => (WF_vars(NetUp) /\ WF_vars(GatewayHeal)))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
 -----------------------------------------------------------------------------
 (* The rules the module and fx keep together.                             *)
 
-\* Only Esc or quitting ends a request without success.
+\* Only Esc or quitting ends a request without success, except on a host
+\* that cannot ask, where fx ends one that needs the user on its own error
+\* or when its retry budget is spent.
 NeverGivesUp ==
     /\ phase # "stopped"
     /\ (phase = "done_cancel" => cancelled)
+    /\ (phase = "done_failed" => unattended)
 
-\* Once disruptions stop, every request finishes.
-Heals == <>(phase \in {"done_ok", "done_cancel"})
+\* Only a budgeted host ends on transient failures before needing the user.
+BudgetOnlyForBudgeted ==
+    [][(~budgeted /\ phase \in {"working", "waiting"}) => phase' # "done_failed"]_vars
+
+\* Once disruptions stop (or on a budgeted host, even when failures never
+\* stop), every request finishes.
+Heals == <>(phase \in {"done_ok", "done_cancel", "done_failed"})
+
+\* A budgeted host's always-failing request ends.
+BudgetEnds == budgeted => <>(phase \in {"done_ok", "done_cancel", "done_failed"})
+
+\* A request drops its effort updates at most once in a process: every send
+\* after the drop goes without them, so the fallback never refuses it again.
+DropsUpdatesOnce == drops <= 1
 
 \* On a world that never misbehaved, nothing alarming is shown.
 NoFalseAlarm == (status \in Alarms) => faults > 0
 
 \* The status says what is really happening. A retry status clears once
-\* the answer flows, or earlier, when fx's thinking row takes the line back
-\* from a resend that has not failed (HandOff).
+\* the answer flows. A resend with no retry status is the send a restart
+\* stopped, which a continued turn makes as planned (Continue).
 StatusHonest ==
     alive =>
         /\ (phase = "waiting" => status = "waiting")
@@ -452,6 +833,14 @@ StatusHonest ==
                            ELSE IF attempt > 1 THEN {"retrying", "clear"}
                            ELSE {"clear"})
         /\ (phase = "working" /\ flowing => status = "clear")
+
+\* A resend's retry status stays on the line until its answer starts to
+\* flow or the send ends, however long the model is silent first, so a
+\* retry never reads as plain thinking (recovery.zig onTick).
+RetryStaysUntilAnswer ==
+    [][(/\ alive /\ phase = "working" /\ inflight /\ ~flowing /\ status = "retrying"
+        /\ alive' /\ phase' = "working" /\ inflight' /\ ~flowing')
+       => status' = "retrying"]_vars
 
 \* After SIGHUP or SIGTERM, the request resumes without asking.
 ResumesAfterClose ==
@@ -465,15 +854,42 @@ CrashLoopAsks ==
 \* A retry after a transient failure always waits first.
 NoHotRetry == lastSendWaited
 
-\* A sign-in wait's own resend that fails, for any reason, waits for the
-\* sign-in again: one request opens one sign-in. A crash, an answer, or Esc
-\* ends the resend another way.
+\* A sign-in wait's own resend that fails on the way, for any reason, waits
+\* for the sign-in again: one request opens one sign-in. A crash, an
+\* answer, or Esc ends the resend another way, and so does a block, which is
+\* an answer: the login worked, and the request asks about the block.
 PollKeepsSignIn ==
-    [][(polling /\ inflight /\ alive' /\ ~inflight' /\ phase' \notin Terminal)
+    [][(polling /\ inflight /\ ~Blocked /\ alive' /\ ~inflight'
+          /\ phase' \notin Terminal)
          => (phase' = "need_user" /\ askedSignIn')]_vars
 
 \* Every send comes with a save, so the record always knows
 \* whether a send is outstanding.
 SaveBeforeSend == alive => (savedInflight = inflight)
+
+\* On every host, a block resends at once while fewer than FilterResends
+\* blocks came before it in a row, so at most FilterResends resends follow
+\* blocks in a row, and the next block needs the user.
+FilterBounded ==
+    [][Blocked =>
+         IF filterRun < FilterResends
+            THEN inflight' /\ filterRun' = filterRun + 1
+            ELSE phase' = "need_user" /\ ~inflight']_vars
+
+\* The user's answer starts the content filter's run of blocks over, so the
+\* blocks after it get FilterResends resends again.
+AnswerGivesResends == [][UserActs => filterRun' = 0]_vars
+
+\* A host that can ask waits for the user: only the user's answer, Esc, or a
+\* sign-in wait's own resend takes the request out of need_user.
+AskingHostWaits ==
+    [][(alive /\ ~unattended /\ phase = "need_user" /\ phase' # "need_user")
+         => (UserActs \/ UserCancels \/ SignInPoll)]_vars
+
+\* A host that cannot ask ends a request that needs the user, on fx's own
+\* error or by Esc, and never sends it again (Heals says it does end).
+CannotAskEnds ==
+    [][(alive /\ unattended /\ phase = "need_user" /\ phase' # "need_user")
+         => phase' \in {"done_failed", "done_cancel"}]_vars
 
 =============================================================================

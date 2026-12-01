@@ -12,7 +12,7 @@
 const std = @import("std");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const cli_config = @import("cli_config.zig");
-const cli_flags = @import("cli_flags.zig");
+const cli_flags = @import("../slash_commands/cli_flags.zig");
 const settings_keys = @import("../config/settings_keys.zig");
 
 const Allocator = std.mem.Allocator;
@@ -180,7 +180,7 @@ fn buildModel(arena: Allocator, registry: command_specs.TopLevelRegistry, launch
     _ = try model.node(arena, "");
 
     for (registry.specs) |spec| {
-        if (spec.hidden_from_top_level_help or spec.replaced_by != null) continue;
+        if (spec.hidden_from_top_level_help) continue;
         {
             const root = try model.node(arena, "");
             try addEntry(arena, &root.words, .{ .name = spec.token, .description = spec.summary });
@@ -761,7 +761,7 @@ test "a flag's fixed values come from its list or its placeholder" {
     try std.testing.expectEqualStrings("auto", listed[1]);
     try std.testing.expectEqual(@as(usize, 0), (try fixedValues(arena, .{ .flag = "--limit <1-100>", .description = "" })).len);
     try std.testing.expectEqual(@as(usize, 0), (try fixedValues(arena, .{ .flag = "--model <id>", .description = "" })).len);
-    const resume_values = try placeholderValues(arena, "--resume [last|<id>]");
+    const resume_values = try placeholderValues(arena, "--resume [last|<id>|<folder>]");
     try std.testing.expectEqual(@as(usize, 1), resume_values.len);
     try std.testing.expectEqualStrings("last", resume_values[0]);
 }

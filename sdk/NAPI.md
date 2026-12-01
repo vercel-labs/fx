@@ -143,7 +143,7 @@ These cases have dedicated tests. Any lifecycle change must preserve all four.
 
 ## Capability profile
 
-The native core is intentionally more restricted than the native `fx` CLI. Its ACP server configuration sets:
+The native core is intentionally more restricted than the native `fx` CLI. It runs libfx's ACP kernel, built with these settings as constants (`libfx_kernel` in `build.zig`), so the code they turn off is not compiled in:
 
 - `allow_native_tools = false`;
 - `allow_acp_mcp = false`;
@@ -171,7 +171,7 @@ Accepted endpoints are:
 
 URLs with embedded credentials or fragments are rejected. Arbitrary HTTPS hosts, non-loopback HTTP hosts, and other schemes are rejected. Loopback HTTP exists only for local development and deterministic tests.
 
-Keep the validation in `sdk/engine.js`, `src/napi_core_main.zig`, and `streamable_http.validateEndpoint()` aligned. Loosening only one layer creates inconsistent behavior and may create a server-side request forgery path for callers using the low-level addon directly.
+Keep the gateway rules in `sdk/engine.js` and `src/napi_core_main.zig` aligned. The native check first applies `http_config.validateEndpoint()`, the shared MCP endpoint rule, and then its own gateway rules: only the canonical URL over HTTPS, and an explicit port on loopback HTTP. The MCP rule accepts loopback HTTP with no port, so both gateway checks keep the explicit-port rule themselves, separate from `http_config.validateEndpoint()`. Loosening only one layer creates inconsistent behavior and may create a server-side request forgery path for callers using the low-level addon directly.
 
 ## Resource limits and backpressure
 
@@ -228,7 +228,7 @@ Do not replace the tagged wrapped object with a numeric pointer, externalized ad
 
 The API key is copied from the JavaScript string into native heap memory and passed as an in-memory credential override. It is not read from process-global environment state, written into generated package artifacts, or intentionally logged. Per-runtime overrides also avoid mutating environment variables shared by concurrent runtimes and workers.
 
-The copied key remains resident for the runtime lifetime and is freed during destruction. The allocation is not currently zeroized before free. Code handling diagnostics, crash reports, heap inspection, or allocator changes must treat this memory as sensitive. A future zeroization change should cover all destruction and partial-construction paths and must not be optimized away.
+The copied key remains resident for the runtime lifetime. Runtime destruction, and every construction failure after the key is copied, overwrite it with `secret.zeroAndFree` before freeing it, through volatile writes the compiler cannot remove. Until then, code handling diagnostics, crash reports, heap inspection, or allocator changes must treat this memory as sensitive.
 
 ## Native code trust boundary
 
@@ -317,18 +317,26 @@ CI and publication also run the package resilience matrix with a bounded
 lifecycle, tool, and concurrent workload. CI's SDK package guards job also
 checks which of libfx's modules Node.js loads with and without the native
 addon, what agent-only and terminal browser bundles carry, the package sizes
-against `sdk/tests/package-size-budgets.json`, and the manifest and types with
-publint and attw. Longer soak runs remain manual.
+against the ceilings in `sdk/tests/package-size-ceilings.json` and against the
+sizes measured on the base commit (`sdk/tests/package-size-rules.mjs`), and the
+manifest and types with publint and attw. Longer soak runs remain manual.
 The Next and Vercel harnesses retain completed scenarios and structured errors
 when qualification fails, and report success only after cleanup succeeds.
 
 npm trusted publishing cannot create a package. Before the workflow can
 publish a new platform package, an owner of the `@libfx` scope publishes a
-placeholder version of it by hand, then adds a trusted publisher on npmjs.com
-for `vercel-labs/fx`, workflow `publish-libfx.yml`, and environment `npm`, with
-`npm publish` allowed. npm expires the trusted publisher if the workflow does
-not publish within two days. Until every pinned package can be published, the
-workflow stops before libfx.
+placeholder version of it by hand, then adds two trusted publishers on
+npmjs.com for `vercel-labs/fx` and workflow `publish-libfx.yml`, one for
+environment `npm` and one for environment `npm-dev`, each with `npm publish`
+allowed. A dev publish that a passing CI run on `main` starts runs in
+`npm-dev`, which has no reviewer. Stable publishes and every manual run, dev
+included, run in `npm`, which needs an approval. Both environments accept only
+`main`.
+npm does not limit the tag a trusted publisher may set, so a guard in the
+workflow stops any run that is not stable from publishing a tag other than
+`dev`. npm expires a trusted publisher if the workflow does not publish within
+two days.
+Until every pinned package can be published, the workflow stops before libfx.
 
 Live Vercel qualification is a separate release check. Run
 `node sdk/tests/test-vercel-package.mjs <tarball>` before publication, then run

@@ -9,7 +9,7 @@ import unittest
 from unittest import mock
 
 from scripts.pgso import linux, macos, platforms
-from scripts.pgso.model import PgsoError, sha256_file
+from scripts.pgso.model import PgsoError, sha256_file, size_gate
 from scripts.pgso.pipeline import PipelinePaths
 from scripts.pgso.runner import CommandResult
 
@@ -78,9 +78,36 @@ class LinuxPlatformTests(unittest.TestCase):
         self.assertEqual("Linux x86_64", linux.X86_64.DISPLAY_NAME)
 
     def test_each_platform_has_its_own_size_ceiling(self) -> None:
-        self.assertEqual(6.750, macos.SIZE_CEILING_MIB)
-        self.assertEqual(7.000, linux.ARM64.SIZE_CEILING_MIB)
-        self.assertEqual(8.750, linux.X86_64.SIZE_CEILING_MIB)
+        self.assertEqual(8.750, macos.SIZE_CEILING_MIB)
+        self.assertEqual(9.000, linux.ARM64.SIZE_CEILING_MIB)
+        self.assertEqual(11.500, linux.X86_64.SIZE_CEILING_MIB)
+
+    def test_each_ceiling_leaves_the_preferred_headroom_over_main_s_measured_candidate(self) -> None:
+        # main's candidates at d3f305044d, from the validate-only release run 46585558237.
+        for name, size_bytes, ceiling_mib in (
+            ("macOS arm64", 8_677_904, macos.SIZE_CEILING_MIB),
+            ("Linux arm64", 8_984_864, linux.ARM64.SIZE_CEILING_MIB),
+            ("Linux x86_64", 11_545_272, linux.X86_64.SIZE_CEILING_MIB),
+        ):
+            with self.subTest(platform=name):
+                evidence = size_gate(size_bytes, ceiling_mib)
+                self.assertTrue(
+                    evidence.preferred_headroom_met,
+                    f"{name}: {evidence.headroom_mib:.3f} MiB under the {ceiling_mib:.3f} MiB ceiling",
+                )
+
+    def test_each_linux_ceiling_leaves_the_preferred_headroom_over_the_hooks_candidate(self) -> None:
+        # vercel-labs/fx#2146's candidates at 46bdc05012, the change that adds user hooks.
+        for name, size_bytes, ceiling_mib in (
+            ("Linux arm64", 8_282_912, linux.ARM64.SIZE_CEILING_MIB),
+            ("Linux x86_64", 10_622_344, linux.X86_64.SIZE_CEILING_MIB),
+        ):
+            with self.subTest(platform=name):
+                evidence = size_gate(size_bytes, ceiling_mib)
+                self.assertTrue(
+                    evidence.preferred_headroom_met,
+                    f"{name}: {evidence.headroom_mib:.3f} MiB under the {ceiling_mib:.3f} MiB ceiling",
+                )
 
     def test_every_platform_provides_what_the_pipeline_reads(self) -> None:
         names = (
