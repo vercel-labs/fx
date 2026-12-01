@@ -1236,9 +1236,7 @@ pub fn Runtime(comptime App: type) type {
             // sees none of its keys and no paste marker either: it would eat
             // `.paste_start` and leave the pasted bytes to answer the prompt as
             // keys. A paste still reaches an open sign-in code entry below.
-            if (!modalPromptShows(app, agents.screenAgentOf(app)) and
-                app_auth_runtime.Runtime(App).routeAuthPickerEscapeAction(app, resolved))
-            {
+            if (authPickerTakesAction(app, resolved)) {
                 // A paste start the picker takes opens no paste capture: the
                 // picker reads the paste as its own keys.
                 if (resolved == .paste_start) app.input_runtime.auth_picker_paste = true;
@@ -2644,6 +2642,16 @@ pub fn Runtime(comptime App: type) type {
             return agent.wait_card_prompt.isActive() and !agentsMenuActive(app);
         }
 
+        /// Whether the sign-in or key picker takes `action`. A prompt over the
+        /// picker hides it, so the picker sees none of its keys and no paste
+        /// start either: it would eat the start and leave the pasted text to
+        /// answer the prompt. Both a bracketed paste and a terminal paste
+        /// event ask here. A paste still reaches an open sign-in code entry.
+        pub fn authPickerTakesAction(app: *App, action: input_action.Action) bool {
+            if (modalPromptShows(app, agents.screenAgentOf(app))) return false;
+            return app_auth_runtime.Runtime(App).routeAuthPickerEscapeAction(app, action);
+        }
+
         /// Ends the picker's paste once its picker has closed with no prompt
         /// over it, so later keys are the person's even if the end marker
         /// never came. Under a prompt the paste stays marked: the rest of a
@@ -2695,7 +2703,7 @@ pub fn Runtime(comptime App: type) type {
         /// `agent`'s screen. Each one hides the sign-in or key picker behind
         /// it (`surface_frame`), so it takes the keys before the picker does.
         /// The open agent list covers them all, as in `routeActiveModalInput`.
-        fn modalPromptShows(app: *App, agent: *AppAgent) bool {
+        pub fn modalPromptShows(app: *App, agent: *AppAgent) bool {
             if (agentsMenuActive(app)) return false;
             if (agent.question_prompt.isActive() or approvalOwnsCurrentSurface(app, agent)) return true;
             return waitCardHoldsKeys(app, agent);
