@@ -39,7 +39,7 @@
   { "file": "session-recovery.test.ts", "weight": 21 },
   { "file": "sessions.test.ts", "weight": 323 },
   { "file": "session-title.test.ts", "weight": 21 },
-  { "file": "tmux-helpers.test.ts", "weight": 6 },
+  { "file": "tmux-helpers.test.ts", "weight": 36 },
   { "file": "tui-agent.test.ts", "weight": 1 },
   { "file": "tui-auth-source-selection.test.ts", "weight": 586 },
   { "file": "tui-command-permissions.test.ts", "weight": 95 },

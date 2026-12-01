@@ -195,7 +195,7 @@ const LIVE_TURN_RECOVERY_ROWS = [
   /^⚠ (?:Offline · next try\b|(?:Connection lost|Unreadable reply|Gateway error|Rate limited|Conversation too long|Retrying) · next\b|Gateway refused the login ·(?: next\b|[ \t]*$)|Sign-in expired · waiting\b)/m,
 ];
 
-// The cause-text rules read only the status row just above the composer box, never transcript reply text. fx wraps that row to at most `max_static_status_activity_rows` lines (src/ui/transcript/shimmer_runtime.zig).
+// The cause-text rules read only the status row just above the composer box, never transcript reply text. fx wraps that row to at most `max_static_status_activity_rows` lines (src/ui/footer/render_input.zig).
 const MAX_STATUS_ROW_LINES = 3;
 // A steering message that waits for the next turn boundary sits between the status row and the composer (src/ui/footer/input_presentation.zig).
 const STEERING_BANNER_LINE = /^┋(?: |$)/;
@@ -206,7 +206,7 @@ const LIVE_CAUSE_ROW_ENDINGS = [
   /· retrying · attempt \d+/,
 ];
 // A retrying row clips its end, so only the start of the expired-wait cause shows (`expiredWaitCause` in src/core/agent/stream_provider.zig).
-const LIVE_EXPIRED_WAIT_START = /^(?:• |  )(?:\.\.\.)?[A-Za-z][A-Za-z0-9_-]* did not send a(?:\s*first|\.\.\.|\s*$)/;
+const LIVE_EXPIRED_WAIT_START = /^(?:• |  )[A-Za-z][A-Za-z0-9_-]* did not send a(?:\s*first|\.\.\.|\s*$)/;
 // Rows that end the turn: the expired-wait diagnostic and the stopped row.
 const TERMINAL_CAUSE_ROW = /\bin settings\b|stopped after \d+ attempt/;
 
