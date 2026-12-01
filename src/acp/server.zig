@@ -1380,6 +1380,19 @@ pub const Audience = struct {
         return member.writer.dropping;
     }
 
+    /// Whether every member's writer has stopped, the main's included: each client closed its
+    /// output, so the update just sent reached nobody. A stopped writer drops a notification
+    /// without an error (`jsonrpc.Writer.writeFailed`), so the turn goes on; a caller that must
+    /// know, such as a tool call's pending card or a display send that traces what it dropped
+    /// (R3.8), asks here.
+    pub fn reachedNobody(self: *Audience) bool {
+        if (!memberStopped(mainLocked(self.session).?)) return false;
+        for (self.session.members.items) |member| {
+            if (!memberStopped(member)) return false;
+        }
+        return true;
+    }
+
     /// Removes `member` from the followers, and logs the update it lost and why.
     /// `next` has already passed `member`, so the cursor moves back one place
     /// when the removed entry sat before it.
@@ -12592,7 +12605,7 @@ test "a follower's session/cancel sends $/cancel_request to the owner's client f
     };
     try dispatch(&pair.follower, alloc, &cancel_msg);
     var needle_buf: [40]u8 = undefined;
-    const needle = try std.fmt.bufPrint(&needle_buf, "\"requestId\":{d}", .{owner_request_id});
+    const needle = try std.mem.print(&needle_buf, "\"requestId\":{d}", .{owner_request_id});
     try std.testing.expect(std.mem.find(u8, pair.owner_wire.bytes.items, "\"method\":\"$/cancel_request\"") != null);
     try std.testing.expect(std.mem.find(u8, pair.owner_wire.bytes.items, needle) != null);
 
@@ -12851,7 +12864,7 @@ test "a follower's prompt queued behind the owner's turn reaches the owner's cli
     pair.session.members.items[0].extensions = .initMany(&.{.session_clients});
     try announcePromptTurn(pair.session, running.from, alloc, "prompt-queued", "QUEUED_PROMPT", &.{});
     try std.testing.expect(std.mem.find(u8, pair.owner_wire.bytes.items, "QUEUED_PROMPT") != null);
-    const sender_key = try std.fmt.allocPrint(alloc, "\"sh.fx/client\":\"c{d}\"", .{running.from});
+    const sender_key = try alloc.print("\"sh.fx/client\":\"c{d}\"", .{running.from});
     defer alloc.free(sender_key);
     try std.testing.expect(std.mem.find(u8, pair.owner_wire.bytes.items, sender_key) != null);
     try std.testing.expect(std.mem.find(u8, pair.follower_wire.bytes.items, "user_message_chunk") == null);
@@ -13261,13 +13274,16 @@ test "eb03: handleKernelWithdraw writes input_withdrawn before modifying memory"
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
+    // The write fails with an I/O error and then succeeds. It is not `BrokenPipe`: that one means the
+    // client closed for good, so the writer drops later notifications and refuses later frames
+    // (`jsonrpc.Writer.dropping`), and no client comes back on it.
     const FailingWriter = struct {
         fail_writes: bool = true,
         frames: std.ArrayList(u8) = .empty,
 
         fn write(raw: ?*anyopaque, line: []const u8) !void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
-            if (self.fail_writes) return error.BrokenPipe;
+            if (self.fail_writes) return error.InputOutput;
             try self.frames.appendSlice(std.testing.allocator, line);
         }
     };
@@ -13295,7 +13311,7 @@ test "eb03: handleKernelWithdraw writes input_withdrawn before modifying memory"
         .params_raw = "{\"sessionId\":\"s-withdraw\",\"id\":\"in_1\"}",
     };
     // Journal append fails: memory must remain unchanged.
-    try std.testing.expectError(error.BrokenPipe, handleKernelWithdraw(&state, arena, &withdraw_msg));
+    try std.testing.expectError(error.InputOutput, handleKernelWithdraw(&state, arena, &withdraw_msg));
     try std.testing.expect(session.steering.hasInput("in_1"));
 
     // Journal append succeeds: input_withdrawn is written and memory is removed.
@@ -13336,9 +13352,19 @@ test "eb03: $/cancel_request withdraws queued steer, records input_withdrawn, an
     defer state.deinit();
     const session = try openSession(&state, try acceptedInputTestSession(alloc, v2.id(), v2), null);
     try v2.beginTurn();
+    const from = ownMember(&state, session).connection_id;
+    // A steer is queued only while a turn runs, and `$/cancel_request` looks for it while one does.
+    var running = answerTestPrompt(&state, session, from);
+    session.waiting_prompts.lock();
+    session.prompt = &running;
+    session.waiting_prompts.unlock();
+    defer {
+        session.waiting_prompts.lock();
+        session.prompt = null;
+        session.waiting_prompts.unlock();
+    }
     session.steering.open(alloc);
     _ = try deliverSteerForTest(&state, session, 99, "cancel me");
-    const from = ownMember(&state, session).connection_id;
     try std.testing.expect(session.steering.findQueuedRequest(from, .{ .integer = 99 }).?.v2_input_id != null);
 
     handleRequestCancellation(&state, alloc, "{\"requestId\":99}");

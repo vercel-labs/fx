@@ -346,10 +346,10 @@ fn alwaysLoadedPreference(object: std.json.ObjectMap) bool {
 }
 
 /// The client's server is shared with other sessions whose launch config
-/// matches, unless it sets `_meta.fx.shared` to false because it keeps state
-/// per client.
+/// matches, unless it sets `sh.fx/shared` in the server's `_meta` to false
+/// because it keeps state per client.
 fn sharedPreference(object: std.json.ObjectMap) bool {
-    return acp_types.fxMetaBool(object, "shared") orelse true;
+    return acp_types.metaBool(object, "sh.fx/shared") orelse true;
 }
 
 /// MCP over ACP, a draft ACP proposal fx doesn't speak: the server is kept,
@@ -543,8 +543,8 @@ test "ACP MCP parser shares a supplied server unless meta opts out" {
     var configs = try parse(alloc,
         \\{"mcpServers":[
         \\{"name":"shared","command":"/bin/a","args":[],"env":[]},
-        \\{"name":"own","command":"/bin/b","args":[],"env":[],"_meta":{"fx":{"shared":false}}},
-        \\{"name":"unreadable","command":"/bin/c","args":[],"env":[],"_meta":{"fx":{"shared":"no"}}}
+        \\{"name":"own","command":"/bin/b","args":[],"env":[],"_meta":{"sh.fx/shared":false}},
+        \\{"name":"unreadable","command":"/bin/c","args":[],"env":[],"_meta":{"sh.fx/shared":"no"}}
         \\]}
     );
     defer configs.deinit(alloc);

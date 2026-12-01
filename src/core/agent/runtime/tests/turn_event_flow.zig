@@ -66,7 +66,7 @@ test "a front end copies what it keeps of a lent event, and frees none of it" {
     // Lent strings the sink must not free: freeing these would crash.
     var tool = "write_file".*;
     var target = "/work/a.txt".*;
-    try deps.emit(.{ .worker = .{ .session_grant = .{ .tool_name = &tool, .target_path = &target } } });
+    try deps.emit(.{ .worker = .{ .session_grant = .{ .tool_name = &tool, .target_path = &target, .shell_epoch = 0 } } });
     var preview = "+one\n".*;
     try deps.emit(.{ .worker = .{ .diff_block = .{ .preview = &preview } } });
 

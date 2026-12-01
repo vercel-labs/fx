@@ -728,12 +728,16 @@ const AcpContext = struct {
         return &self.message_id;
     }
 
+    /// Sends agent text to every member. `error.BrokenPipe` when it reached nobody, because
+    /// every client closed its output: each caller traces the text it dropped (R3.8) and
+    /// goes on.
     fn sendAgentText(self: *AcpContext, message_id: []const u8, text: []const u8) !void {
         const params = try self.agentTextParams(message_id, text);
         defer self.alloc.free(params);
         var audience = server.lockAudience(self.session);
         defer audience.unlock();
         try audience.deliver(self.alloc, "session/update", .none, params, null);
+        if (audience.reachedNobody()) return error.BrokenPipe;
     }
 
     /// The params of an agent text chunk, with ANSI stripped. The caller frees them.
@@ -898,11 +902,18 @@ const AcpContext = struct {
             break :blk id_copy;
         };
 
-        const sent = sent: {
+        const sent: anyerror!void = sent: {
             var audience = server.lockAudience(self.session);
             defer audience.unlock();
-            if (owner_meta != null) break :sent audience.deliver(self.alloc, "session/update", .none, (with_params orelse without_params).?, null);
-            break :sent audience.deliver(self.alloc, "session/update", .{ .extension = .tool_call }, with_params.?, without_params.?);
+            const delivered = if (owner_meta != null)
+                audience.deliver(self.alloc, "session/update", .none, (with_params orelse without_params).?, null)
+            else
+                audience.deliver(self.alloc, "session/update", .{ .extension = .tool_call }, with_params.?, without_params.?);
+            delivered catch |err| break :sent err;
+            // A closed client's writer drops the card without an error. A card that reached
+            // no client was never announced, so its id is not published.
+            if (audience.reachedNobody()) break :sent error.BrokenPipe;
+            break :sent {};
         };
         if (sent) |_| {
             self.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
@@ -1574,9 +1585,10 @@ test "a permission request whose write fails leaves nothing in the outbound regi
     try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
     defer state.deinit();
     state.writer = jsonrpc.Writer.initCallback(null, failPermissionRequestFrame);
-    var turn_settings = try TurnSettings.capture(alloc, server.firstSession(&state).?);
+    const session = server.firstSession(&state).?;
+    var turn_settings = try TurnSettings.capture(alloc, session);
     defer turn_settings.deinit(alloc);
-    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = server.firstSession(&state).?, .turn = &turn_settings, .session_id = "session_1" };
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1" };
     defer ctx.deinitPublishedToolCalls();
 
     const call: ToolCall = .{ .id = "call_1", .name = "shell", .arguments_json = "{}" };
@@ -1584,7 +1596,7 @@ test "a permission request whose write fails leaves nothing in the outbound regi
     var response = try requestAcpPermission(&ctx, alloc, .{ .label = "run a command" }, call, null, null);
     defer response.deinit();
     try std.testing.expect(response.decision == .deny);
-    try std.testing.expectEqual(@as(usize, 0), server.firstSession(&state).?.outbound.pending.count());
+    try std.testing.expectEqual(@as(usize, 0), session.outbound.pending.count());
 }
 
 test "a journal flush whose write fails leaves nothing in the outbound registry" {
@@ -3835,7 +3847,12 @@ fn requestAcpPermission(
     // finished here, with the answer.
     const had_card = ctx.hasPublishedToolCall(call.id);
     const for_subagent = subagentCardAgent(call.id) != null;
-    const tool_call_id = try ctx.sendToolCallPending(pending_arena.allocator(), call);
+    // A card that reached no client still leaves the question to ask: its write then finds no
+    // client, and the question is denied, as for a client that left.
+    const tool_call_id = ctx.sendToolCallPending(pending_arena.allocator(), call) catch |err| switch (err) {
+        error.BrokenPipe => call.id,
+        else => return err,
+    };
 
     const sender_params = try permissionQuestionParams(alloc, ctx, request, call, tool_call_id, validated_arguments.written(), true);
     defer alloc.free(sender_params);
@@ -5118,8 +5135,8 @@ fn pushWorkerEvent(raw_ctx: *anyopaque, event: worker_runtime.WorkerEvent) !void
         .session_grant => {},
         // fx's terminal opens its model picker after a turn fails on its
         // model. The turn's error already reached the client, which offers
-        // its own choice of model.
-        .open_model_picker => {},
+        // its own choice of model, and of a Google API key.
+        .open_model_picker, .open_google_api_key_picker => {},
         // The terminal's worker makes these from its own sinks and its input.
         // The loop never sends them here; an ACP turn gets their content
         // through its own sinks.
@@ -5127,6 +5144,7 @@ fn pushWorkerEvent(raw_ctx: *anyopaque, event: worker_runtime.WorkerEvent) !void
         .begin_prompt_with_skill_bindings,
         .begin_presented_prompt,
         .begin_resumed_prompt,
+        .begin_continued_prompt,
         .append_agent_message,
         .assistant_presentation,
         .notification,
@@ -5292,6 +5310,20 @@ fn pushReasoningDelta(raw_ctx: *anyopaque, delta: []const u8) !void {
     try ctx.sendUpdate(update.written());
 }
 
+/// Announces a tool lifecycle event's card. A card that reached no client, because each one
+/// closed its output, is traced and dropped: the turn goes on, as for every display send.
+fn announceLifecycleCard(ctx: *AcpContext, call: ToolCall) !void {
+    var arena_state = std.heap.ArenaAllocator.init(ctx.alloc);
+    defer arena_state.deinit();
+    _ = ctx.sendToolCallPending(arena_state.allocator(), call) catch |err| switch (err) {
+        error.BrokenPipe => {
+            debug_trace.logf("acp", "dropped tool call card for ACP: call_id={s}: {s}", .{ call.id, @errorName(err) });
+            return;
+        },
+        else => return err,
+    };
+}
+
 fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     switch (event) {
@@ -5300,9 +5332,7 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
             server.noteSteeringToolsPhase(ctx.session);
             const tool_name = provisional.tool_name orelse return;
             if (!tool_presentation.isProviderSearchAlias(tool_name)) return;
-            var arena_state = std.heap.ArenaAllocator.init(ctx.alloc);
-            defer arena_state.deinit();
-            _ = try ctx.sendToolCallPending(arena_state.allocator(), .{
+            try announceLifecycleCard(ctx, .{
                 .id = provisional.id.call_id,
                 .name = tool_name,
                 .arguments_json = "{}",
@@ -5311,9 +5341,7 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
         },
         .authoritative_started => |started| {
             server.noteSteeringTool(ctx.session, started.id.call_id, true);
-            var arena_state = std.heap.ArenaAllocator.init(ctx.alloc);
-            defer arena_state.deinit();
-            _ = try ctx.sendToolCallPending(arena_state.allocator(), .{
+            try announceLifecycleCard(ctx, .{
                 .id = started.id.call_id,
                 .name = started.tool_name,
                 .arguments_json = started.arguments_json orelse "{}",
@@ -5395,7 +5423,12 @@ fn deliverNotice(ctx: *AcpContext, with: ?[]const u8, text: []const u8, fallback
     } else return;
     sent catch |err| {
         debug_trace.logf("acp", "dropped {s} for ACP: bytes={d}: {s}", .{ what, text.len, @errorName(err) });
+        return;
     };
+    // Every client closed its output, and its writer dropped this notice without an error.
+    if (audience.reachedNobody()) {
+        debug_trace.logf("acp", "dropped {s} for ACP: bytes={d}: {s}", .{ what, text.len, @errorName(error.BrokenPipe) });
+    }
 }
 
 /// The text that ends a turn on an error, such as a provider's error event or
@@ -5771,8 +5804,8 @@ fn requestAcpElicitation(
     const server_live = serverLive(origin, responder.acp.mcpHost() != null);
     const transition = mcp_elicitation.decideTransition(
         transition_state,
-        bindingForAcpInput(responder, origin, outbound_id),
-        answerBindingForAcpInput(responder, origin, null, outbound_id),
+        bindingForAcpInput(responder, origin, outbound_id.id),
+        answerBindingForAcpInput(responder, origin, null, outbound_id.id),
         acpAwakeMillis(),
         server_live,
     );
@@ -7473,8 +7506,12 @@ test "a failed ACP send of turn text, a diff, or a system notice is traced on th
         try lines.appendSlice(alloc, line[scope_at..]);
         try lines.append(alloc, '\n');
     }
+    // The first failed write closes the client's output once (`jsonrpc.Writer.writeFailed`).
+    // The writer drops every later notification without an error, and each send still
+    // traces what it dropped.
     try std.testing.expectEqualStrings(
-        "[acp] dropped assistant_source text for ACP: bytes=5: BrokenPipe\n" ++
+        "[acp] event=client_output_closed dropping=later_notifications\n" ++
+            "[acp] dropped assistant_source text for ACP: bytes=5: BrokenPipe\n" ++
             "[acp] dropped saved_reply text for ACP: bytes=5: BrokenPipe\n" ++
             "[acp] dropped system notice for ACP: bytes=13: BrokenPipe\n" ++
             "[acp] dropped operational notice for ACP: bytes=22: BrokenPipe\n" ++
@@ -8929,7 +8966,7 @@ test "ACP prompt projection configures web search then blocks native execution" 
     const deps = agentRuntimeDeps(&ctx);
     const append_static = deps.append_static_context orelse return error.TestExpectedEqual;
     try append_static(deps.ctx, arena, &messages);
-    try deps.append_runtime_context(deps.ctx, arena, state.active_session.?.model, &messages);
+    try deps.append_runtime_context(deps.ctx, arena, server.firstSession(&state).?.model, &messages);
 
     {
         var live = try server.firstSession(&state).?.web_search_runtime.inputsSnapshot(alloc);
@@ -10615,8 +10652,8 @@ test "B2118 T2: concurrent sendToolCallPending with same call.id sends pending t
     state.writer = jsonrpc.Writer.initCallback(&frame_log, FrameLog.write);
 
     var hook = HookAllocator{ .backing = alloc, .target_len = call.id.len };
-    var turn_settings = try TurnSettings.capture(hook.allocator, server.firstSession(&state).?);
-    defer turn_settings.deinit(hook.allocator);
+    var turn_settings = try TurnSettings.capture(alloc, server.firstSession(&state).?);
+    defer turn_settings.deinit(alloc);
     var ctx = AcpContext{
         .alloc = hook.allocator(),
         .host = state.host,
