@@ -104,10 +104,31 @@ pub const Prepared = struct {
 };
 
 pub fn prepare(spec: Spec, width: u16, row_count: u16) Prepared {
+    return prepareMeasured(spec, measureColumns(spec), width, row_count);
+}
+
+/// The widest drawn cell of each column over every item. Measuring reads
+/// every cell, so a caller that draws at several widths measures once.
+pub const ColumnWidths = [max_columns]usize;
+
+pub fn measureColumns(spec: Spec) ColumnWidths {
+    var widths: ColumnWidths = @splat(0);
+    var buf: [cell_buffer_len]u8 = undefined;
+    for (0..spec.item_count) |item| {
+        for (0..@min(spec.column_count, max_columns)) |column| {
+            const cell = spec.cell(spec.ctx, item, column, &buf);
+            widths[column] = @max(widths[column], row_text.terminalSafeSingleLineWidth(cell));
+        }
+    }
+    return widths;
+}
+
+/// `prepare` from columns `measureColumns` measured for the same items.
+pub fn prepareMeasured(spec: Spec, widths: ColumnWidths, width: u16, row_count: u16) Prepared {
     const budget = contentWidth(width);
     return .{
         .layout = layout(spec, row_count),
-        .fit = fitColumns(spec, budget -| rowIndent(budget)),
+        .fit = fitColumns(spec, widths, budget -| rowIndent(budget)),
         .width = width,
     };
 }
@@ -229,16 +250,9 @@ const ColumnFit = struct {
 /// the selection scrolls. When a row does not fit, the gaps shrink first,
 /// then the last column drops if the flex column would fall below
 /// `min_flex_width`, and then the flex column clips.
-fn fitColumns(spec: Spec, available: usize) ColumnFit {
+fn fitColumns(spec: Spec, widths: ColumnWidths, available: usize) ColumnFit {
     const columns = @min(spec.column_count, max_columns);
-    var fit: ColumnFit = .{ .columns = columns };
-    var buf: [cell_buffer_len]u8 = undefined;
-    for (0..spec.item_count) |item| {
-        for (0..columns) |column| {
-            const cell = spec.cell(spec.ctx, item, column, &buf);
-            fit.widths[column] = @max(fit.widths[column], row_text.terminalSafeSingleLineWidth(cell));
-        }
-    }
+    var fit: ColumnFit = .{ .columns = columns, .widths = widths };
     if (columns <= 1) {
         fit.widths[0] = @min(fit.widths[0], available);
         return fit;
