@@ -2284,10 +2284,12 @@ pub fn Runtime(comptime App: type) type {
 
         /// Whether any agent's worker runs a turn now: main's, another
         /// instance's, or a subagent's. A closed window then ends fx by SIGHUP
-        /// with every running request saved clean, so each of those turns
-        /// resumes. Unlike `anyTurnRunning` it leaves out events the main loop
-        /// has not applied, since that exit skips the shutdown that commits
-        /// an ended turn (`tests/tla/tui_close/HangupClose.tla` RunningResumes,
+        /// with every running request saved clean, so the next launch resumes
+        /// main's and each instance's turn; a subagent's work ends interrupted,
+        /// and its report goes to main. Unlike `anyTurnRunning` it leaves out
+        /// events the main loop has not applied, since that exit skips the
+        /// shutdown that commits an ended turn
+        /// (`tests/tla/tui_close/HangupClose.tla` RunningResumes,
         /// IdleCloseIsGraceful).
         pub fn anyTurnProcessing(app: *App) bool {
             if (app.main_agent.worker.isProcessing()) return true;
