@@ -2572,6 +2572,10 @@ test "sandbox.json, manifest.json, the journal and a pending record parse or are
     });
 }
 
+test "every saved input of the vercel_state_files fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vercel_state_files);
+}
+
 test "a journal of three records and a torn fourth folds into the manifest at the next start, then is removed (V9)" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();

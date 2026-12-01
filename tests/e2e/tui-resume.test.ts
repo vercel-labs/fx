@@ -44,6 +44,7 @@ import {
   isVolatileTokenStatusRow,
   lastComposerLine,
   paneExitMatches,
+  shellQuote,
   startDynamicFakeGateway,
   startFakeGateway,
   startUpgradeServer,
@@ -107,10 +108,6 @@ function logOf(home: string, id: string): string {
 /// Session `id`'s items, each as `{ [type]: data }`.
 function savedItems(home: string, id: string): any[] {
   return logLines(home, id).filter((line: any) => line.kind === "item").map((line: any) => ({ [line.type]: line.data }));
-}
-
-function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
 function manualUpgradeEnv(
@@ -3062,7 +3059,8 @@ test.skipIf(!tmuxAvailable())(
     mkdirSync(workspace);
     writeFileSync(stderrPath, "");
 
-    const cmd = `zsh -lc 'for i in {1..14}; do printf "${sentinel}_%02d: pre-fx shell scrollback\\n" "$i"; done; exec ${FX_BIN}'`;
+    const script = `for i in {1..14}; do printf "${sentinel}_%02d: pre-fx shell scrollback\\n" "$i"; done; exec ${shellQuote(FX_BIN)}`;
+    const cmd = `zsh -lc ${shellQuote(script)}`;
     let active: TmuxSession | null = null;
     try {
       active = await TmuxSession.create({
