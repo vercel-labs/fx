@@ -1170,7 +1170,10 @@ describe("FXC-2596: a hostile sandbox config or provider refusal shows plain tex
     await expectHostileRefusal({
       call: "call_hostile_provider",
       input: { command: "echo hostile-provider", runner: "remote" },
-      config: (repo) => ({ provider: [join(repo, "..", 'bad\x1b[31m\x07\n"prov')] }),
+      // A short fixed path, as the unit tests use: ACP shows only the first 200
+      // bytes of a failure, and a long temp folder (as on macOS) would push the
+      // hostile name past them.
+      config: () => ({ provider: ['/no/such/bad\x1b[31m\x07\n"prov'] }),
       encoded: "bad&#x1b;[31m&#x07;&#x0a;&quot;prov is not an executable file",
       plain: 'bad\\x1b[31m\\x07\\x0a"prov is not an executable file',
     });
