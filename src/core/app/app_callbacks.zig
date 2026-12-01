@@ -478,6 +478,9 @@ pub fn Bindings(comptime App: type) type {
                     .removed = ui_render.diff_removed_marker_style,
                 },
             };
+            if (comptime @hasDecl(App, "validateToolCallTexts")) {
+                deps.validate_tool_call_texts = agentValidateToolCallTexts;
+            }
             if (comptime @hasDecl(App, "releaseAgentTerminalLease")) {
                 deps.release_agent_terminal_lease = agentReleaseTerminalLease;
             }
@@ -1162,6 +1165,12 @@ pub fn Bindings(comptime App: type) type {
             return app.validateToolCall(agent, arena, call);
         }
 
+        fn agentValidateToolCallTexts(ctx: *anyopaque, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationTexts {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const app = appOf(agent);
+            return app.validateToolCallTexts(agent, arena, call);
+        }
+
         fn agentCheckToolAvailability(ctx: *anyopaque, arena: Allocator, call: ToolCall) !?[]const u8 {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
@@ -1219,6 +1228,7 @@ pub fn Bindings(comptime App: type) type {
             call: ToolCall,
             model_output: []const u8,
             _: ?[]const u8,
+            _: ?[]const u8,
         ) !void {
             _ = ctx;
             diagnostics.recordToolCallResult(.{
@@ -1236,6 +1246,7 @@ pub fn Bindings(comptime App: type) type {
             _: Allocator,
             call: ToolCall,
             model_output: []const u8,
+            _: ?[]const u8,
             _: ?[]const u8,
         ) !void {
             _ = ctx;
@@ -2935,7 +2946,7 @@ test "agent deps record rejected tool calls in feedback diagnostics" {
         .id = "denied",
         .name = "run_command",
         .arguments_json = "{\"command\":\"touch /tmp/denied\"}",
-    }, "{\"error\":{\"type\":\"tool_permission_denied\",\"reason\":\"auto_denied\"}}", null);
+    }, "{\"error\":{\"type\":\"tool_permission_denied\",\"reason\":\"auto_denied\"}}", null, null);
 
     var buf: [1]diagnostics.ToolCallMetric = undefined;
     const n = diagnostics.snapshotToolCalls(&buf);
