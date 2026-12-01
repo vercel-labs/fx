@@ -986,6 +986,40 @@ test("fx sessions repairs an entry that a lost index write left behind (D107)", 
   }
 }, TIMEOUT * 3);
 
+test.skipIf(fileModesIgnored)("a listing answers on a read-only store, and heals the index once it can write (D107, R3.1)", async () => {
+  const fixture = createFixture("fx-v2-index-readonly-");
+  const gateway = startFakeGateway([fakeGatewayFinalText("READONLY_ANSWER")]);
+  const store = storeRoot(fixture.home);
+  try {
+    const created = await ask(fixture, gateway, ["A read-only index question."]);
+    expect(created.code).toBe(0);
+    expect(created.stderr).toBe("");
+    const indexPath = join(store, "index.jsonl");
+    // A line the fold cannot read, which it would rewrite the index to drop.
+    appendFileSync(indexPath, '{"op":"put","id":"unreadable","role":"root"}\n');
+    // And a store that will not take the rewrite.
+    chmodSync(indexPath, 0o400);
+    chmodSync(store, 0o500);
+
+    // The listing reads what it has instead of failing.
+    const listed = await command(fixture, gateway, ["sessions", "--json"]);
+    expect(listed.code).toBe(0);
+    expect(listed.stderr).toBe("");
+    expect(JSON.parse(listed.stdout).count).toBe(1);
+
+    // Once the store can be written, the same listing drops the line.
+    chmodSync(store, 0o700);
+    chmodSync(indexPath, 0o600);
+    const healed = await command(fixture, gateway, ["sessions", "--json"]);
+    expect(healed.code).toBe(0);
+    expect(readFileSync(indexPath, "utf8")).not.toContain('"id":"unreadable"');
+  } finally {
+    chmodSync(store, 0o700);
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 3);
+
 test("a v2 session saved before model identity existed emits one <fx-context-update> with the model on first resume and none on the next", async () => {
   const fixture = createFixture("fx-v2-pre-model-resume-");
   const gateway = startFakeGateway([
