@@ -9,6 +9,8 @@
 //! TYPESAFE_API_KEY; TYPESAFE_BASE_URL overrides the endpoint for tests.
 
 const std = @import("std");
+const decision = @import("../../core/decision/decision.zig");
+const decision_provider = @import("decision_provider.zig");
 const permission_auto_classifier = @import("../../core/permissions/auto_classifier.zig");
 const types = @import("../../core/shared/types.zig");
 const io_mod = @import("../../core/shared/io.zig");
@@ -142,8 +144,24 @@ pub fn review(
     return reviewer.review(alloc, request);
 }
 
+const jev_choice_criteria = [_]decision.ChoiceCriterion{
+    .{ .key = "clear", .description = clear_criterion },
+    .{ .key = "caution", .description = caution_criterion },
+};
+
+const jev_questions = [_]decision.NamedQuestion{
+    .{
+        .id = "decision",
+        .question = .{ .choice = .{
+            .instructions = decision_instructions,
+            .criteria = &jev_choice_criteria,
+        } },
+    },
+};
+
 /// Composes the System One request body from the reviewer's already-composed
-/// policy instruction, context message, and exact pending tool call.
+/// policy instruction, context message, and exact pending tool call using the
+/// shared `decision.Request` wire serializer.
 fn requestBodyJson(
     alloc: Allocator,
     model: []const u8,
@@ -170,36 +188,22 @@ fn requestBodyJson(
         pending_action_arguments: []const u8,
         pending_action_call_id: []const u8,
     };
-    const Question = struct {
-        type: []const u8 = "choice",
-        instructions: []const u8,
-        criteria: struct { clear: []const u8, caution: []const u8 },
-    };
-    const Body = struct {
-        model: []const u8,
-        state: State,
-        questions: struct { decision: Question },
-    };
-    const body = Body{
-        .model = model,
-        .state = .{
-            .review_policy = policy,
-            .review_context = context,
-            .pending_action_tool = call_name,
-            .pending_action_arguments = call_args,
-            .pending_action_call_id = target_call_id,
-        },
-        .questions = .{ .decision = .{
-            .instructions = decision_instructions,
-            .criteria = .{ .clear = clear_criterion, .caution = caution_criterion },
-        } },
-    };
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    std.json.Stringify.value(body, .{}, &out.writer) catch |err| switch (err) {
+    var state_out: std.Io.Writer.Allocating = .init(alloc);
+    defer state_out.deinit();
+    std.json.Stringify.value(State{
+        .review_policy = policy,
+        .review_context = context,
+        .pending_action_tool = call_name,
+        .pending_action_arguments = call_args,
+        .pending_action_call_id = target_call_id,
+    }, .{}, &state_out.writer) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
     };
-    return out.toOwnedSlice();
+    return decision_provider.requestBodyJson(alloc, model, .{
+        .model = model,
+        .state = .{ .json = state_out.written() },
+        .questions = &jev_questions,
+    });
 }
 
 fn buildReviewBody(
@@ -471,6 +475,26 @@ test "request body carries policy, context, and the exact unmasked action" {
     try std.testing.expect(std.mem.find(u8, body, "\"caution\"") != null);
 }
 
+test "Jev sends the same request shape directly and through Gateway" {
+    for ([_][]const u8{ jev_model, gateway_model_id }) |model| {
+        const args = "{\"path\":\"a b\"}";
+        const messages = [_]types.ChatMessage{
+            .{ .role = .user, .content = "context\nline" },
+            .{ .role = .assistant, .tool_calls = &.{.{ .id = "one", .name = "read", .arguments_json = args }} },
+        };
+        const body = try requestBodyJson(std.testing.allocator, model, &.{.{ .role = .system, .content = "policy" }}, &messages, "one");
+        defer std.testing.allocator.free(body);
+        var expected: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer expected.deinit();
+        try std.json.Stringify.value(.{
+            .model = model,
+            .state = .{ .review_policy = "policy", .review_context = "context\nline", .pending_action_tool = "read", .pending_action_arguments = args, .pending_action_call_id = "one" },
+            .questions = .{ .decision = .{ .type = "choice", .instructions = decision_instructions, .criteria = .{ .clear = clear_criterion, .caution = caution_criterion } } },
+        }, .{}, &expected.writer);
+        try std.testing.expectEqualStrings(expected.written(), body);
+    }
+}
+
 test "jev decision parsing maps a valid clear answer" {
     const alloc = std.testing.allocator;
     const body =
@@ -504,6 +528,19 @@ test "jev decision parsing reads the gateway envelope" {
     defer alloc.free(args);
     try std.testing.expect(std.mem.find(u8, args, "\"decision\":\"caution\"") != null);
     try std.testing.expect(std.mem.find(u8, args, "confidence=0.940") != null);
+}
+
+test "Jev ignores malformed optional probabilities and prefers direct usage fields" {
+    const body =
+        \\{"answers":{"decision":{"type":"other","choice":"caution","probabilities":{"clear":"unknown","caution":0.3},"confidence":0.25}},"usage":{"input_tokens":4,"inputTokens":8,"output_tokens":1,"outputTokens":2},"providerMetadata":{"typesafe":{"confidence":{"decision":0.75}}}}
+    ;
+    const result = try parseJevDecision(std.testing.allocator, body);
+    try std.testing.expectEqualStrings("caution", result.decision);
+    try std.testing.expect(result.p_clear == null);
+    try std.testing.expectEqual(@as(?f64, 0.3), result.p_caution);
+    try std.testing.expectEqual(@as(?f64, 0.25), result.confidence);
+    try std.testing.expectEqual(@as(?u64, 4), result.input_tokens);
+    try std.testing.expectEqual(@as(?u64, 1), result.output_tokens);
 }
 
 test "jev decision parsing rejects malformed and out-of-contract bodies" {
@@ -707,6 +744,7 @@ test "route resolution prefers TypeSafe direct and derives the gateway evaluatio
 
     try std.testing.expect(resolveRoute(null, null, "", "https://ai-gateway.vercel.sh/v4/ai/language-model", &buf) == null);
     try std.testing.expect(resolveRoute(null, null, "gw-key", "https://example.test/chat", &buf) == null);
+    try std.testing.expect(resolveRoute(null, null, "gw-key", "https://example.test/v4/ai/evaluation-model", &buf) == null);
 }
 
 test "gateway transport posts to the evaluation-model endpoint with protocol headers" {

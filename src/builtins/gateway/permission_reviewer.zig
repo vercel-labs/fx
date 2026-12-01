@@ -7,6 +7,7 @@ const stream_provider = @import("../../core/agent/stream_provider.zig");
 const vercel_protocol = @import("../../gateway/vercel_protocol.zig");
 const vercel_model_policy = @import("../../gateway/vercel_model_policy.zig");
 const typesafe_permission_reviewer = @import("typesafe_permission_reviewer.zig");
+const review_model_catalog = @import("review_model_catalog.zig");
 const token_pass = @import("../../core/gateway/token_pass.zig");
 const token_pass_team = @import("../../core/gateway/token_pass_team.zig");
 
@@ -41,7 +42,19 @@ const GatewayConfig = struct {
     stream_fn: StreamFn = streamGatewayReviewer,
 };
 
-pub const provider = permission_auto_classifier.Provider{ .review_fn = reviewGateway };
+pub const provider = permission_auto_classifier.Provider{ .review_fn = reviewGateway, .resolve_route_fn = resolveReviewRoute };
+
+fn resolveReviewRoute(alloc: Allocator, input: permission_auto_classifier.ProviderInput, deadline: std.Io.Clock.Timestamp) !permission_auto_classifier.Provider.Route {
+    // Both Jev model IDs use the TypeSafe reviewer without a catalog lookup.
+    if (typesafe_permission_reviewer.isJevModelId(input.reviewer_model)) return .reviewer;
+    var fallback_cancel = std.atomic.Value(bool).init(false);
+    const kind = try review_model_catalog.lookup(alloc, input.endpoint, input.reviewer_model, input.cancel_flag orelse &fallback_cancel, deadline);
+    return switch (kind orelse return .unsupported) {
+        .language => .reviewer,
+        .evaluation => .evaluation,
+        .other => .unsupported,
+    };
+}
 
 fn reviewGateway(
     _: ?*anyopaque,
@@ -49,13 +62,6 @@ fn reviewGateway(
     input: permission_auto_classifier.ProviderInput,
     request: permission_auto_classifier.ReviewRequest,
 ) anyerror!permission_auto_classifier.ParseOutcome {
-    // The review_model setting (or FX_REVIEW_MODEL) overrides the reviewer
-    // model. typesafeai/jev selects the TypeSafe System One reviewer; any
-    // other value stays on this gateway chat path with that model id. Every
-    // composition site selects this provider, so the override covers
-    // interactive, ask, and subagent reviews uniformly. Without one, a
-    // session on a Token Pass model of a team with Token Pass is reviewed by
-    // a Token Pass model, so its reviews stay on Token Pass credit too.
     const team = token_pass_team.snapshot();
     const selected = selectedReviewerModel(input.reviewer_model, request.review_turn.model, &team);
     if (typesafe_permission_reviewer.isJevModelId(selected)) {

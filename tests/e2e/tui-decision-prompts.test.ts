@@ -612,6 +612,7 @@ function startFakeGateway(
 ) {
   const requests: GatewayRequest[] = [];
   const classifierRequests: GatewayRequest[] = [];
+  const evaluationRequests: GatewayRequest[] = [];
   const server = Bun.serve({
     port: 0,
     async fetch(req) {
@@ -621,8 +622,18 @@ function startFakeGateway(
           data: [{ id: OUTER_MODEL, type: "language", tags: ["tool-use"] }],
         });
       }
+      if (req.method === "GET" && url.pathname === "/v1/models/test/choice-reviewer") {
+        return Response.json({ id: "test/choice-reviewer", type: "evaluation" });
+      }
+      if (req.method === "GET" && url.pathname === "/v1/models") {
+        return Response.json({ data: [{ id: "test/choice-reviewer", type: "evaluation" }] });
+      }
       if (req.method !== "POST") return new Response("not found", { status: 404 });
       const body = await req.text();
+      if (url.pathname === "/v4/ai/evaluation-model") {
+        evaluationRequests.push({ body, headers: req.headers });
+        return Response.json({ answers: { decision: { type: "choice", choice: "clear" } } });
+      }
       // A review offers permission_decision, or read_prior_result alone while stored answers are unread.
       if (body.includes('"permission_decision"') || body.includes('"read_prior_result"')) {
         classifierRequests.push({ body, headers: req.headers });
@@ -645,6 +656,7 @@ function startFakeGateway(
     baseUrl: `http://127.0.0.1:${server.port}`,
     requests,
     classifierRequests,
+    evaluationRequests,
     stop() {
       server.stop(true);
     },
@@ -1142,12 +1154,13 @@ async function runStoredAnswersScenario(
   command: string,
   classifier: ClassifierDecision,
   traceScopes = "input",
+  env: Record<string, string> = {},
 ) {
   const ctx = await launchScenario([
     outerToolCalls([{ id: "stored_batch_1", name: "ask_user_question", input: { questions } }]),
     outerToolCalls([{ id: "stored_action_1", name: "shell", input: { request: { action: "run", command } } }]),
     outerText(STORED_ANSWERS_DONE),
-  ], traceScopes, {}, "auto", classifier);
+  ], traceScopes, env, "auto", classifier);
   writeFileSync(join(ctx.root.workspace, STALE_FIXTURE), "stale\n");
   await ctx.session.sendText("Ask me the batch, then run the action.");
   await waitForPaneState(ctx.session, "stored batch page 1", (value) =>
@@ -4516,6 +4529,23 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       expect(readFileSync(ctx.tracePath, "utf8")).toMatch(
         /event=auto_review_answers_unread call_id=\S+ handle=\S+ read_bytes=\d+ stored_bytes=\d+ reads=0 reason=not_read/,
       );
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "an evaluation reviewer holds a clear when the user's full answers are stored behind a preview",
+    async () => {
+      const ctx = await runStoredAnswersScenario(
+        storedAnswerBatch(BIG_BATCH_QUESTION_BYTES), STALE_COMMAND, () => "clear", "input",
+        { FX_REVIEW_MODEL: "test/choice-reviewer" },
+      );
+      const reviews = ctx.gateway.evaluationRequests.map(({ body }) => JSON.parse(body));
+      const pending = reviews.find((review) => review.state.pending_action_call_id === "stored_action_1");
+      expect(pending?.model).toBe("test/choice-reviewer");
+      expect(ctx.gateway.classifierRequests).toHaveLength(0);
+      expect(toolResultOutputJson(ctx.gateway.requests[2]!.body, "stored_action_1")).toContain(STORED_ANSWERS_HELD);
+      expect(existsSync(join(ctx.root.workspace, STALE_FIXTURE))).toBe(true);
     },
     TIMEOUT * 2,
   );

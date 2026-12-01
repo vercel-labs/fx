@@ -2588,6 +2588,12 @@ const App = struct {
             .permission_reviewer;
     }
 
+    pub fn decisionModelProvider(self: *const App) ?@import("core/decision/decision.zig").Provider {
+        return self.providerSet()
+            .select(self.provider_selection.selection().provider)
+            .decision_model;
+    }
+
     pub fn providerSet(self: *const App) provider_set.Set {
         if (self.provider_selection.model_requests_blocked) return .{ .gateway = .{}, .codex = .{}, .grok = .{}, .google = .{} };
         if (comptime host_target.is_wasm) {
@@ -2620,6 +2626,7 @@ const App = struct {
         }
         if (comptime !host_profile.tools) {
             providers.gateway.permission_reviewer = null;
+            providers.gateway.decision_model = null;
             providers.codex.permission_reviewer = null;
             providers.grok.permission_reviewer = null;
             providers.google.permission_reviewer = null;
@@ -6148,6 +6155,7 @@ test {
     _ = @import("core/config/settings_keys.zig");
     _ = @import("core/config/settings_store.zig");
     _ = @import("core/config/settings_schema.zig");
+    _ = @import("core/decision/decision.zig");
     _ = @import("core/cli/cli_config.zig");
     _ = @import("core/session/session_title_generation.zig");
     _ = @import("ui/footer/agents_menu_presentation.zig");
@@ -6155,6 +6163,7 @@ test {
     _ = @import("ui/footer/settings_menu_presentation.zig");
     _ = @import("builtins/context.zig");
     _ = @import("builtins/gateway.zig");
+    _ = @import("builtins/gateway/decision_provider.zig");
     _ = @import("builtins/gateway/typesafe_permission_reviewer.zig");
     _ = @import("builtins/hooks.zig");
     _ = @import("core/shared/child_wait.zig");

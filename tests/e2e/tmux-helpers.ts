@@ -548,6 +548,9 @@ export type FakeGatewayModelRequest = {
 };
 
 export type FakeGatewayOptions = {
+  // Public /v1/models catalog, distinct from the coding-agent model picker.
+  publicModels?: Array<{ id: string; type: string }>;
+  publicModelResponse?: (id: string) => Response;
   models?:
     | FakeGatewayModel[]
     | ((request: Request) =>
@@ -607,10 +610,23 @@ function serveFakeGateway(
   const titleRequests: Array<{ body: string; headers: Headers }> = [];
   const titleResponses = [...(options.titleResponses ?? [])];
   const modelRequests: FakeGatewayModelRequest[] = [];
+  const publicModelRequests: FakeGatewayModelRequest[] = [];
   const server = Bun.serve({
     port: 0,
     idleTimeout: 0,
     async fetch(req) {
+      const pathname = new URL(req.url).pathname;
+      if (req.method === "GET" && pathname.startsWith("/v1/models/")) {
+        publicModelRequests.push({ headers: new Headers(req.headers), url: req.url });
+        const modelId = pathname.slice("/v1/models/".length);
+        if (options.publicModelResponse) return options.publicModelResponse(modelId);
+        const match = options.publicModels?.find((entry) => entry.id === modelId);
+        return match ? Response.json(match) : new Response("not found", { status: 404 });
+      }
+      if (req.method === "GET" && pathname === "/v1/models" && options.publicModels) {
+        publicModelRequests.push({ headers: new Headers(req.headers), url: req.url });
+        return Response.json({ data: options.publicModels });
+      }
       if (new URL(req.url).pathname === "/coding-agent/v1/models") {
         modelRequests.push({ headers: new Headers(req.headers), url: req.url });
         const models = typeof options.models === "function"
@@ -696,6 +712,7 @@ function serveFakeGateway(
     evaluationRequests,
     titleRequests,
     modelRequests,
+    publicModelRequests,
     requestCount() {
       return requests.length;
     },

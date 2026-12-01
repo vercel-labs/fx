@@ -1225,7 +1225,8 @@ const AskContext = struct {
     }
 
     fn toolContext(self: *AskContext) tool_runtime.Context {
-        const provider_capabilities = self.cfg.provider_set.select(self.provider).capabilities;
+        const bundle = self.cfg.provider_set.select(self.provider);
+        const provider_capabilities = bundle.capabilities;
         if (provider_capabilities.fx_search) {
             self.web_search_runtime.configure(.{
                 .api_key = self.api_key,
@@ -1275,7 +1276,9 @@ const AskContext = struct {
             .tool_registry = self.toolRegistry(),
             .subagent_host = self.subagent_host,
             .subagent_caller_id = self.activeSessionId(),
-            .auto_classifier = self.admissionAutoClassifier(),
+            .permission_reviewer_provider = bundle.permission_reviewer,
+            .decision_model_provider = bundle.decision_model,
+            .auto_classifier = self.auto_classifier,
             .worker = &self.worker,
             .cancel_flag = self.cancelFlag(),
             .session = &self.session,
@@ -1327,21 +1330,6 @@ const AskContext = struct {
 
     fn toolRegistry(self: *const AskContext) tool_dispatch.Registry {
         return self.deps.tool_set.registry;
-    }
-
-    fn admissionAutoClassifier(self: *AskContext) permission_auto_classifier.Classifier {
-        if (self.auto_classifier.enabled()) return self.auto_classifier;
-        const provider = self.cfg.provider_set.select(self.provider).permission_reviewer orelse
-            return permission_auto_classifier.Classifier.disabled();
-        return permission_auto_classifier.Classifier.withProvider(provider, .{
-            .credential = self.api_key,
-            .credential_source = self.credential_source,
-            .account_id = self.account_id,
-            .tenant = self.gateway_team,
-            .endpoint = self.cfg.gateway_chat_url,
-            .reviewer_model = self.reviewer_model,
-            .cancel_flag = self.cancelFlag(),
-        });
     }
 
     fn agentStreamProvider(self: *const AskContext) agent_stream_provider.Provider {
@@ -1908,6 +1896,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     try checkHeadlessCancellation(options.deps);
     applyAskThemeChoice(startup.theme);
     cfg.provider_set.definitions = startup.configured_providers.definitions;
+    if (cfg.auth_mode == .host_managed) cfg.provider_set.gateway.decision_model = null;
     // Bind gateway chat traffic to a per-process connection pool and warm one
     // connection in the background while the rest of startup continues.
     var gateway_pool: ?*http_pool.HttpPool = null;

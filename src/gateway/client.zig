@@ -584,6 +584,13 @@ pub fn fetchGatewayJsonCancellable(
 /// hung endpoint cannot hold a background refresh or an ACP options request.
 const gateway_json_fetch_timeout_ms: i64 = 30_000;
 
+/// Uses only the selected Gateway's public catalog. Never attach credentials or
+/// apply an independent model URL override when validating a review route.
+pub fn fetchPublicReviewCatalog(alloc: std.mem.Allocator, url: []const u8, cancel: *std.atomic.Value(bool), deadline: std.Io.Clock.Timestamp) !GatewayJsonResult {
+    var operation = GatewayJsonFetchOperation{ .alloc = alloc, .api_key = null, .gateway_team = null, .url = url, .cancel_flag = cancel, .connected = null };
+    return runBoundedHttpOperation(GatewayJsonResult, alloc, cancel, deadline, &operation);
+}
+
 fn fetchGatewayJsonAtUrlCancellable(
     alloc: std.mem.Allocator,
     api_key: ?[]const u8,
