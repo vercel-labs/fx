@@ -6367,11 +6367,16 @@ test "timeout terminates environment-sanitized double-fork descendants" {
         if (pid <= 0) return error.TestUnexpectedResult;
         try pids.append(alloc, pid);
     }
-    defer for (pids.items) |pid| {
+    // Pids before `gone` are confirmed exited, so the cleanup signals only the rest.
+    var gone: usize = 0;
+    defer for (pids.items[gone..]) |pid| {
         std.posix.kill(pid, std.posix.SIG.KILL) catch {};
     };
     try std.testing.expectEqual(@as(usize, 16), pids.items.len);
-    for (pids.items) |pid| try expectProcessGone(pid);
+    for (pids.items) |pid| {
+        try expectProcessGone(pid);
+        gone += 1;
+    }
 }
 
 fn expectProcessGone(pid: std.posix.pid_t) !void {
@@ -6778,9 +6783,11 @@ test "natural command completion stops a same-session process that left the proc
 
     const pids = try readPidsForTest(alloc, pid_path);
     defer alloc.free(pids);
-    defer stopProcessesForTest(pids);
+    var pids_alive = true;
+    defer if (pids_alive) stopProcessesForTest(pids);
     try std.testing.expectEqual(@as(usize, 1), pids.len);
     try expectProcessGone(pids[0]);
+    pids_alive = false;
 }
 
 test "natural completion keeps its exit when the deadline passes during the output drain" {
