@@ -18,6 +18,7 @@ import {
   hasEmptyComposer,
   isComposerLine,
   lastComposerLine,
+  shellQuote,
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
@@ -139,10 +140,6 @@ function expectCleanStderr(): void {
 
 async function typeLiteral(active: TmuxSession, text: string): Promise<void> {
   await active.sendKeys(`-l ${shellQuote(text)}`);
-}
-
-function shellQuote(text: string): string {
-  return `'${text.replace(/'/g, "'\\''")}'`;
 }
 
 function hexSeq(text: string): string[] {
@@ -1408,9 +1405,7 @@ tmuxTest(
     await active.waitForPane((pane) => pane.includes("[Image 1]"), READY_TIMEOUT);
 
     expect(gateway?.requests).toHaveLength(0);
-    const composer = (await active.capturePaneGrid())
-      .filter(isComposerLine)
-      .at(-1);
+    const composer = lastComposerLine((await active.capturePaneGrid()).join("\n"));
     expect(composer).toContain("[Image 1]");
     expect(composer).not.toContain("/status");
     expectCleanStderr();
