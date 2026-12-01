@@ -15,10 +15,13 @@
 //! https://codeberg.org/ziglang/zig/issues/35294.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const io_mod = @import("io.zig");
+const signal_storm = @import("testing_signal_storm.zig");
 const debug_trace = @import("debug_trace.zig");
 const tls_roots = @import("tls_roots.zig");
 const net_connect = @import("net_connect.zig");
+const poll_once = @import("poll_once.zig");
 const ipv6_loopback = @import("ipv6_loopback.zig");
 
 const HostName = std.Io.net.HostName;
@@ -513,8 +516,12 @@ const ByteWait = struct {
             const slice_ms = @min(net_connect.cancel_check_ms, timeout_ms - waited_ms);
             var fds = [_]std.posix.pollfd{.{ .fd = w.fd, .events = std.posix.POLL.IN, .revents = 0 }};
             // A hang-up or error also wakes poll; the read after it fails.
-            const ready = std.posix.poll(&fds, @intCast(slice_ms)) catch return error.ReadFailed;
-            if (ready > 0) return;
+            // `pollOnce` hands a signal back, so a storm of them cannot hold
+            // this wait past its deadline (RULES.md R2.3).
+            switch (poll_once.pollOnce(&fds, slice_ms) catch return error.ReadFailed) {
+                .ready => return,
+                .timed_out, .interrupted => {},
+            }
         }
     }
 };
@@ -682,6 +689,20 @@ test "NO_PROXY: a value past its limit keeps only whole entries" {
     loadFrom(&s, FakeEnv.get);
     try std.testing.expectEqual(filler_len, s.no_proxy_len);
     try std.testing.expect(!bypasses(noProxy(&s), "build.internal.co"));
+}
+
+test "NO_PROXY: a cut inside a port or a CIDR range keeps whole entries" {
+    // 8 bytes of `10.0.0.0/8` hold the address but not its range.
+    try std.testing.expectEqual(@as(usize, 0), wholeEntriesLen("10.0.0.0/8", 8));
+    try std.testing.expect(!bypasses("10.0.0.0/8", "10.1.2.3"));
+    // A cut inside `proxy.test:8080` keeps `proxy.test` as nothing at all: a
+    // port entry matches nothing, and the address alone is a different rule.
+    try std.testing.expectEqual(@as(usize, 0), wholeEntriesLen("proxy.test:8080", 10));
+    // A leading comma makes an empty first entry, and the entries after it stay whole.
+    try std.testing.expectEqual(@as(usize, 0), wholeEntriesLen(",first", 3));
+    try std.testing.expectEqual(@as(usize, 2), wholeEntriesLen(",a,b", 3));
+    try std.testing.expect(bypasses(",a", "a"));
+    try std.testing.expect(!bypasses(",a", "b"));
 }
 
 test "loopback hosts go direct with or without NO_PROXY" {
@@ -911,6 +932,7 @@ test "a cancel ends a tunnel that waits for the CONNECT reply, as a cancel" {
     defer client.deinit();
 
     var task = try io.concurrent(tunnelToModelTest, .{ &client, &route });
+    errdefer _ = task.cancel(io) catch {};
     const stream = try server.accept(io);
     defer stream.close(io);
     // Once the whole CONNECT head is here, the tunnel waits for the reply.
@@ -923,6 +945,83 @@ test "a cancel ends a tunnel that waits for the CONNECT reply, as a cancel" {
     const started = std.Io.Clock.Timestamp.now(io, .awake);
     try std.testing.expectError(error.Canceled, task.cancel(io));
     try std.testing.expect(started.untilNow(io).raw.toMilliseconds() < 1_000);
+}
+
+test "a storm of signals does not hold the CONNECT wait past its deadline" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const io = std.testing.io;
+    var ends: [2]std.posix.fd_t = undefined;
+    if (std.posix.errno(std.posix.system.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &ends)) != .SUCCESS) return error.TestUnexpectedResult;
+    defer for (ends) |fd| std.Io.Threaded.closeFd(fd);
+    const timeout_ms: i64 = 400;
+    const wait: ByteWait = .{ .io = io, .fd = ends[0], .started = .now(io, .awake), .timeout = .fromMilliseconds(timeout_ms) };
+    var storm: signal_storm.Storm = .{};
+    try storm.start();
+    defer storm.stop();
+    const started = std.Io.Clock.Timestamp.now(io, .awake);
+    try std.testing.expectError(error.ReplyTimedOut, wait.wait());
+    const waited_ms = started.untilNow(io).raw.toMilliseconds();
+    // The storm signals this thread every 50 ms, so a wait that restarted its
+    // slice on each signal would outlast the deadline by that much per signal.
+    try std.testing.expect(waited_ms >= timeout_ms);
+    try std.testing.expect(waited_ms < timeout_ms + 500);
+}
+
+/// Accepts one connection, reads the CONNECT head, and answers it one byte
+/// every `drip_ms`, so a deadline over the whole reply can be told from one
+/// over each byte. It must not move once started.
+const DripProxy = struct {
+    server: std.Io.net.Server,
+    serving: ?std.Io.Future(@typeInfo(@TypeOf(serveDrip)).@"fn".return_type.?) = null,
+    drip_ms: u32,
+
+    fn serveDrip(server: *std.Io.net.Server, drip_ms: u32) !void {
+        const stream = try server.accept(std.testing.io);
+        defer stream.close(std.testing.io);
+        var in: [512]u8 = undefined;
+        var r = stream.reader(std.testing.io, &in);
+        while (true) {
+            const line = try r.interface.takeDelimiterInclusive('\n');
+            if (std.mem.eql(u8, line, "\r\n")) break;
+        }
+        var out: [1]u8 = undefined;
+        var w = stream.writer(std.testing.io, &out);
+        for ("HTTP/1.1 200 Connection established\r\n\r\n") |byte| {
+            try w.interface.writeAll(&.{byte});
+            try w.interface.flush();
+            try std.testing.io.sleep(.fromMilliseconds(drip_ms), .awake);
+        }
+    }
+
+    fn start(d: *DripProxy, drip_ms: u32) !void {
+        var address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        d.* = .{ .server = try address.listen(std.testing.io, .{ .reuse_address = true }), .drip_ms = drip_ms };
+        d.serving = try std.testing.io.concurrent(serveDrip, .{ &d.server, drip_ms });
+    }
+
+    fn stop(d: *DripProxy) void {
+        if (d.serving) |*f| f.cancel(std.testing.io) catch {};
+        d.server.deinit(std.testing.io);
+    }
+};
+
+test "a CONNECT reply that drips in byte by byte ends at the deadline of the whole reply" {
+    if (comptime !net_connect.tunnels_supported) return error.SkipZigTest;
+    const io = std.testing.io;
+    var proxy: DripProxy = undefined;
+    try proxy.start(60);
+    defer proxy.stop();
+    const route = testRoute(proxy.server.socket.address.getPort());
+    var client = testClient();
+    defer client.deinit();
+
+    const timeout_ms = 200;
+    const started = std.Io.Clock.Timestamp.now(io, .awake);
+    try std.testing.expectError(error.ProxyConnectFailed, tunnelWithin(&client, &route, .{ .bytes = "model.test" }, 443, .fromMilliseconds(timeout_ms)));
+    const waited_ms = started.untilNow(io).raw.toMilliseconds();
+    try std.testing.expect(waited_ms >= timeout_ms);
+    // Each byte under its own deadline would take a whole minute.
+    try std.testing.expect(waited_ms < timeout_ms + 1_000);
 }
 
 test "CONNECT head: an IPv6 target is bracketed" {
