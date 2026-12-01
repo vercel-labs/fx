@@ -1462,6 +1462,8 @@ test.skipIf(!tmuxAvailable())(
       expect(scrollback).not.toContain("A hook blocked this compaction");
       expect(scrollback).not.toContain("Context compacted (");
       expect(scrollback).toContain("Cancelled");
+      // Esc cancelled the hook; the hook did not fail. \s+ also catches a line that wraps.
+      expect(scrollback).not.toMatch(/failed:\s+was\s+cancelled/);
       expect(summaryRequests).toBe(0);
       expect(turnRequests).toBe(requestsAtHook);
       expect(existsSync(postMarks)).toBe(false);
@@ -1566,6 +1568,8 @@ async function steerDuringStep1PreCompact(extraEnv: Record<string, string>): Pro
       expect(scrollback).not.toContain("changed since you trusted it");
       expect(scrollback).not.toContain("Compaction stopped");
       expect(scrollback).not.toContain("Agent step limit reached");
+      // fx cancelled the hook to let the steer in; the hook did not fail. \s+ also catches a line that wraps.
+      expect(scrollback).not.toMatch(/failed:\s+was\s+cancelled/);
       expect(steerInTurnRequest).toBe(true);
 
       const dir = sessionDir(fixture.home, onlySessionId(fixture.home));
