@@ -12,7 +12,6 @@ const approval_prompt = @import("../permissions/approval_prompt.zig");
 const wait_card = @import("../agent/wait_card.zig");
 const composer_stash = @import("../input/composer_stash.zig");
 const image_attachments = @import("../images/image_attachments.zig");
-const input_action = @import("../input/input_action.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const assistant_pacer = @import("../../ui/assistant/pacer.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
@@ -3317,6 +3316,11 @@ pub fn Runtime(comptime App: type) type {
         pub fn show(app: *App, target: ?*ChildAgent) !void {
             const from = app.agent_on_screen;
             if (from == target) return;
+            // A hidden instance is never polled, so its picker closes and its
+            // open is dropped before it leaves the screen, or that open would
+            // hold theme updates for good (`tests/tla/session_picker/SessionOpen.tla`
+            // SwitchAway, OpenFromCard, ThemeNotWedged).
+            if (comptime @hasDecl(App, "closeQueryMenus")) app.closeQueryMenus(if (from) |child| &child.agent else &app.main_agent, "agent_switched");
             attach(app, target);
             if (target) |child| {
                 // Attach the child's own saved session before rebuilding its

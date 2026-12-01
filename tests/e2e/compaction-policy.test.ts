@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { compactionRecordPath, logLines, sessionDir } from "./saved-sessions";
+import { createConfiguredProviderFixture, toolCompletion } from "./fixtures/chat-completions";
 
 process.env.FX_E2E_DISABLE_DOTENV = "1";
 const { fakeGatewayFinalText, fakeGatewaySse, fakeGatewayToolCall, startDynamicFakeGateway } = await import("./tmux-helpers");
@@ -381,3 +382,123 @@ for (const [label, refusal, requests] of boundCases) test(`a compaction request 
   expect(summaries.length).toBe(requests);
   expect(run.compactions).toBe(0);
 }, 120_000);
+
+// A cancel while the compaction's follow-up waits keeps the finished first
+// notes and their summary, then ends the turn as interrupted without
+// building or sending its request: on a custom connection, whose build does
+// not look at the cancel, also when the request would not fit even after the
+// summary, and on the Gateway after a request that showed a retry
+// (tests/tla/compaction/CompactionCancel.tla NothingSentAfterCancel and
+// RecoveryNeverFailsOnCancel).
+type FollowUpCancelCase = { label: string; provider: "custom" | "gateway"; retried: boolean; prompt: string; window?: number };
+const followUpCancelCases: FollowUpCancelCase[] = [
+  { label: "on a custom connection", provider: "custom", retried: false, prompt: "CANCEL_IN_FOLLOW_UP go on." },
+  { label: "on a custom connection whose request would not fit after the summary", provider: "custom", retried: false, prompt: "CANCEL_IN_FOLLOW_UP " + "z".repeat(70_000), window: 16_000 },
+  { label: "on the Gateway after the request showed a retry", provider: "gateway", retried: true, prompt: "CANCEL_IN_FOLLOW_UP go on." },
+];
+for (const testCase of followUpCancelCases) test(`a cancel during the compaction's follow-up ends the turn as interrupted with nothing sent ${testCase.label}`, async () => {
+  const longReply = "alpha beta gamma ".repeat(14_000);
+  const isNotes = (body: string) => body.includes("Write the compaction notes");
+  const isFollowUp = (body: string) => body.includes("left some out");
+  const seen = { followUp: 0, afterNotes: 0, beforeNotes: 0 };
+  let phase: "seed" | "turn" = "seed", seedSteps = 0, notesSeen = false;
+  // Requests in each provider's own wire format, with no usage, so a
+  // resumed turn does not calibrate its estimate.
+  const customText = (text: string) => new Response([
+    { id: "chat-local", model: "local-model", choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }] },
+    { id: "chat-local", model: "local-model", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+  ].map((value) => `data: ${JSON.stringify(value)}\n\n`).join("") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
+  const text = (value: string) => testCase.provider === "custom" ? customText(value) : finalTextWithoutUsage(value);
+  const readNote = () => testCase.provider === "custom" ? toolCompletion("local-model", "read_file", { path: "note.txt" }, "seed_read") : fakeGatewayToolCall("seed_read", "read_file", { path: "note.txt" });
+  const reply = (body: string): Response | Promise<Response> => {
+    if (phase === "seed") return ++seedSteps === 1 ? readNote() : text(longReply);
+    if (isFollowUp(body)) {
+      seen.followUp += 1;
+      return new Promise<Response>(() => {});
+    }
+    if (isNotes(body)) {
+      notesSeen = true;
+      return text("Facts:\nF1 (T1): the note was read");
+    }
+    if (notesSeen) {
+      seen.afterNotes += 1;
+      return text("UNEXPECTED_AFTER_CANCEL");
+    }
+    // The request fails once, which shows its retry, and is then refused
+    // for its size, so the compaction follows them.
+    seen.beforeNotes += 1;
+    if (seen.beforeNotes === 1) return new Response(JSON.stringify({ error: { message: "upstream unavailable" } }), { status: 503, headers: { "content-type": "application/json", "retry-after": "0" } });
+    return Response.json({ error: { type: "invalid_request_error", code: "context_length_exceeded", message: "maximum context length exceeded" } }, { status: 400 });
+  };
+  let home: string, close: () => void, env: Record<string, string>;
+  let setWindow = (_tokens: number) => {};
+  if (testCase.provider === "custom") {
+    const fixture = createConfiguredProviderFixture((body: unknown) => reply(JSON.stringify(body)));
+    home = fixture.home;
+    close = () => fixture.close();
+    env = {};
+    for (const [key, value] of Object.entries(fixture.env)) if (typeof value === "string") env[key] = value;
+    env.PATH = process.env.PATH ?? "/usr/bin:/bin";
+    env.FX_DISABLE_KEYCHAIN = "1";
+    env.FX_E2E_DISABLE_DOTENV = "1";
+    setWindow = (tokens) => {
+      fixture.settings.providers.local.model_metadata["local-model"].context_window = tokens;
+      fixture.save();
+    };
+    setWindow(200_000);
+  } else {
+    const root = mkdtempSync(join(tmpdir(), "fx-follow-up-cancel-"));
+    home = join(root, "home");
+    mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+    const model = "fixture/compaction";
+    writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({ model, auto_upgrade: false }), { mode: 0o600 });
+    const gateway = startDynamicFakeGateway((body: string) => reply(body), { models: [{ id: model, type: "language", tags: ["tool-use"], context_window: 200_000, max_tokens: 8192 }] });
+    close = () => { gateway.stop(); rmSync(root, { recursive: true, force: true }); };
+    env = {
+      PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
+      AI_GATEWAY_API_KEY: "synthetic-follow-up-cancel", FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1",
+      FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_MODEL: model,
+      FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    };
+  }
+  const cwd = join(home, "workspace");
+  mkdirSync(cwd, { recursive: true });
+  writeFileSync(join(cwd, "note.txt"), "a short note\n");
+  const ask = (percent: number, args: string[], prompt: string) => Bun.spawn([binary, "ask", "--json", "--auto", ...args, prompt], { cwd, env: { ...env, FX_AUTO_COMPACT_PERCENT: String(percent) }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  try {
+    const seed = ask(80, [], "Read note.txt, then write the long reply.");
+    const seedOut = await new Response(seed.stdout).text();
+    expect(await seed.exited, await new Response(seed.stderr).text()).toBe(0);
+    const id = (JSON.parse(seedOut) as { session_id: string }).session_id;
+    if (testCase.window) setWindow(testCase.window);
+    phase = "turn";
+    const turn = ask(testCase.retried ? 80 : 10, ["--resume", id], testCase.prompt);
+    const deadline = Date.now() + 30_000;
+    while (seen.followUp === 0 && Date.now() < deadline) await Bun.sleep(20);
+    expect(seen.followUp).toBe(1);
+    // fx reads the held request's stream by now.
+    await Bun.sleep(200);
+    turn.kill("SIGINT");
+    const stderr = await new Response(turn.stderr).text();
+    expect(await turn.exited, stderr).toBe(130);
+
+    const lines = logLines(home, id) as any[];
+    const promptAt = lines.findIndex((line) => line.kind === "item" && JSON.stringify(line).includes("CANCEL_IN_FOLLOW_UP"));
+    expect(promptAt).toBeGreaterThan(0);
+    const turnLines = lines.slice(promptAt);
+    expect(lines.some((line) => line.kind === "compacted")).toBe(true);
+    const end = turnLines.find((line) => line.kind === "turn_committed" || line.kind === "turn_interrupted");
+    expect(end?.kind).toBe("turn_interrupted");
+    expect(end?.reason).not.toBe("failed");
+    // No request of the turn's own after the summary, reached or recorded.
+    expect(seen.afterNotes).toBe(0);
+    const turnCalls = turnLines.filter((line) => line.kind === "item" && line.type === "model_call" && line.data?.purpose === "turn");
+    expect(turnCalls.length).toBe(seen.beforeNotes);
+    const statuses = turnLines.filter((line) => line.kind === "item" && line.type === "model_recovery").map((line) => line.data?.state);
+    if (testCase.retried) expect(statuses.length).toBeGreaterThan(0);
+    expect(statuses).not.toContain("failed");
+  } finally {
+    close();
+  }
+}, 90_000);

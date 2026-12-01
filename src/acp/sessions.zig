@@ -4736,7 +4736,8 @@ test "FXC-2586: session replay uses the live MCP identity over the recorded one,
     defer arena_state.deinit();
 
     const live = try planToolCallFrame(arena_state.allocator(), builtin_tools.registry, &mcp, &identities, replay_sources, call, null);
-    try std.testing.expect(!std.mem.eql(u8, live.title, "Recorded title"));
+    try std.testing.expectEqualStrings("echo", live.title);
+    try std.testing.expectEqualStrings("fake", live.meta.mcp.?.server);
 
     const recorded = try planToolCallFrame(arena_state.allocator(), builtin_tools.registry, null, &identities, replay_sources, call, null);
     try std.testing.expectEqualStrings("Recorded title", recorded.title);

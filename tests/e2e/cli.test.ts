@@ -39,7 +39,7 @@ import {
   startFakeGateway,
   tokenPassCatalog,
 } from "./tmux-helpers";
-import { onlySessionId, rewriteLogLines, savedSession, savedText, sessionDir } from "./saved-sessions";
+import { onlySessionId, saveAsOlderFx, savedSession, savedText, sessionDir } from "./saved-sessions";
 import { PtySession } from "./pty-session";
 import { startFakeIssuer } from "./fx-login-fakes";
 import { startRemoteSetupFixture } from "./remote-setup-fixture";
@@ -3293,15 +3293,6 @@ describe("cli: resumed token calibration", () => {
     },
     60_000,
   );
-
-  // An fx from before the compaction count saved its estimates without one.
-  // Each count is blanked in place, since the log's lines keep their length.
-  function saveAsOlderFx(home: string, id: string) {
-    const counted = /("request_estimate":\{[^}]*?),"compaction_count":(\d+)/g;
-    expect(readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8")).toMatch(counted);
-    rewriteLogLines(home, id, (head) => head.replace(counted, (_match, estimate: string, count: string) => estimate + " ".repeat(`,"compaction_count":${count}`.length)));
-    expect(readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8")).not.toMatch(counted);
-  }
 
   test(
     "fx ask --resume calibrates from a call an older fx saved in a turn after the compaction",
@@ -11584,7 +11575,7 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
     return text.split(needle).length - 1;
   }
 
-  /** Runs `fx ask` with its stdin and its output on PTYs. The stdin master closes when `question` shows, as a hang-up does. */
+  /** Runs `fx ask` with its stdin and its output on PTYs. The stdin master closes when `question` shows, as a hang-up does. With `callHold`, it closes once the MCP call has started, and the call is released after that. */
   async function askThenHangUp(
     home: string,
     workspace: string,
@@ -11594,6 +11585,7 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
     askArgs = '--no-save "Run it."',
     siblingStarted?: string,
     beforeHangUp?: () => void,
+    callHold?: { started: string; release: string },
   ) {
     const dir = join(home, "pty");
     mkdirSync(dir, { recursive: true });
@@ -11617,8 +11609,13 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
         fx.kill("SIGKILL");
       }, 30_000);
       try {
-        const shown = await holderErr.waitForOutput((output) => plainText(output).includes(question), 20_000);
-        expect(shown).toBe(true);
+        if (callHold) {
+          // The call is released only after the hang-up, so no question can be on screen before it.
+          expect(await fileAppears(callHold.started)).toBe(true);
+        } else {
+          const shown = await holderErr.waitForOutput((output) => plainText(output).includes(question), 20_000);
+          expect(shown).toBe(true);
+        }
         if (siblingStarted) {
           // The sibling's shell command must be running when the hang-up tears the tree down.
           expect(await fileAppears(siblingStarted)).toBe(true);
@@ -11628,6 +11625,7 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
         const modelRequestsAtHangUp = gateway.requests.length;
         beforeHangUp?.();
         holder.hangUp();
+        if (callHold) writeFileSync(callHold.release, "");
         const code = await fx.exited;
         const elapsedMs = Date.now() - hungUpAt;
         await holderErr.waitForQuietOutput(200, 5_000);
@@ -11636,6 +11634,7 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
           timedOut,
           elapsedMs,
           // Escape sequences after the hang-up are the terminal's mode restore on exit (R1.6, R2.5). Only text counts.
+          output: plainText(holderErr.output()),
           afterHangUp: plainText(holderErr.output().slice(outputAtHangUp)).trim(),
           questions: countOf(plainText(holderErr.output()), question),
           modelRequestsAtHangUp,
@@ -11762,6 +11761,78 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
       expect(run.afterHangUp).toBe("");
       expect(run.questions).toBe(1);
       expect(run.modelRequests).toBe(1);
+    } finally {
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }, 60_000);
+
+  // The MCP call is held until after the hang-up, so the question would come only after the terminal is gone.
+  test("a hang-up while an MCP call is out ends fx ask with 129 before its question, and asks nothing", async () => {
+    const home = realpathSync(createIsolatedTestHome());
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    const started = join(home, "mcp-call-started");
+    const release = join(home, "mcp-call-release");
+    writeFileSync(
+      join(home, ".fx", "mcp.json"),
+      JSON.stringify({
+        mcp: {
+          fixture: {
+            type: "local",
+            command: [process.execPath, join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs")],
+            enabled: true,
+            environment: {
+              FX_MCP_WIRE_LOG: join(home, "mcp-wire.jsonl"),
+              FX_MCP_PID_PATH: join(home, "mcp.pid"),
+              FX_MCP_MODE: "mrtr_input_required",
+              FX_MCP_COMPACT_FIELD: JSON.stringify({
+                type: "string",
+                title: "Team",
+                oneOf: [
+                  { const: "design", title: "Design" },
+                  { const: "ops", title: "Operations" },
+                ],
+              }),
+              FX_MCP_CALL_STARTED_PATH: started,
+              FX_MCP_CALL_RELEASE_PATH: release,
+              LD_PRELOAD: "",
+            },
+          },
+        },
+      }),
+    );
+    const gateway = startFakeGateway([
+      fakeGatewayToolCall("select_mcp", "toolbox", { open: "mcp_fixture_echo" }),
+      fakeGatewayToolCall("call_mcp", "toolbox", { run: "mcp_fixture_echo", arguments: { text: "hello" } }),
+      fakeGatewayFinalText("FU3_DONE\n"),
+    ]);
+    try {
+      const env = fxChildEnv({
+        HOME: home,
+        FX_HOME: join(home, ".fx"),
+        AI_GATEWAY_API_KEY: "hangup-fake-gateway-key",
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_PERMISSION_MODE: "full-access",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_NO_OPEN_BROWSER: "1",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      });
+      const run = await askThenHangUp(home, home, env, MCP_QUESTION, gateway, '--no-save "Run it."', undefined, undefined, {
+        started,
+        release,
+      });
+      expect(run.timedOut).toBe(false);
+      expect(run.code).toBe(129);
+      expect(run.elapsedMs).toBeLessThan(2_000);
+      expect(run.afterHangUp).toBe("");
+      expect(run.questions).toBe(0);
+      expect(run.output.toLowerCase()).not.toContain("enter a value");
+      expect(run.modelRequests).toBe(2);
+      expect(run.modelRequests).toBe(run.modelRequestsAtHangUp);
     } finally {
       gateway.stop();
       cleanupIsolatedTestHome(home);

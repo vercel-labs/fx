@@ -172,7 +172,7 @@ pub fn Runtime(comptime App: type) type {
                 try app.writeDomainNotice(.{
                     .topic = "auth",
                     .tone = .@"error",
-                    .body = if (kept.owner == .auth_code) "The authorization code is too long." else "The pasted key is too long.",
+                    .body = input_paste_runtime.secretTooLongNotice(kept.owner),
                 }, true);
                 return;
             }
@@ -310,7 +310,7 @@ pub fn Runtime(comptime App: type) type {
             try app.writeDomainNotice(.{
                 .topic = "input",
                 .tone = .neutral,
-                .body = "this prompt doesn't take pasted text",
+                .body = input_paste_runtime.no_text_notice,
             }, true);
         }
 
@@ -811,6 +811,36 @@ test "terminal clipboard listing while decision prompt is open sends no request 
     try TestStd.testing.expectEqual(@as(usize, 1), app.notice_count);
     try TestStd.testing.expectEqual(TestTypes.NoticeTone.neutral, app.notice_tone.?);
     try TestStd.testing.expectEqualStrings("this prompt doesn't take pasted text", app.notice_body.items);
+}
+
+test "terminal clipboard paste event into the key field answers no card that shows while the terminal reads it" {
+    const alloc = TestStd.testing.allocator;
+    var app = ClipboardTestFakeApp{ .alloc = alloc };
+    defer app.deinit();
+    app.attachWriteSink();
+    app.auth.picker_active = true;
+    app.auth.picker_stage = .api_key;
+
+    try deliverTestListing(&app, ":pw=c2VjcmV0MTIz", "text/plain");
+    try Runtime(ClipboardTestFakeApp).collectFacts(&app);
+    try TestStd.testing.expectEqualStrings(
+        "\x1b]5522;type=read:pw=c2VjcmV0MTIz:name=UGFzdGUgZXZlbnQ=;dGV4dC9wbGFpbg==\x1b\\",
+        app.writtenBytes(),
+    );
+
+    // A card shows after fx asked for the text and before the text came.
+    app.main_agent.wait_card_prompt.active = true;
+    deliverTestClipboardPacket(&app, "type=read:status=OK");
+    try deliverTestDataChunk(&app, "dGV4dC9wbGFpbg==", "sk-1\r");
+    deliverTestClipboardPacket(&app, "type=read:status=DONE");
+    try Runtime(ClipboardTestFakeApp).collectFacts(&app);
+
+    // The paste was the key field's from its start, so its text goes there
+    // and its Enter submits nothing; the card is still waiting.
+    try TestStd.testing.expect(app.main_agent.wait_card_prompt.isActive());
+    try TestStd.testing.expect(app.auth.apiKeyEntryActive());
+    try TestStd.testing.expectEqualStrings("sk-1", app.auth.api_key_input.items);
+    try TestStd.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 }
 
 test "terminal clipboard paste event fills an open API key field, and a non-code sign-in drops it with notice" {

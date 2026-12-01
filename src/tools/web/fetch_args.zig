@@ -46,11 +46,9 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     const input = try ctx.allocator.create(Input);
     errdefer ctx.allocator.destroy(input);
     const url = try ctx.allocator.dupe(u8, url_value.string);
-    errdefer ctx.allocator.free(url);
     input.* = .{
         .url = url,
     };
-    errdefer input.deinit(ctx.allocator);
 
     return .{ .input = .{ .ptr = input, .deinit_fn = inputDeinit } };
 }
@@ -245,6 +243,7 @@ test "FXC-2254: validate propagates OutOfMemory from url_policy.normalize" {
     defer alloc.free(saved_url);
 
     var induced: usize = 0;
+    var saw_non_oom = false;
     var target: usize = 0;
     while (target < 64) : (target += 1) {
         var fail_at = FailAt{ .backing = alloc, .target = target };
@@ -255,6 +254,7 @@ test "FXC-2254: validate propagates OutOfMemory from url_policy.normalize" {
                 input.url = try alloc.dupe(u8, saved_url);
             }
             if (try err_res) |msg| fail_at.allocator().free(msg);
+            saw_non_oom = true;
             break;
         }
         induced += 1;
@@ -270,6 +270,7 @@ test "FXC-2254: validate propagates OutOfMemory from url_policy.normalize" {
         }
     }
     try std.testing.expect(induced > 0);
+    try std.testing.expect(saw_non_oom);
 }
 
 test "web_fetch decode parses its arguments in the scratch allocator and leaves only the input in the turn" {

@@ -1004,6 +1004,8 @@ fn add(c: Context, arena: Allocator, name: []const u8, file: config_file.File, e
         }
         signInAfterAdd(c, arena, name) catch |err| {
             debug_trace.logf("mcp", "MCP sign-in after add failed server={s} err={s}", .{ name, @errorName(err) });
+            // A hung-up terminal ends the command quietly, as it does for `login`.
+            if (err == error.TerminalHungUp) return err;
             try c.err.print("Couldn't check whether {s} needs a login: {s}. {s} login {s} signs in.\n", .{ name, describe(err), c.surface.prog(), name });
         };
     }

@@ -11,6 +11,7 @@ const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
 const image_data = @import("image_data.zig");
 const image_route = @import("image_route.zig");
 const io_mod = @import("../shared/io.zig");
+const testing_fifo = @import("../shared/testing_fifo.zig");
 const png_downscale = @import("png_downscale.zig");
 const terminal_env = @import("../shared/terminal_env.zig");
 const types = @import("../shared/types.zig");
@@ -393,7 +394,10 @@ pub fn captureImageSnapshotWithBudget(
     if (attachment.id == 0) return error.InvalidImageId;
     try budget.check();
 
-    var source = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), attachment.path, .{});
+    var source = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), attachment.path, .follow) catch |err| return switch (err) {
+        error.DurablePathUnsafe => error.NotRegularFile,
+        else => err,
+    };
     defer source.close(io_mod.getIo());
     const source_stat = try source.stat(io_mod.getIo());
     return captureImageSnapshotFromOpenFileWithBudget(
@@ -768,6 +772,7 @@ fn streamSourceToFile(
         hasher.update(transfer_buffer[0..n]);
         try destination.writeStreamingAll(io_mod.getIo(), transfer_buffer[0..n]);
         written += n;
+        if (n < transfer_buffer.len) break;
     }
     try budget.check();
     try destination.sync(io_mod.getIo());
@@ -1514,6 +1519,11 @@ pub fn loadVerifiedSnapshot(
         if (n > max_image_bytes - bytes.items.len) return error.ImageTooLarge;
         try bytes.appendSlice(alloc, transfer_buf[0..n]);
         hasher.update(transfer_buf[0..n]);
+        if (n < transfer_buf.len) {
+            // The loop top's budget check would run before the read that shows the end; this check takes its place.
+            try budget.check();
+            break;
+        }
     }
     var actual: [Sha256.digest_length]u8 = undefined;
     hasher.final(&actual);
@@ -1571,6 +1581,7 @@ fn verifySnapshotFileErr(
         }
         total_read += n;
         hasher.update(transfer_buf[0..n]);
+        if (n < transfer_buf.len) break;
     }
     var actual: [Sha256.digest_length]u8 = undefined;
     hasher.final(&actual);
@@ -2360,7 +2371,12 @@ fn runBoundedChild(argv: []const []const u8, budget: CaptureBudget) !bool {
 
 fn readImageHeaderBytes(path: []const u8, out: []u8) ![]const u8 {
     const zio = io_mod.getIo();
-    var file = try std.Io.Dir.openFileAbsolute(zio, path, .{});
+    // A FIFO, or a link to one, is refused before it opens, so loading an
+    // image path cannot wait for a writer.
+    var file = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), path, .follow) catch |err| return switch (err) {
+        error.DurablePathUnsafe => error.NotRegularFile,
+        else => err,
+    };
     defer file.close(zio);
 
     const stat = try file.stat(zio);
@@ -2905,6 +2921,51 @@ test "expandPlaceholdersWithBadges maps cursor through badge expansion" {
         defer out.deinit();
         const r = try expandPlaceholdersWithBadges(alloc, &out.writer, "[Image #1]X", &images, 11);
         try std.testing.expectEqual(@as(?usize, out.written().len), r.cursor_out);
+    }
+}
+
+test "FXC-2597: streamSourceToFile and verifySnapshotFileErr read each transfer chunk edge" {
+    const alloc = std.testing.allocator;
+    const png_magic = "\x89PNG\r\n\x1a\n";
+    const media_type = detectMediaTypeFromBytes(png_magic) orelse return error.TestUnexpectedResult;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "empty.png", .data = "" });
+    var empty = try tmp.dir.openFile(io_mod.getIo(), "empty.png", .{});
+    defer empty.close(io_mod.getIo());
+    try std.testing.expectError(
+        error.UnsupportedImageType,
+        streamSourceToFile(&empty, tmp.dir, "empty-snapshot.tmp", transfer_buffer_bytes * 3, .{}),
+    );
+
+    const bytes = try alloc.alloc(u8, transfer_buffer_bytes + 1);
+    defer alloc.free(bytes);
+    @memset(bytes, 'p');
+    @memcpy(bytes[0..png_magic.len], png_magic);
+    const sizes = [_]usize{ transfer_buffer_bytes - 1, transfer_buffer_bytes, transfer_buffer_bytes + 1 };
+    for (sizes) |size| {
+        try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "source.png", .data = bytes[0..size] });
+        var source = try tmp.dir.openFile(io_mod.getIo(), "source.png", .{});
+        defer source.close(io_mod.getIo());
+        const dest_name = try alloc.print("snapshot-{d}.tmp", .{size});
+        defer alloc.free(dest_name);
+        const metadata = try streamSourceToFile(&source, tmp.dir, dest_name, transfer_buffer_bytes * 3, .{});
+        try std.testing.expectEqual(size, metadata.size_bytes);
+        try std.testing.expectEqualStrings(media_type, metadata.media_type);
+
+        var hasher = Sha256.init(.{});
+        hasher.update(bytes[0..size]);
+        var digest: [Sha256.digest_length]u8 = undefined;
+        hasher.final(&digest);
+        const expected_hex = std.fmt.bytesToHex(digest, .lower);
+        try std.testing.expectEqualStrings(&expected_hex, metadata.digest_hex[0..]);
+
+        const dest_path = try std.Io.Dir.path.join(alloc, &.{ root, dest_name });
+        defer alloc.free(dest_path);
+        try verifySnapshotFileErr(dest_path, &expected_hex, media_type);
     }
 }
 
@@ -4040,6 +4101,67 @@ fn testCaptureFile(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir, name: []c
     const path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, name);
     errdefer alloc.free(path);
     return .{ .id = 1, .path = path, .media_type = try alloc.dupe(u8, media_type) };
+}
+
+test "FXC-2591: capture refuses an image path that is a FIFO, or a link to one, without waiting for a writer" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |through_link| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(root);
+        const fifo = try std.Io.Dir.path.joinZ(alloc, &.{ root, "image.fifo" });
+        defer alloc.free(fifo);
+        try testing_fifo.makeFifo(fifo.ptr);
+        const image_name = if (through_link) "link.png" else "image.fifo";
+        if (through_link) try tmp.dir.symLink(io_mod.getIo(), "image.fifo", "link.png", .{ .is_directory = false });
+        const image_path = try std.Io.Dir.path.join(alloc, &.{ root, image_name });
+        var attachment: types.ImageAttachment = .{
+            .id = 1,
+            .path = image_path,
+            .media_type = try alloc.dupe(u8, "image/png"),
+        };
+        defer types.freeImageAttachment(alloc, attachment);
+        const snapshot_dir = try testSnapshotDir(alloc, &tmp);
+        defer alloc.free(snapshot_dir);
+
+        var guard: testing_fifo.WriterGuard = .{};
+        try guard.start(fifo.ptr);
+        defer guard.finish();
+
+        const captured = captureImageSnapshot(alloc, &attachment, snapshot_dir);
+        if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+        try std.testing.expectError(error.NotRegularFile, captured);
+    }
+}
+
+test "FXC-2591: loading an image path that is a FIFO, or a link to one, refuses at once instead of waiting for a writer" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |through_link| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(root);
+        const fifo = try std.Io.Dir.path.joinZ(alloc, &.{ root, "image.fifo" });
+        defer alloc.free(fifo);
+        try testing_fifo.makeFifo(fifo.ptr);
+        if (through_link) try tmp.dir.symLink(io_mod.getIo(), "image.fifo", "link.png", .{ .is_directory = false });
+        const image_path = try std.Io.Dir.path.join(alloc, &.{ root, if (through_link) "link.png" else "image.fifo" });
+        defer alloc.free(image_path);
+
+        var guard: testing_fifo.WriterGuard = .{};
+        try guard.start(fifo.ptr);
+        defer guard.finish();
+
+        const loaded = loadUserImageAttachment(alloc, root, image_path);
+        if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+        if (loaded) |attachment| {
+            types.freeImageAttachment(alloc, attachment);
+            return error.TestUnexpectedResult;
+        } else |_| {}
+    }
 }
 
 test "capture keeps the original PNG even above the absolute pixel limit" {

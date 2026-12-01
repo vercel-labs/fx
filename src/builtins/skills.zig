@@ -3,6 +3,7 @@ const testing_allocator = @import("../core/shared/testing_allocator.zig");
 
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const io_mod = @import("../core/shared/io.zig");
+const testing_fifo = @import("../core/shared/testing_fifo.zig");
 const skill_commands = @import("../core/skills/skill_commands.zig");
 const skill_contract = @import("../core/skills/skill_contract.zig");
 const skill_runtime = @import("../core/skills/skill_runtime.zig");
@@ -330,7 +331,8 @@ fn installFromDirectoryWithMetadataReader(
     var root_dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), source_dir, .{ .iterate = true });
     defer root_dir.close(io_mod.getIo());
 
-    var maybe_root_file = root_dir.openFile(io_mod.getIo(), "SKILL.md", .{ .follow_symlinks = false }) catch |err| blk: {
+    var maybe_root_file: ?std.Io.File = io_mod.openExistingReadOnlyRegularFile(root_dir, "SKILL.md", .no_follow) catch |err| blk: {
+        if (err == error.DurablePathUnsafe) break :blk null;
         try propagateInstallOpenError(err);
         break :blk null;
     };
@@ -415,7 +417,7 @@ fn readInstallMetadataPrefix(alloc: Allocator, file: *std.Io.File) InstallMetada
     return try skill_contract.readMetadataPrefix(alloc, file, file_size);
 }
 
-fn propagateInstallOpenError(err: std.Io.File.OpenError) std.Io.File.OpenError!void {
+fn propagateInstallOpenError(err: anytype) @TypeOf(err)!void {
     return switch (err) {
         error.Canceled,
         error.Unexpected,
@@ -1774,6 +1776,33 @@ test "looksLikeInstallCommand trims and rejects non npx bunx commands" {
     try std.testing.expect(looksLikeInstallCommand("bunx skills add vercel-labs/agent-skills"));
     try std.testing.expect(!looksLikeInstallCommand("pnpm dlx skills add vercel-labs/agent-skills"));
     try std.testing.expect(!looksLikeInstallCommand("npx skills list"));
+}
+
+test "FXC-2591: installFromDirectory refuses a FIFO SKILL.md at once instead of waiting for a writer" {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "pack");
+    try tmp.dir.createDirPath(io_mod.getIo(), "dest");
+    const pack_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "pack");
+    defer alloc.free(pack_dir);
+    const dest_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "dest");
+    defer alloc.free(dest_dir);
+    const fifo = try std.Io.Dir.path.joinZ(alloc, &.{ pack_dir, "SKILL.md" });
+    defer alloc.free(fifo);
+    try testing_fifo.makeFifo(fifo.ptr);
+
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(fifo.ptr);
+    defer guard.finish();
+
+    var result = try installFromDirectory(alloc, dest_dir, pack_dir, "pack", null);
+    defer result.deinit(alloc);
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try std.testing.expectEqual(@as(usize, 0), result.installed.items.len);
 }
 
 test "installFromDirectory installs root skill using fallback when no frontmatter name exists" {

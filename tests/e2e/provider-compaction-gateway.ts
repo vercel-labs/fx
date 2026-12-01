@@ -141,10 +141,11 @@ function signedReasoning(family: Family | null, label: string, text: string): ob
 }
 
 /** A reply: a shell call that echoes, or the turn's final answer. `hold`
- * never answers; `overflow` refuses the request for its size; `length`
- * spends its output limit reasoning, with nothing to run or show, and reports
+ * never answers; `overflow` refuses the request for its size; `refused`
+ * refuses it with a 400 that fx does not send again; `length` spends its
+ * output limit reasoning, with nothing to run or show, and reports
  * `inputTokens` as the request's size. */
-export type StepReply = { kind: "tool"; text?: string } | { kind: "final"; text: string } | { kind: "hold" } | { kind: "overflow" } | { kind: "refuses_updates" } | { kind: "length"; inputTokens: number };
+export type StepReply = { kind: "tool"; text?: string } | { kind: "final"; text: string } | { kind: "hold" } | { kind: "overflow" } | { kind: "refused" } | { kind: "refuses_updates" } | { kind: "length"; inputTokens: number };
 
 /** The 400 the AI Gateway returns when the model's own provider fails and
  * a fallback that takes no effort update messages refuses the request. */
@@ -305,6 +306,7 @@ export function startProviderGateway(options: ProviderGatewayOptions) {
       return new Promise<Response>(() => {});
     }
     if (answer.kind === "refuses_updates") return updateRefusal(model);
+    if (answer.kind === "refused") return reject("The request was refused.");
     if (answer.kind === "overflow") {
       return Response.json({ error: { type: "invalid_request_error", code: "context_length_exceeded", message: "The request exceeds the context window." } }, { status: 400 });
     }

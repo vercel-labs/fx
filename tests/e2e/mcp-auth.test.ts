@@ -1320,6 +1320,43 @@ describe("MCP login", () => {
     }, 30_000);
   }
 
+  test("FXC-2595: fx mcp login waiting for a pasted address on a terminal stdin exits 129 when the terminal hangs up", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url);
+    const root = createRoot(auth);
+    const run = await runUntilTerminalHangsUp({
+      fxBin: FX_BIN,
+      argv: ["mcp", "login", "fixture"],
+      cwd: root.workspace,
+      env: fxChildEnv({ ...v2Env(root), FX_NO_OPEN_BROWSER: "1", FX_SOUND: "0" }),
+      needle: "Then paste the address",
+      stdin: "pty",
+      holdMs: 1_500,
+    });
+    expect(run).toMatchObject({ needleSeen: true, exitedWhileLive: false, killed: false, status: 129, stderr: "" });
+    expect(await statusOf(root)).toBe("not_started");
+  }, 30_000);
+
+  // `add` waits for the browser when it signs in, so a terminal that hangs up
+  // there must end the add as quietly as `login` does, and keep the server.
+  test("FXC-2595: fx mcp add exits 129 quietly when its terminal hangs up while it waits for the browser", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { registration: true });
+    const root = createRoot(auth, false, "http", auth.url, false);
+    rmSync(join(root.home, ".fx", "mcp.json"));
+    const run = await runUntilTerminalHangsUp({
+      fxBin: FX_BIN,
+      argv: ["mcp", "add", "fixture", auth.url],
+      cwd: root.workspace,
+      env: fxChildEnv({ ...baseEnv(root), DISPLAY: ":99", FX_SOUND: "0" }),
+      needle: "Approve in your browser.",
+      stdin: "pty",
+      holdMs: 1_500,
+    });
+    expect(run).toMatchObject({ needleSeen: true, exitedWhileLive: false, killed: false, status: 129, stderr: "" });
+    expect(readFileSync(join(root.home, ".fx", "mcp.json"), "utf8")).toContain("fixture");
+  }, 30_000);
+
   test("the next fx mcp login that signs in revokes a sign-out its server didn't confirm", async () => {
     upstream = startModernMcpHttpFixture("json");
     const options: { revokeStatus?: number } = { revokeStatus: 503 };

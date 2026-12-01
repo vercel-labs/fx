@@ -3974,6 +3974,12 @@ const App = struct {
         try AgentsAppRuntime.openMenu(self);
     }
 
+    /// Closes the menus that search with `agent`'s composer, its session
+    /// picker and the open its row runs too (`closeQueryMenus`).
+    pub fn closeQueryMenus(self: *App, agent: *agents.Agent, reason: []const u8) void {
+        _ = app_commands.Handlers(App).closeQueryMenus(self, agent, reason);
+    }
+
     pub fn closeAgentsMenu(self: *App) void {
         _ = AgentsAppRuntime.closeMenu(self);
     }

@@ -1507,6 +1507,101 @@ test "FXC-2336_U2: an equality-disclosure once with no recorded grants falls bac
     try std.testing.expectEqual(@as(u64, 7), grants.items[0].shell_epoch);
 }
 
+test "FXC-2592: a grant offer fallback traces write_file without the target path" {
+    try expectGrantOfferFallbackTrace(
+        .{ .write = .{
+            .path = @constCast(@as([]const u8, "/workspace/secret.txt")),
+            .content = @constCast(&[_]u8{}),
+        } },
+        "write_file",
+        "edit_file",
+    );
+}
+
+test "FXC-2592: a grant offer fallback traces edit_file without the target path" {
+    try expectGrantOfferFallbackTrace(
+        .{ .edit = .{
+            .path = @constCast(@as([]const u8, "/workspace/secret.txt")),
+            .old_string = @constCast(@as([]const u8, "before")),
+            .new_string = @constCast(@as([]const u8, "after")),
+        } },
+        "edit_file",
+        "write_file",
+    );
+}
+
+/// Runs the folder offer fallback for one file mutation. It checks that the
+/// offer's grants are appended, and that the trace names the tool and holds no path.
+fn expectGrantOfferFallbackTrace(
+    input: file_mutation_contract.FileMutationInput,
+    tool_name: []const u8,
+    other_tool_name: []const u8,
+) !void {
+    const target_path = "/workspace/secret.txt";
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const trace_path = try std.Io.Dir.path.join(arena, &.{ root, "trace.log" });
+
+    const items = [_]file_mutation_contract.EvaluatedPermissionTarget{.{
+        .kind = .target,
+        .disposition = .target_entry,
+        .path_end = target_path.len,
+        .expected_identity = null,
+        .rule = .none,
+        .session_grant_allowed = false,
+    }};
+    var folder_grant_tool = "edit".*;
+    var folder_grant_target = "/workspace/**".*;
+    const folder_grants = [_]PermissionGrant{.{
+        .shell_epoch = 0,
+        .tool_name = &folder_grant_tool,
+        .target_path = &folder_grant_target,
+    }};
+    // No exact grants are recorded and no read disclosure is needed, so the
+    // only grants available are the folder offer's.
+    const file_auth: file_mutation_contract.FileExecutionAuthorization = .{
+        .input = input,
+        .policy_targets = .{
+            .canonical_target_path = target_path,
+            .anchor = .{
+                .scope = .workspace,
+                .path_end = "/workspace".len,
+                .identity = .{ .device = 0, .inode = 0, .kind = .directory },
+                .relative_components = &.{},
+            },
+            .traversal_directories = &.{},
+            .items = &items,
+            .prompt_required = true,
+        },
+        .grant_offer = .{ .grants = &folder_grants, .scope = .workspace_files },
+    };
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(std.testing.allocator, trace_path, "permission");
+
+    var grants: std.ArrayList(PermissionGrant) = .empty;
+    try appendOnceFileMutationExecutionGrants(arena, &grants, file_auth, 0);
+    debug_trace.shutdown();
+
+    try std.testing.expectEqual(@as(usize, 1), grants.items.len);
+    try std.testing.expectEqualStrings("edit", grants.items[0].tool_name);
+    try std.testing.expectEqualStrings("/workspace/**", grants.items[0].target_path);
+
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", arena, .limited(1 << 16));
+    const line = try arena.print(
+        "event=file_once_grants_fallback tool_name={s} exact_grants=0 offer_grants=1 reason=no_exact_grants_recorded",
+        .{tool_name},
+    );
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, line));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, other_tool_name));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, target_path));
+}
+
 test "FXC-2434: dynamicToolReviewSchema returns OutOfMemory on allocation failure" {
     const DynamicFunctionTool = @import("../stream_provider.zig").DynamicFunctionTool;
     const tools = [_]DynamicFunctionTool{.{
