@@ -137,7 +137,11 @@ class ZigImportsTests(unittest.TestCase):
         self.write("src/locked.zig", 'const a = @import("a.zig");\n')
         self.add_compactor_check()
         (self.repo / "src" / "locked.zig").chmod(0)
-        if os.access(self.repo / "src" / "locked.zig", os.R_OK):
+        try:
+            (self.repo / "src" / "locked.zig").read_bytes()
+        except PermissionError:
+            pass
+        else:
             (self.repo / "src" / "locked.zig").chmod(0o644)
             self.skipTest("this user reads a file whatever its mode, as root does")
         try:
