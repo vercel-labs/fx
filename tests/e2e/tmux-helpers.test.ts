@@ -1415,7 +1415,14 @@ const CAUSE_ROW_CONNECTION_NAMES = [1, 5, 9, 16, 17, 48, 57, 64].map((length) =>
 );
 const CAUSE_ROW_BOUNDS = ["500 ms", "1234 ms", "120 s"] as const;
 const CAUSE_ROW_WIDTHS = [200, 120, 80, 60, 40, 32] as const;
-const STEERING_BANNERS = ["", "\n\n┋ follow-up steer", "\n\n┋ follow-up steer that wraps\n┋ onto a second line…"] as const;
+const STEERING_BANNERS = [
+  "",
+  "\n\n┋ follow-up steer",
+  "\n\n┋ follow-up steer that wraps\n┋ onto a second line…",
+  // No blank line before the banner, and a bare rail line.
+  "\n┋ follow-up steer",
+  "\n\n┋",
+] as const;
 
 function expiredWaitCause(name: string, bound: string): string {
   return `${name} did not send a first response within ${bound}; raise timeouts.first_response_ms`;
