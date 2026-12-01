@@ -126,17 +126,21 @@ Refresh(s) ==
     /\ UNCHANGED <<dir, everDeleted, logTurns, dropped>>
 
 \* A crash forgets every owed index write, and records which entries it left
-\* behind so a listing can tell "never owed" from "owed and lost".
+\* behind so a listing can tell "never owed" from "owed and lost". A config
+\* that models no turns (MaxTurns = 0) can lose no such write, so it keeps
+\* the earlier design's states exactly.
 Crash ==
     /\ \E s \in Ids : pending[s] # "none"
     /\ pending' = [s \in Ids |-> "none"]
-    /\ dropped' = dropped \cup {s \in Ids : pending[s] = "put"}
+    /\ dropped' = IF MaxTurns = 0 THEN dropped
+                   ELSE dropped \cup {s \in Ids : pending[s] = "put"}
     /\ UNCHANGED <<dir, index, everDeleted, logTurns>>
 
 \* list(): an entry whose log no longer matches it is read again and written
 \* from that log, so a listing never shows a time or a turn count the log
 \* does not hold (D107).
 Repair(s) ==
+    /\ MaxTurns > 0
     /\ s \in dropped
     /\ index' = Append(index, [id |-> s, op |-> "put", turns |-> logTurns[s]])
     /\ dropped' = dropped \ {s}

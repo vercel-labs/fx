@@ -144,7 +144,8 @@ MUTANTS = [
      '    /\\ UNCHANGED <<dir, index, everDeleted, dropped>>',
      "FreshListing"),
     ("Catalog", "a crash forgets which index writes it dropped",
-     '    /\\ dropped\' = dropped \\cup {s \\in Ids : pending[s] = "put"}',
+     '    /\\ dropped\' = IF MaxTurns = 0 THEN dropped\n'
+     '                   ELSE dropped \\cup {s \\in Ids : pending[s] = "put"}',
      "    /\\ dropped' = dropped",
      "FreshListing"),
     ("Lifecycle", "rename before fsync of line 1",
