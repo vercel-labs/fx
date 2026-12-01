@@ -159,6 +159,10 @@ pub const PermissionOutcome = struct {
     /// Owned by the allocator passed to the permission request.
     auto_review_result: ?auto_classifier.Result = null,
     auto_review_failure: ?auto_classifier.InvalidReason = null,
+    /// For an unavailable review: why no decision came, in words for the
+    /// person a prompt asks. Owned by the allocator passed to the permission
+    /// request.
+    review_explanation: ?[]const u8 = null,
 };
 
 pub const PermissionRequirement = enum {

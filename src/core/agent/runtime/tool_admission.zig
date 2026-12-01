@@ -32,7 +32,7 @@ const ToolExecutionResult = runtime_tool_contracts.ToolExecutionResult;
 const TerminalValidationDigest = [std.crypto.hash.sha2.Sha256.digest_length]u8;
 const PermissionActionId = [std.crypto.hash.sha2.Sha256.digest_length]u8;
 const max_turn_review_holds: usize = 64;
-const max_turn_unavailable_attempts: usize = 64;
+const max_turn_unavailable_reviews: usize = 64;
 const max_consecutive_malformed_argument_batches: usize = 3;
 
 const CachedReviewHold = struct {
@@ -48,10 +48,12 @@ const CachedReviewHold = struct {
 
 pub const TurnReviewCache = struct {
     holds: std.ArrayList(CachedReviewHold) = .empty,
-    /// Exact actions that already spent one unavailable reviewer attempt this
-    /// turn. This is an I/O budget, not a cached security decision.
-    unavailable_attempts: std.ArrayList(PermissionActionId) = .empty,
-    unavailable_budget_exhausted: bool = false,
+    /// Unavailable reviews this turn. An unavailable review is no security
+    /// judgment, and a reviewer that was down can be back, so the same
+    /// action may be reviewed again later in the turn. Each one spent I/O,
+    /// so the turn stops reviewing after `max_turn_unavailable_reviews`
+    /// (`tests/tla/auto_classifier/ReviewWait.tla` ReviewsAgain, TurnBounded).
+    unavailable_reviews: usize = 0,
 
     pub fn deinit(self: *TurnReviewCache, alloc: Allocator) void {
         for (self.holds.items) |entry| switch (entry.detail) {
@@ -59,7 +61,6 @@ pub const TurnReviewCache = struct {
             .evidence_incomplete => {},
         };
         self.holds.deinit(alloc);
-        self.unavailable_attempts.deinit(alloc);
         self.* = .{};
     }
 
@@ -74,15 +75,7 @@ pub const TurnReviewCache = struct {
             .review_caution, .review_evidence_incomplete => {},
             .review_unavailable => {
                 if (outcome.auto_review_failure == null) return;
-                if (self.unavailable_budget_exhausted) return;
-                const exact_id = permissionActionId(call);
-                for (self.unavailable_attempts.items) |entry| {
-                    if (std.mem.eql(u8, &entry, &exact_id)) return;
-                }
-                if (self.unavailable_attempts.items.len == max_turn_unavailable_attempts) return;
-                try self.unavailable_attempts.append(alloc, exact_id);
-                self.unavailable_budget_exhausted =
-                    self.unavailable_attempts.items.len == max_turn_unavailable_attempts;
+                if (self.unavailable_reviews < max_turn_unavailable_reviews) self.unavailable_reviews += 1;
                 return;
             },
             .user_denied, .auto_denied, .policy_denied, .permission_required => return,
@@ -115,13 +108,9 @@ pub const TurnReviewCache = struct {
         }
     }
 
-    pub fn reviewAttemptAvailable(self: *const TurnReviewCache, call: ToolCall) bool {
-        if (self.unavailable_budget_exhausted) return false;
-        const exact_id = permissionActionId(call);
-        for (self.unavailable_attempts.items) |entry| {
-            if (std.mem.eql(u8, &entry, &exact_id)) return false;
-        }
-        return true;
+    /// Whether the turn may still send an action to the reviewer.
+    pub fn reviewAttemptAvailable(self: *const TurnReviewCache) bool {
+        return self.unavailable_reviews < max_turn_unavailable_reviews;
     }
 
     pub fn cached(
@@ -148,6 +137,33 @@ pub const TurnReviewCache = struct {
             };
         }
         return null;
+    }
+};
+
+/// Shows on the host's status line that a safety review waits to try again
+/// (`permission_auto_classifier.WaitStatus`), where a model request's
+/// recovery shows its own waits. The review runs on the turn's thread.
+pub const ReviewWaitLine = struct {
+    deps: *const AgentRuntimeDeps,
+
+    pub fn status(self: *ReviewWaitLine) permission_auto_classifier.WaitStatus {
+        return .{ .context = self, .show_fn = show, .clear_fn = clear };
+    }
+
+    fn show(raw: *anyopaque, text: []const u8, try_number: usize) void {
+        const self: *ReviewWaitLine = @ptrCast(@alignCast(raw));
+        var line: types.RouteRecoveryStatus = .{ .kind = .waiting, .attempt = try_number };
+        const len = @min(text.len, line.text.bytes.len);
+        @memcpy(line.text.bytes[0..len], text[0..len]);
+        line.text.len = @intCast(len);
+        self.deps.push_route_recovery_status(self.deps.ctx, line) catch |err|
+            debug_trace.logf("permission", "event=auto_review_wait_status_dropped try={d} err={s}", .{ try_number, @errorName(err) });
+    }
+
+    fn clear(raw: *anyopaque) void {
+        const self: *ReviewWaitLine = @ptrCast(@alignCast(raw));
+        self.deps.push_event(self.deps.ctx, .clear_route_recovery_status) catch |err|
+            debug_trace.logf("permission", "event=auto_review_wait_status_clear_dropped err={s}", .{@errorName(err)});
     }
 };
 
@@ -712,15 +728,11 @@ test "turn review cache reuses only exact deterministic holds" {
         .name = wrapped.name,
         .arguments_json = wrapped.arguments_json,
     };
+    // An unavailable review is not kept: the same action is reviewed again.
     try std.testing.expect(cache.cached(repeated_unavailable) == null);
-    try std.testing.expect(!cache.reviewAttemptAvailable(repeated_unavailable));
-    try std.testing.expect(cache.reviewAttemptAvailable(.{
-        .id = "changed-unavailable",
-        .name = wrapped.name,
-        .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\"}",
-    }));
+    try std.testing.expect(cache.reviewAttemptAvailable());
     try std.testing.expectEqual(@as(usize, 1), cache.holds.items.len);
-    try std.testing.expectEqual(@as(usize, 1), cache.unavailable_attempts.items.len);
+    try std.testing.expectEqual(@as(usize, 1), cache.unavailable_reviews);
 
     const incomplete = ToolCall{
         .id = "incomplete",
@@ -781,40 +793,34 @@ test "turn review cache reuses only exact deterministic holds" {
     }) == null);
 }
 
-test "turn review cache closes after the unavailable transport budget" {
+test "the same action is reviewed again after an unavailable review until the turn's budget ends" {
     const alloc = std.testing.allocator;
     var cache: TurnReviewCache = .{};
     defer cache.deinit(alloc);
 
-    var arguments_buffer: [128]u8 = undefined;
-    for (0..max_turn_unavailable_attempts) |index| {
-        const arguments = try std.mem.print(
-            &arguments_buffer,
-            "{{\"action\":\"run\",\"command\":\"unknown-{d}\"}}",
-            .{index},
-        );
-        const call = ToolCall{
-            .id = "unavailable",
-            .name = "shell",
-            .arguments_json = arguments,
-        };
-        try std.testing.expect(cache.reviewAttemptAvailable(call));
+    const call = ToolCall{
+        .id = "unavailable",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"npm publish\"}",
+    };
+    for (0..max_turn_unavailable_reviews) |_| {
+        try std.testing.expect(cache.reviewAttemptAvailable());
+        try std.testing.expect(cache.cached(call) == null);
         try cache.remember(alloc, call, .{
             .decision = .deny,
             .denial_reason = .review_unavailable,
-            .auto_review_failure = .transport_timed_out,
+            .auto_review_failure = .transport_transient,
         });
     }
-
-    try std.testing.expectEqual(
-        max_turn_unavailable_attempts,
-        cache.unavailable_attempts.items.len,
-    );
-    try std.testing.expect(!cache.reviewAttemptAvailable(.{
-        .id = "after-budget",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\"}",
-    }));
+    try std.testing.expectEqual(max_turn_unavailable_reviews, cache.unavailable_reviews);
+    try std.testing.expect(!cache.reviewAttemptAvailable());
+    // A spent budget's own holds count no further.
+    try cache.remember(alloc, call, .{
+        .decision = .deny,
+        .denial_reason = .review_unavailable,
+        .auto_review_failure = .turn_review_budget_exhausted,
+    });
+    try std.testing.expectEqual(max_turn_unavailable_reviews, cache.unavailable_reviews);
 }
 
 /// Human denials retained only for the current agent turn. Entries use the

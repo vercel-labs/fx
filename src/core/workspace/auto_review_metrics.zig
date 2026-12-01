@@ -21,15 +21,38 @@ pub const max_action_len: usize = 240;
 /// Bytes kept of the reviewer's rationale.
 pub const max_rationale_len: usize = 1024;
 
-/// Sends kept for one review: a review and its confirming second review,
-/// each with one transport retry and one format retry.
-pub const max_attempts: usize = 6;
+/// Sends kept for one review, as the review's own log keeps them
+/// (`auto_classifier.AttemptLog.capacity`): two minutes of tries can send
+/// more, so the last kept send is the newest, and `attempts_omitted` counts
+/// the rest.
+pub const max_attempts: usize = 16;
+/// Bytes kept of a failed send's error name, such as `ConnectionRefused`.
+pub const max_error_name_len: usize = 40;
 
 /// What one send to the reviewer returned.
 pub const AttemptResult = enum(u8) { answered, malformed, timed_out, transient_failure, permanent_failure, call_failed, cancelled };
 
-/// One send to the reviewer: its result and how long it took.
-pub const Attempt = struct { result: AttemptResult, elapsed_ms: u32 };
+/// One send to the reviewer: its result, how long it took, and for a failed
+/// send what failed.
+pub const Attempt = struct {
+    result: AttemptResult,
+    elapsed_ms: u32,
+    error_name_buf: [max_error_name_len]u8 = @splat(0),
+    error_name_len: u8 = 0,
+    /// The reviewer's HTTP status, or 0 when none came.
+    http_status: u16 = 0,
+
+    pub fn init(result: AttemptResult, elapsed_ms: u32, error_name: []const u8, http_status: u16) Attempt {
+        var attempt: Attempt = .{ .result = result, .elapsed_ms = elapsed_ms, .http_status = http_status };
+        attempt.error_name_len = @intCast(copyInto(&attempt.error_name_buf, error_name));
+        return attempt;
+    }
+
+    /// The error or condition that failed the send; empty otherwise.
+    pub fn errorName(self: *const Attempt) []const u8 {
+        return self.error_name_buf[0..self.error_name_len];
+    }
+};
 
 pub const Outcome = enum(u8) {
     /// The reviewer cleared the action, and fx ran it.
@@ -74,6 +97,8 @@ pub const Review = struct {
     rationale_total_bytes: u32 = 0,
     attempts_buf: [max_attempts]Attempt = @splat(.{ .result = .answered, .elapsed_ms = 0 }),
     attempts_len: u8 = 0,
+    /// Sends the review made that `attempts` does not keep.
+    attempts_omitted: u16 = 0,
 
     pub fn callId(self: *const Review) []const u8 {
         return self.call_id_buf[0..self.call_id_len];
@@ -122,6 +147,7 @@ pub const Record = struct {
     reason: []const u8 = "",
     rationale: []const u8 = "",
     attempts: []const Attempt = &.{},
+    attempts_omitted: u16 = 0,
     at_ms: i64,
 };
 
@@ -206,6 +232,7 @@ fn fill(slot: *Review, input: Record) void {
     const kept = @min(input.attempts.len, max_attempts);
     @memcpy(slot.attempts_buf[0..kept], input.attempts[0..kept]);
     slot.attempts_len = @intCast(kept);
+    slot.attempts_omitted = input.attempts_omitted +| @as(u16, @intCast(@min(input.attempts.len - kept, std.math.maxInt(u16))));
 }
 
 /// Records one review. A review that did not clear also goes to the held
