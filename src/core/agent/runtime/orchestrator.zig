@@ -9,7 +9,6 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 // libfx's kernel loads no skills; its hosts send skills as instructions and host tools.
 const skills_built = !build_options.libfx_kernel;
-const builtin_tools_built = build_options.builtin_tools;
 const agent_steps = @import("../../config/agent_steps.zig");
 const context_limits = @import("../../config/context_limits.zig");
 const model_capabilities = @import("../../config/model_capabilities.zig");
@@ -3180,7 +3179,6 @@ fn toolboxRunSubject(
     advertised_tools: *[]const agent_stream_provider.DynamicFunctionTool,
     advertised_names: *[][]const u8,
 ) !?ToolCall {
-    if (!std.mem.eql(u8, call.name, toolbox.tool_name) or call.argument_integrity != .valid) return null;
     const run = (try toolbox.carriedCall(arena, call.name, call.arguments_json)) orelse return null;
     if (std.mem.eql(u8, run.name, toolbox.tool_name)) return null;
     if (run.arguments_from_text) debug_trace.logf("toolbox", "run arguments read from JSON text call={s} tool={s}", .{ call.id, run.name });
@@ -3229,8 +3227,8 @@ fn toolboxSubject(
     advertised_tools: *[]const agent_stream_provider.DynamicFunctionTool,
     advertised_names: *[][]const u8,
 ) !?ToolCall {
+    if (!toolbox.isCall(call.name) or call.argument_integrity != .valid) return null;
     if (try toolboxRunSubject(deps, arena, call, advertised_tools, advertised_names)) |subject| return subject;
-    if (call.argument_integrity != .valid) return null;
     const lookup = (try toolbox.lookupOf(arena, call, locations, servers, deps.tool_registry)) orelse return null;
     var marked = call;
     marked.toolbox_lookup = lookup;
@@ -7514,9 +7512,7 @@ fn toolboxMenu(
         if (execution.toolbox_menu) |menu| finalization.saved_toolbox_menu = .{ .text = try arena.dupe(u8, menu.text), .entries_hash = menu.entries_hash };
         finalization.toolbox_noted = execution.toolbox_noted;
     }
-    // The toolbox tool is one of fx's own tools, so a build without them,
-    // such as libfx, never advertises it and lists no menu.
-    if (!builtin_tools_built or !toolbox.isAdvertised(config.advertised_tool_names)) return null;
+    if (!toolbox.isAdvertised(config.advertised_tool_names)) return null;
     try agent.restoreToolboxMenu(arena, job.history, attempt);
     // Once the conversation keeps its menu, each entry's kind and name are
     // all a request needs: the change hash and the change note read only
