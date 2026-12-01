@@ -94,6 +94,7 @@ OUTSIDE_FX_TESTS = {
     "core/session_manager/session": "zig build test-session-manager",
     "core/session_manager/storage": "zig build test-session-manager",
     "core/session_manager/storage_fault": "zig build test-session-manager (hooks)",
+    "core/session_manager/testing_allocator": "zig build test-session-manager",
     "core/session_manager/trace": "zig build test-session-manager (hooks)",
     "fuzz_seed": "its own module in zig build test",
     "core/flight_recorder/lab": "zig build test-flight-recorder-lab",
