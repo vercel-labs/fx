@@ -1004,12 +1004,13 @@ test "a spawned owner connects right after signaling ready with no retry sleep" 
     owner_test_controls.on_ready_outcome = Harness.onReadyOutcome;
     owner_test_controls.sleep_ms_hook = Harness.onSleep;
     defer {
+        // Join the owner thread before clearing the hooks it reads.
+        Harness.cleanup(testing.io);
         owner_test_controls.spawn_hook = null;
         owner_test_controls.on_listening_hook = null;
         owner_test_controls.on_connect_attempt = null;
         owner_test_controls.on_ready_outcome = null;
         owner_test_controls.sleep_ms_hook = null;
-        Harness.cleanup(testing.io);
     }
 
     var woken: u8 = 0;

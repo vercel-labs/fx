@@ -539,8 +539,9 @@ pub const Client = struct {
                 .post => .POST,
                 .get => .GET,
                 .delete => .DELETE,
-            }, uri, with) catch {
+            }, uri, with) catch |err| {
                 if (with.connection) |kept| c.http.connection_pool.release(kept, c.io);
+                if (err == error.Canceled) return error.Canceled;
                 return null;
             };
             req.accept_encoding = identity_only;
@@ -564,9 +565,14 @@ pub const Client = struct {
     /// idle are closed here, before anything is sent on them, and so is
     /// every one kept when `fresh` is set or the client sat idle past
     /// `max_idle_ms`.
+    ///
+    /// A proxy changes none of this. The pool keeps a connection under the
+    /// host it reaches: a direct one under the server, and an HTTPS tunnel
+    /// under the server too, so both are found here. Plain http through
+    /// `http_proxy` is kept under the proxy's host, which this never asks
+    /// for, so a request that must take the proxy never gets a direct
+    /// connection here; `std.http` finds those itself.
     fn takeKept(c: *Client, uri: std.Uri, fresh: bool) Io.Cancelable!?*std.http.Client.Connection {
-        // Through a proxy, `std.http` finds its own.
-        if (c.http.http_proxy != null or c.http.https_proxy != null) return null;
         var host: [Io.net.HostName.max_len]u8 = undefined;
         const criteria = criteriaOf(uri, &host) orelse return null;
         const stale = fresh or c.markUsed() > c.options.max_idle_ms;
@@ -1398,6 +1404,59 @@ test "a kept connection the server reset or closed while idle isn't sent on agai
         try testing.expectEqual(@as(u32, 3), kept.connections.load(.monotonic));
         try testing.expectEqual(@as(u32, 3), kept.requests.load(.monotonic));
     }
+}
+
+/// Sends a request straight to its server, past the client's `http_proxy`,
+/// as fx's host does for a loopback server.
+fn bypassingRequest(client: *std.http.Client, method: std.http.Method, uri: std.Uri, options: std.http.Client.RequestOptions) host_api.RequestError!std.http.Client.Request {
+    var direct = options;
+    if (direct.connection == null) {
+        var host: [Io.net.HostName.max_len]u8 = undefined;
+        const to = criteriaOf(uri, &host) orelse return error.UriMissingHost;
+        direct.connection = try client.connectTcp(to.host, to.port, to.protocol);
+    }
+    return client.request(method, uri, direct);
+}
+
+test "with a proxy set, a kept connection to a server that goes direct is still checked before it is sent on" {
+    var unused_proxy: std.http.Client.Proxy = .{ .protocol = .plain, .host = .{ .bytes = "127.0.0.1" }, .port = 9, .authorization = null, .supports_connect = false };
+    for ([_]Drop{ .reset, .close }) |drop| {
+        var kept: Kept = undefined;
+        try kept.start(drop);
+        defer kept.stop();
+        var c: Client = undefined;
+        try c.init(testing.io, testing.allocator, .{ .url = kept.url, .proxy = .{ .http = &unused_proxy, .request = bypassingRequest } });
+        defer c.deinit();
+        try c.send(1, .post, "{}", &.{});
+        try testing.expectEqual(Ending.complete, try endingOf(&c));
+        // The server drops the connection after one answer.
+        try Io.sleep(testing.io, .fromMilliseconds(300), .awake);
+        try c.send(2, .post, "{}", &.{});
+        try testing.expectEqual(Ending.complete, try endingOf(&c));
+        try testing.expectEqual(@as(u32, 2), kept.connections.load(.monotonic));
+        try testing.expectEqual(@as(u32, 2), kept.requests.load(.monotonic));
+    }
+}
+
+fn canceledRequest(_: *std.http.Client, _: std.http.Method, _: std.Uri, _: std.http.Client.RequestOptions) host_api.RequestError!std.http.Client.Request {
+    return error.Canceled;
+}
+
+test "a request whose send path is canceled ends as a cancel, with no ending" {
+    var kept: Kept = undefined;
+    try kept.start(.keep);
+    defer kept.stop();
+    var c: Client = undefined;
+    try c.init(testing.io, testing.allocator, .{ .url = kept.url, .proxy = .{ .request = canceledRequest } });
+    defer c.deinit();
+    try c.send(1, .post, "{}", &.{});
+    // A cancel ends a request without a word: no `broken` ending comes.
+    while (true) switch (try c.next(300)) {
+        .ended => return error.TestUnexpectedEnding,
+        .timeout => break,
+        else => {},
+    };
+    try testing.expectEqual(@as(u32, 0), kept.requests.load(.monotonic));
 }
 
 test "a request whose send fails goes out once more, on a new connection, and reaches the server once" {

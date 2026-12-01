@@ -2202,15 +2202,17 @@ pub fn Runtime(comptime App: type) type {
         /// work an upgrade's restart would drop: main, another instance, or a
         /// subagent, each of which holds its queue while it yields
         /// (`requestYields`). A child also counts when a message from its
-        /// parent waits for it to start its next work. Null when none holds
-        /// any. Its name may use `buf`. Main loop only.
+        /// parent waits for it to start its next work, the child on screen
+        /// too: that message is in its host, which the upgrade's check of
+        /// the screen's own queue does not read. Null when none holds any.
+        /// Its name may use `buf`. Main loop only.
         pub fn queuedWorkElsewhere(app: *App, buf: []u8) ?[]const u8 {
             if (app.agent_on_screen != null and firstOpen(app) and app.main_agent.worker.queuedPromptCount() > 0) {
                 return noteName(app, null, buf);
             }
             for (app.child_agents.items) |child| {
-                if (child == app.agent_on_screen) continue;
-                if (child.agent.worker.queuedPromptCount() > 0 or childHasWaitingMessage(app, child)) return noteName(app, child, buf);
+                const queued = child != app.agent_on_screen and child.agent.worker.queuedPromptCount() > 0;
+                if (queued or childHasWaitingMessage(app, child)) return noteName(app, child, buf);
             }
             return null;
         }
@@ -2220,15 +2222,16 @@ pub fn Runtime(comptime App: type) type {
             return host.hasWaitingMessage(child.id);
         }
 
-        /// Whether the worker of child `child_id` is asked to stop for an
-        /// upgrade's restart. Read on the parent's thread under the authority
-        /// lock, which guards the list of children, as `reserveMessagePlace`
-        /// reads a receiver.
-        pub fn childRestarting(app: *App, child_id: []const u8) bool {
-            app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
-            defer app.permission_state.authority_mutex.unlock(io_mod.getIo());
-            const child = findChild(app, child_id) orelse return false;
-            return child.agent.worker.stopsForRestart();
+        /// Whether fx waits for its turns to stop for an upgrade's restart.
+        /// Ctrl+G asks main and every open agent to stop, and a cancel
+        /// clears them all (`requestYields`, `cancelYields`), so main's
+        /// request is the restart's, for a subagent not opened yet too. A
+        /// restart that waits for idle asks no agent, so a subagent takes
+        /// messages then, and the idle exit waits for them
+        /// (`queuedWorkElsewhere`). An atomic read, safe on the parent's
+        /// thread.
+        pub fn restartWaits(app: *App) bool {
+            return app.main_agent.worker.stopsForRestart();
         }
 
         /// Asks the running turns of main, the other instances, and the

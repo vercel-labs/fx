@@ -197,7 +197,7 @@ bun tests/tla/drivers/resume/driver.ts --walks 5 --self-check   # the TUI along 
 tests/tla/sdk/check.sh                                  # the SDK specs; writes the state graphs the drivers walk
 tests/tla/sdk/check-ui-order.sh                         # UiStreamOrder: its configs and their verdicts
 bun tests/tla/drivers/sdk/ui-order.ts                   # local() with slow chunk writes, checked by TLC
-bun tests/tla/drivers/drive.mjs send --walks 40         # one durable-session graph; see .github/workflows/ci.yml for the rest
+bun tests/tla/drivers/drive.mjs send --walks 40         # one durable-session graph; see scripts/sdk-model-check.sh for the rest
 bun tests/tla/drivers/drive-agents.mjs --walks 60       # agent routing
 bun tests/tla/drivers/drive-tenants.mjs --walks 60      # tenants in one process
 bun tests/tla/drivers/drive-steer.mjs ideal --walks 20  # steering; --stream-lag MS shows each stream line MS ms late

@@ -1029,6 +1029,10 @@ test "FXC-2261: doctor group probe retries PermissionDenied and settles on Proce
     try std.testing.expectEqual(true, try groupProbeSettled(error.ProcessNotFound));
 }
 
+test "FXC-2431: doctor group probe reports an unexpected kill error instead of settling" {
+    try std.testing.expectError(error.Unexpected, groupProbeSettled(error.Unexpected));
+}
+
 test "a child still running at the deadline is killed with its group and its waiter joined" {
     if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.heap.c_allocator;
@@ -1046,17 +1050,19 @@ test "a child still running at the deadline is killed with its group and its wai
     try std.testing.expect(probe.term.? == .signal);
     // Nothing is left in the child's group, once the system reaps the
     // grandchild it killed.
+    const settle_max_polls = 200;
+    const settle_poll_ms = 5;
     var left = true;
-    for (0..200) |_| {
+    for (0..settle_max_polls) |_| {
         std.posix.kill(-probe.pid, @fromBackingInt(@intCast(0))) catch |err| {
             if (try groupProbeSettled(err)) {
                 left = false;
                 break;
             }
-            io_mod.sleep(5 * std.time.ns_per_ms);
+            io_mod.sleep(settle_poll_ms * std.time.ns_per_ms);
             continue;
         };
-        io_mod.sleep(5 * std.time.ns_per_ms);
+        io_mod.sleep(settle_poll_ms * std.time.ns_per_ms);
     }
     try std.testing.expect(!left);
 }

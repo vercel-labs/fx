@@ -3537,7 +3537,7 @@ test.skipIf(!tmuxAvailable())("the app gives each turn only its own workspace_ca
     // Every line, superseded turns included: the race can supersede the
     // turn an answer streamed into.
     const text = readFileSync(join(storeRoot(fixture.home), id, "log.jsonl"), "utf8");
-    const lines = text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    const lines = parseCompleteJsonlLines<LogLine & { turn?: number }>(text);
     const committed = new Set(lines.filter((line) => line.kind === "turn_committed").map((line) => line.turn));
     expect(committed.size).toBe(3);
     // The prompts take their start and end captures in order, and each
