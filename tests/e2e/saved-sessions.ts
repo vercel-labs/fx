@@ -100,6 +100,16 @@ export function rewriteLogLines(home: string, id: string, edit: (head: string) =
   writeFileSync(path, sealed.join(""));
 }
 
+/// Makes session `id`'s log look as an fx from before the compaction count
+/// saved it: its request estimates have no count. Each count is blanked in
+/// place, since the log's lines keep their length.
+export function saveAsOlderFx(home: string, id: string) {
+  const counted = /("request_estimate":\{[^}]*?),"compaction_count":(\d+)/g;
+  expect(readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8")).toMatch(counted);
+  rewriteLogLines(home, id, (head) => head.replace(counted, (_match, estimate: string, count: string) => estimate + " ".repeat(`,"compaction_count":${count}`.length)));
+  expect(readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8")).not.toMatch(counted);
+}
+
 /// Every line of a session's log, superseded turns included: for a test that
 /// writes the fresh copies an older fx wrote.
 export function logLinesWithCopies(home: string, id: string): LogLine[] {

@@ -308,22 +308,36 @@ pub fn compact(alloc: Allocator, work: Allocator, request: Request) !?Result {
     var payload = summary.compacted;
     payload.toolbox_menu = request.toolbox_menu;
     payload.runtime_context = request.summary_runtime_context;
+    return try finished(arena, request.history, chosen_fx, payload, summary.text);
+}
 
+/// The result of a compaction that replaces the part of `history` before
+/// `chosen`'s cut with `payload`; `model_text` is what other models read in
+/// its place. Every compaction builds its result here, so its checkpoint
+/// counts the turns it keeps as a resume of the session counts them: a
+/// session that stays open reads the same turns as kept, both to repair
+/// their reasoning after a switch (`keptReasoningToRefold`) and to calibrate
+/// its requests (`Agent.restoreRequestTokenCalibration`).
+fn finished(
+    arena: *std.heap.ArenaAllocator,
+    history: []const types.HistoryTurn,
+    chosen: window.Window,
+    payload: checkpoint.Payload,
+    model_text: []const u8,
+) !Result {
+    const out = arena.allocator();
     return .{
         .arena = arena,
         .checkpoint = .{
             .summary = try checkpoint.encode(out, payload),
-            .removed_turn_count = chosen_fx.cut.turns,
-            .compaction_count = latestCompactionCount(request.history) + 1,
-            // The turns a resume of this session counts as kept, so a switch
-            // to a model that binds their reasoning repairs them in this
-            // process too (`keptReasoningToRefold`).
-            .kept_turns = chosen_fx.retained_history.len,
+            .removed_turn_count = chosen.cut.turns,
+            .compaction_count = latestCompactionCount(history) + 1,
+            .kept_turns = chosen.retained_history.len,
         },
-        .model_text = try out.dupe(u8, summary.text),
-        .retained_history = chosen_fx.retained_history,
-        .cut = chosen_fx.cut,
-        .tool_count = summary.compacted.tool_count,
+        .model_text = try out.dupe(u8, model_text),
+        .retained_history = chosen.retained_history,
+        .cut = chosen.cut,
+        .tool_count = payload.tool_count,
     };
 }
 
@@ -437,18 +451,7 @@ fn compactWithProvider(
     };
     payload.toolbox_menu = request.toolbox_menu;
     trace.info(trace_ctx, .provider_completed, "model={s} path=provider_block text_bytes={d} parts_bytes={d} turns={d} tools={d}", .{ caller.model, block.text.len, block.parts_json.len, exact.compacted.turn_count, exact.compacted.tool_count });
-    return .{
-        .arena = arena,
-        .checkpoint = .{
-            .summary = try checkpoint.encode(out, payload),
-            .removed_turn_count = chosen.cut.turns,
-            .compaction_count = latestCompactionCount(request.history) + 1,
-        },
-        .model_text = try out.dupe(u8, exact.text),
-        .retained_history = chosen.retained_history,
-        .cut = chosen.cut,
-        .tool_count = exact.compacted.tool_count,
-    };
+    return try finished(arena, request.history, chosen, payload, exact.text);
 }
 
 fn newestCheckpoint(history: []const types.HistoryTurn) ?types.HistoryTurn {
@@ -702,6 +705,54 @@ test "fx's own summary counts the raw turns it keeps, as a resumed session count
     defer everything.deinit();
     try std.testing.expectEqual(@as(usize, 0), everything.retained_history.len);
     try std.testing.expectEqual(@as(usize, 0), everything.checkpoint.kept_turns);
+}
+
+test "a provider's block counts the raw turns it keeps, as fx's own summary does" {
+    const Provider = struct {
+        fn capabilities(_: *anyopaque, _: []const u8) @import("../config/model_capabilities.zig").Capabilities {
+            return .{};
+        }
+
+        // fx's text of the compacted turns asks no model, so nothing is sent.
+        fn send(_: *anyopaque, alloc: Allocator, _: Call) CallError!Reply {
+            return .{ .failed = .{ .reason = .provider, .detail = try alloc.dupe(u8, "kind=bad_request") } };
+        }
+
+        fn writeBlock(_: *anyopaque, alloc: Allocator, _: ProviderCall) CallError!ProviderReply {
+            return .{ .block = .{ .provider = try alloc.dupe(u8, "gateway"), .text = try alloc.dupe(u8, "provider summary"), .parts_json = try alloc.dupe(u8, "[]") } };
+        }
+
+        fn appendNothing(_: Allocator, _: *std.ArrayList(types.ChatMessage), _: []const types.HistoryTurn) AppendMessagesError!void {}
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var unused: u8 = 0;
+    var cancel = std.atomic.Value(bool).init(false);
+    var history: [6]types.HistoryTurn = undefined;
+    for (&history) |*turn| turn.* = .{ .assistant = .{ .user = .{ .text = @constCast("question") }, .assistant = @constCast("answer") } };
+    var result = (try compact(std.testing.allocator, std.testing.allocator, .{
+        .history = &history,
+        .append_messages = Provider.appendNothing,
+        .size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000 },
+        .caller = .{
+            .context = &unused,
+            .vtable = &.{ .capabilities = Provider.capabilities, .send = Provider.send, .compact_with_provider = Provider.writeBlock },
+            .model = "openai/gpt-6.1-sol",
+            .provider = .gateway,
+            .credential_source = .ai_gateway_api_key,
+            .sends_after_conversation = true,
+            .provider_compaction = .openai,
+        },
+        .records = null,
+        .cancel_flag = &cancel,
+        .trace_ctx = .{},
+    })).?;
+    defer result.deinit();
+    try std.testing.expect((try checkpoint.providerBlock(arena_state.allocator(), result.checkpoint.summary)) != null);
+    try std.testing.expect(result.retained_history.len > 0);
+    // A session that stays open after the compaction reads the same kept
+    // turns as a resume of it (`Agent.restoreRequestTokenCalibration`).
+    try std.testing.expectEqual(result.retained_history.len, result.checkpoint.kept_turns);
 }
 
 test "a question's result gives the user's answers, not the questions" {
