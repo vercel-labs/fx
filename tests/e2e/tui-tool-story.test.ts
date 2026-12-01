@@ -26,6 +26,7 @@ import {
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
+  shellQuote,
 } from "./tmux-helpers";
 
 const TIMEOUT = 90_000;
@@ -397,7 +398,7 @@ test.skipIf(!tmuxAvailable())(
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
     const resumed = await TmuxSession.create({
-      cmd: `${FX_BIN} --resume last`,
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
       cwd: root.workspace,
       env: storyEnv(root, gateway),
       width: 110,
@@ -446,7 +447,7 @@ async function resumeStory(
   options: { ready?: RegExp; cwd?: string; target?: string; width?: number } = {},
 ) {
   const env = tape ? { ...storyEnv(root, gateway), FX_RECORD: tape } : storyEnv(root, gateway);
-  const resumed = await TmuxSession.create({ cmd: `${FX_BIN} --resume ${options.target ?? "last"}`, cwd: options.cwd ?? root.workspace, env, width: options.width ?? 110, height: 60 });
+  const resumed = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume ${options.target ?? "last"}`, cwd: options.cwd ?? root.workspace, env, width: options.width ?? 110, height: 60 });
   sessions.push(resumed);
   await resumed.waitForText(finalText, TIMEOUT);
   await resumed.waitForComposer(TIMEOUT);
@@ -628,7 +629,8 @@ function writesRawC1(tape: string): boolean {
 test.skipIf(!tmuxAvailable())(
   "a search row shows a control byte in its query as text, live, in Ctrl+O and after resume, at 120 and 40 columns",
   async () => {
-    const row = `● Searched ${CONTROL_QUERY_SHOWN}`;
+    // A search that keeps to no site names the web, and its query in quotes.
+    const row = `● Searched the web for ${CONTROL_QUERY_SHOWN}`;
     for (const width of [120, 40]) {
       const steps: StoryStep[] = [{
         at: 0,
@@ -642,8 +644,9 @@ test.skipIf(!tmuxAvailable())(
       const { root, gateway, session, pane, tape } = await runStory(steps, { prompt: "search the web", finalText: "Searched the web.", width, record: true });
       expect(paneLines(pane)).toContain(row);
       await session.sendKeys("C-o");
-      const full = await session.waitForText("esc close", TIMEOUT);
-      expect(full).toContain(`Searched ${CONTROL_QUERY_SHOWN}`);
+      // Ctrl+O wraps a line that does not fit, at a space.
+      const full = (await session.waitForText("esc close", TIMEOUT)).split("\n").map((line) => line.trim()).join(" ");
+      expect(full).toContain(`Searched the web for ${CONTROL_QUERY_SHOWN}`);
       await session.sendKeys("C-o");
       await session.waitForComposer(TIMEOUT);
       expect(writesRawC1(tape!)).toBe(false);
@@ -654,6 +657,196 @@ test.skipIf(!tmuxAvailable())(
       const { lines: resumedLines } = await resumeStory(root, gateway, "Searched the web.", resumedTape, { ready: /^● Searched /m, width });
       expect(resumedLines).toContain(row);
       expect(writesRawC1(resumedTape)).toBe(false);
+    }
+  },
+  TIMEOUT * 4,
+);
+
+/** Four searches a model kept to github.com, with "github" in each query too. */
+const GITHUB_QUERIES = [
+  "github zaubacorp scraper python Indian company registry MCA data CIN directors",
+  "github scraper import export shipment records bill of lading buyer supplier free open source India customs data",
+  "github open source Indian company data API MCA21 company master data free dataset OpenCorporates alternative",
+  "github free open source tool fetch web pages behind Cloudflare JavaScript challenge for AI agents (crawl4ai, firecrawl, camoufox)",
+];
+
+/** The rows of the group of GITHUB_QUERIES once they ran, by width; the header says "Searching" while they run. */
+const GITHUB_SEARCH_ROWS: Record<number, string[]> = {
+  120: [
+    "● Searched GitHub · 4 queries",
+    "├ zaubacorp scraper python Indian company registry MCA data CIN directors",
+    "├ scraper import export shipment records bill of lading buyer supplier free open source India customs data",
+    "├ open source Indian company data API MCA21 company master data free dataset OpenCorporates alternative",
+    "└ free open source tool fetch web pages behind Cloudflare JavaScript challenge for AI agents…",
+  ],
+  80: [
+    "● Searched GitHub · 4 queries",
+    "├ zaubacorp scraper python Indian company registry MCA data CIN directors",
+    "├ scraper import export shipment records bill of lading buyer supplier free…",
+    "├ open source Indian company data API MCA21 company master data free dataset…",
+    "└ free open source tool fetch web pages behind Cloudflare JavaScript challenge…",
+  ],
+  40: [
+    "● Searched GitHub · 4 queries",
+    "├ zaubacorp scraper python Indian…",
+    "├ scraper import export shipment…",
+    "├ open source Indian company data API…",
+    "└ free open source tool fetch web pages…",
+  ],
+};
+
+/** A provider's searches as one model reply: its calls, then its results and `finalText`. */
+function providerSearchEvents(tag: string, calls: Array<Record<string, unknown>>, finalText: string) {
+  const start = calls.flatMap((input, index) => [
+    { type: "tool-input-start", id: `${tag}_${index}`, toolName: "exa_search", providerExecuted: true },
+    { type: "tool-input-delta", id: `${tag}_${index}`, delta: JSON.stringify(input) },
+    { type: "tool-input-end", id: `${tag}_${index}` },
+    { type: "tool-call", toolCallId: `${tag}_${index}`, toolName: "exa_search", input, providerExecuted: true },
+  ]);
+  const end = [
+    ...calls.map((_, index) => ({
+      type: "tool-result",
+      toolCallId: `${tag}_${index}`,
+      toolName: "exa_search",
+      result: { results: [{ title: "scraper", url: "https://github.com/example/scraper" }] },
+      providerExecuted: true,
+    })),
+    { type: "text-delta", id: `${tag}_text`, delta: finalText },
+    { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+  ];
+  return { start, end };
+}
+
+/** The group headed by a line that starts with `lead`: its header and its tree rows. */
+function searchGroup(lines: string[], lead: string): string[] {
+  const start = lines.findIndex((line) => line.startsWith(lead));
+  if (start < 0) throw new Error(`no group that starts with ${lead} in:\n${lines.join("\n")}`);
+  const block = group(lines.slice(start), lines[start]);
+  return [block[0], ...treeRows(block)];
+}
+
+test.skipIf(!tmuxAvailable())(
+  "a group of provider searches kept to one site names the site and counts them, and each row shows its query's own words, live, while running, in Ctrl+O and after resume, at 120, 80 and 40 columns",
+  async () => {
+    const finalText = "I searched GitHub for scrapers.";
+    for (const width of [120, 80, 40]) {
+      const encoder = new TextEncoder();
+      const events = providerSearchEvents(`github_${width}`, GITHUB_QUERIES.map((query) => ({ query, num_results: 8, include_domains: ["github.com"] })), finalText);
+      let release = () => {};
+      let hold: ReturnType<typeof setInterval> | undefined;
+      const steps: StoryStep[] = [{
+        at: 0,
+        // The searches run until the test has read their running rows.
+        response: () => new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              const send = (event: object) => controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+              for (const event of events.start) send(event);
+              hold = setInterval(() => controller.enqueue(encoder.encode(": hold\n\n")), 50);
+              release = () => {
+                clearInterval(hold);
+                for (const event of events.end) send(event);
+                controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+                controller.close();
+              };
+            },
+            cancel() {
+              clearInterval(hold);
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        ),
+      }];
+      const root = createStoryRoot();
+      roots.push(root);
+      const gateway = startStoryGateway(steps);
+      gateways.push(gateway);
+      // Tall enough that Ctrl+O shows every search whole at 40 columns too.
+      const session = await TmuxSession.create({ cwd: root.workspace, env: storyEnv(root, gateway), width, height: 100 });
+      sessions.push(session);
+      await session.waitForComposer();
+      await session.sendText("check GitHub for scrapers");
+
+      const searching = [GITHUB_SEARCH_ROWS[width][0].replace("● Searched", "● Searching"), ...GITHUB_SEARCH_ROWS[width].slice(1)];
+      const running = await session.waitForPane((pane) => paneLines(pane).filter((line) => /^[├└] /.test(line)).length === GITHUB_QUERIES.length, TIMEOUT);
+      try {
+        expect(searchGroup(paneLines(running), "● Search")).toEqual(searching);
+      } finally {
+        release();
+      }
+      await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
+      const pane = await session.waitForComposer(TIMEOUT);
+      expect(searchGroup(paneLines(pane), "● Search")).toEqual(GITHUB_SEARCH_ROWS[width]);
+
+      // Ctrl+O names the site and all of each search's words, and its query
+      // row keeps the whole query as the model sent it, wrapped, though
+      // core's status cuts a query at 120 characters.
+      await session.sendKeys("C-o");
+      const full = (await session.waitForText("esc close", TIMEOUT)).split("\n").map((line) => line.trim()).join(" ");
+      for (const query of GITHUB_QUERIES) {
+        expect(full).toContain(`Searched GitHub for ${query.slice("github ".length)}`);
+        expect(full).toContain(`query: ${query}`);
+      }
+      expect(full).toContain('include_domains: ["github.com"]');
+      expect(full).not.toContain("“");
+      expect(full).not.toContain("...");
+      await session.sendKeys("C-o");
+      await session.waitForComposer(TIMEOUT);
+      await session.kill();
+      sessions.splice(sessions.indexOf(session), 1);
+
+      const { lines: resumedLines } = await resumeStory(root, gateway, finalText, undefined, { ready: /^● (Searched|Used) /m, width });
+      expect(searchGroup(resumedLines, "● ")).toEqual(GITHUB_SEARCH_ROWS[width]);
+    }
+  },
+  TIMEOUT * 6,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a single provider search names its site or the web, and one made twice shows once with its calls counted, live and after resume",
+  async () => {
+    const finalText = "Searched the web.";
+    const scenarios = [
+      { calls: [{ query: "zaubacorp scraper python", include_domains: ["github.com"] }], row: "● Searched GitHub for zaubacorp scraper python" },
+      { calls: [{ query: "zig 0.17 release notes" }], row: "● Searched the web for zig 0.17 release notes" },
+      {
+        calls: [{ query: "zig 0.17 release notes", include_domains: ["github.com"] }, { query: "zig 0.17 release notes", include_domains: ["github.com"] }],
+        row: "● Searched GitHub for zig 0.17 release notes · 2 calls",
+      },
+    ];
+    for (const [index, scenario] of scenarios.entries()) {
+      const events = providerSearchEvents(`single_${index}`, scenario.calls, finalText);
+      const steps: StoryStep[] = [{ at: 0, response: () => fakeGatewaySse([...events.start, ...events.end]) }];
+      const { root, gateway, session, pane } = await runStory(steps, { prompt: "search the web", finalText, width: 120 });
+      expect(searchGroup(paneLines(pane), "● Search")).toEqual([scenario.row]);
+      await session.kill();
+      sessions.splice(sessions.indexOf(session), 1);
+      const { lines: resumedLines } = await resumeStory(root, gateway, finalText, undefined, { ready: /^● (Searched|Used) /m, width: 120 });
+      expect(searchGroup(resumedLines, "● ")).toEqual([scenario.row]);
+    }
+  },
+  TIMEOUT * 6,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a provider search with a long query keeps its site, live and after resume",
+  async () => {
+    const finalText = "Searched the web.";
+    // One long word, and words with spaces, as a model writes a query.
+    for (const query of ["x".repeat(600), "zig ".repeat(150).trimEnd()]) {
+      const events = providerSearchEvents(`long_${query.length}`, [{ query, include_domains: ["github.com"] }], finalText);
+      const steps: StoryStep[] = [{ at: 0, response: () => fakeGatewaySse([...events.start, ...events.end]) }];
+      const { root, gateway, session, pane } = await runStory(steps, { prompt: "search the web", finalText, width: 120 });
+      // The row keeps its site and is cut at a word end; one word too long
+      // for the row is cut at the edge.
+      const row = query.includes(" ")
+        ? `● Searched GitHub for ${"zig ".repeat(24).trimEnd()}…`
+        : `● Searched GitHub for ${query}`.slice(0, 119) + "…";
+      expect(searchGroup(paneLines(pane), "● Search")).toEqual([row]);
+      await session.kill();
+      sessions.splice(sessions.indexOf(session), 1);
+      const { lines: resumedLines } = await resumeStory(root, gateway, finalText, undefined, { ready: /^● Search/m, width: 120 });
+      expect(searchGroup(resumedLines, "● ")).toEqual([row]);
     }
   },
   TIMEOUT * 4,
@@ -745,7 +938,7 @@ test.skipIf(!tmuxAvailable())(
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
     const resumed = await TmuxSession.create({
-      cmd: `${FX_BIN} --resume last`,
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
       cwd: root.workspace,
       env: storyEnv(root, gateway),
       width: 110,
@@ -776,7 +969,7 @@ test.skipIf(!tmuxAvailable())(
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
     const resumed = await TmuxSession.create({
-      cmd: `${FX_BIN} --resume last`,
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
       cwd: root.workspace,
       env: storyEnv(root, gateway),
       width: 110,
@@ -808,7 +1001,7 @@ test.skipIf(!tmuxAvailable())(
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
     const resumed = await TmuxSession.create({
-      cmd: `${FX_BIN} --resume last`,
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
       cwd: root.workspace,
       env: storyEnv(root, gateway),
       width: 110,
@@ -839,7 +1032,7 @@ test.skipIf(!tmuxAvailable())(
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
     const resumed = await TmuxSession.create({
-      cmd: `${FX_BIN} --resume last`,
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
       cwd: root.workspace,
       env: storyEnv(root, gateway),
       width: 110,
@@ -869,7 +1062,7 @@ test.skipIf(!tmuxAvailable())(
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
     const resumed = await TmuxSession.create({
-      cmd: `${FX_BIN} --resume last`,
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
       cwd: root.workspace,
       env: storyEnv(root, gateway),
       width: 110,
@@ -901,7 +1094,7 @@ test.skipIf(!tmuxAvailable())(
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
     const resumed = await TmuxSession.create({
-      cmd: `${FX_BIN} --resume last`,
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
       cwd: root.workspace,
       env: storyEnv(root, gateway),
       width: 110,
@@ -947,7 +1140,7 @@ test.skipIf(!tmuxAvailable())(
     const resumedRows: Array<[number, string]> = [[110, ran], [40, "● Ran +8, sh wait.sh · 12 calls ✓"]];
     for (const [width, row] of resumedRows) {
       const resumed = await TmuxSession.create({
-        cmd: `${FX_BIN} --resume last`,
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
         cwd: root.workspace,
         env: storyEnv(root, gateway),
         width,
@@ -979,7 +1172,7 @@ test.skipIf(!tmuxAvailable())(
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
     const resumed = await TmuxSession.create({
-      cmd: `${FX_BIN} --resume last`,
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
       cwd: root.workspace,
       env: storyEnv(root, gateway),
       width: 110,
@@ -1013,7 +1206,7 @@ test.skipIf(!tmuxAvailable())(
     sessions.splice(sessions.indexOf(session), 1);
     const resumeStarted = Date.now();
     const resumed = await TmuxSession.create({
-      cmd: `${FX_BIN} --resume last`,
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
       cwd: root.workspace,
       env: storyEnv(root, gateway),
       width: 110,
@@ -1089,7 +1282,7 @@ test.skipIf(!tmuxAvailable())(
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
     const resumed = await TmuxSession.create({
-      cmd: `${FX_BIN} --resume last`,
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
       cwd: root.workspace,
       env: storyEnv(root, gateway),
       width: 110,
@@ -1150,7 +1343,7 @@ test.skipIf(!tmuxAvailable())(
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
     const resumed = await TmuxSession.create({
-      cmd: `${FX_BIN} --resume last`,
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
       cwd: root.workspace,
       env: storyEnv(root, gateway),
       width: 110,
@@ -1203,7 +1396,7 @@ test.skipIf(!tmuxAvailable())(
       await session.kill();
       sessions.splice(sessions.indexOf(session), 1);
       const resumed = await TmuxSession.create({
-        cmd: `${FX_BIN} --resume last`,
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
         cwd: root.workspace,
         env: storyEnv(root, gateway),
         width,
@@ -1398,7 +1591,7 @@ test.skipIf(!tmuxAvailable())(
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
     const resumed = await TmuxSession.create({
-      cmd: `${FX_BIN} --resume last`,
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
       cwd: root.workspace,
       env: storyEnv(root, gateway),
       width: 110,
@@ -1579,7 +1772,7 @@ test.skipIf(!tmuxAvailable())(
 
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
-    const resumed = await TmuxSession.create({ cmd: `${FX_BIN} --resume last`, cwd: root.workspace, env: storyEnv(root, gateway), width: 110, height: 60 });
+    const resumed = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume last`, cwd: root.workspace, env: storyEnv(root, gateway), width: 110, height: 60 });
     sessions.push(resumed);
     await resumed.waitForText("AGAIN_DONE", TIMEOUT);
     const resumedRows = paneLines(await resumed.waitForComposer(TIMEOUT)).filter((line) => /^(●|├|└) /.test(line));
@@ -1708,7 +1901,7 @@ test.skipIf(!tmuxAvailable())(
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
     const resumed = await TmuxSession.create({
-      cmd: `${FX_BIN} --resume last`,
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
       cwd: root.workspace,
       env: storyEnv(root, gateway),
       width: 110,
@@ -1779,7 +1972,7 @@ test.skipIf(!tmuxAvailable())(
 
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
-    const resumed = await TmuxSession.create({ cmd: `${FX_BIN} --resume last`, cwd: root.workspace, env: storyEnv(root, gateway), width: 110, height: 60 });
+    const resumed = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume last`, cwd: root.workspace, env: storyEnv(root, gateway), width: 110, height: 60 });
     sessions.push(resumed);
     await resumed.waitForText("LANDED", TIMEOUT);
     expect(paneLines(await resumed.waitForComposer(TIMEOUT)).filter((line) => /^(●|├|└) /.test(line))).toEqual(live);
@@ -1835,7 +2028,7 @@ async function landerWaitStory(prompt: string, calls: Array<() => Response>) {
 
   await session.kill();
   sessions.splice(sessions.indexOf(session), 1);
-  const resumedSession = await TmuxSession.create({ cmd: `${FX_BIN} --resume last`, cwd: root.workspace, env: storyEnv(root, gateway), width: 110, height: 60 });
+  const resumedSession = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume last`, cwd: root.workspace, env: storyEnv(root, gateway), width: 110, height: 60 });
   sessions.push(resumedSession);
   await resumedSession.waitForText("LANDED", TIMEOUT);
   const resumed = paneLines(await resumedSession.waitForComposer(TIMEOUT)).filter((line) => /^(●|├|└) /.test(line));
@@ -1958,7 +2151,7 @@ test.skipIf(!tmuxAvailable())(
       .filter((line: any) => line.kind === "item" && line.type === "cancelled_wait");
     expect(items.map((line: any) => line.data)).toEqual([{ call_id: "wait_2", subagents: "lander" }]);
 
-    const resumed = await TmuxSession.create({ cmd: `${FX_BIN} --resume last`, cwd: root.workspace, env: storyEnv(root, gateway), width: 110, height: 60 });
+    const resumed = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume last`, cwd: root.workspace, env: storyEnv(root, gateway), width: 110, height: 60 });
     sessions.push(resumed);
     await resumed.waitForText("LANDED", TIMEOUT);
     expect(toolLines(await resumed.waitForComposer(TIMEOUT))).toEqual(live);
@@ -2016,7 +2209,7 @@ test.skipIf(!tmuxAvailable())(
     expect(live).toContain("● Message from lander");
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
-    const resumed = await TmuxSession.create({ cmd: `${FX_BIN} --resume last`, cwd: root.workspace, env: storyEnv(root, gateway), width: 110, height: 60 });
+    const resumed = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume last`, cwd: root.workspace, env: storyEnv(root, gateway), width: 110, height: 60 });
     sessions.push(resumed);
     await resumed.waitForText("LANDED", TIMEOUT);
     expect(paneLines(await resumed.waitForComposer(TIMEOUT)).filter((line) => /^(●|├|└) /.test(line))).toEqual(live);
@@ -2080,7 +2273,7 @@ test.skipIf(!tmuxAvailable())(
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
     const resumed = await TmuxSession.create({
-      cmd: `${FX_BIN} --resume last`,
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
       cwd: root.workspace,
       env: storyEnv(root, gateway),
       width: 110,
@@ -2121,7 +2314,7 @@ test.skipIf(!tmuxAvailable())(
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
     const resumed = await TmuxSession.create({
-      cmd: `${FX_BIN} --resume last`,
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
       cwd: root.workspace,
       env: storyEnv(root, gateway),
       width: 110,
@@ -2295,3 +2488,117 @@ for (const [label, replies, ids] of CALL_ID_CASES) {
     TIMEOUT,
   );
 }
+
+test.skipIf(!tmuxAvailable())(
+  "FXC-2245: TUI row, Ctrl+O, and resume show plain failure text while model, fx ask, and literal entities stay untouched",
+  async () => {
+    const root = createStoryRoot();
+    roots.push(root);
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission_mode: "auto", permission: {} }));
+    writeFileSync(join(root.workspace, "sample.txt"), "hello\n");
+    const finalText = "FXC2245_TUI_DONE";
+    const gateway = startFakeGateway([
+      fakeGatewaySse([
+        { type: "tool-call", toolCallId: "call_read_quote", toolName: "read_file", input: { path: 'nowhere"dir' } },
+        TOOL_CALLS_FINISH,
+      ]),
+      fakeGatewayFinalText("FXC2245_READ_DONE"),
+      fakeGatewaySse([
+        { type: "tool-call", toolCallId: "call_fetch_quote", toolName: "web_fetch", input: { url: "https://example.com", 'bad"field': 1 } },
+        TOOL_CALLS_FINISH,
+      ]),
+      fakeGatewayFinalText("FXC2245_FETCH_DONE"),
+      fakeGatewaySse([
+        {
+          type: "tool-call",
+          toolCallId: "call_edit_entity",
+          toolName: "edit_file",
+          input: {
+            path: "sample.txt",
+            old_string: "literal &quot; missing",
+            new_string: "next",
+          },
+        },
+        TOOL_CALLS_FINISH,
+      ]),
+      fakeGatewayFinalText(finalText),
+    ]);
+    gateways.push(gateway);
+
+    const env = { ...storyEnv(root, gateway), FX_PERMISSION_MODE: "auto" };
+    const session = await TmuxSession.create({
+      cwd: root.workspace,
+      env,
+      width: 120,
+      height: 60,
+    });
+    sessions.push(session);
+    await session.waitForComposer();
+    await session.sendText("Check missing read.");
+    await session.waitForText("FXC2245_READ_DONE", TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+
+    await session.sendText("Check bad fetch field.");
+    await session.waitForText("FXC2245_FETCH_DONE", TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+
+    await session.sendText("Check literal entity edit.");
+    await session.waitForText(finalText, TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+
+    // Ctrl+O detail shows plain quote for read_file & web_fetch and leaves edit_file's literal &quot; untouched.
+    await session.sendKeys("C-o");
+    const detail = await session.waitForText("esc close", TIMEOUT);
+    expect(detail).toContain('Path not found: nowhere"dir');
+    expect(detail).toContain('web_fetch field "bad"field" is not allowed');
+    expect(detail).not.toContain("nowhere&quot;dir");
+    expect(detail).not.toContain("bad&quot;field");
+    expect(detail).toContain("literal &quot; missing");
+
+    // Model still receives scalar-encoded nowhere&quot;dir and bad&quot;field.
+    expect(gateway.requests.length).toBeGreaterThanOrEqual(4);
+    expect(gateway.requests[1]!.body).toContain("Path not found: nowhere&quot;dir");
+    expect(gateway.requests[1]!.body).not.toContain('Path not found: nowhere"dir');
+    expect(gateway.requests[3]!.body).toContain("web_fetch field \\\"bad&quot;field\\\" is not allowed");
+
+    await session.kill();
+    sessions.splice(sessions.indexOf(session), 1);
+
+    // Resumed TUI Ctrl+O shows plain quote for read_file & web_fetch as well.
+    const { resumed } = await resumeStory(root, gateway, finalText, undefined, {
+      ready: /FXC2245_TUI_DONE/,
+      width: 120,
+      height: 60,
+    });
+    await resumed.sendKeys("C-o");
+    const resumedDetail = await resumed.waitForText("esc close", TIMEOUT);
+    expect(resumedDetail).toContain('Path not found: nowhere"dir');
+    expect(resumedDetail).toContain('web_fetch field "bad"field" is not allowed');
+    expect(resumedDetail).not.toContain("nowhere&quot;dir");
+    expect(resumedDetail).not.toContain("bad&quot;field");
+
+    // fx ask output stays unchanged (same JSON summary; model still sees scalar-encoded nowhere&quot;dir).
+    const askGateway = startFakeGateway([
+      fakeGatewayToolCall("call_ask_read", "read_file", { path: 'nowhere"dir' }),
+      fakeGatewayFinalText("FXC2245_ASK_DONE"),
+    ]);
+    gateways.push(askGateway);
+    const askRoot = createStoryRoot();
+    roots.push(askRoot);
+    const askRun = await runFx(["ask", "--json", "Run glob"], {
+      cwd: askRoot.workspace,
+      env: { ...storyEnv(askRoot, askGateway), FX_PERMISSION_MODE: "auto" },
+    });
+    expect(askRun.code).toBe(0);
+    expect(JSON.parse(askRun.stdout)).toMatchObject({
+      output: "FXC2245_ASK_DONE",
+      final_output: "FXC2245_ASK_DONE",
+      exit_code: 0,
+      tool_calls: [{ name: "read_file", status: "error" }],
+    });
+    expect(askGateway.requests.length).toBeGreaterThanOrEqual(2);
+    expect(askGateway.requests[1]!.body).toContain("Path not found: nowhere&quot;dir");
+    expect(askGateway.requests[1]!.body).not.toContain('Path not found: nowhere"dir');
+  },
+  TIMEOUT,
+);

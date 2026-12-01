@@ -25,6 +25,7 @@ import {
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
+  shellQuote,
 } from "./tmux-helpers";
 
 const TIMEOUT = 30_000;
@@ -232,7 +233,7 @@ async function seedRealSession(paths: Paths, config: Config): Promise<IndexedSum
   let session: TmuxSession | null = null;
   try {
     session = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       cwd: realpathSync(paths.workspace),
       env: {
         ...gatewayEnv(paths.home, gateway),
@@ -520,7 +521,7 @@ async function runStress(config: Config): Promise<Paths> {
     rmSync(cachePath, { force: true });
     const buildStarted = performance.now();
     session = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       cwd: realpathSync(paths.workspace),
       env: { ...gatewayEnv(paths.home, gateway), FX_TRACE_LOG: paths.trace, FX_TRACE_SCOPES: "core,session" },
       stderrPath: paths.stderr, width: 112, height: 32, minimumHistoryLines: 50_000,
@@ -543,7 +544,7 @@ async function runStress(config: Config): Promise<Paths> {
     writeFileSync(paths.stderr, "");
     const coldStarted = performance.now();
     session = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       cwd: realpathSync(paths.workspace),
       env: {
         ...gatewayEnv(paths.home, gateway),

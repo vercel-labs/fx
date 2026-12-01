@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
@@ -15,6 +15,7 @@ import {
   tmuxAvailable,
   turnSettled,
   hasEmptyComposer,
+  shellQuote,
 } from "./tmux-helpers";
 
 // One fx process hosting several identical fx instances: each has its own
@@ -218,7 +219,7 @@ async function withHost(
   let session: TmuxSession | null = null;
   try {
     session = await TmuxSession.create({
-      cmd: options.args ? `${JSON.stringify(FX_BIN)} ${options.args}` : FX_BIN,
+      cmd: options.args ? `${JSON.stringify(FX_BIN)} ${options.args}` : shellQuote(FX_BIN),
       cwd: workspace,
       env: {
         HOME: home,
@@ -811,6 +812,60 @@ describe.skipIf(!tmuxAvailable())("shell approval grants across instances", () =
       });
     },
     TIMEOUT,
+  );
+});
+
+describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
+  test(
+    "only the first instance offers the monitor tool, since the loop runs only its monitors",
+    async () => {
+      const bodies = await withHost(echoMarker, { instances: 2, settings: { experimental: { monitor: true } } }, async ({ session }) => {
+        await promptMarker(session, "MONITOR_FIRST");
+        await switchAgent(session, 2);
+        await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+        await session.waitForComposer(15_000);
+        await promptMarker(session, "MONITOR_SECOND");
+      });
+      // Title requests carry the marker too, but no tools.
+      const requestFor = (marker: string) => bodies.find((body) => toolNames(body).length > 0 && userTexts(body).at(-1)?.includes(marker))!;
+      expect(toolNames(requestFor("MONITOR_FIRST"))).toContain("monitor");
+      expect(toolNames(requestFor("MONITOR_SECOND"))).not.toContain("monitor");
+      expect(toolNames(requestFor("MONITOR_SECOND"))).toContain("shell");
+    },
+    120_000,
+  );
+
+  test(
+    "/close on the first instance removes its monitor record, so a later resume reports no restart",
+    async () => {
+      // The model starts one long monitor, then answers once the start is back.
+      const startThenAnswer = (body: string): Response =>
+        answered(body)
+          ? text("monitor_started", "MONITOR_CLOSE_STARTED")
+          : call("start_monitor", "monitor", { action: "start", command: "sleep 600", label: "sleeper" });
+      await withHost(startThenAnswer, {
+        instances: 2,
+        settings: { experimental: { monitor: true } },
+        env: { FX_PERMISSION_MODE: "full-access" },
+      }, async ({ home, session }) => {
+        await session.sendText("MONITOR_CLOSE start it");
+        await session.waitForReplyAndTurnEnd("MONITOR_CLOSE_STARTED", 30_000);
+        const id = sessionHolding(home, "MONITOR_CLOSE_STARTED");
+        expect(id).not.toBeNull();
+        const record = join(home, ".fx", "monitors", `${id}.json`);
+        const deadline = Date.now() + 15_000;
+        while (!existsSync(record)) {
+          if (Date.now() > deadline) throw new Error(`no monitor record at ${record}`);
+          await Bun.sleep(50);
+        }
+        await session.sendText("/close");
+        await session.waitForPane((pane) => !/fx 1\/2/.test(pane) && !pane.includes("1 monitor"), 15_000);
+        await session.waitForComposer(15_000);
+        expect(existsSync(record)).toBe(false);
+        expect(existsSync(join(home, ".fx", "monitors", id!))).toBe(false);
+      });
+    },
+    120_000,
   );
 });
 
@@ -2027,6 +2082,43 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
           await session.waitForPane(() => hostRecords(home).some((ids) => ids.length === 2 && !ids.includes(a!)), 15_000);
         });
         expect(c).not.toBeNull();
+      } finally {
+        cleanupIsolatedTestHome(home);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "an in-app /resume after an Esc on the startup picker into a conversation that saves no session brings back one session",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-picker-esc-")));
+      const sessions = join(home, ".fx", "sessions");
+      const aside = join(home, ".fx", "sessions-aside");
+      try {
+        await saveGroup(home, workspace);
+        await withHost(answerByLetter, { args: "-r", reuse: { home, workspace } }, async ({ session }) => {
+          await session.waitForPane((pane) => pane.includes("Sessions 3"), 30_000);
+          // With the store unusable, the Esc leaves a conversation that
+          // saves no session.
+          renameSync(sessions, aside);
+          writeFileSync(sessions, "not a folder\n");
+          await session.sendKeys("Escape");
+          await session.waitForText("continuing non-durably", 15_000);
+          rmSync(sessions);
+          renameSync(aside, sessions);
+          await session.sendText("/resume");
+          await session.waitForPane((pane) => /Sessions \d+/.test(pane), 15_000);
+          await session.sendLiteralText("HOST_C");
+          await session.waitForPane((pane) => pane.includes("Sessions 1"), 15_000);
+          await session.sendKeys("Enter");
+          const pane = await session.waitForPane((value) => value.includes("HOST_ANSWER_C"), 30_000);
+          expect(pane).not.toMatch(/fx \d+\/\d+/);
+          await Bun.sleep(500);
+          expect(await session.capturePane()).not.toMatch(/fx \d+\/\d+/);
+        });
       } finally {
         cleanupIsolatedTestHome(home);
         rmSync(workspace, { recursive: true, force: true });

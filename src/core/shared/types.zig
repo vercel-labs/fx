@@ -553,8 +553,8 @@ pub fn plainErrorText(raw: []const u8, buf: []u8) []const u8 {
         // A write to fx's own stdout or stderr, which a command reports in
         // place of `WriteFailed` (`cli_surface.runIfRequested`).
         .{ "OutputWriteFailed", "couldn't write the output" },
-        // A turn that needed a new summary a PreCompact hook blocked.
-        .{ "CompactionBlockedByHook", "a hook blocked the summary this session needs" },
+        // A turn that needed a new summary a PreCompact hook stopped, whether it denied or had changed since trust.
+        .{ "CompactionBlockedByHook", "a PreCompact hook stopped the summary this session needs" },
     };
     inline for (pairs) |pair| {
         if (std.mem.eql(u8, raw, pair[0])) return pair[1];
@@ -1356,6 +1356,9 @@ pub const PersistedToolResult = struct {
     /// What the saved call a `read_tool_result` call reopened did, which a v2
     /// session saves as an item of its own beside the result (D105). Owned.
     opened_record: ?OpenedRecord = null,
+    /// Plain human-facing output when it differs from the scalar-encoded
+    /// model `output`, saved as a separate v2 `tool_display_output` item. Owned.
+    display_output: ?[]u8 = null,
 };
 
 /// What the saved tool call a `read_tool_result` call reopened by its record
@@ -1630,6 +1633,8 @@ pub const ToolResultMemory = struct {
     /// Where an admitted shell command ran, when admission placed it.
     /// Live memory only; saved sessions never write it (R3.5).
     command_placement: ?CommandPlacement = null,
+    /// Plain human-facing output when it differs from the scalar-encoded model text.
+    display_output: ?[]const u8 = null,
 };
 
 /// A shell command that crossed the quiet limit during a wait: its command
@@ -1692,9 +1697,10 @@ pub const RequestEstimate = struct {
     estimated_input_tokens: u64,
     image_identity: ?[32]u8 = null,
     /// How many compactions the request's conversation had been through. A
-    /// later compaction replaced what it measured. An estimate saved without
-    /// it counts as 0.
-    compaction_count: u64 = 0,
+    /// later compaction replaced what it measured. Null when an fx from
+    /// before this count saved the estimate; the call's place in the history
+    /// then decides (`Agent.restoreRequestTokenCalibration`).
+    compaction_count: ?u64 = null,
 };
 
 /// One settled model call, shown in Ctrl+O where it happened and never sent
@@ -1723,6 +1729,21 @@ pub const ModelCallRecord = struct {
     /// The failure kind's name for a failed call.
     failure: ?[]const u8 = null,
     retry_after_s: ?u32 = null,
+    /// For a failed call shown live: the try fx sends the request again as,
+    /// on its own. Null when fx does not send it again by itself, so the
+    /// failure is final or waits for the user. fx learns it after the record
+    /// is saved, and the session log never rewrites a record, so a saved one
+    /// leaves it null (`full_transcript_metadata.savedNextTry`).
+    next_try: ?u32 = null,
+    /// For a call that answered on a later try than its request's first: the
+    /// try that worked, counted as the status line counts it.
+    recovered_on_try: ?u32 = null,
+    /// On the first record of a send fx made on its own after a failure: the
+    /// try that send was. Null for a first send, a send the user asked for, a
+    /// resume, and a resend fx makes inside that try, such as after a
+    /// compaction. A replay reads from it that the failed call before it was
+    /// retried (`full_transcript_metadata.savedNextTry`).
+    resent_as_try: ?u32 = null,
     input_tokens: ?u64 = null,
     output_tokens: ?u64 = null,
     after_tool_step_count: usize = 0,
@@ -2031,6 +2052,9 @@ pub fn dupeToolResultMemory(alloc: std.mem.Allocator, memory: ToolResultMemory) 
         null;
     errdefer if (quiet_crossing) |crossing| alloc.free(crossing.command);
     const opened_record = try dupeOpenedRecord(alloc, memory.opened_record);
+    errdefer freeOpenedRecord(alloc, opened_record);
+    const display_output = if (memory.display_output) |value| try alloc.dupe(u8, value) else null;
+    errdefer if (display_output) |value| alloc.free(value);
     return .{
         .review_feedback = memory.review_feedback,
         .tool_images = tool_images,
@@ -2049,6 +2073,7 @@ pub fn dupeToolResultMemory(alloc: std.mem.Allocator, memory: ToolResultMemory) 
         .subagent_started = memory.subagent_started,
         .opened_record = opened_record,
         .command_placement = memory.command_placement,
+        .display_output = display_output,
     };
 }
 
@@ -2063,6 +2088,7 @@ pub fn freeToolResultMemory(alloc: std.mem.Allocator, memory: ToolResultMemory) 
     if (memory.command_output_replay) |replay| freeCommandOutputReplay(alloc, replay);
     if (memory.quiet_crossing) |crossing| alloc.free(crossing.command);
     freeOpenedRecord(alloc, memory.opened_record);
+    if (memory.display_output) |value| alloc.free(value);
 }
 
 test "dupeToolResultMemory copies survive teardown of every source allocation" {
@@ -3263,8 +3289,8 @@ pub const CompactedSummaryHistoryTurn = struct {
     /// Legacy completeness marker retained for storage compatibility.
     permission_feedback_complete: bool = true,
     /// The raw turns right after this summary that its compaction kept: the
-    /// log held them before it. Set when a session is restored from its log,
-    /// and never saved.
+    /// log held them before it. The compaction sets it in the session that
+    /// ran it, and a restore from the log counts it again; it is never saved.
     kept_turns: usize = 0,
 };
 
@@ -4201,6 +4227,8 @@ fn dupePersistedToolResult(alloc: std.mem.Allocator, result: PersistedToolResult
     errdefer if (tool_image_handle) |handle| alloc.free(handle);
     const opened_record = try dupeOpenedRecord(alloc, result.opened_record);
     errdefer freeOpenedRecord(alloc, opened_record);
+    const display_output = if (result.display_output) |value| try alloc.dupe(u8, value) else null;
+    errdefer if (display_output) |value| alloc.free(value);
     const tool_images = try dupeToolImages(alloc, result.tool_images);
     return .{
         .tool_images = tool_images,
@@ -4224,6 +4252,7 @@ fn dupePersistedToolResult(alloc: std.mem.Allocator, result: PersistedToolResult
         .terminal_action_presentation = result.terminal_action_presentation,
         .subagent_started = result.subagent_started,
         .opened_record = opened_record,
+        .display_output = display_output,
     };
 }
 
@@ -4241,6 +4270,7 @@ pub fn freePersistedToolResult(alloc: std.mem.Allocator, result: PersistedToolRe
     }
     if (result.command_output_replay) |replay| freeCommandOutputReplay(alloc, replay);
     freeOpenedRecord(alloc, result.opened_record);
+    if (result.display_output) |value| alloc.free(value);
 }
 
 pub fn dupeCommandOutputReplay(

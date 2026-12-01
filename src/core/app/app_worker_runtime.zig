@@ -6,14 +6,13 @@ const activity_status = @import("../output/activity_status.zig");
 const compaction_activity = @import("../output/compaction_activity.zig");
 const turn_clock = @import("../output/turn_clock.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
-const token_pass_check = @import("token_pass_check.zig");
+const token_pass_runtime = @import("token_pass_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_commands = @import("app_commands.zig");
 const personal_shortcut_runtime = @import("personal_shortcut_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const diff_mod = @import("../output/diff.zig");
-const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
 const command_output_content = @import("../tooling/command_output_content.zig");
 const io_mod = @import("../shared/io.zig");
 const permission_request = @import("../permissions/permission_request.zig");
@@ -136,7 +135,7 @@ fn recordRouteRecoveryNotice(app: anytype, status: types.RouteRecoveryStatus) !v
 }
 
 /// One settled model call as the full-only notice Ctrl+O shows where it
-/// happened; a failed call shows as an error.
+/// happened (`full_transcript_metadata.modelCallTone`).
 pub fn writeModelCallNotice(
     ctx: *anyopaque,
     write: *const fn (*anyopaque, types.SemanticNotice) anyerror!void,
@@ -147,7 +146,7 @@ pub fn writeModelCallNotice(
     try full_transcript_metadata.writeModelCallText(&body.writer, record);
     try write(ctx, .{
         .topic = full_transcript_metadata.model_call_topic,
-        .tone = if (record.outcome == .failed) .@"error" else .neutral,
+        .tone = full_transcript_metadata.modelCallTone(record),
         .body = body.written(),
         .visibility = .full_only,
     });
@@ -1461,7 +1460,7 @@ pub fn Runtime(comptime App: type) type {
                     .model_call => |record| {
                         if (comptime @hasField(App, "model_cache")) {
                             if (record.outcome == .completed) {
-                                if (record.served_by) |served_by| token_pass_check.Runtime(App).observeServedBy(app, served_by);
+                                if (record.served_by) |served_by| token_pass_runtime.Runtime(App).observeServedBy(app, served_by);
                             }
                         }
                         // After the text the call wrote. The line shows only
@@ -1650,7 +1649,7 @@ pub fn Runtime(comptime App: type) type {
             // hidden agent's prompt goes back to the draft that agent keeps
             // until it is on screen again.
             if (offScreen(app, agent)) return restoreHiddenFailedPrompt(app, agent, prompt);
-            if (giveBackBorrowedComposer(app)) app.shell.render_requests.request(.footer);
+            if (giveBackBorrowedComposer(app, "failed_prompt_restored")) app.shell.render_requests.request(.footer);
             if (app.input_runtime.composerHoldsInput()) {
                 debug_trace.logf("worker", "event=restore_failed_prompt_skipped reason=composer_occupied prompt_bytes={d}", .{prompt.len});
                 return;
@@ -1678,72 +1677,33 @@ pub fn Runtime(comptime App: type) type {
 
         /// Closes every menu that holds the composer as its query, as Esc
         /// would, and gives back the draft that `/effort`, help, or the model
-        /// picker set aside, so a failed prompt meets the person's real draft
-        /// and never lands in a menu's query. True when one closed.
-        pub fn giveBackBorrowedComposer(app: *App) bool {
+        /// picker set aside, so a failed or restored prompt meets the person's
+        /// real draft and never lands in a menu's query. `reason` names the
+        /// prompt in the trace. True when one closed.
+        pub fn giveBackBorrowedComposer(app: *App, reason: []const u8) bool {
             if (comptime !@hasDecl(@TypeOf(app.input_runtime), "cancelEffortMenu")) return false;
-            var closed = app.input_runtime.cancelEffortMenu(app.alloc, "failed_prompt_restored");
+            var closed = app.input_runtime.cancelEffortMenu(app.alloc, reason);
             if (comptime @hasField(@TypeOf(app.input_runtime), "usage_menu")) {
                 if (app.input_runtime.usage_menu.active) closed = true;
-                app_commands.Handlers(App).closeUsageMenu(app, "failed_prompt_restored");
+                app_commands.Handlers(App).closeUsageMenu(app, reason);
             }
             // Help clears its own query and gives back the draft it set aside.
-            if (app.input_runtime.closeHelpMenu(app.alloc, "failed_prompt_restored", true)) closed = true;
-            var query_menu: ?[]const u8 = null;
-            if (app.input_runtime.settings_menu.active) {
-                app.input_runtime.settings_menu.close();
-                query_menu = "settings";
-            }
-            if (comptime @hasField(App, "model_cache")) {
-                if (app.model_cache.menu.active) {
-                    app.model_cache.closeMenu();
-                    query_menu = "model";
-                }
-            }
-            if (comptime @hasField(App, "mcp") and
-                @hasDecl(@TypeOf(app.mcp), "hostMenuActive") and
-                @hasDecl(@TypeOf(app.mcp), "closeHostMenu"))
-            {
-                if (app.mcp.hostMenuActive()) {
-                    app.mcp.closeHostMenu();
-                    query_menu = "mcp";
-                }
-            }
-            if (comptime @hasField(App, "skills")) {
-                if (app.skills.menu.active and !app.skills.menu.origin.isMention()) {
-                    app.skills.closeMenu();
-                    query_menu = "skills";
-                }
-            }
-            if (comptime agents.hasAgentField(App, "session_persistence")) {
-                const agent = agents.screenAgentOf(app);
-                if (agent.session_persistence.session_picker.active) {
-                    app_session_runtime.Runtime(App).cancelSessionPickerToComposer(app, agent);
-                    query_menu = "sessions";
-                }
-            }
-            if (query_menu) |menu| {
-                debug_trace.logf("input", "menu closed and its query cleared reason=failed_prompt_restored menu={s} query_bytes={d}", .{ menu, app.input_runtime.edit_state.input.items.len });
-                app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                pasted_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
-                closed = true;
-            }
+            if (app.input_runtime.closeHelpMenu(app.alloc, reason)) closed = true;
+            const agent = if (comptime agents.hasAgentField(App, "session_persistence")) agents.screenAgentOf(app) else {};
+            if (app_commands.Handlers(App).closeQueryMenus(app, agent, reason)) closed = true;
             // The agent list gives its draft back as it closes.
             if (comptime @hasDecl(App, "openAgentsMenu")) {
                 if (app_agents_runtime.Runtime(App).closeMenu(app)) closed = true;
             }
             if (app.input_runtime.card_model_picker_draft != null) {
-                debug_trace.logf("input", "card model picker closed and its query cleared reason=failed_prompt_restored query_bytes={d}", .{app.input_runtime.edit_state.input.items.len});
+                debug_trace.logf("input", "card model picker closed and its query cleared reason={s} query_bytes={d}", .{ reason, app.input_runtime.edit_state.input.items.len });
                 if (comptime @hasField(App, "model_choice_target")) app.model_choice_target = null;
                 app.input_runtime.inputResetState().clearCurrent(app.alloc);
                 pasted_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
                 _ = app.input_runtime.restoreModelPickerDraft(app.alloc);
                 closed = true;
             }
-            if (app.input_runtime.model_picker_draft != null) {
-                debug_trace.logf("input", "model picker closed and its query cleared reason=failed_prompt_restored query_bytes={d}", .{app.input_runtime.edit_state.input.items.len});
-            }
-            if (app.input_runtime.restoreShortcutModelPickerDraft(app.alloc)) closed = true;
+            if (app_commands.Handlers(App).giveBackShortcutModelPickerDraft(app, reason)) closed = true;
             return closed;
         }
 
@@ -1868,7 +1828,7 @@ pub fn Runtime(comptime App: type) type {
         fn observeTokenPassDenial(app: *App, notice: types.SemanticNotice) void {
             if (comptime !@hasField(App, "model_cache")) return;
             if (notice.tone != .warning and notice.tone != .@"error") return;
-            token_pass_check.Runtime(App).observeErrorText(app, notice.body);
+            token_pass_runtime.Runtime(App).observeErrorText(app, notice.body);
         }
 
         fn resetStream(app: *App, agent: *AppAgent, clear_route_recovery: bool) void {
@@ -3585,7 +3545,7 @@ test "core.app_worker_runtime a recovery leaves no status and no recovered summa
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = testWaitingStatus(2) });
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = .{
         .kind = .recovered,
-        .text = testRecoveryText("Connection lost · retrying · attempt 2 · 5s"),
+        .text = testRecoveryText("Connection lost · retrying (try 2) · 5s"),
         .attempt = 2,
     } });
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{ .turn = .{ .compacted_summary = .{
@@ -3684,6 +3644,26 @@ test "core.app_worker_runtime writes a model call as a full-only notice without 
     );
 }
 
+test "a failed call fx sends again shows as a warning in Ctrl+O, and only a final failure as an error" {
+    const Capture = struct {
+        var tones: [2]types.NoticeTone = undefined;
+        var count: usize = 0;
+        fn write(_: *anyopaque, notice: types.SemanticNotice) !void {
+            tones[count] = notice.tone;
+            count += 1;
+        }
+    };
+    Capture.count = 0;
+    var ctx: u8 = 0;
+    const failed: types.ModelCallRecord = .{ .at_ms = 1, .outcome = .failed, .provider = "gateway", .model = "m", .failure = "ReadFailed" };
+    var retried = failed;
+    retried.next_try = 2;
+    try writeModelCallNotice(&ctx, Capture.write, retried);
+    try writeModelCallNotice(&ctx, Capture.write, failed);
+    try std.testing.expectEqual(types.NoticeTone.warning, Capture.tones[0]);
+    try std.testing.expectEqual(types.NoticeTone.@"error", Capture.tones[1]);
+}
+
 const test_held_call: types.ModelCallRecord = .{
     .at_ms = 1_000,
     .elapsed_ms = 900,
@@ -3752,7 +3732,7 @@ test "core.app_worker_runtime keeps recovery module statuses out of the transcri
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = testWaitingStatus(1) });
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = .{
         .kind = .recovered,
-        .text = testRecoveryText("Connection lost · retrying · attempt 2 · 5s"),
+        .text = testRecoveryText("Connection lost · retrying (try 2) · 5s"),
         .attempt = 2,
     } });
     try tickNoop(&app);

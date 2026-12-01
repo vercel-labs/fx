@@ -11,7 +11,6 @@ const upgrade_helpers = @import("../upgrade/upgrade_helpers.zig");
 const composer_stash = @import("../input/composer_stash.zig");
 const core_input_runtime = @import("../input/runtime.zig");
 const ui_input_runtime = @import("../../ui/input/runtime.zig");
-const paste_framing = @import("../input/paste_framing.zig");
 
 pub const ApplyOutcome = enum {
     not_ready,
@@ -528,6 +527,19 @@ pub fn Runtime(comptime App: type) type {
                 }
                 if (app.anyTurnRunning()) {
                     app.requestTurnYields();
+                    // A parent's message admitted before the turns were asked
+                    // to stop can have queued since the check above; the host
+                    // refuses every message after the ask. Waiting for the
+                    // turns would drop it at the exit, so the ask is taken
+                    // back and fx waits for idle instead
+                    // (`tests/tla/recovery/RestartWait.tla` NoMailLostAtExit).
+                    if (restartBlocked(app, agent)) {
+                        if (comptime @hasDecl(App, "cancelTurnYields")) app.cancelTurnYields();
+                        app.upgrader.restart = .when_idle;
+                        debug_trace.logf("upgrade", "event=restart_waits_for_idle reason=queued_after_ask", .{});
+                        try writeUpgradeNotice(app, .neutral, restart_when_idle_notice);
+                        return .waiting;
+                    }
                     app.upgrader.restart = .waiting;
                     debug_trace.logf("upgrade", "event=restart_waits_for_turns", .{});
                     try writeUpgradeNotice(app, .neutral, restart_waits_notice);
@@ -1007,6 +1019,9 @@ const TestApp = struct {
     relaunch_error: ?error{NameTooLong} = null,
     needs_user_elsewhere: ?app_agents_runtime.BusyAgent = null,
     queued_elsewhere: ?[]const u8 = null,
+    /// Set as `queued_elsewhere` when the turns are asked to stop, as a
+    /// parent's message that queued between Ctrl+G's check and its ask.
+    queued_on_yield_request: ?[]const u8 = null,
     turn_running: bool = false,
     yield_request_count: usize = 0,
     held_work_logs: usize = 0,
@@ -1061,6 +1076,7 @@ const TestApp = struct {
 
     pub fn requestTurnYields(self: *TestApp) void {
         self.yield_request_count += 1;
+        if (self.queued_on_yield_request) |name| self.queued_elsewhere = name;
     }
 
     pub fn anyTurnUnheld(self: *TestApp) bool {
@@ -1194,6 +1210,31 @@ test "app_upgrade_runtime lets queued prompts elsewhere run before the restart, 
     Runtime(TestApp).collectUpgradeFacts(&app);
     try std.testing.expect(app.should_exit);
     try std.testing.expectEqual(@as(usize, 0), app.release_count);
+}
+
+test "app_upgrade_runtime takes back its stop request when a message queued between its check and the request" {
+    var app = TestApp{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    app.upgrader.state = .ready;
+    app.turn_running = true;
+    // Nothing waits when Ctrl+G checks; a parent's message admitted just
+    // before the turns are asked to stop queues as they are asked.
+    app.queued_on_yield_request = "solo";
+    var deps_state = TestDepsState{};
+    const outcome = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, (&app).agent(), deps_state.deps());
+
+    try std.testing.expectEqual(ApplyOutcome.waiting, outcome);
+    try std.testing.expectEqual(auto_upgrade.RestartWait.when_idle, app.upgrader.restart);
+    try std.testing.expectEqual(@as(usize, 1), app.yield_request_count);
+    try std.testing.expectEqual(@as(usize, 1), app.cancel_yield_count);
+    try std.testing.expect(std.mem.endsWith(u8, app.notices.items, restart_when_idle_notice));
+
+    // The message runs, the turn ends, and only then does fx restart.
+    app.queued_on_yield_request = null;
+    app.queued_elsewhere = null;
+    app.turn_running = false;
+    Runtime(TestApp).collectUpgradeFacts(&app);
+    try std.testing.expect(app.should_exit);
 }
 
 test "app_upgrade_runtime stops the turns for prompts queued on the agent on screen, since the session keeps them" {

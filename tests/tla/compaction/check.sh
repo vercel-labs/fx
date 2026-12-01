@@ -46,6 +46,26 @@
 # repair drops the summarized turns' updates and the turn decides again, so
 # it must pass RunsAsAsked and FinishedUpdatesStay too.
 #
+# compaction-cancel.cfg is a turn whose first request compacts while the
+# person cancels it or fx crashes (CompactionCancel.tla), on the Gateway or
+# on a provider whose build does not look at the cancel: the turn is saved
+# as it starts, a finished summary is kept, every cancel ends the turn as
+# interrupted, each attempt looks at the cancel before it builds, and a
+# cancelled request never reports failed. It must pass.
+#
+#   compaction-cancel-today                     fx before it                  FinishedKept
+#   compaction-cancel-mutation-saves-at-request the turn is first saved at
+#                                               its request                   PromptKept
+#   compaction-cancel-mutation-drops-finished   a cancel drops finished notes FinishedKept
+#   compaction-cancel-mutation-cancel-fails     a cancel the Gateway's build
+#                                               sees fails the turn           CancelEndsInterrupted
+#   compaction-cancel-mutation-build-checks-only
+#                                               only the build looks at the
+#                                               cancel                        NothingSentAfterCancel
+#   compaction-cancel-mutation-cancel-fails-recovery
+#                                               a cancel that leaves as an
+#                                               error fails the request       RecoveryNeverFailsOnCancel
+#
 # Usage: ./check.sh [config ...]
 set -eu
 cd "$(dirname "$0")"
@@ -71,4 +91,11 @@ ProviderCompaction provider-compaction-mutation-refold-keeps-bound SentAfterRead
 ProviderCompaction provider-compaction-mutation-refold-misses-open-turn SentAfterRead -deadlock
 ProviderCompaction provider-compaction-mutation-blocked-refold-sends SentAfterRead -deadlock
 ProviderCompaction provider-compaction-refold-effort - -deadlock
+CompactionCancel compaction-cancel - -deadlock
+CompactionCancel compaction-cancel-today FinishedKept -deadlock
+CompactionCancel compaction-cancel-mutation-saves-at-request PromptKept -deadlock
+CompactionCancel compaction-cancel-mutation-drops-finished FinishedKept -deadlock
+CompactionCancel compaction-cancel-mutation-cancel-fails CancelEndsInterrupted -deadlock
+CompactionCancel compaction-cancel-mutation-build-checks-only NothingSentAfterCancel -deadlock
+CompactionCancel compaction-cancel-mutation-cancel-fails-recovery RecoveryNeverFailsOnCancel -deadlock
 VERDICTS

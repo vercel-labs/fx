@@ -137,6 +137,17 @@ MUTANTS = [
     ("Catalog", "an index refresh for a session never published",
      'Refresh(s) ==\n    /\\ dir[s] = "live"', "Refresh(s) ==\n    /\\ TRUE",
      "IndexNamesPublished"),
+    ("Catalog", "a turn's end is not written to the index",
+     '    /\\ pending\' = [pending EXCEPT ![s] = "put"]\n'
+     '    /\\ UNCHANGED <<dir, index, everDeleted, dropped>>',
+     '    /\\ pending\' = pending\n'
+     '    /\\ UNCHANGED <<dir, index, everDeleted, dropped>>',
+     "FreshListing"),
+    ("Catalog", "a crash forgets which index writes it dropped",
+     '    /\\ dropped\' = IF MaxTurns = 0 THEN dropped\n'
+     '                   ELSE dropped \\cup {s \\in Ids : pending[s] = "put"}',
+     "    /\\ dropped' = dropped",
+     "FreshListing"),
     ("Lifecycle", "rename before fsync of line 1",
      'Advance(s, "synced", "renamed")', 'Advance(s, "written", "renamed")',
      "VisibleHasLine1"),

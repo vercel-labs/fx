@@ -18,7 +18,7 @@ const pending_revocation = @import("pending_revocation.zig");
 const secret = @import("secret.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
-const ui_terminal = @import("../../ui/terminal/terminal.zig");
+const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const test_builtin_gateway = if (builtin.is_test)
     @import("../../builtins/gateway.zig")
 else
@@ -550,6 +550,8 @@ pub const SignInRuntime = struct {
         };
     }
 
+    /// Waits up to `timeout_ms` for the sign-in's next transition. An idle
+    /// runtime has none coming, so it returns `error.TimedOut` at once.
     pub fn waitTransitionForTest(self: *Self, alloc: Allocator, timeout_ms: u32) !SignInTransition {
         const io = io_mod.getIo();
         const deadline = std.Io.Clock.Timestamp.fromNow(io, .{
@@ -560,6 +562,10 @@ pub const SignInRuntime = struct {
             const next = self.pollTransition(alloc);
             if (next != .none) return next;
             self.mutex.lockUncancelable(io);
+            if (self.state == .idle) {
+                self.mutex.unlock(io);
+                return error.TimedOut;
+            }
             const wait_err: ?anyerror = while (self.state == .polling) {
                 const now = std.Io.Clock.Timestamp.now(io, .awake);
                 const remaining = now.durationTo(deadline);
@@ -1174,8 +1180,13 @@ fn pollForTokenWithPrompt(
     prompt: *BrowserOpenPrompt,
     url_opener: host.UrlOpener,
 ) !oauth.TokenSet {
+    // The CLI owns this process's stdin and stdout, so only this wait checks
+    // them for a hang-up and reads Enter from stdin; a `SignInRuntime` worker
+    // keeps the defaults, which never read process stdio.
     return pollForTokenWithDeps(alloc, transport, metadata, client_id, device, prompt, .{
         .url_opener = url_opener,
+        .terminal_hung_up = if (host_target.is_wasm) unavailableTerminalHungUp else realTerminalHungUp,
+        .wait_for_enter = if (host_target.is_wasm) unavailableWaitForEnter else realWaitForEnter,
     });
 }
 
@@ -1193,10 +1204,8 @@ pub const LoginPollDeps = struct {
         std.Io.Clock.Timestamp,
     ) anyerror!oauth.PollResult = realPollDeviceToken,
     sleep_ms: *const fn (?*anyopaque, u64) void = realSleepMs,
-    wait_for_enter: *const fn (?*anyopaque, u64) error{TerminalHungUp}!bool = if (host_target.is_wasm)
-        unavailableWaitForEnter
-    else
-        realWaitForEnter,
+    terminal_hung_up: *const fn (?*anyopaque) error{TerminalHungUp}!void = unavailableTerminalHungUp,
+    wait_for_enter: *const fn (?*anyopaque, u64) error{TerminalHungUp}!bool = unavailableWaitForEnter,
     url_opener: host.UrlOpener = host.unavailable_url_opener,
     is_cancelled: *const fn (?*anyopaque) bool = neverCancelled,
     cancel_flag: ?*std.atomic.Value(bool) = null,
@@ -1325,6 +1334,7 @@ fn waitBetweenPolls(
     var remaining_ms = interval_ms;
     while (remaining_ms > 0) {
         if (pollCancelled(deps)) return error.Cancelled;
+        try deps.terminal_hung_up(deps.ctx);
         const slice_ms = @min(remaining_ms, poll_wait_slice_ms);
         if (prompt.enabled and !prompt.opened) {
             if (try deps.wait_for_enter(deps.ctx, slice_ms)) {
@@ -1339,6 +1349,23 @@ fn waitBetweenPolls(
     if (pollCancelled(deps)) return error.Cancelled;
 }
 
+/// Ends a login wait when the terminal hung up, so fx exits 129 quietly
+/// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`). A login passes `null`
+/// for stdin while its own stdin reader still reads it, since that reader sees
+/// the hang-up itself, and passes stdin once that reader has closed.
+pub fn failIfTerminalHungUp(stdin: ?std.posix.fd_t, stdout: std.posix.fd_t) error{TerminalHungUp}!void {
+    if (stdin) |fd| {
+        if (terminal_hangup.terminalHungUp(fd)) return error.TerminalHungUp;
+    }
+    if (terminal_hangup.terminalHungUp(stdout)) return error.TerminalHungUp;
+}
+
+fn realTerminalHungUp(_: ?*anyopaque) error{TerminalHungUp}!void {
+    return failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+}
+
+fn unavailableTerminalHungUp(_: ?*anyopaque) error{TerminalHungUp}!void {}
+
 fn pollCancelled(deps: LoginPollDeps) bool {
     if (deps.is_cancelled(deps.ctx)) return true;
     const flag = deps.cancel_flag orelse return false;
@@ -1351,7 +1378,14 @@ const BrowserOpenPrompt = struct {
     opened: bool = false,
 
     fn init(url: []const u8) !BrowserOpenPrompt {
-        const stdin_is_tty = try std.Io.File.stdin().isTty(io_mod.getIo());
+        return initFromStdin(url, std.Io.File.stdin());
+    }
+
+    /// A stdin that hung up ends the sign-in quietly before a browser can open
+    /// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    fn initFromStdin(url: []const u8, stdin: std.Io.File) !BrowserOpenPrompt {
+        if (terminal_hangup.terminalHungUp(stdin.handle)) return error.TerminalHungUp;
+        const stdin_is_tty = try stdin.isTty(io_mod.getIo());
         return .{
             .url = url,
             .enabled = browserOpenEnabled(io_mod.getenv("FX_NO_OPEN_BROWSER") != null, stdin_is_tty, host.current()),
@@ -1404,7 +1438,11 @@ fn realSleepMs(_: ?*anyopaque, ms: u64) void {
     io_mod.sleep(ms *| std.time.ns_per_ms);
 }
 
-fn unavailableWaitForEnter(_: ?*anyopaque, _: u64) error{TerminalHungUp}!bool {
+/// Reads no input, so it sleeps out the wait and reports no Enter. Returning at
+/// once would spin `waitBetweenPolls` when a caller enables the prompt without
+/// a reader (RULES R3.9).
+fn unavailableWaitForEnter(_: ?*anyopaque, timeout_ms: u64) error{TerminalHungUp}!bool {
+    realSleepMs(null, timeout_ms);
     return false;
 }
 
@@ -1414,8 +1452,8 @@ fn realWaitForEnter(_: ?*anyopaque, timeout_ms: u64) error{TerminalHungUp}!bool 
         timeout_ms,
         std.posix.poll,
         std.posix.read,
-        ui_terminal.terminalGone,
-        ui_terminal.terminalInputGone,
+        terminal_hangup.terminalGone,
+        terminal_hangup.terminalInputGone,
         io_mod.sleep,
     );
 }
@@ -1569,6 +1607,10 @@ fn parseTeams(alloc: Allocator, bytes: []const u8) !std.ArrayList(Team) {
 fn selectTeam(alloc: Allocator, teams: []const Team, current: ?[]const u8) !?usize {
     if (teams.len == 0) return null;
     if (teams.len == 1) return 0;
+    if (comptime !host_target.is_wasm) {
+        // A hung-up terminal ends the choice before the picker writes its list (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+        try failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+    }
 
     const current_index = currentTeamIndex(teams, current);
     const default_index = current_index orelse 0;
@@ -1616,6 +1658,8 @@ fn pickTeamFromLines(alloc: Allocator, teams: []const Team, default_index: usize
     var read_buf: [1024]u8 = undefined;
     var reader = file.readerStreaming(io_mod.getIo(), &read_buf);
     while (true) {
+        // Checked before each prompt, so a terminal that hung up after an invalid answer gets no new prompt (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+        if (terminal_hangup.terminalHungUp(file.handle)) return error.TerminalHungUp;
         const prompt = try alloc.print("Team [{d}]: ", .{default_index + 1});
         defer alloc.free(prompt);
         try sink.write(sink.ctx, prompt);
@@ -1726,11 +1770,11 @@ fn readTeamPickerKey() !TeamPickerKey {
 fn readTeamPickerKeyFromFd(fd: std.posix.fd_t) !TeamPickerKey {
     var buf: [8]u8 = undefined;
     const first_read = std.posix.read(fd, buf[0..1]) catch |err| {
-        if (ui_terminal.terminalGone(fd, err)) return error.TerminalHungUp;
+        if (terminal_hangup.terminalGone(fd, err)) return error.TerminalHungUp;
         return err;
     };
     if (first_read == 0) {
-        if (ui_terminal.terminalInputGone(fd)) return error.TerminalHungUp;
+        if (terminal_hangup.terminalInputGone(fd)) return error.TerminalHungUp;
         return .ignored;
     }
 
@@ -1744,22 +1788,22 @@ fn readTeamPickerKeyFromFd(fd: std.posix.fd_t) !TeamPickerKey {
                 .revents = 0,
             }};
             const ready = std.posix.poll(&fds, 25) catch |err| {
-                if (ui_terminal.terminalGone(fd, err)) return error.TerminalHungUp;
+                if (terminal_hangup.terminalGone(fd, err)) return error.TerminalHungUp;
                 return err;
             };
             if (ready == 0) break;
             if ((fds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0 and
-                ui_terminal.terminalInputGone(fd))
+                terminal_hangup.terminalInputGone(fd))
             {
                 return error.TerminalHungUp;
             }
             if ((fds[0].revents & std.posix.POLL.IN) == 0) break;
             const n = std.posix.read(fd, buf[len .. len + 1]) catch |err| {
-                if (ui_terminal.terminalGone(fd, err)) return error.TerminalHungUp;
+                if (terminal_hangup.terminalGone(fd, err)) return error.TerminalHungUp;
                 return err;
             };
             if (n == 0) {
-                if (ui_terminal.terminalInputGone(fd)) return error.TerminalHungUp;
+                if (terminal_hangup.terminalInputGone(fd)) return error.TerminalHungUp;
                 break;
             }
             len += n;
@@ -1803,11 +1847,11 @@ const TeamPickerRawMode = struct {
     active: bool = false,
 
     fn enable() !TeamPickerRawMode {
-        try ui_terminal.requireTerminals(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+        try terminal_hangup.requireTerminals(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
 
         var self = TeamPickerRawMode{};
         self.original = io_mod.tcgetattr(std.posix.STDIN_FILENO) catch |err| {
-            if (ui_terminal.terminalInputGone(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
+            if (terminal_hangup.terminalInputGone(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
             return err;
         };
         var raw = self.original;
@@ -1833,7 +1877,7 @@ const TeamPickerRawMode = struct {
             raw.cc[vtime_idx] = 0;
         }
 
-        try ui_terminal.tcsetattrOrHangUp(std.posix.STDIN_FILENO, .FLUSH, raw);
+        try terminal_hangup.tcsetattrOrHangUp(std.posix.STDIN_FILENO, .FLUSH, raw);
         self.active = true;
         return self;
     }
@@ -2096,21 +2140,21 @@ fn readLineFromFile(alloc: Allocator, file: std.Io.File) ![]u8 {
 
 fn readTeamLine(alloc: Allocator, file: std.Io.File, reader: *std.Io.File.Reader) ![]u8 {
     const line = reader.interface.takeDelimiter('\n') catch |err| {
-        if (ui_terminal.lineReadGone(file.handle, err, reader.err) or
-            ui_terminal.terminalInputGone(file.handle))
+        if (terminal_hangup.lineReadGone(file.handle, err, reader.err) or
+            terminal_hangup.terminalInputGone(file.handle))
         {
             return error.TerminalHungUp;
         }
         return try alloc.dupe(u8, "");
     };
-    if (line == null and ui_terminal.terminalInputGone(file.handle)) return error.TerminalHungUp;
+    if (line == null and terminal_hangup.terminalInputGone(file.handle)) return error.TerminalHungUp;
     return try alloc.dupe(u8, line orelse "");
 }
 
 fn writeStdout(text: []const u8) !void {
     std.Io.File.stdout().writeStreamingAll(io_mod.getIo(), text) catch |err| {
         if (err == error.BrokenPipe) return error.OutputReaderGone;
-        if (ui_terminal.terminalGone(std.posix.STDOUT_FILENO, err)) return error.TerminalHungUp;
+        if (terminal_hangup.terminalGone(std.posix.STDOUT_FILENO, err)) return error.TerminalHungUp;
         return err;
     };
 }
@@ -2153,6 +2197,9 @@ const LoginPollTestState = struct {
     now_ms: i64 = 0,
     /// A sleep or wait that could not be recorded; the next poll reports it.
     record_error: ?Allocator.Error = null,
+    /// The terminal check (1-based call count) that reports a hang-up, if any.
+    hang_up_at: ?usize = null,
+    check_calls: usize = 0,
 
     fn init(alloc: Allocator, results: []const ScriptedPollResult) LoginPollTestState {
         return .{ .alloc = alloc, .results = results };
@@ -2169,6 +2216,7 @@ const LoginPollTestState = struct {
             .now_ms = testNowMs,
             .poll_device_token = testPollDeviceToken,
             .sleep_ms = testSleepMs,
+            .terminal_hung_up = testTerminalHungUp,
             .wait_for_enter = testWaitForEnter,
             .url_opener = .{
                 .context = self,
@@ -2219,6 +2267,12 @@ const LoginPollTestState = struct {
         };
         self.now_ms += @intCast(timeout_ms);
         return if (self.enter_on_wait) |index| self.wait_calls.items.len == index else false;
+    }
+
+    fn testTerminalHungUp(raw: ?*anyopaque) error{TerminalHungUp}!void {
+        const self = testState(raw);
+        self.check_calls += 1;
+        if (self.hang_up_at == self.check_calls) return error.TerminalHungUp;
     }
 
     fn testOpenBrowser(
@@ -2458,6 +2512,19 @@ test "a sign-in remembers the access token it saved, and only once it is saved" 
         // Taking the result keeps it: the team choice comes after.
         try std.testing.expectEqual(!fail_save, runtime.savedToken("access"));
     }
+}
+
+test "waitTransitionForTest times out on an idle or still polling runtime instead of spinning" {
+    const alloc = std.testing.allocator;
+    var runtime: SignInRuntime = .{};
+    defer runtime.deinit(alloc);
+    for ([_]SignInState{ .idle, .polling }) |state| {
+        runtime.state = state;
+        const started = io_mod.awakeMilliTimestamp();
+        try std.testing.expectError(error.TimedOut, runtime.waitTransitionForTest(alloc, 50));
+        try std.testing.expect(io_mod.awakeMilliTimestamp() - started < 2_000);
+    }
+    runtime.state = .idle;
 }
 
 test "sign-in cancellation notifies failure without saving" {
@@ -3026,6 +3093,91 @@ test "VT-8(e) withheld token HTTP poll has bounded timeout cancel restart and de
     if (deinit_fixture.failure) |err| return err;
 }
 
+test "FXC-2532: a login wait checks the terminal before each slice while the browser prompt is off" {
+    const alloc = std.testing.allocator;
+    var state = LoginPollTestState.init(alloc, &.{});
+    state.hang_up_at = 2;
+    defer state.deinit();
+    var prompt = BrowserOpenPrompt{ .url = "https://vercel.test/oauth/device", .enabled = false };
+
+    try std.testing.expectError(error.TerminalHungUp, waitBetweenPolls(alloc, &prompt, state.deps(), 1000));
+    try std.testing.expectEqual(@as(usize, 2), state.check_calls);
+    try std.testing.expectEqual(@as(usize, 1), state.sleep_calls.items.len);
+    try std.testing.expectEqual(@as(usize, 0), state.wait_calls.items.len);
+}
+
+test "FXC-2532: a login wait checks the terminal before each slice after the browser prompt opened" {
+    const alloc = std.testing.allocator;
+    var state = LoginPollTestState.init(alloc, &.{});
+    state.hang_up_at = 2;
+    defer state.deinit();
+    var prompt = BrowserOpenPrompt{ .url = "https://vercel.test/oauth/device", .enabled = true, .opened = true };
+
+    try std.testing.expectError(error.TerminalHungUp, waitBetweenPolls(alloc, &prompt, state.deps(), 1000));
+    try std.testing.expectEqual(@as(usize, 2), state.check_calls);
+    try std.testing.expectEqual(@as(usize, 1), state.sleep_calls.items.len);
+    try std.testing.expectEqual(@as(usize, 0), state.wait_calls.items.len);
+}
+
+test "FXC-2532: a login wait checks the terminal before each slice while it waits for Enter" {
+    const alloc = std.testing.allocator;
+    var state = LoginPollTestState.init(alloc, &.{});
+    state.hang_up_at = 2;
+    defer state.deinit();
+    var prompt = BrowserOpenPrompt{ .url = "https://vercel.test/oauth/device", .enabled = true };
+
+    try std.testing.expectError(error.TerminalHungUp, waitBetweenPolls(alloc, &prompt, state.deps(), 1000));
+    try std.testing.expectEqual(@as(usize, 2), state.check_calls);
+    try std.testing.expectEqual(@as(usize, 1), state.wait_calls.items.len);
+    try std.testing.expectEqual(@as(usize, 0), state.sleep_calls.items.len);
+    try std.testing.expectEqual(@as(usize, 0), state.open_count);
+}
+
+test "FXC-2568: a login poll checks process stdio for a hang-up only when the CLI asks for it" {
+    const defaults: LoginPollDeps = .{};
+    try std.testing.expect(defaults.terminal_hung_up == &unavailableTerminalHungUp);
+}
+
+test "FXC-2595: a login poll reads process stdin for Enter only when the CLI asks for it" {
+    const defaults: LoginPollDeps = .{};
+    try std.testing.expect(defaults.wait_for_enter == &unavailableWaitForEnter);
+}
+
+test "FXC-2615: an unavailable Enter wait sleeps its timeout before it reports no Enter" {
+    const started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+    try std.testing.expect(!(try unavailableWaitForEnter(null, 25)));
+    // The sleep runs on the real clock and this reads the awake clock in whole
+    // milliseconds, so the check leaves a margin. An instant return gives 0.
+    try std.testing.expect(elapsedAwakeMs(started) >= 15);
+}
+
+test "FXC-2532: failIfTerminalHungUp reports a hang-up only on a checked descriptor that hung up" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+
+    const pty = try test_pty.TestPty.open();
+    defer _ = std.c.close(pty.slave);
+    var master_open = true;
+    defer if (master_open) {
+        _ = std.c.close(pty.master);
+    };
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer _ = std.c.close(pipe[0]);
+    defer _ = std.c.close(pipe[1]);
+    const null_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/null", .{ .mode = .read_write });
+    defer null_file.close(io_mod.getIo());
+
+    try failIfTerminalHungUp(pipe[0], pipe[1]);
+    try failIfTerminalHungUp(null_file.handle, pipe[1]);
+    try failIfTerminalHungUp(null, pty.slave);
+    _ = std.c.close(pty.master);
+    master_open = false;
+    try std.testing.expectError(error.TerminalHungUp, failIfTerminalHungUp(null, pty.slave));
+    try std.testing.expectError(error.TerminalHungUp, failIfTerminalHungUp(pipe[0], pty.slave));
+    try std.testing.expectError(error.TerminalHungUp, failIfTerminalHungUp(pty.slave, pipe[1]));
+    try failIfTerminalHungUp(null_file.handle, pipe[1]);
+}
+
 test "login polling starts before waiting for browser input" {
     const alloc = std.testing.allocator;
     var state = LoginPollTestState.init(alloc, &.{.success});
@@ -3394,11 +3546,59 @@ test "team picker on a pipe whose last choice has no newline reads that choice" 
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.buffered(), "Enter a team number"));
 }
 
-test "login team picker readLineFromFile and readTeamPickerKeyFromFd return TerminalHungUp on a closed TestPty" {
-    const shell_runtime = @import("../../ui/shell_runtime.zig");
-    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
+test "the browser open prompt ends with TerminalHungUp when stdin hung up, and not before" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
-    const pty = try shell_runtime.TestPty.open();
+    const pty = try test_pty.TestPty.open();
+    defer _ = std.c.close(pty.slave);
+    const stdin_file = std.Io.File{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
+    _ = try BrowserOpenPrompt.initFromStdin("https://vercel.test/oauth/device", stdin_file);
+    _ = std.c.close(pty.master);
+    try std.testing.expectError(error.TerminalHungUp, BrowserOpenPrompt.initFromStdin("https://vercel.test/oauth/device", stdin_file));
+}
+
+/// A team sink that hangs up the terminal when the picker refuses an answer,
+/// which is after the read and before the next prompt.
+const HangUpOnRefusedTeam = struct {
+    out: *std.Io.Writer,
+    master: ?std.Io.File,
+
+    fn write(ctx: ?*anyopaque, text: []const u8) anyerror!void {
+        const self: *HangUpOnRefusedTeam = @ptrCast(@alignCast(ctx.?));
+        try self.out.writeAll(text);
+        if (std.mem.find(u8, text, "Enter a team number") == null) return;
+        if (self.master) |master| master.close(io_mod.getIo());
+        self.master = null;
+    }
+};
+
+test "team picker on a terminal that hangs up after an invalid answer writes no new prompt" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+
+    const pty = try test_pty.TestPty.open();
+    const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
+    defer slave.close(io_mod.getIo());
+    var out_buf: [4096]u8 = undefined;
+    var out = std.Io.Writer.fixed(&out_buf);
+    var sink: HangUpOnRefusedTeam = .{ .out = &out, .master = .{ .handle = pty.master, .flags = .{ .nonblocking = false } } };
+    defer if (sink.master) |master| master.close(io_mod.getIo());
+    try sink.master.?.writeStreamingAll(io_mod.getIo(), "9\n");
+
+    var teams = testTeams();
+    try std.testing.expectError(error.TerminalHungUp, pickTeamFromLines(alloc, &teams, 0, slave, .{ .ctx = &sink, .write = HangUpOnRefusedTeam.write }));
+    try std.testing.expect(sink.master == null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.buffered(), "Enter a team number"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.buffered(), "Team [1]: "));
+}
+
+test "login team picker readLineFromFile and readTeamPickerKeyFromFd return TerminalHungUp on a closed TestPty" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+
+    const pty = try test_pty.TestPty.open();
     var master: ?std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
     defer if (master) |f| f.close(io_mod.getIo());
     const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };

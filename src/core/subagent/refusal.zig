@@ -97,7 +97,7 @@ pub const Refusal = union(enum) {
             },
             .child_not_persistent => try writer.writeAll("That subagent comes from an older session and takes no messages. Message a new name to start another."),
             .child_cancelled => try writer.writeAll("The subagent's turn was cancelled before it took the message, so it was not sent. Call status, then send it again."),
-            .child_restarting => try writer.writeAll("fx asked this subagent to stop for an upgrade restart, so it cannot take a message now. Send it again later."),
+            .child_restarting => try writer.writeAll("fx asked its agents to stop for an upgrade restart, so the message was not sent. Send it again later."),
             .state_unavailable => try writer.writeAll("fx could not reach the subagent's turn, so the message was not sent. Call status, then send it again."),
             .operation_conflict => try writer.writeAll("This call reuses the id of an earlier call that carried different content, so nothing was sent. Send the message again."),
             .queue_full => |fault| try writer.writeAll(switch (fault) {
@@ -406,7 +406,7 @@ test "a refusal says what to do next for the case it names" {
     const restarting: Refusal = .child_restarting;
     out.clearRetainingCapacity();
     try restarting.sentence(&out.writer);
-    try std.testing.expectEqualStrings("fx asked this subagent to stop for an upgrade restart, so it cannot take a message now. Send it again later.", out.written());
+    try std.testing.expectEqualStrings("fx asked its agents to stop for an upgrade restart, so the message was not sent. Send it again later.", out.written());
 
     // While the restart waits, a prompt or a second Ctrl+G can put it off,
     // so neither refusal says the restart is under way.

@@ -18,7 +18,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, platform, tmpdir } from "node:os";
-import { join, sep } from "node:path";
+import { dirname, join, sep } from "node:path";
 import {
   cleanupIsolatedTestHome,
   createIsolatedTestHome,
@@ -28,17 +28,20 @@ import {
   REPO_ROOT,
   runFx,
 } from "../evals/eval-helpers";
+import { loadsPreloadedLibraries } from "./preloaded-libraries";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   fakeGatewaySse,
   fakeGatewayToolCall,
+  fakeShellRun,
   startDynamicFakeGateway,
   startFakeGateway,
   tokenPassCatalog,
 } from "./tmux-helpers";
-import { onlySessionId, savedSession, savedText, sessionDir } from "./saved-sessions";
+import { onlySessionId, saveAsOlderFx, savedSession, savedText, sessionDir } from "./saved-sessions";
 import { PtySession } from "./pty-session";
+import { startFakeIssuer } from "./fx-login-fakes";
 import { startRemoteSetupFixture } from "./remote-setup-fixture";
 import {
   codexBreakdownBody,
@@ -56,6 +59,9 @@ import {
   writeGrokLogin,
   writeUsageClock,
 } from "./usage-fakes";
+
+// The Linux revoked-terminal tests inject EIO through LD_PRELOAD.
+const PRELOADS_LIBRARIES = loadsPreloadedLibraries(FX_BIN);
 
 const TIMEOUT = 15_000;
 const NO_GATEWAY_AUTH = {
@@ -78,6 +84,22 @@ const MODERN_MCP_FIXTURE = join(
 );
 
 const KEYCHAIN_SERVICE = "FX_AI_GATEWAY_API_KEY";
+
+/** Resolves once `path` exists. It waits on a file-system event; the test's own timeout ends a wait that never sees one. */
+function fileAppears(path: string): Promise<boolean> {
+  if (existsSync(path)) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const watcher = watch(dirname(path), () => {
+      if (!existsSync(path)) return;
+      watcher.close();
+      resolve(true);
+    });
+    if (existsSync(path)) {
+      watcher.close();
+      resolve(true);
+    }
+  });
+}
 
 function maxLineWidth(text: string): number {
   return Math.max(...text.split(/\r?\n/).map((line) => Bun.stringWidth(line)));
@@ -447,7 +469,7 @@ Options:
   --auto                         Automatically review unresolved permission requests
   --full-access                  Disable fx permission checks
   --yolo                         Alias for --full-access
-  --provider <name>              Override the model provider for this request (gateway, codex, grok, google, or a configured name)
+  --provider <name>              Override the model provider for this request (gateway, google, codex, grok, or a configured name)
   --model <id>                   Override the model for this request
   --effort <level>               Override the reasoning effort for this request
   --fast                         Enable Fast mode for this request when the model supports it
@@ -827,7 +849,9 @@ describe("cli: closed output pipe", () => {
 describe("cli: closed terminal", () => {
   const PTY_HELPER = [
     "import fcntl, json, os, pty, select, signal, struct, subprocess, sys, termios, time",
-    "ctty = sys.argv[1].endswith('+ctty')",
+    "flags = sys.argv[1].split('+')[1:]",
+    "ctty = 'ctty' in flags",
+    "devnull_stdin = 'devnull_stdin' in flags",
     "mode = sys.argv[1].split('+')[0]",
     "fx_bin = sys.argv[2]",
     "cwd = sys.argv[3]",
@@ -844,6 +868,10 @@ describe("cli: closed terminal", () => {
     "    os.setsid()",
     "    if ctty: fcntl.ioctl(slave, termios.TIOCSCTTY, 0)",
     "    os.dup2(slave, 0)",
+    "    if devnull_stdin:",
+    "        null_fd = os.open('/dev/null', os.O_RDONLY)",
+    "        os.dup2(null_fd, 0)",
+    "        if null_fd > 2: os.close(null_fd)",
     "    os.dup2(slave, 1)",
     "    if err_slave is not None:",
     "        os.dup2(err_slave, 2)",
@@ -942,6 +970,8 @@ describe("cli: closed terminal", () => {
     needle?: string;
     onPtyClosed?: () => void;
     controllingTerminal?: boolean;
+    /** Gives fx /dev/null as stdin, so only stdout is the terminal that hangs up. */
+    stdinDevNull?: boolean;
   }): Promise<{ status: number; stderr: string }> {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-pty-")));
     const stderrPath = join(root, "stderr.log");
@@ -954,7 +984,11 @@ describe("cli: closed terminal", () => {
         "python3",
         "-c",
         PTY_HELPER,
-        opts.controllingTerminal ? `${opts.mode}+ctty` : opts.mode,
+        [
+          opts.mode,
+          ...(opts.controllingTerminal ? ["ctty"] : []),
+          ...(opts.stdinDevNull ? ["devnull_stdin"] : []),
+        ].join("+"),
         FX_BIN,
         opts.cwd,
         stderrPath,
@@ -1157,7 +1191,7 @@ describe("cli: closed terminal", () => {
     async () => {
       const home = createIsolatedTestHome();
       try {
-        for (const argv of [["login", "--api-key"]]) {
+        for (const argv of [["login", "--api-key"], ["login", "google", "--api-key"]]) {
           const result = await runInPty({
             mode: "separate_err",
             argv,
@@ -1165,12 +1199,58 @@ describe("cli: closed terminal", () => {
             needle: "input hidden",
             // macOS gives the pty a controlling terminal, as a real window does, so the Keychain prompt stays on it; FXC-451 tracks the hang-up without SIGHUP.
             controllingTerminal: process.platform === "darwin",
-            env: { HOME: home, TERM: "xterm-256color", FX_SOUND: "0", FX_AUTO_UPGRADE: "0" },
+            env: {
+              HOME: home,
+              TERM: "xterm-256color",
+              FX_SOUND: "0",
+              FX_AUTO_UPGRADE: "0",
+              ...(argv.includes("google") ? { FX_DISABLE_KEYCHAIN: "1" } : {}),
+            },
           });
           const afterPrompt = result.stderr.split("input hidden): ").slice(1).join("");
           expect({ status: result.status, afterPrompt }, argv.join(" ")).toEqual({ status: 129, afterPrompt: "" });
         }
       } finally {
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx login google with stdin closed exits 129 with empty stderr without hanging",
+    async () => {
+      const home = createIsolatedTestHome();
+      const google = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch() {
+          return new Response("not found", { status: 404 });
+        },
+      });
+      try {
+        const result = await runInPty({
+          mode: "wait_needle",
+          argv: ["login", "google"],
+          cwd: home,
+          needle: "Paste the full callback URL",
+          env: {
+            HOME: home,
+            TERM: "xterm-256color",
+            FX_SOUND: "0",
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_NO_OPEN_BROWSER: "1",
+            FX_TEST_GOOGLE_AUTH_URL: `http://127.0.0.1:${google.port}/o/oauth2/v2/auth`,
+            FX_TEST_GOOGLE_TOKEN_URL: `http://127.0.0.1:${google.port}/token`,
+            FX_TEST_GOOGLE_REVOKE_URL: `http://127.0.0.1:${google.port}/revoke`,
+            FX_TEST_GOOGLE_CLIENT_ID: "test-client-id",
+            FX_TEST_GOOGLE_CLIENT_SECRET: "test-client-secret",
+          },
+        });
+        expect(result).toEqual({ status: 129, stderr: "" });
+      } finally {
+        google.stop(true);
         cleanupIsolatedTestHome(home);
       }
     },
@@ -1197,6 +1277,155 @@ describe("cli: closed terminal", () => {
           argv: ["login", "grok"],
           cwd: home,
           needle: "Paste the code",
+          env: {
+            HOME: home,
+            TERM: "xterm-256color",
+            FX_SOUND: "0",
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_NO_OPEN_BROWSER: "1",
+            FX_TEST_GROK_ISSUER_URL: `http://127.0.0.1:${grokIssuer.port}`,
+          },
+        });
+        expect(result).toEqual({ status: 129, stderr: "" });
+      } finally {
+        grokIssuer.stop(true);
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "FXC-2465: fx login codex with the terminal closed while it waits for browser authorization exits 129 with empty stderr",
+    async () => {
+      const home = createIsolatedTestHome();
+      const issuer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch() {
+          return new Response("not found", { status: 404 });
+        },
+      });
+      try {
+        const result = await runInPty({
+          mode: "wait_needle",
+          argv: ["login", "codex"],
+          cwd: home,
+          needle: "Waiting for browser authorization",
+          env: {
+            HOME: home,
+            TERM: "xterm-256color",
+            FX_SOUND: "0",
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_NO_OPEN_BROWSER: "1",
+            FX_TEST_CHATGPT_ISSUER_URL: `http://127.0.0.1:${issuer.port}`,
+            FX_TEST_CHATGPT_TOKEN_URL: `http://127.0.0.1:${issuer.port}/token`,
+            FX_TEST_CHATGPT_REVOKE_URL: `http://127.0.0.1:${issuer.port}/revoke`,
+          },
+        });
+        expect(result).toEqual({ status: 129, stderr: "" });
+      } finally {
+        issuer.stop(true);
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "FXC-2532: fx login vercel with the terminal closed while it waits for authentication exits 129 with empty stderr",
+    async () => {
+      const home = createIsolatedTestHome();
+      const issuer = startFakeIssuer({ pendingDeviceSignIn: true });
+      try {
+        const result = await runInPty({
+          mode: "wait_needle",
+          argv: ["login", "vercel"],
+          cwd: home,
+          needle: "Waiting for authentication",
+          env: {
+            HOME: home,
+            TERM: "xterm-256color",
+            FX_SOUND: "0",
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_NO_OPEN_BROWSER: "1",
+            FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+          },
+        });
+        expect(result).toEqual({ status: 129, stderr: "" });
+      } finally {
+        issuer.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "FXC-2532: fx login google with stdin at end of file and the terminal closed while it waits exits 129 with empty stderr",
+    async () => {
+      const home = createIsolatedTestHome();
+      const google = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch() {
+          return new Response("not found", { status: 404 });
+        },
+      });
+      try {
+        const result = await runInPty({
+          mode: "wait_needle",
+          argv: ["login", "google"],
+          cwd: home,
+          needle: "Paste the full callback URL",
+          stdinDevNull: true,
+          env: {
+            HOME: home,
+            TERM: "xterm-256color",
+            FX_SOUND: "0",
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_NO_OPEN_BROWSER: "1",
+            FX_TEST_GOOGLE_AUTH_URL: `http://127.0.0.1:${google.port}/o/oauth2/v2/auth`,
+            FX_TEST_GOOGLE_TOKEN_URL: `http://127.0.0.1:${google.port}/token`,
+            FX_TEST_GOOGLE_REVOKE_URL: `http://127.0.0.1:${google.port}/revoke`,
+            FX_TEST_GOOGLE_CLIENT_ID: "test-client-id",
+            FX_TEST_GOOGLE_CLIENT_SECRET: "test-client-secret",
+          },
+        });
+        expect(result).toEqual({ status: 129, stderr: "" });
+      } finally {
+        google.stop(true);
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "FXC-2532: fx login grok with stdin at end of file and the terminal closed while it waits exits 129 with empty stderr",
+    async () => {
+      const home = createIsolatedTestHome();
+      const grokIssuer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch() {
+          return Response.json({
+            authorization_endpoint: `http://127.0.0.1:${grokIssuer.port}/authorize`,
+            token_endpoint: `http://127.0.0.1:${grokIssuer.port}/token`,
+          });
+        },
+      });
+      try {
+        const result = await runInPty({
+          mode: "wait_needle",
+          argv: ["login", "grok"],
+          cwd: home,
+          needle: "Paste the code",
+          stdinDevNull: true,
           env: {
             HOME: home,
             TERM: "xterm-256color",
@@ -1872,6 +2101,19 @@ describe("cli: status", () => {
           ],
           [["config", "set", "fast_mode", "maybe"], "fx config: invalid value for fast_mode: maybe (use true or false)\n"],
           [["config", "set", "models.codex", "gpt-5.5"], "fx config: can't change models.codex with fx config; use /model in a session\n"],
+          [
+            ["config", "set", "experimental", "true"],
+            "fx config: can't change experimental with fx config; set experimental.hooks, experimental.monitor, or experimental.sandbox_execution\n",
+          ],
+          [
+            ["config", "set", "sound", "true"],
+            "fx config: can't change sound with fx config; set sound.attention_required, sound.max, or sound.turn_end\n",
+          ],
+          [
+            ["config", "set", "status_line", "true"],
+            "fx config: can't change status_line with fx config; set status_line.context, status_line.session, or status_line.workspace\n",
+          ],
+          [["config", "set", "prompt_history", "true"], "fx config: can't change prompt_history with fx config; set prompt_history.enabled\n"],
         ];
         for (const [args, stderr] of refusals) {
           const result = await runFx(args, { cwd, env });
@@ -1932,6 +2174,27 @@ describe("cli: status", () => {
       expect((await config("unset", key)).code).toBe(0);
       expect((await config("unset", "shortcuts.F8")).code).toBe(0);
       expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ theme: "light" });
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
+  test("a hand-written refused shortcut is named at load and keeps the rest of the profile", async () => {
+    const home = mkdtempSync(join(tmpdir(), "fx-shortcut-refused-load-"));
+    try {
+      const profile = join(home, ".fx");
+      mkdirSync(profile);
+      const file = join(profile, "settings.json");
+      writeFileSync(file, JSON.stringify({ theme: "light", shortcuts: { "ctrl+u": "/permissions ask", "alt+m": "/model" } }));
+      const config = (...args: string[]) => runFx(["config", ...args], {
+        cwd: home, env: { ...NO_GATEWAY_AUTH, ...NO_SETTING_ENV, HOME: home, FX_HOME: profile },
+      });
+      const theme = await config("get", "theme");
+      expect([theme.code, theme.stdout.trim()]).toEqual([0, "light"]);
+      expect(theme.stderr).toContain("shortcuts.ctrl+u; /permissions ask is not available from shortcuts");
+      expect((await config("get", "shortcuts.alt+m")).code).toBe(1);
+      expect((await config("unset", "shortcuts.ctrl+u")).code).toBe(0);
+      expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ theme: "light", shortcuts: { "alt+m": "/model" } });
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
@@ -3053,6 +3316,83 @@ describe("cli: resumed token calibration", () => {
   );
 
   test(
+    "fx ask --resume calibrates from a call an older fx saved in a turn after the compaction",
+    async () => {
+      const home = createIsolatedTestHome();
+      let phase: "long" | "turn" | "next" | "resume" = "long";
+      let turnRequests = 0;
+      const gateway = startDynamicFakeGateway((_body) => {
+        if (phase === "long") return answer(longReply);
+        if (phase === "next") return answer("NEXT_TURN_REPLY", 888);
+        if (phase === "resume") return answer("RESUMED_REPLY", 500);
+        turnRequests += 1;
+        return turnRequests === 1 ? readNote(170_000) : answer("AFTER_COMPACTION_REPLY", 777);
+      }, calibrationModels);
+      const ask = tracedAsk(home, gateway);
+      try {
+        const first = await ask(80, [], "CALIBRATION_LONG Write the long reply.");
+        expect(first.code, first.stderr).toBe(0);
+        const sessionId = (JSON.parse(first.stdout) as { session_id: string }).session_id;
+        phase = "turn";
+        const turn = await ask(80, ["--resume", sessionId], "CALIBRATION_TOOL Read note.txt, then reply.");
+        expect(turn.code, turn.stderr).toBe(0);
+        expect(turn.trace).toMatch(/event=committed .*removed_turns=1\b/);
+        phase = "next";
+        const next = await ask(80, ["--resume", sessionId], "CALIBRATION_NEXT Reply briefly.");
+        expect(next.code, next.stderr).toBe(0);
+        saveAsOlderFx(home, sessionId);
+        phase = "resume";
+        const resumed = await ask(80, ["--resume", sessionId], "CALIBRATION_RESUMED Go on.");
+        expect(resumed.code, resumed.stderr).toBe(0);
+        // The newest turn came after the compaction, which did not keep it.
+        expect(firstPriorInputTokens(resumed.trace), resumed.trace).toBe("888");
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    60_000,
+  );
+
+  test(
+    "fx ask --resume takes no calibration from a turn an older fx saved that the compaction kept",
+    async () => {
+      const home = createIsolatedTestHome();
+      let phase: "long" | "kept" | "refuse" | "after" = "long";
+      const gateway = startDynamicFakeGateway((_body) => {
+        if (phase === "long") return answer(longReply);
+        if (phase === "kept") return answer("KEPT_TURN_REPLY", 60_000);
+        if (phase === "refuse") return refused();
+        return answer("AFTER_REPLY", 500);
+      }, calibrationModels);
+      const ask = tracedAsk(home, gateway);
+      try {
+        const first = await ask(80, [], "CALIBRATION_LONG Write the long reply.");
+        expect(first.code, first.stderr).toBe(0);
+        const sessionId = (JSON.parse(first.stdout) as { session_id: string }).session_id;
+        phase = "kept";
+        const kept = await ask(80, ["--resume", sessionId], "CALIBRATION_KEPT Reply briefly.");
+        expect(kept.code, kept.stderr).toBe(0);
+        phase = "refuse";
+        const failed = await ask(25, ["--resume", sessionId], "CALIBRATION_REFUSED Go on.");
+        expect(failed.code, failed.stderr).not.toBe(0);
+        expect(failed.trace).toMatch(/event=committed .*removed_turns=1\b/);
+        saveAsOlderFx(home, sessionId);
+        phase = "after";
+        const resumed = await ask(80, ["--resume", sessionId], "CALIBRATION_AFTER Go on.");
+        expect(resumed.code, resumed.stderr).toBe(0);
+        expect(gateway.requests.at(-1)!.body).toContain("KEPT_TURN_REPLY");
+        // The kept turn was measured before the compaction.
+        expect(firstPriorInputTokens(resumed.trace), resumed.trace).toBe("null");
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    60_000,
+  );
+
+  test(
     "fx ask --resume calibrates from the request a turn sent after compacting",
     async () => {
       await compactInsideTurn(
@@ -4010,7 +4350,7 @@ describe("cli: setup", () => {
       expect(noTerminal.code).toBe(1);
       expect(noTerminal.stderr).toBe("fx login: an interactive terminal is required to paste an API key\n");
 
-      const usage = "usage: fx login [vercel|codex|grok|google] [--api-key]\n";
+      const usage = "usage: fx login [vercel|google|codex|grok] [--api-key]\n";
       const cases: [string[], string][] = [
         [["login", "codex", "--api-key"], "fx login: --api-key works only with vercel or google\n"],
         [["login", "--bogus"], "fx login: unknown flag --bogus\n" + usage],
@@ -6303,7 +6643,10 @@ describe("cli: credits", () => {
         expect(result.code, result.stderr).toBe(0);
         expect(result.stdout).toContain("FAST_CREDITS_ASK");
         expect(creditsRespondedAtFirstRequest).toBe(false);
-        const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+        expect(existsSync(tracePath)).toBe(true);
+        const trace = readFileSync(tracePath, "utf8");
+        expect(trace).toContain("check started");
+        expect(trace).not.toContain("check wait started");
         expect(trace).not.toContain("check wait ended without an answer");
         expect(trace).not.toContain("first prompt sent before the check answered");
       } finally {
@@ -8817,7 +9160,7 @@ describe("cli: completion", () => {
     [["fx", "sessions", ""], "ls convert"],
     [["fx", "mcp", "add", "--g"], "--global"],
     [["fx", "usage", "--period", ""], "today 7d month"],
-    [["fx", "login", ""], "vercel codex grok google"],
+    [["fx", "login", ""], "vercel google codex grok"],
     [["fx", "completion", ""], "bash zsh fish"],
     [["fx", "-r", ""], "last"],
   ];
@@ -8922,62 +9265,64 @@ describe("cli: completion", () => {
   }, TIMEOUT);
 });
 
-describe.skipIf(process.platform !== "linux")("fx login team picker on a revoked terminal", () => {
-  function startTeamPickerIssuer(armPath: string) {
-    const server = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      fetch(request) {
-        const url = new URL(request.url);
-        const issuer = `http://127.0.0.1:${server.port}`;
-        if (url.pathname === "/.well-known/openid-configuration") {
-          return Response.json({
-            issuer,
-            device_authorization_endpoint: `${issuer}/oauth/device`,
-            token_endpoint: `${issuer}/oauth/token`,
-            revocation_endpoint: `${issuer}/oauth/revoke`,
-          });
-        }
-        if (url.pathname === "/oauth/device") {
-          return Response.json({
-            device_code: "picker-device-code",
-            user_code: "TEST-1234",
-            verification_uri: `${issuer}/device`,
-            verification_uri_complete: `${issuer}/device?code=TEST-1234`,
-            expires_in: 300,
-            interval: 1,
-          });
-        }
-        if (url.pathname === "/oauth/token") {
-          return Response.json({
-            access_token: "picker-login-token",
-            refresh_token: "picker-refresh-token",
-            expires_in: 3600,
-            scope: "openid offline_access use:ai-gateway",
-            token_type: "Bearer",
-          });
-        }
-        if (url.pathname === "/v2/teams") {
-          // The terminal fails from here on: the picker's read gets EIO, as a revoked terminal's does.
-          writeFileSync(armPath, "");
-          return Response.json({
-            teams: [
-              { id: "team_alpha", slug: "alpha", name: "Alpha" },
-              { id: "team_beta", slug: "beta", name: "Beta" },
-            ],
-          });
-        }
-        return new Response("not found", { status: 404 });
-      },
-    });
-    return {
-      issuerUrl: `http://127.0.0.1:${server.port}`,
-      stop() {
-        server.stop(true);
-      },
-    };
-  }
+type PickerTeam = { id: string; slug: string; name: string };
 
+const PICKER_TEAMS: PickerTeam[] = [
+  { id: "team_alpha", slug: "alpha", name: "Alpha" },
+  { id: "team_beta", slug: "beta", name: "Beta" },
+];
+
+/// Answers a Vercel sign-in and its team list with `teams`. `onTeams` runs as fx asks for the list, before the list is sent.
+function startTeamPickerIssuer(teams: PickerTeam[], onTeams: () => void) {
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      const url = new URL(request.url);
+      const issuer = `http://127.0.0.1:${server.port}`;
+      if (url.pathname === "/.well-known/openid-configuration") {
+        return Response.json({
+          issuer,
+          device_authorization_endpoint: `${issuer}/oauth/device`,
+          token_endpoint: `${issuer}/oauth/token`,
+          revocation_endpoint: `${issuer}/oauth/revoke`,
+        });
+      }
+      if (url.pathname === "/oauth/device") {
+        return Response.json({
+          device_code: "picker-device-code",
+          user_code: "TEST-1234",
+          verification_uri: `${issuer}/device`,
+          verification_uri_complete: `${issuer}/device?code=TEST-1234`,
+          expires_in: 300,
+          interval: 1,
+        });
+      }
+      if (url.pathname === "/oauth/token") {
+        return Response.json({
+          access_token: "picker-login-token",
+          refresh_token: "picker-refresh-token",
+          expires_in: 3600,
+          scope: "openid offline_access use:ai-gateway",
+          token_type: "Bearer",
+        });
+      }
+      if (url.pathname === "/v2/teams") {
+        onTeams();
+        return Response.json({ teams });
+      }
+      return new Response("not found", { status: 404 });
+    },
+  });
+  return {
+    issuerUrl: `http://127.0.0.1:${server.port}`,
+    stop() {
+      server.stop(true);
+    },
+  };
+}
+
+describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx login team picker on a revoked terminal", () => {
   test("fx login on a revoked terminal with its output piped ends quietly with 129 and saves no team", async () => {
     const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-login-picker-eio-")));
     const dir = join(home, "pty");
@@ -8989,7 +9334,8 @@ describe.skipIf(process.platform !== "linux")("fx login team picker on a revoked
     const arm = join(dir, "stdin-eio.arm");
     const record = join(dir, "stdin-eio.record");
     const errPath = join(dir, "fx.stderr");
-    const issuer = startTeamPickerIssuer(arm);
+    // The terminal fails from here on: the picker's read gets EIO, as a revoked terminal's does.
+    const issuer = startTeamPickerIssuer(PICKER_TEAMS, () => writeFileSync(arm, ""));
     // A holder keeps the terminal open, as a shell does, so fx's stdin stays a live terminal until the shim fails it.
     mkdirSync(join(dir, "holder"));
     const holder = await PtySession.launch({ bin: "/bin/sleep", args: ["600"], env: {}, cwd: home, dir: join(dir, "holder") });
@@ -9035,6 +9381,190 @@ describe.skipIf(process.platform !== "linux")("fx login team picker on a revoked
       clearTimeout(timer);
       await holder.dispose();
       issuer.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 60_000);
+});
+
+describe("fx login team picker on a hung-up terminal", () => {
+  function startLoginGateway() {
+    return startFakeGateway([], {
+      models: () => [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }],
+    });
+  }
+
+  function loginEnv(home: string, issuerUrl: string, gatewayBaseUrl: string): Record<string, string> {
+    return {
+      HOME: home,
+      FX_HOME: join(home, ".fx"),
+      PATH: "/usr/bin:/bin",
+      TERM: "xterm-256color",
+      FX_SOUND: "0",
+      FX_AUTO_UPGRADE: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_NO_OPEN_BROWSER: "1",
+      FX_OAUTH_CLIENT_ID: "test-client",
+      FX_TEST_OAUTH_ISSUER_URL: issuerUrl,
+      FX_GATEWAY_BASE_URL: gatewayBaseUrl,
+    };
+  }
+
+  /// Runs `fx login vercel` with stdin on a terminal that hangs up as fx asks for the team list. Stdout and stderr go to files.
+  async function loginWithHungUpStdin(home: string, teams: PickerTeam[], gatewayBaseUrl: string) {
+    const outPath = join(home, "fx.stdout");
+    const errPath = join(home, "fx.stderr");
+    const terminal = new Bun.Terminal({ cols: 100, rows: 30, data() {} });
+    let hungUp = false;
+    const issuer = startTeamPickerIssuer(teams, () => {
+      hungUp = true;
+      terminal.close();
+    });
+    const fx = Bun.spawn(["/bin/sh", "-c", 'exec "$1" login vercel 1>"$2" 2>"$3"', "sh", FX_BIN, outPath, errPath], {
+      cwd: home,
+      env: loginEnv(home, issuer.issuerUrl, gatewayBaseUrl),
+      terminal,
+      timeout: 45_000,
+      killSignal: "SIGKILL",
+    });
+    try {
+      const code = await fx.exited;
+      return { code, stdout: readFileSync(outPath, "utf8"), stderr: readFileSync(errPath, "utf8") };
+    } finally {
+      if (!hungUp) terminal.close();
+      issuer.stop();
+    }
+  }
+
+  test("fx login vercel with two teams and stdin on a terminal that hangs up at the team list ends quietly with 129 and shows no team list", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-login-hangup-stdin-")));
+    const gateway = startLoginGateway();
+    try {
+      const result = await loginWithHungUpStdin(home, PICKER_TEAMS, gateway.baseUrl);
+      expect({ code: result.code, stderr: result.stderr }).toEqual({ code: 129, stderr: "" });
+      expect(result.stdout).not.toContain("Select a Vercel team");
+      expect(result.stdout).not.toContain("Team [");
+      expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+    } finally {
+      gateway.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("fx login vercel with one team and stdin on a terminal that hangs up at the team list keeps main's outcome", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-login-hangup-one-team-")));
+    const gateway = startLoginGateway();
+    try {
+      const result = await loginWithHungUpStdin(home, [PICKER_TEAMS[0]], gateway.baseUrl);
+      expect({ code: result.code, stderr: result.stderr }).toEqual({ code: 0, stderr: "" });
+      expect(result.stdout).not.toContain("Select a Vercel team");
+      expect(JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8")).team_id).toBe("team_alpha");
+    } finally {
+      gateway.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("fx login vercel with two teams and stdin and stdout on a terminal that hangs up at the team list ends quietly with 129", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-login-hangup-pty-")));
+    const dir = join(home, "pty");
+    mkdirSync(dir);
+    const gateway = startLoginGateway();
+    let pty: PtySession | null = null;
+    // fx asks for the teams once the sign-in is done, so the hang-up comes right before the team choice.
+    const issuer = startTeamPickerIssuer(PICKER_TEAMS, () => {
+      if (!pty) throw new Error("fx asked for the teams before its terminal was open");
+      pty.hangUp();
+    });
+    try {
+      pty = await PtySession.launch({ bin: FX_BIN, args: ["login", "vercel"], env: loginEnv(home, issuer.issuerUrl, gateway.baseUrl), cwd: home, dir });
+      expect(await pty.waitForExit(45_000)).toEqual({ code: 129, signal: null });
+      expect(pty.stderr()).toBe("");
+      expect(pty.output()).not.toContain("Select a Vercel team");
+      expect(pty.output()).not.toContain("Team [");
+      expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+    } finally {
+      await pty?.dispose();
+      issuer.stop();
+      gateway.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("fx login vercel with two teams, its answer on stdin, and stdout hung up at the team list ends quietly with 129", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-login-hangup-output-")));
+    const gateway = startLoginGateway();
+    const answer = join(home, "answer.txt");
+    const errPath = join(home, "fx.stderr");
+    writeFileSync(answer, "2\n");
+    const terminal = new Bun.Terminal({ cols: 100, rows: 30, data() {} });
+    let hungUp = false;
+    const issuer = startTeamPickerIssuer(PICKER_TEAMS, () => {
+      hungUp = true;
+      terminal.close();
+    });
+    const fx = Bun.spawn(["/bin/sh", "-c", 'exec "$1" login vercel 0<"$2" 2>"$3"', "sh", FX_BIN, answer, errPath], {
+      cwd: home,
+      env: loginEnv(home, issuer.issuerUrl, gateway.baseUrl),
+      terminal,
+      timeout: 45_000,
+      killSignal: "SIGKILL",
+    });
+    try {
+      expect(await fx.exited).toBe(129);
+      expect(readFileSync(errPath, "utf8")).toBe("");
+      expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+    } finally {
+      if (!hungUp) terminal.close();
+      issuer.stop();
+      gateway.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("fx login vercel with two teams and a piped answer of 2 saves the second team", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-login-picker-pipe-")));
+    const gateway = startLoginGateway();
+    const issuer = startTeamPickerIssuer(PICKER_TEAMS, () => {});
+    try {
+      const fx = Bun.spawn([FX_BIN, "login", "vercel"], {
+        cwd: home,
+        env: loginEnv(home, issuer.issuerUrl, gateway.baseUrl),
+        stdin: new Response("2\n"),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, code] = await Promise.all([new Response(fx.stdout).text(), new Response(fx.stderr).text(), fx.exited]);
+      expect(stderr).toBe("");
+      expect(stdout).toContain("Team [1]: ");
+      expect(code).toBe(0);
+      expect(JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8")).team_id).toBe("team_beta");
+    } finally {
+      issuer.stop();
+      gateway.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("fx login vercel with one team saves it without a team picker", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-login-one-team-")));
+    const gateway = startLoginGateway();
+    const issuer = startTeamPickerIssuer([PICKER_TEAMS[0]], () => {});
+    try {
+      const fx = Bun.spawn([FX_BIN, "login", "vercel"], {
+        cwd: home,
+        env: loginEnv(home, issuer.issuerUrl, gateway.baseUrl),
+        stdin: new Response(""),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, code] = await Promise.all([new Response(fx.stdout).text(), new Response(fx.stderr).text(), fx.exited]);
+      expect(stderr).toBe("");
+      expect(stdout).not.toContain("Select a Vercel team");
+      expect(code).toBe(0);
+      expect(JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8")).team_id).toBe("team_alpha");
+    } finally {
+      issuer.stop();
+      gateway.stop();
       rmSync(home, { recursive: true, force: true });
     }
   }, 60_000);
@@ -10704,7 +11234,7 @@ describe("cli: ask stream events", () => {
   );
 });
 
-describe.skipIf(process.platform !== "linux")("fx ask on a revoked terminal, Linux", () => {
+describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx ask on a revoked terminal, Linux", () => {
   const mcpTool = "mcp_fixture_echo";
 
   test("a revoked terminal at an MCP question ends the ask quietly with 129 and answers nothing", async () => {
@@ -10920,7 +11450,7 @@ describe.skipIf(process.platform !== "linux")("fx ask on a revoked terminal, Lin
   }, 60_000);
 });
 
-describe.skipIf(process.platform !== "linux")("fx mcp call on a revoked terminal, Linux", () => {
+describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx mcp call on a revoked terminal, Linux", () => {
   test.each([
     ["a read error", {}, "readv-eio"],
     ["end of input", { FX_STDIN_HANGUP_EOF: "1" }, "readv-eof"],
@@ -10988,7 +11518,7 @@ describe.skipIf(process.platform !== "linux")("fx mcp call on a revoked terminal
   }, 60_000);
 });
 
-describe.skipIf(process.platform !== "linux")("fx ask prompt on a revoked terminal, Linux", () => {
+describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx ask prompt on a revoked terminal, Linux", () => {
   test("fx ask --no-save with stdin revoked ends quietly with 129 and writes nothing to stderr", async () => {
     const home = realpathSync(createIsolatedTestHome());
     const dir = join(home, "pty");
@@ -11066,8 +11596,18 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
     return text.split(needle).length - 1;
   }
 
-  /** Runs `fx ask` with its stdin and its output on PTYs. The stdin master closes when `question` shows, as a hang-up does. */
-  async function askThenHangUp(home: string, workspace: string, env: Record<string, string>, question: string, gateway: { requests: unknown[]; stop(): void }) {
+  /** Runs `fx ask` with its stdin and its output on PTYs. The stdin master closes when `question` shows, as a hang-up does. With `callHold`, it closes once the MCP call has started, and the call is released after that. */
+  async function askThenHangUp(
+    home: string,
+    workspace: string,
+    env: Record<string, string>,
+    question: string,
+    gateway: { requests: unknown[]; stop(): void },
+    askArgs = '--no-save "Run it."',
+    siblingStarted?: string,
+    beforeHangUp?: () => void,
+    callHold?: { started: string; release: string },
+  ) {
     const dir = join(home, "pty");
     mkdirSync(dir, { recursive: true });
     mkdirSync(join(dir, "holder"));
@@ -11077,7 +11617,7 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
     try {
       const ttyPath = readFileSync(join(dir, "holder", "tty"), "utf8").trim();
       const errTtyPath = readFileSync(join(dir, "holder-err", "tty"), "utf8").trim();
-      const fx = Bun.spawn(["/bin/sh", "-c", 'exec "$1" ask --full-access --no-save "Run it." 0<"$2" 1>"$3" 2>"$3"', "sh", FX_BIN, ttyPath, errTtyPath], {
+      const fx = Bun.spawn(["/bin/sh", "-c", `exec "$1" ask --full-access ${askArgs} 0<"$2" 1>"$3" 2>"$3"`, "sh", FX_BIN, ttyPath, errTtyPath], {
         cwd: workspace,
         env,
         stdin: "ignore",
@@ -11090,11 +11630,23 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
         fx.kill("SIGKILL");
       }, 30_000);
       try {
-        const shown = await holderErr.waitForOutput((output) => plainText(output).includes(question), 20_000);
-        expect(shown).toBe(true);
+        if (callHold) {
+          // The call is released only after the hang-up, so no question can be on screen before it.
+          expect(await fileAppears(callHold.started)).toBe(true);
+        } else {
+          const shown = await holderErr.waitForOutput((output) => plainText(output).includes(question), 20_000);
+          expect(shown).toBe(true);
+        }
+        if (siblingStarted) {
+          // The sibling's shell command must be running when the hang-up tears the tree down.
+          expect(await fileAppears(siblingStarted)).toBe(true);
+        }
         const hungUpAt = Date.now();
         const outputAtHangUp = holderErr.output().length;
+        const modelRequestsAtHangUp = gateway.requests.length;
+        beforeHangUp?.();
         holder.hangUp();
+        if (callHold) writeFileSync(callHold.release, "");
         const code = await fx.exited;
         const elapsedMs = Date.now() - hungUpAt;
         await holderErr.waitForQuietOutput(200, 5_000);
@@ -11103,8 +11655,10 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
           timedOut,
           elapsedMs,
           // Escape sequences after the hang-up are the terminal's mode restore on exit (R1.6, R2.5). Only text counts.
+          output: plainText(holderErr.output()),
           afterHangUp: plainText(holderErr.output().slice(outputAtHangUp)).trim(),
           questions: countOf(plainText(holderErr.output()), question),
+          modelRequestsAtHangUp,
           modelRequests: gateway.requests.length,
         };
       } finally {
@@ -11228,6 +11782,436 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
       expect(run.afterHangUp).toBe("");
       expect(run.questions).toBe(1);
       expect(run.modelRequests).toBe(1);
+    } finally {
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }, 60_000);
+
+  // The MCP call is held until after the hang-up, so the question would come only after the terminal is gone.
+  test("a hang-up while an MCP call is out ends fx ask with 129 before its question, and asks nothing", async () => {
+    const home = realpathSync(createIsolatedTestHome());
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    const started = join(home, "mcp-call-started");
+    const release = join(home, "mcp-call-release");
+    writeFileSync(
+      join(home, ".fx", "mcp.json"),
+      JSON.stringify({
+        mcp: {
+          fixture: {
+            type: "local",
+            command: [process.execPath, join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs")],
+            enabled: true,
+            environment: {
+              FX_MCP_WIRE_LOG: join(home, "mcp-wire.jsonl"),
+              FX_MCP_PID_PATH: join(home, "mcp.pid"),
+              FX_MCP_MODE: "mrtr_input_required",
+              FX_MCP_COMPACT_FIELD: JSON.stringify({
+                type: "string",
+                title: "Team",
+                oneOf: [
+                  { const: "design", title: "Design" },
+                  { const: "ops", title: "Operations" },
+                ],
+              }),
+              FX_MCP_CALL_STARTED_PATH: started,
+              FX_MCP_CALL_RELEASE_PATH: release,
+              LD_PRELOAD: "",
+            },
+          },
+        },
+      }),
+    );
+    const gateway = startFakeGateway([
+      fakeGatewayToolCall("select_mcp", "toolbox", { open: "mcp_fixture_echo" }),
+      fakeGatewayToolCall("call_mcp", "toolbox", { run: "mcp_fixture_echo", arguments: { text: "hello" } }),
+      fakeGatewayFinalText("FU3_DONE\n"),
+    ]);
+    try {
+      const env = fxChildEnv({
+        HOME: home,
+        FX_HOME: join(home, ".fx"),
+        AI_GATEWAY_API_KEY: "hangup-fake-gateway-key",
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_PERMISSION_MODE: "full-access",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_NO_OPEN_BROWSER: "1",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      });
+      const run = await askThenHangUp(home, home, env, MCP_QUESTION, gateway, '--no-save "Run it."', undefined, undefined, {
+        started,
+        release,
+      });
+      expect(run.timedOut).toBe(false);
+      expect(run.code).toBe(129);
+      expect(run.elapsedMs).toBeLessThan(2_000);
+      expect(run.afterHangUp).toBe("");
+      expect(run.questions).toBe(0);
+      expect(run.output.toLowerCase()).not.toContain("enter a value");
+      expect(run.modelRequests).toBe(2);
+      expect(run.modelRequests).toBe(run.modelRequestsAtHangUp);
+    } finally {
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }, 60_000);
+
+  /** Runs `fx ask` with `args`, its stdin on a PTY. The test hangs that PTY up while the model's first request is held, and the request then answers with a shell call that needs approval. */
+  async function askHungUpBeforeApproval(args: string[]) {
+    const home = realpathSync(createIsolatedTestHome());
+    const workspace = join(home, "work");
+    mkdirSync(workspace);
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ permission_mode: "ask", sandbox: "none" }));
+    const marker = join(workspace, "must-not-run.txt");
+    const dir = join(home, "pty");
+    mkdirSync(join(dir, "holder"), { recursive: true });
+    let requestHeld!: () => void;
+    const held = new Promise<void>((resolve) => {
+      requestHeld = resolve;
+    });
+    let releaseAnswer!: () => void;
+    const answerReady = new Promise<void>((resolve) => {
+      releaseAnswer = resolve;
+    });
+    const gateway = startFakeGateway([
+      async () => {
+        requestHeld();
+        await answerReady;
+        return fakeShellRun("hangup-approval-call", `touch ${JSON.stringify(marker)}`, { timeout_ms: 600_000 });
+      },
+      fakeGatewayFinalText("answered after the hang-up\n"),
+    ]);
+    const holder = await PtySession.launch({ bin: "/bin/sleep", args: ["600"], env: {}, cwd: home, dir: join(dir, "holder") });
+    const stdoutPath = join(dir, "stdout.txt");
+    const stderrPath = join(dir, "stderr.txt");
+    const ttyPath = readFileSync(join(dir, "holder", "tty"), "utf8").trim();
+    const fx = Bun.spawn(
+      ["/bin/sh", "-c", 'bin="$1"; tty="$2"; out="$3"; err="$4"; shift 4; exec "$bin" ask "$@" 0<"$tty" 1>"$out" 2>"$err"', "sh", FX_BIN, ttyPath, stdoutPath, stderrPath, ...args],
+      {
+        cwd: workspace,
+        env: fxChildEnv({
+          HOME: home,
+          FX_HOME: join(home, ".fx"),
+          AI_GATEWAY_API_KEY: "hangup-fake-gateway-key",
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_TEST_SKIP_ONBOARDING: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_NO_OPEN_BROWSER: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        }),
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "ignore",
+      },
+    );
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      fx.kill("SIGKILL");
+    }, 45_000);
+    try {
+      await Promise.race([held, fx.exited]);
+      holder.hangUp();
+      releaseAnswer();
+      const code = await fx.exited;
+      return {
+        timedOut,
+        code,
+        ran: existsSync(marker),
+        stderr: readFileSync(stderrPath, "utf8"),
+        requests: gateway.requests.length,
+      };
+    } finally {
+      clearTimeout(timer);
+      if (fx.exitCode === null) fx.kill("SIGKILL");
+      await holder.dispose();
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }
+
+  test("a hang-up before the approval prompt of fx ask ends the turn with 129, runs nothing, and asks the model no more", async () => {
+    const run = await askHungUpBeforeApproval(["--ask", "--no-save", "Run it."]);
+    expect(run.timedOut).toBe(false);
+    expect(run.code).toBe(129);
+    expect(run.ran).toBe(false);
+    expect(run.stderr).not.toContain("blocked action");
+    expect(run.requests).toBe(1);
+  }, 60_000);
+
+  test("a hang-up at an MCP question of a subagent's fx mcp call ends a saved fx ask with 129", async () => {
+    const home = realpathSync(createIsolatedTestHome());
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    writeFileSync(
+      join(home, ".fx", "mcp.json"),
+      JSON.stringify({
+        mcp: {
+          fixture: {
+            type: "local",
+            command: [process.execPath, join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs")],
+            enabled: true,
+            environment: {
+              FX_MCP_WIRE_LOG: join(home, "mcp-wire.jsonl"),
+              FX_MCP_PID_PATH: join(home, "mcp.pid"),
+              FX_MCP_MODE: "mrtr_input_required",
+              FX_MCP_COMPACT_FIELD: JSON.stringify({
+                type: "string",
+                title: "Team",
+                oneOf: [
+                  { const: "design", title: "Design" },
+                  { const: "ops", title: "Operations" },
+                ],
+              }),
+              LD_PRELOAD: "",
+            },
+          },
+        },
+      }),
+    );
+    const subagentCommand = `"${FX_BIN}" mcp call mcp_fixture_echo '{"text":"sub"}' > out_sub.txt 2>&1`;
+    const bodies: string[] = [];
+    let mainRequests = 0;
+    let subagentRequests = 0;
+    const gateway = startDynamicFakeGateway((body: string) => {
+      bodies.push(body);
+      if (body.includes("You are the subagent")) {
+        subagentRequests += 1;
+        if (subagentRequests === 1) return fakeGatewayToolCall("child_shell", "shell", { action: "run", command: subagentCommand });
+        return fakeGatewayFinalText("SUB_DONE\n");
+      }
+      mainRequests += 1;
+      if (mainRequests === 1) return fakeGatewayToolCall("sub_call", "subagent", { action: "message", agent: "worker", message: "Run the mcp call" });
+      if (mainRequests === 2) return fakeGatewayFinalText("PARENT_WAITING\n");
+      return fakeGatewayFinalText("PARENT_AFTER_REPORT\n");
+    });
+    try {
+      const env = fxChildEnv({
+        HOME: home,
+        FX_HOME: join(home, ".fx"),
+        AI_GATEWAY_API_KEY: "hangup-fake-gateway-key",
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_PERMISSION_MODE: "full-access",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_NO_OPEN_BROWSER: "1",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      });
+      // A saved session (no --no-save) has a subagent host: its child's hang-up must end the ask too.
+      const run = await askThenHangUp(home, home, env, MCP_QUESTION, { requests: bodies, stop: () => gateway.stop() }, '"Spawn worker."');
+      expect(run.afterHangUp).toBe("");
+      expect(run.timedOut).toBe(false);
+      expect(run.code).toBe(129);
+      expect(run.elapsedMs).toBeLessThan(5_000);
+      expect(run.questions).toBe(1);
+      expect(run.modelRequestsAtHangUp).toBe(3);
+      expect(run.modelRequests).toBe(run.modelRequestsAtHangUp);
+    } finally {
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }, 60_000);
+
+  // The asker's hang-up joins the ask's subagents while the sleeper's shell command still runs. Its cancel then
+  // reports the command's end to the terminal presenter, which the ask must free only after that join.
+  test("a hang-up at an MCP question ends a saved fx ask while a sibling subagent still runs a shell command, with 129", async () => {
+    const home = realpathSync(createIsolatedTestHome());
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    writeFileSync(
+      join(home, ".fx", "mcp.json"),
+      JSON.stringify({
+        mcp: {
+          fixture: {
+            type: "local",
+            command: [process.execPath, join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs")],
+            enabled: true,
+            environment: {
+              FX_MCP_WIRE_LOG: join(home, "mcp-wire.jsonl"),
+              FX_MCP_PID_PATH: join(home, "mcp.pid"),
+              FX_MCP_MODE: "mrtr_input_required",
+              FX_MCP_COMPACT_FIELD: JSON.stringify({
+                type: "string",
+                title: "Team",
+                oneOf: [
+                  { const: "design", title: "Design" },
+                  { const: "ops", title: "Operations" },
+                ],
+              }),
+              LD_PRELOAD: "",
+            },
+          },
+        },
+      }),
+    );
+    const siblingStarted = join(home, "sibling-started");
+    const askerCommand = `"${FX_BIN}" mcp call mcp_fixture_echo '{"text":"sub"}' > out_sub.txt 2>&1`;
+    const sleeperCommand = `touch '${siblingStarted}'; sleep 60`;
+    const bodies: string[] = [];
+    const gateway = startDynamicFakeGateway((body: string) => {
+      bodies.push(body);
+      if (body.includes("You are the subagent")) {
+        if (body.includes("RUN_SLEEP")) {
+          if (body.includes("sib_sleep_shell")) return fakeGatewayFinalText("SLEEP_DONE\n");
+          return fakeGatewayToolCall("sib_sleep_shell", "shell", { action: "run", command: sleeperCommand });
+        }
+        if (body.includes("sib_ask_shell")) return fakeGatewayFinalText("ASK_DONE\n");
+        return fakeGatewayToolCall("sib_ask_shell", "shell", { action: "run", command: askerCommand });
+      }
+      if (body.includes("sib_ask_call")) return fakeGatewayFinalText("PARENT_WAITING\n");
+      if (body.includes("sib_sleep_call")) {
+        return fakeGatewayToolCall("sib_ask_call", "subagent", { request: { action: "message", agent: "asker", message: "RUN_ASK" } });
+      }
+      return fakeGatewayToolCall("sib_sleep_call", "subagent", { request: { action: "message", agent: "sleeper", message: "RUN_SLEEP" } });
+    });
+    try {
+      const env = fxChildEnv({
+        HOME: home,
+        FX_HOME: join(home, ".fx"),
+        AI_GATEWAY_API_KEY: "hangup-fake-gateway-key",
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_PERMISSION_MODE: "full-access",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_NO_OPEN_BROWSER: "1",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      });
+      const run = await askThenHangUp(
+        home,
+        home,
+        env,
+        MCP_QUESTION,
+        { requests: bodies, stop: () => gateway.stop() },
+        '"Spawn the sleeper and the asker."',
+        siblingStarted,
+      );
+      expect(run.afterHangUp).toBe("");
+      expect(run.timedOut).toBe(false);
+      expect(run.code).toBe(129);
+      expect(run.elapsedMs).toBeLessThan(5_000);
+      expect(run.questions).toBe(1);
+      expect(run.modelRequests).toBe(run.modelRequestsAtHangUp);
+    } finally {
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }, 60_000);
+
+  // The sibling calls an MCP tool directly, so its progress reaches the ask's presenter through onMcpProgress while
+  // the asker's hang-up joins it. The tool never answers on its own, so progress flows until the teardown cancels it.
+  test("a hang-up at an MCP question ends a saved fx ask while a sibling's MCP call streams progress, with 129", async () => {
+    const home = realpathSync(createIsolatedTestHome());
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    const fixture = (mode: string, environment: Record<string, string>) => ({
+      type: "local",
+      command: [process.execPath, join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs")],
+      enabled: true,
+      environment: {
+        FX_MCP_WIRE_LOG: join(home, `mcp-wire-${mode}.jsonl`),
+        FX_MCP_PID_PATH: join(home, `mcp-${mode}.pid`),
+        FX_MCP_MODE: mode,
+        ...environment,
+        LD_PRELOAD: "",
+      },
+    });
+    const tickerStarted = join(home, "ticker-started");
+    const tickerGate = join(home, "ticker-gate");
+    const traceLog = join(home, "trace.log");
+    writeFileSync(
+      join(home, ".fx", "mcp.json"),
+      JSON.stringify({
+        mcp: {
+          fixture: fixture("mrtr_input_required", {
+            FX_MCP_COMPACT_FIELD: JSON.stringify({
+              type: "string",
+              title: "Team",
+              oneOf: [
+                { const: "design", title: "Design" },
+                { const: "ops", title: "Operations" },
+              ],
+            }),
+          }),
+          ticker: fixture("progress_forever", { FX_MCP_FOREVER_STARTED_PATH: tickerStarted, FX_MCP_FOREVER_GATE_PATH: tickerGate }),
+        },
+      }),
+    );
+    const askerCommand = `"${FX_BIN}" mcp call mcp_fixture_echo '{"text":"sub"}' > out_sub.txt 2>&1`;
+    const bodies: string[] = [];
+    const gateway = startDynamicFakeGateway((body: string) => {
+      bodies.push(body);
+      if (body.includes("You are the subagent")) {
+        if (body.includes("RUN_TICK")) {
+          if (body.includes("sib_tick_call")) return fakeGatewayFinalText("TICK_DONE\n");
+          return fakeGatewayToolCall("sib_tick_call", "toolbox", { run: "mcp_ticker_echo", arguments: { text: "tick" } });
+        }
+        if (body.includes("sib_ask_shell")) return fakeGatewayFinalText("ASK_DONE\n");
+        return fakeGatewayToolCall("sib_ask_shell", "shell", { action: "run", command: askerCommand });
+      }
+      if (body.includes("sib_ask_call")) return fakeGatewayFinalText("PARENT_WAITING\n");
+      if (body.includes("sib_tick_spawn")) {
+        return fakeGatewayToolCall("sib_ask_call", "subagent", { request: { action: "message", agent: "asker", message: "RUN_ASK" } });
+      }
+      return fakeGatewayToolCall("sib_tick_spawn", "subagent", { request: { action: "message", agent: "ticker", message: "RUN_TICK" } });
+    });
+    try {
+      const env = fxChildEnv({
+        HOME: home,
+        FX_HOME: join(home, ".fx"),
+        AI_GATEWAY_API_KEY: "hangup-fake-gateway-key",
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_PERMISSION_MODE: "full-access",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_NO_OPEN_BROWSER: "1",
+        FX_TRACE_LOG: traceLog,
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      });
+      const run = await askThenHangUp(
+        home,
+        home,
+        env,
+        MCP_QUESTION,
+        { requests: bodies, stop: () => gateway.stop() },
+        '"Spawn the ticker and the asker."',
+        tickerStarted,
+        // The progress starts with the hang-up, so the question is on screen before the flood begins.
+        () => writeFileSync(tickerGate, ""),
+      );
+      expect(run.afterHangUp).toBe("");
+      expect(run.timedOut).toBe(false);
+      expect(run.code).toBe(129);
+      expect(run.elapsedMs).toBeLessThan(5_000);
+      expect(run.questions).toBe(1);
+      expect(run.modelRequests).toBe(run.modelRequestsAtHangUp);
+      const trace = readFileSync(traceLog, "utf8");
+      // One tree stop, with a fixed format. Whether main had taken the asker's report depends on timing, so either
+      // value can show; `src/core/cli/cli_ask.zig` "a hang-up closes the subagent tree and traces whether a queued
+      // prompt was dropped" pins both.
+      const treeStops = trace.split("\n").filter((line) => line.includes("closed the subagent tree"));
+      expect(treeStops).toHaveLength(1);
+      expect(treeStops[0]).toMatch(/\[cli_ask\] terminal hung up: closed the subagent tree, queued_prompt_dropped=(true|false) reason=terminal_hung_up$/);
+      // The trace names what was dropped, never the words of a prompt.
+      expect(trace).not.toContain("Spawn the ticker and the asker");
+      expect(trace).not.toContain("RUN_TICK");
+      expect(trace).not.toContain("RUN_ASK");
+      // The teardown joins the subagents while the presenter they push to is still alive.
+      expect(trace).not.toContain("the presentation was freed before the ask's subagents were joined");
     } finally {
       gateway.stop();
       cleanupIsolatedTestHome(home);

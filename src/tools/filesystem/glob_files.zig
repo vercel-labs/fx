@@ -105,7 +105,7 @@ fn callWithList(
         if (tool_result_errors.isFilesystemAccessDenied(err)) {
             return .{ .failure = try tool_result_errors.filesystemAccessDeniedJson(ctx.allocator, "glob_files", input.path, err) };
         }
-        return .{ .failure = try ctx.allocator.print("Unable to resolve glob search root: {f} ({s})", .{ model_context_encoding.scalar(input.path), @errorName(err) }) };
+        return tool_dispatch.failureWithScalar(ctx, "Unable to resolve glob search root: {f} ({s})", .{ model_context_encoding.scalar(input.path), @errorName(err) });
     };
     const static_base = if (requested_root.is_directory)
         extractStaticGlobBase(input.pattern)
@@ -117,7 +117,7 @@ fn callWithList(
             if (tool_result_errors.isFilesystemAccessDenied(err)) {
                 return .{ .failure = try tool_result_errors.filesystemAccessDeniedJson(ctx.allocator, "glob_files", requested_root.absolute, err) };
             }
-            return .{ .failure = try ctx.allocator.print("Unable to resolve glob search root: {f} ({s})", .{ model_context_encoding.scalar(input.path), @errorName(err) }) };
+            return tool_dispatch.failureWithScalar(ctx, "Unable to resolve glob search root: {f} ({s})", .{ model_context_encoding.scalar(input.path), @errorName(err) });
         }
     else
         requested_root;
@@ -146,7 +146,7 @@ fn callWithList(
     if (root.is_directory) {
         const listing = list_files(ctx.scratch_allocator, arena, ctx.workspace_root, root.absolute, options) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.FileNotFound => return .{ .failure = try ctx.allocator.print("Unable to discover glob candidates: {f} ({s})", .{ model_context_encoding.scalar(root.absolute), @errorName(err) }) },
+            error.FileNotFound => return tool_dispatch.failureWithScalar(ctx, "Unable to discover glob candidates: {f} ({s})", .{ model_context_encoding.scalar(root.absolute), @errorName(err) }),
         };
         const candidate_files = listing.files;
         completeness = .of(listing);

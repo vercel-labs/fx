@@ -132,7 +132,10 @@ pub const Identity = struct {
         errdefer identity.deinit(gpa);
         identity.workspace = try gpa.dupe(u8, c.workspace);
         if (c.parent) |parent| identity.parent = try gpa.dupe(u8, parent);
-        if (c.forked_from) |origin| identity.forked_from = .{ .id = try gpa.dupe(u8, origin.id), .seq = origin.seq };
+        if (c.forked_from) |origin| {
+            const origin_id = try gpa.dupe(u8, origin.id);
+            identity.forked_from = .{ .id = origin_id, .seq = origin.seq };
+        }
         return identity;
     }
 
@@ -233,6 +236,11 @@ pub const Session = struct {
     /// one: the host using it worked in it. An import's held lines do not
     /// count (D104). Under `mutex`.
     worked: bool = false,
+    /// The log's stamp as the close left it, taken while its file was still
+    /// open. The entry a close writes describes the log after the close's own
+    /// lines, so it carries this and not a stamp read once the file is gone
+    /// (D107). Under `mutex`.
+    closed_log: ?LogStamp = null,
 
     // Scratch and held lines, under `mutex`.
     held: std.ArrayList(u8) = .empty,
@@ -272,6 +280,43 @@ pub const Session = struct {
             .live => true,
             .failed => |live| live != null,
         };
+    }
+
+    /// The one read an index entry is built from: the state, whether this
+    /// host worked in the session, and the stamp of the log that state
+    /// describes, taken together under one lock. Reading them apart lets an
+    /// append land between two of the reads and pair a stale summary with a
+    /// newer stamp, which the cache would then trust for good (D107).
+    pub const IndexSnapshot = struct {
+        state: fold.State,
+        worked: bool,
+        log: LogStamp,
+    };
+
+    /// The state, the host flag, and the log stamp one index entry is built
+    /// from, all read with the session's mutex held, so they cannot come
+    /// from two different moments (D107).
+    pub fn indexSnapshot(session: *Session, gpa: std.mem.Allocator) error{OutOfMemory}!IndexSnapshot {
+        const io = session.env.s.io;
+        session.mutex.lockUncancelable(io);
+        defer session.mutex.unlock(io);
+        var copy = try session.state.clone(gpa);
+        copy.created_ms = session.created_ms orelse 0;
+        copy.updated_ms = session.updated_ms;
+        return .{ .state = copy, .worked = session.worked, .log = session.stampLocked() };
+    }
+
+    /// The stamp of the log as this handle last left it. Under `mutex`.
+    fn stampLocked(session: *Session) LogStamp {
+        const live = switch (session.phase) {
+            .live => |live| live,
+            .failed => |maybe_live| maybe_live orelse return .{},
+            // A close released the file; the stamp it took then is the one
+            // the entry must carry.
+            .closed => return session.closed_log orelse .{},
+            .held => return .{},
+        };
+        return stampOfLog(session.env.s, live.log.file);
     }
 
     /// Whether appending `events` leaves this session held in memory, so it
@@ -334,14 +379,6 @@ pub const Session = struct {
         session.updated_ms = @max(ts, session.created_ms orelse 0);
     }
 
-    /// Whether the host using this handle worked in the session (`worked`).
-    pub fn workedIn(session: *Session) bool {
-        const io = session.env.s.io;
-        session.mutex.lockUncancelable(io);
-        defer session.mutex.unlock(io);
-        return session.worked;
-    }
-
     /// `wrote`, when `bodies` hold an activity line that the host wrote.
     /// The manager's own lines, such as the close that interrupts an
     /// imported turn, move the time but are no host's work (D104).
@@ -366,6 +403,11 @@ pub const Session = struct {
         listing_changed: bool,
         /// The batch starts a turn in a published session.
         turn_started: bool,
+        /// The batch ended a turn in a published session, so the list's turn
+        /// count and time are final for it. Read from the state's own counts,
+        /// not from the batch's kinds, so a counted interruption and a commit
+        /// read the same (D104).
+        turn_ended: bool,
     };
 
     /// `append`, plus what the catalog needs to know. `ts_ms` stamps the
@@ -378,17 +420,20 @@ pub const Session = struct {
             defer session.mutex.unlock(io);
             session.observe(.mutex_acquired);
             const was_held = session.phase == .held;
+            const turns_before = session.state.committed + session.state.interrupted;
             // An import's batches keep their own times; a host's append
             // after the publish, and the lines after it, take the clock.
             session.import_ts = ts_ms;
             const last = try session.appendLocked(events, &sync_through);
             session.observe(.mutex_releasing);
+            const live = session.phase == .live;
             break :blk Appended{
                 .last_seq = last,
-                .published = was_held and session.phase == .live,
+                .published = was_held and live,
                 // Only a published session is in the index.
-                .listing_changed = session.phase == .live and changesListing(events),
-                .turn_started = session.phase == .live and startsTurn(events),
+                .listing_changed = live and changesListing(events),
+                .turn_started = live and startsTurn(events),
+                .turn_ended = live and session.state.committed + session.state.interrupted != turns_before,
             };
         };
         if (sync_through) |seq| try session.syncThrough(seq);
@@ -991,6 +1036,13 @@ pub const Session = struct {
                     .failed => |l| l.?,
                     else => unreachable,
                 };
+                // The entry a close writes describes the log as the close
+                // leaves it, so its stamp is taken now, while the file is
+                // still open (D107). A failed close keeps whatever the last
+                // write left, which is the truth about this log. The arm is
+                // read after the switch, because a failed write moves the
+                // session from `.live` to `.failed`.
+                session.closed_log = stampOfLog(session.env.s, resources.log.file);
                 session.env.s.clearLockPid(resources.lock);
                 session.release(resources);
                 session.phase = .closed;
@@ -1409,7 +1461,7 @@ fn loadFolded(env: *const Env, arena_state: *std.heap.ArenaAllocator, file: stor
         return mapRead(err);
     }) orelse return error.Corrupt;
     if (line1.header.kind != .session_created) return error.Corrupt;
-    const created = schema.parseBody(arena, .session_created, line1.body()) catch return error.Corrupt;
+    const created = schema.parseBody(arena, .session_created, line1.body()) catch |err| return corruptBody(err);
     var identity = try Identity.fromCreated(gpa, created.session_created);
     errdefer identity.deinit(gpa);
     const line1_end = line1.offset + line1.bytes.len;
@@ -1434,12 +1486,12 @@ fn loadFolded(env: *const Env, arena_state: *std.heap.ArenaAllocator, file: stor
             if (activity_ms == null) {
                 const activity = if (kind != .turn_interrupted) isActivityKind(kind) else blk: {
                     _ = line_arena.reset(.retain_capacity);
-                    break :blk isActivity(schema.parseBody(line_arena.allocator(), kind, line.body()) catch return error.Corrupt);
+                    break :blk isActivity(schema.parseBody(line_arena.allocator(), kind, line.body()) catch |err| return corruptBody(err));
                 };
                 if (activity) activity_ms = line.header.ts_ms;
             }
             if (snapshot == null and kind == .snapshot) {
-                const body = schema.parseBody(arena, .snapshot, line.body()) catch return error.Corrupt;
+                const body = schema.parseBody(arena, .snapshot, line.body()) catch |err| return corruptBody(err);
                 snapshot = .{ .seq = line.header.seq, .end = line.offset + line.bytes.len, .state = body.snapshot.state };
             }
             if (snapshot != null and activity_ms != null) break;
@@ -1476,7 +1528,7 @@ fn loadFolded(env: *const Env, arena_state: *std.heap.ArenaAllocator, file: stor
             state.clean_exit = false;
             continue;
         };
-        const body = schema.parseBody(line_arena.allocator(), kind, line.body()) catch return error.Corrupt;
+        const body = schema.parseBody(line_arena.allocator(), kind, line.body()) catch |err| return corruptBody(err);
         try fold.apply(gpa, &state, fork_seq, .{ .seq = line.header.seq, .offset = line.offset, .body = body });
     }
     return .{
@@ -1486,6 +1538,15 @@ fn loadFolded(env: *const Env, arena_state: *std.heap.ArenaAllocator, file: stor
         .created_ms = created_ms,
         // A fork's copied lines keep the source's older times (D20).
         .updated_ms = @max(activity_ms orelse created_ms, created_ms),
+    };
+}
+
+/// A line whose body does not parse damages its log, but running out of
+/// memory while reading it stays an error.
+fn corruptBody(err: schema.BodyError) error{ Corrupt, OutOfMemory } {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.BadBody => error.Corrupt,
     };
 }
 
@@ -1875,7 +1936,7 @@ const SourceLog = struct {
         };
         errdefer s.closeFile(file);
         const len = s.length(file) catch |io_err| return storage.ioFault(io_err);
-        const end = log_mod.lastLineEnd(s, file, len) catch return error.Corrupt;
+        const end = log_mod.lastLineEnd(s, file, len) catch |err| return mapRead(err);
         return .{ .dir = dir, .file = file, .end = end };
     }
 
@@ -2071,7 +2132,7 @@ fn findChildCut(env: *const Env, source: []const u8, src: storage.File, end: u64
         if (line.header.kind) |kind| switch (kind) {
             .item, .set => {
                 _ = arena.reset(.retain_capacity);
-                const body = schema.parseBody(arena.allocator(), kind, line.body()) catch return error.Corrupt;
+                const body = schema.parseBody(arena.allocator(), kind, line.body()) catch |err| return corruptBody(err);
                 var whole = true;
                 for (body.blobRefs()) |hash| {
                     if (!try blobIsWhole(env, source, hash)) whole = false;
@@ -2110,7 +2171,7 @@ pub fn stateAt(env: *const Env, source: []const u8, at: ForkPoint) ForkError!fol
     while (reader.next() catch |err| return mapRead(err)) |line| {
         const kind = line.header.kind orelse continue;
         _ = arena.reset(.retain_capacity);
-        const body = schema.parseBody(arena.allocator(), kind, line.body()) catch return error.Corrupt;
+        const body = schema.parseBody(arena.allocator(), kind, line.body()) catch |err| return corruptBody(err);
         if (body == .session_created) {
             if (body.session_created.forked_from) |origin| fork_seq = origin.seq;
         }
@@ -2149,7 +2210,7 @@ fn addCopiesAt(env: *const Env, src: storage.File, end: u64, point_seq: u64, for
         // The first batch ends with the copies' registrations.
         if (seq > fork_seq and kind != .child_spawned and kind != .child_finished) break;
         _ = line_arena.reset(.retain_capacity);
-        const body = schema.parseBody(line_arena.allocator(), kind, line.body()) catch return error.Corrupt;
+        const body = schema.parseBody(line_arena.allocator(), kind, line.body()) catch |err| return corruptBody(err);
         if (seq <= point_seq) {
             try fold.apply(gpa, &inherited, 0, .{ .seq = seq, .offset = line.offset, .body = body });
         } else if (body == .child_spawned) {
@@ -2192,7 +2253,10 @@ fn forkedFromOf(env: *const Env, arena: std.mem.Allocator, id: []const u8) ForkE
     defer reader.deinit();
     const line = (reader.next() catch |err| return mapRead(err)) orelse return null;
     if (line.header.kind != .session_created) return null;
-    const body = schema.parseBody(arena, .session_created, line.body()) catch return null;
+    const body = schema.parseBody(arena, .session_created, line.body()) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.BadBody => return null,
+    };
     const origin = body.session_created.forked_from orelse return null;
     return try arena.dupe(u8, origin.id);
 }
@@ -2242,7 +2306,7 @@ fn findForkPoint(env: *const Env, source: []const u8, src: storage.File, end: u6
             .turn_started => turn_seen = true,
             .item, .set => {
                 _ = arena.reset(.retain_capacity);
-                const body = schema.parseBody(arena.allocator(), kind, line.body()) catch return error.Corrupt;
+                const body = schema.parseBody(arena.allocator(), kind, line.body()) catch |err| return corruptBody(err);
                 var whole = true;
                 for (body.blobRefs()) |hash| {
                     if (!try blobIsWhole(env, source, hash)) whole = false;
@@ -2251,7 +2315,7 @@ fn findForkPoint(env: *const Env, source: []const u8, src: storage.File, end: u6
             },
             .turn_committed, .turn_interrupted => {
                 _ = arena.reset(.retain_capacity);
-                const body = schema.parseBody(arena.allocator(), kind, line.body()) catch return error.Corrupt;
+                const body = schema.parseBody(arena.allocator(), kind, line.body()) catch |err| return corruptBody(err);
                 const turn = switch (body) {
                     .turn_committed => |t| t.turn,
                     .turn_interrupted => |t| t.turn,
@@ -2309,7 +2373,10 @@ fn copyFolded(
         const line = session.batch.items[start..];
         const header = log_mod.checkLine(line) catch |io_err| return storage.ioFault(io_err);
         if (header.kind) |kind| {
-            const body = schema.parseBody(arena.allocator(), kind, log_mod.lineBody(line, header)) catch |io_err| return storage.ioFault(io_err);
+            const body = schema.parseBody(arena.allocator(), kind, log_mod.lineBody(line, header)) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.BadBody => error.Io,
+            };
             switch (body) {
                 .input_accepted => |a| try accepted_ids.append(gpa, a.id),
                 .input_delivered, .input_withdrawn => |r| try settled_ids.put(gpa, r.id, {}),
@@ -2456,11 +2523,18 @@ fn collectChildren(env: *const Env, dir: storage.Dir, out: *std.ArrayList([]u8))
         }) orelse break;
         if (line.header.kind != .child_spawned) continue;
         _ = arena.reset(.retain_capacity);
-        const body = schema.parseBody(arena.allocator(), .child_spawned, line.body()) catch continue;
+        const body = schema.parseBody(arena.allocator(), .child_spawned, line.body()) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.BadBody => continue,
+        };
         const child = body.child_spawned.child;
         for (out.items) |known| {
             if (std.mem.eql(u8, known, child)) break;
-        } else try out.append(gpa, try gpa.dupe(u8, child));
+        } else {
+            const copy = try gpa.dupe(u8, child);
+            errdefer gpa.free(copy);
+            try out.append(gpa, copy);
+        }
     }
 }
 
@@ -2574,7 +2648,7 @@ pub fn verifySession(env: *const Env, id_: []const u8, options: VerifyOptions) O
     const file = s.openFile(dir, "log.jsonl", .read_only) catch |err| return notFoundOr(err);
     defer s.closeFile(file);
     const len = s.length(file) catch |io_err| return storage.ioFault(io_err);
-    const end = log_mod.lastLineEnd(s, file, len) catch return error.Corrupt;
+    const end = log_mod.lastLineEnd(s, file, len) catch |err| return mapRead(err);
     var reader = log_mod.ForwardReader.init(gpa, s, file, 0, end, 1);
     defer reader.deinit();
     var state: fold.State = .{};
@@ -2603,9 +2677,12 @@ pub fn verifySession(env: *const Env, id_: []const u8, options: VerifyOptions) O
         result.lines += 1;
         _ = arena.reset(.retain_capacity);
         const kind = line.header.kind orelse continue;
-        const body = schema.parseBody(arena.allocator(), kind, line.body()) catch {
-            result.damaged_at = line.offset;
-            break;
+        const body = schema.parseBody(arena.allocator(), kind, line.body()) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.BadBody => {
+                result.damaged_at = line.offset;
+                break;
+            },
         };
         for (body.blobRefs()) |hash| {
             if (!try blobs.whole(gpa, hash)) result.bad_blobs += 1;
@@ -2613,9 +2690,12 @@ pub fn verifySession(env: *const Env, id_: []const u8, options: VerifyOptions) O
         switch (body) {
             .session_created => |c| fork_seq = if (c.forked_from) |o| o.seq else 0,
             .snapshot => |snap| {
-                var decoded = fold.decodeState(gpa, arena.allocator(), snap.state) catch {
-                    result.bad_snapshots += 1;
-                    continue;
+                var decoded = fold.decodeState(gpa, arena.allocator(), snap.state) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.BadBody => {
+                        result.bad_snapshots += 1;
+                        continue;
+                    },
                 };
                 defer decoded.deinit(gpa);
                 decoded.last_seq = state.last_seq;
@@ -2637,12 +2717,37 @@ pub const Summary = struct {
     state: fold.State,
     created_ms: u64,
     updated_ms: u64,
+    /// The log these facts were read from: its length and modification time.
+    /// A reader that cached this summary re-reads the log only when its own
+    /// stamp differs from this one.
+    log: LogStamp = .{},
 
     pub fn deinit(summary: *Summary, gpa: std.mem.Allocator) void {
         summary.identity.deinit(gpa);
         summary.state.deinit(gpa);
     }
 };
+
+/// A log's identity for a cached summary: its length and modification time.
+/// Equal stamps mean the log cannot have changed, because a session log is
+/// only ever appended to, never rewritten or renamed (D2, R3.4).
+pub const LogStamp = struct {
+    len: u64 = 0,
+    /// Milliseconds since the epoch; 0 when the system gave none.
+    mtime_ms: u64 = 0,
+
+    pub fn same(a: LogStamp, b: LogStamp) bool {
+        return a.len == b.len and a.mtime_ms == b.mtime_ms;
+    }
+};
+
+/// The stamp of an open log, read from its own handle. Zero when the system
+/// will not say, which no reader can match, so the entry is repaired instead
+/// of trusted.
+fn stampOfLog(s: storage.Storage, file: storage.File) LogStamp {
+    const st = s.statFile(file) catch return .{};
+    return .{ .len = st.size, .mtime_ms = std.math.cast(u64, st.mtime_ms) orelse 0 };
+}
 
 /// Line 1, the newest snapshot and the tail of a session, read-only.
 pub fn readSummary(env: *const Env, id_: []const u8) OpenError!Summary {
@@ -2653,13 +2758,21 @@ pub fn readSummary(env: *const Env, id_: []const u8) OpenError!Summary {
     defer s.closeDir(dir);
     const file = s.openFile(dir, "log.jsonl", .read_only) catch |err| return notFoundOr(err);
     defer s.closeFile(file);
-    const len = s.length(file) catch |io_err| return storage.ioFault(io_err);
-    const end = log_mod.lastLineEnd(s, file, len) catch return error.Corrupt;
+    // One stat of the open handle gives both the end and the stamp the
+    // catalog stores with these facts.
+    const st = s.statFile(file) catch |io_err| return storage.ioFault(io_err);
+    const end = log_mod.lastLineEnd(s, file, st.size) catch |err| return mapRead(err);
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     var damaged_at: u64 = 0;
     const loaded = try loadFolded(env, &arena_state, file, end, &damaged_at);
-    return .{ .identity = loaded.identity, .state = loaded.state, .created_ms = loaded.created_ms, .updated_ms = loaded.updated_ms };
+    return .{
+        .identity = loaded.identity,
+        .state = loaded.state,
+        .created_ms = loaded.created_ms,
+        .updated_ms = loaded.updated_ms,
+        .log = .{ .len = st.size, .mtime_ms = std.math.cast(u64, st.mtime_ms) orelse 0 },
+    };
 }
 
 const session_tests = struct {
@@ -2672,6 +2785,7 @@ const session_tests = struct {
     const gpa = testing.allocator;
     const io = testing.io;
     const Fault = storage.Fault;
+    const testing_allocator = @import("testing_allocator.zig");
 
     pub const TestEnv = struct {
         tmp: testing.TmpDir,
@@ -3187,6 +3301,31 @@ const session_tests = struct {
         try testing.expectEqual(@as(usize, 1), page.entries.len);
     }
 
+    test "a failed read of a log's last line reports its OS cause, not a corrupt session" {
+        if (!hooks) return error.SkipZigTest;
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        try closeAndDestroy(s);
+
+        // In each reader, the first read is the one that finds where the
+        // complete lines end.
+        t.fault.fail_error = error.Refused;
+        t.fault.fail_next_read = true;
+        try testing.expectError(error.AccessDenied, session_mod.verifySession(&t.env, id, .{}));
+        t.fault.fail_next_read = true;
+        try testing.expectError(error.AccessDenied, session_mod.readSummary(&t.env, id));
+        t.fault.fail_next_read = true;
+        try testing.expectError(error.AccessDenied, session_mod.openFork(&t.env, .{ .source = id, .at = .last_good, .workspace = "/w", .host = .app }));
+        // The fault was one read: the session reads back whole.
+        const verified = try session_mod.verifySession(&t.env, id, .{});
+        try testing.expect(verified.damaged_at == null);
+    }
+
     test "a failed write or sync reports its OS cause, and every later call reports it too (D40)" {
         if (!hooks) return error.SkipZigTest;
         var t: TestEnv = undefined;
@@ -3664,6 +3803,241 @@ const session_tests = struct {
         try testing.expectEqual(@as(usize, 1), f2_at1.children.items.len);
         try testing.expectEqualStrings(c2, f2_at1.children.items[0].id);
         try testing.expectEqual(@as(?schema.Outcome, .ok), f2_at1.children.items[0].outcome);
+    }
+
+    /// An item whose text is `n` escaped `a`s, written into `buf`. Escaped
+    /// text makes each read of the body allocate, and a long body needs a
+    /// chunk the arena does not have yet.
+    fn escapedItem(buf: []u8, n: usize) fold.Event {
+        const head = "{\"text\":\"";
+        const escaped_a = "\\u0061";
+        @memcpy(buf[0..head.len], head);
+        var len: usize = head.len;
+        for (0..n) |_| {
+            @memcpy(buf[len..][0..escaped_a.len], escaped_a);
+            len += escaped_a.len;
+        }
+        @memcpy(buf[len..][0..2], "\"}");
+        return .{ .item = .{ .type = "assistant", .data = buf[0 .. len + 2] } };
+    }
+
+    test "readSummary reports running out of memory while it reads the activity, snapshot and tail lines" {
+        var t: TestEnv = undefined;
+        // A snapshot once 4 KB has been written since the last one: the first
+        // item makes one, and the second stays in the tail after it.
+        t.init(.{ .snapshot_every_bytes = 4096 });
+        defer t.deinit();
+        const s = try newRoot(&t);
+        // A long title makes the snapshot's body longer than any arena chunk
+        // the read has yet, so reading the snapshot allocates.
+        var title_buf: [6002]u8 = undefined;
+        title_buf[0] = '"';
+        @memset(title_buf[1..6001], 'a');
+        title_buf[6001] = '"';
+        var first_buf: [8192]u8 = undefined;
+        _ = try s.append(&.{ .{ .set = .{ .key = .title, .value = title_buf[0..] } }, .turn_started, escapedItem(&first_buf, 800) });
+        var tail_buf: [4096]u8 = undefined;
+        _ = try s.append(&.{escapedItem(&tail_buf, 520)});
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        // The close interrupts the open turn, the newest activity line.
+        try closeAndDestroy(s);
+        var listed = try session_mod.readSummary(&t.env, id);
+        defer listed.deinit(gpa);
+
+        const Case = struct {
+            fn run(allocator: std.mem.Allocator, from: *const session_mod.Env, id_: []const u8, want: *const session_mod.Summary) !void {
+                var env = from.*;
+                env.gpa = allocator;
+                var summary = try session_mod.readSummary(&env, id_);
+                defer summary.deinit(allocator);
+                try testing.expectEqualStrings(id_, summary.identity.id);
+                try testing.expectEqualStrings("/w", summary.identity.workspace);
+                try testing.expectEqual(want.created_ms, summary.created_ms);
+                try testing.expectEqual(want.updated_ms, summary.updated_ms);
+                try testing.expectEqual(@as(u64, 1), summary.state.last_turn);
+                try testing.expectEqual(@as(?u64, null), summary.state.open_turn);
+                try testing.expectEqual(@as(u64, 1), summary.state.interrupted);
+                try testing.expectEqual(want.state.last_seq, summary.state.last_seq);
+                try testing.expectEqual(want.state.clean_exit, summary.state.clean_exit);
+                try testing.expectEqualStrings(want.state.title.?, summary.state.title.?);
+            }
+        };
+        try testing_allocator.expectOutOfMemoryNotLost(testing_allocator.no_resize, Case.run, .{ &t.env, id, &listed });
+    }
+
+    test "verifySession reports running out of memory while it checks a snapshot" {
+        var t: TestEnv = undefined;
+        t.init(.{ .snapshot_every_bytes = 1 });
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        try closeAndDestroy(s);
+        const want = try session_mod.verifySession(&t.env, id, .{});
+
+        const Case = struct {
+            fn run(allocator: std.mem.Allocator, from: *const session_mod.Env, id_: []const u8, lines: u64) !void {
+                var env = from.*;
+                env.gpa = allocator;
+                const verified = try session_mod.verifySession(&env, id_, .{});
+                try testing.expectEqual(@as(?u64, null), verified.damaged_at);
+                try testing.expectEqual(@as(u64, 0), verified.bad_snapshots);
+                try testing.expectEqual(@as(u64, 0), verified.bad_blobs);
+                try testing.expectEqual(@as(?u64, null), verified.stopped_at);
+                try testing.expectEqual(lines, verified.lines);
+            }
+        };
+        try testing_allocator.expectOutOfMemoryNotLost(testing_allocator.no_resize, Case.run, .{ &t.env, id, want.lines });
+    }
+
+    test "childrenOf reports running out of memory while it reads a parent's child lines" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const p = try newRoot(&t);
+        _ = try p.append(&.{.turn_started});
+        const k = try newChild(&t, p.id());
+        _ = try p.append(&.{.{ .child_spawned = .{ .child = k.id(), .work_id = "w1", .data = "{\"agent\":\"kid\"}" } }});
+        const kid = try gpa.dupe(u8, k.id());
+        defer gpa.free(kid);
+        try closeAndDestroy(k);
+        const parent = try gpa.dupe(u8, p.id());
+        defer gpa.free(parent);
+        try closeAndDestroy(p);
+
+        const Case = struct {
+            fn run(allocator: std.mem.Allocator, from: *const session_mod.Env, id_: []const u8, child: []const u8) !void {
+                var env = from.*;
+                env.gpa = allocator;
+                const children = try session_mod.childrenOf(&env, id_);
+                defer {
+                    for (children) |c| allocator.free(c);
+                    allocator.free(children);
+                }
+                try testing.expectEqual(@as(usize, 1), children.len);
+                try testing.expectEqualStrings(child, children[0]);
+            }
+        };
+        try testing_allocator.expectOutOfMemoryNotLost(testing_allocator.no_resize, Case.run, .{ &t.env, parent, kid });
+    }
+
+    test "stateAt reports running out of memory at a fork point in a fork's copied history, with the fork's copies (D97)" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const made = try parentWithChild(&t, false);
+        defer gpa.free(made.parent);
+        defer gpa.free(made.kid);
+
+        // F1 forks the parent after turn 2 with a copy of kid; F2 forks F1
+        // after turn 1 with a copy of that copy.
+        var at2 = try session_mod.stateAt(&t.env, made.parent, .{ .turn = 2 });
+        defer at2.deinit(gpa);
+        const kid = at2.children.items[0];
+        const f1 = try session_mod.openForkWithChildren(&t.env, .{ .source = made.parent, .at = .{ .turn = 2 }, .workspace = "/w", .host = .app }, &.{
+            .{ .id = kid.id, .work_id = kid.work_id, .outcome = kid.outcome.?, .spawn_data = kid.spawn_data },
+        });
+        defer gpa.free(f1.copies);
+        try closeAndDestroy(f1.copies[0]);
+        _ = try f1.session.append(&.{ .turn_started, item, .turn_committed });
+        const f1_id = try gpa.dupe(u8, f1.session.id());
+        defer gpa.free(f1_id);
+        try closeAndDestroy(f1.session);
+
+        var f1_at1 = try session_mod.stateAt(&t.env, f1_id, .{ .turn = 1 });
+        defer f1_at1.deinit(gpa);
+        const c1 = f1_at1.children.items[0];
+        const f2 = try session_mod.openForkWithChildren(&t.env, .{ .source = f1_id, .at = .{ .turn = 1 }, .workspace = "/w", .host = .app }, &.{
+            .{ .id = c1.id, .work_id = c1.work_id, .outcome = c1.outcome.?, .spawn_data = c1.spawn_data },
+        });
+        defer gpa.free(f2.copies);
+        const f2_id = try gpa.dupe(u8, f2.session.id());
+        defer gpa.free(f2_id);
+        const c2 = try gpa.dupe(u8, f2.copies[0].id());
+        defer gpa.free(c2);
+        try closeAndDestroy(f2.copies[0]);
+        try closeAndDestroy(f2.session);
+
+        const Case = struct {
+            fn run(allocator: std.mem.Allocator, from: *const session_mod.Env, source: []const u8, want: []const u8) !void {
+                var env = from.*;
+                env.gpa = allocator;
+                var state = try session_mod.stateAt(&env, source, .{ .turn = 1 });
+                defer state.deinit(allocator);
+                try testing.expectEqual(@as(u64, 1), state.last_turn);
+                try testing.expectEqual(@as(u64, 1), state.committed);
+                try testing.expectEqual(@as(usize, 1), state.children.items.len);
+                const child = state.children.items[0];
+                try testing.expectEqualStrings(want, child.id);
+                try testing.expectEqualStrings("w1", child.work_id);
+                try testing.expect(!child.open);
+                try testing.expectEqual(@as(?schema.Outcome, .ok), child.outcome);
+            }
+        };
+        try testing_allocator.expectOutOfMemoryNotLost(testing_allocator.no_resize, Case.run, .{ &t.env, f2_id, c2 });
+    }
+
+    test "a fork reports running out of memory while it copies the source's lines and a child's lines (D97)" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const made = try parentWithChild(&t, false);
+        defer gpa.free(made.parent);
+        defer gpa.free(made.kid);
+        var at1 = try session_mod.stateAt(&t.env, made.parent, .{ .turn = 1 });
+        defer at1.deinit(gpa);
+        const kid = at1.children.items[0];
+        const kids = [_]session_mod.ChildCopy{.{ .id = kid.id, .work_id = kid.work_id, .outcome = kid.outcome.?, .spawn_data = kid.spawn_data }};
+
+        const Case = struct {
+            fn run(allocator: std.mem.Allocator, from: *const session_mod.Env, source: []const u8, children: []const session_mod.ChildCopy) !void {
+                var env = from.*;
+                env.gpa = allocator;
+                const forked = try session_mod.openForkWithChildren(&env, .{ .source = source, .at = .{ .turn = 1 }, .workspace = "/w", .host = .app }, children);
+                defer allocator.free(forked.copies);
+                const checked = check(allocator, forked, source, children);
+                // Closed whatever the check found, so a refused allocation in it leaves nothing open.
+                for (forked.copies) |copy| try closeAndDestroy(copy);
+                try closeAndDestroy(forked.session);
+                try checked;
+            }
+
+            fn check(allocator: std.mem.Allocator, forked: session_mod.Forked, source: []const u8, children: []const session_mod.ChildCopy) !void {
+                try testing.expectEqual(children.len, forked.copies.len);
+                try testing.expectEqualStrings(source, forked.session.identity.forked_from.?.id);
+                try testing.expectEqualStrings("/w", forked.session.identity.workspace);
+                try testing.expectEqualStrings(children[0].id, forked.copies[0].identity.forked_from.?.id);
+                var state = try forked.session.stateCopy(allocator);
+                defer state.deinit(allocator);
+                try testing.expectEqual(children.len, state.children.items.len);
+                try testing.expectEqualStrings(forked.copies[0].id(), state.children.items[0].id);
+                try testing.expectEqualStrings(children[0].work_id, state.children.items[0].work_id);
+                try testing.expectEqual(@as(?schema.Outcome, children[0].outcome), state.children.items[0].outcome);
+            }
+        };
+        try testing_allocator.expectOutOfMemoryNotLost(testing_allocator.no_resize, Case.run, .{ &t.env, made.parent, kids[0..] });
+
+        const Plain = struct {
+            fn run(allocator: std.mem.Allocator, from: *const session_mod.Env, source: []const u8) !void {
+                var env = from.*;
+                env.gpa = allocator;
+                const forked = try session_mod.openFork(&env, .{ .source = source, .at = .{ .turn = 1 }, .workspace = "/w", .host = .app });
+                try testing.expectEqualStrings(source, forked.identity.forked_from.?.id);
+                try testing.expectEqualStrings("/w", forked.identity.workspace);
+                try closeAndDestroy(forked);
+            }
+        };
+        try testing_allocator.expectOutOfMemoryNotLost(testing_allocator.no_resize, Plain.run, .{ &t.env, made.parent });
+
+        // A source with items before its fork point: the fork reads each item.
+        const items_src = try newRoot(&t);
+        _ = try items_src.append(&.{ .turn_started, item, .turn_committed });
+        const items_id = try gpa.dupe(u8, items_src.id());
+        defer gpa.free(items_id);
+        try closeAndDestroy(items_src);
+        try testing_allocator.expectOutOfMemoryNotLost(testing_allocator.no_resize, Plain.run, .{ &t.env, items_id });
     }
 
     test "a fork made without copies offers none inside its copied history (D97)" {

@@ -23,6 +23,22 @@
 # ReviewPacketTrace.tla checks runs of the built fx binary against the model;
 # tests/tla/drivers/auto_classifier/driver.ts runs it.
 #
+# ReviewWait.tla models what fx does when a review cannot reach its reviewer
+# (auto_classifier.zig Reviewer.decide, review_retry.zig, and
+# tool_admission.zig promptUnavailableReview). review-wait.cfg is the design
+# and must pass. review-wait-today.cfg is fx before it, which held the action
+# silently with a person present (AsksPerson). Each
+# review-wait-mutation-*.cfg plants one defect:
+#
+#   retry-permanent    a 401, 400, or content filter is sent again       NoRetryAfterPermanent
+#   asks-model         a subagent's parent model is asked to approve     OnlyPersonAsked
+#   unbounded          temporary failures retry past the budget          RetriesBounded
+#   runs-unavailable   a held action runs without a clear or a person    RunsOnlyApproved
+#   no-review-again    the same held action gets no new review           ReviewsAgain
+#
+# ReviewWaitTrace.tla checks runs of the built fx against it;
+# tests/tla/drivers/auto_classifier/review-wait.ts runs them.
+#
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
 # Usage:
@@ -42,4 +58,11 @@ ReviewPacket review-packet-placeholder-if-empty-counts -
 ReviewPacket review-packet-mutation-placeholder NoReasoningToReviewer
 ReviewPacket review-packet-mutation-replay NoReasoningToReviewer
 ReviewPacket review-packet-mutation-core-text-only SharedPacketsUnchanged
+ReviewWait review-wait -
+ReviewWait review-wait-today AsksPerson
+ReviewWait review-wait-mutation-retry-permanent NoRetryAfterPermanent
+ReviewWait review-wait-mutation-asks-model OnlyPersonAsked
+ReviewWait review-wait-mutation-unbounded RetriesBounded
+ReviewWait review-wait-mutation-runs-unavailable RunsOnlyApproved
+ReviewWait review-wait-mutation-no-review-again ReviewsAgain
 VERDICTS
