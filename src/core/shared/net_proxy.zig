@@ -970,16 +970,18 @@ test "a storm of signals does not hold the CONNECT wait past its deadline" {
     var ends: [2]std.posix.fd_t = undefined;
     if (std.posix.errno(std.posix.system.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &ends)) != .SUCCESS) return error.TestUnexpectedResult;
     defer for (ends) |fd| std.Io.Threaded.closeFd(fd);
-    const timeout_ms: i64 = 400;
-    const wait: ByteWait = .{ .io = io, .fd = ends[0], .started = .now(io, .awake), .timeout = .fromMilliseconds(timeout_ms) };
-    var storm: signal_storm.Storm = .{};
+    // The storm signals this thread every 5 ms for 2 s, faster than the 20 ms
+    // slice the wait polls in and longer than its deadline: a wait that
+    // restarted its slice on each signal is held until the storm ends.
+    var storm: signal_storm.Storm = .{ .interval = 5, .signals = 400 };
     try storm.start();
     defer storm.stop();
+    const timeout_ms: i64 = 300;
+    // One timestamp for the wait and for the test, so neither can be ahead.
     const started = std.Io.Clock.Timestamp.now(io, .awake);
+    const wait: ByteWait = .{ .io = io, .fd = ends[0], .started = started, .timeout = .fromMilliseconds(timeout_ms) };
     try std.testing.expectError(error.ReplyTimedOut, wait.wait());
     const waited_ms = started.untilNow(io).raw.toMilliseconds();
-    // The storm signals this thread every 50 ms, so a wait that restarted its
-    // slice on each signal would outlast the deadline by that much per signal.
     try std.testing.expect(waited_ms >= timeout_ms);
     try std.testing.expect(waited_ms < timeout_ms + 500);
 }
