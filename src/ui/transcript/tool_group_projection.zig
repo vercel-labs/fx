@@ -14906,6 +14906,10 @@ test "story rows fit the width and stay plain text for fuzzed arguments and outp
     });
 }
 
+test "every saved input of the tool_story_rows fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").tool_story_rows);
+}
+
 test "a session's input joins the run that started it, though the run's record keeps no session id" {
     const alloc = std.testing.allocator;
     // A run that returns while its command goes on keeps only its output, so

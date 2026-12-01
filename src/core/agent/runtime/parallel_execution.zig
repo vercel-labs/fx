@@ -1146,6 +1146,10 @@ test "fuzzed subagent calls never run two calls to one subagent at once" {
     });
 }
 
+test "every saved input of the subagent_parallel_groups fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").subagent_parallel_groups);
+}
+
 /// Each byte is one call of a step. Its low two bits pick a message (0) or a
 /// stop (1) to agent `a0`..`a3` named by the next two bits, a wait (2) that
 /// names no agent, or an empty one when the third bit is set, or (3) one of:
