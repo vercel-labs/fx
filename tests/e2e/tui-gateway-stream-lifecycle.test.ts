@@ -1844,6 +1844,43 @@ async function launchRouteRecoveryTui(
   return { queuedGateway, stderrPath };
 }
 
+type HeldRead = { started: boolean; release?: () => void };
+
+/// A read_file call whose arguments stop at `held` until the test calls
+/// `state.release`, which sends `rest` and closes the stream.
+function heldReadResponse(
+  state: HeldRead,
+  id: string,
+  held: string,
+  rest: (send: (event: object) => void) => void,
+): Response {
+  const encoder = new TextEncoder();
+  let timer: ReturnType<typeof setInterval> | undefined;
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        const send = (event: object) =>
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+        send({ type: "tool-input-start", id, toolName: "read_file" });
+        send({ type: "tool-input-delta", id, delta: held });
+        // The stream holds here, as a slow model's would.
+        timer = setInterval(() => controller.enqueue(encoder.encode(": hold\n\n")), 50);
+        state.started = true;
+        state.release = () => {
+          clearInterval(timer);
+          rest(send);
+          controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+          controller.close();
+        };
+      },
+      cancel() {
+        clearInterval(timer);
+      },
+    }),
+    { headers: { "content-type": "text/event-stream" } },
+  );
+}
+
 describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
   test("autonomous retry settles a streamed tool start and permits a later prompt", async () => {
     const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
@@ -3151,6 +3188,62 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       TIMEOUT * 2,
     );
   }
+
+  test(
+    "a streaming read names no file after a closer of the wrong kind, and a control names its file",
+    async () => {
+      const bad: HeldRead = { started: false };
+      const control: HeldRead = { started: false };
+      const badSentinel = "FX_WRONG_CLOSER_DONE";
+      const controlSentinel = "FX_WRONG_CLOSER_CONTROL_DONE";
+      const { stderrPath } = await launchRouteRecoveryTui("fx-wrong-closer-read-", [
+        () =>
+          heldReadResponse(bad, "call_bad", '{"a":[1},"path":"notes.txt"', (send) => {
+            send({ type: "tool-input-delta", id: "call_bad", delta: "}" });
+            send({ type: "tool-input-end", id: "call_bad" });
+            send({ type: "text-start", id: "t_bad" });
+            send({ type: "text-delta", id: "t_bad", delta: badSentinel });
+            send({ type: "text-end", id: "t_bad" });
+            send({ type: "finish", finishReason: { unified: "stop", raw: "stop" } });
+          }),
+        () =>
+          heldReadResponse(control, "call_control", '{"path":"notes.txt"', (send) => {
+            send({ type: "tool-input-delta", id: "call_control", delta: "}" });
+            send({ type: "tool-input-end", id: "call_control" });
+            send({
+              type: "tool-call",
+              toolCallId: "call_control",
+              toolName: "read_file",
+              input: { path: "notes.txt" },
+            });
+            send({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } });
+          }),
+        () => fakeGatewayFinalText(controlSentinel),
+      ]);
+      writeFileSync(join(root!, "workspace", "notes.txt"), "alpha\n");
+
+      // The malformed read's row never names the file while its arguments are held.
+      await session!.sendText("Read the notes.");
+      await waitForCondition(() => bad.started, "the held malformed read");
+      for (let frame = 0; frame < 16; frame += 1) {
+        expect(await session!.capturePane()).not.toContain("notes.txt");
+        await Bun.sleep(50);
+      }
+      bad.release?.();
+      await session!.waitForReplyAndTurnEnd(badSentinel, TIMEOUT);
+      await session!.waitForStableComposer(TIMEOUT);
+
+      // The control's row names the file once its path is complete.
+      await session!.sendText("Read the notes again.");
+      await waitForCondition(() => control.started, "the held control read");
+      await session!.waitForText("● Reading notes.txt", TIMEOUT);
+      control.release?.();
+      await session!.waitForReplyAndTurnEnd(controlSentinel, TIMEOUT);
+      await session!.waitForStableComposer(TIMEOUT);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 2,
+  );
 
   test(
     "a streaming toolbox call's row names what it runs before its arguments end",

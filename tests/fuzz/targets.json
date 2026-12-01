@@ -113,6 +113,7 @@
     {"name": "request_wrapper_text", "module": "fx", "test": "request wrappers sent as JSON text unwrap as tool_args reads them", "iterations": 250000},
     {"name": "transcript_window", "module": "fx", "test": "the transcript window keeps the model's laws on arbitrary event sequences", "iterations": 2000000},
     {"name": "tool_story_rows", "module": "fx", "test": "story rows fit the width and stay plain text for fuzzed arguments and output", "iterations": 12000},
+    {"name": "tool_streamed_arguments", "module": "fx", "test": "a streaming call's row shows only a value the whole call will have, for fuzzed arguments", "iterations": 5000},
     {"name": "frozen_prefix", "module": "fx", "test": "a runtime resuming after its frozen prefix matches a full render on arbitrary edits", "iterations": 1500},
     {"name": "trace_review_records", "module": "fx", "test": "trace review and setup records stay valid JSON lines for fuzzed text", "iterations": 12000},
     {"name": "session_title", "module": "fx", "test": "session titles keep their rules on fuzzed input", "iterations": 5000000},
