@@ -2105,6 +2105,15 @@ describe("cli: status", () => {
             ["config", "set", "experimental", "true"],
             "fx config: can't change experimental with fx config; set experimental.hooks, experimental.monitor, or experimental.sandbox_execution\n",
           ],
+          [
+            ["config", "set", "sound", "true"],
+            "fx config: can't change sound with fx config; set sound.attention_required, sound.max, or sound.turn_end\n",
+          ],
+          [
+            ["config", "set", "status_line", "true"],
+            "fx config: can't change status_line with fx config; set status_line.context, status_line.session, or status_line.workspace\n",
+          ],
+          [["config", "set", "prompt_history", "true"], "fx config: can't change prompt_history with fx config; set prompt_history.enabled\n"],
         ];
         for (const [args, stderr] of refusals) {
           const result = await runFx(args, { cwd, env });
