@@ -1112,7 +1112,7 @@ test "askHeaderMessage shows white version and muted model settings" {
     defer alloc.free(fast);
     const expected_fast = try alloc.print(
         "{s}𝒇x{s} {s}{s}{s}{s} · anthropic/claude-sonnet-5.5 · high · fast · fx ask --help{s}\n\n",
-        .{ subtitle_style, reset_style, hint_style, build_label, reset_style, dim_style, reset_style },
+        .{ bold_style, reset_style, hint_style, build_label, reset_style, dim_style, reset_style },
     );
     defer alloc.free(expected_fast);
     try std.testing.expectEqualStrings(expected_fast, fast);
@@ -1143,7 +1143,7 @@ test "askHeaderMessage shows help hint without empty model separator" {
     defer alloc.free(message);
     const expected = try alloc.print(
         "{s}𝒇x{s} {s}{s}{s}{s} · fx ask --help{s}\n\n",
-        .{ subtitle_style, reset_style, hint_style, build_label, reset_style, dim_style, reset_style },
+        .{ bold_style, reset_style, hint_style, build_label, reset_style, dim_style, reset_style },
     );
     defer alloc.free(expected);
 
