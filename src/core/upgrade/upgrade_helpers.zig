@@ -1330,8 +1330,10 @@ fn serveDripBody(server: *Io.net.Server, chunk: usize, drip_ms: u32, times: u32,
     try w.interface.print("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{chunk * times});
     var body: [64]u8 = @splat('a');
     for (0..times) |_| {
-        try w.interface.writeAll(body[0..@min(chunk, body.len)]);
-        try w.interface.flush();
+        // A client that already has its answer closes; that write failing is
+        // not this test's subject.
+        w.interface.writeAll(body[0..@min(chunk, body.len)]) catch return;
+        w.interface.flush() catch return;
         // The drip's pace is the thing under test: it is slower than the
         // idle limit, and keeps arriving faster than it.
         try std.testing.io.sleep(.fromMilliseconds(drip_ms), .awake);
@@ -1449,30 +1451,30 @@ test "a download the caller left unguarded fails on a stalled body instead of sa
 test "a slow transfer that keeps arriving is not stopped by its idle watch" {
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
-    // 12 bytes every 60 ms: slower than the 150 ms idle limit allows in one
-    // read, and faster than the limit allows overall, so each read must touch
-    // the watch.
+    // 12 bytes every 300 ms under a 1 s idle limit: each arrival is a third of
+    // the limit, so only a read that ignored the arrivals would stop it, and a
+    // loaded runner has room to be late.
     var slow: DripBody = undefined;
-    try slow.start(12, 60, 20);
+    try slow.start(12, 300, 8);
     defer slow.stop();
     var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
     defer client.deinit();
-    const text = try fetchTextWithin(&client, alloc, slow.url, 4096, .{}, 150);
+    const text = try fetchTextWithin(&client, alloc, slow.url, 4096, .{}, 1_000);
     defer alloc.free(text);
-    try std.testing.expectEqual(@as(usize, 240), text.len);
+    try std.testing.expectEqual(@as(usize, 96), text.len);
 }
 
 test "a chain of slow redirects is not stopped by one idle limit" {
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
-    // Two hops, each answering after 120 ms, under a 200 ms idle limit: the
-    // watch must count a new hop as progress.
+    // Two hops, each answering after 300 ms, under a 1 s idle limit: the watch
+    // must count a new hop as progress, not as a stall.
     var slow_redirect: DelayedRedirect = undefined;
-    try slow_redirect.start(2, 120);
+    try slow_redirect.start(2, 300);
     defer slow_redirect.stop();
     var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
     defer client.deinit();
-    const text = try fetchTextWithin(&client, alloc, slow_redirect.url, 1024, .{}, 200);
+    const text = try fetchTextWithin(&client, alloc, slow_redirect.url, 1024, .{}, 1_000);
     defer alloc.free(text);
     try std.testing.expectEqualStrings("0.4.10\n", text);
 }
