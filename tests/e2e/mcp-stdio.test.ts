@@ -7069,6 +7069,8 @@ describe("fx mcp call", () => {
         60_000,
       );
       expect(running).toContain(`Using ${TOOL_ROW}`);
+      // The row shows once fx starts the call, which can be before the server logs it.
+      expect(await waitForFileText(root.wireLogPath, "tools/call", 10_000)).toBe(true);
       expect(toolCalls(root)).toHaveLength(1);
       await tui.sendInterruptEscapePair(10_000);
       await tui.waitForText(`Cancelled using ${TOOL_ROW}`, 10_000);
