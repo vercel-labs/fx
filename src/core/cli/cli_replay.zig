@@ -10,7 +10,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const record_tape = @import("../workspace/record_tape.zig");
-const ui_terminal = @import("../../ui/terminal/terminal.zig");
+const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const vt_emulator = @import("../terminal/engine.zig");
 
 const Allocator = std.mem.Allocator;
@@ -462,16 +462,13 @@ fn replyParseError(
 }
 
 fn argsContainJson(args: []const [:0]const u8) bool {
-    for (args) |arg| {
-        if (std.mem.eql(u8, arg, "--json")) return true;
-    }
-    return false;
+    return cli_flags.hasJsonFlag(.init(&builtin_commands.replay_options, args));
 }
 
 const ProcessOutput = struct {
     fn classifyWriteError(fd: std.posix.fd_t, err: anyerror) anyerror {
         if (err == error.BrokenPipe) return error.OutputReaderGone;
-        if (ui_terminal.terminalGone(fd, err)) return error.TerminalHungUp;
+        if (terminal_hangup.terminalGone(fd, err)) return error.TerminalHungUp;
         return err;
     }
 
@@ -964,8 +961,22 @@ test "run malformed tape returns bad tape stderr" {
     try testing.expect(std.mem.startsWith(u8, capture.stderr.written(), "fx replay: bad tape"));
 }
 
+test "argsContainJson uses cli_flags and skips --golden values and operands after --" {
+    const alloc = testing.allocator;
+    try testing.expect(!argsContainJson(&.{ "bad.fxtape", "--golden", "--json" }));
+    try testing.expect(argsContainJson(&.{ "bad.fxtape", "--json" }));
+    try testing.expect(!argsContainJson(&.{ "bad.fxtape", "--", "--json" }));
+
+    var capture = CaptureOutput.init(alloc);
+    defer capture.deinit();
+    const exit_code = try runCaptured(alloc, &.{ "--golden", "--json" }, &capture);
+    try testing.expectEqual(@as(u8, output_contracts.usage_exit_code), exit_code);
+    try testing.expectEqualStrings("", capture.stdout.written());
+    try testing.expect(std.mem.startsWith(u8, capture.stderr.written(), "fx replay: missing tape path"));
+}
+
 test "ProcessOutput classifies BrokenPipe and closed-pty EIO while preserving real file errors" {
-    const shell_runtime = @import("../../ui/shell_runtime.zig");
+    const test_pty = @import("../shared/test_pty.zig");
     try testing.expectEqual(@as(anyerror, error.OutputReaderGone), ProcessOutput.classifyWriteError(-1, error.BrokenPipe));
 
     var tmp = testing.tmpDir(.{});
@@ -974,8 +985,8 @@ test "ProcessOutput classifies BrokenPipe and closed-pty EIO while preserving re
     defer file.close(io_mod.getIo());
     try testing.expectEqual(@as(anyerror, error.InputOutput), ProcessOutput.classifyWriteError(file.handle, error.InputOutput));
 
-    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
-    const pty = try shell_runtime.TestPty.open();
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const pty = try test_pty.TestPty.open();
     var master: ?std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
     defer if (master) |f| f.close(io_mod.getIo());
     const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };

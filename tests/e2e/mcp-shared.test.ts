@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runFx } from "../evals/eval-helpers";
 import { contentText } from "./conditional-guidance-oracle";
@@ -47,7 +47,7 @@ afterEach(async () => {
  */
 function createRoot(
   label: string,
-  options: { shared?: boolean; callDelayMs?: number; mode?: string; profileServer?: boolean } = {},
+  options: { shared?: boolean; callDelayMs?: number; mode?: string; profileServer?: boolean; listReply?: string } = {},
 ): Root {
   const root = mkdtempSync(join("/tmp", `fxs-${label}-`));
   cleanupRoot = root;
@@ -76,6 +76,8 @@ function createRoot(
               FX_MCP_PID_PATH: pid,
               FX_MCP_CALL_DELAY_MS: String(options.callDelayMs ?? 0),
               FX_MCP_MODE: options.mode ?? "normal",
+              // The raw `"result":{...}` the server lists its tools with, when a test gives one.
+              ...(options.listReply === undefined ? {} : { FX_MCP_LIST_REPLY: options.listReply }),
             },
           },
         },
@@ -164,12 +166,21 @@ async function waitFor(label: string, predicate: () => boolean, timeoutMs = 20_0
   throw new Error(`timed out waiting for ${label}`);
 }
 
+/**
+ * Whether a `ps` line is the owner of `fxHome`. The owner runs as
+ * `fx --fx-internal-mcp-owner <fx_home>` and takes no later argument, so its line
+ * ends with the flag and the whole path, which can hold spaces.
+ */
+function isOwnerLineFor(line: string, fxHome: string): boolean {
+  return line.trimEnd().endsWith(` ${OWNER_MARK} ${fxHome}`);
+}
+
 /** Every owner process for `fxHome`, by its arguments. */
 function ownerPids(fxHome: string): number[] {
-  const listed = Bun.spawnSync(["ps", "-eo", "pid,stat,args"]).stdout.toString();
+  const listed = Bun.spawnSync(["ps", "-ww", "-eo", "pid,stat,args"]).stdout.toString();
   const found: number[] = [];
   for (const line of listed.split("\n")) {
-    if (!line.includes(OWNER_MARK) || !line.includes(fxHome)) continue;
+    if (!isOwnerLineFor(line, fxHome)) continue;
     const [pidText, stat] = line.trim().split(/\s+/);
     const pid = Number(pidText);
     if (!Number.isInteger(pid) || pid <= 0) continue;
@@ -209,6 +220,18 @@ async function expectExited(pids: Iterable<number>, timeoutMs = 5_000) {
   }
   throw new Error(`processes did not exit: ${unique.filter(isRunning).join(", ")}`);
 }
+
+test("an owner line counts only for its own exact fx home", () => {
+  const home = "/tmp/fx-mcp-shared-abc/.fx";
+  expect(isOwnerLineFor(`  101 S    /x/fx ${OWNER_MARK} ${home}`, home)).toBe(true);
+  expect(isOwnerLineFor(`  101 S    /x/fx ${OWNER_MARK} ${home}  `, home)).toBe(true);
+  // A sibling home that starts with the same path is another owner.
+  expect(isOwnerLineFor(`  102 S    /x/fx ${OWNER_MARK} ${home}2`, home)).toBe(false);
+  expect(isOwnerLineFor(`  103 S    /x/fx ${OWNER_MARK} ${home} 2`, home)).toBe(false);
+  // Both strings in another order, or the home with no owner flag, is not an owner.
+  expect(isOwnerLineFor(`  104 S    /x/fx --cwd ${home} ${OWNER_MARK} /other/.fx`, home)).toBe(false);
+  expect(isOwnerLineFor(`  105 S    /x/fx ask --fx-home ${home}`, home)).toBe(false);
+});
 
 describe("shared MCP servers", () => {
   test("two fx processes share one stdio server", async () => {
@@ -251,6 +274,64 @@ describe("shared MCP servers", () => {
 
     // Both sessions are gone: the server stops and the owner exits.
     await expectExited([serverPid!, ...seenOwners]);
+  }, 120_000);
+
+  test("a tool the host's reading refuses takes no name through the owner: the good tool of that name reaches the model and the server", async () => {
+    // The first `a` has an `inputSchema` of `{}`, which the engine of the owner keeps and the host's reading refuses.
+    const meaningless = '{"name":"a","description":"the meaningless one","inputSchema":{}}';
+    const good = '{"name":"a","description":"the good one","inputSchema":{"type":"object"}}';
+    const root = createRoot("same-name", { callDelayMs: 2_000, listReply: `"result":{"resultType":"complete","tools":[${meaningless},${good}]}` });
+    const gateway = startFakeGateway([
+      fakeGatewayToolCall("select_a", "toolbox", { open: "mcp_fixture_a" }),
+      fakeGatewayToolCall("call_a", "toolbox", { run: "mcp_fixture_a", arguments: {} }),
+      fakeGatewayFinalText("SAME_NAME_DONE"),
+    ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    gateways.push(gateway);
+    const owners = watchOwners(root.fxHome);
+    const asked = ask(root, gateway, "Call tool a.");
+    await waitFor("the server", () => serverPids(root.wire).length >= 1);
+    const [serverPid] = serverPids(root.wire);
+    cleanupPids.add(serverPid!);
+    // The server runs under the owner, so the session read the list the owner sent.
+    const runningOwners = ownerPids(root.fxHome);
+    expect(runningOwners).toHaveLength(1);
+    expect(parentOf(serverPid!)).toBe(runningOwners[0]!);
+
+    const result = await asked;
+    const seenOwners = owners.stop();
+    expect(result.code, result.stderr || result.stdout).toBe(0);
+    expect(JSON.parse(result.stdout).output).toContain("SAME_NAME_DONE");
+    // The model was shown the good tool and got its result.
+    expect(gateway.requests[1]?.body ?? "").toContain("the good one");
+    expect(gateway.requests[1]?.body ?? "").not.toContain("the meaningless one");
+    expect(toolResultText(gateway.requests[2]?.body ?? "", "call_a")).toContain("MODERN_MCP_TOOL_RESULT");
+    // The server got the model's call, by the name `a`.
+    expect(toolCalls(root.wire).map((entry) => (entry.message as { params?: { name?: string } }).params?.name)).toEqual(["a"]);
+    await expectExited([serverPid!, ...seenOwners]);
+  }, 120_000);
+
+  test("a tool the host's reading refuses takes no name in the session's own engine too: shared false still gives the model the good tool", async () => {
+    const meaningless = '{"name":"a","description":"the meaningless one","inputSchema":{}}';
+    const good = '{"name":"a","description":"the good one","inputSchema":{"type":"object"}}';
+    const root = createRoot("same-name-private", { shared: false, listReply: `"result":{"resultType":"complete","tools":[${meaningless},${good}]}` });
+    const gateway = startFakeGateway([
+      fakeGatewayToolCall("select_a", "toolbox", { open: "mcp_fixture_a" }),
+      fakeGatewayToolCall("call_a", "toolbox", { run: "mcp_fixture_a", arguments: {} }),
+      fakeGatewayFinalText("SAME_NAME_PRIVATE_DONE"),
+    ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    gateways.push(gateway);
+    const owners = watchOwners(root.fxHome);
+    const result = await ask(root, gateway, "Call tool a.");
+    const seenOwners = owners.stop();
+    expect(result.code, result.stderr || result.stdout).toBe(0);
+    expect(JSON.parse(result.stdout).output).toContain("SAME_NAME_PRIVATE_DONE");
+    // No owner ran: the session's own engine read the list.
+    expect(seenOwners).toEqual([]);
+    expect(gateway.requests[1]?.body ?? "").toContain("the good one");
+    expect(gateway.requests[1]?.body ?? "").not.toContain("the meaningless one");
+    expect(toolResultText(gateway.requests[2]?.body ?? "", "call_a")).toContain("MODERN_MCP_TOOL_RESULT");
+    expect(toolCalls(root.wire).map((entry) => (entry.message as { params?: { name?: string } }).params?.name)).toEqual(["a"]);
+    await expectExited(serverPids(root.wire));
   }, 120_000);
 
   test("a project server in two repos starts one copy per repo", async () => {
@@ -377,4 +458,77 @@ describe("shared MCP servers", () => {
 
     await expectExited([serverPid!, secondPid, ...ownerPids(root.fxHome)]);
   }, 120_000);
+
+  test("the session connects as soon as the owner signals ready on its pipe", async () => {
+    const root = createRoot("ready-trace");
+    const tracePath = join(root.root, "owner-trace.log");
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "Call the shared MCP tool."], {
+      cwd: root.workspace,
+      env: {
+        ...envFor(root, gatewayFor("READY_TRACE_DONE")),
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "mcp-owner",
+      },
+      timeoutMs: CALL_TIMEOUT_MS,
+    });
+    expect(result.code, result.stderr || result.stdout).toBe(0);
+    expect(JSON.parse(result.stdout).output).toContain("READY_TRACE_DONE");
+
+    const lines = readFileSync(tracePath, "utf8").split("\n").filter(Boolean);
+    const readyIdx = lines.findIndex((line) => /\bevent=owner_ready(?:\s|$)/.test(line));
+    const connectedIdx = lines.findIndex((line) => line.includes("owner connected socket="));
+    expect(readyIdx, lines.join("\n")).toBeGreaterThanOrEqual(0);
+    expect(connectedIdx, lines.join("\n")).toBeGreaterThan(readyIdx);
+    expect(lines.some((line) => /\bevent=owner_ready_eof(?:\s|$)/.test(line)), lines.join("\n")).toBe(false);
+    expect(lines.some((line) => /\bevent=owner_ready_dropped(?:\s|$)/.test(line)), lines.join("\n")).toBe(false);
+
+    await expectExited([...serverPids(root.wire), ...ownerPids(root.fxHome)]);
+  }, 120_000);
+});
+
+// The tests above start two copies of one fixture with one FX_MCP_PID_PATH.
+// Each copy must write its pid file whole without touching the other's temp
+// file, or one crashes on start and fx restarts it after a backoff.
+describe("stdio MCP fixtures that share one pid path", () => {
+  const ROUNDS = 40;
+  const errorLine = (stderr: string) => stderr.split("\n").find((line) => /error/i.test(line)) ?? stderr.trim();
+  const fixtures = {
+    modern: FIXTURE,
+    legacy: join(import.meta.dirname, "fixtures", "mcp-legacy-stdio.mjs"),
+  };
+
+  for (const [name, fixture] of Object.entries(fixtures)) {
+    test(`two ${name} fixtures that start at once both start`, async () => {
+      const root = mkdtempSync(join("/tmp", `fxs-pid-${name}-`));
+      try {
+        const pidPath = join(root, "mcp.pid");
+        const failures: string[] = [];
+        for (let round = 0; round < ROUNDS; round++) {
+          rmSync(pidPath, { force: true });
+          const copies = [0, 1].map(() =>
+            Bun.spawn([process.execPath, fixture], {
+              env: { PATH: process.env.PATH ?? "", FX_MCP_PID_PATH: pidPath },
+              stdin: "pipe",
+              stdout: "ignore",
+              stderr: "pipe",
+            })
+          );
+          for (const copy of copies) copy.stdin.end();
+          const exits = await Promise.all(copies.map(async (copy) => ({
+            code: await copy.exited,
+            stderr: await new Response(copy.stderr).text(),
+          })));
+          for (const exit of exits) {
+            if (exit.code !== 0) failures.push(`round ${round}: exit ${exit.code}: ${errorLine(exit.stderr)}`);
+          }
+          const written = existsSync(pidPath) ? readFileSync(pidPath, "utf8") : "";
+          if (!copies.some((copy) => String(copy.pid) === written)) failures.push(`round ${round}: pid file holds ${JSON.stringify(written)}`);
+        }
+        expect(failures).toEqual([]);
+        expect(readdirSync(root)).toEqual(["mcp.pid"]);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }, 60_000);
+  }
 });

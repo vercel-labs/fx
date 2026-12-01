@@ -24,10 +24,10 @@ test("TLC: every model's smoke and stress pass, every planted bug is caught, sta
   expect(results.filter((r) => r.verdict === "FAIL").map((r) => r.label)).toEqual([]);
   const count = (kind: string, verdict: string) => results.filter((r) => r.kind === kind && r.verdict === verdict).length;
   // SharedLogins, SubagentAccess, UrlRetry, MixedBuilds, StoreLockBudget,
-  // RefreshLease, ErrorData, ConfigEdit, McpRules, Connect and SharedServers
-  // joined the four.
-  expect(count("smoke", "PASS")).toBe(expected(15, SIGNIN.smoke));
-  expect(count("stress", "PASS")).toBe(expected(15, SIGNIN.stress));
+  // RefreshLease, ErrorData, ConfigEdit, McpRules, Connect, SharedServers, OwnerWake
+  // and HostSwap joined the four.
+  expect(count("smoke", "PASS")).toBe(expected(17, SIGNIN.smoke));
+  expect(count("stress", "PASS")).toBe(expected(17, SIGNIN.stress));
   expect(count("mutant", "CAUGHT")).toBe(results.filter((r) => r.kind === "mutant").length);
   // Credentials' two findings and its repair witness became the code.
   // HostLifecycle's OneProcessPerServer did too: it
@@ -51,8 +51,9 @@ test("TLC: every model's smoke and stress pass, every planted bug is caught, sta
   // ConfigEdit's four are the code before the reader check (a save the reader
   // skips, a profile rewritten under a misspelled key) and the two designs fx
   // does not use for the check: its bounded load scan gives up on a big file,
-  // and a dry run outside the lock does not see a change another fx makes.
-  expect(count("finding", "FINDING")).toBe(expected(17, SIGNIN.findings));
+  // and a dry run outside the lock does not see a change another fx makes. OwnerWake's one is the code before the
+  // fix: the owner's nap read the count of retired runtimes again after drain held a start for it.
+  expect(count("finding", "FINDING")).toBe(expected(18, SIGNIN.findings));
   expect(count("repair", "PASS")).toBe(expected(2, SIGNIN.repairs));
 }, 1_800_000);
 
@@ -244,6 +245,20 @@ const controls: { name: string; module: string; constants: Record<string, never>
       { event: "bridge", data: { scope: ["b"], mode: "full", server: "a", n: 1, answer: "ran" } },
     ],
     badAt: 2,
+  },
+  {
+    name: "host swap", module: "HostSwap",
+    constants: { ObsOps: [1], ObsMaxSwaps: 4 },
+    good: [
+      { event: "swap", data: { to: "host" } }, { event: "start" }, { event: "acquire", data: { op: 1 } }, { event: "swap", data: { to: "none" } },
+      { event: "release", data: { op: 1 } }, { event: "exit" },
+    ],
+    // The old host's server exits while a call still holds the host it leased: no stop is owed until the release.
+    bad: [
+      { event: "swap", data: { to: "host" } }, { event: "start" }, { event: "acquire", data: { op: 1 } }, { event: "swap", data: { to: "none" } },
+      { event: "exit" },
+    ],
+    badAt: 4,
   },
 ];
 

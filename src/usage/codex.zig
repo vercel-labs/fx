@@ -253,7 +253,8 @@ pub fn surfaceLabel(key: []const u8) []const u8 {
 }
 
 /// `<breakdown_path>?start_date=YYYY-MM-DD`: `first_day` through today.
-pub fn breakdownPath(buf: []u8, first_day: i64) error{NoSpaceLeft}![]const u8 {
+pub fn breakdownPath(buf: []u8, first_day: i64) error{ NoSpaceLeft, YearOutOfRange }![]const u8 {
+    if (first_day > report.last_formattable_day) return error.YearOutOfRange;
     const epoch: std.time.epoch.EpochDay = .{ .day = @intCast(@max(first_day, 0)) };
     const year_day = epoch.calculateYearDay();
     const month_day = year_day.calculateMonthDay();
@@ -835,6 +836,17 @@ test "the breakdown gives each model's and surface's share of a period" {
     defer arena.deinit();
     const copy = try b.clone(arena.allocator());
     try testing.expectEqualStrings("gpt-6-luna", copy.days[1].models[2].model);
+}
+
+test "breakdownPath formats 9999-12-31 and refuses the day after instead of panicking" {
+    var buf: [160]u8 = undefined;
+    const last_day = 2_932_896; // 9999-12-31
+    try testing.expectEqualStrings(
+        "/backend-api/wham/usage/daily-token-usage-breakdown?start_date=9999-12-31",
+        try breakdownPath(&buf, last_day),
+    );
+    try testing.expectError(error.YearOutOfRange, breakdownPath(&buf, last_day + 1));
+    try testing.expectError(error.YearOutOfRange, breakdownPath(&buf, std.math.maxInt(i64)));
 }
 
 test "a malformed breakdown is rejected" {

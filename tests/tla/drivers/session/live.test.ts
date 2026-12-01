@@ -24,6 +24,7 @@ import { artifacts, binary, targetModule, testEnvironment } from "../lib/context
 import { runTlc, sha256File, sha256Text, TLA_ROOT, writeJson } from "../lib/tlc";
 
 const { startDynamicFakeGateway, fakeGatewayFinalText, fakeGatewayToolCall, FAKE_GATEWAY_MODEL } = await targetModule("tmux-helpers.ts");
+const { parseCompleteJsonlLines } = await targetModule("saved-sessions.ts");
 
 const TIMEOUT = 600_000;
 const PROCS = ["p1", "p2"] as const;
@@ -186,7 +187,7 @@ class Profile {
   }
 
   log(id: string): any[] {
-    return readFileSync(join(this.store(), id, "log.jsonl"), "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    return parseCompleteJsonlLines(readFileSync(join(this.store(), id, "log.jsonl"), "utf8"));
   }
 
   isHeld(key: string): boolean {

@@ -14,9 +14,11 @@ import {
   cleanupIsolatedTestHome,
   createIsolatedTestHome,
   HAS_API_KEY,
+  REPO_ROOT,
 } from "../evals/eval-helpers";
 import { readTrace } from "./tui-render-assertions";
 import {
+  composerContains,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   hasEmptyComposer,
@@ -289,6 +291,330 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
         await session.sendText("/copy");
         await session.waitForText("Failed to copy to clipboard.", 5_000);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        rmSync(workDir, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+});
+
+/// The copy deadline in src/core/hosts/native.zig is 2 s. The bound leaves room
+/// for the trace poll, and fails the old behavior, where each resize restarted it.
+const COPY_FAILURE_BOUND_MS = 5_000;
+const COPY_STALL_REPLY_BYTES = 80 * 1024;
+const COPY_STALL_END = "COPY_STALL_END";
+const COPY_WRITE_FAILED_TRACE = "clipboard copy write failed err=WriteTimeout";
+const COPY_WRITE_FAILED_LINE =
+  /clipboard copy write failed err=WriteTimeout written_bytes=(\d+) total_bytes=(\d+)/;
+
+function processIsGone(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ESRCH";
+  }
+}
+
+function stopStuckHelper(pidPath: string): void {
+  if (!existsSync(pidPath)) return;
+  const pid = Number(readFileSync(pidPath, "utf8").trim());
+  if (!Number.isInteger(pid) || pid <= 1 || processIsGone(pid)) return;
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch {
+    // The helper exited between the check and the kill, so there is nothing left to stop.
+  }
+}
+
+describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard copy under resize", () => {
+  test(
+    "/copy of a reply over 64 KiB to a helper that never reads fails within its bound while the pane resizes",
+    async () => {
+      if (CLIPBOARD_PROGRAM === null) throw new Error("unsupported clipboard platform");
+
+      const workDir = mkdtempSync(join(tmpdir(), "fx-copy-stall-"));
+      const homeDir = join(workDir, "home");
+      const binDir = join(workDir, "bin");
+      const helperPidPath = join(workDir, "helper.pid");
+      const tracePath = join(workDir, "trace.log");
+      const stderrPath = join(workDir, "stderr.log");
+      mkdirSync(homeDir);
+      mkdirSync(binDir);
+      const clipboardPath = join(binDir, CLIPBOARD_PROGRAM);
+      // Records its pid, then sleeps without reading stdin, so the pipe fills.
+      writeFileSync(
+        clipboardPath,
+        "#!/bin/sh\necho $$ > \"$FX_TEST_CLIPBOARD_PID\"\nexec sleep 600\n",
+      );
+      chmodSync(clipboardPath, 0o755);
+
+      const reply = `${"copy stall line\n".repeat(COPY_STALL_REPLY_BYTES / 16)}${COPY_STALL_END}`;
+      const replyBytes = Buffer.byteLength(reply);
+      const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText(reply));
+      try {
+        session = await TmuxSession.create({
+          cwd: workDir,
+          stderrPath,
+          env: {
+            HOME: homeDir,
+            AI_GATEWAY_API_KEY: "copy-stall-fake-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_TRACE_SCOPES: "host",
+            FX_TRACE_LOG: tracePath,
+            FX_TEST_CLIPBOARD_PID: helperPidPath,
+            PATH: `${binDir}:${process.env.PATH ?? ""}`,
+          },
+          width: 100,
+          height: 28,
+        });
+        await session.waitForComposer(10_000);
+
+        await session.sendText("reply for copy stall");
+        await session.waitForReplyAndTurnEnd(COPY_STALL_END, LONG_TIMEOUT);
+        await session.waitForComposer(10_000);
+
+        const copyStartedMs = Date.now();
+        await session.sendText("/copy");
+        // Each resize sends SIGWINCH while the copy waits for room in the helper's pipe.
+        let failedAtMs: number | null = null;
+        let cols = 100;
+        let resizes = 0;
+        while (failedAtMs === null && Date.now() - copyStartedMs < COPY_FAILURE_BOUND_MS) {
+          cols = cols === 100 ? 101 : 100;
+          await session.resizeWindow(cols, 28);
+          resizes += 1;
+          if (readTrace(tracePath).includes(COPY_WRITE_FAILED_TRACE)) failedAtMs = Date.now();
+        }
+        if (failedAtMs === null) {
+          const helperPid = existsSync(helperPidPath) ? Number(readFileSync(helperPidPath, "utf8").trim()) : NaN;
+          const helper = Number.isInteger(helperPid)
+            ? `helper pid ${helperPid} ${processIsGone(helperPid) ? "gone" : "running"}`
+            : "helper not started";
+          throw new Error(
+            `The copy did not fail within ${COPY_FAILURE_BOUND_MS} ms of /copy (${helper}, ${resizes} resizes).\nTrace:\n${readTrace(tracePath)}`,
+          );
+        }
+        expect(failedAtMs - copyStartedMs).toBeLessThan(COPY_FAILURE_BOUND_MS);
+
+        const failure = COPY_WRITE_FAILED_LINE.exec(readTrace(tracePath));
+        if (failure === null) throw new Error(`Missing copy failure trace:\n${readTrace(tracePath)}`);
+        expect(Number(failure[2])).toBe(replyBytes);
+        expect(Number(failure[1])).toBeLessThan(replyBytes);
+
+        // The notice follows the failure by about 2 s (FXC-2215), so it waits on its own timeout.
+        await session.waitForText("Failed to copy to clipboard.", 15_000);
+        const helperPid = Number(readFileSync(helperPidPath, "utf8").trim());
+        expect(processIsGone(helperPid)).toBe(true);
+
+        expect(session.isAlive()).toBe(true);
+        await session.sendKeys("typingcheck");
+        const typed = await session.waitForText("typingcheck", 5_000);
+        expect(composerContains(typed, "typingcheck")).toBe(true);
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        stopStuckHelper(helperPidPath);
+        rmSync(workDir, { recursive: true, force: true });
+      }
+    },
+    LONG_TIMEOUT,
+  );
+});
+
+const CLIPBOARD_PNG = join(REPO_ROOT, "tests/e2e/fixtures/placeholder-logo.png");
+
+/// Stands in for macOS osascript. Each run logs its pid, waits for a
+/// `release` file (at most 30 s), then writes the PNG the script names when
+/// `result` says `image`, or exits 1 as osascript does for an empty clipboard.
+function writeClipboardStub(binDir: string, stubDir: string): void {
+  const stub = join(binDir, "osascript");
+  writeFileSync(
+    stub,
+    [
+      "#!/bin/sh",
+      `dir='${stubDir}'`,
+      "echo \"start $$\" >> \"$dir/log\"",
+      "i=0",
+      "while [ ! -e \"$dir/release\" ]; do",
+      "  i=$((i + 1))",
+      "  if [ \"$i\" -gt 600 ]; then echo \"gave-up $$\" >> \"$dir/log\"; exit 1; fi",
+      "  sleep 0.05",
+      "done",
+      "out=$(printf '%s\\n' \"$2\" | sed -n 's/^set outFile to POSIX file \"\\(.*\\)\"$/\\1/p')",
+      "if [ \"$(cat \"$dir/result\" 2>/dev/null)\" = image ] && [ -n \"$out\" ]; then",
+      `  cp '${CLIPBOARD_PNG}' "$out"`,
+      "  echo \"exit 0 $$\" >> \"$dir/log\"",
+      "  exit 0",
+      "fi",
+      "echo \"exit 1 $$\" >> \"$dir/log\"",
+      "exit 1",
+      "",
+    ].join("\n"),
+  );
+  chmodSync(stub, 0o755);
+  // Ctrl+V pastes the clipboard text when the read finds no image; this keeps
+  // that read off the developer's clipboard too.
+  const pbpaste = join(binDir, "pbpaste");
+  writeFileSync(pbpaste, "#!/bin/sh\nexit 0\n");
+  chmodSync(pbpaste, 0o755);
+}
+
+function clipboardStubLog(stubDir: string): string[] {
+  const path = join(stubDir, "log");
+  if (!existsSync(path)) return [];
+  return readFileSync(path, "utf8").split("\n").filter((line) => line.length > 0);
+}
+
+async function waitForStubLog(
+  stubDir: string,
+  done: (lines: string[]) => boolean,
+  timeoutMs: number,
+): Promise<string[]> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const lines = clipboardStubLog(stubDir);
+    if (done(lines)) return lines;
+    if (Date.now() > deadline) {
+      throw new Error(`stub osascript log never matched: ${JSON.stringify(lines)}`);
+    }
+    await Bun.sleep(25);
+  }
+}
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function launchClipboardSession(workDir: string, gateway: ReturnType<typeof startDynamicFakeGateway>) {
+  const homeDir = join(workDir, "home");
+  const binDir = join(workDir, "bin");
+  const stubDir = join(workDir, "stub");
+  const stderrPath = join(workDir, "stderr.log");
+  mkdirSync(homeDir);
+  mkdirSync(binDir);
+  mkdirSync(stubDir);
+  writeClipboardStub(binDir, stubDir);
+  const tui = await TmuxSession.create({
+    cwd: workDir,
+    stderrPath,
+    env: {
+      HOME: homeDir,
+      AI_GATEWAY_API_KEY: "clipboard-image-fake-key",
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_MODEL: FAKE_GATEWAY_MODEL,
+      FX_AUTO_UPGRADE: "0",
+      PATH: `${binDir}:${process.env.PATH ?? ""}`,
+      TMPDIR: workDir,
+    },
+    width: 120,
+    height: 40,
+  });
+  return { tui, stubDir, stderrPath };
+}
+
+// macOS reads clipboard images through osascript; elsewhere /paste and
+// Ctrl+V stay silent, so these run only on macOS.
+describe.skipIf(!tmuxAvailable() || process.platform !== "darwin")("tui: clipboard image", () => {
+  test(
+    "Ctrl+V reads the clipboard image while typing stays live, refuses a second read, and attaches the image",
+    async () => {
+      const workDir = mkdtempSync(join(tmpdir(), "fx-clipboard-image-"));
+      const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("CLIPBOARD_IMAGE_ANSWER"), {
+        models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use", "vision"] }],
+      });
+      try {
+        const launched = await launchClipboardSession(workDir, gateway);
+        session = launched.tui;
+        writeFileSync(join(launched.stubDir, "result"), "image");
+        await session.waitForComposer(10_000);
+
+        await session.sendKeys("C-v");
+        await waitForStubLog(launched.stubDir, (lines) => lines.some((line) => line.startsWith("start ")), 5_000);
+        // The stub is still waiting: the composer must draw now. Ctrl+V starts
+        // its read without a notice.
+        await session.sendLiteral("typed while reading");
+        const typed = await session.waitForPane((pane) => pane.includes("typed while reading"), 3_000);
+        expect(typed).not.toContain("reading clipboard");
+
+        await session.sendKeys("C-v");
+        await session.waitForText("already reading clipboard", 3_000);
+        expect(clipboardStubLog(launched.stubDir).filter((line) => line.startsWith("start "))).toHaveLength(1);
+
+        writeFileSync(join(launched.stubDir, "release"), "");
+        await session.waitForPane((pane) => pane.includes("typed while reading[Image 1]"), 10_000);
+        await session.sendKeys("Enter");
+        await session.waitForText("CLIPBOARD_IMAGE_ANSWER", 10_000);
+
+        expect(gateway.requests).toHaveLength(1);
+        const body = gateway.requests[0]!.body;
+        expect(body).toContain("typed while reading[Image #1]");
+        expect(body).toContain("image/png");
+        expect(clipboardStubLog(launched.stubDir).filter((line) => line.startsWith("start "))).toHaveLength(1);
+        expect(readFileSync(launched.stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        rmSync(workDir, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/quit during a clipboard read ends fx at once and stops osascript",
+    async () => {
+      const workDir = mkdtempSync(join(tmpdir(), "fx-clipboard-quit-"));
+      const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("unused"));
+      try {
+        const launched = await launchClipboardSession(workDir, gateway);
+        session = launched.tui;
+        await session.waitForComposer(10_000);
+
+        await session.sendKeys("C-v");
+        const started = await waitForStubLog(
+          launched.stubDir,
+          (lines) => lines.some((line) => line.startsWith("start ")),
+          5_000,
+        );
+        const pid = Number(started.find((line) => line.startsWith("start "))!.split(" ")[1]);
+        expect(processAlive(pid)).toBe(true);
+
+        await session.sendText("/quit");
+        expect(await session.waitForSessionEnd(5_000)).toBe(true);
+        session = null;
+        const deadline = Date.now() + 3_000;
+        while (processAlive(pid) && Date.now() < deadline) await Bun.sleep(25);
+        expect(processAlive(pid)).toBe(false);
+        // Killed, not finished: the stub never logged its exit.
+        expect(clipboardStubLog(launched.stubDir).some((line) => line.startsWith("exit "))).toBe(false);
+        expect(gateway.requests).toHaveLength(0);
+        expect(readFileSync(launched.stderrPath, "utf8")).toBe("");
       } finally {
         if (session) {
           await session.kill();

@@ -112,8 +112,8 @@ pub const ResumeTarget = union(enum) {
     id: []const u8,
     /// The newest updated root session in the workspace (`--resume last`).
     last,
-    /// The root session this host opened last in the workspace (`-c` is
-    /// `.last_opened = .app`).
+    /// The root session this host last worked in, in the workspace (`-c` is
+    /// `.last_opened = .app`, D104).
     last_opened: Host,
 };
 
@@ -319,10 +319,10 @@ pub const Manager = struct {
             error.NotFound, error.Busy, error.ChildSession, error.Corrupt, error.UnsupportedVersion, error.OutOfMemory => |e| e,
             else => |io_err| storage.ioFault(io_err),
         };
-        const session: Session = .{ .manager = m, .inner = inner };
+        const session: Session = .{ .manager = m, .inner = inner, .resumed_by = options.host };
         // The repair may have moved the workspace or interrupted a turn, so
         // the whole entry is written, not only the open time (D42).
-        session.updateIndexAs(.{ .resumed = options.host });
+        session.updateIndex();
         return session;
     }
 
@@ -359,7 +359,7 @@ pub const Manager = struct {
         // index lists it as its parent's child.
         for (forked.copies) |copy| (Session{ .manager = m, .inner = copy }).release();
         const session: Session = .{ .manager = m, .inner = forked.session };
-        session.updateIndexAs(.published);
+        session.updateIndex();
         return session;
     }
 
@@ -451,8 +451,9 @@ pub const Manager = struct {
         };
     }
 
-    /// The session `host` last opened in `workspace`, from the index alone,
-    /// as `openResume` picks it for `.last_opened`. The caller frees it.
+    /// The session `host` last worked in, in `workspace`, from the index
+    /// alone, as `openResume` picks it for `.last_opened` (D104). The caller
+    /// frees it.
     pub fn lastOpened(m: *Manager, gpa: std.mem.Allocator, workspace: []const u8, host: Host) OpenError!?[]u8 {
         try checkText(workspace);
         if (!try readyToRead(m)) return null;
@@ -555,6 +556,8 @@ pub const Session = struct {
     manager: *Manager,
     inner: *session_mod.Session,
     import: bool = false,
+    /// The host that resumed the session; null when this handle created it.
+    resumed_by: ?Host = null,
 
     pub fn id(s: Session) []const u8 {
         return s.inner.id();
@@ -581,7 +584,7 @@ pub const Session = struct {
         if (!s.import) return error.InvalidArgument;
         try s.manager.ready();
         try s.inner.publishImport();
-        s.updateIndexAs(.published);
+        s.updateIndex();
     }
 
     fn appendChecked(s: Session, events: []const Event, ts_ms: ?u64) AppendError!u64 {
@@ -591,7 +594,13 @@ pub const Session = struct {
         // that stays held in memory does no disk I/O at all (D2).
         if (!s.inner.staysHeld(events)) try s.manager.ready();
         const result = try s.inner.appendReport(events, ts_ms);
-        if (result.published) s.updateIndexAs(.published) else if (result.listing_changed) s.updateIndex();
+        // A turn's start is written at once, one index line per turn, so `-c`
+        // finds the session a host worked in last even when fx dies before
+        // the close and another window worked meanwhile (D104, R3.7). Its end
+        // is written at once too, so the list's time and turn count are final
+        // without waiting for a close that a crash or a closed tab never
+        // reaches (D107).
+        if (result.published or result.listing_changed or result.turn_started or result.turn_ended) s.updateIndex();
         return result.last_seq;
     }
 
@@ -652,30 +661,27 @@ pub const Session = struct {
         s.inner.destroy();
     }
 
+    /// Writes the session's entry. When the host using the session worked
+    /// in it through this handle, that host gets the session's activity time
+    /// as its open time, so `-c` finds the session the host last worked in,
+    /// not one it only opened. An import's own lines are no host's work
+    /// (D104). The whole entry comes from one read of the session, so it can
+    /// never describe a log at one moment with a time from another (D107).
     fn updateIndex(s: Session) void {
-        s.updateIndexAs(.changed);
-    }
-
-    /// A new session counts as opened by the host that created it, and a
-    /// resumed one by the host that resumed it, so `-c` finds it; other
-    /// updates leave the open times alone.
-    fn updateIndexAs(s: Session, why: union(enum) { published, changed, resumed: Host }) void {
         const m = s.manager;
         var arena = std.heap.ArenaAllocator.init(m.gpa);
         defer arena.deinit();
-        var summary = s.indexSummary(arena.allocator()) catch return m.indexStale(s.id());
-        switch (why) {
-            .published => summary.opened_ms[@backingInt(summary.host)] = summary.updated_ms,
-            .resumed => |host| summary.opened_ms[@backingInt(host)] = m.nowMs(),
-            .changed => {},
-        }
+        const snapshot = s.inner.indexSnapshot(arena.allocator()) catch return m.indexStale(s.id());
+        var summary = s.indexSummary(arena.allocator(), &snapshot.state) catch return m.indexStale(s.id());
+        if (snapshot.worked) summary.opened_ms[@backingInt(s.resumed_by orelse summary.host)] = summary.updated_ms;
+        summary.log = snapshot.log;
         m.catalog().put(summary) catch m.indexStale(s.id());
     }
 
-    fn indexSummary(s: Session, arena: std.mem.Allocator) error{OutOfMemory}!Summary {
-        const st = try s.inner.stateCopy(arena);
+    fn indexSummary(s: Session, arena: std.mem.Allocator, st: *const State) error{OutOfMemory}!Summary {
         const identity = &s.inner.identity;
-        const workspace = try session_mod.currentWorkspace(s.inner, arena);
+        const workspace = try session_mod.currentWorkspace(st, identity.workspace, arena);
+        const created_ms = if (st.created_ms != 0) st.created_ms else s.manager.nowMs();
         return .{
             .id = identity.id,
             .role = identity.role,
@@ -684,9 +690,10 @@ pub const Session = struct {
             .title = st.title,
             .language = st.language,
             .parent = identity.parent,
-            // The newest line's time, as a rebuild computes it (D20).
-            .created_ms = if (st.created_ms != 0) st.created_ms else s.manager.nowMs(),
-            .updated_ms = if (st.updated_ms != 0) st.updated_ms else s.manager.nowMs(),
+            .created_ms = created_ms,
+            // The newest activity's time, else the created time, as a
+            // rebuild computes it (D20, D104).
+            .updated_ms = if (st.updated_ms != 0) st.updated_ms else created_ms,
             .turns = st.committed + st.interrupted,
         };
     }
@@ -1165,6 +1172,9 @@ const api_tests = struct {
         const a_id = try gpa.dupe(u8, a.id());
         defer gpa.free(a_id);
         a.release();
+        // b's turn comes a millisecond later at least, so b is the newer one
+        // however fast this runs; opening a session moves no time (D104).
+        try nextMillisecond();
         const b = try m.openNew(.{ .workspace = "/w", .host = .ask });
         _ = try b.append(&.{ .turn_started, .turn_committed });
         const b_id = try gpa.dupe(u8, b.id());
@@ -1174,23 +1184,175 @@ const api_tests = struct {
         _ = try other.append(&.{ .turn_started, .turn_committed });
         other.release();
 
-        // The app opens a; then ask and acp open b, a millisecond later at
-        // least, so b is the newer one however fast this runs.
+        // The app opens a; then ask and acp open b.
         (try m.openResume(.{ .target = .{ .id = a_id }, .workspace = "/w", .host = .app })).release();
-        try nextMillisecond();
         (try m.openResume(.{ .target = .{ .id = b_id }, .workspace = "/w", .host = .ask })).release();
         (try m.openResume(.{ .target = .{ .id = b_id }, .workspace = "/w", .host = .acp })).release();
 
-        // b was updated last (closed by acp); the app last opened a. Resuming
-        // is itself an open, so this check runs as `fx ask --resume last`.
-        const last = try m.openResume(.{ .target = .last, .workspace = "/w", .host = .ask });
-        try testing.expectEqualStrings(b_id, last.id());
-        last.release();
-        const c = try m.openResume(.{ .target = .{ .last_opened = .app }, .workspace = "/w", .host = .app });
-        try testing.expectEqualStrings(a_id, c.id());
-        c.release();
+        // b has the newest turn; the app worked only in a. This check runs
+        // as `fx ask --resume last`.
+        {
+            const last = try m.openResume(.{ .target = .last, .workspace = "/w", .host = .ask });
+            defer last.release();
+            try testing.expectEqualStrings(b_id, last.id());
+        }
+        {
+            const c = try m.openResume(.{ .target = .{ .last_opened = .app }, .workspace = "/w", .host = .app });
+            defer c.release();
+            try testing.expectEqualStrings(a_id, c.id());
+        }
         try testing.expectError(error.NotFound, m.openResume(.{ .target = .{ .last_opened = .sdk }, .workspace = "/w", .host = .sdk }));
         try testing.expectError(error.NotFound, m.openResume(.{ .target = .last, .workspace = "/nowhere", .host = .app }));
+    }
+
+    test "opening another host's newer session without a turn leaves -c on the session the app worked in (D104)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const app = try m.openNew(.{ .workspace = "/w", .host = .app });
+        _ = try app.append(&.{ .turn_started, piece, .turn_committed });
+        const app_id = try gpa.dupe(u8, app.id());
+        defer gpa.free(app_id);
+        app.release();
+        try nextMillisecond();
+        const ask = try m.openNew(.{ .workspace = "/w", .host = .ask });
+        _ = try ask.append(&.{ .turn_started, piece, .turn_committed });
+        const ask_id = try gpa.dupe(u8, ask.id());
+        defer gpa.free(ask_id);
+        ask.release();
+
+        // `fx --resume <ask session>`, quit with no turn.
+        (try m.openResume(.{ .target = .{ .id = ask_id }, .workspace = "/w", .host = .app })).release();
+        const kept = (try m.lastOpened(gpa, "/w", .app)).?;
+        defer gpa.free(kept);
+        try testing.expectEqualStrings(app_id, kept);
+
+        // A turn there is work, so -c moves to it.
+        {
+            const r = try m.openResume(.{ .target = .{ .id = ask_id }, .workspace = "/w", .host = .app });
+            defer r.release();
+            _ = try r.append(&.{ .turn_started, piece, .turn_committed });
+        }
+        const moved = (try m.lastOpened(gpa, "/w", .app)).?;
+        defer gpa.free(moved);
+        try testing.expectEqualStrings(ask_id, moved);
+    }
+
+    /// Lines in the index file now.
+    fn indexLines(f: *Fixture) !usize {
+        var dir = try f.dir();
+        defer dir.close(io);
+        const bytes = try dir.readFileAlloc(io, "index.jsonl", gpa, .limited(1 << 20));
+        defer gpa.free(bytes);
+        return std.mem.count(u8, bytes, "\n");
+    }
+
+    test "-c follows a later turn in a window that dies before the close, while another window worked in between (D104)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        // Window A works in its session and stays open.
+        const a = try m.openNew(.{ .workspace = "/w", .host = .app });
+        _ = try a.append(&.{ .turn_started, piece, .turn_committed });
+        const a_id = try gpa.dupe(u8, a.id());
+        defer gpa.free(a_id);
+        // Window B works in another session and quits.
+        try nextMillisecond();
+        const b = try m.openNew(.{ .workspace = "/w", .host = .app });
+        _ = try b.append(&.{ .turn_started, piece, .turn_committed });
+        b.release();
+        // Window A starts a second turn and is killed mid-turn.
+        try nextMillisecond();
+        _ = try a.append(&.{ .turn_started, piece });
+        a.inner.abandon();
+        const continued = (try m.lastOpened(gpa, "/w", .app)).?;
+        defer gpa.free(continued);
+        try testing.expectEqualStrings(a_id, continued);
+    }
+
+    test "a long turn writes the index at its start and its end, and at nothing else (D104, D107, R3.7)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        defer s.release();
+        _ = try s.append(&.{ .turn_started, piece, .turn_committed });
+        for (0..3) |_| {
+            const before = try indexLines(&f);
+            _ = try s.append(&.{ .turn_started, piece });
+            // The 50 items in the turn write nothing: the entry is written
+            // when the turn's facts become final, not on every line.
+            for (0..50) |_| _ = try s.append(&.{piece});
+            _ = try s.append(&.{.turn_committed});
+            try testing.expectEqual(before + 2, try indexLines(&f));
+        }
+    }
+
+    test "an import handle that works after its publish credits its host, though the import itself does not (D104)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const id = "1786460757753-worked";
+        const s = try m.openImport(.{ .id = id, .workspace = "/w", .host = .app, .created_ms = 1000 });
+        defer s.release();
+        _ = try s.appendAt(&.{ .turn_started, piece, .turn_committed }, 2000);
+        try s.publishImport();
+        try testing.expectEqual(@as(?[]u8, null), try m.lastOpened(gpa, "/w", .app));
+        _ = try s.append(&.{ .turn_started, piece, .turn_committed });
+        const continued = (try m.lastOpened(gpa, "/w", .app)).?;
+        defer gpa.free(continued);
+        try testing.expectEqualStrings(id, continued);
+    }
+
+    test "closing an import with an open turn credits no host, and a host's own close of its turn does (D104)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const imported = "1786460757753-open-turn";
+        const s = try m.openImport(.{ .id = imported, .workspace = "/w", .host = .app, .created_ms = 1000 });
+        _ = try s.appendAt(&.{ .turn_started, piece }, 2000);
+        try s.publishImport();
+        // The close interrupts the imported turn: the import's line, not
+        // the app's work.
+        s.release();
+        try testing.expectEqual(@as(?[]u8, null), try m.lastOpened(gpa, "/w", .app));
+        var peeked = try m.peek(gpa, imported);
+        defer peeked.deinit(gpa);
+        try testing.expectEqual(@as(?u64, null), peeked.state.open_turn);
+
+        const own = try m.openNew(.{ .workspace = "/w", .host = .app });
+        _ = try own.append(&.{ .turn_started, piece });
+        const own_id = try gpa.dupe(u8, own.id());
+        defer gpa.free(own_id);
+        own.release();
+        const continued = (try m.lastOpened(gpa, "/w", .app)).?;
+        defer gpa.free(continued);
+        try testing.expectEqualStrings(own_id, continued);
+    }
+
+    test "-c finds a session the app worked in when fx dies before the close (D104)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .ask });
+        _ = try s.append(&.{ .turn_started, piece, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        s.release();
+
+        const r = try m.openResume(.{ .target = .{ .id = id }, .workspace = "/w", .host = .app });
+        _ = try r.append(&.{ .turn_started, piece });
+        // fx is killed mid-turn: nothing more is written, not even `closed`.
+        r.inner.abandon();
+        const continued = (try m.lastOpened(gpa, "/w", .app)).?;
+        defer gpa.free(continued);
+        try testing.expectEqualStrings(id, continued);
     }
 
     test "a resume from another workspace lists the session there at once, and keeps -c (D42)" {
@@ -1210,7 +1372,17 @@ const api_tests = struct {
         try expectListedIn(m, "/w", null);
         r.release();
         try expectListedIn(m, "/x", id);
-        // The resume counts as the app's open, so `-c` in /x finds it.
+        // The host that worked in it finds it in /x. The app's open with no
+        // turn is not work, so the app's `-c` finds it only after a turn (D104).
+        const acp = try m.openResume(.{ .target = .{ .last_opened = .acp }, .workspace = "/x", .host = .acp });
+        try testing.expectEqualStrings(id, acp.id());
+        acp.release();
+        try testing.expectError(error.NotFound, m.openResume(.{ .target = .{ .last_opened = .app }, .workspace = "/x", .host = .app }));
+        {
+            const worked = try m.openResume(.{ .target = .{ .id = id }, .workspace = "/x", .host = .app });
+            defer worked.release();
+            _ = try worked.append(&.{ .turn_started, .turn_committed });
+        }
         const c = try m.openResume(.{ .target = .{ .last_opened = .app }, .workspace = "/x", .host = .app });
         try testing.expectEqualStrings(id, c.id());
         c.release();
@@ -1597,16 +1769,17 @@ const api_tests = struct {
         s.release();
 
         // Resume reads both back from the log; the list shows the same times.
+        // The newest line is now `closed`, which is not activity (D104).
         const r = try m.openResume(.{ .target = .{ .id = id }, .workspace = "/w", .host = .app });
         var st = try r.state(gpa);
         defer st.deinit(gpa);
         try testing.expectEqual(first.created_ms, st.created_ms);
-        try testing.expectEqual(try newestTs(m, id), st.updated_ms);
+        try testing.expectEqual(first.updated_ms, st.updated_ms);
         r.release();
         var listed = try m.list(gpa, .all, null, 10);
         defer listed.deinit();
         try testing.expectEqual(first.created_ms, listed.items[0].created_ms);
-        try testing.expectEqual(try newestTs(m, id), listed.items[0].updated_ms);
+        try testing.expectEqual(first.updated_ms, listed.items[0].updated_ms);
 
         // A fork is created now; its copied lines keep older times.
         const fk = try m.openFork(.{ .source = id, .at = .{ .turn = 1 }, .workspace = "/w", .host = .app });
@@ -1615,6 +1788,279 @@ const api_tests = struct {
         defer forked.deinit(gpa);
         try testing.expect(forked.created_ms >= st.updated_ms);
         try testing.expectEqual(forked.created_ms, forked.updated_ms);
+    }
+
+    test "a turn's end writes the index at once, and an open handle leaves it right (D104)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        // The handle stays open until after the check, so no close writes the
+        // entry: only the turn's own lines can.
+        defer s.release();
+        _ = try s.append(&.{.turn_started});
+        try nextMillisecond();
+        _ = try s.append(&.{piece});
+        try nextMillisecond();
+        _ = try s.append(&.{.turn_committed});
+        var listed = try m.list(gpa, .all, null, 10);
+        defer listed.deinit();
+        try testing.expectEqual(@as(usize, 1), listed.items.len);
+        try testing.expectEqual(@as(u64, 1), listed.items[0].turns);
+        try testing.expectEqual(try newestTs(m, s.id()), listed.items[0].updated_ms);
+    }
+
+    test "a cancelled turn writes the index at once, with its time and count (D104, D107)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        defer s.release();
+        _ = try s.append(&.{.turn_started});
+        try nextMillisecond();
+        const before = try newestTs(m, s.id());
+        _ = try s.append(&.{.{ .turn_interrupted = .cancel }});
+        var listed = try m.list(gpa, .all, null, 10);
+        defer listed.deinit();
+        try testing.expectEqual(@as(u64, 1), listed.items[0].turns);
+        try testing.expectEqual(try newestTs(m, s.id()), listed.items[0].updated_ms);
+        try testing.expect(listed.items[0].updated_ms > before);
+    }
+
+    test "a clean close writes the log's own stamp, and the first listing after it writes nothing (D107)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        _ = try s.append(&.{ .turn_started, piece, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        const newest = try newestTs(m, id);
+        s.release();
+
+        // The entry the close wrote describes the log as the close left it,
+        // so it carries a real stamp and not the zeros a closed handle used
+        // to answer with.
+        var dir = try f.dir();
+        defer dir.close(io);
+        const before = try dir.readFileAlloc(io, "index.jsonl", gpa, .limited(1 << 20));
+        defer gpa.free(before);
+        const last_put = std.mem.findLast(u8, before, "{\"op\":\"put\"").?;
+        const line = before[last_put..];
+        try testing.expect(std.mem.find(u8, line, "\"log\":0,") == null);
+        const lines_after_close = std.mem.count(u8, before, "\n");
+
+        // Nothing is owed, so the first listing repairs nothing and writes
+        // nothing: a read-only profile lists a clean session (D107).
+        var listed = try m.list(gpa, .all, null, 10);
+        defer listed.deinit();
+        try testing.expectEqual(@as(usize, 1), listed.items.len);
+        try testing.expectEqual(@as(u64, 1), listed.items[0].turns);
+        try testing.expectEqual(newest, listed.items[0].updated_ms);
+        try testing.expectEqual(lines_after_close, try indexLines(&f));
+    }
+
+    test "an entry pairs one read of the session with the log that read describes (D107)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        defer s.release();
+        _ = try s.append(&.{.turn_started});
+        try nextMillisecond();
+        _ = try s.append(&.{piece});
+        try nextMillisecond();
+        _ = try s.append(&.{.turn_committed});
+
+        // The state and the stamp a writer builds an entry from are one read,
+        // so what it writes describes one moment of the log and no later
+        // listing has to guess which (D107).
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        var snapshot = try s.inner.indexSnapshot(arena.allocator());
+        defer snapshot.state.deinit(arena.allocator());
+        try testing.expectEqual(@as(u64, 1), snapshot.state.committed);
+        try testing.expectEqual(try newestTs(m, s.id()), snapshot.state.updated_ms);
+        // The stamp is the log the state came from, so it is real.
+        try testing.expect(snapshot.log.len > 0);
+    }
+
+    test "turns from two threads keep the entry with the log they describe (D107)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        defer s.release();
+        // Two windows on one session append at once, each write racing the
+        // other's index write.
+        const Run = struct {
+            fn turns(session: Session) void {
+                // A failed append shows in the count the test checks after
+                // the join, which is what this test is about.
+                for (0..20) |_| _ = session.append(&.{ .turn_started, piece, .turn_committed }) catch {};
+            }
+        };
+        var threads: [2]std.Thread = undefined;
+        for (&threads) |*thread| thread.* = try std.Thread.spawn(.{}, Run.turns, .{s});
+        for (threads) |thread| thread.join();
+
+        // The entry is built from one read of the session, so its count and
+        // the stamp of the log it names cannot come from two moments and
+        // leave a stale entry that no later listing repairs (D107).
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        var snapshot = try s.inner.indexSnapshot(arena.allocator());
+        defer snapshot.state.deinit(arena.allocator());
+        try testing.expectEqual(@as(u64, 40), snapshot.state.committed);
+        const log_path = try std.Io.Dir.path.join(gpa, &.{ "sessions", "v2", s.id(), "log.jsonl" });
+        defer gpa.free(log_path);
+        const st = try f.tmp.dir.statFile(io, log_path, .{ .follow_symlinks = false });
+        try testing.expectEqual(st.size, snapshot.log.len);
+        try testing.expectEqual(@as(u64, @intCast(st.mtime.toMilliseconds())), snapshot.log.mtime_ms);
+
+        // Every entry the race wrote is a moment of the log, so neither the
+        // count nor the stamp ever goes backwards (D107).
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        var dir = try f.dir();
+        defer dir.close(io);
+        const index_bytes = try dir.readFileAlloc(io, "index.jsonl", gpa, .limited(1 << 20));
+        defer gpa.free(index_bytes);
+        var lines: usize = 0;
+        var last_turns: u64 = 0;
+        var last_len: u64 = 0;
+        // Each record is parsed with its newline, as the fold reads it.
+        var at: usize = 0;
+        while (std.mem.findScalarPos(u8, index_bytes, at, '\n')) |nl| : (at = nl + 1) {
+            const record = (try catalog_mod.decodeRecord(arena.allocator(), index_bytes[at .. nl + 1])) orelse continue;
+            const put = switch (record) {
+                .put => |summary| summary,
+                else => continue,
+            };
+            if (!std.mem.eql(u8, put.id, id)) continue;
+            if (put.turns < last_turns or put.log.len < last_len) {
+                std.debug.print("entry went backwards: turns {d}->{d} len {d}->{d}\n", .{ last_turns, put.turns, last_len, put.log.len });
+                return error.TestUnexpectedResult;
+            }
+            last_turns = put.turns;
+            last_len = put.log.len;
+            lines += 1;
+        }
+        try testing.expect(lines > 1);
+        try testing.expectEqual(@as(u64, 40), last_turns);
+
+        // And the listing agrees with the log without repairing anything.
+        var listed = try m.list(gpa, .all, null, 10);
+        defer listed.deinit();
+        try testing.expectEqual(@as(usize, 1), listed.items.len);
+        try testing.expectEqual(@as(u64, 40), listed.items[0].turns);
+    }
+
+    test "a converted session with no turn lists at its created time and stamps no host (D104)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const empty = "1786460757753-empty";
+        const s = try m.openImport(.{ .id = empty, .workspace = "/w", .host = .app, .created_ms = 2000 });
+        _ = try s.appendAt(&.{.{ .set = .{ .key = .title, .value = "\"empty\"" } }}, 3000);
+        try s.publishImport();
+        var st = try s.state(gpa);
+        defer st.deinit(gpa);
+        try testing.expectEqual(@as(u64, 2000), st.updated_ms);
+        s.release();
+        for (0..2) |pass| {
+            // The second pass reads the time back from the log alone.
+            if (pass == 1) _ = try m.rebuild();
+            var listed = try m.list(gpa, .all, null, 10);
+            defer listed.deinit();
+            try testing.expectEqual(@as(u64, 2000), listed.items[0].updated_ms);
+            try testing.expectEqual(@as(?[]u8, null), try m.lastOpened(gpa, "/w", .app));
+        }
+    }
+
+    test "a close that interrupts a running turn moves the time, and a fork at turn 0 keeps its created time (D104)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        _ = try s.append(&.{ .turn_started, piece });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        var running = try s.state(gpa);
+        defer running.deinit(gpa);
+        try nextMillisecond();
+        s.release();
+        var listed = try m.list(gpa, .all, null, 10);
+        defer listed.deinit();
+        // The turn ran until the close interrupted it.
+        try testing.expect(listed.items[0].updated_ms > running.updated_ms);
+        try testing.expectEqual(try newestTs(m, id), listed.items[0].updated_ms);
+
+        const fork = try m.openFork(.{ .source = id, .at = .{ .turn = 0 }, .workspace = "/w", .host = .app });
+        const fork_id = try gpa.dupe(u8, fork.id());
+        defer gpa.free(fork_id);
+        var forked = try fork.state(gpa);
+        defer forked.deinit(gpa);
+        try testing.expectEqual(forked.created_ms, forked.updated_ms);
+        fork.release();
+        try nextMillisecond();
+        (try m.openResume(.{ .target = .{ .id = fork_id }, .workspace = "/w", .host = .app })).release();
+        var peeked = try m.peek(gpa, fork_id);
+        defer peeked.deinit(gpa);
+        try testing.expectEqual(forked.created_ms, peeked.state.updated_ms);
+    }
+
+    test "opening a session and leaving it without a turn keeps its time, its place in the list, and -c (D104)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        // Two sessions the app worked in long ago; the import keeps their times.
+        const older = "1786460757753-older";
+        const newer = "1786460757753-newer";
+        for ([_]struct { []const u8, u64 }{ .{ older, 2000 }, .{ newer, 5000 } }) |saved| {
+            const s = try m.openImport(.{ .id = saved[0], .workspace = "/w", .host = .app, .created_ms = saved[1] - 500 });
+            _ = try s.appendAt(&.{ .turn_started, piece, .turn_committed }, saved[1]);
+            try s.publishImport();
+            s.release();
+        }
+
+        // The app opens the newer one, then the older one, and leaves each.
+        (try m.openResume(.{ .target = .{ .id = newer }, .workspace = "/w", .host = .app })).release();
+        (try m.openResume(.{ .target = .{ .id = older }, .workspace = "/w", .host = .app })).release();
+        for (0..2) |pass| {
+            // The second pass reads the times back from the logs alone.
+            if (pass == 1) _ = try m.rebuild();
+            var listed = try m.list(gpa, .all, null, 10);
+            defer listed.deinit();
+            try testing.expectEqualStrings(newer, listed.items[0].id);
+            try testing.expectEqual(@as(u64, 5000), listed.items[0].updated_ms);
+            try testing.expectEqualStrings(older, listed.items[1].id);
+            try testing.expectEqual(@as(u64, 2000), listed.items[1].updated_ms);
+        }
+        // Neither the import nor an open with no turn is the app's work.
+        try testing.expectEqual(@as(?[]u8, null), try m.lastOpened(gpa, "/w", .app));
+
+        // A turn in the older one is new activity: it leads the list and -c.
+        {
+            const r = try m.openResume(.{ .target = .{ .id = older }, .workspace = "/w", .host = .app });
+            defer r.release();
+            _ = try r.append(&.{ .turn_started, piece, .turn_committed });
+        }
+        var listed = try m.list(gpa, .all, null, 10);
+        defer listed.deinit();
+        try testing.expectEqualStrings(older, listed.items[0].id);
+        try testing.expect(listed.items[0].updated_ms > 5000);
+        const after_turn = (try m.lastOpened(gpa, "/w", .app)).?;
+        defer gpa.free(after_turn);
+        try testing.expectEqualStrings(older, after_turn);
     }
 
     test "hosts end turns as cancel or failed; closed and crash stay the manager's (D21)" {
@@ -1979,6 +2425,31 @@ const api_tests = struct {
         try s.close();
         try testing.expectError(error.SessionClosed, s.read(gpa, .end, .backward, 10));
         s.release();
+    }
+
+    test "the index entry reads the workspace from its own state copy while another thread moves it" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        defer s.release();
+        _ = try s.append(&.{ .turn_started, piece, .turn_committed });
+        // Each append writes the index entry, which reads the workspace,
+        // while the other thread's append replaces it.
+        const Mover = struct {
+            fn run(session: api.Session, value: []const u8) void {
+                for (0..200) |_| _ = session.append(&.{.{ .set = .{ .key = .workspace, .value = value } }}) catch return;
+            }
+        };
+        const other = try std.Thread.spawn(.{}, Mover.run, .{ s, "\"/b\"" });
+        Mover.run(s, "\"/a\"");
+        other.join();
+        var listed = try m.list(gpa, .all, null, 10);
+        defer listed.deinit();
+        try testing.expectEqual(@as(usize, 1), listed.items.len);
+        const workspace = listed.items[0].workspace;
+        try testing.expect(std.mem.eql(u8, workspace, "/a") or std.mem.eql(u8, workspace, "/b"));
     }
 
     test "a resume sets its own wait for a held session, and none is Busy at once (D38)" {

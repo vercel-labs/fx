@@ -4,51 +4,78 @@ const agents = @import("../agents/agents.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
-const app_trust_runtime = @import("app_trust_runtime.zig");
+const app_agent_runtime = @import("app_agent_runtime.zig");
+const app_hook_gate_runtime = @import("app_hook_gate_runtime.zig");
 const session_display_metadata = @import("../session/session_display_metadata.zig");
 const app_bootstrap_runtime = @import("app_bootstrap_runtime.zig");
 const io_mod = @import("../shared/io.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
-const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
-const credits_lookup = @import("credits_lookup.zig");
+const credits_lookup = @import("../gateway/credits_lookup.zig");
 const gateway_provider = @import("../gateway/gateway_provider.zig");
 const token_pass = @import("../gateway/token_pass.zig");
-const token_pass_check = @import("token_pass_check.zig");
+const token_pass_check = @import("../gateway/token_pass_check.zig");
+const token_pass_runtime = @import("token_pass_runtime.zig");
 const update_target = @import("../upgrade/update_target.zig");
 const host = @import("../hosts/host.zig");
 const change_tracker_mod = @import("../workspace/change_tracker.zig");
 const command_router = @import("../slash_commands/command_router.zig");
-const command_specs = @import("../slash_commands/command_specs.zig");
 const config_runtime = @import("../config/config_runtime.zig");
+const runner = @import("../runner/runner.zig");
+const host_target = @import("../hosts/target.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
-const editor_state = @import("../input/editor_state.zig");
+const core_input_runtime = @import("../input/runtime.zig");
 const settings_catalog = @import("../config/settings_catalog.zig");
+const setting_change = @import("../config/setting_change.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const pasted_blocks = @import("../input/pasted_blocks.zig");
 const feedback_runtime = @import("../feedback/runtime.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const workspace_commands = @import("../workspace/workspace_commands.zig");
 const image_commands = @import("../images/image_commands.zig");
 const app_mcp_runtime = @import("app_mcp_runtime.zig");
-const model_cache_runtime = @import("model_cache_runtime.zig");
 const provider_runtime = @import("provider_runtime.zig");
-const permissions = @import("../permissions/permissions.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
 const skill_commands = @import("../skills/skill_commands.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const trace_report = @import("trace_report.zig");
 const session_commands = @import("../session/session_commands.zig");
+// The on/off helpers the settings menu, the statusline, and the typed commands share (app_agent_runtime.zig).
+const onOffText = setting_change.onOffText;
+const previousOnOff = setting_change.previousOnOff;
+const holdOnOffSetting = app_agent_runtime.holdOnOffSetting;
 const info_panel = @import("../input/info_panel.zig");
 const usage = @import("../../usage/usage.zig");
 const usage_host = @import("usage_host.zig");
 const types = @import("../shared/types.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
+const ui_render = @import("../../ui/render.zig");
+const app_render_runtime = @import("app_render_runtime.zig");
+const command_lex = @import("../shell_command/command_lex.zig");
 const test_builtin_skills = if (@import("builtin").is_test)
     @import("../../builtins/skills.zig")
 else
     struct {};
+const test_mcp_contract = if (@import("builtin").is_test)
+    @import("../mcp/mcp_contract.zig")
+else
+    struct {};
+const test_mcp_config = if (@import("builtin").is_test)
+    @import("../mcp_host/config.zig")
+else
+    struct {};
+const test_mcp_host = if (@import("builtin").is_test)
+    @import("../mcp_host/host.zig")
+else
+    struct {};
+const test_tool_dispatch = if (@import("builtin").is_test)
+    @import("../tooling/tool_dispatch.zig")
+else
+    struct {};
+
+const mcp_unavailable_notice = "MCP servers are unavailable in this host; the embedding app provides MCP tools.";
 
 fn finish_trace_notice(app: anytype, entry_id: u32, tone: types.NoticeTone, body: []const u8) !void {
     const notice: types.SemanticNotice = .{
@@ -171,6 +198,62 @@ fn handleShellCommand(app: anytype, rest: []const u8) !void {
         .tone = .neutral,
         .body = "The next command reloads your shell startup files. Remembered command approvals were reset.",
     }, true);
+}
+
+fn handleSandboxCommand(app: anytype, rest: []const u8) !void {
+    if (!std.mem.eql(u8, std.mem.trim(u8, rest, " \t"), "setup")) {
+        try app.writeDomainNotice(.{ .topic = "", .tone = .@"error", .body = "usage: /sandbox setup" }, true);
+        return;
+    }
+    // fx in WebAssembly has no remote runner, so it carries none of the setup code.
+    if (comptime host_target.is_wasm) {
+        try app.writeDomainNotice(.{ .topic = "sandbox", .tone = .neutral, .body = "Remote commands are not available in this build of fx." }, true);
+        return;
+    }
+    const App = @TypeOf(app.*);
+    // The profile is read now, not at startup, so `fx config set` takes effect without a restart.
+    var settings = (if (comptime @hasField(App, "home_dir"))
+        config_runtime.loadProfileSettingsFromHome(app.alloc, app.home_dir, app.workspace_root)
+    else
+        config_runtime.loadProfileSettings(app.alloc, app.workspace_root)) catch {
+        try app.writeDomainNotice(.{
+            .topic = "sandbox",
+            .tone = .@"error",
+            .body = "fx could not read its settings, so /sandbox setup did not run.",
+        }, true);
+        return;
+    };
+    defer settings.deinit(app.alloc);
+    if (!(settings.experimental_sandbox_execution orelse false)) {
+        try app.writeDomainNotice(.{
+            .topic = "sandbox",
+            .tone = .neutral,
+            .body = "Remote commands are off. Turn them on with `fx config set experimental.sandbox_execution true`.",
+        }, true);
+        return;
+    }
+    var arena = std.heap.ArenaAllocator.init(app.alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = if (comptime @hasField(App, "home_dir")) app.home_dir else (io_mod.homeDir() orelse "");
+    const fx_home: ?[]const u8 = if (comptime @hasField(App, "sandbox_policy"))
+        (if (app.sandbox_policy) |p| p.fx_home else try profile_paths.activeRoot(a, if (home.len > 0) home else null))
+    else if (comptime @hasField(App, "home_dir"))
+        try std.Io.Dir.path.join(a, &.{ app.home_dir, profile_paths.root_dir_name })
+    else
+        try profile_paths.activeRoot(a, io_mod.homeDir());
+    const last_destination = if (fx_home) |dir|
+        try runner.readLastRemote(a, dir, home)
+    else
+        null;
+    const fx_bin = if (comptime @hasField(App, "fx_bin")) app.fx_bin else runner.runningBinaryPath(a);
+    const prompt = try runner.setupPrompt(a, .{
+        .fx_bin = fx_bin,
+        .sandbox_team = settings.sandbox_team,
+        .sandbox_project = settings.sandbox_project,
+        .last_destination = last_destination,
+    });
+    try app.submitUserPrompt(prompt);
 }
 
 fn handleWorkspaceCommand(app: anytype, rest: []const u8) !void {
@@ -315,6 +398,9 @@ pub fn Handlers(comptime App: type) type {
                 .show_usage = commandShowUsage,
                 .undo_last = commandUndoLast,
                 .handle_mcp = commandHandleMcp,
+                .handle_hook = commandHandleHook,
+                .trust = commandTrustFolder,
+                .handle_mods = commandHandleMods,
                 .handle_skills = commandHandleSkills,
                 .copy_last = commandCopyLast,
                 .submit_feedback = commandSubmitFeedback,
@@ -330,31 +416,49 @@ pub fn Handlers(comptime App: type) type {
                 .handle_notifications = commandHandleNotifications,
                 .handle_workspace = commandHandleWorkspace,
                 .handle_shell = commandHandleShell,
+                .handle_sandbox = commandHandleSandbox,
                 .show_version = commandShowVersion,
                 .unknown = commandUnknown,
             };
         }
 
-        /// What the MCP host and `/mcp` have to say, and the reload a `/mcp` change asked for.
-        fn closeOtherMenusForMcp(app: *App, agent: *AppAgent) void {
-            closeModelMenuIfPresent(app);
-            closeHelpMenuIfPresent(app);
-            closeInlineCommandMenusIfPresent(app);
-            if (comptime @hasField(App, "skills")) app.skills.closeMenu();
-            if (comptime @hasField(App, "input_runtime")) {
-                if (comptime @hasField(@TypeOf(app.input_runtime), "settings_menu")) {
-                    app.input_runtime.settings_menu.close();
-                }
+        /// Applies or shows a finished hook check (R2.1). Each kind finishes where its change is applied. The tick calls it,
+        /// after the `/hook` job.
+        pub fn collectHookGateFacts(app: *App) !void {
+            if (comptime !@hasField(App, "hook_gate")) return;
+            var taken = app.hook_gate.take() orelse return;
+            defer taken.deinit();
+            switch (taken.change) {
+                .permission_mode => try app_permission_runtime.Runtime(App).finishGatedChange(app, &taken),
+                .setting => try finishGatedSetting(app, &taken),
+                .model => try session_commands.Commands(App).finishGatedModelChange(app, &taken),
+                .model_switched => session_commands.Commands(App).finishObservedSwitch(app, &taken),
             }
-            if (comptime agents.hasAgentField(App, "session_persistence")) {
-                agent.session_persistence.session_picker.active = false;
+            app.shell.render_requests.request(.footer);
+        }
+
+        /// Shows what a finished `/hook` job printed, as the verbs always printed it in the transcript. The tick calls it.
+        pub fn collectHookVerbFacts(app: *App) !void {
+            if (comptime !@hasField(App, "hook_job")) return;
+            const output = app.hook_job.finished() orelse return;
+            defer app.hook_job.finish();
+            try writeHookNotices(app, output.out, .neutral);
+            try writeHookNotices(app, output.err, .warning);
+            if (output.cancelled) {
+                try app.writeDomainNotice(.{ .topic = "hook", .tone = .warning, .body = "/hook test was cancelled. Its hooks were stopped." }, true);
             }
+            app.shell.render_requests.request(.footer);
         }
 
         pub fn collectMcpHostFacts(app: *App, agent: *AppAgent) !void {
             if (comptime !@hasDecl(App, "takeMcpHostNotices")) return;
             // A reload that fails leaves its warning among the notices.
             app.applyMcpHostReload(agent);
+            if (comptime runtime_profile.allows(App, .mcp) and @hasDecl(App, "takeStartupTrustNotice")) {
+                if (try app.takeStartupTrustNotice()) |notice| {
+                    try app.writeDomainNotice(.{ .topic = "", .tone = .neutral, .body = notice }, true);
+                }
+            }
             const notices = app.takeMcpHostNotices();
             defer {
                 for (notices) |n| std.heap.c_allocator.free(n.text);
@@ -364,6 +468,28 @@ pub fn Handlers(comptime App: type) type {
             app.refreshMcpCompletion();
             app.refreshMcpHostMenu();
             app.refreshMcpHostStatus();
+        }
+
+        pub fn collectModFacts(app: *App) !void {
+            if (comptime !@hasDecl(App, "takeModNotices")) return;
+            const notices = app.takeModNotices();
+            defer {
+                for (notices) |n| std.heap.c_allocator.free(n.text);
+                std.heap.c_allocator.free(notices);
+            }
+            for (notices) |n| try app.writeDomainNotice(.{ .topic = "mods", .tone = if (n.warning) .warning else .neutral, .body = n.text }, true);
+            if (comptime @hasDecl(App, "takeModSkillsRefresh") and @hasDecl(App, "requestSkillsRefresh")) {
+                if (app.takeModSkillsRefresh()) {
+                    _ = app.requestSkillsRefresh() catch |err| {
+                        debug_trace.logf("mods", "skills_refresh_failed err={s}", .{@errorName(err)});
+                    };
+                }
+            }
+            if (comptime @hasDecl(App, "takeModMcpReload") and @hasDecl(App, "requestMcpHostReload")) {
+                if (app.takeModMcpReload()) {
+                    app.requestMcpHostReload();
+                }
+            }
         }
 
         pub fn collectShellSnapshotFacts(app: *App) !void {
@@ -509,9 +635,14 @@ pub fn Handlers(comptime App: type) type {
 
         fn commandShowHelp(ctx: *anyopaque) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
-            if (comptime @hasField(App, "skills")) app.skills.closeMenu();
-            if (comptime @hasField(App, "model_cache")) app.model_cache.closeMenu();
-            app.input_runtime.help_menu.open();
+            closeFooterMenus(app);
+            // A shortcut bound to `/help` runs it over the draft; the menu
+            // sets that draft aside and gives it back when it closes.
+            if (comptime @hasDecl(@TypeOf(app.input_runtime), "openHelpMenu")) {
+                app.input_runtime.openHelpMenu();
+            } else {
+                app.input_runtime.help_menu.open();
+            }
             app.shell.render_requests.request(.footer);
         }
 
@@ -609,12 +740,8 @@ pub fn Handlers(comptime App: type) type {
             switch (try session_commands.Commands(App).handleEffort(app, agent, rest)) {
                 .done => {},
                 .open_menu => |capabilities| {
-                    if (comptime @hasField(App, "skills")) app.skills.closeMenu();
-                    if (comptime @hasField(App, "model_cache")) app.model_cache.closeMenu();
-                    closeHelpMenuIfPresent(app);
-                    app.input_runtime.settings_menu.close();
-                    closeInlineCommandMenusIfPresent(app);
-                    try app.input_runtime.effort_menu.open(app.alloc, provider_runtime.modelOf(app, agent), capabilities, agent.effort);
+                    closeFooterMenus(app);
+                    try app.input_runtime.openEffortMenu(app.alloc, provider_runtime.modelOf(app, agent), capabilities, agent.effort);
                     app.shell.render_requests.request(.footer);
                 },
             }
@@ -844,7 +971,7 @@ pub fn Handlers(comptime App: type) type {
             }, true);
         }
 
-        fn commandShowUsage(ctx: *anyopaque) !void {
+        pub fn commandShowUsage(ctx: *anyopaque) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             if (comptime !@hasField(App, "usage_dashboard")) {
                 try app.writeDomainNotice(.{
@@ -854,11 +981,18 @@ pub fn Handlers(comptime App: type) type {
                 }, true);
                 return;
             }
-            if (comptime @hasField(App, "skills")) app.skills.closeMenu();
-            if (comptime @hasField(App, "model_cache")) app.model_cache.closeMenu();
-            closeHelpMenuIfPresent(app);
-            app.input_runtime.settings_menu.close();
-            closeInlineCommandMenusIfPresent(app);
+            const had_active_usage = app.input_runtime.usage_menu.active;
+            if (had_active_usage) {
+                app.shell.render_requests.request(.footer);
+                return;
+            }
+            closeFooterMenus(app);
+            if (comptime @hasDecl(@TypeOf(app.input_runtime), "stashUsageDraft")) {
+                app.input_runtime.stashUsageDraft();
+            }
+            errdefer if (comptime @hasDecl(@TypeOf(app.input_runtime), "restoreUsageDraft")) {
+                _ = app.input_runtime.restoreUsageDraft(app.alloc);
+            };
             var label_buf: usage_host.LabelBuffer = undefined;
             if (usage_host.credential(&app.auth, &label_buf)) |credential| {
                 app.usage_dashboard.open(credential);
@@ -874,7 +1008,7 @@ pub fn Handlers(comptime App: type) type {
             if (app.input_runtime.usage_menu.setPeriod(period)) app.shell.render_requests.request(.footer);
         }
 
-        /// `r`: fetches unless a fetch is already running, then redraws.
+        /// `ctrl+r`: fetches unless a fetch is already running, then redraws.
         pub fn reloadUsageMenu(app: *App, period: usage.Period) !void {
             if (comptime !@hasField(App, "usage_dashboard")) return;
             _ = period;
@@ -898,9 +1032,17 @@ pub fn Handlers(comptime App: type) type {
             return true;
         }
 
-        pub fn closeUsageMenu(app: *App) void {
-            app.input_runtime.usage_menu.close();
+        pub fn closeUsageMenu(app: *App, reason: []const u8) void {
+            const closed = if (comptime @hasDecl(@TypeOf(app.input_runtime), "closeUsageMenuClearingQuery"))
+                app.input_runtime.closeUsageMenuClearingQuery(app.alloc, reason)
+            else blk: {
+                const was_active = app.input_runtime.usage_menu.active;
+                app.input_runtime.usage_menu.close();
+                break :blk was_active;
+            };
+            if (!closed) return;
             if (comptime @hasField(App, "usage_dashboard")) app.usage_dashboard.close();
+            app.shell.render_requests.request(.footer);
         }
 
         fn installUsageSnapshot(app: *App) !void {
@@ -909,7 +1051,11 @@ pub fn Handlers(comptime App: type) type {
             const generation = app.usage_dashboard.generationCount();
             const snapshot = try app.usage_dashboard.snapshot(app.alloc);
             const menu = &app.input_runtime.usage_menu;
-            if (menu.active) menu.replace(snapshot, generation) else menu.open(snapshot, generation);
+            const query = if (comptime @hasField(@TypeOf(app.input_runtime), "edit_state"))
+                app.input_runtime.edit_state.input.items
+            else
+                "";
+            if (menu.active) menu.replace(snapshot, generation, query) else menu.open(snapshot, generation);
             app.shell.render_requests.request(.footer);
         }
 
@@ -963,6 +1109,77 @@ pub fn Handlers(comptime App: type) type {
             }, true);
         }
 
+        fn commandHandleHook(ctx: *anyopaque, rest: []const u8) !void {
+            if (comptime !@hasField(App, "user_hooks")) return;
+            const app: *App = @ptrCast(@alignCast(ctx));
+            if (comptime !runtime_profile.allows(App, .hooks)) {
+                try app.writeDomainNotice(.{
+                    .topic = "hook",
+                    .tone = .warning,
+                    .body = "Hooks are unavailable in this host.",
+                }, true);
+                return;
+            }
+            try runHookVerbs(app, rest);
+        }
+
+        /// Runs the `fx hook` verbs, the same code the CLI runs, and shows what they print in the transcript:
+        /// each stdout line as a neutral notice, each stderr line as a warning. `/hook` alone lists the hooks.
+        fn runHookVerbs(app: *App, rest: []const u8) !void {
+            const alloc = app.alloc;
+            var argv = command_lex.tokenize_argv(alloc, std.mem.trim(u8, rest, " \t")) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => {
+                    try app.writeDomainNotice(.{
+                        .topic = "hook",
+                        .tone = .warning,
+                        .body = "/hook: that command line has an unmatched quote or a character fx doesn't take here.",
+                    }, true);
+                    return;
+                },
+            };
+            defer argv.deinit(alloc);
+            const words = try alloc.alloc([:0]const u8, argv.tokens.len);
+            defer alloc.free(words);
+            var copied: usize = 0;
+            defer for (words[0..copied]) |word| alloc.free(word);
+            for (argv.tokens, words) |token, *word| {
+                const copy = try alloc.allocSentinel(u8, token.value.len, 0);
+                @memcpy(copy, token.value);
+                word.* = copy;
+                copied += 1;
+            }
+            const list_words = [_][:0]const u8{"list"};
+            const run_words: []const [:0]const u8 = if (words.len == 0) &list_words else words;
+
+            // The verbs run on their own thread, and the tick shows what they print (collectHookVerbFacts).
+            if (app.hook_job.running()) {
+                const body = if (app.hook_job.cancelable())
+                    "/hook test is still running. Press Esc twice to stop it."
+                else
+                    "A /hook command is still running. Wait for it to finish.";
+                try app.writeDomainNotice(.{ .topic = "hook", .tone = .warning, .body = body }, true);
+                return;
+            }
+            try app.hook_job.start(io_mod.homeDir(), app.workspace_root, hooksEnabled(app), run_words);
+            app.shell.render_requests.request(.footer);
+        }
+
+        /// Whether this app runs hooks: the `experimental.hooks` setting that `fx hook list` reads.
+        fn hooksEnabled(app: *App) bool {
+            if (app.user_hooks) |*hooks_runtime| return hooks_runtime.enabled;
+            return false;
+        }
+
+        /// Shows each non-empty line of a `/hook` result as one notice in the transcript.
+        fn writeHookNotices(app: *App, text: []const u8, tone: types.NoticeTone) !void {
+            var lines = std.mem.splitScalar(u8, text, '\n');
+            while (lines.next()) |line| {
+                if (line.len == 0) continue;
+                try app.writeDomainNotice(.{ .topic = "hook", .tone = tone, .body = line }, true);
+            }
+        }
+
         fn commandHandleMcp(ctx: *anyopaque, rest: []const u8) !void {
             if (comptime !@hasDecl(App, "runMcpVerbs")) return;
             const app: *App = @ptrCast(@alignCast(ctx));
@@ -970,7 +1187,7 @@ pub fn Handlers(comptime App: type) type {
                 try app.writeDomainNotice(.{
                     .topic = "mcp",
                     .tone = .warning,
-                    .body = "MCP servers are unavailable in this host; the embedding app provides MCP tools.",
+                    .body = mcp_unavailable_notice,
                 }, true);
                 return;
             }
@@ -978,9 +1195,37 @@ pub fn Handlers(comptime App: type) type {
             // `/mcp` alone opens the menu, and `/mcp VERB` runs the verbs
             // `fx mcp` has.
             if (command.len > 0) return app.runMcpVerbs(command);
-            closeOtherMenusForMcp(app, agents.screenAgentOf(app));
+            closeFooterMenus(app);
             app.openMcpHostMenu();
             app.shell.render_requests.request(.footer);
+        }
+
+        fn commandTrustFolder(ctx: *anyopaque) !void {
+            const app: *App = @ptrCast(@alignCast(ctx));
+            if (comptime !runtime_profile.allows(App, .mcp)) {
+                try app.writeDomainNotice(.{
+                    .topic = "mcp",
+                    .tone = .warning,
+                    .body = mcp_unavailable_notice,
+                }, true);
+                return;
+            }
+            if (comptime !@hasField(App, "mcp")) return;
+            try app_mcp_runtime.trustFolder(app);
+        }
+
+        fn commandHandleMods(ctx: *anyopaque, rest: []const u8) !void {
+            if (comptime !@hasDecl(App, "runModVerbs")) return;
+            const app: *App = @ptrCast(@alignCast(ctx));
+            if (comptime !runtime_profile.allows(App, .mods)) {
+                try app.writeDomainNotice(.{
+                    .topic = "mods",
+                    .tone = .warning,
+                    .body = "Mods are unavailable in this host because filesystem access is not provided.",
+                }, true);
+                return;
+            }
+            return app.runModVerbs(std.mem.trim(u8, rest, " \t"));
         }
 
         noinline fn commandHandleSkills(ctx: *anyopaque, rest: []const u8) !void {
@@ -1033,9 +1278,6 @@ pub fn Handlers(comptime App: type) type {
                 }, true);
                 return;
             }
-            if (comptime @hasField(App, "trust")) {
-                try app_trust_runtime.Runtime(App).refreshFacts(app);
-            }
             switch (ready.action) {
                 .startup_notice => try app_bootstrap_runtime.Runtime(App).writeSkillDiagnosticsNotice(app, agent),
                 .list => try executeSkillsCommand(
@@ -1078,8 +1320,7 @@ pub fn Handlers(comptime App: type) type {
                 },
                 .show => |name| switch (skill_runtime.resolveSkill(app.skills.items, name, null)) {
                     .ambiguous_name => {
-                        closeModelMenuIfPresent(app);
-                        closeHelpMenuIfPresent(app);
+                        closeFooterMenus(app);
                         try app.input_runtime.textReplacementState().replace(app.alloc, name);
                         app.skills.openMenuWithQuery(.command, null, name);
                         app.shell.render_requests.request(.footer);
@@ -1120,7 +1361,7 @@ pub fn Handlers(comptime App: type) type {
         fn skillInfoForProvider(skill: skill_runtime.Skill) skill_commands.SkillInfo {
             return .{
                 .path = skill.path,
-                .source_label = skill_runtime.skillSourceLabel(skill.source),
+                .source_label = skill.mod_label orelse skill_runtime.skillSourceLabel(skill.source),
                 .managed_install = skill_runtime.isManagedInstallSkill(skill),
             };
         }
@@ -1147,14 +1388,12 @@ pub fn Handlers(comptime App: type) type {
         fn applySkillsCommandResult(app: *App, result: *const skill_commands.CommandResult) !void {
             switch (result.*) {
                 .open_menu => {
-                    closeModelMenuIfPresent(app);
-                    closeHelpMenuIfPresent(app);
+                    closeFooterMenus(app);
                     app.skills.openMenu();
                     app.shell.render_requests.request(.footer);
                 },
                 .focus_menu => |name| {
-                    closeModelMenuIfPresent(app);
-                    closeHelpMenuIfPresent(app);
+                    closeFooterMenus(app);
                     if (app.skills.openMenuFocusedByName(name)) {
                         app.shell.render_requests.request(.footer);
                     }
@@ -1205,25 +1444,132 @@ pub fn Handlers(comptime App: type) type {
             );
         }
 
-        fn closeModelMenuIfPresent(app: *App) void {
-            if (comptime @hasField(App, "model_cache")) app.model_cache.closeMenu();
-        }
-
         noinline fn closeHelpMenuIfPresent(app: *App) void {
             if (comptime @hasField(App, "input_runtime")) {
-                if (comptime @hasField(@TypeOf(app.input_runtime), "help_menu")) {
+                if (comptime @hasDecl(@TypeOf(app.input_runtime), "closeHelpMenu")) {
+                    _ = app.input_runtime.closeHelpMenu(app.alloc, "menu_replaced");
+                } else if (comptime @hasField(@TypeOf(app.input_runtime), "help_menu")) {
                     app.input_runtime.help_menu.close();
                 }
             }
         }
 
-        /// Closes every footer menu and panel, so another can open in its place.
+        /// Closes every footer menu and panel so another one can take the
+        /// footer: the menus that search with the composer (`closeQueryMenus`),
+        /// a `$` skill list, help, and the panels a typed command opens.
         pub fn closeFooterMenus(app: *App) void {
+            const agent = if (comptime agents.hasAgentField(App, "session_persistence")) agents.screenAgentOf(app) else {};
+            _ = closeQueryMenus(app, agent, "menu_replaced");
+            // A `$` skill list reads its query from the draft, so the text stays.
             if (comptime @hasField(App, "skills")) app.skills.closeMenu();
-            if (comptime @hasField(App, "model_cache")) app.model_cache.closeMenu();
             closeHelpMenuIfPresent(app);
-            app.input_runtime.settings_menu.close();
             closeInlineCommandMenusIfPresent(app);
+        }
+
+        /// Gives back the draft that a Ctrl+P model picker flow set aside,
+        /// because another surface takes the composer. What the composer
+        /// still holds is the flow's query, or its effort or fast stage once
+        /// the catalog closed, so it is dropped, with a trace when there is
+        /// any. False when no Ctrl+P flow holds a draft.
+        pub fn giveBackShortcutModelPickerDraft(app: *App, reason: []const u8) bool {
+            if (comptime !@hasField(App, "input_runtime") or
+                !@hasField(@TypeOf(app.input_runtime), "model_picker_draft")) return false;
+            if (app.input_runtime.model_picker_draft == null) return false;
+            const query_bytes = app.input_runtime.edit_state.input.items.len;
+            if (query_bytes > 0) {
+                debug_trace.logf("input", "model picker closed and its query cleared reason={s} query_bytes={d}", .{ reason, query_bytes });
+            }
+            return app.input_runtime.restoreShortcutModelPickerDraft(app.alloc);
+        }
+
+        /// The menus `closeQueryMenus` closes, in its order; a trace names
+        /// each by its tag.
+        const QueryMenu = enum { settings, model, mcp, skills, sessions };
+
+        /// Closes the menu that searches with the composer, if one is open,
+        /// and clears its query once (`clearClosedMenuQuery`), so the surface
+        /// that replaces it never keeps the query as the draft: `/settings`,
+        /// `/model` and the Ctrl+P catalog, `/mcp`, a typed `/skills`, and
+        /// `agent`'s session picker, whose row's open is dropped too
+        /// (`tests/tla/session_picker/SessionOpen.tla` SwitchAway). A `$`
+        /// skill list is not one: its query is part of the draft. Every path
+        /// that replaces such a menu closes it here. True when one closed.
+        /// `agent` is the agent whose session picker counts, of any runtime's
+        /// agent type; an app without session pickers passes `{}`.
+        pub fn closeQueryMenus(app: *App, agent: anytype, reason: []const u8) bool {
+            // `/settings` can hold an open `/model` list, so more than one can close.
+            var closed: [std.enums.values(QueryMenu).len]QueryMenu = undefined;
+            var closed_count: usize = 0;
+            if (comptime @hasField(App, "input_runtime") and @hasField(@TypeOf(app.input_runtime), "settings_menu")) {
+                if (app.input_runtime.settings_menu.active) {
+                    app.input_runtime.settings_menu.close();
+                    closed[closed_count] = .settings;
+                    closed_count += 1;
+                }
+            }
+            if (comptime @hasField(App, "model_cache")) {
+                if (app.model_cache.menu.active) {
+                    app.model_cache.closeMenu();
+                    closed[closed_count] = .model;
+                    closed_count += 1;
+                }
+            }
+            if (comptime @hasField(App, "mcp") and
+                @hasDecl(@TypeOf(app.mcp), "hostMenuActive") and
+                @hasDecl(@TypeOf(app.mcp), "closeHostMenu"))
+            {
+                if (app.mcp.hostMenuActive()) {
+                    app.mcp.closeHostMenu();
+                    closed[closed_count] = .mcp;
+                    closed_count += 1;
+                }
+            }
+            if (comptime @hasField(App, "skills")) {
+                if (app.skills.menu.active and !app.skills.menu.origin.isMention()) {
+                    app.skills.closeMenu();
+                    closed[closed_count] = .skills;
+                    closed_count += 1;
+                }
+            }
+            if (comptime agents.hasAgentField(App, "session_persistence")) {
+                if (agent.session_persistence.session_picker.active) {
+                    app_session_runtime.Runtime(App).cancelSessionPickerToComposer(app, agent);
+                    closed[closed_count] = .sessions;
+                    closed_count += 1;
+                }
+            }
+            if (closed_count == 0) return false;
+            // Sized for all five names and their commas, so it always fits.
+            var names: [query_menu_names_max_len]u8 = undefined;
+            var len: usize = 0;
+            for (closed[0..closed_count], 0..) |menu, index| {
+                const name = @tagName(menu);
+                if (index > 0) {
+                    names[len] = ',';
+                    len += 1;
+                }
+                @memcpy(names[len..][0..name.len], name);
+                len += name.len;
+            }
+            clearClosedMenuQuery(app, reason, names[0..len]);
+            return true;
+        }
+
+        const query_menu_names_max_len = blk: {
+            const menus = std.enums.values(QueryMenu);
+            var total: usize = menus.len - 1;
+            for (menus) |menu| total += @tagName(menu).len;
+            break :blk total;
+        };
+
+        /// Clears the composer that a closed menu searched with, so its query
+        /// is never kept as the draft. Only for menus that a typed command
+        /// opens over an empty composer and that set no draft aside: no
+        /// shortcut opens them over a draft (`command_router.chordCommandRoute`).
+        fn clearClosedMenuQuery(app: *App, reason: []const u8, menu: []const u8) void {
+            debug_trace.logf("input", "menu closed and its query cleared reason={s} menu={s} query_bytes={d}", .{ reason, menu, app.input_runtime.edit_state.input.items.len });
+            app.input_runtime.inputResetState().clearCurrent(app.alloc);
+            pasted_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
         }
 
         fn closeInlineCommandMenusIfPresent(app: *App) void {
@@ -1232,9 +1578,9 @@ pub fn Handlers(comptime App: type) type {
             const InputRuntime = @TypeOf(app.input_runtime);
             if (comptime @hasField(InputRuntime, "statusline_menu")) app.input_runtime.statusline_menu.close();
             if (comptime @hasField(InputRuntime, "info_panel")) app.input_runtime.info_panel.close();
-            if (comptime @hasField(InputRuntime, "usage_menu")) closeUsageMenu(app);
+            if (comptime @hasField(InputRuntime, "usage_menu")) closeUsageMenu(app, "command_menu_opened");
             if (comptime @hasField(InputRuntime, "workspace_menu")) app.input_runtime.workspace_menu.close();
-            if (comptime @hasField(InputRuntime, "effort_menu")) app.input_runtime.effort_menu.close(app.alloc);
+            if (comptime @hasDecl(InputRuntime, "cancelEffortMenu")) _ = app.input_runtime.cancelEffortMenu(app.alloc, "command_menu_opened");
         }
 
         fn commandCopyLast(ctx: *anyopaque) !void {
@@ -1288,18 +1634,14 @@ pub fn Handlers(comptime App: type) type {
         fn commandHandleSettings(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             if (std.mem.trim(u8, rest, " \t").len == 0) {
+                // A settings file that does not load gets the text status, which names the error.
                 var settings = config_runtime.loadMergedSettings(app.alloc, app.workspace_root) catch {
                     try session_commands.Commands(App).handleSettings(app, rest);
                     return;
                 };
-                defer settings.deinit(app.alloc);
-                if (comptime @hasField(App, "skills")) app.skills.closeMenu();
-                if (comptime @hasField(App, "model_cache")) app.model_cache.closeMenu();
-                closeHelpMenuIfPresent(app);
-                closeInlineCommandMenusIfPresent(app);
-                app.input_runtime.settings_menu.openWithStartupScrollback(
-                    settings.startup_scrollback orelse true,
-                );
+                settings.deinit(app.alloc);
+                closeFooterMenus(app);
+                app.input_runtime.settings_menu.open();
                 app.shell.render_requests.request(.footer);
                 return;
             }
@@ -1423,7 +1765,7 @@ pub fn Handlers(comptime App: type) type {
             if (comptime @hasField(App, "model_cache")) {
                 if (snapshot.err_message == null) {
                     if (token_pass_check.answerOf(snapshot)) |answer| {
-                        token_pass_check.Runtime(App).record(app, answer, "credits");
+                        token_pass_runtime.Runtime(App).record(app, answer, "credits");
                     } else if (app.model_cache.tokenPassStatus() == .active) {
                         // The team uses Token Pass, but this reply does not
                         // mention Token Pass: point at the tab that has it.
@@ -1455,11 +1797,7 @@ pub fn Handlers(comptime App: type) type {
         fn commandHandleStatusline(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             if (std.mem.trim(u8, rest, " \t").len == 0) {
-                if (comptime @hasField(App, "skills")) app.skills.closeMenu();
-                if (comptime @hasField(App, "model_cache")) app.model_cache.closeMenu();
-                closeHelpMenuIfPresent(app);
-                app.input_runtime.settings_menu.close();
-                closeInlineCommandMenusIfPresent(app);
+                closeFooterMenus(app);
                 app.input_runtime.statusline_menu.open();
                 app.shell.render_requests.request(.footer);
                 return;
@@ -1475,6 +1813,11 @@ pub fn Handlers(comptime App: type) type {
         fn commandHandleShell(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             try handleShellCommand(app, rest);
+        }
+
+        fn commandHandleSandbox(ctx: *anyopaque, rest: []const u8) !void {
+            const app: *App = @ptrCast(@alignCast(ctx));
+            try handleSandboxCommand(app, rest);
         }
 
         fn commandHandleWorkspace(ctx: *anyopaque, rest: []const u8) !void {
@@ -1499,11 +1842,7 @@ pub fn Handlers(comptime App: type) type {
                     }, true);
                     return;
                 };
-                if (comptime @hasField(App, "skills")) app.skills.closeMenu();
-                if (comptime @hasField(App, "model_cache")) app.model_cache.closeMenu();
-                closeHelpMenuIfPresent(app);
-                app.input_runtime.settings_menu.close();
-                closeInlineCommandMenusIfPresent(app);
+                closeFooterMenus(app);
                 app.input_runtime.workspace_menu.open();
                 app.shell.render_requests.request(.footer);
                 return;
@@ -1778,6 +2117,15 @@ fn statuslineItemForSetting(setting: settings_catalog.SettingId) ?config_runtime
     };
 }
 
+/// The setting a statusline item is.
+fn statuslineSetting(item: config_runtime.StatuslineItem) settings_catalog.SettingId {
+    return switch (item) {
+        .context => .statusline_context,
+        .session => .statusline_session,
+        .workspace => .statusline_workspace,
+    };
+}
+
 fn statuslineItemEnabled(app: anytype, item: config_runtime.StatuslineItem) bool {
     const App = @TypeOf(app.*);
     return switch (item) {
@@ -1809,6 +2157,23 @@ fn applyStatuslineItem(
     enabled: bool,
     feedback: StatuslineFeedback,
 ) !void {
+    // Every statusline write passes here, so one check covers the settings menu and the command.
+    if (enabled != statuslineItemEnabled(app, item)) {
+        const text = onOffText(enabled);
+        if (try app_agent_runtime.holdScreenConfigChange(app, .{
+            .setting = statuslineSetting(item),
+            .source = "settings",
+            .old_value = previousOnOff(enabled),
+            .new_value = text,
+            .value = text,
+            .feedback = if (feedback == .silent) .silent else .announce,
+        })) return;
+    }
+    try applyStatuslineItemNow(app, item, enabled, feedback);
+}
+
+/// The statusline write itself, once no hook holds it: sets the item, saves it, and reports it as `feedback` says.
+fn applyStatuslineItemNow(app: anytype, item: config_runtime.StatuslineItem, enabled: bool, feedback: StatuslineFeedback) !void {
     const runtime_changed = assignStatuslineItem(app, item, enabled);
     const patch: config_runtime.UserSettingsPatch = .{
         .statusline_item = .{ .item = item, .enabled = enabled },
@@ -1892,6 +2257,24 @@ fn handleNotificationsCommand(app: anytype, rest: []const u8) !void {
     const runtime_changed = sound_on != current.turn_end or
         sound_on != current.attention_required or
         max != current.max;
+    // Only a change to the sound levels asks the hooks. The old level is the one the preferences show.
+    const previous: SoundLevel = if (!current.turn_end) .off else if (current.max) .max else .on;
+    if (runtime_changed and try app_agent_runtime.holdScreenConfigChange(app, .{
+        .setting = .sound_level,
+        .source = "settings",
+        .old_value = @tagName(previous),
+        .new_value = @tagName(level),
+        .value = @tagName(level),
+    })) return;
+    try applySoundLevelNow(app, level);
+}
+
+/// The sound level itself, once no hook holds it: sets the notification preferences, saves them, and names the level.
+fn applySoundLevelNow(app: anytype, level: SoundLevel) !void {
+    const sound_on = level != .off;
+    const max = level == .max;
+    const current = app.notificationPreferences();
+    const runtime_changed = sound_on != current.turn_end or sound_on != current.attention_required or max != current.max;
     app.setNotificationPreferences(sound_on, sound_on, max);
 
     const patch: config_runtime.UserSettingsPatch = .{
@@ -1929,6 +2312,12 @@ fn handleNotificationsCommand(app: anytype, rest: []const u8) !void {
 }
 
 pub fn settingsCatalogSnapshot(app: anytype) settings_catalog.Snapshot {
+    return settingsCatalogSnapshotFrom(app, null);
+}
+
+/// The settings snapshot. `screen_capabilities` is the screen model's capabilities when the caller already read them, or
+/// null to read them here.
+pub fn settingsCatalogSnapshotFrom(app: anytype, screen_capabilities: ?model_capabilities.Capabilities) settings_catalog.Snapshot {
     const App = @TypeOf(app.*);
     var snapshot: settings_catalog.Snapshot = .{};
     if (comptime provider_runtime.supported(App)) snapshot.model = provider_runtime.model(app);
@@ -1940,14 +2329,13 @@ pub fn settingsCatalogSnapshot(app: anytype) settings_catalog.Snapshot {
         snapshot.ultrafast_mode = agents.screenAgentOf(app).worker.agent_turn_settings.ultrafast_mode;
     }
     if (comptime @hasDecl(App, "resolvedModelCapabilities") and provider_runtime.supported(App)) {
-        const capabilities = app.resolvedModelCapabilities(provider_runtime.model(app));
+        const capabilities = screen_capabilities orelse app.resolvedModelCapabilities(provider_runtime.model(app));
         snapshot.reasoning_efforts = capabilities.reasoning_efforts;
         snapshot.supports_fast_mode = capabilities.supports_fast_mode;
         snapshot.supports_ultrafast_mode = capabilities.supports_ultrafast_mode;
     }
     if (comptime @hasField(App, "permission_engine")) snapshot.permission_mode = @tagName(app_permission_runtime.Runtime(App).viewOf(app, agents.screenAgentOf(app)).mode);
     if (comptime @hasField(App, "input_runtime")) {
-        snapshot.startup_scrollback = app.input_runtime.settings_menu.startup_scrollback;
         if (comptime @hasField(@TypeOf(app.input_runtime), "slash_menu_categories")) {
             snapshot.slash_menu_categories = app.input_runtime.slash_menu_categories;
         }
@@ -1955,9 +2343,11 @@ pub fn settingsCatalogSnapshot(app: anytype) settings_catalog.Snapshot {
     if (comptime @hasField(App, "shell") and @hasField(@TypeOf(app.shell), "collapse_tool_calls")) {
         snapshot.collapse_tool_calls = app.shell.collapse_tool_calls;
     }
+    snapshot.message_background = ui_render.messageBackgroundEnabled();
     if (comptime @hasField(App, "statusline_context")) snapshot.statusline_context = app.statusline_context;
     if (comptime @hasField(App, "statusline_session")) snapshot.statusline_session = app.statusline_session;
     if (comptime @hasField(App, "session_title_generation")) snapshot.session_titles = app.session_title_generation;
+    if (comptime @hasField(App, "rex_session_rename_enabled")) snapshot.rex_session_rename = app.rex_session_rename_enabled;
     if (comptime @hasField(App, "workspace_identity")) snapshot.statusline_workspace = app.workspace_identity.enabled;
     if (comptime @hasField(App, "prompt_history")) snapshot.prompt_history = app.prompt_history.enabled;
     if (comptime @hasDecl(App, "notificationPreferences")) {
@@ -2019,50 +2409,23 @@ pub fn applySettingsCatalogChange(app: anytype, change: settings_catalog.Change)
         },
         .collapse_tool_calls => {
             const enabled = parseOnOff(change.value) orelse return error.InvalidSettingsCatalogValue;
-            const runtime_changed = enabled != app.shell.collapse_tool_calls;
-            if (runtime_changed) {
-                app.shell.collapse_tool_calls = enabled;
-                app.shell.markTranscriptStructureDirty();
-                app.shell.render_requests.request(.transcript);
-            }
-            try persistUserPreferences(
-                app,
-                "collapse tool calls",
-                .{ .collapse_tool_calls = enabled },
-                runtime_changed,
-            );
+            if (enabled != app.shell.collapse_tool_calls and try holdOnOffSetting(app, change.setting, enabled)) return;
+            try applyCollapseToolCallsNow(app, enabled);
+        },
+        .message_background => {
+            const enabled = parseOnOff(change.value) orelse return error.InvalidSettingsCatalogValue;
+            if (enabled != ui_render.messageBackgroundEnabled() and try holdOnOffSetting(app, change.setting, enabled)) return;
+            try applyMessageBackgroundNow(app, enabled);
         },
         .slash_menu_categories => {
             const enabled = parseOnOff(change.value) orelse return error.InvalidSettingsCatalogValue;
-            const runtime_changed = enabled != app.input_runtime.slash_menu_categories;
-            if (runtime_changed) {
-                app.input_runtime.slash_menu_categories = enabled;
-                app.shell.render_requests.request(.footer);
-            }
-            try persistUserPreferences(
-                app,
-                "slash menu categories",
-                .{ .slash_menu_categories = enabled },
-                runtime_changed,
-            );
+            if (enabled != app.input_runtime.slash_menu_categories and try holdOnOffSetting(app, change.setting, enabled)) return;
+            try applySlashMenuCategoriesNow(app, enabled);
         },
         .session_titles => {
             const enabled = parseOnOff(change.value) orelse return error.InvalidSettingsCatalogValue;
-            const ChangeApp = @TypeOf(app.*);
-            const current = if (comptime @hasField(ChangeApp, "session_title_generation"))
-                app.session_title_generation
-            else
-                true;
-            const runtime_changed = enabled != current;
-            if (comptime @hasField(ChangeApp, "session_title_generation")) {
-                if (runtime_changed) app.session_title_generation = enabled;
-            }
-            try persistUserPreferences(
-                app,
-                "session titles",
-                .{ .session_titles = enabled },
-                runtime_changed,
-            );
+            if (enabled != sessionTitlesEnabled(app) and try holdOnOffSetting(app, change.setting, enabled)) return;
+            try applySessionTitlesNow(app, enabled);
         },
         .effort => {
             const effort = types.ReasoningEffort.parseDisplayLabel(change.value) orelse
@@ -2081,31 +2444,152 @@ pub fn applySettingsCatalogChange(app: anytype, change: settings_catalog.Change)
         },
         .fast_mode => {
             const enabled = parseOnOff(change.value) orelse return error.InvalidSettingsCatalogValue;
-            if (enabled != app.fast_mode) try session_commands.Commands(@TypeOf(app.*)).toggleFast(app, agents.screenAgentOf(app));
+            try session_commands.Commands(@TypeOf(app.*)).setFastMode(app, agents.screenAgentOf(app), enabled);
         },
         .ultrafast_mode => {
             const enabled = parseOnOff(change.value) orelse return error.InvalidSettingsCatalogValue;
-            if (enabled != agents.screenAgentOf(app).worker.agent_turn_settings.ultrafast_mode) {
-                try session_commands.Commands(@TypeOf(app.*)).handleUltrafast(
-                    app,
-                    agents.screenAgentOf(app),
-                    if (enabled) "on" else "off",
-                );
-            }
+            try session_commands.Commands(@TypeOf(app.*)).setUltrafastMode(app, agents.screenAgentOf(app), enabled);
         },
         .permission_mode => try session_commands.Commands(@TypeOf(app.*)).handlePermissions(app, agents.screenAgentOf(app), change.value),
         .sound_level => try handleNotificationsCommand(app, change.value),
-        .startup_scrollback => {
-            const enabled = parseOnOff(change.value) orelse return error.InvalidSettingsCatalogValue;
-            try session_commands.Commands(@TypeOf(app.*)).handleSettings(
-                app,
-                if (enabled) "startup-scrollback on" else "startup-scrollback off",
-            );
-            var settings = config_runtime.loadMergedSettings(app.alloc, app.workspace_root) catch return;
-            defer settings.deinit(app.alloc);
-            app.input_runtime.settings_menu.startup_scrollback = settings.startup_scrollback orelse true;
-        },
         .prompt_history => try session_commands.Commands(@TypeOf(app.*)).handleHistory(app, change.value),
+        .rex_session_rename => {
+            const enabled = parseOnOff(change.value) orelse return error.InvalidSettingsCatalogValue;
+            if (enabled != rexSessionRenameEnabled(app) and try holdOnOffSetting(app, change.setting, enabled)) return;
+            try applyRexSessionRenameNow(app, enabled);
+        },
+    }
+}
+
+fn rexSessionRenameEnabled(app: anytype) bool {
+    if (comptime @hasField(@TypeOf(app.*), "rex_session_rename_enabled")) return app.rex_session_rename_enabled;
+    return true;
+}
+
+fn applyRexSessionRenameNow(app: anytype, enabled: bool) !void {
+    const runtime_changed = enabled != rexSessionRenameEnabled(app);
+    if (comptime @hasField(@TypeOf(app.*), "rex_session_rename_enabled")) {
+        if (runtime_changed) app.rex_session_rename_enabled = enabled;
+    }
+    try persistUserPreferences(app, "Rex session names", .{ .rex_session_rename = enabled }, runtime_changed);
+}
+
+fn onOffValue(value: []const u8) !bool {
+    return parseOnOff(value) orelse error.InvalidSettingsCatalogValue;
+}
+
+// The apply step of each on/off setting, once no hook holds it. The synchronous path and the gate's finish both call these.
+
+fn applyCollapseToolCallsNow(app: anytype, enabled: bool) !void {
+    const runtime_changed = enabled != app.shell.collapse_tool_calls;
+    if (runtime_changed) {
+        app.shell.collapse_tool_calls = enabled;
+        app.shell.markTranscriptStructureDirty();
+        app.shell.render_requests.request(.transcript);
+    }
+    try persistUserPreferences(app, "collapse tool calls", .{ .collapse_tool_calls = enabled }, runtime_changed);
+}
+
+fn applyMessageBackgroundNow(app: anytype, enabled: bool) !void {
+    const runtime_changed = enabled != ui_render.messageBackgroundEnabled();
+    if (runtime_changed) {
+        ui_render.setMessageBackground(enabled);
+        try app_render_runtime.Runtime(@TypeOf(app.*)).redrawTranscriptsInNewStyles(app, "message_background_changed");
+    }
+    try persistUserPreferences(app, "message background", .{ .message_background = enabled }, runtime_changed);
+}
+
+fn applySlashMenuCategoriesNow(app: anytype, enabled: bool) !void {
+    const runtime_changed = enabled != app.input_runtime.slash_menu_categories;
+    if (runtime_changed) {
+        app.input_runtime.slash_menu_categories = enabled;
+        app.shell.render_requests.request(.footer);
+    }
+    try persistUserPreferences(app, "slash menu categories", .{ .slash_menu_categories = enabled }, runtime_changed);
+}
+
+/// Whether session titles are on. An App without that setting always titles its sessions.
+fn sessionTitlesEnabled(app: anytype) bool {
+    if (comptime @hasField(@TypeOf(app.*), "session_title_generation")) return app.session_title_generation;
+    return true;
+}
+
+fn applySessionTitlesNow(app: anytype, enabled: bool) !void {
+    const runtime_changed = enabled != sessionTitlesEnabled(app);
+    if (comptime @hasField(@TypeOf(app.*), "session_title_generation")) {
+        if (runtime_changed) app.session_title_generation = enabled;
+    }
+    try persistUserPreferences(app, "session titles", .{ .session_titles = enabled }, runtime_changed);
+}
+
+fn applyFastSettingNow(app: anytype, enabled: bool) !void {
+    if (enabled != app.fast_mode) try session_commands.Commands(@TypeOf(app.*)).applyFastChange(app, agents.screenAgentOf(app), enabled);
+}
+
+fn applyUltrafastSettingNow(app: anytype, enabled: bool) !void {
+    if (enabled != agents.screenAgentOf(app).worker.agent_turn_settings.ultrafast_mode) {
+        try session_commands.Commands(@TypeOf(app.*)).applyUltrafastChange(app, agents.screenAgentOf(app), enabled);
+    }
+}
+
+/// Applies or shows a finished ConfigChange check for a setting (R2.1). The setting applies only when the screen and its
+/// session are the ones it was made for and no hook refused it. A model pick's effort, once allowed, changes its model too.
+pub fn finishGatedSetting(app: anytype, taken: *app_hook_gate_runtime.Taken) !void {
+    const Notices = app_permission_runtime.Runtime(@TypeOf(app.*));
+    if (!app_agent_runtime.gatedTargetIsCurrent(app, taken)) {
+        debug_trace.logf("hooks", "dropped the setting change: the screen or the session changed while its hook check ran", .{});
+        Notices.writeChangeNotice(app, "The setting change was dropped: the session changed while its hooks ran.");
+        if (taken.change.setting.picked != null) session_commands.Commands(@TypeOf(app.*)).finishAbortedModelPick(app);
+        return;
+    }
+    switch (taken.result.outcome) {
+        .allowed => {},
+        .refused => Notices.writeChangeNotice(app, taken.result.refusal orelse "A hook refused this setting change."),
+        .cancelled => Notices.writeChangeNotice(app, "The setting change was cancelled. Its hooks were stopped."),
+    }
+    app_agent_runtime.showHookNotices(app, taken.result.notices, "ConfigChange");
+    if (taken.result.outcome != .allowed) {
+        if (taken.change.setting.picked != null) session_commands.Commands(@TypeOf(app.*)).finishAbortedModelPick(app);
+        return;
+    }
+    const change = taken.change.setting;
+    if (change.picked) |pick| {
+        // An effort check continues the pick to its speed check and then the model. A speed check goes straight to the model.
+        const effort = change.effort orelse return error.MissingPickedEffort;
+        const target = session_commands.Commands(@TypeOf(app.*)).modelChoiceTarget(app) orelse agents.screenAgentOf(app);
+        if (change.setting == .effort) {
+            return session_commands.Commands(@TypeOf(app.*)).continuePickedModel(app, target, pick, effort, null);
+        }
+        return session_commands.Commands(@TypeOf(app.*)).startPickedModel(app, target, pick, effort, null);
+    }
+    try applySettingFromGate(app, change);
+}
+
+/// The apply step of a setting after its hooks allowed it: the same steps the synchronous path takes.
+fn applySettingFromGate(app: anytype, change: setting_change.SettingChange) !void {
+    switch (change.setting) {
+        .statusline_context, .statusline_session, .statusline_workspace => try applyStatuslineItemNow(
+            app,
+            statuslineItemForSetting(change.setting).?,
+            try onOffValue(change.value),
+            if (change.feedback == .silent) .silent else .announce,
+        ),
+        .sound_level => try applySoundLevelNow(app, parseSoundLevel(change.value) orelse return error.InvalidSettingsCatalogValue),
+        .collapse_tool_calls => try applyCollapseToolCallsNow(app, try onOffValue(change.value)),
+        .message_background => try applyMessageBackgroundNow(app, try onOffValue(change.value)),
+        .slash_menu_categories => try applySlashMenuCategoriesNow(app, try onOffValue(change.value)),
+        .session_titles => try applySessionTitlesNow(app, try onOffValue(change.value)),
+        .rex_session_rename => try applyRexSessionRenameNow(app, try onOffValue(change.value)),
+        .fast_mode => try applyFastSettingNow(app, try onOffValue(change.value)),
+        .ultrafast_mode => try applyUltrafastSettingNow(app, try onOffValue(change.value)),
+        .prompt_history => try session_commands.Commands(@TypeOf(app.*)).applyHistoryNow(app, try onOffValue(change.value)),
+        .effort => try session_commands.Commands(@TypeOf(app.*)).applyEffortChange(
+            app,
+            agents.screenAgentOf(app),
+            change.effort orelse return error.MissingEffort,
+            change.feedback,
+        ),
+        .permission_mode, .model => unreachable,
     }
 }
 
@@ -2285,30 +2769,9 @@ const ClipboardCommandFakeApp = struct {
 };
 
 const SkillsInstallReplayApp = struct {
-    const FakeInputRuntime = struct {
-        const TextReplacementState = struct {
-            edit: *editor_state.State,
-
-            fn replace(self: TextReplacementState, alloc: std.mem.Allocator, text: []const u8) !void {
-                try self.edit.setText(alloc, text);
-            }
-        };
-
-        edit_state: editor_state.State = .{},
-        help_menu: command_specs.HelpMenu = .{},
-
-        fn deinit(self: *FakeInputRuntime, alloc: std.mem.Allocator) void {
-            self.edit_state.deinit(alloc);
-        }
-
-        fn textReplacementState(self: *FakeInputRuntime) TextReplacementState {
-            return .{ .edit = &self.edit_state };
-        }
-    };
-
     main_agent: struct {} = .{},
     alloc: std.mem.Allocator,
-    input_runtime: FakeInputRuntime = .{},
+    input_runtime: core_input_runtime.Runtime = .{},
     skills: skill_runtime.Runtime = .{},
     shell: transcript_runtime.TranscriptRuntime = .{},
     write_count: usize = 0,
@@ -2893,4 +3356,412 @@ test "/version command writes dev build label and omits unresolved revision" {
     try expectVersionCommandBody(.dev, "f1862c5061f5", "0.0.17-f1862c5 (dev)");
     try expectVersionCommandBody(.dev, "unknown", "0.0.17 (dev)");
     try expectVersionCommandBody(.dev, "", "0.0.17 (dev)");
+}
+
+test "/trust writes unavailable warning notice when MCP capability is disabled" {
+    const WasmTrustApp = struct {
+        pub const host_profile = runtime_profile.wasm;
+
+        alloc: std.mem.Allocator,
+        notice_topic: ?[]const u8 = null,
+        notice_tone: ?types.NoticeTone = null,
+        notice_body: std.ArrayList(u8) = .empty,
+
+        fn deinit(self: *@This()) void {
+            self.notice_body.deinit(self.alloc);
+        }
+
+        fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
+            self.notice_topic = notice.topic;
+            self.notice_tone = notice.tone;
+            try self.notice_body.appendSlice(self.alloc, notice.body);
+        }
+    };
+
+    var app = WasmTrustApp{ .alloc = std.testing.allocator };
+    defer app.deinit();
+
+    try Handlers(WasmTrustApp).commandTrustFolder(@ptrCast(&app));
+
+    try std.testing.expectEqualStrings("mcp", app.notice_topic.?);
+    try std.testing.expectEqual(types.NoticeTone.warning, app.notice_tone.?);
+    try std.testing.expectEqualStrings(
+        "MCP servers are unavailable in this host; the embedding app provides MCP tools.",
+        app.notice_body.items,
+    );
+}
+
+test "collectMcpHostFacts emits startup trust notice once with empty topic when MCP is allowed" {
+    const FakeApp = struct {
+        alloc: std.mem.Allocator,
+        main_agent: struct {} = .{},
+        pending_trust: ?[]const u8 = app_mcp_runtime.startup_trust_notice,
+        notices_written: usize = 0,
+        last_topic: ?[]const u8 = null,
+        last_tone: ?types.NoticeTone = null,
+        last_body: std.ArrayList(u8) = .empty,
+
+        fn deinit(self: *@This()) void {
+            self.last_body.deinit(self.alloc);
+        }
+
+        pub fn takeMcpHostNotices(_: *@This()) []app_mcp_runtime.State.HostNotice {
+            return &.{};
+        }
+
+        pub fn applyMcpHostReload(_: *@This(), _: anytype) void {}
+
+        pub fn takeStartupTrustNotice(self: *@This()) std.mem.Allocator.Error!?[]const u8 {
+            const out = self.pending_trust;
+            self.pending_trust = null;
+            return out;
+        }
+
+        pub fn refreshMcpCompletion(_: *@This()) void {}
+        pub fn refreshMcpHostMenu(_: *@This()) void {}
+        pub fn refreshMcpHostStatus(_: *@This()) void {}
+
+        pub fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
+            self.notices_written += 1;
+            self.last_topic = notice.topic;
+            self.last_tone = notice.tone;
+            self.last_body.clearRetainingCapacity();
+            try self.last_body.appendSlice(self.alloc, notice.body);
+        }
+    };
+
+    var app = FakeApp{ .alloc = std.testing.allocator };
+    defer app.deinit();
+
+    try Handlers(FakeApp).collectMcpHostFacts(&app, &app.main_agent);
+    try std.testing.expectEqual(@as(usize, 1), app.notices_written);
+    try std.testing.expectEqualStrings("", app.last_topic.?);
+    try std.testing.expectEqual(types.NoticeTone.neutral, app.last_tone.?);
+    try std.testing.expectEqualStrings(
+        "This repo contains .mcp.json – it's ignored until you trust this folder. Run /trust.",
+        app.last_body.items,
+    );
+
+    try Handlers(FakeApp).collectMcpHostFacts(&app, &app.main_agent);
+    try std.testing.expectEqual(@as(usize, 1), app.notices_written);
+}
+
+test "trustFolder reloads host and writes neutral notice on success, and warning notice on failure" {
+    const FakeApp = struct {
+        alloc: std.mem.Allocator,
+        workspace_root: []const u8 = "/tmp/workspace",
+        mcp: app_mcp_runtime.State = .{},
+        reloaded: usize = 0,
+        notice_topic: ?[]const u8 = null,
+        notice_tone: ?types.NoticeTone = null,
+        notice_body: std.ArrayList(u8) = .empty,
+
+        fn deinit(self: *@This()) void {
+            self.mcp.deinit();
+            self.notice_body.deinit(self.alloc);
+        }
+
+        pub fn screenAgent(self: *@This()) *@This() {
+            return self;
+        }
+
+        pub fn applyMcpHostReload(self: *@This(), _: *@This()) void {
+            if (self.mcp.takeHostReload()) self.reloaded += 1;
+        }
+
+        pub fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
+            self.notice_topic = notice.topic;
+            self.notice_tone = notice.tone;
+            self.notice_body.clearRetainingCapacity();
+            try self.notice_body.appendSlice(self.alloc, notice.body);
+        }
+    };
+
+    var app = FakeApp{ .alloc = std.testing.allocator };
+    defer app.deinit();
+
+    try app_mcp_runtime.trustFolderWithAttempt(&app, .{ .outcome = .unchanged });
+    try std.testing.expectEqual(@as(usize, 1), app.reloaded);
+    try std.testing.expectEqualStrings("mcp", app.notice_topic.?);
+    try std.testing.expectEqual(types.NoticeTone.neutral, app.notice_tone.?);
+    try std.testing.expectEqualStrings(
+        "Trusted this folder. fx starts the servers in its .mcp.json now, and servers added later when fx next starts.",
+        app.notice_body.items,
+    );
+
+    try app_mcp_runtime.trustFolderWithAttempt(&app, .{ .failure = .{ .err = error.AccessDenied } });
+    try std.testing.expectEqual(@as(usize, 1), app.reloaded);
+    try std.testing.expectEqualStrings("mcp", app.notice_topic.?);
+    try std.testing.expectEqual(types.NoticeTone.warning, app.notice_tone.?);
+    try std.testing.expectEqualStrings(
+        "Couldn't trust this folder: permission denied. Check that ~/.fx/settings.json is writable, then run /trust again.",
+        app.notice_body.items,
+    );
+
+    try app_mcp_runtime.writeTrustRefusal(&app, .special_folder);
+    try std.testing.expectEqual(@as(usize, 1), app.reloaded);
+    try std.testing.expectEqualStrings("mcp", app.notice_topic.?);
+    try std.testing.expectEqual(types.NoticeTone.neutral, app.notice_tone.?);
+    try std.testing.expectEqualStrings(
+        "fx doesn't trust this folder as a whole. Approve one server with /mcp approve NAME.",
+        app.notice_body.items,
+    );
+
+    try app_mcp_runtime.writeTrustRefusal(&app, .no_servers);
+    try std.testing.expectEqual(@as(usize, 1), app.reloaded);
+    try std.testing.expectEqualStrings("mcp", app.notice_topic.?);
+    try std.testing.expectEqual(types.NoticeTone.neutral, app.notice_tone.?);
+    try std.testing.expectEqualStrings(
+        "This folder's .mcp.json has no servers to trust.",
+        app.notice_body.items,
+    );
+}
+
+test "trustRefusal blocks root, home parents, and profile folders, and requires a workspace server" {
+    const ws_only = [_]test_mcp_config.Server{testServer(.workspace, .waiting_for_approval)};
+    const profile_only = [_]test_mcp_config.Server{testServer(.profile, null)};
+    const home = "/Users/example";
+    const profile = "/Users/example/.fx";
+
+    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.special_folder, app_mcp_runtime.trustRefusal("/", home, profile, &ws_only).?);
+    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.special_folder, app_mcp_runtime.trustRefusal("///", home, profile, &ws_only).?);
+    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.special_folder, app_mcp_runtime.trustRefusal("/Users", home, profile, &ws_only).?);
+    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.special_folder, app_mcp_runtime.trustRefusal("/Users/", "/Users/example/", profile, &ws_only).?);
+    try std.testing.expectEqual(@as(?app_mcp_runtime.TrustRefusal, null), app_mcp_runtime.trustRefusal("/Users/example", home, profile, &ws_only));
+    try std.testing.expectEqual(@as(?app_mcp_runtime.TrustRefusal, null), app_mcp_runtime.trustRefusal("/Users/example/", home, profile, &ws_only));
+    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.special_folder, app_mcp_runtime.trustRefusal("/Users/example/.fx", home, profile, &ws_only).?);
+    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.special_folder, app_mcp_runtime.trustRefusal("/Users/example/.fx/x", home, profile, &ws_only).?);
+    try std.testing.expectEqual(@as(?app_mcp_runtime.TrustRefusal, null), app_mcp_runtime.trustRefusal("/Users/example2", home, profile, &ws_only));
+    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.no_servers, app_mcp_runtime.trustRefusal("/Users/example/repo", home, profile, &profile_only).?);
+    try std.testing.expectEqual(@as(?app_mcp_runtime.TrustRefusal, null), app_mcp_runtime.trustRefusal("/Users/example/repo", home, profile, &ws_only));
+}
+
+fn testServer(source: test_mcp_contract.ConfigSource, held: ?test_mcp_config.Held) test_mcp_config.Server {
+    return .{
+        .name = "s",
+        .source = source,
+        .scope = if (source == .workspace) .workspace else .profile,
+        .transport = .stdio,
+        .url = null,
+        .command = "node",
+        .callback_port = null,
+        .held = held,
+    };
+}
+
+test "needsTrustLine returns true only when a workspace server is waiting for approval" {
+    const empty: []const test_mcp_config.Server = &.{};
+    try std.testing.expect(!app_mcp_runtime.needsTrustLine(empty));
+
+    const only_profile = [_]test_mcp_config.Server{
+        testServer(.profile, null),
+        testServer(.profile, .waiting_for_approval),
+    };
+    try std.testing.expect(!app_mcp_runtime.needsTrustLine(&only_profile));
+
+    const approved_and_rejected = [_]test_mcp_config.Server{
+        testServer(.workspace, null),
+        testServer(.workspace, .rejected),
+        testServer(.workspace, .disabled),
+    };
+    try std.testing.expect(!app_mcp_runtime.needsTrustLine(&approved_and_rejected));
+
+    const one_pending = [_]test_mcp_config.Server{
+        testServer(.profile, null),
+        testServer(.workspace, .rejected),
+        testServer(.workspace, .waiting_for_approval),
+    };
+    try std.testing.expect(app_mcp_runtime.needsTrustLine(&one_pending));
+}
+
+test "takeStartupTrustNotice emits once on first load and never repeats on reloads" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(root);
+
+    const Loader = struct {
+        fn load(a: std.mem.Allocator, ws: []const u8, builtins: test_tool_dispatch.Registry, extras: test_mcp_host.Extras) anyerror!?*test_mcp_host.Host {
+            _ = extras;
+            var env = std.process.Environ.Map.init(a);
+            defer env.deinit();
+            const configs = [_]test_mcp_contract.McpServerConfig{.{
+                .name = "project",
+                .source = .workspace,
+                .scope = .workspace,
+                .transport = .stdio,
+                .command = "node",
+                .workspace_admission = .pending,
+            }};
+            return try test_mcp_host.Host.create(a, io_mod.getIo(), &configs, &env, .{
+                .client_version = "test",
+                .credentials = .{ .detect = ws },
+                .workspace_root = ws,
+            }, builtins);
+        }
+    };
+
+    const registry: test_tool_dispatch.Registry = .{ .tools = &.{} };
+    var state: app_mcp_runtime.State = .{};
+    defer state.deinit();
+
+    try state.loadHost(Loader.load, alloc, home, root, registry, .{});
+    const first = (try state.takeStartupTrustNotice(alloc, root)) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings(
+        "This repo contains .mcp.json – it's ignored until you trust this folder. Run /trust.",
+        first,
+    );
+    try std.testing.expectEqual(@as(?[]const u8, null), try state.takeStartupTrustNotice(alloc, root));
+
+    state.host_reload_requested.store(true, .release);
+    try std.testing.expect(state.refreshHost(alloc, home, root, registry, .requested));
+    try std.testing.expectEqual(@as(?[]const u8, null), try state.takeStartupTrustNotice(alloc, root));
+}
+
+test "takeStartupTrustNotice stays silent in a special folder" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(root);
+
+    const Loader = struct {
+        fn load(a: std.mem.Allocator, ws: []const u8, builtins: test_tool_dispatch.Registry, extras: test_mcp_host.Extras) anyerror!?*test_mcp_host.Host {
+            _ = extras;
+            var env = std.process.Environ.Map.init(a);
+            defer env.deinit();
+            const configs = [_]test_mcp_contract.McpServerConfig{.{
+                .name = "project",
+                .source = .workspace,
+                .scope = .workspace,
+                .transport = .stdio,
+                .command = "node",
+                .workspace_admission = .pending,
+            }};
+            return try test_mcp_host.Host.create(a, io_mod.getIo(), &configs, &env, .{
+                .client_version = "test",
+                .credentials = .{ .detect = ws },
+                .workspace_root = ws,
+            }, builtins);
+        }
+    };
+
+    const registry: test_tool_dispatch.Registry = .{ .tools = &.{} };
+    var state: app_mcp_runtime.State = .{};
+    defer state.deinit();
+
+    try state.loadHost(Loader.load, alloc, home, root, registry, .{});
+    try std.testing.expectEqual(@as(?[]const u8, null), try state.takeStartupTrustNotice(alloc, "/"));
+}
+
+test "sandbox setup command builds prompt with live settings, last remote destination, and fx binary path" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/sandbox");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "home/.fx/settings.json",
+        .data = "{\"experimental\":{\"sandbox_execution\":true},\"sandbox_team\":\"acme\",\"sandbox_project\":\"web\"}",
+    });
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "home/.fx/sandbox/config.json",
+        .data = "{\"remote\":{\"backend\":\"vercel\",\"team_id\":\"team_1\",\"team_slug\":\"old-team\",\"project_id\":\"prj_1\",\"project_name\":\"fx-sandbox\",\"user_id\":\"usr_1\",\"confirmed_at\":\"2026-11-28T10:00:00Z\"}}",
+    });
+    const home_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_dir);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+
+    const SandboxSetupFakeApp = struct {
+        alloc: std.mem.Allocator,
+        home_dir: []const u8,
+        workspace_root: []const u8,
+        fx_bin: []const u8 = "/custom/fx",
+        submitted: ?[]u8 = null,
+
+        fn deinit(self: *@This()) void {
+            if (self.submitted) |text| self.alloc.free(text);
+        }
+
+        fn writeDomainNotice(_: *@This(), _: types.SemanticNotice, _: bool) !void {}
+
+        fn submitUserPrompt(self: *@This(), text: []const u8) !void {
+            if (self.submitted) |old| self.alloc.free(old);
+            self.submitted = try self.alloc.dupe(u8, text);
+        }
+    };
+
+    var app = SandboxSetupFakeApp{
+        .alloc = alloc,
+        .home_dir = home_dir,
+        .workspace_root = workspace_root,
+    };
+    defer app.deinit();
+
+    try handleSandboxCommand(&app, "setup");
+    const submitted = app.submitted orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.find(u8, submitted, "sandbox_team: acme") != null);
+    try std.testing.expect(std.mem.find(u8, submitted, "sandbox_project: web") != null);
+    try std.testing.expect(std.mem.find(u8, submitted, "Last destination used: old-team / fx-sandbox") != null);
+    try std.testing.expect(std.mem.find(u8, submitted, "/custom/fx config set sandbox_team <slug>") != null);
+}
+
+test "sandbox setup command ignores malformed workspace .fx.json" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/sandbox");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "home/.fx/settings.json",
+        .data = "{\"experimental\":{\"sandbox_execution\":true},\"sandbox_team\":\"acme\"}",
+    });
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "workspace/.fx.json",
+        .data = "{not valid json}",
+    });
+    const home_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_dir);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+
+    const SandboxSetupFakeApp = struct {
+        alloc: std.mem.Allocator,
+        home_dir: []const u8,
+        workspace_root: []const u8,
+        fx_bin: []const u8 = "/custom/fx",
+        submitted: ?[]u8 = null,
+
+        fn deinit(self: *@This()) void {
+            if (self.submitted) |text| self.alloc.free(text);
+        }
+
+        fn writeDomainNotice(_: *@This(), _: types.SemanticNotice, _: bool) !void {}
+
+        fn submitUserPrompt(self: *@This(), text: []const u8) !void {
+            if (self.submitted) |old| self.alloc.free(old);
+            self.submitted = try self.alloc.dupe(u8, text);
+        }
+    };
+
+    var app = SandboxSetupFakeApp{
+        .alloc = alloc,
+        .home_dir = home_dir,
+        .workspace_root = workspace_root,
+    };
+    defer app.deinit();
+
+    try handleSandboxCommand(&app, "setup");
+    const submitted = app.submitted orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.find(u8, submitted, "sandbox_team: acme") != null);
 }

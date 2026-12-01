@@ -1,0 +1,48 @@
+{
+  "covers": [
+    "AC-4"
+  ],
+  "title": "A rule for the command sets local over the model's remote request.",
+  "setup": {
+    "calls": {
+      "c1": {
+        "req": "remote",
+        "rule": "local",
+        "floor": "none",
+        "sub": false,
+        "repo": "A"
+      }
+    },
+    "surface": "interactive",
+    "login": "valid",
+    "configured": true,
+    "configValid": true,
+    "destOk": true,
+    "sandbox": true,
+    "records": {
+      "A": "dest"
+    },
+    "answers": [],
+    "cancels": {},
+    "retries": {},
+    "newTurns": 0,
+    "loginChange": null,
+    "outcomes": {
+      "c1": [
+        "local"
+      ]
+    },
+    "prompts": 0,
+    "writes": 0,
+    "sandboxAfter": true,
+    "recordsAfter": {
+      "A": "dest"
+    }
+  },
+  "tamper": {
+    "setup": "local-as-remote"
+  },
+  "drive": {
+    "command": "make deploy-docs"
+  }
+}

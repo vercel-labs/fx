@@ -12,7 +12,8 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { FX_BIN, REPO_ROOT } from "../../evals/eval-helpers";
-import { analyzeRun } from "./analyzer";
+import { shellQuote } from "../tmux-helpers";
+import { analyzeRun, PROMPT_TEXT } from "./analyzer";
 import {
   attachFrameEvidence,
   runtimeEvidenceDefaults,
@@ -72,7 +73,6 @@ type NativeController = {
   height: number;
 };
 
-const PROMPT_TEXT = "FX_RENDER_LAB%";
 const TRACE_SCOPES =
   "render,paint,resize,scroll,footer.clean,input";
 
@@ -282,7 +282,7 @@ async function runNativeRelaunchScenario(
   await runShellCommand(
     context,
     controller,
-    `printf '%s\\n' ${shQuote(longLine(context.manifest.runId, "first"))}`,
+    `printf '%s\\n' ${shellQuote(longLine(context.manifest.runId, "first"))}`,
     "first-11",
     "native-shell-long-line-before-first",
   );
@@ -363,7 +363,7 @@ async function launchFx(
   label: string,
 ): Promise<void> {
   await controller.sendText(
-    `FX_RECORD=${shQuote(context.manifest.tapePath)} FX_RECORD_INPUT=1 ${shQuote(FX_BIN)}`,
+    `FX_RECORD=${shellQuote(context.manifest.tapePath)} FX_RECORD_INPUT=1 ${shellQuote(FX_BIN)}`,
   );
   await capture(context, controller, `${label}-fx-launch-requested`);
   await waitForText(controller, "Run /help for commands", 30_000);
@@ -728,31 +728,33 @@ function startShellCommand(
 ): string {
   const markerEnv = scenario.commandK
     ? [
-        `SHELL_B_BEFORE_CLEAR=${shQuote(manifest.markers.shell[0]!)}`,
-        `SHELL_B_AFTER_CLEAR=${shQuote(manifest.markers.shell[1]!)}`,
+        `SHELL_B_BEFORE_CLEAR=${shellQuote(manifest.markers.shell[0]!)}`,
+        `SHELL_B_AFTER_CLEAR=${shellQuote(manifest.markers.shell[1]!)}`,
       ]
     : [
-        `SHELL_B_BEFORE_FIRST=${shQuote(manifest.markers.shell[0]!)}`,
-        `SHELL_B_BETWEEN_LAUNCHES=${shQuote(manifest.markers.shell[1]!)}`,
-        `SHELL_B_BEFORE_THIRD=${shQuote(manifest.markers.shell[2]!)}`,
+        `SHELL_B_BEFORE_FIRST=${shellQuote(manifest.markers.shell[0]!)}`,
+        `SHELL_B_BETWEEN_LAUNCHES=${shellQuote(manifest.markers.shell[1]!)}`,
+        `SHELL_B_BEFORE_THIRD=${shellQuote(manifest.markers.shell[2]!)}`,
       ];
   const env = [
     "-u",
     "AI_GATEWAY_API_KEY",
     "-u",
     "VERCEL_OIDC_TOKEN",
-    `HOME=${shQuote(fixture.home)}`,
-    `ZDOTDIR=${shQuote(fixture.zdotdir)}`,
-    `HISTFILE=${shQuote(fixture.histfile)}`,
-    `SHELL=${shQuote(zshPath())}`,
-    `TERM_PROGRAM=${shQuote(scenario.termProgram)}`,
-    `FX_TRACE_LOG=${shQuote(manifest.traceLogPath)}`,
-    `FX_TRACE_SCOPES=${shQuote(TRACE_SCOPES)}`,
+    "-u",
+    "VERCEL_TOKEN",
+    `HOME=${shellQuote(fixture.home)}`,
+    `ZDOTDIR=${shellQuote(fixture.zdotdir)}`,
+    `HISTFILE=${shellQuote(fixture.histfile)}`,
+    `SHELL=${shellQuote(zshPath())}`,
+    `TERM_PROGRAM=${shellQuote(scenario.termProgram)}`,
+    `FX_TRACE_LOG=${shellQuote(manifest.traceLogPath)}`,
+    `FX_TRACE_SCOPES=${shellQuote(TRACE_SCOPES)}`,
     ...markerEnv,
-    shQuote(zshPath()),
+    shellQuote(zshPath()),
     "-i",
   ].join(" ");
-  return `cd ${shQuote(fixture.work)} && exec env ${env}`;
+  return `cd ${shellQuote(fixture.work)} && exec env ${env}`;
 }
 
 function createFixture(runId: string): Fixture {
@@ -849,8 +851,8 @@ function writeReproScript(manifest: RenderLabManifest, scenario: NativeScenario)
   const script = [
     "#!/usr/bin/env bash",
     "set -euo pipefail",
-    `cd ${shQuote(join(REPO_ROOT, "tests", "e2e"))}`,
-    `${gates.join(" ")} ${shQuote(bunPath())} run render-lab -- --scenario ${manifest.scenario} --runs 1 --out ${shQuote(dirname(manifest.artifactDir))}`,
+    `cd ${shellQuote(join(REPO_ROOT, "tests", "e2e"))}`,
+    `${gates.join(" ")} ${shellQuote(bunPath())} run render-lab -- --scenario ${manifest.scenario} --runs 1 --out ${shellQuote(dirname(manifest.artifactDir))}`,
     "",
   ].join("\n");
   writeFileSync(join(manifest.artifactDir, "repro.sh"), script, { mode: 0o755 });
@@ -971,10 +973,6 @@ function writeClipboard(value: string): void {
 
 function osaQuote(value: string): string {
   return `"${value.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
-}
-
-function shQuote(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
 function sleep(ms: number): Promise<void> {

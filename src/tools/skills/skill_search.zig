@@ -50,6 +50,7 @@ pub fn searchRequest(
 
     return renderProjectedSearch(
         ctx.allocator,
+        ctx.scratch_allocator,
         request,
         discovery.skills,
         ctx.context_limits.skill_description_bytes,
@@ -71,8 +72,11 @@ fn reportDiagnostics(
     }
 }
 
+/// The caller owns the result, allocated in `alloc`. The identity checks run
+/// in `scratch_alloc` and are freed on return.
 fn renderProjectedSearch(
     alloc: Allocator,
+    scratch_alloc: Allocator,
     request: capability_retrieval.Request,
     skills: []const skill_runtime.Skill,
     description_limit: context_limits.Resolved,
@@ -82,7 +86,7 @@ fn renderProjectedSearch(
     defer alloc.free(documents);
     const document_skills = try alloc.alloc(*const skill_runtime.Skill, skills.len);
     defer alloc.free(document_skills);
-    var identity_scratch_state = std.heap.ArenaAllocator.init(alloc);
+    var identity_scratch_state = std.heap.ArenaAllocator.init(scratch_alloc);
     defer identity_scratch_state.deinit();
     const identity_scratch = identity_scratch_state.allocator();
     var listed: std.ArrayList(skill_runtime.Skill) = .empty;
@@ -204,6 +208,7 @@ test "skill search ranks metadata and returns final-projection-stable JSON" {
     const query = try lexical_relevance.prepare("review fx runtime public");
     var result = try renderProjectedSearch(
         alloc,
+        alloc,
         .{ .query = &query, .kind = .skill, .limit = capability_retrieval.default_limit },
         &skills,
         (context_limits.Values{}).skill_description_bytes,
@@ -219,6 +224,31 @@ test "skill search ranks metadata and returns final-projection-stable JSON" {
     try std.testing.expectEqualStrings(output, projected_again);
 }
 
+test "skill search checks each identity in the scratch allocator, not in the turn" {
+    const not_text = [_]u8{ 'b', 'a', 'd', 0xff };
+    const skills = [_]skill_runtime.Skill{
+        .{ .name = &not_text, .description = "Review files", .path = "/skills/bad/SKILL.md", .source = .workspace_fx },
+        .{ .name = "review", .description = "Review a change.", .path = "/skills/review/SKILL.md", .source = .workspace_fx },
+    };
+    var scratch: testing_allocator.Counting = .{};
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const query = try lexical_relevance.prepare("");
+    const result = try renderProjectedSearch(
+        turn.allocator(),
+        scratch.allocator(),
+        .{ .query = &query, .kind = .skill, .limit = capability_retrieval.default_limit },
+        &skills,
+        (context_limits.Values{}).skill_description_bytes,
+        4096,
+    );
+    try std.testing.expect(std.mem.find(u8, result.model_output, "\"name\":\"review\"") != null);
+    try std.testing.expectEqual(@as(usize, 1), result.count);
+    // The check of the name that is not text builds a notice; it is built
+    // in the scratch allocator, which frees it when the search returns.
+    try std.testing.expect(scratch.requested_bytes > 0);
+}
+
 test "skill search preserves projected identities and verbatim descriptions" {
     const alloc = std.testing.allocator;
     const skills = [_]skill_runtime.Skill{
@@ -227,6 +257,7 @@ test "skill search preserves projected identities and verbatim descriptions" {
     };
     const query = try lexical_relevance.prepare("");
     var result = try renderProjectedSearch(
+        alloc,
         alloc,
         .{ .query = &query, .kind = .skill, .limit = capability_retrieval.default_limit },
         &skills,
@@ -252,6 +283,7 @@ test "skill search finds a skill copied into two folders once" {
     const query = try lexical_relevance.prepare("review");
     var result = try renderProjectedSearch(
         alloc,
+        alloc,
         .{ .query = &query, .kind = .skill, .limit = capability_retrieval.default_limit },
         &skills,
         (context_limits.Values{}).skill_description_bytes,
@@ -273,6 +305,7 @@ test "skill search keeps a description to 1 KiB, not the catalog's default chara
     };
     const query = try lexical_relevance.prepare("");
     var result = try renderProjectedSearch(
+        alloc,
         alloc,
         .{ .query = &query, .kind = .skill, .limit = capability_retrieval.default_limit },
         &skills,
@@ -298,6 +331,7 @@ test "skill search caps ranked entries and atomically omits byte overflow" {
     };
     const query = try lexical_relevance.prepare("");
     var result = try renderProjectedSearch(
+        alloc,
         alloc,
         .{ .query = &query, .kind = .skill, .limit = capability_retrieval.default_limit },
         &skills,
@@ -332,6 +366,7 @@ test "skill search projection releases every allocation failure" {
             };
             const query = try lexical_relevance.prepare("");
             var result = try renderProjectedSearch(
+                alloc,
                 alloc,
                 .{ .query = &query, .kind = .skill, .limit = capability_retrieval.default_limit },
                 &skills,

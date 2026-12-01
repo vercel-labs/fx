@@ -297,6 +297,36 @@ pub fn persistFailedPartialTurnOnce(
     );
 }
 
+/// Ends a turn that failed before the model wrote anything as failed, with
+/// the user's message and the turn's steps so far, so no launch finds it open.
+pub fn persistFailedTurnOnce(
+    hooks: *const AgentRuntimeDeps,
+    finalization: *TurnFinalizationGuard,
+    job: QueuedPrompt,
+    persisted: *bool,
+    trace_ctx: TraceContext,
+    current_turn_messages: []const types.ChatMessage,
+    terminal_materializing: *bool,
+) !void {
+    if (persisted.*) return;
+    const full_execution = try runtime_execution_memory.buildInterruptedExecutionMemory(
+        std.heap.c_allocator,
+        current_turn_messages,
+        null,
+    );
+    defer types.freeExecutionMemory(std.heap.c_allocator, full_execution);
+    try persistFailedTurn(
+        hooks,
+        finalization,
+        job,
+        "",
+        persisted,
+        trace_ctx,
+        full_execution,
+        terminal_materializing,
+    );
+}
+
 /// Borrows `full_execution`; the caller keeps ownership.
 fn persistFailedTurn(
     hooks: *const AgentRuntimeDeps,

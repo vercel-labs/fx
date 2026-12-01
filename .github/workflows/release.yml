@@ -13,14 +13,19 @@ on:
 permissions:
   contents: read
 
+# Every push to main starts Release, and check-version skips the pushes that
+# do not change the version. queue: max keeps up to 100 waiting runs in order,
+# so a later push can never replace a waiting version-bump run.
 concurrency:
   group: stable-release
   cancel-in-progress: false
+  queue: max
 
 jobs:
   check-version:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       needed: ${{ steps.check.outputs.needed }}
       publish: ${{ steps.check.outputs.publish }}
@@ -76,10 +81,13 @@ jobs:
       actions: read
       contents: read
     uses: ./.github/workflows/pgso-linux-arm64.yml
+    secrets:
+      FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET }}
     with:
       # Keep release evidence long enough to serve as the main control for
       # manual PGSO comparisons.
       evidence-retention-days: 90
+      embed-google-client-secret: true
 
   build-linux-x86_64:
     needs: check-version
@@ -88,8 +96,11 @@ jobs:
       actions: read
       contents: read
     uses: ./.github/workflows/pgso-linux-x86_64.yml
+    secrets:
+      FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET }}
     with:
       evidence-retention-days: 90
+      embed-google-client-secret: true
 
   package-linux:
     needs: [check-version, build-linux-aarch64, build-linux-x86_64]
@@ -175,6 +186,7 @@ jobs:
     if: needs.check-version.outputs.needed == 'true'
     name: Build macos-x86_64
     runs-on: macos-15-intel
+    timeout-minutes: 120
     environment: apple-signing
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -185,6 +197,8 @@ jobs:
           version: "0.17.1"
 
       - name: Build
+        env:
+          FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET }}
         run: zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-macos
 
       - name: Sign and notarize
@@ -227,10 +241,13 @@ jobs:
       actions: read
       contents: read
     uses: ./.github/workflows/pgso-macos-arm64.yml
+    secrets:
+      FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET }}
     with:
       # Keep release evidence long enough to serve as the main control for
       # manual PGSO comparisons.
       evidence-retention-days: 90
+      embed-google-client-secret: true
 
   sign-macos-arm64:
     needs: [check-version, build-macos-arm64]
@@ -323,6 +340,7 @@ jobs:
     needs: [check-version, package-linux, build-macos-x86_64, sign-macos-arm64]
     if: needs.check-version.outputs.publish == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.validate_only)
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     environment: release
     permissions:
       contents: write
@@ -349,8 +367,8 @@ jobs:
 
       - name: Extract changelog entry
         run: |
-          awk '/<!-- release:start -->/{found=1; next} /<!-- release:end -->/{found=0} found{print}' CHANGELOG.md > /tmp/release-notes.md
-          LINES=$(wc -l < /tmp/release-notes.md | tr -d ' ')
+          awk '/<!-- release:start -->/{found=1; next} /<!-- release:end -->/{found=0} found{print}' CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"
+          LINES=$(wc -l < "$RUNNER_TEMP/release-notes.md" | tr -d ' ')
           if [ "$LINES" -lt 2 ]; then
             echo "Error: No release notes found between <!-- release:start --> and <!-- release:end --> markers in CHANGELOG.md"
             exit 1
@@ -361,7 +379,7 @@ jobs:
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ needs.check-version.outputs.version }}
-          body_path: /tmp/release-notes.md
+          body_path: ${{ runner.temp }}/release-notes.md
           files: |
             fx-*.tar.gz
             fx-*.tar.gz.sha256
@@ -396,7 +414,7 @@ jobs:
             fi
           done
 
-          echo -n "$VERSION" > /tmp/latest.txt
+          echo -n "$VERSION" > "$RUNNER_TEMP/latest.txt"
           HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
             -X PUT "https://blob.vercel-storage.com/${CDN_BASE}/latest.txt" \
             -H "Authorization: Bearer ${BLOB_READ_WRITE_TOKEN}" \
@@ -404,5 +422,5 @@ jobs:
             -H "x-content-type: text/plain" \
             -H "x-add-random-suffix: 0" \
             -H "x-cache-control-max-age: 60" \
-            --data-binary "@/tmp/latest.txt")
+            --data-binary "@$RUNNER_TEMP/latest.txt")
           echo "Updated latest.txt to $VERSION ($HTTP_CODE)"

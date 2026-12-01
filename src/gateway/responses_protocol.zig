@@ -9,6 +9,7 @@ const tool_call_ids = @import("tool_call_ids.zig");
 const json_depth = @import("../core/shared/json_depth.zig");
 const json_comparison = @import("../core/shared/json_comparison.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
+const served_model = @import("../core/config/served_model.zig");
 
 pub fn selectReplayParts(alloc: std.mem.Allocator, replay: ?types.ProviderReplay, _: []const types.ToolCall, text: bool, reasoning: bool) !?types.ProviderReplay {
     const source = replay orelse return null;
@@ -872,6 +873,11 @@ pub const Reducer = struct {
     finish_reason: ?types.ProviderFinishReason = null,
     usage: types.Usage = .{},
     generation_id: ?[]u8 = null,
+    response_model: ?[]u8 = null,
+    /// The model the request named, borrowed until deinit, which the reply's
+    /// model is compared with (`served_model.fromReply`). Empty when the
+    /// caller does not compare, so any model the reply names is kept.
+    requested_model: []const u8 = "",
     provider_failure_detail: ?[]u8 = null,
     provider_failure_cause: ?types.ProviderFailureCause = null,
     /// An error event or a failed response said why the request failed.
@@ -899,6 +905,7 @@ pub const Reducer = struct {
         for (self.tools.items) |*tool| tool.deinit(alloc);
         self.tools.deinit(alloc);
         if (self.generation_id) |id| alloc.free(id);
+        if (self.response_model) |model| alloc.free(model);
         if (self.provider_failure_detail) |detail| alloc.free(detail);
         self.* = undefined;
     }
@@ -1086,6 +1093,10 @@ pub const Reducer = struct {
             if (stringField(response_value.object, "id")) |id| {
                 if (self.generation_id) |prior| alloc.free(prior);
                 self.generation_id = try alloc.dupe(u8, id);
+            }
+            if (stringField(response_value.object, "model")) |model| {
+                if (self.response_model) |prior| alloc.free(prior);
+                self.response_model = try alloc.dupe(u8, model);
             }
             return true;
         } else if (std.mem.eql(u8, event_type, "error")) {
@@ -1384,6 +1395,8 @@ pub const Reducer = struct {
             tool.name = &.{};
             initialized += 1;
         }
+        const served = try served_model.fromReply(alloc, self.requested_model, self.response_model);
+        errdefer if (served) |model| alloc.free(model);
         const generation_id = self.generation_id;
         self.generation_id = null;
         const provider_failure_detail = self.provider_failure_detail;
@@ -1392,6 +1405,7 @@ pub const Reducer = struct {
             .content = owned_content,
             .tool_calls = owned_tools,
             .generation_id = generation_id,
+            .served_model = served,
             .provider_failure_detail = provider_failure_detail,
             .provider_failure_cause = self.provider_failure_cause,
             .provider_state_json = owned_provider_state,
@@ -1442,6 +1456,7 @@ const ToolRecordTest = struct {
         if (completion.provider_state_json) |value| self.alloc.free(value);
         if (completion.generation_id) |value| self.alloc.free(value);
         if (completion.provider_failure_detail) |value| self.alloc.free(value);
+        if (completion.served_model) |value| self.alloc.free(value);
     }
 
     fn ignore(_: *anyopaque, _: []const u8) void {}
@@ -1463,6 +1478,29 @@ test "Responses absent final snapshot preserves completed stream evidence" {
         try std.testing.expectEqual(types.ProviderFinishReason.stop, completion.finish_reason.?);
         try std.testing.expect(completion.provider_state_json != null);
     }
+}
+
+test "Responses reply model reaches the completion as served_model" {
+    var stream = ToolRecordTest.init(std.testing.allocator);
+    defer stream.deinit();
+    try stream.apply(
+        \\{"type":"response.completed","response":{"id":"resp_served","model":"llama3","status":"completed","output":[{"type":"message","id":"msg_served","phase":"final_answer","content":[{"type":"output_text","text":"ok"}]}]}}
+    );
+    const completion = try stream.finish();
+    defer stream.freeCompletion(completion);
+    try std.testing.expectEqualStrings("llama3", completion.served_model.?);
+}
+
+test "Responses keeps no served model when the reply echoes a requested model longer than the bound" {
+    const long_model = text_utils.repeat("m", 300);
+    var stream = ToolRecordTest.init(std.testing.allocator);
+    defer stream.deinit();
+    stream.reducer.requested_model = long_model;
+    try stream.apply("{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_echo\",\"model\":\"" ++ long_model ++ "\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"id\":\"msg_echo\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}");
+    const completion = try stream.finish();
+    defer stream.freeCompletion(completion);
+    try std.testing.expectEqualStrings("ok", completion.content.?);
+    try std.testing.expect(completion.served_model == null);
 }
 
 test "Responses output slot cannot change kind before completion" {

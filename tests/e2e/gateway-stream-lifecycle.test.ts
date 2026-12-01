@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { execFileSync, spawnSync } from "node:child_process";
 import { processAlive as isProcessAlive } from "./process-alive";
 import { createServer, type AddressInfo, type Socket } from "node:net";
 import {
@@ -34,7 +35,7 @@ import {
 } from "./conditional-guidance-oracle";
 import { expectPermissionModeContext } from "./permission-mode-context";
 import { completion as configuredCompletion, createConfiguredProviderFixture } from "./fixtures/chat-completions";
-import { childLines, childWork, compactionRecordPath, copyV1Fixture, holdChildAnswer, logLines, onlySessionId, rootSessionIds, savedSession, savedSessionIds, savedToolCallIds, savedText, savedToolResults, sessionDir, withoutConversionNotice } from "./saved-sessions";
+import { childLines, childWork, compactionRecordPath, copyV1Fixture, holdChildAnswer, logLines, onlySessionId, parseCompleteJsonlLines, rootSessionIds, savedSession, savedSessionIds, savedToolCallIds, savedText, savedToolResults, sessionDir, withoutConversionNotice } from "./saved-sessions";
 import { stdoutFrames } from "./render-lab/tape";
 import {
   fakeGatewayFinalText,
@@ -48,8 +49,10 @@ import {
   TmuxSession,
   tmuxAvailable,
   turnSettled,
+  shellQuote,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
+import { ipv6LoopbackAvailable } from "./fixtures/shared-helpers";
 
 const MODEL = "openai/gpt-5.5";
 /** The frame every subagent report arrives in (`src/core/subagent/reports.zig`). */
@@ -188,8 +191,8 @@ function compactionRaceFixture(label: string) {
     /// Whether `racer`'s own log has committed its turn: its finish line to
     /// main's session comes next.
     childCommitted: () => savedSessionIds(root.home).some((id) => {
-      const log = readFileSync(join(sessionDir(root.home, id), "log.jsonl"), "utf8");
-      return JSON.parse(log.split("\n", 1)[0]!).role === "child" && log.includes('"kind":"turn_committed"');
+      const lines = parseCompleteJsonlLines(readFileSync(join(sessionDir(root.home, id), "log.jsonl"), "utf8"));
+      return lines[0]?.role === "child" && lines.some((line) => line.kind === "turn_committed");
     }),
     dispose: () => {
       held.dispose();
@@ -344,7 +347,7 @@ test("the user talks to the parent while its subagent works, and a stop ends the
     await tui.waitForStableComposer(15000);
     await tui.sendText("STEERING_START");
     // The parent's turn ends with the receipt while its subagent works.
-    await tui.waitForPane((pane) => pane.includes("START_SENT") && turnSettled(pane), 10000);
+    await tui.waitForReplyAndTurnEnd("START_SENT", 10000);
     await tui.waitForPane(() => childRequests === 1, 10000);
     await tui.waitForPane(() => work().spawns === 1, 10000);
     const original = work();
@@ -352,17 +355,17 @@ test("the user talks to the parent while its subagent works, and a stop ends the
 
     await tui.waitForStableComposer(10000);
     await tui.sendText("STEERING_FIRST");
-    await tui.waitForPane((pane) => pane.includes("FIRST_ACCEPTED") && turnSettled(pane), 10000);
+    await tui.waitForReplyAndTurnEnd("FIRST_ACCEPTED", 10000);
     // Still the one piece of work, still running.
     expect(work()).toEqual(original);
 
     await tui.waitForStableComposer(10000);
     await tui.sendText("STEERING_STOP");
-    await tui.waitForPane((pane) => pane.includes("STOP_DONE") && turnSettled(pane), 10000);
+    await tui.waitForReplyAndTurnEnd("STOP_DONE", 10000);
     await tui.waitForPane(() => work().outcome === "cancelled", 10000);
     await tui.waitForStableComposer(10000);
     await tui.sendText("STEERING_LATER");
-    await tui.waitForPane((pane) => pane.includes("LATER_OK") && turnSettled(pane), 10000);
+    await tui.waitForReplyAndTurnEnd("LATER_OK", 10000);
     expect(childRequests).toBe(1);
     // A stop is answered by the stop call, never by a report.
     expect(reportTurns).toBe(0);
@@ -398,7 +401,7 @@ function compactionLogPath(root: FixtureRoot): string {
 }
 
 function compactionCount(log: string): number {
-  return log.split("\n").slice(0, -1).filter((line) => JSON.parse(line).kind === "compacted").length;
+  return parseCompleteJsonlLines(log).filter((line) => line.kind === "compacted").length;
 }
 
 // Automatic compaction first asks right after the conversation, which keeps
@@ -730,6 +733,7 @@ function parseAskJson(stdout: string): {
   recovery?: {
     state: string;
     attempt: number;
+    cause?: string;
     need?: string;
     message?: string;
   };
@@ -1055,9 +1059,11 @@ function writeMcpFixture(
   const readyPath = join(root.root, "mcp.ready");
   writeFileSync(
     scriptPath,
-    `const { appendFileSync, writeFileSync } = require("node:fs");
+    `const { appendFileSync, renameSync, writeFileSync } = require("node:fs");
 const callLogPath = process.env.FX_MCP_CALL_LOG;
-writeFileSync(process.env.FX_MCP_PID_PATH, String(process.pid));
+const pidTempPath = process.env.FX_MCP_PID_PATH + "." + process.pid + ".tmp";
+writeFileSync(pidTempPath, String(process.pid));
+renameSync(pidTempPath, process.env.FX_MCP_PID_PATH);
 let buffer = Buffer.alloc(0);
 
 function send(message) {
@@ -1221,6 +1227,45 @@ async function waitForMcpServerReady(
 }
 
 describe("gateway stream lifecycle", () => {
+  test("FXC-2612: a skill resource that is a FIFO fails at once through the built binary", async () => {
+    const root = createFixtureRoot("skill-fifo-resource");
+    const directory = join(root.workspace, ".agents", "skills", "fifo-workflow");
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(join(directory, "SKILL.md"), "---\nname: fifo-workflow\ndescription: FIFO resource workflow\n---\nFIFO_MAIN_BODY\n");
+    expect(spawnSync("mkfifo", [join(directory, "pipe.md")]).status).toBe(0);
+    const tracePath = join(root.root, "trace.log");
+    let location = "";
+    let index = 0;
+    const gateway = startDynamicFakeGateway((body) => {
+      switch (index++) {
+        case 0: {
+          const locations = advertisedSkillOpenKeys(body, "fifo-workflow");
+          expect(locations).toHaveLength(1);
+          location = locations[0]!;
+          return fakeGatewayToolCall("fifo_resource", "toolbox", { open: location, resource: "pipe.md" });
+        }
+        case 1:
+          expect(toolResultOutput(body, "fifo_resource")).toContain("InvalidSkillResource");
+          return fakeGatewayFinalText("FIFO resource refused.");
+        default:
+          return new Response("unexpected request", { status: 500 });
+      }
+    }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"], context_window: 100_000 }] });
+    try {
+      const result = await runFx(["ask", "--auto", "--json", "Read the FIFO resource."], {
+        cwd: root.workspace, env: fixtureEnv(root, gateway, tracePath), timeoutMs: 30_000,
+      });
+      if (result.code !== 0) throw new Error(`FIFO resource flow failed: ${result.stderr}\n${result.stdout}`);
+      const output = parseAskJson(result.stdout);
+      expect(output.tool_calls).toEqual([{ name: "toolbox", status: "error" }]);
+      expect(gateway.requestCount()).toBe(2);
+      expect(result.stderr).not.toContain("panic");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
   test("skill context keeps complete scoped resources visible through saved tool results", async () => {
     const root = createFixtureRoot("complete-skill-resources");
     writeLargeSkillCatalog(root.workspace, 48);
@@ -1575,6 +1620,37 @@ describe("gateway stream lifecycle", () => {
     }
   }, 30_000);
 
+  test.skipIf(!ipv6LoopbackAvailable())("FX_GATEWAY_BASE_URL at http://[::1]:<port> lists models and answers fx ask over the IPv6 loopback address", async () => {
+    const root = createFixtureRoot("ipv6-loopback-gateway");
+    const tracePath = join(root.root, "trace.log");
+    // The fake gateway listens on every local address, the IPv6 loopback one too.
+    const gateway = startGateway(() => fakeGatewayFinalText("IPV6_LOOPBACK_GATEWAY_REPLY"));
+    const port = new URL(gateway.baseUrl).port;
+    const onIpv6 = (url: string) => url.replace(`http://127.0.0.1:${port}`, `http://[::1]:${port}`);
+    const env = {
+      ...fixtureEnv(root, gateway, tracePath),
+      FX_GATEWAY_BASE_URL: onIpv6(gateway.baseUrl),
+      FX_GATEWAY_CHAT_URL: onIpv6(gateway.chatUrl),
+      FX_TEST_GATEWAY_CHAT_URL: onIpv6(gateway.chatUrl),
+    };
+    try {
+      const models = await runFx(["models", "--json"], { cwd: root.workspace, env, timeoutMs: 30_000 });
+      expect(models.stderr).toBe("");
+      expect(models.code).toBe(0);
+      expect(JSON.parse(models.stdout).ids).toContain(MODEL);
+      expect(gateway.modelRequests.map((request) => request.headers.get("host"))).toEqual([`[::1]:${port}`]);
+
+      const result = await runFx(["ask", "--json", "--no-save", "hello over the IPv6 loopback address"], { cwd: root.workspace, env, timeoutMs: 30_000 });
+      expect(result.stderr).toBe("");
+      expect(result.code).toBe(0);
+      expect(parseAskJson(result.stdout).output).toContain("IPV6_LOOPBACK_GATEWAY_REPLY");
+      expect(gateway.requests.map((request) => request.headers.get("host"))).toEqual([`[::1]:${port}`]);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
   test("leading bang input reaches the gateway as an ordinary prompt", async () => {
     const root = createFixtureRoot("bang-prompt-routing");
     const trace = join(root.root, "trace.log"), stderr = join(root.root, "stderr.log");
@@ -1585,12 +1661,12 @@ describe("gateway stream lifecycle", () => {
     let session: TmuxSession | null = null;
     try {
       session = await TmuxSession.create({
-        cmd: FX_BIN, cwd: root.workspace, isolated: true, remainOnExit: true, width: 100, height: 30, stderrPath: stderr,
+        cmd: shellQuote(FX_BIN), cwd: root.workspace, isolated: true, remainOnExit: true, width: 100, height: 30, stderrPath: stderr,
         env: { ...fixtureEnv(root, gateway, trace), FX_PERMISSION_MODE: "auto", FX_DISABLE_KEYCHAIN: "1", FX_SOUND: "0", FX_AUTO_UPGRADE: "0" },
       });
       await session.waitForStableComposer(15_000);
       await session.sendText("!echo bang-routing-probe");
-      await session.waitForPane((pane) => pane.includes("BANG_PROMPT_ROUTED") && turnSettled(pane), 15_000);
+      await session.waitForReplyAndTurnEnd("BANG_PROMPT_ROUTED", 15_000);
       expect(gateway.requests).toHaveLength(1);
       await session.sendText("/quit");
       await session.waitForPane(() => session!.paneStatus().dead, 10_000);
@@ -2538,6 +2614,77 @@ describe("gateway stream lifecycle", () => {
     }
   }, 60_000);
 
+  test("a workspace outside HOME lists no skills from folders above its repository or itself", async () => {
+    const root = createFixtureRoot("skill-walk-boundary");
+    const tracePath = join(root.root, "trace.log");
+    const writeSkill = (base: string, name: string) => {
+      const directory = join(base, ".agents", "skills", name);
+      mkdirSync(directory, { recursive: true });
+      writeFileSync(
+        join(directory, "SKILL.md"),
+        `---\nname: ${name}\ndescription: ${name} fixture\n---\n\nbody\n`,
+      );
+    };
+    const gitInit = (directory: string) => {
+      mkdirSync(directory, { recursive: true });
+      const result = Bun.spawnSync(["git", "init", "-q", "--template=", directory], {
+        env: {
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          HOME: root.home,
+          GIT_CONFIG_NOSYSTEM: "1",
+          LC_ALL: "C",
+        },
+      });
+      if (result.exitCode !== 0) {
+        throw new Error(`git init failed: ${result.stderr.toString()}`);
+      }
+    };
+    // The fixture's HOME is beside these two workspaces, not above them.
+    const repository = join(root.root, "top", "mid", "repo");
+    gitInit(repository);
+    writeSkill(join(root.root, "top"), "walk-above-repository");
+    writeSkill(repository, "walk-repository");
+    const plainParent = join(root.root, "plain");
+    const plainWorkspace = join(plainParent, "workspace");
+    writeSkill(plainParent, "walk-above-workspace");
+    writeSkill(plainWorkspace, "walk-workspace");
+    // A repository under HOME keeps loading the folders up to HOME.
+    const homeRepository = join(root.home, "projects", "repo");
+    gitInit(homeRepository);
+    writeSkill(join(root.home, "projects"), "walk-above-home-repository");
+
+    const gateway = startGateway(() => fakeGatewayFinalText("SKILL_WALK_DONE"));
+    const firstRequest = async (cwd: string) => {
+      const index = gateway.requestCount();
+      const result = await runFx(
+        ["ask", "--json", "--auto", "--no-save", "Say done."],
+        {
+          cwd,
+          env: { ...fixtureEnv(root, gateway, tracePath), FX_SOUND: "0" },
+          timeoutMs: 30_000,
+        },
+      );
+      expect(result.code).toBe(0);
+      expect(parseAskJson(result.stdout).output).toContain("SKILL_WALK_DONE");
+      return gateway.requests[index]!.body;
+    };
+    try {
+      const inRepository = await firstRequest(repository);
+      expect(advertisedSkillOpenKeys(inRepository, "walk-repository")).toHaveLength(1);
+      expect(advertisedSkillOpenKeys(inRepository, "walk-above-repository")).toEqual([]);
+
+      const inPlainWorkspace = await firstRequest(plainWorkspace);
+      expect(advertisedSkillOpenKeys(inPlainWorkspace, "walk-workspace")).toHaveLength(1);
+      expect(advertisedSkillOpenKeys(inPlainWorkspace, "walk-above-workspace")).toEqual([]);
+
+      const inHomeRepository = await firstRequest(homeRepository);
+      expect(advertisedSkillOpenKeys(inHomeRepository, "walk-above-home-repository")).toHaveLength(1);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
   test("skill_symlink_authorities setting admits external skill links", async () => {
     const root = createFixtureRoot("skill-symlink-authorities");
     const tracePath = join(root.root, "trace.log");
@@ -2652,10 +2799,7 @@ describe("gateway stream lifecycle", () => {
         await tui.sendText("verify the bounded project context");
         let compact: string;
         try {
-          compact = await tui.waitForPane(
-            (text) => text.includes("CONTEXT_LIMIT_FIRST_COMPLETE") && turnSettled(text),
-            30_000,
-          );
+          compact = await tui.waitForReplyAndTurnEnd("CONTEXT_LIMIT_FIRST_COMPLETE", 30_000);
         } catch (error) {
           throw new Error(
             `${error}\nstderr:\n${readFileSync(stderrPath, "utf8")}\ntrace:\n${readFileSync(tracePath, "utf8").slice(-12_000)}\nscrollback:\n${await tui.captureFullScrollback()}`,
@@ -2702,7 +2846,7 @@ describe("gateway stream lifecycle", () => {
         expect(restored).not.toContain("toolbox menu shortened");
 
         await tui.sendText("verify the bounded project context again");
-        await tui.waitForPane((text) => text.includes("CONTEXT_LIMIT_SECOND_COMPLETE") && turnSettled(text), 30_000);
+        await tui.waitForReplyAndTurnEnd("CONTEXT_LIMIT_SECOND_COMPLETE", 30_000);
         expect(gateway.requestCount()).toBe(2);
         await tui.resizeWindow(119, 32);
         await tui.resizeWindow(123, 34);
@@ -2818,10 +2962,7 @@ describe("gateway stream lifecycle", () => {
         });
         await tui.waitForComposer(15_000);
         await tui.sendText("inspect the deeply scoped target");
-        const compact = await tui.waitForPane(
-          (text) => text.includes("PROJECT_OMISSION_TUI_COMPLETE") && turnSettled(text),
-          30_000,
-        );
+        const compact = await tui.waitForReplyAndTurnEnd("PROJECT_OMISSION_TUI_COMPLETE", 30_000);
         const compactScrollback = await tui.captureFullScrollback();
         expect(compact).not.toContain("reason=oversized rule file");
         expect(compact).not.toContain("reason=selection cap");
@@ -2908,10 +3049,7 @@ describe("gateway stream lifecycle", () => {
         await tui.waitForComposer(15_000);
         await waitForMcpServerReady(tui, "fixture", mcp);
         await tui.sendText("Load the bounded skill and select the MCP tool.");
-        const compact = await tui.waitForPane(
-          (text) => text.includes("TOOL_TIME_CONTEXT_COMPLETE") && turnSettled(text),
-          30_000,
-        );
+        const compact = await tui.waitForReplyAndTurnEnd("TOOL_TIME_CONTEXT_COMPLETE", 30_000);
         const compactScrollback = await tui.captureFullScrollback();
         expect(compact).not.toContain("skill resource");
         expect(compact).not.toContain("MCP schema");
@@ -3482,7 +3620,7 @@ describe("gateway stream lifecycle", () => {
     let tui: TmuxSession | null = null;
     try {
       tui = await TmuxSession.create({
-        cmd: binary,
+        cmd: shellQuote(binary),
         cwd: root.workspace,
         env: fixtureEnv(root, gateway, join(root.root, "trace.log")),
         stderrPath,
@@ -3512,7 +3650,7 @@ describe("gateway stream lifecycle", () => {
       rmSync(skillDirectory, { recursive: true, force: true });
       const resumeStderr = join(root.root, "resume-stderr.log");
       tui = await TmuxSession.create({
-        cmd: `${binary} --resume last`,
+        cmd: `${shellQuote(binary)} --resume last`,
         cwd: root.workspace,
         env: fixtureEnv(root, gateway, join(root.root, "resume-trace.log")),
         stderrPath: resumeStderr,
@@ -3623,7 +3761,7 @@ describe("gateway stream lifecycle", () => {
         let tui: TmuxSession | null = null;
         try {
           tui = await TmuxSession.create({
-            cmd: binary,
+            cmd: shellQuote(binary),
             cwd: root.workspace,
             isolated: true,
             remainOnExit: true,
@@ -3682,7 +3820,7 @@ describe("gateway stream lifecycle", () => {
             releaseFinish();
           } else {
             releaseFinish();
-            await tui.waitForPane((pane) => pane.includes("HELD_SKILL_RESOURCE_COMPLETE") && turnSettled(pane), 15_000);
+            await tui.waitForReplyAndTurnEnd("HELD_SKILL_RESOURCE_COMPLETE", 15_000);
             await tui.waitForStableComposer(10_000);
             const completed = await tui.captureFullScrollback();
             expect(completed).toContain(`Read skill resource ${resource}`);
@@ -3691,7 +3829,7 @@ describe("gateway stream lifecycle", () => {
             expect(gateway.requestCount()).toBe(heldRequestCount + 1);
           }
           await tui.sendText("Confirm later input still works.");
-          await tui.waitForPane((pane) => pane.includes("HELD_SKILL_LATER_INPUT_OK") && turnSettled(pane), 15_000);
+          await tui.waitForReplyAndTurnEnd("HELD_SKILL_LATER_INPUT_OK", 15_000);
           await tui.waitForStableComposer(10_000);
           expect(gateway.requestCount()).toBe(heldRequestCount + (scenario.cancel ? 1 : 2));
           const scrollback = await tui.captureFullScrollback();
@@ -5287,7 +5425,7 @@ describe("gateway stream lifecycle", () => {
         if (tmuxAvailable()) {
           const stderrPath = join(root.root, "tui-stderr.log");
           const tui = await TmuxSession.create({
-            cmd: `${FX_BIN} --resume last`,
+            cmd: `${shellQuote(FX_BIN)} --resume last`,
             cwd: root.workspace,
             env: fixtureEnv(root, gateway, join(root.root, "tui-trace.log")),
             stderrPath,
@@ -5440,6 +5578,52 @@ describe("gateway stream lifecycle", () => {
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
+  test("ask accepts the requested script when a non-English request quotes English", async () => {
+    const translated = "잠금 파일이 다시 손상되었습니다. 즉시 확인하겠습니다.";
+    for (const [label, prompt] of [
+      ["vietnamese", "Dịch nội dung sau sang tiếng Hàn. The lockfile is broken again."],
+      ["indonesian", "Terjemahkan ke bahasa Korea. The lockfile is broken again."],
+      // Each accent is a base letter and a combining mark.
+      ["vietnamese-decomposed", "Di\u0323ch giu\u0301p. The lockfile is broken again."],
+      // "we" is a Dutch word, and the English list leaves it out.
+      ["dutch", "Kunnen we dit vandaag nog oplossen? The lockfile is broken again."],
+      // "can" is English only in "can't": a name with a Turkish ending is not.
+      ["turkish-name", "Bunu Can'a Korece yaz. The lockfile is broken again."],
+      // A no-break space between words, written as an escape.
+      ["indonesian-no-break-spaces", "Terjemahkan\u00a0ke\u00a0bahasa\u00a0Korea. The lockfile is broken again."],
+      // A line break other than LF ends the request's own clause.
+      ["indonesian-carriage-return", "Terjemahkan ke bahasa Korea\rThe lockfile is broken again."],
+      ["indonesian-line-separator", "Terjemahkan ke bahasa Korea\u2028Why is the lockfile broken again?"],
+      // A closing quote mark after the full stop ends the quoted English sentence.
+      ["indonesian-after-quoted-english", "'The lockfile is broken again.' Terjemahkan ke bahasa Korea."],
+      // A request in another script that quotes far more English than it holds.
+      [
+        "chinese-quoting-long-english",
+        "请把下面的内容翻译成韩语。The lockfile is broken again and the build fails when you run it, so please check what changed in the last commit and tell me why it broke.",
+      ],
+    ] as const) {
+      const root = createFixtureRoot(`response-language-${label}`);
+      const gateway = startGateway(() => fakeGatewayFinalText(translated));
+      try {
+        const result = await runFx(["ask", "--json", "--auto", "--no-save", prompt], {
+          cwd: root.workspace,
+          env: fixtureEnv(root, gateway, join(root.root, "trace.log")),
+          timeoutMs: 15_000,
+        });
+
+        expect({ label, code: result.code, stderr: result.stderr }).toEqual({ label, code: 0, stderr: "" });
+        expect(parseAskJson(result.stdout).output).toBe(translated);
+        expect(gateway.requestCount()).toBe(1);
+        expect(gateway.requests[0]!.body).not.toContain(
+          "The previous candidate used a different language",
+        );
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
     }
   });
 
@@ -5908,6 +6092,168 @@ describe("gateway stream lifecycle", () => {
       );
       expect(result.stderr).not.toContain("Unexpected");
       expect(result.stderr).not.toContain("error.Unexpected");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
+  test("an off shell termination test switch reports the command's real exit status without replaying effects", async () => {
+    const root = createFixtureRoot("terminal-indeterminate-switch-off");
+    const tracePath = join(root.root, "trace.log");
+    const effectPath = join(root.workspace, "command-effect.txt");
+    const callId = "terminal_indeterminate_off_1";
+    let observedResult = "";
+    let step = 0;
+    const gateway = startGateway((body) => {
+      switch (step++) {
+        case 0:
+          return fakeShellRun(
+            callId,
+            "printf 'effect\\n' >> command-effect.txt",
+            { timeout_ms: 30_000 },
+          );
+        case 1:
+          observedResult = toolResultOutput(body, callId);
+          return fakeGatewayFinalText("Real command status acknowledged without retry.");
+        default:
+          return new Response("unexpected request", { status: 500 });
+      }
+    });
+
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--yolo", "--no-save", "Run the mutation exactly once."],
+        {
+          cwd: root.workspace,
+          env: {
+            ...fixtureEnv(root, gateway, tracePath),
+            FX_TEST_COMMAND_INDETERMINATE_AFTER_EXIT: "0",
+          },
+          timeoutMs: 15_000,
+        },
+      );
+      const json = JSON.parse(result.stdout) as {
+        exit_code: number;
+        output: string;
+        tool_calls: Array<{
+          name: string;
+          status: string;
+          error?: { category?: string; code?: string };
+          command_result?: {
+            exit_code?: number;
+            termination_indeterminate?: boolean;
+          };
+        }>;
+      };
+
+      expect(result.code).toBe(0);
+      expect(json.exit_code).toBe(0);
+      expect(json.output).toContain("acknowledged without retry");
+      expect(gateway.requestCount()).toBe(2);
+      expect(readFileSync(effectPath, "utf8")).toBe("effect\n");
+      const observedSnapshot = JSON.parse(observedResult);
+      expect(observedSnapshot).toMatchObject({
+        state: "completed",
+        exit_code: 0,
+      });
+      expect(observedSnapshot).not.toHaveProperty("termination_indeterminate");
+      expect(observedResult).not.toContain("do not blindly rerun");
+      expect(json.tool_calls).toHaveLength(1);
+      expect(json.tool_calls[0]).toMatchObject({
+        name: "shell",
+        status: "success",
+        command_result: { exit_code: 0 },
+      });
+      expect(json.tool_calls[0].error).toBeUndefined();
+      const commandResult = json.tool_calls[0].command_result ?? {};
+      expect(commandResult).not.toHaveProperty("termination_indeterminate");
+      expect(readFileSync(tracePath, "utf8")).not.toContain(
+        "command termination became indeterminate",
+      );
+      expect(result.stderr).not.toContain("Unexpected");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
+  test("an off shell output test switch reports the command's real output without replaying effects", async () => {
+    const root = createFixtureRoot("shell-incomplete-switch-off");
+    const tracePath = join(root.root, "trace.log");
+    const effectPath = join(root.workspace, "command-effect.txt");
+    const callId = "shell_incomplete_off_1";
+    let observedResult = "";
+    let step = 0;
+    const gateway = startGateway((body) => {
+      switch (step++) {
+        case 0:
+          return fakeShellRun(
+            callId,
+            "printf 'effect\\n' >> command-effect.txt; printf 'partial output\\n'",
+            { timeout_ms: 30_000 },
+          );
+        case 1:
+          observedResult = toolResultOutput(body, callId);
+          return fakeGatewayFinalText("Real command output acknowledged without retry.");
+        default:
+          return new Response("unexpected request", { status: 500 });
+      }
+    });
+
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--yolo", "--no-save", "Run the mutation exactly once."],
+        {
+          cwd: root.workspace,
+          env: {
+            ...fixtureEnv(root, gateway, tracePath),
+            FX_TEST_COMMAND_OUTPUT_INCOMPLETE_AFTER_EXIT: "0",
+          },
+          timeoutMs: 15_000,
+        },
+      );
+      const json = JSON.parse(result.stdout) as {
+        exit_code: number;
+        output: string;
+        tool_calls: Array<{
+          name: string;
+          status: string;
+          error?: { category?: string; code?: string };
+          command_result?: {
+            exit_code?: number;
+            output_incomplete?: boolean;
+          };
+        }>;
+      };
+
+      expect(result.code).toBe(0);
+      expect(json.exit_code).toBe(0);
+      expect(json.output).toContain("acknowledged without retry");
+      expect(gateway.requestCount()).toBe(2);
+      expect(readFileSync(effectPath, "utf8")).toBe("effect\n");
+      const observedSnapshot = JSON.parse(observedResult);
+      expect(observedSnapshot).toMatchObject({
+        state: "completed",
+        exit_code: 0,
+      });
+      expect(observedSnapshot).not.toHaveProperty("output_incomplete");
+      expect(observedSnapshot).not.toHaveProperty("full_output_handle");
+      expect(observedResult).toContain("partial output");
+      expect(observedResult).not.toContain("do not blindly rerun");
+      expect(json.tool_calls).toHaveLength(1);
+      expect(json.tool_calls[0]).toMatchObject({
+        name: "shell",
+        status: "success",
+        command_result: { exit_code: 0 },
+      });
+      expect(json.tool_calls[0].error).toBeUndefined();
+      const commandResult = json.tool_calls[0].command_result ?? {};
+      expect(commandResult).not.toHaveProperty("output_incomplete");
+      expect(readFileSync(tracePath, "utf8")).not.toContain(
+        "command output drain incomplete",
+      );
+      expect(result.stderr).not.toContain("Unexpected");
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
@@ -7256,6 +7602,124 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     );
   }, 60_000);
 
+  test("a silent CPU-busy shell command reports still active in quiet_notice", async () => {
+    let sessionId = "";
+    await runQuietFixture(
+      "shell-quiet-still-active",
+      ["ask", "--json", "--yolo", "--no-save", "Run the silent CPU-busy command fixture."],
+      [
+        () => fakeShellRun("shell_cpu_busy_run", "while :; do :; done", { profile: "clean", yield_time_ms: 2_000 }),
+        (body) => {
+          const result = shellResult(body, "shell_cpu_busy_run");
+          sessionId = result.session_id ?? "";
+          expect(result.state).toBe("running");
+          expect(result.quiet_ms!).toBeGreaterThanOrEqual(QUIET_LIMIT_MS);
+          expect(result.quiet_notice).toContain("still active");
+          expect(result.quiet_notice).toContain("using CPU");
+          return shellStop("shell_cpu_busy_stop", sessionId);
+        },
+        (body) => {
+          expect(shellResult(body, "shell_cpu_busy_stop").state).toBe("stopped");
+          return fakeGatewayFinalText("Active quiet command checked.");
+        },
+      ],
+      "Active quiet command checked.",
+    );
+  }, 60_000);
+
+  test("a silent shell loop running short CPU-bound children reports still active in quiet_notice", async () => {
+    let sessionId = "";
+    const command = [
+      "python3 -c 'import time; end = time.monotonic() + 0.9\nwhile time.monotonic() < end: sum(range(50000))'",
+      "while :; do python3 -c 'sum(range(2000000))'; done",
+    ].join("; ");
+    await runQuietFixture(
+      "shell-quiet-child-cpu-still-active",
+      ["ask", "--json", "--yolo", "--no-save", "Run the silent child CPU loop fixture."],
+      [
+        () =>
+          fakeShellRun(
+            "shell_child_cpu_run",
+            command,
+            { profile: "clean", yield_time_ms: 2_000 },
+          ),
+        (body) => {
+          const result = shellResult(body, "shell_child_cpu_run");
+          sessionId = result.session_id ?? "";
+          expect(result.state).toBe("running");
+          expect(result.quiet_ms!).toBeGreaterThanOrEqual(QUIET_LIMIT_MS);
+          expect(result.quiet_notice).toContain("still active");
+          expect(result.quiet_notice).toContain("using CPU");
+          return shellStop("shell_child_cpu_stop", sessionId);
+        },
+        (body) => {
+          expect(shellResult(body, "shell_child_cpu_stop").state).toBe("stopped");
+          return fakeGatewayFinalText("Child CPU quiet command checked.");
+        },
+      ],
+      "Child CPU quiet command checked.",
+    );
+  }, 60_000);
+
+  test("a silent CPU-busy direct read-only command reports still active in quiet_notice", async () => {
+    const directLimitMs = 400;
+    let sessionId = "";
+    const root = createFixtureRoot("shell-direct-quiet-active");
+    const { gateway, failures } = scriptedGateway([
+      () => fakeShellRun("direct_cpu_busy_run", "git diff --check", { profile: "clean", yield_time_ms: 800 }),
+      (body) => {
+        const result = shellResult(body, "direct_cpu_busy_run");
+        expect(result.state).toBe("running");
+        expect(result.quiet_ms!).toBeGreaterThanOrEqual(directLimitMs);
+        expect(result.quiet_notice).toContain("still active");
+        expect(result.quiet_notice).toContain("using CPU");
+        sessionId = result.session_id ?? "";
+        expect(sessionId.length).toBeGreaterThan(0);
+        return shellStop("direct_cpu_busy_stop", sessionId);
+      },
+      (body) => {
+        const stopped = shellResult(body, "direct_cpu_busy_stop");
+        expect(stopped).toBeDefined();
+        expect(stopped.session_id).toBe(sessionId);
+        return fakeGatewayFinalText("Direct active quiet command checked.");
+      },
+    ]);
+    try {
+      const runGit = (args: string[]) => {
+        const res = Bun.spawnSync(["git", ...args], { cwd: root.workspace, stdout: "pipe", stderr: "pipe" });
+        expect(res.exitCode, res.stderr.toString()).toBe(0);
+      };
+      runGit(["init", "-q"]);
+      runGit(["config", "user.email", "test@example.com"]);
+      runGit(["config", "user.name", "Test"]);
+      const leftBlock = Array.from({ length: 150_000 }, (_, i) => `L${String(i).padStart(6, "0")}\n`).join("");
+      const rightBlock = Array.from({ length: 150_000 }, (_, i) => `R${String(i).padStart(6, "0")}\n`).join("");
+      const leftFile = leftBlock.repeat(10);
+      const rightFile = rightBlock.repeat(10);
+      for (let idx = 0; idx < 4; idx += 1) {
+        writeFileSync(join(root.workspace, `big-${idx}.txt`), leftFile);
+      }
+      runGit(["add", "big-0.txt", "big-1.txt", "big-2.txt", "big-3.txt"]);
+      runGit(["commit", "-q", "-m", "init"]);
+      for (let idx = 0; idx < 4; idx += 1) {
+        writeFileSync(join(root.workspace, `big-${idx}.txt`), rightFile);
+      }
+
+      const result = await runFx(
+        ["ask", "--json", "--auto", "--no-save", "Run the silent CPU-busy direct command fixture."],
+        { cwd: root.workspace, env: quietEnv(root, gateway, directLimitMs), timeoutMs: 40_000 },
+      );
+      expect(failures).toEqual([]);
+      expect(result.code, result.stderr).toBe(0);
+      expect(parseAskJson(result.stdout).output).toContain("Direct active quiet command checked.");
+      expect(readFileSync(join(root.root, "trace.log"), "utf8")).toContain("authority=direct_only route=direct_read_only");
+      expect(gateway.requestCount()).toBe(3);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
   test("shell keeps a detached daemon across calls and stops same-session jobs", async () => {
     const root = createFixtureRoot("shell-detached-daemon");
     const tracePath = join(root.root, "trace.log");
@@ -8435,7 +8899,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     const pidPath = join(root.workspace, "active-command.pid");
     const command = [
       'trap "" TERM',
-      `printf "%s %s" "$$" "$PPID" > ${JSON.stringify(pidPath)}`,
+      // Written whole, so the poll below never reads an empty file.
+      `printf "%s %s" "$$" "$PPID" > ${JSON.stringify(`${pidPath}.$$.tmp`)} && mv ${JSON.stringify(`${pidPath}.$$.tmp`)} ${JSON.stringify(pidPath)}`,
       "while :; do sleep 1; done",
     ].join("; ");
     const gateway = startGateway(() =>
@@ -9350,7 +9815,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         });
         await tui.waitForComposer(15_000);
         await tui.sendText("FIRST_PROMPT_COMPACTION_SENTINEL");
-        await tui.waitForPane((pane) => pane.includes("FIRST_REPLY_COMPACTION_SENTINEL") && turnSettled(pane), 15_000);
+        await tui.waitForReplyAndTurnEnd("FIRST_REPLY_COMPACTION_SENTINEL", 15_000);
         await tui.sendText("SECOND_PROMPT_COMPACTION_SENTINEL");
         await tui.waitForPane(
           (pane) =>
@@ -9372,7 +9837,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
 
         const compactionStderrPath = join(root.root, "compaction-stderr.log");
         tui = await TmuxSession.create({
-          cmd: `${FX_BIN} --resume ${sessionId}`,
+          cmd: `${shellQuote(FX_BIN)} --resume ${sessionId}`,
           cwd: root.workspace,
           env: fixtureEnv(root, gateway, tracePath),
           stderrPath: compactionStderrPath,
@@ -9499,7 +9964,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
 
         const resumedStderrPath = join(root.root, "resumed-stderr.log");
         tui = await TmuxSession.create({
-          cmd: `${FX_BIN} --resume ${sessionId}`,
+          cmd: `${shellQuote(FX_BIN)} --resume ${sessionId}`,
           cwd: root.workspace,
           env: fixtureEnv(root, gateway, tracePath),
           stderrPath: resumedStderrPath,
@@ -9679,7 +10144,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           await tui.waitForPane(() => paneExitMatches(tui!.paneStatus(), 0), 15000);
           expect(readFileSync(stderrPath, "utf8")).toBe("");
           await tui.kill();
-          tui = await TmuxSession.create({ cmd: `${FX_BIN} --resume ${sessionId}`, cwd: root.workspace, env, stderrPath, remainOnExit: true });
+          tui = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume ${sessionId}`, cwd: root.workspace, env, stderrPath, remainOnExit: true });
           await tui.waitForPane((text) => hasEmptyComposer(text) && text.includes("WAITER_REPORT_NOTED"), 15000);
           expect(restartReport).toMatch(/\\"outcome\\":\\"cancelled\\"/);
           await tui.sendText("Continue without repeating cancelled work.");
@@ -10031,7 +10496,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       // The notices carry the module's wording, never the provider's detail.
       expect(result.stderr).toMatch(/^\[notice\] Gateway error · next try in 1s · attempt 1$/m);
       expect(result.stderr).toMatch(/^\[notice\] Gateway error · next try in 2s · attempt 2$/m);
-      expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying · attempt 3$/m);
+      expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying \(try 3\)$/m);
       expect(result.stderr).not.toContain("turn route failure");
       expect(result.stdout).toContain("Recovered in ask turn.");
       expect(gateway.requestCount()).toBe(3);
@@ -10149,7 +10614,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           /^\[notice\] Connection lost · next try in 1s · attempt 1$/m,
         );
         expect(result.stderr).toMatch(
-          /^\[notice\] Connection lost · retrying · attempt 2$/m,
+          /^\[notice\] Connection lost · retrying \(try 2\)$/m,
         );
         expect(json.exit_code).toBe(0);
         expect(json.output).toBe(expectedOutput);
@@ -10301,6 +10766,176 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     }
   }, 60_000);
 
+  const canDropLoopbackPackets = spawnSync("sudo", ["-n", "iptables", "-S", "INPUT"]).status === 0;
+
+  test.skipIf(!canDropLoopbackPackets)(
+    "default fx ask resends on a new connection when the pooled one stops acknowledging the request",
+    async () => {
+      const expectedOutput = "Answered on a new connection.";
+      const toolCallBody = await fakeGatewayToolCall("read_notes", "read_file", {
+        path: "notes.txt",
+      }).text();
+      const finalBody = await fakeGatewayFinalText(expectedOutput).text();
+
+      const root = createFixtureRoot("unacked-pooled-connection");
+      const tracePath = join(root.root, "trace.log");
+      writeFileSync(join(root.workspace, "notes.txt"), "pooled connection fixture\n");
+      const sockets = new Set<Socket>();
+      const requestSockets = new Set<Socket>();
+      let connections = 0;
+      let requests = 0;
+      let socketFailure: Error | undefined;
+      let serverPort = 0;
+      let iptablesRuleArgs: string[] | undefined;
+
+      const server = createServer((socket) => {
+        sockets.add(socket);
+        socket.on("close", () => sockets.delete(socket));
+        socket.on("error", (error) => {
+          socketFailure ??= error;
+        });
+        connections += 1;
+
+        let request = Buffer.alloc(0);
+        let requestHandled = false;
+        socket.on("data", (chunk) => {
+          requestSockets.add(socket);
+          if (requestHandled) return;
+          if (request.length + chunk.length > 1024 * 1024) {
+            socketFailure ??= new Error("pooled connection fixture request exceeded 1 MiB");
+            socket.destroy();
+            return;
+          }
+          request = Buffer.concat([request, chunk]);
+          const headerEnd = request.indexOf("\r\n\r\n");
+          if (headerEnd < 0) return;
+          const headers = request.subarray(0, headerEnd).toString("utf8");
+          const lengthMatch = /\r\ncontent-length:\s*(\d+)/i.exec(`\r\n${headers}`);
+          const contentLength = lengthMatch ? Number.parseInt(lengthMatch[1]!, 10) : 0;
+          if (request.length < headerEnd + 4 + contentLength) return;
+
+          requestHandled = true;
+          requests += 1;
+          if (requests === 1) {
+            const clientPort = socket.remotePort;
+            if (clientPort === undefined) {
+              socketFailure ??= new Error("missing socket.remotePort");
+              socket.destroy();
+              return;
+            }
+            // Drop only fx's packets on this connection: the reply still arrives, but fx's next request is never acknowledged.
+            const args = [
+              "INPUT",
+              "-i",
+              "lo",
+              "-p",
+              "tcp",
+              "--sport",
+              String(clientPort),
+              "--dport",
+              String(serverPort),
+              "-j",
+              "DROP",
+            ];
+            try {
+              execFileSync("sudo", ["-n", "iptables", "-I", ...args]);
+            } catch (error) {
+              socketFailure ??= error instanceof Error ? error : new Error(String(error));
+              socket.destroy();
+              return;
+            }
+            iptablesRuleArgs = args;
+            socket.write(
+              "HTTP/1.1 200 OK\r\n" +
+                "Content-Type: text/event-stream\r\n" +
+                `Content-Length: ${Buffer.byteLength(toolCallBody)}\r\n\r\n` +
+                toolCallBody,
+            );
+            return;
+          }
+          socket.end(
+            "HTTP/1.1 200 OK\r\n" +
+              "Content-Type: text/event-stream\r\n" +
+              `Content-Length: ${Buffer.byteLength(finalBody)}\r\n` +
+              "Connection: close\r\n\r\n" +
+              finalBody,
+          );
+        });
+      });
+
+      let bodyPassed = false;
+      try {
+        await new Promise<void>((resolve, reject) => {
+          server.once("error", reject);
+          server.listen(0, "127.0.0.1", resolve);
+        });
+        const address = server.address();
+        if (address === null || typeof address === "string") {
+          throw new Error("missing pooled connection fixture address");
+        }
+        serverPort = address.port;
+
+        const result = await runFx(
+          ["ask", "--json", "--auto", "--no-save", "Read notes.txt, then answer."],
+          {
+            cwd: root.workspace,
+            env: {
+              FX_SOUND: "0",
+              HOME: root.home,
+              AI_GATEWAY_API_KEY: "fake-gateway-lifecycle-key",
+              VERCEL_OIDC_TOKEN: undefined,
+              FX_TEST_GATEWAY_CHAT_URL:
+                `http://127.0.0.1:${address.port}/v1/ai/chat/completions`,
+              FX_MODEL: MODEL,
+              FX_TRACE_LOG: tracePath,
+              FX_TRACE_SCOPES: "agent,core,gateway,stream",
+            },
+            timeoutMs: 120_000,
+          },
+        );
+        const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+        expect(socketFailure).toBeUndefined();
+        expect(result.timedOut).toBe(false);
+        expect(result.code).toBe(0);
+        const json = parseAskJson(result.stdout);
+
+        expect(json.exit_code).toBe(0);
+        expect(json.output).toContain(expectedOutput);
+        expect(json.recovery).toEqual({ state: "recovered", attempt: 2, cause: "dropped" });
+        expect(result.elapsedMs).toBeGreaterThanOrEqual(40_000);
+        expect(result.elapsedMs).toBeLessThan(90_000);
+        expect(connections).toBeGreaterThanOrEqual(2);
+        expect(requests).toBe(2);
+        expect(requestSockets.size).toBe(2);
+        expect(trace).toContain("socket_err=ConnectionTimedOut");
+        bodyPassed = true;
+      } finally {
+        const ruleArgs = iptablesRuleArgs;
+        const ruleRemoval = ruleArgs
+          ? spawnSync("sudo", ["-n", "iptables", "-D", ...ruleArgs], { encoding: "utf8" })
+          : undefined;
+        for (const socket of sockets) socket.destroy();
+        if (server.listening) {
+          await new Promise<void>((resolve) => server.close(() => resolve()));
+        }
+        rmSync(root.root, { recursive: true, force: true });
+        if (ruleArgs && ruleRemoval && ruleRemoval.status !== 0) {
+          const cause =
+            ruleRemoval.stderr?.trim() ||
+            ruleRemoval.error?.message ||
+            (ruleRemoval.signal ? `killed by ${ruleRemoval.signal}` : `exit status ${ruleRemoval.status}`);
+          const message =
+            `could not remove the loopback DROP rule: ${cause}. ` +
+            `Remove it with: sudo iptables -D ${ruleArgs.join(" ")}`;
+          // A throw here would replace the body's own failure, so only report it then.
+          if (bodyPassed) throw new Error(message);
+          console.error(message);
+        }
+      }
+    },
+    150_000,
+  );
+
   test("default fx ask starts fresh network pacing after explicitly timed provider retries", async () => {
     const root = createFixtureRoot("mixed-provider-network-pacing");
     const tracePath = join(root.root, "trace.log");
@@ -10402,7 +11037,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       expect(result.stderr).toMatch(/^\[notice\] Gateway error · next try in 1s · attempt 1$/m);
       expect(result.stderr).toMatch(/^\[notice\] Gateway error · next try in 1s · attempt 5$/m);
       expect(result.stderr).toMatch(/^\[notice\] Connection lost · next try in 1s · attempt 6$/m);
-      expect(result.stderr).toMatch(/^\[notice\] Connection lost · retrying · attempt 7$/m);
+      expect(result.stderr).toMatch(/^\[notice\] Connection lost · retrying \(try 7\)$/m);
       expect(result.stderr).not.toMatch(/next try in (?:[2-9]|\d\d)s/);
       expect(connections).toBe(7);
       expect(requests).toBe(6);
@@ -11057,12 +11692,21 @@ async function selectAgent(session: TmuxSession, agent: string) {
   await session.waitForPane((pane) => pane.includes("Agents 1"), 15_000);
 }
 
+// Main's row for its message to subagent `name` once the message is sent:
+// "Started searcher" when it made the subagent, "Messaged searcher" after.
+function sentRow(name: string): RegExp {
+  return new RegExp(`^\\s*\\S+ (?:Started|Messaged) ${name}\\s*$`, "m");
+}
+
 // The person opens the subagent's own screen and types a task there, so its turn
 // is one the person started. A turn main started is answered by main and its
 // request is never lent; a turn the person typed still lends its approval to
 // main's screen, which is the path these tests keep
-// (`tests/tla/subagent/TuiParentApproval.tla` NoStaleLent).
+// (`tests/tla/subagent/TuiParentApproval.tla` NoStaleLent). Main starts `agent`
+// a moment after the prompt that asks it to, and until then Ctrl+X opens no
+// list: fx drops the key while only one agent is open.
 async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: string, task: string) {
+  await session.waitForPane((pane) => sentRow(agent).test(pane), 30_000);
   await showAgent(session, agent);
   await session.waitForPane((pane) => pane.includes(ready), 30_000);
   await session.sendText(task);
@@ -11120,7 +11764,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     let session: TmuxSession | null = null;
     try {
       session = await TmuxSession.create({
-        cmd: FX_BIN, cwd: root.workspace, isolated: true, remainOnExit: true, width: 120, height: 38, stderrPath: stderr,
+        cmd: shellQuote(FX_BIN), cwd: root.workspace, isolated: true, remainOnExit: true, width: 120, height: 38, stderrPath: stderr,
         env: { ...fixtureEnv(root, gateway, trace), FX_PERMISSION_MODE: "auto", FX_DISABLE_KEYCHAIN: "1", FX_SOUND: "0", FX_AUTO_UPGRADE: "0",
           FX_TRACE_SCOPES: "agent,tool,permission,subagent" },
       });
@@ -11138,7 +11782,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       await within(childReadBack.promise, 15_000, "the child to read notes.txt back");
       // The reply's last words show before its turn ends, so the wait also
       // holds for the turn's end before the composer and trace reads below.
-      await session.waitForPane((pane) => pane.includes("MAIN_SAW_SEARCHER_READY") && turnSettled(pane), 15_000);
+      await session.waitForReplyAndTurnEnd("MAIN_SAW_SEARCHER_READY", 15_000);
       await session.waitForStableComposer(15_000);
       expect(childRequests).toBe(3);
       const lines = readFileSync(trace, "utf8").split("\n").filter(line => line.includes("call_id=approval-search "));
@@ -11219,7 +11863,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     let session: TmuxSession | null = null;
     try {
       session = await TmuxSession.create({
-        cmd: FX_BIN, cwd: root.workspace, isolated: true, remainOnExit: true, width: 120, height: 38, stderrPath: stderr,
+        cmd: shellQuote(FX_BIN), cwd: root.workspace, isolated: true, remainOnExit: true, width: 120, height: 38, stderrPath: stderr,
         env: { ...fixtureEnv(root, gateway, trace), FX_PERMISSION_MODE: "yolo", FX_DISABLE_KEYCHAIN: "1", FX_SOUND: "0", FX_AUTO_UPGRADE: "0",
           FX_TRACE_SCOPES: "agent,tool,permission,subagent" },
       });
@@ -12504,16 +13148,32 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         !latestUserIsReport(request.body))!;
       const resumedChild = gateway.requests.find((request) =>
         !request.body.includes('"name":"subagent"') && promptText(request.body).includes(secondMessage))!;
-      const parentCatalog = taggedBlock(resumedParent.body, "toolbox");
-      const childCatalog = taggedBlock(resumedChild.body, "toolbox");
+      const firstParent = gateway.requests.find((request) =>
+        promptText(request.body).includes("RESUME_PERSISTENT_FIRST") &&
+        !promptText(request.body).includes("RESUME_PERSISTENT_SECOND") &&
+        !hasCurrentToolResult(request.body, "persistent_resume_one") &&
+        !latestUserIsReport(request.body))!;
+      const firstChild = gateway.requests.find((request) =>
+        !request.body.includes('"name":"subagent"') &&
+        promptText(request.body).includes(firstMessage) &&
+        !promptText(request.body).includes(secondMessage))!;
       expect(resumedParent.headers.get("ai-language-model-id")).toBe(smallModel);
       expect(resumedChild.headers.get("ai-language-model-id")).toBe(MODEL);
-      for (const catalog of [parentCatalog, childCatalog]) {
-        expect(catalog).not.toContain("original-workspace-only");
-        for (const name of skillNames) expect(catalog).toContain(`- ${name}:`);
+      // A resume, here in another workspace with a smaller model, sends the
+      // menu each conversation sent first, byte for byte, and the toolbox it
+      // holds now arrives as a change note at the end of the new turn
+      // (tests/tla/toolbox/Toolbox.tla MenuFixed and Informed, D103). The
+      // persistent child resumes its own saved conversation the same way.
+      for (const [first, resumed] of [[firstParent, resumedParent], [firstChild, resumedChild]] as const) {
+        const firstMenu = taggedBlock(first.body, "toolbox");
+        expect(firstMenu).toContain("- original-workspace-only:");
+        for (const name of skillNames) expect(firstMenu).not.toContain(name);
+        expect(taggedBlock(resumed.body, "toolbox")).toBe(firstMenu);
+        const turnEnd = contentText(gatewayRequest(resumed.body).prompt.at(-1)!.content);
+        expect(turnEnd).toContain("The toolbox now holds something other than the toolbox menu above lists.");
+        for (const name of skillNames) expect(turnEnd).toContain(name);
+        expect(turnEnd).not.toContain("original-workspace-only");
       }
-      // Each menu gives a skill one short line, so the two models' windows
-      // change it only when the budget forces a cut.
 
       const directChildResume = await runFx(
         [
@@ -13646,7 +14306,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       child.release("CHILD_REPORT_TEXT");
       await tui.waitForPane(() => /event=mail_posted .*mail=report delivery=joined/.test(trace()), 10000);
       parentHold.release!();
-      await tui.waitForPane((pane) => pane.includes("EMPTY_REPORT_ALL_DONE") && turnSettled(pane), 10000);
+      await tui.waitForReplyAndTurnEnd("EMPTY_REPORT_ALL_DONE", 10000);
 
       expect(childRequests).toBe(1);
       expect(parentBodies).toHaveLength(3);
@@ -13769,7 +14429,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         10000,
       );
       writeFileSync(paths.release, "");
-      await tui.waitForPane((pane) => pane.includes("EMPTY_HANDOFF_ALL_DONE") && turnSettled(pane), 10000);
+      await tui.waitForReplyAndTurnEnd("EMPTY_HANDOFF_ALL_DONE", 10000);
 
       expect(childRequests()).toBe(1);
       // The report takes the nudge's place, as one that waited in the
@@ -13819,7 +14479,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         10000,
       );
       writeFileSync(paths.release, "");
-      await tui.waitForPane((pane) => pane.includes("EMPTY_MESSAGE_ALL_DONE") && turnSettled(pane), 10000);
+      await tui.waitForReplyAndTurnEnd("EMPTY_MESSAGE_ALL_DONE", 10000);
 
       const next = parentBodies[2]!;
       expect(next).toContain("CHILD_MESSAGE_TEXT");
@@ -13911,7 +14571,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       secondHold.release!();
       await tui.waitForText("Continue with a follow-up prompt if needed.", 10000);
       writeFileSync(paths.release, "");
-      await tui.waitForPane((pane) => pane.includes("EMPTY_SECOND_REPORT_DONE") && turnSettled(pane), 10000);
+      await tui.waitForReplyAndTurnEnd("EMPTY_SECOND_REPORT_DONE", 10000);
 
       expect(parentBodies).toHaveLength(4);
       expect(parentBodies[3]).toContain("CHILD_REPORT_TEXT");
@@ -13940,7 +14600,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       tui = await startHandoffTui(root, gateway, paths);
       await tui.waitForStableComposer(15000);
       await tui.sendText("EMPTY_PLAIN_START");
-      await tui.waitForPane((pane) => pane.includes("EMPTY_PLAIN_ALL_DONE") && turnSettled(pane), 10000);
+      await tui.waitForReplyAndTurnEnd("EMPTY_PLAIN_ALL_DONE", 10000);
 
       expect(parentBodies).toHaveLength(2);
       expect(parentBodies[1]).toContain(EMPTY_REPLY_NUDGE);
@@ -14192,7 +14852,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(json.output).not.toContain("⚠ API error");
       expect(json.recovery).toEqual({ state: "recovered", attempt: 3, cause: "server" });
       expect(result.stderr).toMatch(/^\[notice\] Gateway error · next try in 1s · attempt 1$/m);
-      expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying · attempt 3$/m);
+      expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying \(try 3\)$/m);
       expect(result.stderr).not.toContain("route failure");
       expect(gateway.requestCount()).toBe(3);
       expect(trace).toContain("event=route_failure");
@@ -14284,6 +14944,173 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
   }, 20_000);
 
 
+  test("fx ask --json hints the shell tool when a model calls bash", async () => {
+    const root = createFixtureRoot("bash-tool-hint");
+    const tracePath = join(root.root, "trace.log");
+    const responses = [
+      fakeGatewayToolCall("bash_1", "bash", { command: "printf ok" }),
+      fakeGatewayFinalText("Recovered after bash hint."),
+    ];
+    const gateway = startGateway(() =>
+      responses.shift() ?? new Response("unexpected request", { status: 500 })
+    );
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--auto", "--no-save", "Run a command."],
+        {
+          cwd: root.workspace,
+          env: fixtureEnv(root, gateway, tracePath),
+          timeoutMs: 15_000,
+        },
+      );
+      const json = parseAskJson(result.stdout);
+
+      expect(result.code).toBe(0);
+      expect(json.exit_code).toBe(0);
+      expect(json.final_output).toBe("Recovered after bash hint.");
+      expect(gateway.requestCount()).toBe(2);
+      expect(gateway.requests[1]!.body).toContain("Unsupported tool: bash. Use shell instead.");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
+  test("fx ask --json with context false and stdio MCP hints the shell tool when a model calls bash", async () => {
+    const root = createFixtureRoot("bash-tool-hint-context-off-mcp");
+    const tracePath = join(root.root, "trace.log");
+    writeFileSync(join(root.workspace, ".fx.json"), JSON.stringify({ context: false }));
+    writeFileSync(
+      join(root.home, ".fx", "mcp.json"),
+      JSON.stringify({
+        mcp: {
+          fixture: {
+            type: "local",
+            command: [process.execPath, join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs")],
+            enabled: true,
+          },
+        },
+      }),
+    );
+    const responses = [
+      fakeGatewayToolCall("bash_ctx_off_1", "bash", { command: "printf ok" }),
+      fakeGatewayFinalText("Recovered after bash hint with context off."),
+    ];
+    const gateway = startGateway(() =>
+      responses.shift() ?? new Response("unexpected request", { status: 500 })
+    );
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--auto", "--no-save", "Run a command."],
+        {
+          cwd: root.workspace,
+          env: fixtureEnv(root, gateway, tracePath),
+          timeoutMs: 20_000,
+        },
+      );
+      const json = parseAskJson(result.stdout);
+
+      expect(result.code).toBe(0);
+      expect(json.exit_code).toBe(0);
+      expect(json.final_output).toBe("Recovered after bash hint with context off.");
+      expect(gateway.requestCount()).toBe(2);
+      expect(gateway.requests[1]!.body).toContain("Unsupported tool: bash. Use shell instead.");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test.skipIf(!tmuxAvailable())("TUI with context false and no MCP hints the shell tool when a model calls bash", async () => {
+    const root = createFixtureRoot("tui-bash-tool-hint-context-off");
+    const stderrPath = join(root.root, "stderr.log");
+    writeFileSync(join(root.workspace, ".fx.json"), JSON.stringify({ context: false }));
+    const responses = [
+      fakeGatewayToolCall("bash_tui_ctx_off_1", "bash", { command: "printf ok" }),
+      fakeGatewayFinalText("TUI_BASH_HINT_CONTEXT_OFF_DONE"),
+    ];
+    const gateway = startGateway(() =>
+      responses.shift() ?? new Response("unexpected request", { status: 500 })
+    );
+    let tui: TmuxSession | null = null;
+    try {
+      tui = await TmuxSession.create({
+        cwd: root.workspace,
+        env: {
+          ...fixtureEnv(root, gateway, join(root.root, "trace.log")),
+          FX_PERMISSION_MODE: "auto",
+        },
+        stderrPath,
+      });
+      await tui.waitForComposer(15_000);
+      await tui.sendText("Run a command.");
+      await tui.waitForPane(
+        (pane) => pane.includes("TUI_BASH_HINT_CONTEXT_OFF_DONE") && hasEmptyComposer(pane) && turnSettled(pane),
+        15_000,
+      );
+      expect(gateway.requestCount()).toBe(2);
+      expect(gateway.requests[1]!.body).toContain("Unsupported tool: bash. Use shell instead.");
+      await tui.sendText("/quit");
+      expect(await tui.waitForSessionEnd(10_000)).toBe(true);
+      tui = null;
+    } finally {
+      if (tui) await tui.kill();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test.skipIf(!tmuxAvailable())("TUI with context false and stdio MCP hints the shell tool when a model calls bash", async () => {
+    const root = createFixtureRoot("tui-bash-tool-hint-context-off-mcp");
+    const stderrPath = join(root.root, "stderr.log");
+    writeFileSync(join(root.workspace, ".fx.json"), JSON.stringify({ context: false }));
+    writeFileSync(
+      join(root.home, ".fx", "mcp.json"),
+      JSON.stringify({
+        mcp: {
+          fixture: {
+            type: "local",
+            command: [process.execPath, join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs")],
+            enabled: true,
+          },
+        },
+      }),
+    );
+    const responses = [
+      fakeGatewayToolCall("bash_tui_ctx_off_mcp_1", "bash", { command: "printf ok" }),
+      fakeGatewayFinalText("TUI_BASH_HINT_CONTEXT_OFF_MCP_DONE"),
+    ];
+    const gateway = startGateway(() =>
+      responses.shift() ?? new Response("unexpected request", { status: 500 })
+    );
+    let tui: TmuxSession | null = null;
+    try {
+      tui = await TmuxSession.create({
+        cwd: root.workspace,
+        env: {
+          ...fixtureEnv(root, gateway, join(root.root, "trace.log")),
+          FX_PERMISSION_MODE: "auto",
+        },
+        stderrPath,
+      });
+      await tui.waitForComposer(15_000);
+      await tui.sendText("Run a command.");
+      await tui.waitForPane(
+        (pane) => pane.includes("TUI_BASH_HINT_CONTEXT_OFF_MCP_DONE") && hasEmptyComposer(pane) && turnSettled(pane),
+        15_000,
+      );
+      expect(gateway.requestCount()).toBe(2);
+      expect(gateway.requests[1]!.body).toContain("Unsupported tool: bash. Use shell instead.");
+      await tui.sendText("/quit");
+      expect(await tui.waitForSessionEnd(10_000)).toBe(true);
+      tui = null;
+    } finally {
+      if (tui) await tui.kill();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
   test("model response recovery keeps retrying status failures past ten real requests", async () => {
     const root = createFixtureRoot("provider-attempt-budget");
     const tracePath = join(root.root, "trace.log");
@@ -14311,7 +15138,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(gateway.requestCount()).toBe(13);
       expect(json.recovery).toEqual({ state: "recovered", attempt: 13, cause: "server" });
       expect(result.stderr).toMatch(/^\[notice\] Gateway error · next try in 1s · attempt 1$/m);
-      expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying · attempt 13$/m);
+      expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying \(try 13\)$/m);
       // No attempt count is ever shown as a fraction of a limit.
       expect(result.stderr).not.toMatch(/attempt \d+\//);
     } finally {
@@ -14319,6 +15146,196 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       rmSync(root.root, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test("fx ask --json stops retrying 503 responses once the retry budget passes", async () => {
+    const root = createFixtureRoot("ask-retry-budget-503");
+    const tracePath = join(root.root, "trace.log");
+    const gateway = startGateway(() => unavailableResponse("1"));
+    const started = Date.now();
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--auto", "--no-save", "Stop retrying after the budget."],
+        {
+          cwd: root.workspace,
+          env: {
+            ...fixtureEnv(root, gateway, tracePath),
+            FX_TEST_RECOVERY_RETRY_BUDGET_MS: "1500",
+          },
+          timeoutMs: 8_000,
+        },
+      );
+      const elapsedMs = Date.now() - started;
+
+      expect(result.timedOut).toBe(false);
+      expect(result.code).toBe(1);
+      expect(elapsedMs).toBeLessThan(6_000);
+      const json = parseAskJson(result.stdout);
+      expect(json.exit_code).toBe(1);
+      expect(json.error).toBeUndefined();
+      expect(json.recovery).toEqual({
+        state: "failed",
+        attempt: 2,
+        cause: "server",
+      });
+      expect(result.stderr).toContain("fx ask: API request failed · HTTP 503 · provider temporarily unavailable");
+      expect(gateway.requestCount()).toBe(2);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  test("fx ask --json stops retrying provider_error events once the retry budget passes", async () => {
+    const root = createFixtureRoot("ask-retry-budget-provider-error");
+    const tracePath = join(root.root, "trace.log");
+    const gateway = startGateway(() => providerErrorResponse("always broken provider"));
+    const started = Date.now();
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--auto", "--no-save", "Stop retrying provider errors after the budget."],
+        {
+          cwd: root.workspace,
+          env: {
+            ...fixtureEnv(root, gateway, tracePath),
+            FX_TEST_RECOVERY_RETRY_BUDGET_MS: "1500",
+          },
+          timeoutMs: 8_000,
+        },
+      );
+      const elapsedMs = Date.now() - started;
+
+      expect(result.timedOut).toBe(false);
+      expect(result.code).toBe(1);
+      expect(elapsedMs).toBeLessThan(6_000);
+      const json = parseAskJson(result.stdout);
+      expect(json.exit_code).toBe(1);
+      expect(json.error).toBe("ModelError");
+      expect(json.recovery?.state).toBe("failed");
+      expect(json.recovery?.cause).toBe("server");
+      expect(json.recovery?.attempt).toBe(2);
+      expect(result.stderr).toContain("[notice] ⚠ Provider unavailable · provider_error: always broken provider · stopped after 2 attempts");
+      expect(gateway.requestCount()).toBe(2);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  test("fx ask --json exits when its own 503 retry budget expires even with a subagent running", async () => {
+    const root = createFixtureRoot("ask-retry-budget-503-with-subagent");
+    const tracePath = join(root.root, "trace.log");
+    let sawParentStartCall = false;
+    let sawChildRequest = false;
+    const gateway = startDynamicFakeGateway((body) => {
+      if (!body.includes('"name":"subagent"') && body.includes("Keep working while the gateway fails.")) {
+        sawChildRequest = true;
+      }
+      if (!sawParentStartCall && body.includes('"name":"subagent"') && !hasCurrentToolResult(body, "start_worker")) {
+        sawParentStartCall = true;
+        return fakeGatewayToolCall("start_worker", "subagent", {
+          request: {
+            action: "message",
+            agent: "worker",
+            message: "Keep working while the gateway fails.",
+          },
+        });
+      }
+      return unavailableResponse("1");
+    }, {
+      classifierDecision: "clear",
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+    });
+    const started = Date.now();
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--yolo", "Start a subagent and stop if retries run out."],
+        {
+          cwd: root.workspace,
+          env: {
+            ...fixtureEnv(root, gateway, tracePath),
+            FX_TEST_RECOVERY_RETRY_BUDGET_MS: "1500",
+          },
+          timeoutMs: 60_000,
+        },
+      );
+      const elapsedMs = Date.now() - started;
+
+      expect(result.timedOut).toBe(false);
+      expect(elapsedMs).toBeLessThan(15_000);
+      expect(sawChildRequest).toBe(true);
+      expect(result.code).toBe(1);
+      const json = parseAskJson(result.stdout);
+      expect(json.exit_code).toBe(1);
+      expect(json.error).toBeUndefined();
+      expect(json.recovery?.state).toBe("failed");
+      expect(json.recovery?.cause).toBe("server");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 75_000);
+
+  test("fx ask --json still waits for its subagent when a retried turn fails for a non-budget reason", async () => {
+    const root = createFixtureRoot("ask-retry-then-non-budget-fail-waits-subagent");
+    const tracePath = join(root.root, "trace.log");
+    let sawParentStartCall = false;
+    let parentFailures = 0;
+    let sawParentReportTurn = false;
+    let releaseChild: () => void = () => {};
+    const childHeld = new Promise<void>((resolve) => { releaseChild = resolve; });
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (!body.includes('"name":"subagent"') && body.includes("CHILD_AFTER_PARENT_ERROR")) {
+        await childHeld;
+        return fakeGatewayFinalText("CHILD_FINISHES_TASK");
+      }
+      if (body.includes("CHILD_FINISHES_TASK")) {
+        sawParentReportTurn = true;
+        return fakeGatewayFinalText("MAIN_AFTER_CHILD_REPORT");
+      }
+      if (!sawParentStartCall && body.includes('"name":"subagent"') && !hasCurrentToolResult(body, "start_worker")) {
+        sawParentStartCall = true;
+        return fakeGatewayToolCall("start_worker", "subagent", {
+          request: {
+            action: "message",
+            agent: "worker",
+            message: "CHILD_AFTER_PARENT_ERROR",
+          },
+        });
+      }
+      parentFailures += 1;
+      if (parentFailures === 1) return unavailableResponse("0");
+      return new Response(JSON.stringify({ error: { message: "bad request after retry" } }), {
+        status: 400,
+        headers: { "content-type": "application/json" },
+      });
+    }, {
+      classifierDecision: "clear",
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+    });
+    const released = (async () => {
+      if (await waitUntil(() => mainTurnsEnded(tracePath) >= 1, 20_000)) releaseChild();
+    })();
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--yolo", "Start a subagent, retry once, then fail with 400."],
+        {
+          cwd: root.workspace,
+          env: { ...fixtureEnv(root, gateway, tracePath), FX_TRACE_SCOPES: "worker" },
+          timeoutMs: 30_000,
+        },
+      );
+      await released;
+
+      expect(result.timedOut).toBe(false);
+      expect(sawParentReportTurn).toBe(true);
+      const json = parseAskJson(result.stdout);
+      expect(json.final_output).toBe("MAIN_AFTER_CHILD_REPORT");
+    } finally {
+      releaseChild();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 45_000);
 
   test("a retried model request leaves its recovery timeline in the session log", async () => {
     const root = createFixtureRoot("recovery-timeline");
@@ -15415,7 +16432,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         expect(trace).toContain("outcome_kind=assistant");
         // A stream that ends without its finish is a dropped connection.
         expect(result.stderr).toMatch(/^\[notice\] Connection lost · next try in 1s · attempt 1$/m);
-        expect(result.stderr).toMatch(/^\[notice\] Connection lost · retrying · attempt 2$/m);
+        expect(result.stderr).toMatch(/^\[notice\] Connection lost · retrying \(try 2\)$/m);
         expect(result.stderr).not.toContain("/10");
 
         const json = parseAskJson(result.stdout);
@@ -16001,7 +17018,7 @@ describe("request recovery across statuses and garbled streams", () => {
       expect(result.stdout).toContain("Recovered after every server error.");
       expect(gateway.requestCount()).toBe(4);
       expect(result.stderr).toMatch(/^\[notice\] Gateway error · next try in 1s · attempt 1$/m);
-      expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying · attempt 4$/m);
+      expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying \(try 4\)$/m);
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
@@ -17335,3 +18352,436 @@ test("a subagent started with its own model names that child model in its turn c
     rmSync(root.root, { recursive: true, force: true });
   }
 }, 45_000);
+
+test("a repeated subagent message with the same model and effort is delivered and completes", async () => {
+  const root = createFixtureRoot("subagent-repeat-same-settings");
+  const childModel = "anthropic/claude-opus-4.6";
+  let secondSendToolResult = "";
+  const sendWithSettings = (id: string, message: string) =>
+    fakeGatewaySse([
+      {
+        type: "tool-call",
+        toolCallId: id,
+        toolName: "subagent",
+        input: {
+          request: {
+            action: "message",
+            agent: "reviewer",
+            message,
+            model: childModel,
+            effort: "low",
+          },
+        },
+      },
+      finishWithUsage("tool-calls", 100, 10, 1),
+    ]);
+  const gateway = startDynamicFakeGateway((body) => {
+    if (!body.includes('"name":"subagent"')) {
+      if (body.includes("SECOND_REVIEW_TASK")) return fakeGatewayFinalText("REVIEW_TWO_DONE");
+      return fakeGatewayFinalText("REVIEW_ONE_DONE");
+    }
+    if (hasCurrentToolResult(body, "send_two")) {
+      secondSendToolResult = toolResultOutput(body, "send_two");
+      return fakeGatewayFinalText("SECOND_DISPATCHED");
+    }
+    const reports = allReports(body);
+    if (reports.some((report) => String(report.output).includes("REVIEW_TWO_DONE"))) {
+      return fakeGatewayFinalText("ALL_REVIEWS_DONE");
+    }
+    if (reports.some((report) => String(report.output).includes("REVIEW_ONE_DONE"))) {
+      return sendWithSettings("send_two", "SECOND_REVIEW_TASK");
+    }
+    if (hasCurrentToolResult(body, "send_one")) return fakeGatewayFinalText("FIRST_DISPATCHED");
+    return sendWithSettings("send_one", "FIRST_REVIEW_TASK");
+  }, {
+    classifierDecision: "clear",
+    models: [
+      { id: MODEL, type: "language", tags: ["tool-use"] },
+      { id: childModel, type: "language", tags: ["tool-use"] },
+    ],
+  });
+
+  try {
+    const result = await runFx(["ask", "--yolo", "--json", "--", "Send two tasks to reviewer with the same model and effort."], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, gateway, join(root.root, "trace.log")),
+      timeoutMs: 40_000,
+    });
+    expect(result.code).toBe(0);
+    expect(secondSendToolResult).toContain('"ok":true');
+    expect(secondSendToolResult).not.toContain("override_after_create");
+    const json = parseAskJson(result.stdout);
+    expect(json.final_output).toBe("ALL_REVIEWS_DONE");
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test("fx ask --json encodes control bytes in permission target resolution failure messages", async () => {
+  const root = createFixtureRoot("encode-permission-paths");
+  const tracePath = join(root.root, "trace.log");
+  writeFileSync(
+    join(root.home, ".fx", "settings.json"),
+    JSON.stringify({ permission_mode: "full-access" }),
+  );
+  const badPath = "/nonexistent_eb47_dir/x\u001b]0;rd\u0007";
+  const responses = [
+    fakeGatewayToolCall("read_bad_path_1", "read_file", { path: badPath }),
+    fakeGatewayFinalText("Saw encoded missing-path error."),
+  ];
+  const gateway = startGateway(() =>
+    responses.shift() ?? new Response("unexpected request", { status: 500 })
+  );
+  try {
+    const result = await runFx(
+      ["ask", "--json", "Read the missing path."],
+      {
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway, tracePath),
+        timeoutMs: 15_000,
+      },
+    );
+    expect(result.code, `stdout=${result.stdout}\nstderr=${result.stderr}`).toBe(0);
+    const json = parseAskJson(result.stdout);
+    expect(json.exit_code).toBe(0);
+    expect(json.output).toBe("Saw encoded missing-path error.");
+    expect(gateway.requestCount()).toBe(2);
+    const nextRequestBody = gateway.requests[1]!.body;
+    const toolOutput = toolResultOutput(nextRequestBody, "read_bad_path_1");
+    expect(toolOutput).not.toContain("\u001b");
+    expect(toolOutput).not.toContain("\u0007");
+    expect(toolOutput).toContain("Path not found: /nonexistent_eb47_dir/x&#x1b;]0;rd&#x07;");
+    expect(json.tool_calls).toContainEqual(
+      expect.objectContaining({ name: "read_file", status: "error" }),
+    );
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+});
+
+test("fx ask --json encodes control bytes once in grep_files and glob_files path failures", async () => {
+  const root = createFixtureRoot("encode-grep-glob-paths");
+  const tracePath = join(root.root, "trace.log");
+  writeFileSync(
+    join(root.home, ".fx", "settings.json"),
+    JSON.stringify({ permission_mode: "full-access" }),
+  );
+  mkdirSync(join(root.workspace, "bad\u001b\ndir"), { recursive: true });
+  mkdirSync(join(root.workspace, "escape"), { recursive: true });
+  const badGrepPath = "/nonexistent_eb47_dir/x\u001b]0;rd\nline2";
+  const responses = [
+    fakeGatewaySse([
+      { type: "tool-call", toolCallId: "grep_bad_path_1", toolName: "grep_files", input: { pattern: "needle", path: badGrepPath } },
+      { type: "tool-call", toolCallId: "glob_bad_path_1", toolName: "glob_files", input: { pattern: "../escape/*.zig", path: "bad\u001b\ndir" } },
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+    ]),
+    fakeGatewayFinalText("Saw encoded grep and glob errors."),
+  ];
+  const gateway = startGateway(() =>
+    responses.shift() ?? new Response("unexpected request", { status: 500 })
+  );
+  try {
+    const result = await runFx(
+      ["ask", "--json", "Search the paths."],
+      {
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway, tracePath),
+        timeoutMs: 15_000,
+      },
+    );
+    expect(result.code, `stdout=${result.stdout}\nstderr=${result.stderr}`).toBe(0);
+    const json = parseAskJson(result.stdout);
+    expect(json.exit_code).toBe(0);
+    expect(json.output).toBe("Saw encoded grep and glob errors.");
+    expect(gateway.requestCount()).toBe(2);
+    const nextRequestBody = gateway.requests[1]!.body;
+
+    const grepOutput = toolResultOutput(nextRequestBody, "grep_bad_path_1");
+    expect(grepOutput).not.toContain("\u001b");
+    expect(grepOutput).not.toContain("\n");
+    expect(grepOutput).not.toContain("&amp;#x1b;");
+    expect(grepOutput).not.toContain("&amp;#x0a;");
+    expect(grepOutput).toContain("Path not found: /nonexistent_eb47_dir/x&#x1b;]0;rd&#x0a;line2");
+
+    const globOutput = toolResultOutput(nextRequestBody, "glob_bad_path_1");
+    expect(globOutput).not.toContain("\u001b");
+    expect(globOutput).not.toContain("\n");
+    expect(globOutput).not.toContain("&amp;#x1b;");
+    expect(globOutput).not.toContain("&amp;#x0a;");
+    expect(globOutput).toContain("Unable to resolve glob search root: bad&#x1b;&#x0a;dir (PathOutsideWorkspace)");
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+});
+
+test("fx ask --json encodes control bytes and quotes across grep_files FIFO, web_fetch, web_search, and read_tool_result failures", async () => {
+  const root = createFixtureRoot("encode-four-tool-failures");
+  const tracePath = join(root.root, "trace.log");
+  writeFileSync(
+    join(root.home, ".fx", "settings.json"),
+    JSON.stringify({ permission_mode: "full-access" }),
+  );
+  const fifoName = 'bad\u001b[31m\u0007\n"pipe';
+  const fifoPath = join(root.workspace, fifoName);
+  const mkfifo = spawnSync("mkfifo", [fifoPath]);
+  expect(mkfifo.status, mkfifo.stderr?.toString() ?? "").toBe(0);
+
+  const badFetchKey = 'bad\u001b[31m\u0007\n"fetch';
+  const badSearchKey = 'bad\u001b[31m\u0007\n"search';
+  const badHandle = 'bad\u001b[31m\u0007\n"handle';
+  const responses = [
+    fakeGatewaySse([
+      { type: "tool-call", toolCallId: "grep_fifo_1", toolName: "grep_files", input: { pattern: "needle", path: fifoName } },
+      { type: "tool-call", toolCallId: "fetch_bad_key_1", toolName: "web_fetch", input: { url: "http://127.0.0.1:9/unused", [badFetchKey]: 1 } },
+      { type: "tool-call", toolCallId: "search_bad_key_1", toolName: "web_search", input: { query: "zig", [badSearchKey]: 1 } },
+      { type: "tool-call", toolCallId: "read_bad_handle_1", toolName: "read_tool_result", input: { handle: badHandle } },
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+    ]),
+    fakeGatewayFinalText("Saw all four encoded tool failures."),
+  ];
+  const gateway = startGateway(() =>
+    responses.shift() ?? new Response("unexpected request", { status: 500 })
+  );
+  try {
+    const result = await runFx(
+      ["ask", "--json", "Run all four failing tool calls."],
+      {
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway, tracePath),
+        timeoutMs: 15_000,
+      },
+    );
+    expect(result.code, `stdout=${result.stdout}\nstderr=${result.stderr}`).toBe(0);
+    const json = parseAskJson(result.stdout);
+    expect(json.exit_code).toBe(0);
+    expect(json.output).toBe("Saw all four encoded tool failures.");
+    expect(gateway.requestCount()).toBe(2);
+    const nextRequestBody = gateway.requests[1]!.body;
+
+    const grepOutput = toolResultOutput(nextRequestBody, "grep_fifo_1");
+    expect(grepOutput).not.toContain("\u001b");
+    expect(grepOutput).not.toContain("\u0007");
+    expect(grepOutput).not.toContain("\n");
+    expect(grepOutput).not.toContain('"');
+    expect(grepOutput).toContain("Not a regular file or directory: ");
+    expect(grepOutput).toContain("bad&#x1b;[31m&#x07;&#x0a;&quot;pipe");
+
+    const fetchOutput = toolResultOutput(nextRequestBody, "fetch_bad_key_1");
+    expect(fetchOutput).not.toContain("\u001b");
+    expect(fetchOutput).not.toContain("\u0007");
+    expect(fetchOutput).not.toContain("\n");
+    expect(fetchOutput).toContain('web_fetch field "bad&#x1b;[31m&#x07;&#x0a;&quot;fetch" is not allowed');
+
+    const searchOutput = toolResultOutput(nextRequestBody, "search_bad_key_1");
+    expect(searchOutput).not.toContain("\u001b");
+    expect(searchOutput).not.toContain("\u0007");
+    expect(searchOutput).not.toContain("\n");
+    expect(searchOutput).toContain('web_search field "bad&#x1b;[31m&#x07;&#x0a;&quot;search" is not supported');
+
+    const readOutput = toolResultOutput(nextRequestBody, "read_bad_handle_1");
+    expect(readOutput).not.toContain("\u001b");
+    expect(readOutput).not.toContain("\u0007");
+    expect(readOutput).not.toContain("\n");
+    expect(readOutput).not.toContain('"');
+    expect(readOutput).toContain("read_tool_result failed for handle bad&#x1b;[31m&#x07;&#x0a;&quot;handle:");
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+});
+
+test("fx ask --json reports unsupported tty shell as a failed tool result and continues", async () => {
+  const root = createFixtureRoot("unsupported-shell-tool-result");
+  const tracePath = join(root.root, "trace.log");
+  writeFileSync(
+    join(root.home, ".fx", "settings.json"),
+    JSON.stringify({ permission_mode: "full-access" }),
+  );
+  const responses = [
+    fakeGatewayToolCall("bad_shell_1", "shell", {
+      request: {
+        action: "run",
+        command: "echo hi",
+        tty: true,
+        shell: { kind: "executable", path: "/nonexistent_eb47_shell" },
+      },
+    }),
+    fakeGatewayToolCall("bad_shell_esc", "shell", {
+      request: {
+        action: "run",
+        command: "echo hi",
+        tty: true,
+        shell: { kind: "executable", path: "/nonexistent_eb47_shell\u001b]0;owned\u0007" },
+      },
+    }),
+    fakeGatewayFinalText("Saw unsupported shell error."),
+  ];
+  const gateway = startGateway(() =>
+    responses.shift() ?? new Response("unexpected request", { status: 500 })
+  );
+  try {
+    const result = await runFx(
+      ["ask", "--json", "Run echo hi with the unsupported shell."],
+      {
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway, tracePath),
+        timeoutMs: 15_000,
+      },
+    );
+    expect(result.code, `stdout=${result.stdout}\nstderr=${result.stderr}`).toBe(0);
+    const json = parseAskJson(result.stdout);
+    expect(json.exit_code).toBe(0);
+    expect(json.output).toBe("Saw unsupported shell error.");
+    expect(gateway.requestCount()).toBe(3);
+    const toolOutput = toolResultOutput(gateway.requests[1]!.body, "bad_shell_1");
+    expect(toolOutput).toContain("Unsupported shell");
+    expect(toolOutput).toContain("/nonexistent_eb47_shell");
+    expect(toolOutput).toContain("bash");
+    expect(toolOutput).toContain("zsh");
+    const escToolOutput = toolResultOutput(gateway.requests[2]!.body, "bad_shell_esc");
+    expect(escToolOutput).not.toContain("\u001b");
+    expect(escToolOutput).not.toContain("\u0007");
+    expect(escToolOutput).not.toContain("&amp;amp;");
+    expect(escToolOutput).not.toContain("&amp;#x1b;");
+    expect(escToolOutput).toContain("/nonexistent_eb47_shell&#x1b;]0;owned&#x07;");
+    expect(json.tool_calls).toContainEqual(
+      expect.objectContaining({ name: "shell", status: "error" }),
+    );
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+});
+
+test("subagent close with agents closes two subagents in one call and a later message starts a new one", async () => {
+  const root = createFixtureRoot("subagent-batch-close");
+  let alphaRuns = 0;
+  let waitCount = 0;
+  const gateway = startDynamicFakeGateway((body) => {
+    const latest = latestUserText(body);
+    if (latest.includes("RUN_ALPHA_ONE") && !latest.includes("Start alpha and beta")) {
+      alphaRuns += 1;
+      return fakeGatewayFinalText("ALPHA_ONE_DONE");
+    }
+    if (latest.includes("RUN_BETA_ONE") && !latest.includes("Start alpha and beta")) {
+      return fakeGatewayFinalText("BETA_ONE_DONE");
+    }
+    if (latest.includes("RUN_ALPHA_TWO") && !latest.includes("Start alpha and beta")) {
+      alphaRuns += 1;
+      const promptText = gatewayRequest(body).prompt.map((m) => contentText(m.content)).join("\n");
+      expect(promptText).not.toContain("RUN_ALPHA_ONE");
+      expect(promptText).not.toContain("ALPHA_ONE_DONE");
+      return fakeGatewayFinalText("ALPHA_TWO_DONE");
+    }
+    if (body.includes("ALPHA_TWO_DONE")) {
+      return fakeGatewayFinalText("BATCH_CLOSE_AND_REOPEN_OK");
+    }
+    if (hasToolResultAnywhere(body, "reopen-alpha")) {
+      return fakeGatewayToolCall(`wait-${++waitCount}`, "subagent", { action: "wait" });
+    }
+    if (hasToolResultAnywhere(body, "batch-close")) {
+      const closeOut = toolResultOutput(body, "batch-close");
+      expect(closeOut).toContain("Closed alpha.");
+      expect(closeOut).toContain("Closed beta.");
+      expect(closeOut).toContain("A later message to a closed name starts a new one.");
+      return fakeGatewayToolCall("reopen-alpha", "subagent", {
+        action: "message",
+        agent: "alpha",
+        message: "RUN_ALPHA_TWO",
+      });
+    }
+    if (body.includes("ALPHA_ONE_DONE") && body.includes("BETA_ONE_DONE")) {
+      return fakeGatewayToolCall("batch-close", "subagent", {
+        action: "close",
+        agents: ["alpha", "beta"],
+      });
+    }
+    if (hasToolResultAnywhere(body, "open-alpha") && hasToolResultAnywhere(body, "open-beta")) {
+      return fakeGatewayToolCall(`wait-${++waitCount}`, "subagent", { action: "wait" });
+    }
+    return fakeGatewaySse([
+      { type: "tool-call", toolCallId: "open-alpha", toolName: "subagent", input: { action: "message", agent: "alpha", message: "RUN_ALPHA_ONE" } },
+      { type: "tool-call", toolCallId: "open-beta", toolName: "subagent", input: { action: "message", agent: "beta", message: "RUN_BETA_ONE" } },
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool_use" } },
+    ]);
+  });
+
+  try {
+    const result = await runFx(["ask", "--json", "--full-access", "Start alpha and beta, close both, then reopen alpha."], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, gateway, join(root.root, "trace.log")),
+      timeoutMs: 30_000,
+    });
+    expect(result.code, result.stderr).toBe(0);
+    expect(parseAskJson(result.stdout).output).toContain("BATCH_CLOSE_AND_REOPEN_OK");
+    expect(alphaRuns).toBe(2);
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 45_000);
+
+test("symlink retarget mid-step explains why read_file did not run and lets the model reissue", async () => {
+  const root = createFixtureRoot("symlink-retarget-explain");
+  const tracePath = join(root.root, "trace.log");
+  mkdirSync(join(root.workspace, "old"), { recursive: true });
+  mkdirSync(join(root.workspace, "new"), { recursive: true });
+  writeFileSync(join(root.workspace, "old", "target.txt"), "OLD_SYMLINK_TARGET_PAYLOAD\n");
+  writeFileSync(join(root.workspace, "new", "target.txt"), "NEW_SYMLINK_TARGET_PAYLOAD\n");
+  symlinkSync("old", join(root.workspace, "link"), "dir");
+  const expectedReason =
+    "Not executed: the target of this call changed after this step was prepared. " +
+    "Reissue the call to run it on the current target.";
+  const responses = [
+    fakeGatewaySse([
+      {
+        type: "tool-call",
+        toolCallId: "retarget_shell",
+        toolName: "shell",
+        input: { request: { action: "run", command: "ln -sfn new link", profile: "clean" } },
+      },
+      {
+        type: "tool-call",
+        toolCallId: "retarget_read",
+        toolName: "read_file",
+        input: { path: "link/target.txt" },
+      },
+      {
+        type: "finish",
+        finishReason: { unified: "tool-calls", raw: "tool-calls" },
+      },
+    ]),
+    fakeGatewayToolCall("retarget_read_reissue", "read_file", { path: "link/target.txt" }),
+    fakeGatewayFinalText("retargeted read complete"),
+  ];
+  const gateway = startGateway(() =>
+    responses.shift() ?? new Response("unexpected request", { status: 500 })
+  );
+
+  try {
+    const result = await runFx(
+      ["ask", "--json", "--auto", "--no-save", "Switch the link and read the target."],
+      {
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway, tracePath),
+        timeoutMs: 15_000,
+      },
+    );
+
+    expect(result.code).toBe(0);
+    expect(gateway.requests).toHaveLength(3);
+    expect(toolResultOutput(gateway.requests[1]!.body, "retarget_read")).toBe(expectedReason);
+    expect(gateway.requests[1]!.body).not.toContain("OLD_SYMLINK_TARGET_PAYLOAD");
+    expect(gateway.requests[1]!.body).not.toContain("NEW_SYMLINK_TARGET_PAYLOAD");
+    expect(toolResultOutput(gateway.requests[2]!.body, "retarget_read_reissue")).toContain(
+      "NEW_SYMLINK_TARGET_PAYLOAD",
+    );
+    expect(parseAskJson(result.stdout).output).toContain("retargeted read complete");
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 20_000);

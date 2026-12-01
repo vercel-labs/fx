@@ -2,6 +2,7 @@ const std = @import("std");
 const managed_execution = @import("../execution/managed_execution.zig");
 const permission_request = @import("../permissions/permission_request.zig");
 const permission_prompter = @import("../permissions/permission_prompter.zig");
+const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const runtime_deps = @import("../agent/runtime/deps.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const agents = @import("../agents/agents.zig");
@@ -31,6 +32,11 @@ const unannounced_approval_feedback = "fx could not tell your parent about this 
 
 /// What a child reads when fx could not hold the request for an answer.
 const unheld_approval_feedback = "fx could not hold this request for your parent's answer, so it was refused.";
+
+/// What a child reads when the approval screen for its request could not
+/// open, so fx denied the request without asking (`failApprovalScreen` in
+/// `src/core/app/app_render_runtime.zig`).
+pub const unshown_approval_feedback = "fx could not show this request, so it was refused.";
 
 /// Decides one tool call against a subagent's live authority, resolved fresh
 /// from `resolver` for `child_id`. The child engine and child agents both use
@@ -269,6 +275,16 @@ test "a hosted agent's waiter wakes when the last hold lets go, or times out" {
     try std.testing.expect(hosted.waitReleased(5_000));
 }
 
+/// The grant a subagent's approval offers when the call offers none: its tool
+/// and target, under the shell approval epoch it was made in.
+fn offeredChildGrant(call_name: []const u8, target: []const u8) types.PermissionGrant {
+    return .{
+        .tool_name = @constCast(call_name),
+        .target_path = @constCast(target),
+        .shell_epoch = shell_snapshot.processOwner().approvalEpoch(),
+    };
+}
+
 pub const TurnContext = struct {
     alloc: Allocator,
     runtime: session.SessionRuntime,
@@ -500,10 +516,7 @@ pub const TurnContext = struct {
         const child_id = self.child_id orelse return error.ChildNotAttached;
         const work_id = self.active_work_id orelse return error.StaleRequest;
         const prepared = approval_registry_mod.preparedRequestFingerprint(request);
-        const grant = types.PermissionGrant{
-            .tool_name = @constCast(call.name),
-            .target_path = @constCast(request.command orelse call.name),
-        };
+        const grant = offeredChildGrant(call.name, request.command orelse call.name);
         var context = PermissionObservation{
             .turn = self,
             .stable_id = approval_registry_mod.stableApprovalId(
@@ -833,6 +846,124 @@ test "a subagent's tool calls are decided against its admission, whichever engin
         error.ChildNotAttached,
         resolveLiveToolActionFor(&resolver, "missing-child", null, arena.allocator(), .{ .id = "call-2", .name = "read_file", .arguments_json = "{}" }, home, "", .none),
     );
+}
+
+test "FXC-2119: resolveLiveToolActionFor distinguishes subagent shell run from interact and stop" {
+    const alloc = std.testing.allocator;
+    const Host = struct {
+        var current_rules: []types.PermissionRule = &.{};
+        fn resolve(_: ?*anyopaque, a: Allocator, _: []const u8) authority_mod.HostResolveError!authority_mod.HostAuthority {
+            return authority_mod.HostAuthority.capture(a, &.{"shell"}, &.{}, .{ .rules = current_rules }, &.{}) catch
+                return error.OutOfMemory;
+        }
+    };
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const home = parent.home;
+    const store = parent.stateStore();
+    {
+        var lock = store.acquireLock();
+        defer lock.release();
+        var registry = try store.load(alloc);
+        defer registry.deinit(alloc);
+        var work = child_state.ActiveWork{
+            .id = try alloc.dupe(u8, "work-1"),
+            .message = try alloc.dupe(u8, "run shell"),
+            .permission_mode = .ask,
+            .created_at_ms = 1,
+        };
+        defer work.deinit(alloc);
+        try registry.appendPersistent(alloc, "shell-child", "worker", "", work);
+        try store.save(alloc, registry);
+    }
+    var resolver = authority_mod.Resolver{
+        .children = &parent.children,
+        .root_id = parent.parent.id(),
+        .host = .{ .resolve_fn = Host.resolve },
+    };
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+
+    var rules_allow_term_deny_cmd = [_]types.PermissionRule{
+        .{ .permission = @constCast("terminal"), .pattern = @constCast("*"), .action = .allow },
+        .{ .permission = @constCast("run_command"), .pattern = @constCast("*"), .action = .deny },
+    };
+    Host.current_rules = &rules_allow_term_deny_cmd;
+    const run_target = try arena.allocator().print("{s}::echo hi", .{home});
+    const run_denied = try resolveLiveToolActionFor(
+        &resolver,
+        "shell-child",
+        null,
+        arena.allocator(),
+        .{ .id = "c-run", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"echo hi\"}" },
+        home,
+        run_target,
+        .command_cwd,
+    );
+    try std.testing.expectEqual(runtime_deps.LiveToolAuthorityDecision.deny, run_denied.decision);
+    const interact_allowed = try resolveLiveToolActionFor(
+        &resolver,
+        "shell-child",
+        null,
+        arena.allocator(),
+        .{ .id = "c-int", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"s1\",\"chars\":\"x\\n\"}" },
+        home,
+        "",
+        .none,
+    );
+    try std.testing.expectEqual(runtime_deps.LiveToolAuthorityDecision.allow, interact_allowed.decision);
+    const stop_allowed = try resolveLiveToolActionFor(
+        &resolver,
+        "shell-child",
+        null,
+        arena.allocator(),
+        .{ .id = "c-stop", .name = "shell", .arguments_json = "{\"action\":\"stop\",\"session_id\":\"s1\"}" },
+        home,
+        "",
+        .none,
+    );
+    try std.testing.expectEqual(runtime_deps.LiveToolAuthorityDecision.allow, stop_allowed.decision);
+
+    var rules_deny_term_allow_cmd = [_]types.PermissionRule{
+        .{ .permission = @constCast("terminal"), .pattern = @constCast("*"), .action = .deny },
+        .{ .permission = @constCast("run_command"), .pattern = @constCast("*"), .action = .allow },
+    };
+    Host.current_rules = &rules_deny_term_allow_cmd;
+    const run_allowed = try resolveLiveToolActionFor(
+        &resolver,
+        "shell-child",
+        null,
+        arena.allocator(),
+        .{ .id = "c-run-2", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"echo hi\"}" },
+        home,
+        run_target,
+        .command_cwd,
+    );
+    try std.testing.expectEqual(runtime_deps.LiveToolAuthorityDecision.allow, run_allowed.decision);
+    const interact_denied = try resolveLiveToolActionFor(
+        &resolver,
+        "shell-child",
+        null,
+        arena.allocator(),
+        .{ .id = "c-int-2", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"s1\",\"chars\":\"x\\n\"}" },
+        home,
+        "",
+        .none,
+    );
+    try std.testing.expectEqual(runtime_deps.LiveToolAuthorityDecision.deny, interact_denied.decision);
+    const stop_denied = try resolveLiveToolActionFor(
+        &resolver,
+        "shell-child",
+        null,
+        arena.allocator(),
+        .{ .id = "c-stop-2", .name = "shell", .arguments_json = "{\"action\":\"stop\",\"session_id\":\"s1\"}" },
+        home,
+        "",
+        .none,
+    );
+    try std.testing.expectEqual(runtime_deps.LiveToolAuthorityDecision.deny, stop_denied.decision);
 }
 
 test "a request whose note cannot be posted is refused at once and withdrawn" {
@@ -1285,4 +1416,14 @@ test "a refused stop answer ends a child's permission wait with the reason" {
     defer answered.deinit();
     try std.testing.expectEqual(types.ToolPermissionDecision.deny, answered.decision);
     try std.testing.expect(std.mem.find(u8, answered.feedback.?, "Your parent stopped you before answering this request") != null);
+}
+
+test "a subagent's approval offer records the shell epoch it was made under" {
+    shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+    shell_snapshot.processOwner().markDirty(.user_reload);
+
+    const grant = offeredChildGrant("run_command", "npm test");
+    try std.testing.expectEqual(@as(u64, 1), grant.shell_epoch);
+    try std.testing.expectEqualStrings("npm test", grant.target_path);
 }

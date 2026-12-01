@@ -42,6 +42,7 @@
 #   note-after-take      the idle note is decided after the next turn took the
 #                        waiting messages, so it says idle while a turn starts   IdleNoteHonest
 #   names-busy           a new subagent's start names every other open one      NamesTheIdle
+#   no-cap               a subagent's turn is continued past the hook's cap     ContinueCapped
 #
 # stop-message-before-idle.cfg and -before-names.cfg are fx before the idle
 # note: no report says its subagent is idle, and no start names any.
@@ -107,6 +108,10 @@
 #   wait-always-follows  wait says it follows whatever the mail does   WaitHonest
 #   lost-at-finish       a finished turn drops the mail left for it    NoneLost
 #   close-with-mail      a final boundary closes with mail unread      JoinsOpenTurn
+#   hangup-next-turn     the loop starts a turn after the terminal hung up  NoTurnAfterHangUp
+#
+# main-mail-hangup.cfg is fx ask with the terminal hang-up: a tool question
+# that finds it gone starts no turn after it (`HangUp`, `NoTurnAfterHangUp`).
 #
 # main-mail-commit.cfg is the design where the host commits a finished turn
 # in a step of its own, as the app's main loop does: mail that missed the
@@ -182,11 +187,35 @@
 #                 answered                                           deadlock
 #
 # No trace driver runs fx along it yet.
+#
+# The QuestionRoute configs:
+#
+# QuestionRoute models where a subagent's question goes (ask_user_question in
+# src/tools/agent/ask_user_question.zig, posted as the child's own message by
+# messageParent in tool_host.zig): to its parent, never the user. The parent
+# answers with a message back, relays it to its own parent, or, as main, asks
+# the user in its own box, with a nested child, a parent busy in a long tool,
+# Esc on the box, a stopped turn, a closed child, and a full mailbox.
+# question-route.cfg and question-route-deep.cfg are the design and must pass.
+# question-route-today.cfg is fx before it: the child's question opens a box
+# on the user's screen. Each question-route-mutation-*.cfg plants one defect,
+# and the rule it names must catch it:
+#
+#   route-to-main     a grandchild's question goes to main            QuestionsGoUp
+#   wrong-child       an answer goes to another open child             AnswersReachAsker
+#   silent-drop       a question fx cannot post is not read back       NoSilentLoss
+#   no-cap            a question is posted past the mailbox bound      MailboxBounded
+#   mail-after-close  a closed child keeps its mail                    ClosedHoldsNothing
+#   idle-only         mail reaches only an idle parent, so a busy one
+#                     never reads the question                        temporal
+#
+# QuestionRouteTrace.tla checks runs of the built fx against it;
+# tests/tla/drivers/subagent/question-route.test.ts runs them.
 
 set -eu
 
 cd "$(dirname "$0")"
-# shellcheck source=../lib/tlc.sh
+# shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
 . ../lib/tlc.sh
 
 tlc_verdicts "$@" <<'VERDICTS'
@@ -226,6 +255,7 @@ StopMessage stop-message-before-idle IdleNoteHonest
 StopMessage stop-message-before-names NamesTheIdle
 StopMessage stop-message-mutation-note-after-take IdleNoteHonest
 StopMessage stop-message-mutation-names-busy NamesTheIdle
+StopMessage stop-message-mutation-no-cap ContinueCapped
 MainMail main-mail -
 MainMail main-mail-acp -
 MainMail main-mail-today JoinsOpenTurn
@@ -241,6 +271,8 @@ MainMail main-mail-handoff -
 MainMail main-mail-mutation-nudge-blind NoNudgeWithMail
 MainMail main-mail-mutation-unbounded-wait WaitBounded
 MainMail main-mail-mutation-wait-behind NoPointlessWait
+MainMail main-mail-hangup -
+MainMail main-mail-mutation-hangup-next-turn NoTurnAfterHangUp
 QuietRelay quiet-relay -
 QuietRelay quiet-relay-deep -
 QuietRelay quiet-relay-mutation-relay-late-notice OnePerSpell
@@ -252,6 +284,7 @@ WaitNudge wait-nudge -
 WaitNudge wait-nudge-today deadlock
 WaitNudge wait-nudge-mutation-check-first deadlock
 ParentApproval parent-approval -
+ParentApproval parent-approval-acp -
 ParentApproval parent-approval-today deadlock
 ParentApproval parent-approval-mutation-final-answer Authority
 ParentApproval parent-approval-mutation-note-first NoLostApprove
@@ -259,12 +292,24 @@ ParentApproval parent-approval-mutation-early-stall FallbackOnlyAfterSeen
 ParentApproval parent-approval-mutation-no-fallback deadlock
 ParentApproval parent-approval-mutation-note-lost deadlock
 ParentApproval parent-approval-mutation-no-nudge deadlock
+ParentApproval parent-approval-mutation-acp-no-ask temporal
+QuestionRoute question-route -
+QuestionRoute question-route-deep -
+QuestionRoute question-route-today NoChildAsksUser
+QuestionRoute question-route-mutation-route-to-main QuestionsGoUp
+QuestionRoute question-route-mutation-wrong-child AnswersReachAsker
+QuestionRoute question-route-mutation-silent-drop NoSilentLoss
+QuestionRoute question-route-mutation-no-cap MailboxBounded
+QuestionRoute question-route-mutation-mail-after-close ClosedHoldsNothing
+QuestionRoute question-route-mutation-idle-only temporal
 # The TuiParentApproval configs:
 # The trial (step 3b) and a must break: the trial breaks NoStaleLent (a lent
 # copy outliving its wait), a breaks NoStalePrompt (the call frees its review).
 # a2, b and c must pass; c is the code in this change (the prompt owns its
 # copy, so NoStalePrompt holds by construction).
-# lend_routed, free_anyway and note_typed each break the rule named on its row.
+# lend_routed, free_anyway, note_typed and screen_worker each break the rule
+# named on its row. screen_worker is a screen that cannot open, submitting its
+# deny through the screen's own worker instead of the request's owner.
 # Two defects have no config because they cannot fail: no_withdraw (one request
 # per kid) and b_note_keeps_prompt (b's free guard waits on the prompt).
 # The simulate pair runs under ideal and non-ideal conditions.
@@ -280,6 +325,7 @@ TuiParentApproval tui-approval-design-b-person -
 TuiParentApproval tui-approval-mutant-lend-routed NoPersonPromptForParentRouted
 TuiParentApproval tui-approval-mutant-free-anyway NoStalePrompt
 TuiParentApproval tui-approval-mutant-note-typed TypedStaysWithPerson
+TuiParentApproval tui-approval-mutant-screen-worker NoAnswerToNonOwner
 TuiParentApproval tui-approval-simulate-ideal simulate -simulate num=20000 -depth 20 -seed 1
 TuiParentApproval tui-approval-simulate-nonideal simulate -simulate num=20000 -depth 20 -seed 1
 # The ViewWaits configs:

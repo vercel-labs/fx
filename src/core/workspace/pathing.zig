@@ -128,7 +128,8 @@ pub fn descriptorDevice(handle: std.Io.File.Handle) FileIdentityError!u64 {
             while (true) {
                 var native = std.mem.zeroes(std.c.Stat);
                 switch (std.c.errno(std.c.fstat(handle, &native))) {
-                    .SUCCESS => break :blk @intCast(native.dev),
+                    // Darwin's dev_t is a signed i32 (devfs reports negative values), so widen its bits.
+                    .SUCCESS => break :blk @as(u32, @bitCast(native.dev)),
                     .INTR => {},
                     .NOMEM => return error.SystemResources,
                     .MFILE => return error.ProcessFdQuotaExceeded,
@@ -181,7 +182,8 @@ pub fn directoryEntryDevice(
                     &native,
                     std.c.AT.SYMLINK_NOFOLLOW,
                 ))) {
-                    .SUCCESS => break :blk @intCast(native.dev),
+                    // Darwin's dev_t is a signed i32 (devfs reports negative values), so widen its bits.
+                    .SUCCESS => break :blk @as(u32, @bitCast(native.dev)),
                     .INTR => {},
                     .NOMEM => return error.SystemResources,
                     .MFILE => return error.ProcessFdQuotaExceeded,
@@ -1190,6 +1192,10 @@ test "pathInside preserves exact child empty-root and prefix semantics" {
     try std.testing.expect(pathInside("", ""));
     try std.testing.expect(!pathInside("", "/workspace"));
     try std.testing.expect(!pathInside("/workspace", "/workspace-evil/file.txt"));
+    try std.testing.expect(pathInside("/", "/anywhere"));
+    try std.testing.expect(!pathInside("/", "anywhere"));
+    try std.testing.expect(pathInside("/Users/example/repo/", "/Users/example/repo/sub"));
+    try std.testing.expect(!pathInside("/Users/example/repo", "/Users/example/repo2"));
 }
 
 fn writeTestFile(dir: std.Io.Dir, path: []const u8, content: []const u8) !void {
@@ -2386,4 +2392,23 @@ test "ensureParentDirectories creates missing absolute parent directories" {
 
     var parent = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), parent_path, .{});
     parent.close(io_mod.getIo());
+}
+
+test "FXC-2428: device helpers read /dev and /dev/zero without panicking on a negative Darwin dev_t" {
+    if (builtin_mod.target.os.tag != .macos) return error.SkipZigTest;
+    const zio = io_mod.getIo();
+    var root = try std.Io.Dir.openDirAbsolute(zio, "/", .{});
+    defer root.close(zio);
+    var dev = try std.Io.Dir.openDirAbsolute(zio, "/dev", .{});
+    defer dev.close(zio);
+    var zero = try std.Io.Dir.openFileAbsolute(zio, "/dev/zero", .{ .mode = .read_only });
+    defer zero.close(zio);
+
+    const dev_device = try descriptorDevice(dev.handle);
+    try std.testing.expectEqual(dev_device, try directoryEntryDevice(root, "dev"));
+    try std.testing.expectEqual(dev_device, try descriptorDevice(dev.handle));
+
+    const zero_device = try descriptorDevice(zero.handle);
+    try std.testing.expectEqual(zero_device, try directoryEntryDevice(dev, "zero"));
+    try std.testing.expectEqual(dev_device, zero_device);
 }

@@ -4,15 +4,16 @@
 const std = @import("std");
 const types = @import("../shared/types.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
+const monitor = @import("../monitor/monitor.zig");
 const change_tracker = @import("../workspace/change_tracker.zig");
 const context_contract = @import("../workspace/context_contract.zig");
 const diff = @import("../output/diff.zig");
 const approval_prompt = @import("../permissions/approval_prompt.zig");
 const question_prompt = @import("../agent/question_prompt.zig");
 const wait_card = @import("../agent/wait_card.zig");
-const submission_state = @import("../app/submission_state.zig");
+const submission_state = @import("../session/submission_state.zig");
 const session_runtime = @import("../session/session.zig");
-const session_persistence = @import("../app/session_persistence.zig");
+const session_persistence = @import("../session/session_persistence.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const child_run_mod = @import("child_run.zig");
 const profiles = @import("../profiles/profiles.zig");
@@ -62,6 +63,8 @@ pub const Agent = struct {
     pending_images: std.ArrayList(types.ImageAttachment) = .empty,
     next_image_id: usize = 1,
     managed_executions: managed_execution.Runtime = managed_execution.Runtime.init(std.heap.c_allocator),
+    /// Commands this agent started as monitors; they run in `managed_executions`.
+    monitors: monitor.Registry = .{},
     change_tracker: change_tracker.ChangeTracker = .{},
     context_snapshot: context_contract.GatheredContextSnapshot = .{},
     effort: types.ReasoningEffort = .auto,
@@ -75,6 +78,11 @@ pub const Agent = struct {
     total_web_search_requests: u64 = 0,
     /// A top-level instance, every one alike, or a subagent.
     role: Role = .instance,
+    /// Names this agent's screen for the app's whole run. Unlike the agent's
+    /// address, which an agent created after this one closes can take, no
+    /// later agent gets it again. 0 for the first instance; the app gives
+    /// every other agent the next number when it creates it.
+    screen_id: u64 = 0,
     /// Whether one of its turns was going when the host last looked, so the
     /// host can tell when one ends. Main loop only.
     was_working: bool = false,

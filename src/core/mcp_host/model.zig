@@ -161,20 +161,40 @@ pub const Catalog = struct {
     /// The has, validate, and call operations, for checks made outside a
     /// tool context.
     pub fn runtimeCapabilities(c: *Catalog) tool_mcp_runtime.RuntimeCapabilities {
-        return .{ .context = c, .has_tool = hasToolFn, .validate_tool = validateToolFn, .call_tool = callToolFn };
+        const ops = Operations(Catalog);
+        return .{ .context = c, .has_tool = ops.hasTool, .validate_tool = ops.validateTool, .call_tool = ops.callTool };
     }
 
-    /// Points a tool context's MCP operations at this catalog.
+    /// Points a tool context's MCP operations at this catalog. Every surface
+    /// gets its MCP answers through this and `wireVia`, and no other adapter.
     pub fn wire(c: *Catalog, tc: *tool_runtime.Context) void {
-        tc.mcp_ctx = c;
-        tc.mcp_has_tool = hasToolFn;
-        tc.mcp_access_changed = accessChangedFn;
-        tc.mcp_validate_tool = validateToolFn;
-        tc.mcp_call_tool = callToolFn;
-        tc.mcp_search_tools = searchToolsFn;
-        tc.mcp_tool_schema = toolSchemaFn;
-        tc.mcp_snapshot_tool = snapshotToolFn;
+        wireVia(Catalog, c, tc);
     }
+
+    /// `wire` for a source that may replace its host while contexts live, as
+    /// the terminal app does on a reload. Each operation asks `source` for the
+    /// catalog of the host it has when the operation runs, and gives it back
+    /// when the operation ends: `Source` has `pub fn acquireCatalog(*Source) ?*Catalog`
+    /// and `pub fn releaseCatalog(*Source, *Catalog) void`. With no catalog an
+    /// operation answers as a context with no MCP does.
+    pub fn wireVia(comptime Source: type, source: *Source, tc: *tool_runtime.Context) void {
+        const ops = Operations(Source);
+        tc.mcp_ctx = source;
+        tc.mcp_has_tool = ops.hasTool;
+        tc.mcp_access_changed = ops.accessChanged;
+        tc.mcp_validate_tool = ops.validateTool;
+        tc.mcp_call_tool = ops.callTool;
+        tc.mcp_search_tools = ops.searchTools;
+        tc.mcp_tool_schema = ops.toolSchema;
+        tc.mcp_snapshot_tool = ops.snapshotTool;
+    }
+
+    /// A catalog is its own source: it is always there, and nothing to give back.
+    fn acquireCatalog(c: *Catalog) ?*Catalog {
+        return c;
+    }
+
+    fn releaseCatalog(_: *Catalog, _: *Catalog) void {}
 
     pub fn hasTool(c: *Catalog, name: []const u8, access: Access) bool {
         if (!c.mayAllow(access)) return false;
@@ -248,7 +268,7 @@ pub const Catalog = struct {
             .ended => |e| if (e.outcome == .needs_auth) try c.runtime.refusedLogin(arena, server) else null,
             else => null,
         };
-        const result = render(arena, server, name, answer, max_tool_result_bytes, how, refused) catch |err| {
+        const result = render(arena, server, name, answer, max_tool_result_bytes, options.view, how, refused) catch |err| {
             if (observed) |call| call.end(.failure, @errorName(err));
             return err;
         };
@@ -466,11 +486,6 @@ pub const Catalog = struct {
             try servers.ensureUnusedCapacity(alloc, 1);
             servers.appendAssumeCapacity(.{
                 .name = try alloc.dupe(u8, s.name),
-                .source = s.source,
-                .scope = s.scope,
-                .connection_generation = l.generation,
-                .catalog_generation = l.generation,
-                .auth_generation = 0,
             });
             if (l.state != .loaded) continue;
             for (l.tools) |tool| {
@@ -883,7 +898,7 @@ const Asking = struct {
         };
         self.origin = origin;
         const signal = question.url_wait orelse {
-            const answer = try self.respond(alloc, origin, .{ .input_requests_json = question.input_requests_json }, question.server);
+            const answer = try self.respond(alloc, origin, .{ .input_requests_json = question.input_requests_json, .requests = question.requests }, question.server);
             return @constCast(answer);
         };
         // A surface with no Retry control (ACP) waits for the server alone.
@@ -943,9 +958,18 @@ fn statusOf(statuses: []const runtime_mod.Status, name: []const u8) ?runtime_mod
     return null;
 }
 
-fn render(arena: Allocator, server: []const u8, name: []const u8, answer: runtime_mod.CallResult, max_bytes: usize, how: SignIn, refused: ?[]const u8) !?tool_mcp_runtime.CallResult {
+fn render(arena: Allocator, server: []const u8, name: []const u8, answer: runtime_mod.CallResult, max_bytes: usize, view: tool_mcp_runtime.ResultView, how: SignIn, refused: ?[]const u8) !?tool_mcp_runtime.CallResult {
     const response = switch (answer) {
-        .result => |r| if (r.structured) |structured|
+        .result => |r| if (view == .as_sent)
+            return try tool_result.commandData(arena, .{
+                .server_name = server,
+                .tool_name = name,
+                .content_json = r.content,
+                .structured_json = r.structured,
+                .is_error = r.is_error,
+                .max_bytes = max_bytes,
+            })
+        else if (r.structured) |structured|
             try arena.print("{{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{{\"content\":{s},\"structuredContent\":{s},\"isError\":{s}}}}}", .{ r.content, structured, if (r.is_error) "true" else "false" })
         else
             try arena.print("{{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{{\"content\":{s},\"isError\":{s}}}}}", .{ r.content, if (r.is_error) "true" else "false" }),
@@ -962,6 +986,7 @@ fn render(arena: Allocator, server: []const u8, name: []const u8, answer: runtim
         .response = response,
         .max_tool_result_bytes = max_bytes,
         .protocol = .modern,
+        .view = view,
     });
 }
 
@@ -1030,39 +1055,66 @@ fn signInStep(alloc: Allocator, server: []const u8, how: SignIn) ![]u8 {
     };
 }
 
-fn catalog(raw: *anyopaque) *Catalog {
-    return @ptrCast(@alignCast(raw));
-}
+/// The operations `wire` installs, for contexts whose `mcp_ctx` is a `Source`.
+fn Operations(comptime Source: type) type {
+    return struct {
+        fn hasTool(raw: *anyopaque, name: []const u8, access: Access) bool {
+            const source = sourceOf(raw);
+            const c = source.acquireCatalog() orelse return false;
+            defer source.releaseCatalog(c);
+            return c.hasTool(name, access);
+        }
 
-fn hasToolFn(raw: *anyopaque, name: []const u8, access: Access) bool {
-    return catalog(raw).hasTool(name, access);
-}
+        fn accessChanged(raw: *anyopaque, access: Access) bool {
+            const source = sourceOf(raw);
+            const c = source.acquireCatalog() orelse return false;
+            defer source.releaseCatalog(c);
+            return c.accessChanged(access);
+        }
 
-fn accessChangedFn(raw: *anyopaque, access: Access) bool {
-    return catalog(raw).accessChanged(access);
-}
+        fn validateTool(raw: *anyopaque, arena: Allocator, name: []const u8, arguments_json: []const u8, access: Access) anyerror!tool_mcp_runtime.ValidationResult {
+            const source = sourceOf(raw);
+            const c = source.acquireCatalog() orelse return .not_available;
+            defer source.releaseCatalog(c);
+            return c.validateTool(arena, name, arguments_json, access);
+        }
 
-fn validateToolFn(raw: *anyopaque, arena: Allocator, name: []const u8, arguments_json: []const u8, access: Access) anyerror!tool_mcp_runtime.ValidationResult {
-    return catalog(raw).validateTool(arena, name, arguments_json, access);
-}
+        fn callTool(raw: *anyopaque, arena: Allocator, name: []const u8, arguments_json: []const u8, max_bytes: usize, options: tool_mcp_runtime.CallOptions) anyerror!?tool_mcp_runtime.CallResult {
+            const source = sourceOf(raw);
+            const c = source.acquireCatalog() orelse return null;
+            defer source.releaseCatalog(c);
+            return c.callTool(arena, name, arguments_json, max_bytes, options);
+        }
 
-fn callToolFn(raw: *anyopaque, arena: Allocator, name: []const u8, arguments_json: []const u8, max_bytes: usize, options: tool_mcp_runtime.CallOptions) anyerror!?tool_mcp_runtime.CallResult {
-    return catalog(raw).callTool(arena, name, arguments_json, max_bytes, options);
-}
+        fn searchTools(raw: *anyopaque, alloc: Allocator, request: tool_mcp_runtime.SearchRequest, rules: types.PermissionRuleSet, limits: context_limits.Values, access: Access, cancel: Cancel) anyerror!tool_mcp_runtime.SearchResult {
+            const source = sourceOf(raw);
+            const c = source.acquireCatalog() orelse return .{ .model_output = try alloc.dupe(u8, tool_mcp_runtime.unavailable_search_output) };
+            defer source.releaseCatalog(c);
+            return c.searchTools(alloc, request, rules, limits, access, cancel);
+        }
 
-fn searchToolsFn(raw: *anyopaque, alloc: Allocator, request: tool_mcp_runtime.SearchRequest, rules: types.PermissionRuleSet, limits: context_limits.Values, access: Access, cancel: Cancel) anyerror!tool_mcp_runtime.SearchResult {
-    return catalog(raw).searchTools(alloc, request, rules, limits, access, cancel);
-}
+        fn toolSchema(raw: *anyopaque, alloc: Allocator, name: []const u8, rules: types.PermissionRuleSet, limits: context_limits.Values, access: Access, cancel: Cancel) anyerror!?tool_mcp_runtime.ToolSchemaResult {
+            const source = sourceOf(raw);
+            const c = source.acquireCatalog() orelse return null;
+            defer source.releaseCatalog(c);
+            return c.toolSchema(alloc, name, rules, limits, access, cancel);
+        }
 
-fn toolSchemaFn(raw: *anyopaque, alloc: Allocator, name: []const u8, rules: types.PermissionRuleSet, limits: context_limits.Values, access: Access, cancel: Cancel) anyerror!?tool_mcp_runtime.ToolSchemaResult {
-    return catalog(raw).toolSchema(alloc, name, rules, limits, access, cancel);
-}
+        fn snapshotTool(raw: *anyopaque, alloc: Allocator, name: []const u8, known_binding: Binding, rules: types.PermissionRuleSet, limits: context_limits.Values, access: Access) anyerror!tool_mcp_runtime.DefinitionSnapshot {
+            const source = sourceOf(raw);
+            const c = source.acquireCatalog() orelse return .unavailable;
+            defer source.releaseCatalog(c);
+            return c.snapshotToolDefinition(alloc, name, known_binding, rules, limits, access);
+        }
 
-fn snapshotToolFn(raw: *anyopaque, alloc: Allocator, name: []const u8, known_binding: Binding, rules: types.PermissionRuleSet, limits: context_limits.Values, access: Access) anyerror!tool_mcp_runtime.DefinitionSnapshot {
-    return catalog(raw).snapshotToolDefinition(alloc, name, known_binding, rules, limits, access);
+        fn sourceOf(raw: *anyopaque) *Source {
+            return @ptrCast(@alignCast(raw));
+        }
+    };
 }
 
 const testing = std.testing;
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const Fixture = @import("fake_server.zig").Fixture;
 const login_words = @import("login_words.zig");
 const tool_lookup = @import("../mcp/tool_lookup.zig");
@@ -1455,7 +1507,7 @@ fn failureWith(code: i64, message: []const u8, data: ?[]const u8) runtime_mod.Ca
 }
 
 fn renderedFailure(a: Allocator, code: i64, message: []const u8, data: ?[]const u8, max_bytes: usize) ![]const u8 {
-    const out = (try render(a, "srv", "mcp_srv_tool", failureWith(code, message, data), max_bytes, .terminal, null)).?;
+    const out = (try render(a, "srv", "mcp_srv_tool", failureWith(code, message, data), max_bytes, .as_sent, .terminal, null)).?;
     try testing.expectEqual(tool_mcp_runtime.CallStatus.protocol_failure, out.status);
     return out.model_output;
 }
@@ -1537,9 +1589,141 @@ test "what the model got before stays the same: an error without data, a -32042,
     // A message with escapes is still the server's text, written as text.
     try testing.expectEqualStrings("MCP protocol error -32603: line one\nline two", try renderedFailure(a, -32603, "\"line one\\nline two\"", null, 4096));
     try testing.expectEqualStrings("MCP protocol error -32042: URL elicitation required", try renderedFailure(a, -32042, "\"URL elicitation required\"", null, 4096));
-    const ok = (try render(a, "srv", "mcp_srv_tool", .{ .result = .{ .content = "[{\"type\":\"text\",\"text\":\"hi\"}]", .structured = null, .is_error = false } }, 4096, .terminal, null)).?;
+    const ok = (try render(a, "srv", "mcp_srv_tool", .{ .result = .{ .content = "[{\"type\":\"text\",\"text\":\"hi\"}]", .structured = null, .is_error = false } }, 4096, .model, .terminal, null)).?;
     try testing.expectEqual(tool_mcp_runtime.CallStatus.success, ok.status);
     try testing.expectEqualStrings("{\"server\":\"srv\",\"tool\":\"mcp_srv_tool\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"isError\":false}}", ok.model_output);
+}
+
+/// The bridge's limit on one result (`src/core/tooling/mcp_call_capability.zig` `max_result_bytes`).
+const command_result_bytes: usize = 16 * 1024 * 1024;
+
+const CommandCase = struct {
+    content: []const u8,
+    structured: ?[]const u8 = null,
+    is_error: bool = false,
+    max_bytes: usize = command_result_bytes,
+    status: tool_mcp_runtime.CallStatus = .success,
+    data: []const u8,
+};
+
+fn expectCommandData(a: Allocator, case: CommandCase) !void {
+    const got = (try render(a, "srv", "mcp_srv_tool", .{ .result = .{ .content = case.content, .structured = case.structured, .is_error = case.is_error } }, case.max_bytes, .as_sent, .terminal, null)).?;
+    try testing.expectEqualStrings(case.data, got.model_output);
+    try testing.expectEqual(case.status, got.status);
+}
+
+test "a command gets the structured content, else the text items, else the whole result" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectCommandData(a, .{ .content = "[{\"type\":\"text\",\"text\":\"hi\"}]", .data = "hi\n" });
+    try expectCommandData(a, .{ .content = "[{\"type\":\"text\",\"text\":\"first\"},{\"type\":\"image\",\"data\":\"iVBORw0KGgo=\",\"mimeType\":\"image/png\"},{\"type\":\"text\",\"text\":\"second\\n\"}]", .data = "first\nsecond\n" });
+    try expectCommandData(a, .{ .content = "[{\"type\":\"text\",\"text\":\"line \\\"one\\\"\\n\\u00e9 \\ud83d\\ude00 \\/ tab\\t\"}]", .data = "line \"one\"\n\u{e9} \u{1f600} / tab\t\n" });
+    try expectCommandData(a, .{ .content = "[{\"type\":\"text\",\"text\":\"ignored\"}]", .structured = "{\"issues\":[1,2]}", .data = "{\"issues\":[1,2]}\n" });
+    try expectCommandData(a, .{ .content = "[]", .structured = "{ \"a\" : [ 1 , 2 ] , \"b\" : { } }", .data = "{\"a\":[1,2],\"b\":{}}\n" });
+    try expectCommandData(a, .{ .content = "[]", .structured = "[1,\"two\"]", .data = "[1,\"two\"]\n" });
+    try expectCommandData(a, .{ .content = "[{\"type\":\"text\",\"text\":\"t\"}]", .structured = "null", .data = "t\n" });
+    try expectCommandData(a, .{ .content = "[{\"type\":\"text\",\"text\":\"bad input\"}]", .is_error = true, .status = .tool_failure, .data = "bad input\n" });
+    // No text: the whole result, with each media item's data left out.
+    try expectCommandData(a, .{ .content = "[]", .data = "{\"content\":[],\"isError\":false}\n" });
+    try expectCommandData(a, .{ .content = "[{\"type\":\"image\",\"data\":\"iVBORw0KGgo=\",\"mimeType\":\"image/png\"}]", .data = "{\"content\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"delivery\":\"image content\"}],\"isError\":false}\n" });
+    try expectCommandData(a, .{ .content = "[{\"type\":\"resource\",\"resource\":{\"uri\":\"file:///x\",\"text\":\"r\",\"mimeType\":\"text/plain\"}}]", .data = "{\"content\":[{\"type\":\"resource\",\"resource\":{\"uri\":\"file:///x\",\"text\":\"r\",\"mimeType\":\"text/plain\"}}],\"isError\":false}\n" });
+}
+
+test "a command gets a structured result that is only one result string as that text" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // As DeepWiki answers: the text, and the same text wrapped as `result`.
+    try expectCommandData(a, .{ .content = "[{\"type\":\"text\",\"text\":\"# Page: Overview\\n\\nDocs.\"}]", .structured = "{\"result\":\"# Page: Overview\\n\\nDocs.\"}", .data = "# Page: Overview\n\nDocs.\n" });
+    // Anything more, or a result that is not text, stays JSON.
+    try expectCommandData(a, .{ .content = "[{\"type\":\"text\",\"text\":\"5\"}]", .structured = "{\"result\":5}", .data = "{\"result\":5}\n" });
+    try expectCommandData(a, .{ .content = "[]", .structured = "{\"result\":\"a\",\"more\":1}", .data = "{\"result\":\"a\",\"more\":1}\n" });
+    try expectCommandData(a, .{ .content = "[]", .structured = "{\"results\":\"a\"}", .data = "{\"results\":\"a\"}\n" });
+}
+
+test "a command gets text that is binary or not UTF-8 as a note, as the model does" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectCommandData(a, .{ .content = "[{\"type\":\"text\",\"text\":\"a\\u0000b\"}]", .data = "binary or non-utf8 tool output omitted (3 bytes)\n" });
+    try expectCommandData(a, .{ .content = "[]", .structured = "{\"s\":\"a\\u0000b\"}", .data = "{\"s\":\"binary or non-utf8 tool output omitted (3 bytes)\"}\n" });
+}
+
+test "a command gets the numbers a server wrote, as it wrote them" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectCommandData(a, .{
+        .content = "[]",
+        .structured = "{\"n\":1.10,\"neg\":-0.0,\"long\":0.12345678901234567890123,\"big\":12345678901234567890,\"e\":1e400,\"id\":1}",
+        .data = "{\"n\":1.10,\"neg\":-0.0,\"long\":0.12345678901234567890123,\"big\":12345678901234567890,\"e\":1e400,\"id\":1}\n",
+    });
+}
+
+test "a command's answer the host refuses gets the reason, as the model does" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const deep = try a.alloc(u8, 400);
+    @memset(deep[0..200], '[');
+    @memset(deep[200..], ']');
+    try expectCommandData(a, .{ .content = "[{\"text\":\"x\"}]", .status = .protocol_failure, .data = "MCP protocol failure: InvalidContent" });
+    try expectCommandData(a, .{ .content = "[{\"type\":\"text\",\"text\":\"x\\ud800y\"}]", .status = .protocol_failure, .data = "MCP protocol failure: InvalidEnvelope" });
+    try expectCommandData(a, .{ .content = "[]", .structured = deep, .status = .protocol_failure, .data = "MCP protocol failure: the server's reply is nested deeper than fx accepts (128 levels)" });
+}
+
+test "a command's answer whose envelope is over the limit gets its text, cut to fit like the model's" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A structured result and its text copy, with other spacing: the copy, as the server wrote it.
+    try expectCommandData(a, .{
+        .content = "[{\"type\":\"text\",\"text\":\"{ \\\"blob\\\": \\\"qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq\\\" }\"}]",
+        .structured = "{\"blob\":\"qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq\"}",
+        .max_bytes = 220,
+        .data = "{ \"blob\": \"qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq\" }\n",
+    });
+    try expectCommandData(a, .{
+        .content = "[{\"type\":\"text\",\"text\":\"0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789\"}]",
+        .max_bytes = 260,
+        .data = "0123456789012345678901234\n... [mcp tool result truncated for srv/mcp_srv_tool: original 293 bytes; cap is 260 bytes]\n",
+    });
+    try expectCommandData(a, .{
+        .content = "[{\"type\":\"text\",\"text\":\"0123456789012345678901234567890123456789\"}]",
+        .max_bytes = 10,
+        .data = "\n... [mcp tool result truncated for srv/mcp_srv_tool: original 143 bytes; cap is 10 bytes]\n",
+    });
+}
+
+/// A content array with one text item of `text_bytes` plain bytes, in `a`.
+fn plainTextContent(a: Allocator, text_bytes: usize) ![]const u8 {
+    const prefix = "[{\"type\":\"text\",\"text\":\"";
+    const suffix = "\"}]";
+    const content = try a.alloc(u8, prefix.len + text_bytes + suffix.len);
+    @memcpy(content[0..prefix.len], prefix);
+    @memset(content[prefix.len..][0..text_bytes], 'p');
+    @memcpy(content[prefix.len + text_bytes ..], suffix);
+    return content;
+}
+
+test "a command's data costs a small multiple of its answer, not a copy for each step" {
+    const text_bytes = 4 * 1024 * 1024;
+    const content = try plainTextContent(testing.allocator, text_bytes);
+    defer testing.allocator.free(content);
+    // Every byte the call's arena asks for, as the bridge's arena does.
+    var counted: testing_allocator.LiveBytes = .{ .child = std.heap.page_allocator };
+    var arena: std.heap.ArenaAllocator = .init(counted.allocator());
+    defer arena.deinit();
+    const got = (try render(arena.allocator(), "srv", "mcp_srv_tool", .{ .result = .{ .content = content, .structured = null, .is_error = false } }, command_result_bytes, .as_sent, .terminal, null)).?;
+    try expectPeakAtMost(counted.peak, 4 * text_bytes);
+    try testing.expectEqual(text_bytes + 1, got.model_output.len);
+}
+
+fn expectPeakAtMost(peak_bytes: usize, limit_bytes: usize) !void {
+    if (peak_bytes <= limit_bytes) return;
+    std.debug.print("the call's arena asked for {d} bytes, over its limit of {d}\n", .{ peak_bytes, limit_bytes });
+    return error.TestPeakOverLimit;
 }
 
 const RefusingSurface = struct {
