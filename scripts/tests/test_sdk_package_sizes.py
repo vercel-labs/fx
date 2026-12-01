@@ -142,8 +142,8 @@ class WorkflowTests(unittest.TestCase):
 
 
 # A fake gh for `gh api <path> [--jq <filter>]`. Artifact lists come from
-# $FAKE_GH_ARTIFACTS, a map from artifact name to a list of
-# {"id", "expired"}, filtered through the real jq. A zip download writes
+# $FAKE_GH_ARTIFACTS, a map from artifact name to a list of artifacts with
+# "id", "expired", and "workflow_run", filtered through the real jq. A zip download writes
 # $FAKE_GH_DIR/<id>.zip. Each path goes to $FAKE_GH_DIR/calls. $FAKE_GH_FAIL
 # makes every call fail.
 FAKE_GH = r'''#!/usr/bin/env python3
@@ -237,6 +237,15 @@ class BaseScriptTests(unittest.TestCase):
             archive.writestr("package-sizes.json", json.dumps(sizes))
         (self.gh_dir / f"{artifact_id}.zip").write_bytes(data.getvalue())
 
+    def entry(self, artifact_id: int, commit: str, expired: bool = False, branch: str = "main", head_repository_id: int = 1) -> dict:
+        """An artifact as the API lists it, uploaded by a run on `branch` at
+        `commit` from repository `head_repository_id`; this repository is 1."""
+        return {
+            "id": artifact_id,
+            "expired": expired,
+            "workflow_run": {"repository_id": 1, "head_repository_id": head_repository_id, "head_branch": branch, "head_sha": commit},
+        }
+
     def run_script(self, artifacts: dict, fail: bool = False) -> subprocess.CompletedProcess[str]:
         env = {**self.env, "FAKE_GH_ARTIFACTS": json.dumps(artifacts)}
         if fail:
@@ -251,7 +260,7 @@ class BaseScriptTests(unittest.TestCase):
 
     def test_the_base_itself(self) -> None:
         self.artifact(7, {"libfx": {"packed": 100}})
-        result = self.run_script({f"sdk-package-sizes-{self.base}": [{"id": 7, "expired": False}]})
+        result = self.run_script({f"sdk-package-sizes-{self.base}": [self.entry(7, self.base)]})
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertEqual({"commit": self.base, "exact": True, "sizes": {"libfx": {"packed": 100}}}, json.loads(self.out.read_text()))
         self.assertIn("the base itself", result.stdout)
@@ -260,8 +269,8 @@ class BaseScriptTests(unittest.TestCase):
         ancestor = self.main_commits[-4]
         self.artifact(9, {"libfx": {"packed": 90}})
         artifacts = {
-            f"sdk-package-sizes-{self.main_commits[-2]}": [{"id": 8, "expired": True}],
-            f"sdk-package-sizes-{ancestor}": [{"id": 9, "expired": False}],
+            f"sdk-package-sizes-{self.main_commits[-2]}": [self.entry(8, self.main_commits[-2], expired=True)],
+            f"sdk-package-sizes-{ancestor}": [self.entry(9, ancestor)],
         }
         result = self.run_script(artifacts)
         self.assertEqual(0, result.returncode, result.stderr)
@@ -272,7 +281,7 @@ class BaseScriptTests(unittest.TestCase):
     def test_none_in_the_last_30_commits(self) -> None:
         # The 31st commit has sizes, but the walk stops at 30.
         self.artifact(5, {"libfx": {"packed": 1}})
-        result = self.run_script({f"sdk-package-sizes-{self.main_commits[-31]}": [{"id": 5, "expired": False}]})
+        result = self.run_script({f"sdk-package-sizes-{self.main_commits[-31]}": [self.entry(5, self.main_commits[-31])]})
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertFalse(self.out.exists())
         self.assertIn("No sdk-package-sizes artifact", result.stdout)
@@ -283,6 +292,26 @@ class BaseScriptTests(unittest.TestCase):
         self.assertNotEqual(0, result.returncode)
         self.assertFalse(self.out.exists())
 
+
+    def test_only_a_main_run_of_this_repository_gives_the_base(self) -> None:
+        # The repository is public: a fork's pull request runs its own ci.yml
+        # and can upload an artifact with this name and any sizes.
+        self.artifact(11, {"libfx": {"packed": 1}})
+        self.artifact(12, {"libfx": {"packed": 100}})
+        name = f"sdk-package-sizes-{self.base}"
+        planted = [
+            self.entry(11, self.base, head_repository_id=2),
+            self.entry(11, self.base, branch="fazxes/grow-libfx"),
+            self.entry(11, self.main_commits[-2]),
+        ]
+        for artifact in planted:
+            with self.subTest(artifact["workflow_run"]):
+                result = self.run_script({name: [artifact]})
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertFalse(self.out.exists())
+        result = self.run_script({name: planted + [self.entry(12, self.base)]})
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual({"commit": self.base, "exact": True, "sizes": {"libfx": {"packed": 100}}}, json.loads(self.out.read_text()))
 
 if __name__ == "__main__":
     unittest.main()
