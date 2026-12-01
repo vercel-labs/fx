@@ -223,6 +223,26 @@ describe.skipIf(process.platform !== "linux")("fx mod on a terminal that hung up
     }
   }, 60_000);
 
+  test("fx mod list longer than its output buffer, with stdout on a hung-up terminal, prints no error after the hang-up", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      // 20 mods list past the 1 KiB output buffer, so the write fails mid-listing, not at the final flush.
+      for (let i = 0; i < 20; i++) {
+        const name = `mod${String(i).padStart(2, "0")}`;
+        const folder = makeModFolder(f, name, { name, version: "1.0.0", description: "A plain mod with a description long enough to fill the listing" });
+        expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+      }
+      for (const args of [["mod", "list"], ["mod", "list", "--json"]]) {
+        const result = await runFxAfterHangUp(f, args.join("-"), args);
+        expect(result.exited).toBe(true);
+        expect(result.code).toBe(129);
+        expect(result.stderr).toBe("");
+      }
+    } finally {
+      f.close();
+    }
+  }, 120_000);
+
   test("fx mod add with stdin on a hung-up terminal ends quietly with 129 and installs nothing", async () => {
     const f = fixture(() => completion("glm-model", "unused"));
     try {
