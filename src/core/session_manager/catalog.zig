@@ -363,7 +363,10 @@ pub const Catalog = struct {
         var page: Page = .{ .arena = .init(gpa), .items = &.{}, .next = null };
         errdefer page.deinit();
         const arena = page.arena.allocator();
-        try cat.refreshStale(arena, &index);
+        cat.refreshStale(arena, &index) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |io_err| return storage.ioFault(io_err),
+        };
         const candidates = try sorted(arena, &index, filter, cursor);
         var items: std.ArrayList(Summary) = .empty;
         var i: usize = 0;
@@ -624,7 +627,7 @@ pub const Catalog = struct {
         while (it.next()) |kv| {
             const entry = kv.value_ptr;
             if (entry.deleted or entry.summary.role != .root) continue;
-            const stamp = (try cat.logStamp(entry.summary.id)) orelse continue;
+            const stamp = cat.logStamp(entry.summary.id) orelse continue;
             if (stamp.same(entry.summary.log)) continue;
             try stale.append(arena, kv.key_ptr.*);
         }
@@ -649,17 +652,27 @@ pub const Catalog = struct {
     }
 
     /// The log's stamp for `id`, which a cached entry must match, or null
-    /// when there is no log to match.
-    fn logStamp(cat: Catalog, id: []const u8) Error!?session_mod.LogStamp {
+    /// when there is no log to match. A session whose folder or log cannot be
+    /// read is no reason to fail the whole listing, so this probe answers
+    /// null and says so in the trace; the entry then stands as it is, and the
+    /// heal, the live listing, or the doctor report that session by its own
+    /// rules (R3.1).
+    fn logStamp(cat: Catalog, id: []const u8) ?session_mod.LogStamp {
         const s = cat.env.s;
-        const dir = s.openDir(cat.env.root, id) catch |err| return switch (err) {
-            error.NotFound => null,
-            else => |io_err| storage.ioFault(io_err),
+        const dir = s.openDir(cat.env.root, id) catch |err| switch (err) {
+            error.NotFound => return null,
+            else => {
+                diag.report(cat.env.diagnostics, .{ .kind = .index_unreadable, .session_id = id });
+                return null;
+            },
         };
         defer s.closeDir(dir);
-        const st = s.stat(dir, "log.jsonl") catch |err| return switch (err) {
-            error.NotFound => null,
-            else => |io_err| storage.ioFault(io_err),
+        const st = s.stat(dir, "log.jsonl") catch |err| switch (err) {
+            error.NotFound => return null,
+            else => {
+                diag.report(cat.env.diagnostics, .{ .kind = .index_unreadable, .session_id = id });
+                return null;
+            },
         };
         if (st.kind != .file) return null;
         return .{ .len = st.size, .mtime_ms = std.math.cast(u64, st.mtime_ms) orelse 0 };
