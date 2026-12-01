@@ -2487,7 +2487,36 @@ fn detachFollowerAt(state: *ServerState, index: usize, leave: FollowerLeave) voi
         if (findMemberLocked(membership.session, state.connection_id)) |member| withdrawFollowerInput(member, membership.session, leave);
         _ = removeMemberLocked(membership.session, state.connection_id);
     }
-    removeMembershipAt(state, index);
+    releaseMembershipAt(state, index, leave);
+}
+
+/// Ends this connection's membership of `session` after its record left the session's members.
+pub fn releaseMembershipForSession(state: *ServerState, session: *ActiveSessionState, leave: FollowerLeave) void {
+    for (state.memberships.items, 0..) |membership, index| {
+        if (membership.session == session) return releaseMembershipAt(state, index, leave);
+    }
+}
+
+/// Ends the membership at `index` after its record left the session's members. The last holder of a
+/// session that has no member left and that nobody closed closes it, as `closeAllSessions` closes a
+/// session its connection left with no member. Two clients that end at once can each see the other as
+/// a member while they read their own standing, and each then only lets go of the session; the holder
+/// count, read under `audience_mutex`, names one of them last. When the leaver's input ended (`left`),
+/// a turn that it keeps, or that a client that keeps started, runs to its end first, as the end of
+/// input lets it; a close stops the turn, as every close does.
+fn releaseMembershipAt(state: *ServerState, index: usize, leave: FollowerLeave) void {
+    const membership = state.memberships.items[index];
+    const orphaned = orphaned: {
+        var audience = lockAudience(membership.session);
+        defer audience.unlock();
+        const session = membership.session;
+        break :orphaned !session.closed and session.holders == 1 and session.members.items.len == 0;
+    };
+    if (!orphaned) return removeMembershipAt(state, index);
+    debug_trace.logf("acp", "event=session_closed_by_last_holder session={s}", .{membership.session.session_id});
+    const keeps = membership.member.extensions.contains(.keep_turn_on_disconnect) or runningTurnKeeps(membership.session);
+    if (leave == .left and keeps) reapSessionPrompt(membership.session, true);
+    closeSession(state, membership.session);
 }
 
 /// The live member record for `connection_id`, or null. The caller holds `audience_mutex`.
@@ -3087,7 +3116,7 @@ fn runServer(
             endClientInput(&state);
             reapSessionPrompt(session, true);
         }
-        if (leaveMember(&state, session, .left)) removeMembershipForSession(&state, session);
+        if (leaveMember(&state, session, .left)) releaseMembershipForSession(&state, session, .left);
     }
     endClientInput(&state);
 }
@@ -7893,7 +7922,7 @@ pub fn handleCloseSession(state: *ServerState, alloc: Allocator, msg: *jsonrpc.M
     // main, and the session, its turn and the follower's input stay open (the leave rule).
     answerClosingTurn(state, session);
     if (leaveMember(state, session, .closed)) {
-        removeMembershipForSession(state, session);
+        releaseMembershipForSession(state, session, .closed);
         return state.writer.writeResponse(alloc, msg.id, "{}");
     }
     startClose(state, session);
@@ -10778,6 +10807,50 @@ fn answerTestPrompt(owner: *ServerState, session: *ActiveSessionState, from: Con
         .mode = "normal",
         .permission_mode = .ask,
     };
+}
+
+test "a follower that leaves after the owner left while it read its standing closes the session" {
+    // The race the compaction audience driver hit: both clients end at once. The follower reads its
+    // standing while the owner is still its main, the owner then leaves it to the follower and lets go
+    // of the session, and the follower detaches as a follower. Without the last holder's close, the
+    // session stays listed with no member, and `fx acp` waits for it for ever (`waitForSessionsToEnd`).
+    if (comptime !follow_supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var test_host = testHost(alloc);
+    defer test_host.deinit();
+    var owner_wire = AnswerWire{ .alloc = alloc };
+    defer owner_wire.deinit();
+    var follower_wire = AnswerWire{ .alloc = alloc };
+    defer follower_wire.deinit();
+    const launch_root = try alloc.dupe(u8, "/tmp/workspace");
+    var state = ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = jsonrpc.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .launch = .{ .root = launch_root },
+        .connection_id = 1,
+    };
+    defer state.deinit();
+    var follower = ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = jsonrpc.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .connection_id = 2,
+    };
+    defer follower.deinit();
+    const session = try openAnswerSession(alloc, &state, &follower);
+
+    // The owner's input ends while the follower is still a member, so the owner only lets go.
+    try std.testing.expect(leaveMember(&state, session, .left));
+    releaseMembershipForSession(&state, session, .left);
+    // The follower read its standing before that, so its end detaches it as a follower.
+    detachFollower(&follower, "session_answers", .left);
+
+    test_host.shared.mutex.lockUncancelable(io_mod.getIo());
+    defer test_host.shared.mutex.unlock(io_mod.getIo());
+    try std.testing.expectEqual(@as(usize, 0), test_host.shared.sessions.items.len);
+    try std.testing.expectEqual(@as(usize, 0), state.memberships.items.len);
+    try std.testing.expectEqual(@as(usize, 0), follower.memberships.items.len);
 }
 
 test "a queued prompt's answer is written on the connection that sent it, not on the owner's" {
