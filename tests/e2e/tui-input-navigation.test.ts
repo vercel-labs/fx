@@ -220,13 +220,14 @@ function backgroundColumns(row: string, width: number): boolean[] {
 }
 
 // A sent message keeps its rail's column on the terminal background, and the
-// fill runs from the next column to the screen's last, so the only gap at the
-// right is the terminal's own padding.
+// fill runs from the next column to the one before the right edge, leaving
+// the same one column there.
 function expectFilledAfterRail(row: string, width: number): void {
   expect(stripAnsi(row).startsWith("┃")).toBe(true);
   const filled = backgroundColumns(row, width);
   expect(filled[0]).toBe(false);
-  expect(filled.slice(1, width).every(Boolean)).toBe(true);
+  expect(filled.slice(1, width - 1).every(Boolean)).toBe(true);
+  expect(filled[width - 1]).toBe(false);
   // The fill and the text end at the same column: no character sits in the
   // column the fill leaves clear.
   expect([...stripAnsi(row).trimEnd()].length).toBeLessThan(width);
@@ -1966,7 +1967,7 @@ tmuxTest(
 );
 
 tmuxTest(
-  "message_background in settings.json fills sent prompts from the column after the rail to the last column, wrapped and after a resize",
+  "message_background in settings.json fills sent prompts between the rail column and the last column, wrapped and after a resize",
   async () => {
     const active = await startRailSession("message-background", ["FILLED_REPLY_OK"], {
       message_background: true,
