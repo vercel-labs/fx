@@ -2773,16 +2773,20 @@ fn clipAtWordEnd(scratch: std.mem.Allocator, lead: []const u8, body: []const u8,
         if (space < words_start) return column_cut;
         cut = cut[0..space];
     }
+    // A trim can reach back past the words' start: past a dash right after
+    // it, or past the space before it once the parenthesis step cut back to
+    // a parenthesis that opens every word. Then no word is left to keep, and
+    // the row cuts where it ends.
     while (true) {
         const before = cut.len;
         cut = std.mem.trimEnd(u8, cut, " ,;:-");
+        if (cut.len <= words_start) return column_cut;
         if (firstUnclosedParen(cut, words_start)) |open| cut = cut[0..open];
         if (std.mem.findScalarLast(u8, cut, ' ')) |space| {
             if (space >= words_start and isCutEndWord(cut[space + 1 ..])) cut = cut[0..space];
         }
         if (cut.len == before) break;
     }
-    if (cut.len <= words_start) return column_cut;
     return std.mem.concat(scratch, u8, &.{ lead, cut, "…", tail });
 }
 
@@ -4400,6 +4404,20 @@ test "a web search with no site filter names a site its query names, and its row
     // closed ones come before the cut.
     try expectSearchRowsForTest(alloc, &.{webSearchCallForTest(1, "exa_search", "zig agents (crawl4ai (python) firecrawl camoufox)", "", "", .completed)}, 55, "● Searched the web for zig agents…");
     try expectSearchRowsForTest(alloc, &.{webSearchCallForTest(1, "exa_search", "zig agents (crawl4ai (python)) firecrawl camoufox and more tools", "", "", .completed)}, 60, "● Searched the web for zig agents (crawl4ai (python))…");
+}
+
+test "a cut search row whose words open with a parenthesis or a dash keeps a word, alone or among other work" {
+    const alloc = std.testing.allocator;
+    // Each word-end cut trims back past the space before the words: to the
+    // parenthesis that holds them all, or past a dash and the space before
+    // it. The row then cuts where it ends, as for one long word.
+    const paren = "(crawl4ai (python) firecrawl camoufox playwright)";
+    const dash = "- supercalifragilisticexpialidociousandsomemore words";
+    try expectSearchRowsForTest(alloc, &.{webSearchCallForTest(1, "exa_search", paren, "", "", .completed)}, 45, "● Searched the web for (crawl4ai (python) fi…");
+    try expectSearchRowsForTest(alloc, &.{webSearchCallForTest(1, "exa_search", dash, "", "", .completed)}, 45, "● Searched the web for - supercalifragilisti…");
+    const read = SearchCallForTest{ .entry = .{ .raw_bytes = .{ .id = 1, .bytes = "● Read src/main.zig\n", .class = .tool_status } }, .detail = storyReadDetailForTest(1, "src/main.zig") };
+    try expectSearchRowsForTest(alloc, &.{ read, webSearchCallForTest(2, "exa_search", paren, "", "", .completed) }, 40, "● Searched the web, read a file\n├ Read main.zig\n└ Searched (crawl4ai (python) firecrawl…");
+    try expectSearchRowsForTest(alloc, &.{ read, webSearchCallForTest(2, "exa_search", dash, "", "", .completed) }, 40, "● Searched the web, read a file\n├ Read main.zig\n└ Searched - supercalifragilisticexpial…");
 }
 
 test "a site filter names each site once, and a host that is only www. names none" {
