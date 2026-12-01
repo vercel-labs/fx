@@ -1142,7 +1142,13 @@ fn expectedTokenFailure(a: std.mem.Allocator, status: u16, body: []const u8) ![]
     } else true;
     if (shown) {
         const description = if (fields[1]) |raw| try wire.decodeString(a, raw) else null;
-        if (description) |text| if (std.mem.trim(u8, text, " \t\r\n").len != 0) return try std.mem.concat(a, u8, &.{ code, ": ", text });
+        if (description) |text| {
+            const trimmed = std.mem.trim(u8, text, &std.ascii.whitespace);
+            const has_words = for (trimmed) |byte| {
+                if (byte != '.' and !std.ascii.isWhitespace(byte)) break true;
+            } else false;
+            if (has_words) return try std.mem.concat(a, u8, &.{ code, ": ", trimmed });
+        }
         return code;
     }
     if (status != 200) return a.print("its token endpoint answered HTTP {d}", .{status});
