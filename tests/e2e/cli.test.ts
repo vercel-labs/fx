@@ -18,7 +18,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, platform, tmpdir } from "node:os";
-import { join, sep } from "node:path";
+import { dirname, join, sep } from "node:path";
 import {
   cleanupIsolatedTestHome,
   createIsolatedTestHome,
@@ -83,6 +83,22 @@ const MODERN_MCP_FIXTURE = join(
 );
 
 const KEYCHAIN_SERVICE = "FX_AI_GATEWAY_API_KEY";
+
+/** Resolves once `path` exists. It waits on a file-system event; the test's own timeout ends a wait that never sees one. */
+function fileAppears(path: string): Promise<boolean> {
+  if (existsSync(path)) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const watcher = watch(dirname(path), () => {
+      if (!existsSync(path)) return;
+      watcher.close();
+      resolve(true);
+    });
+    if (existsSync(path)) {
+      watcher.close();
+      resolve(true);
+    }
+  });
+}
 
 function maxLineWidth(text: string): number {
   return Math.max(...text.split(/\r?\n/).map((line) => Bun.stringWidth(line)));
@@ -11166,6 +11182,8 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
     question: string,
     gateway: { requests: unknown[]; stop(): void },
     askArgs = '--no-save "Run it."',
+    siblingStarted?: string,
+    beforeHangUp?: () => void,
   ) {
     const dir = join(home, "pty");
     mkdirSync(dir, { recursive: true });
@@ -11191,9 +11209,14 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
       try {
         const shown = await holderErr.waitForOutput((output) => plainText(output).includes(question), 20_000);
         expect(shown).toBe(true);
+        if (siblingStarted) {
+          // The sibling's shell command must be running when the hang-up tears the tree down.
+          expect(await fileAppears(siblingStarted)).toBe(true);
+        }
         const hungUpAt = Date.now();
         const outputAtHangUp = holderErr.output().length;
         const modelRequestsAtHangUp = gateway.requests.length;
+        beforeHangUp?.();
         holder.hangUp();
         const code = await fx.exited;
         const elapsedMs = Date.now() - hungUpAt;
@@ -11492,6 +11515,192 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
       expect(run.questions).toBe(1);
       expect(run.modelRequestsAtHangUp).toBe(3);
       expect(run.modelRequests).toBe(run.modelRequestsAtHangUp);
+    } finally {
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }, 60_000);
+
+  // The asker's hang-up joins the ask's subagents while the sleeper's shell command still runs. Its cancel then
+  // reports the command's end to the terminal presenter, which the ask must free only after that join.
+  test("a hang-up at an MCP question ends a saved fx ask while a sibling subagent still runs a shell command, with 129", async () => {
+    const home = realpathSync(createIsolatedTestHome());
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    writeFileSync(
+      join(home, ".fx", "mcp.json"),
+      JSON.stringify({
+        mcp: {
+          fixture: {
+            type: "local",
+            command: [process.execPath, join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs")],
+            enabled: true,
+            environment: {
+              FX_MCP_WIRE_LOG: join(home, "mcp-wire.jsonl"),
+              FX_MCP_PID_PATH: join(home, "mcp.pid"),
+              FX_MCP_MODE: "mrtr_input_required",
+              FX_MCP_COMPACT_FIELD: JSON.stringify({
+                type: "string",
+                title: "Team",
+                oneOf: [
+                  { const: "design", title: "Design" },
+                  { const: "ops", title: "Operations" },
+                ],
+              }),
+              LD_PRELOAD: "",
+            },
+          },
+        },
+      }),
+    );
+    const siblingStarted = join(home, "sibling-started");
+    const askerCommand = `"${FX_BIN}" mcp call mcp_fixture_echo '{"text":"sub"}' > out_sub.txt 2>&1`;
+    const sleeperCommand = `touch '${siblingStarted}'; sleep 60`;
+    const bodies: string[] = [];
+    const gateway = startDynamicFakeGateway((body: string) => {
+      bodies.push(body);
+      if (body.includes("You are the subagent")) {
+        if (body.includes("RUN_SLEEP")) {
+          if (body.includes("sib_sleep_shell")) return fakeGatewayFinalText("SLEEP_DONE\n");
+          return fakeGatewayToolCall("sib_sleep_shell", "shell", { action: "run", command: sleeperCommand });
+        }
+        if (body.includes("sib_ask_shell")) return fakeGatewayFinalText("ASK_DONE\n");
+        return fakeGatewayToolCall("sib_ask_shell", "shell", { action: "run", command: askerCommand });
+      }
+      if (body.includes("sib_ask_call")) return fakeGatewayFinalText("PARENT_WAITING\n");
+      if (body.includes("sib_sleep_call")) {
+        return fakeGatewayToolCall("sib_ask_call", "subagent", { request: { action: "message", agent: "asker", message: "RUN_ASK" } });
+      }
+      return fakeGatewayToolCall("sib_sleep_call", "subagent", { request: { action: "message", agent: "sleeper", message: "RUN_SLEEP" } });
+    });
+    try {
+      const env = fxChildEnv({
+        HOME: home,
+        FX_HOME: join(home, ".fx"),
+        AI_GATEWAY_API_KEY: "hangup-fake-gateway-key",
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_PERMISSION_MODE: "full-access",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_NO_OPEN_BROWSER: "1",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      });
+      const run = await askThenHangUp(
+        home,
+        home,
+        env,
+        MCP_QUESTION,
+        { requests: bodies, stop: () => gateway.stop() },
+        '"Spawn the sleeper and the asker."',
+        siblingStarted,
+      );
+      expect(run.afterHangUp).toBe("");
+      expect(run.timedOut).toBe(false);
+      expect(run.code).toBe(129);
+      expect(run.elapsedMs).toBeLessThan(5_000);
+      expect(run.questions).toBe(1);
+      expect(run.modelRequests).toBe(run.modelRequestsAtHangUp);
+    } finally {
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }, 60_000);
+
+  // The sibling calls an MCP tool directly, so its progress reaches the ask's presenter through onMcpProgress while
+  // the asker's hang-up joins it. The tool never answers on its own, so progress flows until the teardown cancels it.
+  test("a hang-up at an MCP question ends a saved fx ask while a sibling's MCP call streams progress, with 129", async () => {
+    const home = realpathSync(createIsolatedTestHome());
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    const fixture = (mode: string, environment: Record<string, string>) => ({
+      type: "local",
+      command: [process.execPath, join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs")],
+      enabled: true,
+      environment: {
+        FX_MCP_WIRE_LOG: join(home, `mcp-wire-${mode}.jsonl`),
+        FX_MCP_PID_PATH: join(home, `mcp-${mode}.pid`),
+        FX_MCP_MODE: mode,
+        ...environment,
+        LD_PRELOAD: "",
+      },
+    });
+    const tickerStarted = join(home, "ticker-started");
+    const tickerGate = join(home, "ticker-gate");
+    const traceLog = join(home, "trace.log");
+    writeFileSync(
+      join(home, ".fx", "mcp.json"),
+      JSON.stringify({
+        mcp: {
+          fixture: fixture("mrtr_input_required", {
+            FX_MCP_COMPACT_FIELD: JSON.stringify({
+              type: "string",
+              title: "Team",
+              oneOf: [
+                { const: "design", title: "Design" },
+                { const: "ops", title: "Operations" },
+              ],
+            }),
+          }),
+          ticker: fixture("progress_forever", { FX_MCP_FOREVER_STARTED_PATH: tickerStarted, FX_MCP_FOREVER_GATE_PATH: tickerGate }),
+        },
+      }),
+    );
+    const askerCommand = `"${FX_BIN}" mcp call mcp_fixture_echo '{"text":"sub"}' > out_sub.txt 2>&1`;
+    const bodies: string[] = [];
+    const gateway = startDynamicFakeGateway((body: string) => {
+      bodies.push(body);
+      if (body.includes("You are the subagent")) {
+        if (body.includes("RUN_TICK")) {
+          if (body.includes("sib_tick_call")) return fakeGatewayFinalText("TICK_DONE\n");
+          return fakeGatewayToolCall("sib_tick_call", "toolbox", { run: "mcp_ticker_echo", arguments: { text: "tick" } });
+        }
+        if (body.includes("sib_ask_shell")) return fakeGatewayFinalText("ASK_DONE\n");
+        return fakeGatewayToolCall("sib_ask_shell", "shell", { action: "run", command: askerCommand });
+      }
+      if (body.includes("sib_ask_call")) return fakeGatewayFinalText("PARENT_WAITING\n");
+      if (body.includes("sib_tick_spawn")) {
+        return fakeGatewayToolCall("sib_ask_call", "subagent", { request: { action: "message", agent: "asker", message: "RUN_ASK" } });
+      }
+      return fakeGatewayToolCall("sib_tick_spawn", "subagent", { request: { action: "message", agent: "ticker", message: "RUN_TICK" } });
+    });
+    try {
+      const env = fxChildEnv({
+        HOME: home,
+        FX_HOME: join(home, ".fx"),
+        AI_GATEWAY_API_KEY: "hangup-fake-gateway-key",
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_PERMISSION_MODE: "full-access",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_NO_OPEN_BROWSER: "1",
+        FX_TRACE_LOG: traceLog,
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      });
+      const run = await askThenHangUp(
+        home,
+        home,
+        env,
+        MCP_QUESTION,
+        { requests: bodies, stop: () => gateway.stop() },
+        '"Spawn the ticker and the asker."',
+        tickerStarted,
+        // The progress starts with the hang-up, so the question is on screen before the flood begins.
+        () => writeFileSync(tickerGate, ""),
+      );
+      expect(run.afterHangUp).toBe("");
+      expect(run.timedOut).toBe(false);
+      expect(run.code).toBe(129);
+      expect(run.elapsedMs).toBeLessThan(5_000);
+      expect(run.questions).toBe(1);
+      expect(run.modelRequests).toBe(run.modelRequestsAtHangUp);
+      const trace = readFileSync(traceLog, "utf8");
+      expect(trace).toContain("reason=terminal_hung_up");
+      // The teardown joins the subagents while the presenter they push to is still alive.
+      expect(trace).not.toContain("the presentation was freed before the ask's subagents were joined");
     } finally {
       gateway.stop();
       cleanupIsolatedTestHome(home);
