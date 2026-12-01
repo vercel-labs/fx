@@ -447,15 +447,15 @@ pub fn handleNewSession(state: *server.ServerState, alloc: Allocator, msg: *json
             server.legacyUrlCompletionSink(state),
         );
     }
-    defer mcp_preparation.deinit(alloc);
-    switch (mcp_preparation) {
+    defer if (state.cfg.allowsAcpMcp()) mcp_preparation.deinit(alloc);
+    if (state.cfg.allowsAcpMcp()) switch (mcp_preparation) {
         .none, .host => {},
         .failed => |message| return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,
             .message = message,
         }),
-    }
-    const session_host = mcp_preparation.takeHost();
+    };
+    const session_host = if (state.cfg.allowsAcpMcp()) mcp_preparation.takeHost() else null;
     var session_host_owned = true;
     defer if (state.cfg.allowsAcpMcp() and session_host_owned) if (session_host) |h| h.destroy();
     const v2_store = server.sessionsStore(state) orelse return state.writer.writeError(alloc, msg.id, .{
@@ -842,15 +842,15 @@ fn handleRestoreSession(
             server.legacyUrlCompletionSink(state),
         );
     }
-    defer mcp_preparation.deinit(alloc);
-    switch (mcp_preparation) {
+    defer if (state.cfg.allowsAcpMcp()) mcp_preparation.deinit(alloc);
+    if (state.cfg.allowsAcpMcp()) switch (mcp_preparation) {
         .none, .host => {},
         .failed => |message| return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,
             .message = message,
         }),
-    }
-    const session_host = mcp_preparation.takeHost();
+    };
+    const session_host = if (state.cfg.allowsAcpMcp()) mcp_preparation.takeHost() else null;
     var session_host_owned = true;
     defer if (state.cfg.allowsAcpMcp() and session_host_owned) if (session_host) |h| h.destroy();
 
@@ -1168,14 +1168,14 @@ fn reloadActiveSession(
     const active = &state.active_session.?;
     const session_id = active.session_id;
     server.cancelAndReapActivePrompt(state);
-    if (state.subagent_host) |subagents| {
+    if (state.cfg.allowsNativeTools()) if (state.subagent_host) |subagents| {
         const interrupted = subagents.interruptApprovalWaits();
         if (interrupted > 0) {
             debug_trace.logf("acp", "event=reload_interrupted_approval_waits session={s} count={d} reason=approval_reaches_no_client", .{ session_id, interrupted });
         }
-    }
+    };
     const previous_host = active.mcp_host;
-    const subagents_working = if (state.subagent_host) |subagents| !subagents.quiet() else false;
+    const subagents_working = state.cfg.allowsNativeTools() and if (state.subagent_host) |subagents| !subagents.quiet() else false;
     const in_place = state.cfg.allowsAcpMcp() and subagents_working and previous_host != null;
     if (in_place) {
         debug_trace.logf("acp", "event=reload_mcp_in_place session={s} reason=subagents_working", .{session_id});
@@ -1997,11 +1997,14 @@ fn planToolCallFrame(
         // Result content follows the same unmasked tool-update content
         // contract as the live path; only arguments are masked for display
         // (redactToolArgumentsJson).
-        .content_text = if (result) |r| if (r.output.len > 0)
-            try tool_call_presentation.shellUpdateContentText(arena, call.name, r.output) orelse
-                tool_call_presentation.toolUpdateContentText(r.status == .failure, r.output)
-        else
-            null else null,
+        .content_text = if (result) |r| blk: {
+            const content = if (r.status == .failure) (r.display_output orelse r.output) else r.output;
+            break :blk if (content.len > 0)
+                try tool_call_presentation.shellUpdateContentText(arena, call.name, content) orelse
+                    tool_call_presentation.toolUpdateContentText(r.status == .failure, content)
+            else
+                null;
+        } else null,
     };
 }
 
@@ -4667,4 +4670,59 @@ test "FXC-2427: an MCP identity lookup that runs out of memory fails the session
             try std.testing.expectEqual(error.OutOfMemory, err);
         }
     }
+}
+
+test "FXC-2245: ACP history replay uses display_output when present and falls back to output" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "fxc2245-replay.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    var state = try initAcpSessionTestState(arena, workspace, capture);
+    defer state.deinit();
+
+    var calls = [_]types.ToolCall{
+        .{ .id = "call_new", .name = "read_file", .arguments_json = "{\"path\":\"nowhere\\\"dir\"}" },
+        .{ .id = "call_old", .name = "read_file", .arguments_json = "{\"path\":\"old\\\"dir\"}" },
+    };
+    var results = [_]types.PersistedToolResult{
+        .{
+            .tool_call_id = @constCast("call_new"),
+            .tool_name = @constCast("read_file"),
+            .status = .failure,
+            .output = @constCast("Path not found: nowhere&quot;dir"),
+            .display_output = @constCast("Path not found: nowhere\"dir"),
+            .output_bytes = 31,
+            .stored_output_bytes = 31,
+        },
+        .{
+            .tool_call_id = @constCast("call_old"),
+            .tool_name = @constCast("read_file"),
+            .status = .failure,
+            .output = @constCast("Path not found: old&quot;dir"),
+            .output_bytes = 27,
+            .stored_output_bytes = 27,
+        },
+    };
+    var steps = [_]types.ToolExecutionStep{.{
+        .tool_calls = calls[0..],
+        .tool_results = results[0..],
+    }};
+    try sendTestHistoryTurn(&state, arena, "session-fxc2245", .{ .assistant = .{
+        .user = .{ .text = @constCast("replay failures") },
+        .assistant = @constCast("Done."),
+        .execution = .{ .tool_steps = steps[0..] },
+    } });
+
+    const captured = try readCaptured(&capture, alloc);
+    defer alloc.free(captured);
+
+    try std.testing.expect(std.mem.find(u8, captured, "Path not found: nowhere\\\"dir") != null);
+    try std.testing.expect(std.mem.find(u8, captured, "nowhere&quot;dir") == null);
+    try std.testing.expect(std.mem.find(u8, captured, "Path not found: old&quot;dir") != null);
 }

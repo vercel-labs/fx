@@ -1100,8 +1100,8 @@ pub fn renderTableForTranscript(
 pub const table_min_column_width: usize = 3;
 /// A token at least this many cells wide reads as a path, URL, or hash.
 const table_long_token_width: usize = 20;
-/// Token-heavy columns shrink to this many cells before other columns give
-/// up room, and no column's kept word is capped below it.
+/// Token-heavy columns keep at least this many cells, and no column's kept
+/// word is capped below it.
 const table_soft_floor_width: usize = 16;
 
 const TableColumnMeasure = struct {
@@ -1175,7 +1175,8 @@ const table_column_open = std.math.maxInt(usize);
 const table_scale_bits = 16;
 
 /// Chooses content widths so the boxed grid fits within `cols`. Token-heavy
-/// columns give up room first, down to their soft floor. Columns that fit
+/// columns settle first at their longest token, up to an even share of the
+/// width and never below the soft floor, and prose wraps around them. Columns that fit
 /// within an even share keep their natural width. The remaining columns grow by
 /// one shared factor of their natural width. A longest word stays whole up to an
 /// even share of the open width, never below the soft floor. Returns false when
@@ -1231,8 +1232,8 @@ fn fitTableColumnWidths(measures: []const TableColumnMeasure, cols: usize, width
         width.* = scaledColumnWidth(measure, break_words, low, word_cap);
         assigned += width.*;
     }
-    // Settled columns sit at their natural width or their soft floor, and the open
-    // targets sum above `available`, so every pass finds room.
+    // Settled columns sit at their natural width or their kept token width, and
+    // the open targets sum above `available`, so every pass finds room.
     while (assigned < available) {
         for (measures, widths) |measure, *width| {
             if (assigned == available) break;
@@ -1245,11 +1246,12 @@ fn fitTableColumnWidths(measures: []const TableColumnMeasure, cols: usize, width
     return true;
 }
 
-/// Token-heavy columns give up room before the others. When every other column
-/// fits on one line beside token-heavy columns at their soft floor, the others
-/// settle at their natural width; otherwise token-heavy columns settle at their
-/// soft floor while the others' minimums still fit. Returns whether the
-/// token-heavy columns were settled at their soft floor.
+/// Token-heavy columns settle before the others, so prose wraps at its spaces
+/// instead of paths breaking. When every other column fits on one line beside
+/// token-heavy columns at their kept width, the others settle at their natural
+/// width; otherwise token-heavy columns settle at their kept width while the
+/// others' minimums still fit. Returns whether the token-heavy columns were
+/// settled at their kept width.
 fn settleTokenHeavyColumns(
     measures: []const TableColumnMeasure,
     available: usize,
@@ -1257,29 +1259,37 @@ fn settleTokenHeavyColumns(
     settled_total: *usize,
     open_count: *usize,
 ) bool {
+    const token_cap = available / measures.len;
     var heavy_count: usize = 0;
-    var heavy_floor_total: usize = 0;
+    var heavy_kept_total: usize = 0;
     var other_natural_total: usize = 0;
     var other_floor_total: usize = 0;
     for (measures) |measure| {
         if (measure.tokenHeavy()) {
             heavy_count += 1;
-            heavy_floor_total += @min(measure.natural, table_soft_floor_width);
+            heavy_kept_total += keptTokenWidth(measure, token_cap);
         } else {
             other_natural_total += measure.natural;
             other_floor_total += @min(measure.natural, table_min_column_width);
         }
     }
     if (heavy_count == 0 or heavy_count == measures.len) return false;
-    const settle_heavy = heavy_floor_total + other_natural_total > available;
-    if (settle_heavy and heavy_floor_total + other_floor_total > available) return false;
+    const settle_heavy = heavy_kept_total + other_natural_total > available;
+    if (settle_heavy and heavy_kept_total + other_floor_total > available) return false;
     for (measures, widths) |measure, *width| {
         if (measure.tokenHeavy() != settle_heavy) continue;
-        width.* = if (settle_heavy) @min(measure.natural, table_soft_floor_width) else measure.natural;
+        width.* = if (settle_heavy) keptTokenWidth(measure, token_cap) else measure.natural;
         settled_total.* += width.*;
         open_count.* -= 1;
     }
     return settle_heavy;
+}
+
+/// A token-heavy column keeps its longest token whole up to `token_cap`, an
+/// even share of the width, and never drops below the soft floor.
+fn keptTokenWidth(measure: TableColumnMeasure, token_cap: usize) usize {
+    const kept = @max(table_soft_floor_width, @min(measure.word, token_cap));
+    return @min(measure.natural, kept);
 }
 
 /// Settles every column that fits on one line within an even share of what
@@ -1693,7 +1703,8 @@ const TableCellLine = struct {
 };
 
 /// Splits a rendered cell into lines no wider than `width`, breaking at
-/// spaces where possible and inside a word only when it cannot fit. Callers
+/// spaces where possible, then after a path mark, and inside a word only when
+/// no mark fits. Callers
 /// choose widths no narrower than the cell's widest display unit.
 fn wrapTableCell(alloc: Allocator, cell: []const u8, width: usize, lines: *std.ArrayList(TableCellLine)) !void {
     lines.clearRetainingCapacity();
@@ -1741,11 +1752,88 @@ fn hasTableCellText(text: []const u8) bool {
 }
 
 /// Cuts at the last space that fits, or at the width itself when the text
-/// continues with a space there.
+/// continues with a space there. A word wider than the line breaks after its
+/// last path mark that fits (`tableTokenCut`).
 fn tableCellCut(text: []const u8, width: usize) []const u8 {
     const prefix = display_width.prefixByWidthIgnoringAnsi(text, width);
-    if (prefix.len < text.len and (text[prefix.len] == ' ' or text[prefix.len] == '\t')) return prefix;
-    return display_width.wrapCutIgnoringAnsi(text, width);
+    if (prefix.len == text.len) return prefix;
+    if (text[prefix.len] == ' ' or text[prefix.len] == '\t') return prefix;
+    const at_space = display_width.wrapCutIgnoringAnsi(text, width);
+    if (at_space.len < prefix.len) return at_space;
+    return tableTokenCut(text, prefix);
+}
+
+/// Path marks a word may break after, so `src/ui/`, `github-`, `not_`, and
+/// `a,` end a line instead of a cut inside a name.
+const table_token_break_marks = "/-_,";
+/// Marks that stay with the word they close instead of starting a line alone.
+const table_closing_punctuation = ",.;:)]}!?";
+
+/// Cuts `prefix`, the part of a word that fits, after its last path mark, or
+/// inside the word when it has none. When that cut would leave only closing
+/// punctuation for the next line, it cuts before the word's last other unit
+/// instead, at a mark when one comes before it, so the punctuation goes with it.
+fn tableTokenCut(text: []const u8, prefix: []const u8) []const u8 {
+    var after_mark: ?usize = null;
+    // The last unit that is not closing punctuation and comes after another
+    // such unit, so a cut before it keeps a letter on this line, and the last
+    // mark cut at or before it.
+    var word_end_start: ?usize = null;
+    var mark_before_word_end: ?usize = null;
+    var seen_word_unit = false;
+    var unit_count: usize = 0;
+    var index: usize = 0;
+    while (index < prefix.len) {
+        if (prefix[index] == 0x1b) {
+            const end = display_width.ansiSequenceEnd(prefix, index);
+            if (end > index) {
+                index = end;
+                continue;
+            }
+        }
+        const unit = display_width.displayUnitAt(prefix, index);
+        const ascii = unit.byte_len == 1;
+        if (unit.cell_width > 0) {
+            unit_count += 1;
+            const closing = ascii and std.mem.findScalar(u8, table_closing_punctuation, prefix[index]) != null;
+            if (!closing) {
+                if (seen_word_unit) {
+                    word_end_start = index;
+                    mark_before_word_end = after_mark;
+                }
+                seen_word_unit = true;
+            }
+        }
+        const is_mark = ascii and std.mem.findScalar(u8, table_token_break_marks, prefix[index]) != null;
+        index += unit.byte_len;
+        // A mark that starts the word, as in `/usr` or `-v`, is not a break.
+        if (is_mark and unit_count > 1) after_mark = index;
+    }
+    const cut = after_mark orelse prefix.len;
+    if (!onlyClosingPunctuation(text[cut..])) return text[0..cut];
+    if (word_end_start) |start| return text[0 .. mark_before_word_end orelse start];
+    return text[0..cut];
+}
+
+/// Whether the rest of the word, up to the next space, is only closing
+/// punctuation, ignoring escapes.
+fn onlyClosingPunctuation(rest: []const u8) bool {
+    var seen = false;
+    var index: usize = 0;
+    while (index < rest.len) {
+        if (rest[index] == 0x1b) {
+            const end = display_width.ansiSequenceEnd(rest, index);
+            if (end > index) {
+                index = end;
+                continue;
+            }
+        }
+        if (rest[index] == ' ' or rest[index] == '\t') break;
+        if (std.mem.findScalar(u8, table_closing_punctuation, rest[index]) == null) return false;
+        seen = true;
+        index += 1;
+    }
+    return seen;
 }
 
 /// Drops the spaces at a break. Escapes among them only update the carried
@@ -5915,6 +6003,111 @@ test "wrapTableCell advances past zero-width units at a break" {
     };
 }
 
+fn expectTableCellLines(cell: []const u8, width: usize, expected: []const []const u8) !void {
+    const alloc = std.testing.allocator;
+    var lines: std.ArrayList(TableCellLine) = .empty;
+    defer lines.deinit(alloc);
+    try wrapTableCell(alloc, cell, width, &lines);
+    try std.testing.expectEqual(expected.len, lines.items.len);
+    for (expected, lines.items) |text, line| {
+        try std.testing.expectEqualStrings(text, line.text);
+        try std.testing.expect(line.width <= width);
+    }
+}
+
+test "wrapTableCell breaks a path after a path mark instead of inside a name" {
+    try expectTableCellLines("src/board-agent/app/agent/lib/github-writes.ts", 16, &.{ "src/board-agent/", "app/agent/lib/", "github-writes.ts" });
+    try expectTableCellLines("not_planned_or_risky_actions", 12, &.{ "not_planned_", "or_risky_", "actions" });
+    try expectTableCellLines("native-const-prim-arrays,native-cow-clone", 20, &.{ "native-const-prim-", "arrays,native-cow-", "clone" });
+    // A mark that starts the word is not a break, and a part wider than the
+    // column still breaks inside it.
+    try expectTableCellLines("/usr/local/share/applications", 10, &.{ "/usr/", "local/", "share/", "applicatio", "ns" });
+
+    const alloc = std.testing.allocator;
+    const open = shared_theme.current().inline_code_open;
+    const styled = try alloc.print("{s}src/board-agent/github-writes.ts\x1b[39m", .{open});
+    defer alloc.free(styled);
+    const first = try alloc.print("{s}src/board-agent/", .{open});
+    defer alloc.free(first);
+    try expectTableCellLines(styled, 16, &.{ first, "github-writes.ts\x1b[39m" });
+}
+
+test "wrapTableCell keeps closing punctuation with its word" {
+    try expectTableCellLines("src/board-agent/github-writes.ts,", 16, &.{ "src/board-agent/", "github-", "writes.ts," });
+    try expectTableCellLines("abcdefghijklmnop,", 16, &.{ "abcdefghijklmno", "p," });
+    try expectTableCellLines("abcdefghijklmnop).", 16, &.{ "abcdefghijklmno", "p)." });
+    try expectTableCellLines("abcdefghijklmnop, next", 16, &.{ "abcdefghijklmno", "p, next" });
+    // The last mark ends the line, so the cut moves to the mark before it.
+    try expectTableCellLines("src/board-agent/app/agent/tools/,", 32, &.{ "src/board-agent/app/agent/", "tools/," });
+    try expectTableCellLines("ls/,", 3, &.{ "ls", "/," });
+    // A cut between two closing marks moves before the word's last letter.
+    try expectTableCellLines("xxZ;]", 4, &.{ "xx", "Z;]" });
+    try expectTableCellLines("a-,)", 3, &.{ "a", "-,)" });
+    try expectTableCellLines("abcdefghijklmno),", 16, &.{ "abcdefghijklmn", "o)," });
+}
+
+const path_column_table_source =
+    "| Gap | Why it's needed | Where in the repository |\n" ++
+    "|---|---|---|\n" ++
+    "| 1. Close and label issues | The agent cannot close issues (completed / not_planned / duplicate) or add and remove labels to track triage state. It also needs a token profile that can write issues. | src/board-agent/github-writes.ts, src/board-agent/app/agent/tools/, src/board-agent/app/agent/lib/github-writes.ts |\n" ++
+    "| 2. Approval policy for scheduled writes | Scheduled runs block every write except comments and reviews. Closing issues on a schedule needs a channel-approved policy (for example, verified completed or duplicate issues up to a daily cap) plus Approve and Deny cards for not_planned or risky actions. | src/board-agent/app/agent/lib/github-writes.ts, src/board-agent/convention-approval.ts (pattern for Slack cards) |\n" ++
+    "| 3. Fix review friction | Reviewers must respect replies and dismissals. | src/review/github/ |\n";
+
+const path_column_table_at_241 =
+    "┌─────────────────────────────────────────┬───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┬─────────────────────────────────────────────────┐\n" ++
+    "│ \x1b[1mGap\x1b[22m                                     │ \x1b[1mWhy it's needed\x1b[22m                                                                                                                                   │ \x1b[1mWhere in the repository\x1b[22m                         │\n" ++
+    "├─────────────────────────────────────────┼───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┼─────────────────────────────────────────────────┤\n" ++
+    "│ 1. Close and label issues               │ The agent cannot close issues (completed / not_planned / duplicate) or add and remove labels to track triage state. It also needs a token profile │ src/board-agent/github-writes.ts,               │\n" ++
+    "│                                         │ that can write issues.                                                                                                                            │ src/board-agent/app/agent/tools/,               │\n" ++
+    "│                                         │                                                                                                                                                   │ src/board-agent/app/agent/lib/github-writes.ts  │\n" ++
+    "├─────────────────────────────────────────┼───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┼─────────────────────────────────────────────────┤\n" ++
+    "│ 2. Approval policy for scheduled writes │ Scheduled runs block every write except comments and reviews. Closing issues on a schedule needs a channel-approved policy (for example, verified │ src/board-agent/app/agent/lib/github-writes.ts, │\n" ++
+    "│                                         │ completed or duplicate issues up to a daily cap) plus Approve and Deny cards for not_planned or risky actions.                                    │ src/board-agent/convention-approval.ts (pattern │\n" ++
+    "│                                         │                                                                                                                                                   │ for Slack cards)                                │\n" ++
+    "├─────────────────────────────────────────┼───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┼─────────────────────────────────────────────────┤\n" ++
+    "│ 3. Fix review friction                  │ Reviewers must respect replies and dismissals.                                                                                                    │ src/review/github/                              │\n" ++
+    "└─────────────────────────────────────────┴───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┴─────────────────────────────────────────────────┘\n";
+
+const path_column_table_at_100 =
+    "┌───────────┬─────────────────────────────────────────────────────┬────────────────────────────────┐\n" ++
+    "│ \x1b[1mGap\x1b[22m       │ \x1b[1mWhy it's needed\x1b[22m                                     │ \x1b[1mWhere in the repository\x1b[22m        │\n" ++
+    "├───────────┼─────────────────────────────────────────────────────┼────────────────────────────────┤\n" ++
+    "│ 1. Close  │ The agent cannot close issues (completed /          │ src/board-agent/github-        │\n" ++
+    "│ and label │ not_planned / duplicate) or add and remove labels   │ writes.ts,                     │\n" ++
+    "│ issues    │ to track triage state. It also needs a token        │ src/board-agent/app/agent/     │\n" ++
+    "│           │ profile that can write issues.                      │ tools/,                        │\n" ++
+    "│           │                                                     │ src/board-agent/app/agent/lib/ │\n" ++
+    "│           │                                                     │ github-writes.ts               │\n" ++
+    "├───────────┼─────────────────────────────────────────────────────┼────────────────────────────────┤\n" ++
+    "│ 2.        │ Scheduled runs block every write except comments    │ src/board-agent/app/agent/lib/ │\n" ++
+    "│ Approval  │ and reviews. Closing issues on a schedule needs a   │ github-writes.ts,              │\n" ++
+    "│ policy    │ channel-approved policy (for example, verified      │ src/board-agent/convention-    │\n" ++
+    "│ for       │ completed or duplicate issues up to a daily cap)    │ approval.ts (pattern for Slack │\n" ++
+    "│ scheduled │ plus Approve and Deny cards for not_planned or      │ cards)                         │\n" ++
+    "│ writes    │ risky actions.                                      │                                │\n" ++
+    "├───────────┼─────────────────────────────────────────────────────┼────────────────────────────────┤\n" ++
+    "│ 3. Fix    │ Reviewers must respect replies and dismissals.      │ src/review/github/             │\n" ++
+    "│ review    │                                                     │                                │\n" ++
+    "│ friction  │                                                     │                                │\n" ++
+    "└───────────┴─────────────────────────────────────────────────────┴────────────────────────────────┘\n";
+
+test "renderTableForTranscript keeps a path column's longest path whole beside wrapping prose" {
+    const alloc = std.testing.allocator;
+    var table = try assistant_presentation.parseTablePayload(alloc, path_column_table_source);
+    defer table.deinit(alloc);
+
+    // The path column keeps its 47-cell longest path, and the prose wraps at spaces.
+    const wide = try renderTableForTranscript(alloc, table, 241);
+    defer alloc.free(wide);
+    try std.testing.expectEqualStrings(path_column_table_at_241, wide);
+
+    // An even share is 30 cells, so paths break after a slash or a dash and
+    // each comma stays with its path.
+    const narrow = try renderTableForTranscript(alloc, table, 100);
+    defer alloc.free(narrow);
+    try std.testing.expectEqualStrings(path_column_table_at_100, narrow);
+}
+
 test "wrapTableCell resets a style it cannot restore before the padding" {
     const alloc = std.testing.allocator;
     var lines: std.ArrayList(TableCellLine) = .empty;
@@ -6011,7 +6204,7 @@ const token_heavy_table_source =
     "| src/ui/render_engine/transcript_blocks.zig | Lays out assistant tables and wraps each cell inside the grid so long text stays readable |\n" ++
     "| src/core/shared/display_width.zig | Measures display width while skipping escape sequences and keeps every grapheme whole |\n";
 
-test "fitTableColumnWidths shrinks token-heavy columns before prose" {
+test "fitTableColumnWidths keeps a token-heavy column's longest token up to an even share" {
     const alloc = std.testing.allocator;
     var table = try assistant_presentation.parseTablePayload(alloc, token_heavy_table_source);
     defer table.deinit(alloc);
@@ -6020,17 +6213,26 @@ test "fitTableColumnWidths shrinks token-heavy columns before prose" {
     measureTableColumns(table, &measures);
     var widths: [2]usize = undefined;
 
-    // Path drops to its 16-cell soft floor, and Why takes the rest.
+    // The 42-cell path is wider than an even share, so Path takes the 26-cell share.
     try std.testing.expect(fitTableColumnWidths(&measures, 60, &widths));
-    try std.testing.expectEqualSlices(usize, &.{ 16, 37 }, &widths);
+    try std.testing.expectEqualSlices(usize, &.{ 26, 27 }, &widths);
 
-    // Why cannot fit on one line beside Path, so Path stays at its soft floor.
+    // The longest path fits in an even share, so it stays whole and Why wraps.
     try std.testing.expect(fitTableColumnWidths(&measures, 100, &widths));
-    try std.testing.expectEqualSlices(usize, &.{ 16, 77 }, &widths);
+    try std.testing.expectEqualSlices(usize, &.{ 42, 51 }, &widths);
 
-    // Why fits on one line, so it keeps its natural width and Path takes the rest.
+    // Why cannot fit on one line beside the whole path, so Why wraps again.
     try std.testing.expect(fitTableColumnWidths(&measures, 120, &widths));
-    try std.testing.expectEqualSlices(usize, &.{ 24, 89 }, &widths);
+    try std.testing.expectEqualSlices(usize, &.{ 42, 71 }, &widths);
+
+    // Prose fits on one line beside the longest token, so it keeps its natural
+    // width and the token-heavy column takes the rest.
+    const fits_beside = [_]TableColumnMeasure{
+        .{ .natural = 60, .word = 30, .body_words = 2, .long_words = 2 },
+        .{ .natural = 50, .word = 10 },
+    };
+    try std.testing.expect(fitTableColumnWidths(&fits_beside, 107, &widths));
+    try std.testing.expectEqualSlices(usize, &.{ 50, 50 }, &widths);
 }
 
 test "fitTableColumnWidths keeps leftover cells off a token-heavy column at its soft floor" {
@@ -6233,7 +6435,7 @@ test "renderEntriesToBytes keeps current user rails scoped through reflow" {
     }
 }
 
-test "current compact rendering reflows user prompts without card background" {
+test "current compact rendering reflows user prompts with the fill after the rail" {
     const alloc = std.testing.allocator;
     user_message_card.setStyle(false, .{ .r = 20, .g = 80, .b = 140 });
     defer user_message_card.setStyle(false, null);
@@ -6245,9 +6447,12 @@ test "current compact rendering reflows user prompts without card background" {
     const out = try renderEntriesWithOverridesToBytes(alloc, entries.items, 80, .{}, &.{});
     defer alloc.free(out);
 
-    try std.testing.expect(std.mem.startsWith(u8, out, "\x1b[38;5;255m┃\x1b[0m \x1b[1mminimal prompt"));
-    try std.testing.expect(std.mem.find(u8, out, "\x1b[48;") == null);
-    try std.testing.expect(std.mem.find(u8, out, "\x1b[K") == null);
+    // The fill is the terminal background tinted toward white.
+    try std.testing.expect(std.mem.startsWith(
+        u8,
+        out,
+        "\x1b[38;5;255m┃\x1b[0m\x1b[48;2;38;94;149m \x1b[1mminimal prompt\x1b[K\x1b[0m\n",
+    ));
 }
 
 test "a preparation resumed after any prefix equals the full preparation" {

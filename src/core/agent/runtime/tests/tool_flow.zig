@@ -11696,3 +11696,142 @@ test "FXC-2336_O2: a person's Allow once on a changing write passes only the exa
     try std.testing.expect(permissions.sessionGrantAllowed(hooks.last_execute_grants.items, "write_file", secret_path));
     try std.testing.expect(!permissions.sessionGrantAllowed(hooks.last_execute_grants.items, "write_file", other_path));
 }
+
+test "FXC-2245: read_file failure with quote shows plain text in TUI row and detail while keeping model text and literal entities untouched" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "workspace/a.txt", .data = "literal &quot; here\n" });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    const calls = [_]ToolCall{
+        toolCall("call_read", "read_file", "{\"path\":\"nowhere\\\"dir\"}"),
+        toolCall("call_fetch", "web_fetch", "{\"url\":\"https://example.com\",\"bad\\\"field\":1}"),
+        toolCall("call_grep", "grep_files", "{\"pattern\":\"x\",\"path\":\".\"}"),
+    };
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls, .streamed_tool_starts = &calls },
+        .{ .content = "Done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    const exec_plans = [_]test_support.FakeExecPlan{.{ .result = .{
+        .status = .failure,
+        .model_output = "grep_files failed: literal &quot; here",
+        .status_detail = "preflight failed",
+        .failure_kind = .preflight,
+    } }};
+    hooks.exec_plans = &exec_plans;
+
+    var worker: worker_runtime.WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    const tools = [_]tool_dispatch.Tool{ builtin_tools.read_file, builtin_tools.web_fetch, builtin_tools.grep_files };
+    const AdmissionContext = struct {
+        workspace_root: []const u8,
+        worker: *worker_runtime.WorkerRuntime,
+        tools: []const tool_dispatch.Tool,
+
+        fn request(
+            raw: *anyopaque,
+            arena: std.mem.Allocator,
+            call: ToolCall,
+            review_turn: permission_auto_classifier.ReviewTurnContext,
+            permission_mode: types.PermissionMode,
+            local_grants: []const PermissionGrant,
+            _: ?runtime_tool_contracts.LiveToolAuthority,
+            _: ?runtime_tool_contracts.LivePermissionRevalidation,
+            advertised_dynamic_tool_names: []const []const u8,
+        ) !command_admission.PermissionOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (std.mem.eql(u8, call.name, "grep_files")) {
+                return .{ .decision = .once, .execution_authority = .ordinary };
+            }
+            return tooling_tool_admission.requestPermissionOutcome(.{
+                .workspace_root = self.workspace_root,
+                .permission_grants = &.{},
+                .permission_rules = .{},
+                .tool_registry = .{ .tools = self.tools },
+                .worker = self.worker,
+                .advertised_dynamic_tool_names = advertised_dynamic_tool_names,
+                .mcp_runtime = .{},
+                .auto_classifier = permission_auto_classifier.Classifier.disabled(),
+                .permission_review_turn = review_turn,
+            }, arena, call, permission_mode, local_grants);
+        }
+    };
+    var admission = AdmissionContext{
+        .workspace_root = workspace,
+        .worker = &worker,
+        .tools = &tools,
+    };
+    hooks.permission_request_override = .{
+        .context = &admission,
+        .request_fn = AdmissionContext.request,
+    };
+    hooks.tool_registry = .{ .tools = &tools };
+    hooks.workspace_root = workspace;
+    hooks.permission_decisions = &.{.once};
+    hooks.validate_tool_call_texts_override = struct {
+        fn validate(_: *anyopaque, arena: std.mem.Allocator, call: ToolCall) !runtime_tool_contracts.ToolCallValidationTexts {
+            var rt_tools = [_]tool_dispatch.Tool{ builtin_tools.read_file, builtin_tools.web_fetch, builtin_tools.grep_files };
+            var dispatch_output: ?[]u8 = null;
+            const res = try tool_dispatch.validateRegisteredToolCall(.{
+                .allocator = arena,
+                .scratch_allocator = arena,
+                .workspace_root = ".",
+                .display_output_sink = &dispatch_output,
+            }, .{ .tools = &rt_tools }, call);
+            return switch (res) {
+                .not_registered => .{ .result = .not_registered },
+                .valid => .{ .result = .{ .valid = .{} } },
+                .failure => |reason| .{ .result = .{ .failure = reason }, .display_output = dispatch_output },
+            };
+        }
+    }.validate;
+
+    var fixture = PromptFixture{ .workspace_root = workspace };
+    var job = fixture.job();
+    job.permission_mode = .auto;
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    // Model text stays byte-for-byte scalar-encoded.
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    const second_req = gateway.request_bodies.items[1];
+    try std.testing.expect(std.mem.find(u8, second_req, "Path not found: nowhere&quot;dir") != null);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, second_req, "Path not found: nowhere\"dir"));
+    try std.testing.expect(std.mem.find(u8, second_req, "web_fetch field \\\"bad&quot;field\\\" is not allowed") != null);
+
+    // Live TUI row and Ctrl+O detail show plain quote for read_file & web_fetch,
+    // while grep_files keeps its literal &quot; untouched.
+    var saw_read_terminal = false;
+    var saw_fetch_terminal = false;
+    var saw_grep_terminal = false;
+    for (hooks.lifecycle_events.items) |event| {
+        if (event != .terminal) continue;
+        const term = event.terminal;
+        if (std.mem.find(u8, term.outcome.summary, "read_file") != null) {
+            saw_read_terminal = true;
+            try std.testing.expect(std.mem.find(u8, term.outcome.summary, "Path not found: nowhere\"dir") != null);
+            try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, term.outcome.summary, "&quot;"));
+            const detail_text = term.result orelse return error.TestExpectedToolResult;
+            try std.testing.expectEqualStrings("Path not found: nowhere\"dir", detail_text);
+        } else if (std.mem.find(u8, term.outcome.summary, "web_fetch") != null) {
+            saw_fetch_terminal = true;
+            const detail_text = term.result orelse return error.TestExpectedToolResult;
+            try std.testing.expectEqualStrings("web_fetch field \"bad\"field\" is not allowed", detail_text);
+        } else if (std.mem.find(u8, term.outcome.summary, "grep_files") != null) {
+            saw_grep_terminal = true;
+            try std.testing.expect(std.mem.find(u8, term.outcome.summary, "literal &quot; here") != null);
+            const detail_text = term.result orelse return error.TestExpectedToolResult;
+            try std.testing.expect(std.mem.find(u8, detail_text, "literal &quot; here") != null);
+        }
+    }
+    try std.testing.expect(saw_read_terminal);
+    try std.testing.expect(saw_fetch_terminal);
+    try std.testing.expect(saw_grep_terminal);
+}

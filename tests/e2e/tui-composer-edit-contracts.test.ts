@@ -18,12 +18,14 @@ import {
   composerContains,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
+  fakeGatewayToolCall,
   hasEmptyComposer,
   startDynamicFakeGateway,
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
   turnSettled,
+  shellQuote,
 } from "./tmux-helpers";
 
 const HAS_TMUX = tmuxAvailable();
@@ -142,7 +144,7 @@ async function startFx(
   }
 
   session = await TmuxSession.create({
-    cmd: FX_BIN,
+    cmd: shellQuote(FX_BIN),
     cwd: workspace,
     env: {
       HOME: home,
@@ -880,7 +882,7 @@ tmuxTest(
     pasteLines.push("", "- PENDING_PROBE_LAST_LINE");
 
     session = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       cwd: workspace,
       width: 168,
       height: 75,
@@ -1467,14 +1469,16 @@ function writeToFx(bytes: string): void {
 // tmux keeps the kitty clipboard protocol (OSC 5522) from the pane, so these
 // tests are the terminal themselves: they run fx on its own pty and answer the
 // way Ghostty 1.4 and kitty answer over SSH.
-async function startFxOnPty(): Promise<void> {
+// A test that sets `answer` gets every gateway request; the others get one
+// final reply.
+async function startFxOnPty(answer?: (body: string) => Response | Promise<Response>): Promise<void> {
   root = realpathSync(mkdtempSync(join(tmpdir(), "fx-terminal-clipboard-")));
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   mkdirSync(join(home, ".fx"), { recursive: true });
   mkdirSync(workspace);
   writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({}));
-  gateway = startFakeGateway([fakeGatewayFinalText("clipboard image received")], {
+  const options = {
     models: [{
       id: FAKE_GATEWAY_MODEL,
       type: "language",
@@ -1482,7 +1486,10 @@ async function startFxOnPty(): Promise<void> {
       context_window: 200_000,
       max_tokens: 8_000,
     }],
-  });
+  };
+  gateway = answer
+    ? startDynamicFakeGateway(answer, options)
+    : startFakeGateway([fakeGatewayFinalText("clipboard image received")], options);
 
   ptyOutput = "";
   ptyFx = Bun.spawn([FX_BIN], {
@@ -1704,6 +1711,143 @@ test(
       () => visibleText(ptyOutput.slice(beforeBracketed)).includes("after"),
       "bracketed paste after denial",
     );
+    expect(ptyFx!.exitCode).toBeNull();
+  },
+  TIMEOUT,
+);
+
+const PASTE_DROPPED_NOTICE = "this prompt doesn't take pasted text";
+
+function sendPasteEventText(text: string): void {
+  writeToFx("\x1b]5522;type=read:status=OK\x1b\\");
+  writeToFx(`\x1b]5522;type=read:status=DATA:mime=dGV4dC9wbGFpbg==;${Buffer.from(text).toString("base64")}\x1b\\`);
+  writeToFx("\x1b]5522;type=read:status=DONE\x1b\\");
+}
+
+// The main agent starts a subagent, and the subagent asks one question. The
+// question waits until the test calls `showQuestion`, so the test can open a
+// menu first. `answers` gets each request that carries the person's answer.
+function heldSubagentQuestion(question: string) {
+  let showQuestion!: () => void;
+  const shown = new Promise<void>((resolve) => {
+    showQuestion = resolve;
+  });
+  const answers: string[] = [];
+  let subagentRequests = 0;
+  const answer = async (body: string): Promise<Response> => {
+    if (body.includes("PASTE_EVENT_SUBAGENT_TASK") && !body.includes("PASTE_EVENT_MAIN_TURN")) {
+      subagentRequests += 1;
+      if (subagentRequests === 1) {
+        await shown;
+        return fakeGatewayToolCall("ask_1", "ask_user_question", {
+          questions: [{ question, options: [{ label: "OptAlpha" }, { label: "OptBeta" }] }],
+        });
+      }
+      answers.push(body);
+      return fakeGatewayFinalText("SUBAGENT_DONE");
+    }
+    if (!body.includes('"spawn_1"')) {
+      return fakeGatewayToolCall("spawn_1", "subagent", {
+        request: { action: "message", agent: "helper", message: "PASTE_EVENT_SUBAGENT_TASK" },
+      });
+    }
+    return fakeGatewayFinalText("MAIN_DONE");
+  };
+  return { answer, answers, showQuestion };
+}
+
+async function runMainTurnWithHeldQuestion(): Promise<void> {
+  writeToFx("PASTE_EVENT_MAIN_TURN\r");
+  await waitForOutput(() => visibleText(ptyOutput).includes("MAIN_DONE"), "the main turn's reply");
+}
+
+async function waitForScreenText(text: string, since: number, label: string): Promise<void> {
+  await waitForOutput(() => visibleText(ptyOutput.slice(since)).includes(text), label);
+}
+
+// Shows the held question, moves to its freeform row, and pastes `text` with
+// a paste event, then sends the answer. Fails at once if fx drops the paste.
+// Returns where fx's output stood when the answer was sent.
+async function pasteEventIntoFreeformAnswer(
+  held: ReturnType<typeof heldSubagentQuestion>,
+  question: string,
+  text: string,
+): Promise<number> {
+  const beforeQuestion = ptyOutput.length;
+  held.showQuestion();
+  await waitForScreenText(question, beforeQuestion, "the subagent's question");
+
+  const beforeUp = ptyOutput.length;
+  writeToFx("\x1b[A");
+  await waitForOutput(() => ptyOutput.length > beforeUp, "the freeform row");
+
+  const beforePaste = ptyOutput.length;
+  sendPasteEventListing("c2VjcmV0MTIz", "text/plain");
+  const expectedRead = "\x1b]5522;type=read:pw=c2VjcmV0MTIz:name=UGFzdGUgZXZlbnQ=;dGV4dC9wbGFpbg==\x1b\\";
+  await waitForOutput(
+    () =>
+      ptyOutput.slice(beforePaste).includes(expectedRead) ||
+      visibleText(ptyOutput.slice(beforePaste)).includes(PASTE_DROPPED_NOTICE),
+    "the paste event read request or the drop notice",
+  );
+  expect(visibleText(ptyOutput.slice(beforePaste))).not.toContain(PASTE_DROPPED_NOTICE);
+
+  const beforeReply = ptyOutput.length;
+  sendPasteEventText(text);
+  await waitForScreenText(text, beforeReply, "the pasted answer");
+
+  const beforeSubmit = ptyOutput.length;
+  writeToFx("\r");
+  await waitForOutput(() => held.answers.length > 0, "the subagent's next request");
+  expect(held.answers[0]).toContain(text);
+  return beforeSubmit;
+}
+
+test(
+  "kitty paste event answers a freeform question over the /login key field and leaves the field open",
+  async () => {
+    const question = "QUESTION_OVER_KEY pick one";
+    const held = heldSubagentQuestion(question);
+    await startFxOnPty(held.answer);
+    await runMainTurnWithHeldQuestion();
+
+    let since = ptyOutput.length;
+    writeToFx("/login\r");
+    await waitForOutput(() => {
+      const screen = visibleText(ptyOutput.slice(since));
+      return screen.includes("vercel") && screen.includes("codex");
+    }, "the /login providers");
+    since = ptyOutput.length;
+    writeToFx("\r");
+    await waitForScreenText("api-key", since, "the vercel sign-in methods");
+    since = ptyOutput.length;
+    writeToFx("\x1b[B\r");
+    await waitForScreenText("paste a key", since, "the api key list");
+    since = ptyOutput.length;
+    writeToFx("\x1b[B\r");
+    await waitForScreenText("Paste or type a key", since, "the api key field");
+
+    const beforeSubmit = await pasteEventIntoFreeformAnswer(held, question, "pasted-answer-over-key");
+    await waitForScreenText("Paste or type a key", beforeSubmit, "the api key field after the answer");
+    expect(ptyFx!.exitCode).toBeNull();
+  },
+  TIMEOUT,
+);
+
+test(
+  "kitty paste event answers a freeform question over an open /fork list and leaves the list open",
+  async () => {
+    const question = "QUESTION_OVER_FORK pick one";
+    const held = heldSubagentQuestion(question);
+    await startFxOnPty(held.answer);
+    await runMainTurnWithHeldQuestion();
+
+    const beforeFork = ptyOutput.length;
+    writeToFx("/fork\r");
+    await waitForScreenText("Select a prompt to fork before", beforeFork, "the /fork list");
+
+    const beforeSubmit = await pasteEventIntoFreeformAnswer(held, question, "pasted-answer-over-fork");
+    await waitForScreenText("Select a prompt to fork before", beforeSubmit, "the /fork list after the answer");
     expect(ptyFx!.exitCode).toBeNull();
   },
   TIMEOUT,

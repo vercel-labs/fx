@@ -1634,6 +1634,7 @@ fn callInteract(
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const runtime = ctx.managed_executions orelse return unavailable(ctx);
     const session_id = input.session_id orelse return unavailable(ctx);
+    if (try refuseMonitor(ctx, session_id)) |refusal| return refusal;
     switch (ensureOwnedTtyIndexed(ctx, runtime, session_id) catch |err|
         return runtimeFailure(ctx, err)) {
         .indexed => {},
@@ -1666,12 +1667,24 @@ fn callInteract(
     return finishPrepared(withoutSteeringYield(ctx, yield_time_ms), runtime, &prepared, .command);
 }
 
+/// A monitor's command is the monitor tool's: a read or a stop here would take
+/// its output or its end from the events that carry them.
+fn refuseMonitor(ctx: tool_dispatch.DispatchContext, session_id: []const u8) Allocator.Error!?tool_dispatch.ToolResult {
+    const registry = ctx.monitors orelse return null;
+    if (!registry.contains(session_id)) return null;
+    return .{ .failure = try ctx.allocator.print(
+        "{f} is a monitor. Its output arrives as messages, and everything it printed is in the file each message names. Use the monitor tool with action=stop and id={f} to end it.",
+        .{ text_utils.terminalSafe(session_id), text_utils.terminalSafe(session_id) },
+    ) };
+}
+
 fn callStop(
     ctx: tool_dispatch.DispatchContext,
     input: Input,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const runtime = ctx.managed_executions orelse return unavailable(ctx);
     const session_id = input.session_id orelse return unavailable(ctx);
+    if (try refuseMonitor(ctx, session_id)) |refusal| return refusal;
     switch (ensureOwnedTtyIndexed(ctx, runtime, session_id) catch |err|
         return runtimeFailure(ctx, err)) {
         .indexed => {},
@@ -1853,7 +1866,7 @@ fn sandboxRefusal(
     const sandbox = ctx.sandbox_policy orelse return null;
     var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer mem_utils.deinit_arena(arena_state);
-    const text = (try tool_admission.shellRunRefusal(
+    const refusal = (try tool_admission.shellRunRefusalTexts(
         arena_state.allocator(),
         sandbox,
         ctx.workspace_root,
@@ -1861,8 +1874,11 @@ fn sandboxRefusal(
         .{ .tty = true },
         true,
     )) orelse return null;
-    tool_admission.traceRefusal("sandbox", text);
-    return .{ .failure = try ctx.allocator.dupe(u8, text) };
+    tool_admission.traceRefusal("sandbox", refusal.display orelse refusal.model);
+    if (refusal.display) |plain| {
+        tool_dispatch.recordFailureDisplayOutput(ctx, try ctx.allocator.dupe(u8, plain));
+    }
+    return .{ .failure = try ctx.allocator.dupe(u8, refusal.model) };
 }
 
 fn callTtyRun(

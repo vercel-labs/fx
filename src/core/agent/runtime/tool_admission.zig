@@ -16,6 +16,7 @@ const test_builtin_tools = if (builtin.is_test)
 else
     struct {};
 const io_mod = @import("../../shared/io.zig");
+const testing_allocator = @import("../../shared/testing_allocator.zig");
 
 const runtime_deps = @import("deps.zig");
 const runtime_tool_contracts = @import("tool_contracts.zig");
@@ -909,6 +910,28 @@ test "auto permission lifecycle deferral applies only to shell run" {
     ));
 }
 
+/// The review schema for the advertised dynamic tool named `name`, or null
+/// when none has that name. The caller owns the returned slice.
+fn dynamicToolReviewSchema(
+    arena: Allocator,
+    advertised_dynamic_tools: []const @import("../stream_provider.zig").DynamicFunctionTool,
+    name: []const u8,
+) Allocator.Error!?[]u8 {
+    for (advertised_dynamic_tools) |tool| {
+        if (!std.mem.eql(u8, tool.name, name)) continue;
+        var input: std.Io.Writer.Allocating = .init(arena);
+        defer input.deinit();
+        std.json.Stringify.value(tool.input_schema, .{}, &input.writer) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+        };
+        const schema_json = @import("../../tooling/model_tool_schema.zig").dynamicFunctionSchemaJsonAlloc(arena, tool.name, tool.description, input.written()) catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+        };
+        return schema_json;
+    }
+    return null;
+}
+
 pub fn requestToolPermissionTraced(
     hooks: *const AgentRuntimeDeps,
     arena: Allocator,
@@ -925,16 +948,7 @@ pub fn requestToolPermissionTraced(
 ) !command_admission.PermissionOutcome {
     const target_class = classifyPermissionTarget(hooks, arena, call, advertised_dynamic_tool_names, workspace_root);
     tracePermissionRequest(call, mode, local_grants.len, target_class, ctx);
-    const review_schema = schema: {
-        for (advertised_dynamic_tools) |tool| {
-            if (!std.mem.eql(u8, tool.name, call.name)) continue;
-            var input: std.Io.Writer.Allocating = .init(arena);
-            defer input.deinit();
-            try std.json.Stringify.value(tool.input_schema, .{}, &input.writer);
-            break :schema try @import("../../tooling/model_tool_schema.zig").dynamicFunctionSchemaJsonAlloc(arena, tool.name, tool.description, input.written());
-        }
-        break :schema null;
-    };
+    const review_schema = try dynamicToolReviewSchema(arena, advertised_dynamic_tools, call.name);
     if (hooks.observer) |observer| observer.emit(.{ .permission_start = call });
     var observed_review = review_turn;
     observed_review.observer = hooks.observer;
@@ -1003,9 +1017,9 @@ fn permissionErrorOutcome(
     target_class: []const u8,
     ctx: TraceContext,
 ) anyerror!command_admission.PermissionOutcome {
-    if (try tooling_tool_admission.permissionTargetResolutionFailureMessage(arena, call, err)) |failure| {
+    if (try tooling_tool_admission.permissionTargetResolutionFailureMessageTexts(arena, call, err)) |failure| {
         debug_trace.eventf("permission", "permission_target_resolution_error", ctx, "call_id={s} tool_name={s} permission_mode={s} err={s} outside_workspace={s} approval_source=tool_layer", .{ call.id, call.name, @tagName(mode), @errorName(err), target_class });
-        return .{ .tool_failure = failure };
+        return .{ .tool_failure = failure.model, .display_output = failure.display };
     }
     debug_trace.eventf("permission", "permission_error", ctx, "call_id={s} tool_name={s} permission_mode={s} err={s} outside_workspace={s}", .{ call.id, call.name, @tagName(mode), @errorName(err), target_class });
     return err;
@@ -1175,10 +1189,14 @@ fn propagateGrant(hooks: *const AgentRuntimeDeps, grant: PermissionGrant) !void 
 }
 
 pub fn registeredToolValidationFailure(hooks: *const AgentRuntimeDeps, arena: Allocator, call: ToolCall) !?ToolExecutionResult {
-    return switch (try toolCallValidation(hooks, arena, call)) {
-        .not_registered => null,
-        .valid => null,
-        .failure => |reason| .{ .model_output = reason, .status = .failure },
+    const texts = try toolCallValidationTexts(hooks, arena, call);
+    return switch (texts.result) {
+        .not_registered, .valid => null,
+        .failure => |reason| .{
+            .model_output = reason,
+            .display_output = texts.display_output,
+            .status = .failure,
+        },
     };
 }
 
@@ -1187,9 +1205,21 @@ pub fn toolCallValidation(
     arena: Allocator,
     call: ToolCall,
 ) !runtime_tool_contracts.ToolCallValidationResult {
-    if (call.provider_result != null) return .{ .valid = .{} };
-    const validate = hooks.validate_tool_call orelse return .{ .valid = .{} };
-    return validate(hooks.ctx, arena, call);
+    const texts = try toolCallValidationTexts(hooks, arena, call);
+    return texts.result;
+}
+
+pub fn toolCallValidationTexts(
+    hooks: *const AgentRuntimeDeps,
+    arena: Allocator,
+    call: ToolCall,
+) !runtime_tool_contracts.ToolCallValidationTexts {
+    if (call.provider_result != null) return .{ .result = .{ .valid = .{} } };
+    if (hooks.validate_tool_call_texts) |validate_texts| {
+        return validate_texts(hooks.ctx, arena, call);
+    }
+    const validate = hooks.validate_tool_call orelse return .{ .result = .{ .valid = .{} } };
+    return .{ .result = try validate(hooks.ctx, arena, call) };
 }
 
 pub fn toolAvailabilityFailure(hooks: *const AgentRuntimeDeps, arena: Allocator, call: ToolCall) !?ToolExecutionResult {
@@ -1204,10 +1234,11 @@ pub noinline fn recordRejectedToolCall(
     arena: Allocator,
     call: ToolCall,
     model_output: []const u8,
+    display_output: ?[]const u8,
     command_result_json: ?[]const u8,
 ) !void {
     const record = deps.record_tool_call_rejected orelse return;
-    try record(deps.ctx, arena, call, model_output, command_result_json);
+    try record(deps.ctx, arena, call, model_output, display_output, command_result_json);
 }
 
 /// Records a call that failed the tool's own preflight or content checks
@@ -1218,10 +1249,11 @@ pub noinline fn recordFailedToolCall(
     arena: Allocator,
     call: ToolCall,
     model_output: []const u8,
+    display_output: ?[]const u8,
     command_result_json: ?[]const u8,
 ) !void {
     const record = deps.record_tool_call_failed orelse return;
-    try record(deps.ctx, arena, call, model_output, command_result_json);
+    try record(deps.ctx, arena, call, model_output, display_output, command_result_json);
 }
 
 test "turn file mutation denial follows canonical action rather than call identity" {
@@ -1445,4 +1477,24 @@ test "FXC-2336_U2: an equality-disclosure once with no recorded grants falls bac
     try std.testing.expectEqualStrings("read", grants.items[0].tool_name);
     try std.testing.expectEqualStrings(target_path, grants.items[0].target_path);
     try std.testing.expectEqual(@as(u64, 7), grants.items[0].shell_epoch);
+}
+
+test "FXC-2434: dynamicToolReviewSchema returns OutOfMemory on allocation failure" {
+    const DynamicFunctionTool = @import("../stream_provider.zig").DynamicFunctionTool;
+    const tools = [_]DynamicFunctionTool{.{
+        .name = "mcp_tool",
+        .description = "Runs the tool",
+        .input_schema = .{ .integer = 1 },
+    }};
+    const Sweep = struct {
+        fn run(alloc: Allocator, advertised: []const DynamicFunctionTool) !void {
+            const schema = dynamicToolReviewSchema(alloc, advertised, "mcp_tool") catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                return err;
+            };
+            defer if (schema) |text| alloc.free(text);
+            try std.testing.expect(std.mem.find(u8, schema.?, "\"name\":\"mcp_tool\"") != null);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{tools[0..]});
 }

@@ -1069,10 +1069,8 @@ pub fn noteAttachmentLocations(arena: std.mem.Allocator, messages: []const types
         var notes: std.Io.Writer.Allocating = .init(arena);
         for (message.images) |image| {
             const path = savedImagePath(image) orelse continue;
-            // Quoted, because a home folder can hold spaces or brackets.
-            notes.writer.print("[Image #{d} ({s}) is saved at ", .{ image.id, image.media_type }) catch return error.OutOfMemory;
-            std.json.Stringify.value(path, .{}, &notes.writer) catch return error.OutOfMemory;
-            notes.writer.writeAll(".]\n") catch return error.OutOfMemory;
+            writeSavedImageNote(&notes.writer, image, path) catch return error.OutOfMemory;
+            notes.writer.writeAll("\n") catch return error.OutOfMemory;
         }
         if (notes.written().len == 0) continue;
         const projected = result orelse try arena.dupe(types.ChatMessage, messages);
@@ -1080,6 +1078,108 @@ pub fn noteAttachmentLocations(arena: std.mem.Allocator, messages: []const types
         projected[index].content = try std.mem.concat(arena, u8, &.{ notes.written(), message.content orelse "" });
     }
     return result orelse messages;
+}
+
+fn writeSavedImageNote(writer: *std.Io.Writer, image: types.ImageAttachment, path: []const u8) std.Io.Writer.Error!void {
+    // Quoted, because a home folder can hold spaces or brackets.
+    try writer.print("[Image #{d} ({s}) is saved at ", .{ image.id, image.media_type });
+    try std.json.Stringify.value(path, .{}, writer);
+    try writer.writeAll(".]");
+}
+
+/// `catalog` with the saved file of each image in `saved`, matched by id: a
+/// turn's prompt images get theirs once the session saves them (D89), after
+/// the catalog was taken. Returns `catalog` itself when nothing changes,
+/// otherwise a copy in `arena` that borrows the rest of both.
+pub fn withSavedFiles(
+    arena: std.mem.Allocator,
+    catalog: []types.ImageAttachment,
+    saved: []const types.ImageAttachment,
+) std.mem.Allocator.Error![]types.ImageAttachment {
+    var result: ?[]types.ImageAttachment = null;
+    for (catalog, 0..) |image, index| {
+        if (image.blob_path != null) continue;
+        const match = findById(saved, image.id) orelse continue;
+        const blob = match.blob_path orelse continue;
+        const copy = result orelse try arena.dupe(types.ImageAttachment, catalog);
+        result = copy;
+        copy[index].blob_path = blob;
+    }
+    return result orelse catalog;
+}
+
+test "a catalog takes the saved file of each prompt image, by id, and keeps the rest" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var catalog = [_]types.ImageAttachment{
+        .{ .id = 1, .path = @constCast("/Users/example/old.png"), .media_type = @constCast("image/png"), .blob_path = @constCast("/s/blobs/old") },
+        .{ .id = 2, .path = @constCast("/Users/example/new.png"), .media_type = @constCast("image/png"), .inline_data = @constCast("AAAA") },
+    };
+    const saved = [_]types.ImageAttachment{
+        .{ .id = 2, .path = @constCast("/Users/example/new.png"), .media_type = @constCast("image/png"), .blob_path = @constCast("/s/blobs/new") },
+    };
+    const named = try withSavedFiles(arena, &catalog, &saved);
+    try std.testing.expect(named.ptr != &catalog);
+    try std.testing.expectEqualStrings("/s/blobs/old", named[0].blob_path.?);
+    try std.testing.expectEqualStrings("/s/blobs/new", named[1].blob_path.?);
+    try std.testing.expectEqualStrings("/s/blobs/new", savedImagePath(named[1]).?);
+    try std.testing.expect(catalog[1].blob_path == null);
+    // Nothing saved, or nothing new: the catalog itself comes back.
+    try std.testing.expectEqual(@as([*]types.ImageAttachment, &catalog), (try withSavedFiles(arena, &catalog, &.{})).ptr);
+    try std.testing.expectEqual(named.ptr, (try withSavedFiles(arena, named, &saved)).ptr);
+}
+
+/// Gives each `[Image #N]` in `text` the saved file of image N in `catalog`,
+/// as the note each request gives the model (`noteAttachmentLocations`), so a
+/// subagent that reads the text can open the image its parent sees. A
+/// placeholder for an image `catalog` lacks, or one with no saved file, stays
+/// as written. Returns `text` itself when nothing changes, otherwise a copy
+/// allocated in `arena`.
+pub fn nameSavedImages(arena: std.mem.Allocator, text: []const u8, catalog: []const types.ImageAttachment) std.mem.Allocator.Error![]const u8 {
+    const opening = "[Image #";
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var copied: usize = 0;
+    var cursor: usize = 0;
+    var changed = false;
+    while (std.mem.findPos(u8, text, cursor, opening)) |start| {
+        const digits_start = start + opening.len;
+        var end = digits_start;
+        while (end < text.len and std.ascii.isDigit(text[end])) end += 1;
+        cursor = digits_start;
+        if (end == digits_start or end >= text.len or text[end] != ']') continue;
+        const id = std.fmt.parseInt(usize, text[digits_start..end], 10) catch continue;
+        const image = findById(catalog, id) orelse continue;
+        const path = savedImagePath(image) orelse continue;
+        out.writer.writeAll(text[copied..start]) catch return error.OutOfMemory;
+        writeSavedImageNote(&out.writer, image, path) catch return error.OutOfMemory;
+        copied = end + 1;
+        cursor = copied;
+        changed = true;
+    }
+    if (!changed) return text;
+    out.writer.writeAll(text[copied..]) catch return error.OutOfMemory;
+    return out.written();
+}
+
+test "each placeholder of a saved image names its file, and every other text stays" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const catalog = [_]types.ImageAttachment{
+        .{ .id = 4, .path = @constCast("/Users/example/shot.png"), .media_type = @constCast("image/png"), .blob_path = @constCast("/Users/example/.fx/sessions/v2/s/blobs/ab\"c") },
+        .{ .id = 5, .path = @constCast("/Users/example/live.png"), .media_type = @constCast("image/png"), .inline_data = @constCast("AAAA") },
+    };
+    try std.testing.expectEqualStrings(
+        "see [Image #4 (image/png) is saved at \"/Users/example/.fx/sessions/v2/s/blobs/ab\\\"c\".], twice [Image #4 (image/png) is saved at \"/Users/example/.fx/sessions/v2/s/blobs/ab\\\"c\".]",
+        try nameSavedImages(arena, "see [Image #4], twice [Image #4]", &catalog),
+    );
+    // No saved file, an id the catalog lacks, and text that only looks like a
+    // placeholder all stay as written, and the text itself comes back.
+    const unchanged = "[Image #5] [Image #9] [Image #] [Image #4 [Image #x] [Image #4";
+    try std.testing.expectEqual(unchanged.ptr, (try nameSavedImages(arena, unchanged, &catalog)).ptr);
+    try std.testing.expectEqualStrings("[Image #9][Image #4 (image/png) is saved at \"/Users/example/.fx/sessions/v2/s/blobs/ab\\\"c\".]", try nameSavedImages(arena, "[Image #9][Image #4]", &catalog));
+    try std.testing.expectEqualStrings("", try nameSavedImages(arena, "", &catalog));
 }
 
 fn syncSnapshotDirectory(snapshot_dir: std.Io.Dir) !void {

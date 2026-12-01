@@ -170,7 +170,8 @@ type PtyMode =
   | "turn_close_no_sighup"
   | "turn_close_with_sighup"
   | "turn_sighup_direct"
-  | "closed_before_launch";
+  | "closed_before_launch"
+  | "closed_before_launch_zero_size";
 
 async function runPtyScenario(
   caseName: string,
@@ -221,8 +222,9 @@ use_ctty = mode in (
 )
 
 master, slave = pty.openpty()
-fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 100, 0, 0))
-if mode == "closed_before_launch":
+rows, cols = (0, 0) if mode.endswith("_zero_size") else (32, 100)
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+if mode.startswith("closed_before_launch"):
     # The terminal hangs up before fx starts.
     os.close(master)
     master = -1
@@ -570,6 +572,19 @@ describe("TerminalHangup TLA+ spec-to-code driver", () => {
       expect(observed.crashReport).toBe(false);
       const isQuietExit = observed.exitCode === 0 || observed.signal === 1 || observed.exitCode === 129;
       expect(isQuietExit, `exit=${observed.exitCode} sig=${observed.signal}`).toBe(true);
+    },
+    TIMEOUT_MS,
+  );
+
+  // The pty has a 0x0 size and hangs up before launch. Plain fx must exit 0
+  // with nothing on stderr, not start a layout on a size it cannot read.
+  test.skipIf(!PYTHON)(
+    "plain fx on a terminal that hung up with a 0x0 size exits 0 with empty stderr",
+    async () => {
+      const observed = await runPtyScenario("closed-before-launch-0x0", "closed_before_launch_zero_size");
+      expect(observed.stderr).toBe("");
+      expect(observed.crashReport).toBe(false);
+      expect(observed.exitCode).toBe(0);
     },
     TIMEOUT_MS,
   );

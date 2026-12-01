@@ -33,6 +33,8 @@ const PERCENT = 100;
 const TABLE_HEADER = "| Namespace | Bytes | Share | Functions |";
 const TABLE_RULE = "| --- | ---: | ---: | ---: |";
 
+// The longest LEB128 number WASM encodes: a u64, such as a memory64 limit.
+const WASM_MAX_LEB128_BYTES = 10;
 const WASM_MAGIC = [0x00, 0x61, 0x73, 0x6d];
 const WASM_VERSION = 1;
 const WASM_HEADER_BYTES = 8;
@@ -78,6 +80,9 @@ class ByteCursor {
   }
 
   requireBytes(count) {
+    if (!Number.isSafeInteger(count) || count < 0) {
+      throw new Error(`a byte count of ${count} at byte ${this.offset} is not a whole number of bytes`);
+    }
     if (this.offset + count > this.end) {
       throw new Error(`unexpected end of data at byte ${this.offset}`);
     }
@@ -96,15 +101,33 @@ class ByteCursor {
   }
 
   readUleb128() {
+    const start = this.offset;
     let value = 0;
     let scale = 1;
-    let byte;
-    do {
-      byte = this.readByte();
+    for (let read = 1; ; read++) {
+      const byte = this.readByte();
       value += (byte & 0x7f) * scale;
+      if (!(byte & 0x80)) break;
+      if (read === WASM_MAX_LEB128_BYTES) {
+        throw new Error(`a LEB128 number at byte ${start} runs past ${WASM_MAX_LEB128_BYTES} bytes`);
+      }
       scale *= 128;
-    } while (byte & 0x80);
+    }
+    if (!Number.isSafeInteger(value)) {
+      throw new Error(`a LEB128 number at byte ${start} is larger than ${Number.MAX_SAFE_INTEGER}`);
+    }
     return value;
+  }
+
+  // Skips a LEB128 number the report does not use, such as a table64 or
+  // memory64 limit, which may be larger than a safe integer.
+  skipUleb128() {
+    const start = this.offset;
+    for (let read = 1; this.readByte() & 0x80; read++) {
+      if (read === WASM_MAX_LEB128_BYTES) {
+        throw new Error(`a LEB128 number at byte ${start} runs past ${WASM_MAX_LEB128_BYTES} bytes`);
+      }
+    }
   }
 
   readName() {
@@ -161,8 +184,8 @@ function readWasmSections(bytes) {
 
 function skipLimits(cursor) {
   const flags = cursor.readByte();
-  cursor.readUleb128();
-  if (flags & WASM_LIMITS_HAS_MAX) cursor.readUleb128();
+  cursor.skipUleb128();
+  if (flags & WASM_LIMITS_HAS_MAX) cursor.skipUleb128();
 }
 
 function skipImportDescriptor(cursor, kind) {
@@ -269,10 +292,12 @@ function readElfSection(bytes, at) {
 function readElfSections(bytes) {
   const tableOffset = Number(bytes.readBigUInt64LE(ELF_SECTION_TABLE_OFFSET_AT));
   const entryBytes = bytes.readUInt16LE(ELF_SECTION_ENTRY_BYTES_AT);
-  if (entryBytes < ELF64_SECTION_HEADER_BYTES) {
+  const count = bytes.readUInt16LE(ELF_SECTION_COUNT_AT);
+  // A file with no section table, such as a stripped executable, may set
+  // the entry size to 0 too. It has no .symtab, which the caller reports.
+  if (count > 0 && entryBytes < ELF64_SECTION_HEADER_BYTES) {
     throw new Error("an ELF section header is smaller than 64 bytes");
   }
-  const count = bytes.readUInt16LE(ELF_SECTION_COUNT_AT);
   if (tableOffset + count * entryBytes > bytes.length) {
     throw new Error("the section header table runs past the end of the file");
   }

@@ -32,6 +32,8 @@ pub const Runtime = struct {
     thinking: bool = true,
     terminal_prepared: bool = false,
     finished: bool = false,
+    /// True once `deinit` has run. The value stays in its owner's frame, so the owner's teardown can still read it.
+    freed: bool = false,
     /// True once an outside prompt has restarted this presentation. Tool events
     /// for calls that started before the prompt have no row here; see `pushToolLifecycle`.
     restarted_below_prompt: bool = false,
@@ -62,6 +64,19 @@ pub const Runtime = struct {
             cursor,
             shell_runtime.detectSyncUpdatesEnabled(alloc),
         );
+    }
+
+    /// For tests in other modules: a presentation on `stdout_file` with a fixed layout, with no terminal probe.
+    pub fn initConfiguredForTest(
+        alloc: Allocator,
+        header: ui_render.AskHeader,
+        no_color: bool,
+        stdout_file: std.Io.File,
+        layout: types.Layout,
+        cursor: shell_runtime.CursorPosition,
+        sync_updates_enabled: bool,
+    ) !Runtime {
+        return initConfigured(alloc, header, no_color, stdout_file, layout, cursor, sync_updates_enabled);
     }
 
     fn initConfigured(
@@ -142,6 +157,7 @@ pub const Runtime = struct {
         }
         self.shell.deinit(self.alloc);
         self.finished = true;
+        self.freed = true;
     }
 
     pub fn semanticSink(self: *Runtime) @import("../core/agent/agent_runtime.zig").SemanticPresentationSink {
