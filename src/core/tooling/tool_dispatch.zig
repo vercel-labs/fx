@@ -523,9 +523,8 @@ pub const ToolboxRun = struct {
     context: *anyopaque,
     /// Why `tool` can't run through toolbox: toolbox itself, a host's own
     /// tool, or nothing toolbox can find, and for an MCP tool its server's
-    /// state. Allocated in `arena`.
-    explain_fn: *const fn (context: *anyopaque, arena: Allocator, tool: []const u8) anyerror![]const u8,
-    explain_texts_fn: ?*const fn (context: *anyopaque, arena: Allocator, tool: []const u8) anyerror!model_context_encoding.ModelAndDisplay = null,
+    /// state. The model text and display text are allocated in `arena`.
+    explain_texts_fn: *const fn (context: *anyopaque, arena: Allocator, tool: []const u8) anyerror!model_context_encoding.ModelAndDisplay,
     /// What `toolbox {open}` gives a tool `run` can run. Null when there is
     /// no such built-in or MCP tool.
     describe_fn: *const fn (context: *anyopaque, arena: Allocator, tool: []const u8) anyerror!?ToolboxDescription,
@@ -537,13 +536,8 @@ pub const ToolboxRun = struct {
         return self.describe_fn(self.context, arena, tool);
     }
 
-    pub fn explain(self: ToolboxRun, arena: Allocator, tool: []const u8) anyerror![]const u8 {
-        return self.explain_fn(self.context, arena, tool);
-    }
-
     pub fn explainTexts(self: ToolboxRun, arena: Allocator, tool: []const u8) anyerror!model_context_encoding.ModelAndDisplay {
-        if (self.explain_texts_fn) |func| return func(self.context, arena, tool);
-        return .{ .model = try arena.dupe(u8, try self.explain(arena, tool)) };
+        return self.explain_texts_fn(self.context, arena, tool);
     }
 
     pub fn searchBuiltins(self: ToolboxRun, arena: Allocator, query: *const lexical_relevance.PreparedQuery) anyerror![]const ToolboxMatch {

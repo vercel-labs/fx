@@ -775,8 +775,8 @@ test "a toolbox call is carried as a run exactly when its decode reads a run" {
 
 /// A runner that describes `glob_files` only, for the search tests.
 const DescribingRunner = struct {
-    fn explainNothing(_: *anyopaque, _: Allocator, _: []const u8) anyerror![]const u8 {
-        return "";
+    fn explainNothing(_: *anyopaque, _: Allocator, _: []const u8) anyerror!model_context_encoding.ModelAndDisplay {
+        return .{ .model = "" };
     }
     fn describeGlob(_: *anyopaque, _: Allocator, tool: []const u8) anyerror!?tool_dispatch.ToolboxDescription {
         if (!std.mem.eql(u8, tool, "glob_files")) return null;
@@ -786,7 +786,7 @@ const DescribingRunner = struct {
         return &.{};
     }
     var unused: u8 = 0;
-    const runner: tool_dispatch.ToolboxRun = .{ .context = &unused, .explain_fn = explainNothing, .describe_fn = describeGlob, .search_fn = searchNothing };
+    const runner: tool_dispatch.ToolboxRun = .{ .context = &unused, .explain_texts_fn = explainNothing, .describe_fn = describeGlob, .search_fn = searchNothing };
 };
 
 test "a search's result gains the built-in tools behind toolbox it found, with their arguments" {
@@ -957,15 +957,15 @@ const BallastFixture = struct {
     const ballast_bytes = 256 * 1024;
     const glob_definition = "{\"type\":\"function\",\"name\":\"glob_files\",\"description\":\"Find files.\",\"inputSchema\":{\"type\":\"object\"}}";
     var unused: u8 = 0;
-    const runner: tool_dispatch.ToolboxRun = .{ .context = &unused, .explain_fn = explain, .describe_fn = describe, .search_fn = searchBuiltins };
+    const runner: tool_dispatch.ToolboxRun = .{ .context = &unused, .explain_texts_fn = explain, .describe_fn = describe, .search_fn = searchBuiltins };
     const mcp: mcp_call_capability.Capability = .{ .context = &unused, .agent = 0, .authorize_fn = authorize, .call_fn = callTool, .lookup_fn = lookup };
 
     fn fill(arena: Allocator) Allocator.Error!void {
         @memset(try arena.alloc(u8, ballast_bytes), 'b');
     }
-    fn explain(_: *anyopaque, arena: Allocator, tool: []const u8) anyerror![]const u8 {
+    fn explain(_: *anyopaque, arena: Allocator, tool: []const u8) anyerror!model_context_encoding.ModelAndDisplay {
         try fill(arena);
-        return arena.print("{s} runs as its own call.", .{tool});
+        return .{ .model = try arena.print("{s} runs as its own call.", .{tool}) };
     }
     fn describe(_: *anyopaque, arena: Allocator, tool: []const u8) anyerror!?tool_dispatch.ToolboxDescription {
         if (!std.mem.eql(u8, tool, "glob_files")) return null;
