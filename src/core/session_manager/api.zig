@@ -747,9 +747,17 @@ fn checkJsonString(gpa: std.mem.Allocator, raw: []const u8) AppendError!void {
 /// (D18); any bytes, so every v1 value converts.
 fn checkLanguage(gpa: std.mem.Allocator, raw: []const u8) AppendError!void {
     try checkJsonString(gpa, raw);
-    const parsed = std.json.parseFromSlice([]const u8, gpa, raw, .{}) catch return error.InvalidArgument;
+    const parsed = std.json.parseFromSlice([]const u8, gpa, raw, .{}) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidArgument,
+    };
     defer parsed.deinit();
     if (parsed.value.len == 0 or parsed.value.len > max_language_bytes) return error.InvalidArgument;
+}
+
+test "checkLanguage reports running out of memory, never a bad language" {
+    const testing_allocator = @import("testing_allocator.zig");
+    try testing_allocator.expectOutOfMemoryReported(testing_allocator.no_resize, checkLanguage, .{"\"\\u0065n\""});
 }
 
 const max_language_bytes = 24;
