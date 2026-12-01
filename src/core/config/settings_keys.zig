@@ -482,3 +482,15 @@ test "a resource name is 1 to 100 bytes of letters, digits, dash, underscore, an
     try std.testing.expect(fitsText(.any, ""));
     try std.testing.expect(fitsText(.any, "anything at all"));
 }
+
+// This file imports only std, so the description spells the providers out;
+// the test keeps it in the catalog's order.
+test "the provider description names the providers in catalog order" {
+    const provider_catalog = @import("../auth/provider_catalog.zig");
+    for (keys) |key| {
+        if (!std.mem.eql(u8, key.name, "provider")) continue;
+        try std.testing.expect(std.mem.find(u8, key.description, provider_catalog.provider_name_list) != null);
+        return;
+    }
+    return error.TestUnexpectedResult;
+}

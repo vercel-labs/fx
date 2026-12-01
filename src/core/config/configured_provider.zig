@@ -1796,3 +1796,14 @@ test "configured provider mod parsing resolves relative commands, rejects .., an
     changed.base_url = "https://other.example.com/v1";
     try std.testing.expect(!std.mem.eql(u8, &rel.binding_identity(), &changed.binding_identity()));
 }
+
+// `model_provider.zig` imports this file, so the advice spells the providers
+// out; the test keeps them in the catalog's order.
+test "the mod reserved-name advice names fx's providers in catalog order" {
+    const provider_catalog = @import("../auth/provider_catalog.zig");
+    const advice = mod_failure_advice(error.ReservedProviderId).?;
+    var at: usize = 0;
+    for (provider_catalog.provider_names) |name| {
+        at = (std.mem.findPos(u8, advice, at, name) orelse return error.TestUnexpectedResult) + name.len;
+    }
+}
