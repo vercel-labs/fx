@@ -1726,7 +1726,8 @@ function sendPasteEventText(text: string): void {
 
 // The main agent starts a subagent, and the subagent asks one question. The
 // question waits until the test calls `showQuestion`, so the test can open a
-// menu first. `answers` gets each request that carries the person's answer.
+// menu first. It goes to main, never to the user, and main asks the person in
+// its own box. `answers` gets each request that carries the person's answer.
 function heldSubagentQuestion(question: string) {
   let showQuestion!: () => void;
   const shown = new Promise<void>((resolve) => {
@@ -1743,7 +1744,6 @@ function heldSubagentQuestion(question: string) {
           questions: [{ question, options: [{ label: "OptAlpha" }, { label: "OptBeta" }] }],
         });
       }
-      answers.push(body);
       return fakeGatewayFinalText("SUBAGENT_DONE");
     }
     if (!body.includes('"spawn_1"')) {
@@ -1751,6 +1751,13 @@ function heldSubagentQuestion(question: string) {
         request: { action: "message", agent: "helper", message: "PASTE_EVENT_SUBAGENT_TASK" },
       });
     }
+    // The subagent's question starts main's next turn, which asks the person.
+    if (body.includes(question) && !body.includes('"main_ask"')) {
+      return fakeGatewayToolCall("main_ask", "ask_user_question", {
+        questions: [{ question, options: [{ label: "OptAlpha" }, { label: "OptBeta" }] }],
+      });
+    }
+    if (body.includes('"main_ask"') && answers.length === 0) answers.push(body);
     return fakeGatewayFinalText("MAIN_DONE");
   };
   return { answer, answers, showQuestion };
@@ -1798,7 +1805,7 @@ async function pasteEventIntoFreeformAnswer(
 
   const beforeSubmit = ptyOutput.length;
   writeToFx("\r");
-  await waitForOutput(() => held.answers.length > 0, "the subagent's next request");
+  await waitForOutput(() => held.answers.length > 0, "main's request with the answer");
   expect(held.answers[0]).toContain(text);
   return beforeSubmit;
 }
