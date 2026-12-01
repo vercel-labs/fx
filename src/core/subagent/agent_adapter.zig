@@ -509,7 +509,6 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
         .tool_activity_recorder = context.turn.toolActivityRecorder(),
         .append_runtime_context = appendRuntimeContext,
         .append_static_context = appendStaticContext,
-        .validate_tool_call = validateToolCall,
         .validate_tool_call_texts = validateToolCallTexts,
         .snapshot_mcp_definition = snapshotMcpDefinition,
         .check_tool_availability = checkToolAvailability,
@@ -860,11 +859,6 @@ test "subagent inherits model capabilities" {
 fn snapshotMcpDefinition(raw: *anyopaque, arena: Allocator, name: []const u8, known: tool_mcp_runtime.Binding) !tool_mcp_runtime.DefinitionSnapshot {
     const context: *Context = @ptrCast(@alignCast(raw));
     return tool_runtime.snapshotMcpDefinition(context.toolContext(), arena, name, known);
-}
-
-fn validateToolCall(raw: *anyopaque, arena: Allocator, call: types.ToolCall) !agent_runtime.ToolCallValidationResult {
-    const context: *Context = @ptrCast(@alignCast(raw));
-    return (try tool_runtime.validateToolCallTexts(context.toolContext(), arena, call)).result;
 }
 
 fn validateToolCallTexts(raw: *anyopaque, arena: Allocator, call: types.ToolCall) !agent_runtime.ToolCallValidationTexts {

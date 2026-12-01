@@ -3271,8 +3271,8 @@ fn prepareDeferredDynamicCandidate(
     call: ToolCall,
 ) anyerror!bool {
     const ctx: *PreparationClassifierContext = @ptrCast(@alignCast(raw_ctx.?));
-    const validate = ctx.deps.validate_tool_call orelse return false;
-    return switch (try validate(ctx.deps.ctx, alloc, call)) {
+    const validate = ctx.deps.validate_tool_call_texts orelse return false;
+    return switch ((try validate(ctx.deps.ctx, alloc, call)).result) {
         .not_registered => false,
         .valid => true,
         .failure => true,

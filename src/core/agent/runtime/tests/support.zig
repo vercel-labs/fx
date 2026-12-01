@@ -926,8 +926,7 @@ pub const FakeAgentRuntimeDeps = struct {
             .stop_steering_detached_commands = if (self.steering_detached_explicit_cancel != null) stopSteeringDetachedCommands else null,
             .append_runtime_context = appendRuntimeContext,
             .append_static_context = appendStaticContext,
-            .validate_tool_call = validateToolCall,
-            .validate_tool_call_texts = self.validate_tool_call_texts_override,
+            .validate_tool_call_texts = self.validate_tool_call_texts_override orelse &validateToolCallTexts,
             .check_tool_availability = checkToolAvailability,
             .request_tool_permission = requestPermission,
             .resolve_tool_action_display_target = resolveToolActionDisplayTarget,
@@ -1333,7 +1332,7 @@ pub const FakeAgentRuntimeDeps = struct {
         }
     }
 
-    fn validateToolCall(raw: *anyopaque, arena: Allocator, call: ToolCall) !ToolCallValidationResult {
+    fn validateToolCallTexts(raw: *anyopaque, arena: Allocator, call: ToolCall) !runtime_tool_contracts.ToolCallValidationTexts {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         try self.validated_names.append(self.alloc, try self.alloc.dupe(u8, call.name));
         if (self.validation_error) |err| return err;
@@ -1344,15 +1343,15 @@ pub const FakeAgentRuntimeDeps = struct {
             const result = self.validation_results[self.validation_result_index];
             self.validation_result_index += 1;
             if (result) |failure| {
-                return .{ .failure = try arena.dupe(u8, failure) };
+                return .{ .result = .{ .failure = try arena.dupe(u8, failure) } };
             }
         }
         for (self.validation_not_registered_names) |name| {
-            if (std.mem.eql(u8, name, call.name)) return .not_registered;
+            if (std.mem.eql(u8, name, call.name)) return .{ .result = .not_registered };
         }
         for (self.validation_failure_names) |name| {
             if (std.mem.eql(u8, name, call.name)) {
-                return .{ .failure = try arena.print("{s} arguments failed registered-tool validation", .{call.name}) };
+                return .{ .result = .{ .failure = try arena.print("{s} arguments failed registered-tool validation", .{call.name}) } };
             }
         }
         const mcp_runtime_generation = if (self.validation_mcp_tool_name) |name|
@@ -1362,9 +1361,9 @@ pub const FakeAgentRuntimeDeps = struct {
                 null
         else
             null;
-        return .{ .valid = .{
+        return .{ .result = .{ .valid = .{
             .mcp_runtime_generation = mcp_runtime_generation,
-        } };
+        } } };
     }
 
     fn checkToolAvailability(raw: *anyopaque, arena: Allocator, call: ToolCall) !?[]const u8 {
