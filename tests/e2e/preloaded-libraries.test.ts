@@ -57,6 +57,13 @@ describe("elfHasInterpreter", () => {
     expect(elfHasInterpreter(at(name.replaceAll(" ", "-"), bytes))).toBe(true);
   });
 
+  // A FIFO with no writer would block an ordinary open for good.
+  test("a FIFO counts as having one, without waiting for a writer", () => {
+    const fifo = join(dir, "fifo");
+    expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
+    expect(elfHasInterpreter(fifo)).toBe(true);
+  }, 2_000);
+
   test("a missing file and a directory count as having one", () => {
     const folder = join(dir, "folder");
     mkdirSync(folder);

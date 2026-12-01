@@ -1,4 +1,4 @@
-import { closeSync, openSync, readSync } from "node:fs";
+import { closeSync, constants, openSync, readSync } from "node:fs";
 
 const ELF_MAGIC = 0x7f454c46;
 const ELF64_HEADER_BYTES = 64;
@@ -15,11 +15,12 @@ export function loadsPreloadedLibraries(binary: string): boolean {
 // Whether the little-endian ELF64 file at `path` names an interpreter. It reads
 // only the header and the program header table. A file it can't read that way
 // counts as having one, so the fault tests still run there and fail loudly
-// instead of hiding.
+// instead of hiding. It opens without blocking, so a FIFO is refused at its
+// first read instead of waiting for a writer.
 export function elfHasInterpreter(path: string): boolean {
   let fd: number;
   try {
-    fd = openSync(path, "r");
+    fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
   } catch {
     return true;
   }
@@ -38,7 +39,7 @@ export function elfHasInterpreter(path: string): boolean {
     }
     return false;
   } catch {
-    // A directory, or an offset past what a read takes: not an ELF64 file fx can read.
+    // A directory, a FIFO, or an offset past what a read takes: not an ELF64 file fx can read.
     return true;
   } finally {
     closeSync(fd);
