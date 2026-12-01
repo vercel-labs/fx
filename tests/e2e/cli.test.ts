@@ -6388,7 +6388,10 @@ describe("cli: credits", () => {
         expect(result.code, result.stderr).toBe(0);
         expect(result.stdout).toContain("FAST_CREDITS_ASK");
         expect(creditsRespondedAtFirstRequest).toBe(false);
-        const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+        expect(existsSync(tracePath)).toBe(true);
+        const trace = readFileSync(tracePath, "utf8");
+        expect(trace).toContain("check started");
+        expect(trace).not.toContain("check wait started");
         expect(trace).not.toContain("check wait ended without an answer");
         expect(trace).not.toContain("first prompt sent before the check answered");
       } finally {
