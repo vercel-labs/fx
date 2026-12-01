@@ -28,7 +28,8 @@ jobs:
     name: TLA+ mod store model
     if: >-
       github.event_name != 'pull_request' ||
-      (contains(github.event.pull_request.labels.*.name, 'ci:tla-mods') &&
+      (github.event.pull_request.state == 'open' &&
+      contains(github.event.pull_request.labels.*.name, 'ci:tla-mods') &&
       (github.event.action != 'labeled' || github.event.label.name == 'ci:tla-mods'))
     runs-on: ubuntu-24.04
     timeout-minutes: 30
