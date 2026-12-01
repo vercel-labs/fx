@@ -84,8 +84,13 @@ HAND_COMPARE_FIRST = re.compile(r'(?:eql|startsWith)\(u8,\s*"' + HAND_FLAG + r'"
 # A flag kept in a named constant, such as `const resume_short_flag = "-r";`.
 FLAG_CONSTANT = re.compile(r'\bconst\s+(\w+)\s*=\s*"' + HAND_FLAG + '";')
 CLI_DIR = "src/core/cli"
-STRING = re.compile(r'"(?:\\.|[^"\\])*"')
-CHAR = re.compile(r"'(?:\\.|[^'\\])+'")
+# A literal with no closing quote runs to the end of its line, so a long one is
+# read once and not again from each escaped quote in it. code_only drops only a
+# closed literal (group 1 holds its closing quote) and keeps an open one as it
+# is: the string pass sees the char literal '"' as an open string, and dropping
+# the rest of that line would hide code and braces after it.
+STRING = re.compile(r'"(?:\\.|[^"\\])*(")?')
+CHAR = re.compile(r"'(?:(?:\\.|[^'\\])+(')?)?")
 
 
 @dataclass(frozen=True)
@@ -115,8 +120,9 @@ def code_only(text: str) -> str:
     """Drop strings, character literals, and comments so braces can be counted."""
     if text.lstrip().startswith("\\\\"):
         return ""
-    without_strings = CHAR.sub("' '", STRING.sub('""', text))
-    return without_strings.split("//", 1)[0]
+    without_strings = STRING.sub(lambda m: '""' if m.group(1) else m.group(0), text)
+    without_chars = CHAR.sub(lambda m: "' '" if m.group(1) else m.group(0), without_strings)
+    return without_chars.split("//", 1)[0]
 
 
 def non_test_lines(path: str, text: str) -> list[Line]:

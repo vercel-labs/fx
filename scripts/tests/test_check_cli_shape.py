@@ -4,6 +4,7 @@ import io
 import json
 import pathlib
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 
@@ -356,6 +357,27 @@ class CheckCliShapeTests(unittest.TestCase):
             self.run_check()
         except check_cli_shape.ShapeSourceError:
             pass
+
+    def test_an_open_literal_of_many_escaped_quotes_reads_fast(self) -> None:
+        # A linear read takes a few milliseconds; starting a new literal at each
+        # escaped quote took about 8 s for each of these.
+        cases = {
+            "an open string": 'const a = "' + '\\"' * 20_000,
+            "an open char literal": "const a = '" + "\\'" * 20_000,
+        }
+        for name, line in cases.items():
+            with self.subTest(name):
+                start = time.perf_counter()
+                check_cli_shape.code_only(line)
+                self.assertLess(time.perf_counter() - start, 0.5)
+
+    def test_a_char_literal_of_a_quote_keeps_the_rest_of_its_line(self) -> None:
+        self.assertEqual("try w.writeByte(' ');", check_cli_shape.code_only("try w.writeByte('\"');"))
+        self.assertEqual("if (byte == ' ' and dollar_vars) {", check_cli_shape.code_only("if (byte == '\"' and dollar_vars) {"))
+
+    def test_an_open_or_empty_char_literal_keeps_the_rest_of_its_line(self) -> None:
+        self.assertEqual("const c = 'a {", check_cli_shape.code_only("const c = 'a {"))
+        self.assertEqual("x = ''; if (y) {", check_cli_shape.code_only("x = ''; if (y) {"))
 
     def test_real_tree_passes(self) -> None:
         problems = check_cli_shape.Checker(REPO_ROOT).run()
