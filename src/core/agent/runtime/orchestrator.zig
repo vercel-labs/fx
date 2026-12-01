@@ -9950,6 +9950,29 @@ fn processQueuedPromptLoop(
                     const pre_compact = user_hooks.preCompact(arena, "auto");
                     // A cancel stops the PreCompact hooks early, so their answer is not a check: the compaction takes the cancelled path below, with no block notice and no summary, as manual /compact does.
                     const cancelled_in_hooks = config.cancel_flag.load(.seq_cst);
+                    // Steering sets the same flag so its turn can take it at once. It joins or hands off as at every cancel point; only a person's cancel ends the turn as a cancelled compaction.
+                    if (cancelled_in_hooks) switch (try take_steering_boundary(deps, arena, turn_id, .cancelled)) {
+                        .continue_turn => |guidance| {
+                            try append_steering_guidance(arena, &within_turn_suffix, guidance);
+                            reset_recovery_after_immediate_steering(&recovery_strategy, &recovery_cause, &preserved_tool_evidence);
+                            continue :agent_steps_loop;
+                        },
+                        .handoff => {
+                            try finish_steering_handoff(
+                                deps,
+                                finalization,
+                                job,
+                                completed_tool_names.items,
+                                &interrupted_persisted,
+                                step_ctx,
+                                within_turn_suffix.items,
+                                stop_state,
+                                &finish_trace,
+                            );
+                            return;
+                        },
+                        .none, .interrupt => {},
+                    };
                     if (!cancelled_in_hooks) if (pre_compact.blocked_notice) |notice| {
                         deps.pushHookNotice(.warning, notice) catch |err| {
                             debug_trace.logf("hooks", "compaction block notice dropped: {s}", .{@errorName(err)});
