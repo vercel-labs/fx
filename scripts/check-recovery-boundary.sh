@@ -11,13 +11,15 @@ set -euo pipefail
 
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
+# shellcheck source=scripts/zig-imports.sh
+source scripts/zig-imports.sh
 
 folder="src/core/recovery"
 
 # src/unit_test_files.zig imports every file with tests for the unit test
 # shards; it is a generated, test-only list, not a dependency.
 reaching_in="$({
-  git grep --untracked -n -E '@import\("[^"]*recovery/[a-z_]+\.zig"\)' -- src ":(exclude)$folder" ":(exclude)src/unit_test_files.zig" || true
+  zig_imports --untracked -- src ":(exclude)$folder" ":(exclude)src/unit_test_files.zig" | grep -E '@import\("[^"]*recovery/[a-z_]+\.zig"\)' || true
 } | grep -v 'recovery/recovery\.zig")' || true)"
 if [[ -n "$reaching_in" ]]; then
   printf 'Only %s/recovery.zig may be imported from outside the recovery module:\n%s\n' "$folder" "$reaching_in" >&2
@@ -32,7 +34,7 @@ while IFS= read -r line; do
   if [[ ! "$target" =~ $allowed ]]; then
     reaching_out+="$line"$'\n'
   fi
-done < <(git grep --untracked -n -o -E '@import\("[^"]+"\)' -- "$folder" || true)
+done < <(zig_imports --untracked -- "$folder")
 if [[ -n "$reaching_out" ]]; then
   printf 'The recovery module may import only std and its own files:\n%s' "$reaching_out" >&2
   exit 1
