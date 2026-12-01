@@ -1706,7 +1706,7 @@ test "a tool call announce that runs out of memory reports it and writes no fram
 
 test "an image placeholder that runs out of memory reports it and keeps the prompt whole" {
     const alloc = std.testing.allocator;
-    // An image with data takes the placeholder path (2755).
+    // An image with data takes the placeholder path (`image_attachments.writeImagePlaceholder`).
     const params = "{\"prompt\":[{\"type\":\"image\",\"data\":\"aGVsbG8=\",\"mimeType\":\"image/png\"}]}";
     var unfailed = try parsePromptInput(alloc, params);
     defer unfailed.deinit(alloc);
