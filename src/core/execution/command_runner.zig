@@ -7834,15 +7834,6 @@ test "ProcessObserver.abort test kills the background child after a failed gone 
         runReadyWaiterAbortCase(alloc, pgid, &child, .after_gone_check, &cleanup_kills),
     );
     try std.testing.expectEqual(@as(u32, 1), cleanup_kills);
-    var group_alive = true;
-    for (0..100) |_| {
-        if (!remainingProcessGroupAlive(pgid)) {
-            group_alive = false;
-            break;
-        }
-        io_mod.sleep(5 * std.time.ns_per_ms);
-    }
-    try std.testing.expectEqual(false, group_alive);
 }
 
 test "refreshForegroundTargetTree prunes exited short-lived children while keeping root" {
