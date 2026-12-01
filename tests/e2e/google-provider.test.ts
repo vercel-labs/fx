@@ -636,6 +636,7 @@ describe("Google provider (Gemini API key)", () => {
     });
     servers.push(gemini);
     proxy = await startRefusingConnectProxy(gemini.port!);
+    const proxyUrl = `http://proxyuser:${proxyPassword}@${proxy.url.slice("http://".length)}`;
 
     try {
       const result = await runFx(
@@ -647,7 +648,13 @@ describe("Google provider (Gemini API key)", () => {
             // No test base URL: the real Gemini host name is used, and only
             // the proxy can reach it, because it never resolves here.
             FX_TEST_GEMINI_BASE_URL: undefined,
-            HTTPS_PROXY: `http://proxyuser:${proxyPassword}@${proxy.url.slice("http://".length)}`,
+            // fx reads `https_proxy` before `HTTPS_PROXY` and honors
+            // `no_proxy`, so a proxy set in the test's own environment
+            // must not win or send the review direct.
+            https_proxy: proxyUrl,
+            HTTPS_PROXY: proxyUrl,
+            no_proxy: undefined,
+            NO_PROXY: undefined,
             SSL_CERT_FILE: pki.caPath,
             FX_DEBUG_REVIEW_RECORD: "1",
             FX_TRACE: "1",
