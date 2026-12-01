@@ -738,9 +738,9 @@ fn refusalText(arena: std.mem.Allocator, fx_bin: []const u8, refusal: setup.Refu
             arena,
             "fx did not run this command: Vercel project `{f}` (from `{s}`) was not found on team `{f}`. Ask the person for a project name and run `{f} config set {s} <name>`.",
             .{
-                model_context_encoding.scalar(missing.name),
+                try outsideValue(arena, missing.name),
                 project_setting_key,
-                model_context_encoding.scalar(missing.team.slug),
+                try outsideValue(arena, missing.team.slug),
                 model_context_encoding.scalar(bin),
                 project_setting_key,
             },
@@ -748,6 +748,15 @@ fn refusalText(arena: std.mem.Allocator, fx_bin: []const u8, refusal: setup.Refu
         .project_create_failed => |failure| projectCreateFailedText(arena, fx_bin, failure),
         .setup_failed => |failure| failureText(arena, failure),
     };
+}
+
+/// An outside value of a refusal, such as a name, a slug, or a path, as a
+/// `Scalar`. `terminalSafe` writes it first, so invalid UTF-8 and C1 control
+/// bytes stay visible escapes in the model text too, because `writeScalar`
+/// keeps bytes from 0x80 to 0xff as they are. The display text does not
+/// change: `terminalSafe` keeps its own output as it is.
+fn outsideValue(arena: std.mem.Allocator, value: []const u8) std.mem.Allocator.Error!model_context_encoding.Scalar {
+    return model_context_encoding.scalar(try arena.print("{f}", .{text_utils.terminalSafe(value)}));
 }
 
 /// A refusal with fixed text. Nothing outside is in it, so both texts are the same.
@@ -770,7 +779,7 @@ fn noTeamText(arena: std.mem.Allocator, fx_bin: []const u8, missing: setup.TeamM
     const limit = @min(missing.available.len, vercel.max_team_hints);
     for (missing.available[0..limit], 0..) |team, index| {
         if (index > 0) slugs.writer.writeAll(", ") catch return error.OutOfMemory;
-        slugs.writer.writeAll(team.slug) catch return error.OutOfMemory;
+        slugs.writer.print("{f}", .{text_utils.terminalSafe(team.slug)}) catch return error.OutOfMemory;
     }
     const listed = model_context_encoding.scalar(slugs.written());
     if (missing.setting_slug) |slug| {
@@ -778,13 +787,13 @@ fn noTeamText(arena: std.mem.Allocator, fx_bin: []const u8, missing: setup.TeamM
             return model_context_encoding.formatModelAndDisplay(
                 arena,
                 "fx did not run this command: Vercel team `{f}` (from `{s}`) was not found. Available teams: {f}. Ask the person which one to use and run `{f} config set {s} <slug>`.",
-                .{ model_context_encoding.scalar(slug), team_setting_key, listed, model_context_encoding.scalar(bin), team_setting_key },
+                .{ try outsideValue(arena, slug), team_setting_key, listed, model_context_encoding.scalar(bin), team_setting_key },
             );
         }
         return model_context_encoding.formatModelAndDisplay(
             arena,
             "fx did not run this command: Vercel team `{f}` (from `{s}`) was not found, and no teams were listed for this login. Ask the person which team slug to use and run `{f} config set {s} <slug>`.",
-            .{ model_context_encoding.scalar(slug), team_setting_key, model_context_encoding.scalar(bin), team_setting_key },
+            .{ try outsideValue(arena, slug), team_setting_key, model_context_encoding.scalar(bin), team_setting_key },
         );
     }
     if (limit > 0) {
@@ -824,14 +833,15 @@ pub fn settingsErrorText(arena: std.mem.Allocator, settings_path: []const u8, er
     return model_context_encoding.formatModelAndDisplay(
         arena,
         "fx did not run this command: could not read settings {f} ({s}). Fix it and try again.",
-        .{ model_context_encoding.scalar(settings_path), @errorName(err) },
+        .{ try outsideValue(arena, settings_path), @errorName(err) },
     );
 }
 
-/// The raw detail of an unresolved workspace folder, for `refusalWithDetail`.
+/// The detail of an unresolved workspace folder, with the folder written as
+/// `terminalSafe` writes it, as `outsideValue` does, for `refusalWithDetail`.
 fn workspaceDetail(arena: std.mem.Allocator, workspace_root: []const u8, err: anyerror) std.mem.Allocator.Error![]const u8 {
     if (err == error.OutOfMemory) return error.OutOfMemory;
-    return arena.print("the workspace folder {s} could not be resolved: {s}", .{ workspace_root, @errorName(err) });
+    return arena.print("the workspace folder {f} could not be resolved: {s}", .{ text_utils.terminalSafe(workspace_root), @errorName(err) });
 }
 
 fn workspaceRefusalText(arena: std.mem.Allocator, workspace_root: []const u8, err: anyerror) std.mem.Allocator.Error!model_context_encoding.ModelAndDisplay {
@@ -1633,8 +1643,8 @@ test "FXC-2596: project_not_found refusal encodes the project and team for the m
         .team = .{ .id = "team_1", .slug = "ac\x1bme\"", .name = "Acme" },
         .name = "we\x07b\n\"",
     } });
-    try testing.expect(std.mem.find(u8, texts.model, "Vercel project `we&#x07;b&#x0a;&quot;` (from") != null);
-    try testing.expect(std.mem.find(u8, texts.model, "found on team `ac&#x1b;me&quot;`") != null);
+    try testing.expect(std.mem.find(u8, texts.model, "Vercel project `we\\x07b\\x0a&quot;` (from") != null);
+    try testing.expect(std.mem.find(u8, texts.model, "found on team `ac\\x1bme&quot;`") != null);
     const display = texts.display.?;
     try testing.expect(std.mem.find(u8, display, "Vercel project `we\\x07b\\x0a\"` (from") != null);
     try testing.expect(std.mem.find(u8, display, "found on team `ac\\x1bme\"`") != null);
@@ -1648,8 +1658,8 @@ test "FXC-2596: no-team refusal encodes the setting and listed slugs for the mod
 
     const teams = [_]vercel.Team{.{ .id = "team_1", .slug = "a\x07\"", .name = "A" }};
     const texts = try noTeamText(a, "/opt/custom/bin/fx", .{ .setting_slug = "bad\x1b\"", .available = &teams });
-    try testing.expect(std.mem.find(u8, texts.model, "Vercel team `bad&#x1b;&quot;`") != null);
-    try testing.expect(std.mem.find(u8, texts.model, "Available teams: a&#x07;&quot;.") != null);
+    try testing.expect(std.mem.find(u8, texts.model, "Vercel team `bad\\x1b&quot;`") != null);
+    try testing.expect(std.mem.find(u8, texts.model, "Available teams: a\\x07&quot;.") != null);
     const display = texts.display.?;
     try testing.expect(std.mem.find(u8, display, "Vercel team `bad\\x1b\"`") != null);
     try testing.expect(std.mem.find(u8, display, "Available teams: a\\x07\".") != null);
@@ -1660,10 +1670,9 @@ test "FXC-2596: workspace and settings refusals encode the outside values for th
     defer arena.deinit();
     const a = arena.allocator();
 
-    const detail = try a.dupe(u8, "the workspace folder /w\x1b\"x could not be resolved: FileNotFound");
-    const workspace = try refusalText(a, "/opt/custom/bin/fx", .{ .workspace_unresolved = detail });
+    const workspace = try workspaceRefusalText(a, "/w\x1b\"x", error.FileNotFound);
     try testing.expectEqualStrings(
-        "fx did not run this command: the workspace folder /w&#x1b;&quot;x could not be resolved: FileNotFound",
+        "fx did not run this command: the workspace folder /w\\x1b&quot;x could not be resolved: FileNotFound",
         workspace.model,
     );
     try testing.expectEqualStrings(
@@ -1673,7 +1682,7 @@ test "FXC-2596: workspace and settings refusals encode the outside values for th
 
     const settings = try settingsErrorText(a, "/home/a\x1b\"/settings.json", error.FileNotFound);
     try testing.expectEqualStrings(
-        "fx did not run this command: could not read settings /home/a&#x1b;&quot;/settings.json (FileNotFound). Fix it and try again.",
+        "fx did not run this command: could not read settings /home/a\\x1b&quot;/settings.json (FileNotFound). Fix it and try again.",
         settings.model,
     );
     try testing.expectEqualStrings(
@@ -1689,4 +1698,28 @@ test "FXC-2596: a refusal whose outside values are plain has no display text" {
 
     const texts = try refusalText(a, "/opt/custom/bin/fx", .{ .config_invalid = "rules[0] unknown runner" });
     try testing.expect(texts.display == null);
+}
+
+test "FXC-2596: refusal model texts keep invalid UTF-8 and C1 controls as visible escapes, as main wrote them" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const odd = "x\xff\xc2\x9by";
+    const teams = [_]vercel.Team{.{ .id = "team_1", .slug = odd, .name = "A" }};
+    const models = [_][]const u8{
+        (try refusalText(a, "/opt/custom/bin/fx", .{ .project_not_found = .{
+            .team = .{ .id = "team_1", .slug = odd, .name = "Acme" },
+            .name = odd,
+        } })).model,
+        (try noTeamText(a, "/opt/custom/bin/fx", .{ .setting_slug = odd, .available = &teams })).model,
+        (try noTeamText(a, "/opt/custom/bin/fx", .{ .available = &teams })).model,
+        (try settingsErrorText(a, "/home/" ++ odd ++ "/settings.json", error.FileNotFound)).model,
+        (try workspaceRefusalText(a, "/w/" ++ odd, error.FileNotFound)).model,
+    };
+    for (models) |model| {
+        try testing.expect(text_utils.isTerminalSafe(model));
+        try testing.expect(std.mem.findScalar(u8, model, 0xff) == null);
+        try testing.expect(std.mem.find(u8, model, "\xc2\x9b") == null);
+    }
 }
