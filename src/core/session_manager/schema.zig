@@ -1080,16 +1080,18 @@ test "Fields fast path refuses damaged objects and never disagrees with the stri
     try Same.check(arena, deep);
 }
 
-/// 70 nested arrays around `1`.
-const seventy_levels = blk: {
-    var open: []const u8 = "";
-    var close: []const u8 = "";
-    for (0..70) |_| {
-        open = open ++ "[";
-        close = close ++ "]";
-    }
-    break :blk open ++ "1" ++ close;
-};
+/// Nesting deeper than the fast path's 64 levels and than the 1,032 that the
+/// JSON scanner's first stack block holds, so `skipValue` grows the stack.
+const deep_levels = 1200;
+
+/// `levels` nested arrays around `1`, owned by the caller.
+fn nestedArrays(gpa: std.mem.Allocator, levels: usize) ![]u8 {
+    const text = try gpa.alloc(u8, 2 * levels + 1);
+    @memset(text[0..levels], '[');
+    text[levels] = '1';
+    @memset(text[levels + 1 ..], ']');
+    return text;
+}
 
 test "the strict object parse reports running out of memory, not a broken body" {
     const Case = struct {
@@ -1099,8 +1101,13 @@ test "the strict object parse reports running out of memory, not a broken body" 
             _ = try Fields.parseObject(arena_state.allocator(), object);
         }
     };
-    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Case.run, .{"{ \"a\" : [1, {\"b\": \"x\"}], \"c\": \"y\" }"});
-    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Case.run, .{"{\"a\":" ++ seventy_levels ++ "}"});
+    // An escaped name makes the scanner copy it.
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Case.run, .{"{ \"\\u0061\" : [1, {\"b\": \"x\"}], \"c\": \"y\" }"});
+    const deep = try nestedArrays(testing.allocator, deep_levels);
+    defer testing.allocator.free(deep);
+    const deep_object = try std.mem.concat(testing.allocator, u8, &.{ "{\"a\":", deep, "}" });
+    defer testing.allocator.free(deep_object);
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Case.run, .{deep_object});
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     try testing.expectError(error.BadBody, Fields.parseObject(arena_state.allocator(), "{ \"a\" : [1 }"));
@@ -1144,7 +1151,9 @@ test "rawElements reports running out of memory, not a broken body" {
             _ = try rawElements(arena_state.allocator(), array);
         }
     };
-    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Case.run, .{seventy_levels});
+    const deep = try nestedArrays(testing.allocator, deep_levels);
+    defer testing.allocator.free(deep);
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Case.run, .{deep});
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     try testing.expectError(error.BadBody, rawElements(arena_state.allocator(), "[1,}"));
