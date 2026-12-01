@@ -863,7 +863,7 @@ fn fetchCredits(
         return creditsErrorSnapshot(alloc, "AI Gateway credits are unavailable for a Grok subscription.");
     }
     if (input.credential_source == .google_subscription) {
-        return creditsErrorSnapshot(alloc, "AI Gateway credits are unavailable for a Google AI Pro or Ultra plan.");
+        return creditsErrorSnapshot(alloc, "AI Gateway credits are unavailable for a Google AI Ultra plan.");
     }
     if (input.credential_source == .gemini_api_key) {
         return creditsErrorSnapshot(alloc, "AI Gateway credits are unavailable for a Gemini API key.");

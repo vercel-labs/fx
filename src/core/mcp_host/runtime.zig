@@ -1301,8 +1301,14 @@ pub const Runtime = struct {
             return;
         };
         reply.* = .{ .kind = .{ .answer = .{ .pending = pending, .json = null, .hung_up = hung_up } }, .alloc = r.gpa, .owned = true };
-        if (answer) |text| reply.kind.answer.json = r.gpa.dupe(u8, text) catch null;
-        r.post(reply) catch r.finish(reply, .ok);
+        if (answer) |text| reply.kind.answer.json = r.gpa.dupe(u8, text) catch blk: {
+            debug_trace.logf("mcp", "MCP answer text dropped server={s} reason=out of memory", .{pending.name});
+            break :blk null;
+        };
+        r.post(reply) catch |err| {
+            debug_trace.logf("mcp", "MCP answer dropped server={s} reason={s}", .{ pending.name, dropReason(err) });
+            r.finish(reply, .ok);
+        };
         if (hung_up) return error.TerminalHungUp;
     }
 
@@ -1798,7 +1804,8 @@ pub const Runtime = struct {
                 return;
             },
         };
-        const req = r.gpa.create(Request) catch {
+        const req = r.gpa.create(Request) catch |err| {
+            debug_trace.logf("mcp", "MCP sign-in callback dropped server={s} reason={s}", .{ l.name, dropReason(err) });
             r.gpa.free(url);
             return;
         };
@@ -1808,7 +1815,8 @@ pub const Runtime = struct {
             .owned = true,
             .owned_url = url,
         };
-        r.post(req) catch {
+        r.post(req) catch |err| {
+            debug_trace.logf("mcp", "MCP sign-in callback dropped server={s} reason={s}", .{ l.name, dropReason(err) });
             r.gpa.free(url);
             r.gpa.destroy(req);
         };
@@ -3407,6 +3415,16 @@ fn wakeEngine(context: *anyopaque) void {
     r.engine.wake();
 }
 
+/// The trace's reason for a request that the owner never took: out of memory, the runtime stopping,
+/// or any other error's name.
+fn dropReason(err: anyerror) []const u8 {
+    return switch (err) {
+        error.OutOfMemory => "out of memory",
+        error.Stopped => "stopped",
+        else => @errorName(err),
+    };
+}
+
 /// The client capabilities that declare `questions`.
 fn declaredCapabilities(questions: elicitation.Capabilities) []const u8 {
     if (questions.form and questions.url) return "{\"elicitation\":{\"form\":{},\"url\":{}}}";
@@ -4933,6 +4951,199 @@ test "a hang-up whose answer cannot be queued for lack of memory still reports t
     const trace = try io_mod.readFileToEnd(testing.allocator, &file, 8192);
     defer testing.allocator.free(trace);
     try testing.expect(std.mem.find(u8, trace, "MCP answer dropped server=fake reason=out of memory") != null);
+}
+
+/// Points the debug trace at `trace.log` in `dir`; the caller frees the path it returns.
+fn startTrace(dir: std.Io.Dir) ![]u8 {
+    const root = try io_mod.dirRealpathAlloc(testing.allocator, dir, ".");
+    defer testing.allocator.free(root);
+    const path = try std.Io.Dir.path.join(testing.allocator, &.{ root, "trace.log" });
+    debug_trace.resetForTest();
+    try debug_trace.configureForTest(testing.allocator, path);
+    return path;
+}
+
+/// The trace file's text; the caller frees it.
+fn readTrace(path: []const u8) ![]u8 {
+    var file = try std.Io.Dir.openFileAbsolute(testing.io, path, .{});
+    defer file.close(testing.io);
+    return io_mod.readFileToEnd(testing.allocator, &file, 8192);
+}
+
+test "answer text out of memory: the server still gets a decline and the trace names the drop" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const trace_path = try startTrace(tmp.dir);
+    defer testing.allocator.free(trace_path);
+    defer debug_trace.resetForTest();
+
+    // Allocation 0 is the scratch arena's, 1 the reply, 2 the answer copy. A failing allocator stays failed,
+    // so the queue gets its room before the call and the post allocates nothing.
+    var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 2 });
+    var r: Runtime = undefined;
+    r.gpa = failing.allocator();
+    r.io = testing.io;
+    r.mutex = .init;
+    r.stopping = false;
+    r.queue = .empty;
+    try r.queue.ensureTotalCapacity(testing.allocator, 1);
+    defer r.queue.deinit(testing.allocator);
+    var user: u8 = 0;
+    const Refuse = struct {
+        fn allow(_: *anyopaque, _: []const u8, _: []const u8, _: ?[]const u8) bool {
+            return false;
+        }
+        fn log(_: *anyopaque, _: []const u8, _: []const u8) void {}
+    };
+    try r.engine.init(testing.io, testing.allocator, .{ .context = &user, .allow = &Refuse.allow, .log = &Refuse.log }, .{ .client = .{ .info = .{ .name = "fx", .version = "test" } } }, &.{});
+    defer r.engine.deinit();
+    const Answer = struct {
+        fn ask(_: *anyopaque, alloc: Allocator, _: Question) anyerror!?[]u8 {
+            return try alloc.dupe(u8, "ANSWER-TEXT-7");
+        }
+    };
+    var req: Request = .{ .kind = .pick_up, .alloc = testing.allocator };
+    req.question = .{ .name = "fake", .server = 0, .json = try testing.allocator.dupe(u8, "{}"), .version = null, .reply = .{ .elicit = .{ .slot = 1, .n = 1 } } };
+    try r.askWaiting(&req, .{ .context = &user, .ask = Answer.ask });
+    try testing.expect(req.question == null);
+    const reply = r.queue.pop() orelse return error.TestExpectedReply;
+    try testing.expect(reply.kind.answer.json == null);
+    r.finish(reply, .ok);
+
+    const trace = try readTrace(trace_path);
+    defer testing.allocator.free(trace);
+    try testing.expect(std.mem.find(u8, trace, "MCP answer text dropped server=fake reason=out of memory") != null);
+    try testing.expect(std.mem.find(u8, trace, "ANSWER-TEXT-7") == null);
+}
+
+test "answer post out of memory: the request finishes and the trace names the drop" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const trace_path = try startTrace(tmp.dir);
+    defer testing.allocator.free(trace_path);
+    defer debug_trace.resetForTest();
+
+    // Allocation 1 is the reply, 2 the answer copy, 3 the queue's first room: the post fails there.
+    var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 3 });
+    var r: Runtime = undefined;
+    r.gpa = failing.allocator();
+    r.io = testing.io;
+    r.mutex = .init;
+    r.stopping = false;
+    r.queue = .empty;
+    defer r.queue.deinit(r.gpa);
+    var user: u8 = 0;
+    const Answer = struct {
+        fn ask(_: *anyopaque, alloc: Allocator, _: Question) anyerror!?[]u8 {
+            return try alloc.dupe(u8, "ANSWER-TEXT-7");
+        }
+    };
+    var req: Request = .{ .kind = .pick_up, .alloc = testing.allocator };
+    req.question = .{ .name = "fake", .server = 0, .json = try testing.allocator.dupe(u8, "{}"), .version = null, .reply = .{ .elicit = .{ .slot = 1, .n = 1 } } };
+    try r.askWaiting(&req, .{ .context = &user, .ask = Answer.ask });
+    try testing.expect(req.question == null);
+    try testing.expectEqual(@as(usize, 0), r.queue.items.len);
+
+    const trace = try readTrace(trace_path);
+    defer testing.allocator.free(trace);
+    try testing.expect(std.mem.find(u8, trace, "MCP answer dropped server=fake reason=out of memory") != null);
+    try testing.expect(std.mem.find(u8, trace, "ANSWER-TEXT-7") == null);
+}
+
+test "answer post stopped: the request finishes and the trace names the drop" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const trace_path = try startTrace(tmp.dir);
+    defer testing.allocator.free(trace_path);
+    defer debug_trace.resetForTest();
+
+    var failing: testing.FailingAllocator = .init(testing.allocator, .{});
+    var r: Runtime = undefined;
+    r.gpa = failing.allocator();
+    r.io = testing.io;
+    r.mutex = .init;
+    r.stopping = true;
+    r.queue = .empty;
+    defer r.queue.deinit(r.gpa);
+    var user: u8 = 0;
+    const Answer = struct {
+        fn ask(_: *anyopaque, alloc: Allocator, _: Question) anyerror!?[]u8 {
+            return try alloc.dupe(u8, "ANSWER-TEXT-7");
+        }
+    };
+    var req: Request = .{ .kind = .pick_up, .alloc = testing.allocator };
+    req.question = .{ .name = "fake", .server = 0, .json = try testing.allocator.dupe(u8, "{}"), .version = null, .reply = .{ .elicit = .{ .slot = 1, .n = 1 } } };
+    try r.askWaiting(&req, .{ .context = &user, .ask = Answer.ask });
+    try testing.expect(req.question == null);
+    try testing.expectEqual(@as(usize, 0), r.queue.items.len);
+
+    const trace = try readTrace(trace_path);
+    defer testing.allocator.free(trace);
+    try testing.expect(std.mem.find(u8, trace, "MCP answer dropped server=fake reason=stopped") != null);
+    try testing.expect(std.mem.find(u8, trace, "ANSWER-TEXT-7") == null);
+}
+
+/// Runs `awaitBrowser` on one browser return, with allocation `fail_index` failing and the runtime
+/// stopping when `stopping`. Returns the trace text, which the caller frees. It fails the test when
+/// the trace shows the callback's URL or code, or when the queue took the request.
+fn awaitDroppedCallback(fail_index: usize, stopping: bool) ![]u8 {
+    const callback_code = "CB-SECRET-7";
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const trace_path = try startTrace(tmp.dir);
+    defer testing.allocator.free(trace_path);
+    defer debug_trace.resetForTest();
+
+    var listener = try loopback.Listener.open(testing.io, null);
+    defer listener.close(testing.io);
+    listener.expect(testing.io, "https://as.example/authorize?response_type=code&client_id=c&state=s1");
+    // The browser's return waits in the listener's backlog until `awaitBrowser` accepts it.
+    const address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", listener.port);
+    const stream = try address.connect(testing.io, .{ .mode = .stream });
+    defer stream.close(testing.io);
+    var out: [256]u8 = undefined;
+    var writer = stream.writer(testing.io, &out);
+    try writer.interface.print("GET /callback?code={s}&state=s1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", .{callback_code});
+    try writer.interface.flush();
+
+    var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = fail_index });
+    var r: Runtime = undefined;
+    r.gpa = failing.allocator();
+    r.io = testing.io;
+    r.mutex = .init;
+    r.stopping = stopping;
+    r.queue = .empty;
+    defer r.queue.deinit(r.gpa);
+    var login: Login = .{ .runtime = &r, .server = 0, .name = "fake", .listener = listener, .deadline_ms = 0, .open_browser = false };
+    try Runtime.awaitBrowser(&login);
+    try testing.expectEqual(@as(usize, 0), r.queue.items.len);
+
+    const url = try testing.allocator.print("http://127.0.0.1:{d}/callback?code={s}&state=s1", .{ listener.port, callback_code });
+    defer testing.allocator.free(url);
+    const trace = try readTrace(trace_path);
+    errdefer testing.allocator.free(trace);
+    try testing.expect(std.mem.find(u8, trace, callback_code) == null);
+    try testing.expect(std.mem.find(u8, trace, url) == null);
+    return trace;
+}
+
+test "sign-in callback create out of memory: the trace names the drop, and nothing leaks" {
+    const trace = try awaitDroppedCallback(2, false);
+    defer testing.allocator.free(trace);
+    try testing.expect(std.mem.find(u8, trace, "MCP sign-in callback dropped server=fake reason=out of memory") != null);
+}
+
+test "sign-in callback post out of memory: the trace names the drop, and nothing leaks" {
+    // Allocations 0 and 1 are the callback's target and URL, 2 the request, 3 the queue's first room.
+    const trace = try awaitDroppedCallback(3, false);
+    defer testing.allocator.free(trace);
+    try testing.expect(std.mem.find(u8, trace, "MCP sign-in callback dropped server=fake reason=out of memory") != null);
+}
+
+test "sign-in callback post stopped: the trace names the drop, and nothing leaks" {
+    const trace = try awaitDroppedCallback(std.math.maxInt(usize), true);
+    defer testing.allocator.free(trace);
+    try testing.expect(std.mem.find(u8, trace, "MCP sign-in callback dropped server=fake reason=stopped") != null);
 }
 
 test "saved credentials load on the owner thread, and statuses wait for them" {

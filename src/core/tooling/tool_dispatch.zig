@@ -228,6 +228,8 @@ pub const DispatchError = std.json.ParseError(std.json.Scanner) || error{
     PathOutsideWorkspace,
     WorkspaceUnavailable,
     Cancelled,
+    /// The terminal hung up at an MCP question the call asked (R2.5). The turn ends.
+    TerminalHungUp,
 };
 
 /// Core-owned execution backend used by the registered run_command callback.

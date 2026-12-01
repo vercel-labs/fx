@@ -1573,7 +1573,7 @@ const DetachedStopRun = struct {
             return .ended;
         }
         var code_buffer: [64]u8 = undefined;
-        const failure = stopFailure(self.ctx.allocator, result, &code_buffer);
+        const failure = try stopFailure(self.ctx.allocator, result, &code_buffer);
         if (failure.busy) return null;
         debug_trace.logf(
             "shell",
@@ -1595,13 +1595,16 @@ const DetachedStopRun = struct {
 const StopFailure = struct { busy: bool, code: []const u8 };
 
 /// `code_buffer` holds the returned code.
-fn stopFailure(alloc: Allocator, result: tool_dispatch.ToolResult, code_buffer: *[64]u8) StopFailure {
+fn stopFailure(alloc: Allocator, result: tool_dispatch.ToolResult, code_buffer: *[64]u8) Allocator.Error!StopFailure {
     const none: StopFailure = .{ .busy = false, .code = "none" };
     const body = switch (result) {
         .failure => |body| body,
         .success, .rich => return none,
     };
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch return none;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return none,
+    };
     defer parsed.deinit();
     if (parsed.value != .object) return none;
     for ([_][]const u8{ "failure", "error" }) |key| {
@@ -1833,6 +1836,7 @@ fn remoteSetupRefusal(
     const refusal = switch (try policy.ensureRemote(setup_call)) {
         .ready => null,
         .canceled => return error.Cancelled,
+        .hung_up => return error.TerminalHungUp,
         .refused => |text| text,
     };
     if (refusal) |text| tool_admission.traceRefusal("remote_setup", text);
@@ -2643,6 +2647,14 @@ fn finishTerminalTtyStop(
     return finishPrepared(ctx, runtime, &prepared, .stop);
 }
 
+/// Whether the terminal behind the turn's MCP questions has hung up. The flag is set on the bridge's task
+/// by the question that found the terminal gone, so an acquire load is the only read the turn needs.
+fn mcpTerminalHungUp(ctx: tool_dispatch.DispatchContext) bool {
+    const responder = ctx.mcp_input_responder orelse return false;
+    const hung_up = responder.hung_up orelse return false;
+    return hung_up.load(.acquire);
+}
+
 fn finishPrepared(
     ctx: tool_dispatch.DispatchContext,
     runtime: *managed_execution.Runtime,
@@ -2651,6 +2663,12 @@ fn finishPrepared(
     /// a later observation of it, and `stop` the result of a stop.
     action: enum { run, command, stop },
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    if (mcpTerminalHungUp(ctx)) {
+        debug_trace.logf("shell", "command result dropped: the terminal hung up during an MCP question", .{});
+        // The turn ends with this error, so a failed release has no caller left to report it to.
+        runtime.cancelDelivery(prepared.snapshot.execution_id, prepared.reservation_id) catch {};
+        return error.TerminalHungUp;
+    }
     var body = formatSnapshotWithLimit(
         ctx.allocator,
         prepared.snapshot,
@@ -6522,7 +6540,7 @@ test "a stop failure counts as busy only for a retryable capacity refusal" {
         const result: tool_dispatch.ToolResult = .{ .failure = body };
         defer result.deinit(alloc);
         var code_buffer: [64]u8 = undefined;
-        const failure = stopFailure(alloc, result, &code_buffer);
+        const failure = try stopFailure(alloc, result, &code_buffer);
         std.testing.expectEqual(case.busy, failure.busy) catch |err| {
             std.debug.print("body: {s}\n", .{case.body});
             return err;
@@ -6532,7 +6550,18 @@ test "a stop failure counts as busy only for a retryable capacity refusal" {
     const success: tool_dispatch.ToolResult = .{ .success = try alloc.dupe(u8, "{\"retryable\":true}") };
     defer success.deinit(alloc);
     var code_buffer: [64]u8 = undefined;
-    try std.testing.expect(!stopFailure(alloc, success, &code_buffer).busy);
+    try std.testing.expect(!(try stopFailure(alloc, success, &code_buffer)).busy);
+}
+
+test "FXC-2254: stopFailure returns OutOfMemory instead of none on parse OOM" {
+    const alloc = testing_allocator.no_resize;
+    const body = try alloc.dupe(u8, "{\"error\":{\"code\":\"TerminalCapacityExceeded\",\"retryable\":true}}");
+    const result: tool_dispatch.ToolResult = .{ .failure = body };
+    defer result.deinit(alloc);
+    var code_buffer: [64]u8 = undefined;
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, stopFailure(failing.allocator(), result, &code_buffer));
+    try std.testing.expect(failing.has_induced_failure);
 }
 
 test "a turn cancel stops a steered tty command while the terminal client is full" {

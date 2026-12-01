@@ -1,6 +1,6 @@
 // GeminiDpopRefresh: real fx processes (`fx ask --provider google` and
 // `fx logout google` from zig-out/bin/fx, or FX_BIN) share one saved Google
-// AI Pro or Ultra plan login (`google-auth.json` under `google-auth.lock`) against a
+// AI Ultra plan login (`google-auth.json` under `google-auth.lock`) against a
 // fake Google OAuth + Gemini server. Each scenario's ordered log of token
 // requests (with DPoP nonce), issuer answers, disk saves/clears, sign-outs, and
 // kills is checked by TLC through tests/tla/gemini_auth/GeminiDpopRefreshTrace.tla,
@@ -426,7 +426,7 @@ test(
 
     expect(verdict.verdict, JSON.stringify(verdict, null, 2)).toBe("ACCEPTED");
     expect(rLogout.code, `logout stderr: ${rLogout.stderr}\nlogout stdout: ${rLogout.stdout}`).toBe(0);
-    expect(rLogout.stdout).toContain("Signed out of Google AI Pro or Ultra plan on this device.");
+    expect(rLogout.stdout).toContain("Signed out of Google AI Ultra plan on this device.");
     expect(authExistsAtEnd).toBe(false);
     expect([0, 1]).toContain(r1.code ?? 1);
   },

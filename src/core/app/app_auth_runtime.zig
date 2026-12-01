@@ -423,7 +423,7 @@ pub fn Runtime(comptime App: type) type {
                 try writeAuthNotice(app, .{
                     .topic = "auth",
                     .tone = .neutral,
-                    .body = "Signed out of Google AI Pro or Ultra plan on this device.",
+                    .body = "Signed out of Google AI Ultra plan on this device.",
                 });
             }
             if (key_deleted) {
@@ -1121,9 +1121,9 @@ pub fn Runtime(comptime App: type) type {
         ) !void {
             try app.auth.refreshSourceInventory(app.alloc);
             const connected_body = if (safe_email.len > 0)
-                try app.alloc.print("Google AI Pro or Ultra plan connected ({s}).", .{safe_email})
+                try app.alloc.print("Google AI Ultra plan connected ({s}).", .{safe_email})
             else
-                try app.alloc.dupe(u8, "Google AI Pro or Ultra plan connected.");
+                try app.alloc.dupe(u8, "Google AI Ultra plan connected.");
             defer app.alloc.free(connected_body);
 
             switch (auth_transition.signInCompletion(
@@ -1149,7 +1149,7 @@ pub fn Runtime(comptime App: type) type {
                         try writeAuthNotice(app, .{
                             .topic = "auth",
                             .tone = .@"error",
-                            .body = "Signed in, but the Google AI Pro or Ultra plan credential could not be loaded.",
+                            .body = "Signed in, but the Google AI Ultra plan credential could not be loaded.",
                         });
                         return;
                     }
@@ -1932,7 +1932,7 @@ pub fn Runtime(comptime App: type) type {
                 return false;
             }
 
-            app.model_cache.adoptOwnedCatalog(access, &catalog, task.input.catalog_provider.shows_display_names);
+            app.model_cache.adoptOwnedCatalog(access, &catalog, task.input.catalog_provider.shows_display_names, task.input.catalog_provider.provider_id);
             try adoptProviderSwitch(app, agent, target, owned_model);
             if (credential) |*value| _ = app.auth.adoptCredential(app.alloc, value);
 
@@ -2891,7 +2891,7 @@ pub fn Runtime(comptime App: type) type {
             else if (source == .google_subscription)
                 switch (err) {
                     error.GoogleClientNotConfigured => .{ .topic = "auth", .tone = .@"error", .body = "This build has no Google client secret, so it cannot sign in with Google. Use Gemini API key." },
-                    error.GoogleScopeMissing => .{ .topic = "auth", .tone = .@"error", .body = "Google did not grant permission to run Gemini models on your Google AI Pro or Ultra plan." },
+                    error.GoogleScopeMissing => .{ .topic = "auth", .tone = .@"error", .body = "Google did not grant permission to run Gemini models on your Google AI Ultra plan." },
                     error.GoogleOAuthStateMismatch => .{ .topic = "auth", .tone = .@"error", .body = "Google sign-in could not be verified. The current credential is unchanged." },
                     error.GoogleAuthorizationFailed => .{ .topic = "auth", .tone = .@"error", .body = "Google sign-in was denied. The current credential is unchanged." },
                     error.LoginTimedOut => .{ .topic = "auth", .tone = .warning, .body = "Google sign-in timed out. The current credential is unchanged; run /login to try again." },
@@ -5046,6 +5046,7 @@ test "gemini API key save switches to Google and persists preference despite dam
                 _: credentials.CatalogAccess,
                 catalog: *std.ArrayList(model_catalog.ModelCatalogEntry),
                 _: bool,
+                _: model_provider.ProviderId,
             ) void {
                 model_catalog.freeModelCatalog(self.alloc, catalog);
                 catalog.* = .empty;

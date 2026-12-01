@@ -1485,7 +1485,9 @@ pub fn SubmitRuntime(comptime App: type) type {
                     "warning output failed err={s}",
                     .{@errorName(notice_err)},
                 );
+                return;
             };
+            app.prompt_history.noteAppendWarningShown();
         }
 
         fn recordAcceptedPromptComposerHistory(
