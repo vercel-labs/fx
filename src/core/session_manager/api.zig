@@ -1889,6 +1889,43 @@ const api_tests = struct {
         try testing.expect(snapshot.log.len > 0);
     }
 
+    test "turns from two threads keep the entry with the log they describe (D107)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        defer s.release();
+        // Two windows on one session append at once, each write racing the
+        // other's index write.
+        const Run = struct {
+            fn turns(session: Session) void {
+                // A failed append shows in the count the test checks after
+                // the join, which is what this test is about.
+                for (0..20) |_| _ = session.append(&.{ .turn_started, piece, .turn_committed }) catch {};
+            }
+        };
+        var threads: [2]std.Thread = undefined;
+        for (&threads) |*thread| thread.* = try std.Thread.spawn(.{}, Run.turns, .{s});
+        for (threads) |thread| thread.join();
+
+        // The entry is built from one read of the session, so its count and
+        // the stamp of the log it names cannot come from two moments and
+        // leave a stale entry that no later listing repairs (D107).
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        var snapshot = try s.inner.indexSnapshot(arena.allocator());
+        defer snapshot.state.deinit(arena.allocator());
+        try testing.expectEqual(@as(u64, 40), snapshot.state.committed);
+        var dir = try f.dir();
+        defer dir.close(io);
+        const log_path = try std.Io.Dir.path.join(gpa, &.{ "sessions", "v2", s.id(), "log.jsonl" });
+        defer gpa.free(log_path);
+        const st = try f.tmp.dir.statFile(io, log_path, .{ .follow_symlinks = false });
+        try testing.expectEqual(st.size, snapshot.log.len);
+        try testing.expectEqual(@as(u64, @intCast(st.mtime.toMilliseconds())), snapshot.log.mtime_ms);
+    }
+
     test "a converted session with no turn lists at its created time and stamps no host (D104)" {
         var f: Fixture = undefined;
         try f.init();
