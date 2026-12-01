@@ -7659,8 +7659,11 @@ fn runReadyWaiterAbortCase(alloc: Allocator, pgid: std.posix.pid_t, child: *std.
     const trimmed_pid = std.mem.trim(u8, raw_pid, " \t\r\n");
     const bg_pid = try std.fmt.parseInt(std.posix.pid_t, trimmed_pid, 10);
     if (bg_pid <= 0) return error.TestUnexpectedResult;
-    // Best-effort test cleanup: the background child may already have exited.
-    defer _ = std.posix.kill(bg_pid, std.posix.SIG.KILL) catch {};
+    // Until the abort is seen to end it, so its pid is never signalled after another process may reuse it.
+    var bg_alive = true;
+    defer if (bg_alive) {
+        _ = std.posix.kill(bg_pid, std.posix.SIG.KILL) catch {};
+    };
 
     if (fail_early) return error.TestInjectedFailure;
 
@@ -7707,6 +7710,8 @@ fn runReadyWaiterAbortCase(alloc: Allocator, pgid: std.posix.pid_t, child: *std.
         }
     }
     try std.testing.expectEqual(true, eof_reached);
+    try expectProcessGone(bg_pid);
+    bg_alive = false;
 }
 
 test "ProcessObserver.abort terminates remaining process group even when waiter is already ready" {
