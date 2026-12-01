@@ -4,6 +4,7 @@
 
 test {
     _ = @import("acp/client_instructions.zig");
+    _ = @import("acp/input_watch.zig");
     _ = @import("acp/jsonrpc.zig");
     _ = @import("acp/libfx_hooks.zig");
     _ = @import("acp/libfx_journal.zig");
