@@ -661,15 +661,46 @@ fn slotEscape(alloc: std.mem.Allocator, spec: SlotSpec, truecolor: bool) ![]u8 {
     errdefer out.deinit();
     const writer = &out.writer;
     try writer.writeAll("\x1b[");
-    if (spec.bold) try writer.writeAll("1;");
-    if (spec.italic) try writer.writeAll("3;");
-    if (spec.fg) |fg| try writeColorParam(writer, "38", fg, truecolor);
+    // Parameters join with one `;`: an empty one would reset every attribute.
+    var separator: []const u8 = "";
+    if (spec.bold) {
+        try writer.writeAll("1");
+        separator = ";";
+    }
+    if (spec.italic) {
+        try writer.print("{s}3", .{separator});
+        separator = ";";
+    }
+    if (spec.fg) |fg| {
+        try writer.writeAll(separator);
+        try writeColorParam(writer, "38", fg, truecolor);
+        separator = ";";
+    }
     if (spec.bg) |bg| {
-        if (spec.fg != null or spec.bold or spec.italic) try writer.writeByte(';');
+        try writer.writeAll(separator);
         try writeColorParam(writer, "48", bg, truecolor);
     }
     try writer.writeByte('m');
     return out.toOwnedSlice();
+}
+
+test "slot escapes join their parameters with single semicolons" {
+    const alloc = std.testing.allocator;
+    const red: Rgb = .{ .r = 255, .g = 0, .b = 0 };
+    const blue: Rgb = .{ .r = 0, .g = 0, .b = 255 };
+    const cases = [_]struct { spec: SlotSpec, want: []const u8 }{
+        .{ .spec = .{ .bold = true, .bg = blue }, .want = "\x1b[1;48;2;0;0;255m" },
+        .{ .spec = .{ .bold = true, .italic = true, .bg = blue }, .want = "\x1b[1;3;48;2;0;0;255m" },
+        .{ .spec = .{ .bold = true }, .want = "\x1b[1m" },
+        .{ .spec = .{ .bold = true, .fg = red }, .want = "\x1b[1;38;2;255;0;0m" },
+        .{ .spec = .{ .fg = red, .bg = blue }, .want = "\x1b[38;2;255;0;0;48;2;0;0;255m" },
+        .{ .spec = .{ .italic = true, .fg = red, .bg = blue }, .want = "\x1b[3;38;2;255;0;0;48;2;0;0;255m" },
+    };
+    for (cases) |case| {
+        const escape = try slotEscape(alloc, case.spec, true);
+        defer alloc.free(escape);
+        try std.testing.expectEqualStrings(case.want, escape);
+    }
 }
 
 // --- theme.json parsing ---

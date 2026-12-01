@@ -267,9 +267,11 @@ pub fn askHeaderMessage(alloc: std.mem.Allocator, header: AskHeader) ![]u8 {
     );
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
+    // The mark keeps the terminal's own foreground in every theme, as in
+    // `welcomeMessage`.
     try out.writer.print(
         "{s}𝒇x{s} {s}{s}{s}{s}",
-        .{ subtitle_style, reset_style, hint_style, build_label, reset_style, dim_style },
+        .{ bold_style, reset_style, hint_style, build_label, reset_style, dim_style },
     );
     if (header.model.len > 0) {
         try out.writer.print(" · {f}", .{text_utils.terminalSafe(header.model)});
