@@ -9654,17 +9654,20 @@ fn processQueuedPromptLoop(
         );
         last_step_ctx = step_ctx;
         if (config.cancel_flag.load(.seq_cst)) {
-            if (try append_immediate_steering_after_cancel(
+            // The request never went out, so steering that joins here goes into
+            // this step's request, and the step is not spent.
+            if (!try append_immediate_steering_after_cancel(
                 deps,
                 arena,
                 &within_turn_suffix,
                 turn_id,
                 "",
-            )) continue :agent_steps_loop;
-            runtime_telemetry.traceCancelObserved(step_ctx, false);
-            try persistCancelledTurn(deps, finalization, job, null, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
-            finish_trace.finish("interrupted");
-            return;
+            )) {
+                runtime_telemetry.traceCancelObserved(step_ctx, false);
+                try persistCancelledTurn(deps, finalization, job, null, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
+                finish_trace.finish("interrupted");
+                return;
+            }
         }
         _ = overlay_arena_state.reset(.retain_capacity);
         const overlay_arena = overlay_arena_state.allocator();
@@ -10653,14 +10656,16 @@ fn processQueuedPromptLoop(
                     .go_on => try request_recovery.reopenAfterYield(),
                     .cancelled => {
                         // The request never went out, so its token count
-                        // ends here; the step that the steering starts
-                        // opens its own.
+                        // ends here; the rebuilt request opens its own.
                         _ = summary_accumulator.finishTokenRequestWithoutUsage(false);
-                        // As at every cancel, steering that waits goes on
-                        // in place of the request that never went out.
+                        // Steering that waits joins this step's request in place
+                        // of the one that never went out, so the step is not
+                        // spent. The request reopens as `.go_on` does, so its
+                        // send's record is saved before the rebuilt send.
                         if (try append_immediate_steering_after_cancel(deps, arena, &within_turn_suffix, turn_id, "")) {
                             reset_recovery_after_immediate_steering(&recovery_strategy, &recovery_cause, &preserved_tool_evidence);
-                            continue :agent_steps_loop;
+                            try request_recovery.reopenAfterYield();
+                            continue;
                         }
                         runtime_telemetry.traceCancelObserved(step_ctx, false);
                         try persistCancelledTurn(deps, finalization, job, null, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
