@@ -11,7 +11,6 @@ const upgrade_helpers = @import("../upgrade/upgrade_helpers.zig");
 const composer_stash = @import("../input/composer_stash.zig");
 const core_input_runtime = @import("../input/runtime.zig");
 const ui_input_runtime = @import("../../ui/input/runtime.zig");
-const paste_framing = @import("../input/paste_framing.zig");
 
 pub const ApplyOutcome = enum {
     not_ready,
