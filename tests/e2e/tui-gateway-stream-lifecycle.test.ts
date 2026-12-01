@@ -1844,10 +1844,12 @@ async function launchRouteRecoveryTui(
   return { queuedGateway, stderrPath };
 }
 
-type HeldRead = { started: boolean; release?: () => void };
+type HeldRead = { started: boolean; heartbeats: number; release?: () => void };
 
 /// A read_file call whose arguments stop at `held` until the test calls
-/// `state.release`, which sends `rest` and closes the stream.
+/// `state.release`, which sends `rest` and closes the stream. While it holds,
+/// it sends a `: hold` comment every 50 ms and counts it in
+/// `state.heartbeats`, so a test can look at the screen once per heartbeat.
 function heldReadResponse(
   state: HeldRead,
   id: string,
@@ -1864,7 +1866,10 @@ function heldReadResponse(
         send({ type: "tool-input-start", id, toolName: "read_file" });
         send({ type: "tool-input-delta", id, delta: held });
         // The stream holds here, as a slow model's would.
-        timer = setInterval(() => controller.enqueue(encoder.encode(": hold\n\n")), 50);
+        timer = setInterval(() => {
+          controller.enqueue(encoder.encode(": hold\n\n"));
+          state.heartbeats += 1;
+        }, 50);
         state.started = true;
         state.release = () => {
           clearInterval(timer);
@@ -3192,8 +3197,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
   test(
     "a streaming read names no file after a closer of the wrong kind, and a control names its file",
     async () => {
-      const bad: HeldRead = { started: false };
-      const control: HeldRead = { started: false };
+      const bad: HeldRead = { started: false, heartbeats: 0 };
+      const control: HeldRead = { started: false, heartbeats: 0 };
       const badSentinel = "FX_WRONG_CLOSER_DONE";
       const controlSentinel = "FX_WRONG_CLOSER_CONTROL_DONE";
       const { stderrPath } = await launchRouteRecoveryTui("fx-wrong-closer-read-", [
@@ -3222,12 +3227,14 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       ]);
       writeFileSync(join(root!, "workspace", "notes.txt"), "alpha\n");
 
-      // The malformed read's row never names the file while its arguments are held.
+      // Nothing names the file while the malformed read's arguments are held:
+      // fx shows no row for the call. One frame after each of 16 heartbeats.
       await session!.sendText("Read the notes.");
       await waitForCondition(() => bad.started, "the held malformed read");
       for (let frame = 0; frame < 16; frame += 1) {
+        const seen = bad.heartbeats;
+        await waitForCondition(() => bad.heartbeats > seen, "a heartbeat of the held malformed read");
         expect(await session!.capturePane()).not.toContain("notes.txt");
-        await Bun.sleep(50);
       }
       bad.release?.();
       await session!.waitForReplyAndTurnEnd(badSentinel, TIMEOUT);
