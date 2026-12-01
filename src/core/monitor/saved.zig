@@ -10,6 +10,7 @@ const std = @import("std");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
+const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -107,9 +108,9 @@ fn encode(alloc: Allocator, entries: []const Entry) ![]u8 {
     for (entries[0..@min(entries.len, max_entries)]) |entry| {
         try json.beginObject();
         try json.objectField("label");
-        try json.write(entry.label[0..@min(entry.label.len, max_text_bytes)]);
+        try json.write(capped(entry.label));
         try json.objectField("command");
-        try json.write(entry.command[0..@min(entry.command.len, max_text_bytes)]);
+        try json.write(capped(entry.command));
         try json.endObject();
     }
     try json.endArray();
@@ -151,7 +152,13 @@ fn discard(loaded: *Loaded) ?Loaded {
 fn textField(object: std.json.ObjectMap, name: []const u8) ?[]const u8 {
     const value = object.get(name) orelse return null;
     if (value != .string) return null;
-    return value.string[0..@min(value.string.len, max_text_bytes)];
+    return capped(value.string);
+}
+
+/// `text` cut to the cap on a character boundary, so a cut never splits a
+/// UTF-8 sequence.
+fn capped(text: []const u8) []const u8 {
+    return text[0..text_utils.utf8BackwardBoundary(text, @min(text.len, max_text_bytes))];
 }
 
 /// What the agent reads after a restart: which monitors ended with it, and
@@ -181,6 +188,28 @@ test "a record reads back what was saved" {
     try std.testing.expectEqualStrings("ci", loaded.entries[0].label);
     try std.testing.expectEqualStrings("tail -f build.log", loaded.entries[1].command);
     try std.testing.expectEqualStrings("log \"a\"", loaded.entries[1].label);
+}
+
+test "a text cut at the cap never splits a character" {
+    const alloc = std.testing.allocator;
+    // Byte 4096 falls inside the two bytes of "é".
+    const long = text_utils.repeat("a", max_text_bytes - 1) ++ "\u{e9}b";
+    const text = try encode(alloc, &.{.{ .label = long, .command = long }});
+    defer alloc.free(text);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(text));
+    var loaded = decode(alloc, text).?;
+    defer loaded.deinit();
+    try std.testing.expectEqualStrings(long[0 .. max_text_bytes - 1], loaded.entries[0].command);
+    try std.testing.expectEqualStrings(long[0 .. max_text_bytes - 1], loaded.entries[0].label);
+
+    // A record written by hand with a longer command is cut the same way.
+    var record: std.ArrayList(u8) = .empty;
+    defer record.deinit(alloc);
+    try record.print(alloc, "{{\"monitors\":[{{\"command\":\"{s}\"}}]}}", .{long});
+    var read = decode(alloc, record.items).?;
+    defer read.deinit();
+    try std.testing.expect(std.unicode.utf8ValidateSlice(read.entries[0].command));
+    try std.testing.expectEqual(max_text_bytes - 1, read.entries[0].command.len);
 }
 
 test "a damaged record means no monitors" {

@@ -51,21 +51,30 @@ pub fn append(alloc: Allocator, home: []const u8, session_id: []const u8, monito
     const path = try filePath(alloc, home, session_id, monitor_id);
     defer alloc.free(path);
     const io = io_mod.getIo();
-    var file = try openForAppend(path);
-    var size = (try file.stat(io)).size;
-    if (size >= max_file_bytes) {
-        file.close(io);
+    var opened = try openForAppend(path);
+    if (opened.size >= max_file_bytes) {
+        opened.file.close(io);
         const older = try alloc.print("{s}.1", .{path});
         defer alloc.free(older);
         try std.Io.Dir.renameAbsolute(path, older, io);
-        file = try openForAppend(path);
-        size = 0;
+        opened = try openForAppend(path);
     }
-    defer file.close(io);
-    try file.writePositionalAll(io, bytes, size);
+    defer opened.file.close(io);
+    try opened.file.writePositionalAll(io, bytes, opened.size);
 }
 
-fn openForAppend(path: []const u8) !std.Io.File {
+const Opened = struct { file: std.Io.File, size: u64 };
+
+/// The file at `path`, created if missing, and its size. On an error the
+/// file is closed, so no failure leaves it open.
+fn openForAppend(path: []const u8) !Opened {
+    const io = io_mod.getIo();
+    const file = try createForAppend(path);
+    errdefer file.close(io);
+    return .{ .file = file, .size = (try file.stat(io)).size };
+}
+
+fn createForAppend(path: []const u8) !std.Io.File {
     return std.Io.Dir.createFileAbsolute(io_mod.getIo(), path, .{
         .truncate = false,
         .permissions = .fromMode(0o600),

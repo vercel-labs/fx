@@ -4608,6 +4608,7 @@ pub fn Runtime(comptime App: type) type {
         /// thread holds its worker.
         fn freeInContext(_: void, app: *App, agent: *agents.Agent) anyerror!void {
             agent.managed_executions.deinit();
+            if (comptime agents.hasAgentField(App, "monitors")) agent.monitors.deinit();
             agent.worker.deinit(std.heap.c_allocator);
             // Only `agent`'s own images. The composer's image tokens are the
             // draft of the agent on screen, never this one's: a close shows

@@ -314,7 +314,7 @@ pub const Registry = struct {
     }
 
     /// Moves `id`'s held events out. Free with `freeBatch`, or give back with
-    /// `restoreHeld` when the post fails.
+    /// `restoreHeld` when the post fails. The registry's allocator owns them.
     pub fn takeHeld(self: *Registry, id: []const u8) Allocator.Error!?Batch {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -355,14 +355,19 @@ pub const Registry = struct {
             }
             return;
         }
-        freeBatch(self.alloc, batch);
+        freeEvents(self.alloc, batch);
+    }
+
+    /// Frees a batch `takeHeld` moved out, with the allocator that made it.
+    pub fn freeBatch(self: *Registry, batch: Batch) void {
+        freeEvents(self.alloc, batch);
     }
 
     /// Out of memory while giving a batch back: its events are dropped, and
     /// the count says so.
     fn dropBatch(self: *Registry, batch: Batch, item: *Item) void {
         item.dropped += batch.dropped + batch.events.len;
-        freeBatch(self.alloc, batch);
+        freeEvents(self.alloc, batch);
     }
 
     /// Records that `id` told the agent something at `now_ms`.
@@ -454,6 +459,11 @@ pub const Registry = struct {
     /// Monitors of a session that is no longer open. Free with `freeDeparted`.
     pub const Departed = struct { session: []u8, ids: [][]u8 };
 
+    /// What `followSession` saw: the monitors of the session that closed, if
+    /// any ran, and whether another session opened, whichever way it opened
+    /// (launch, the picker, `/resume`, `/new`).
+    pub const Followed = struct { departed: ?Departed = null, opened: bool = false };
+
     pub fn freeDeparted(self: *Registry, departed: Departed) void {
         self.alloc.free(departed.session);
         for (departed.ids) |id| self.alloc.free(id);
@@ -463,12 +473,12 @@ pub const Registry = struct {
     /// Records `id` as the open session. When monitors of another session
     /// are still listed, takes them all out and gives them back, so the loop
     /// stops them: they belong to a conversation that is gone.
-    pub fn followSession(self: *Registry, id: ?[]const u8) Allocator.Error!?Departed {
-        const open = id orelse return null;
+    pub fn followSession(self: *Registry, id: ?[]const u8) Allocator.Error!Followed {
+        const open = id orelse return .{};
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        if (self.session) |known| if (std.mem.eql(u8, known, open)) return null;
+        if (self.session) |known| if (std.mem.eql(u8, known, open)) return .{};
         const replacement = try self.alloc.dupe(u8, open);
         errdefer self.alloc.free(replacement);
         var departed: ?Departed = null;
@@ -492,7 +502,7 @@ pub const Registry = struct {
         }
         if (self.session) |old| self.alloc.free(old);
         self.session = replacement;
-        return departed;
+        return .{ .departed = departed, .opened = true };
     }
 
     /// Whether the loop looks now, and records the look when it does.
@@ -567,7 +577,7 @@ pub const Batch = struct {
     ended: bool,
 };
 
-pub fn freeBatch(alloc: Allocator, batch: Batch) void {
+fn freeEvents(alloc: Allocator, batch: Batch) void {
     for (batch.events) |entry| alloc.free(entry.text);
     alloc.free(batch.events);
 }
@@ -682,19 +692,24 @@ test "a save that failed is tried again, at most once a gap" {
 test "a switch to another session hands back the monitors of the old one" {
     var registry: Registry = .{ .alloc = std.testing.allocator };
     defer registry.deinit();
-    try std.testing.expect((try registry.followSession(null)) == null);
-    try std.testing.expect((try registry.followSession("one")) == null);
+    try std.testing.expect(!(try registry.followSession(null)).opened);
+    const first = try registry.followSession("one");
+    try std.testing.expect(first.opened and first.departed == null);
     try registry.add("shell-1", "ci", "true");
     try registry.add("shell-2", "log", "true");
-    try std.testing.expect((try registry.followSession("one")) == null);
-    const departed = (try registry.followSession("two")).?;
+    const same = try registry.followSession("one");
+    try std.testing.expect(!same.opened and same.departed == null);
+    const switched = try registry.followSession("two");
+    try std.testing.expect(switched.opened);
+    const departed = switched.departed.?;
     defer registry.freeDeparted(departed);
     try std.testing.expectEqualStrings("one", departed.session);
     try std.testing.expectEqual(@as(usize, 2), departed.ids.len);
     try std.testing.expectEqualStrings("shell-1", departed.ids[0]);
     try std.testing.expectEqual(@as(usize, 0), registry.count());
-    // With none listed, a switch hands back nothing.
-    try std.testing.expect((try registry.followSession("three")) == null);
+    // With none listed, a switch hands back nothing, and still says it opened.
+    const empty = try registry.followSession("three");
+    try std.testing.expect(empty.opened and empty.departed == null);
 }
 
 test "a monitor keeps the output between two events, up to its cap" {
@@ -736,7 +751,7 @@ test "events a monitor cannot post are held, the newest twenty, and the older on
     }
     try std.testing.expect((try registry.pushHeld("shell-9", "x", 0, false)) == null);
     const batch = (try registry.takeHeld("shell-1")).?;
-    defer freeBatch(std.testing.allocator, batch);
+    defer registry.freeBatch(batch);
     try std.testing.expectEqual(@as(usize, 20), batch.events.len);
     try std.testing.expectEqual(@as(u64, 5), batch.dropped);
     try std.testing.expectEqualStrings("event 5", batch.events[0].text);
@@ -754,7 +769,7 @@ test "a batch a post did not take goes back in front of what came since" {
     _ = try registry.pushHeld("shell-1", "new", 2, true);
     registry.restoreHeld("shell-1", batch);
     const again = (try registry.takeHeld("shell-1")).?;
-    defer freeBatch(std.testing.allocator, again);
+    defer registry.freeBatch(again);
     try std.testing.expectEqual(@as(usize, 2), again.events.len);
     try std.testing.expectEqualStrings("old", again.events[0].text);
     try std.testing.expectEqualStrings("new", again.events[1].text);
