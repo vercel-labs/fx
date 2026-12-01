@@ -587,13 +587,24 @@ pub fn Runtime(comptime App: type) type {
                 // Custom themes re-resolve on live flips: sibling swap or
                 // builtin fallback, same rule as startup, keeping the mod pin
                 // taken at startup so mid-session updates never mix versions.
-                resolved_target = (if (comptime @hasField(App, "theme_source"))
-                    app.theme_source.resolveNamed(app.alloc, name, light, .{ .truecolor = ui_render.truecolorIsEnabled() })
+                // The theme resolves into a scratch arena, and the session
+                // keeps one copy of each theme it applies. An app without
+                // that store keeps the theme in its own allocator.
+                const keeps_themes = comptime @hasField(App, "applied_themes");
+                var scratch = std.heap.ArenaAllocator.init(app.alloc);
+                defer scratch.deinit();
+                const theme_alloc = if (keeps_themes) scratch.allocator() else app.alloc;
+                const options: shared_theme.ParseOptions = .{ .truecolor = ui_render.truecolorIsEnabled() };
+                const resolved = (if (comptime @hasField(App, "theme_source"))
+                    app.theme_source.resolveNamedFor(app.alloc, theme_alloc, name, light, options)
                 else
-                    shared_theme.resolveNamed(app.alloc, name, light, .{ .truecolor = ui_render.truecolorIsEnabled() })) catch |err| blk: {
+                    shared_theme.resolveNamed(theme_alloc, name, light, options)) catch |err| blk: {
                     debug_trace.logf("theme", "live_theme_resolve_failed name={s} err={s}", .{ name, @errorName(err) });
                     break :blk null;
                 };
+                if (resolved) |theme| {
+                    resolved_target = if (keeps_themes) try app.applied_themes.keep(app.alloc, theme) else theme;
+                }
             }
             const target = resolved_target orelse shared_theme.builtin(light);
             const prior_rgb = ui_render.activeTerminalBackground();

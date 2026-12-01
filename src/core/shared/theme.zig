@@ -1466,6 +1466,101 @@ pub fn themeLoads(alloc: std.mem.Allocator, name: []const u8) bool {
     return false;
 }
 
+/// The themes a session switched to, each kept once until the session ends.
+/// Drawn rows, hidden agents' screens, and paced text can still hold the
+/// escapes of a theme that is no longer active, so none is freed early;
+/// switching back to a theme already kept allocates nothing.
+pub const AppliedThemes = struct {
+    arena: ?std.heap.ArenaAllocator = null,
+    kept: std.ArrayList(Theme) = .empty,
+
+    pub fn deinit(self: *AppliedThemes) void {
+        if (self.arena) |*arena| arena.deinit();
+        self.* = .{};
+    }
+
+    /// The kept copy of `theme`, made the first time it is seen, in memory
+    /// from `gpa`, which every call passes. `theme` may point into memory the
+    /// caller frees next.
+    pub fn keep(self: *AppliedThemes, gpa: std.mem.Allocator, theme: Theme) !Theme {
+        for (self.kept.items) |kept| {
+            if (deepEql(Theme, kept, theme)) return kept;
+        }
+        if (self.arena == null) self.arena = std.heap.ArenaAllocator.init(gpa);
+        const alloc = self.arena.?.allocator();
+        const copy = try deepCopy(Theme, alloc, theme);
+        try self.kept.append(alloc, copy);
+        return copy;
+    }
+};
+
+/// A copy of `value` whose text lives in `alloc`. Every field is copied,
+/// so a field added to `Theme` is copied too.
+fn deepCopy(comptime T: type, alloc: std.mem.Allocator, value: T) !T {
+    if (T == []const u8) return alloc.dupe(u8, value);
+    switch (@typeInfo(T)) {
+        .@"struct" => |info| {
+            var copy: T = value;
+            inline for (info.field_names) |name| {
+                @field(copy, name) = try deepCopy(@FieldType(T, name), alloc, @field(value, name));
+            }
+            return copy;
+        },
+        .optional, .bool, .int, .@"enum" => {
+            comptime assertPlainData(T);
+            return value;
+        },
+        else => @compileError("deepCopy cannot copy " ++ @typeName(T)),
+    }
+}
+
+fn deepEql(comptime T: type, a: T, b: T) bool {
+    if (T == []const u8) return std.mem.eql(u8, a, b);
+    switch (@typeInfo(T)) {
+        .@"struct" => |info| {
+            inline for (info.field_names) |name| {
+                if (!deepEql(@FieldType(T, name), @field(a, name), @field(b, name))) return false;
+            }
+            return true;
+        },
+        else => {
+            comptime assertPlainData(T);
+            return std.meta.eql(a, b);
+        },
+    }
+}
+
+/// Fails the build for a type that could hold a pointer, which a byte copy
+/// or a byte compare would get wrong.
+fn assertPlainData(comptime T: type) void {
+    switch (@typeInfo(T)) {
+        .bool, .int, .@"enum" => {},
+        .optional => |info| assertPlainData(info.child),
+        .@"struct" => |info| inline for (info.field_names) |name| assertPlainData(@FieldType(T, name)),
+        else => @compileError(@typeName(T) ++ " is not plain data"),
+    }
+}
+
+test "applied themes keep one copy of each theme and outlive the memory it came from" {
+    var applied: AppliedThemes = .{};
+    defer applied.deinit();
+    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+    const first = (try resolveNamed(scratch.allocator(), "geist", false, .{})).?;
+    const kept = try applied.keep(std.testing.allocator, first);
+    _ = scratch.reset(.free_all);
+    for (0..20) |_| {
+        const again = (try resolveNamed(scratch.allocator(), "geist", false, .{})).?;
+        try std.testing.expectEqual(kept.dim_style.ptr, (try applied.keep(std.testing.allocator, again)).dim_style.ptr);
+        _ = scratch.reset(.free_all);
+    }
+    scratch.deinit();
+    try std.testing.expectEqual(@as(usize, 1), applied.kept.items.len);
+    try std.testing.expect(deepEql(Theme, kept, kept));
+    try std.testing.expect(std.mem.startsWith(u8, kept.dim_style, "\x1b["));
+    _ = try applied.keep(std.testing.allocator, fx_dark);
+    try std.testing.expectEqual(@as(usize, 2), applied.kept.items.len);
+}
+
 const max_theme_name_bytes = 64;
 
 /// Whether `name` can name a theme file under ~/.fx/themes: 1 to 64 letters,
