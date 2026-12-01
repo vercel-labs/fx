@@ -16,6 +16,8 @@
 //! learn its arguments the same way.
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
+const json_depth = @import("../shared/json_depth.zig");
+const server_json_depth = @import("../mcp/server_json_depth.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
@@ -124,6 +126,11 @@ fn readArguments(arena: Allocator, err: *Writer, arguments: ?[]const u8) !?[]con
             else => return e,
         };
     };
+    // Checked before the parse: the bridge refuses a deeper object, so the user learns why here and nothing is sent.
+    if (json_depth.exceedsDepth(arguments_json, wire.max_arguments_depth)) {
+        try err.print("fx mcp call: the arguments nest deeper than {d} levels.\n", .{wire.max_arguments_depth});
+        return null;
+    }
     if (!(try isJsonObject(arena, arguments_json))) {
         try err.writeAll("fx mcp call: the arguments must be one JSON object, such as '{\"team\":\"ENG\"}'.\n");
         return null;
@@ -319,6 +326,10 @@ const max_hint_value_bytes = 32;
 /// repeat across a list's items, such as a status. Allocates in `arena`.
 pub fn shapeSummary(arena: Allocator, bytes: []const u8) Allocator.Error![]const u8 {
     if (bytes.len == 0) return "wrote 0 bytes";
+    // Checked before the parse: a result this deep would cost a parse of every level, and its shape is not shown past the walk's cap anyway.
+    if (json_depth.exceedsDepth(bytes, server_json_depth.max_server_json_depth)) {
+        return arena.print("wrote {d} bytes, nested more than {d} levels deep", .{ bytes.len, server_json_depth.max_server_json_depth });
+    }
     const value = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
@@ -677,7 +688,8 @@ test "a shape summary stays bounded on deep, wide, and odd input" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const depth = 100_000;
+    // Within the 128-level limit, so the walk itself caps the summary at a few levels.
+    const depth = 100;
     const deep = try arena.alloc(u8, depth * 2);
     @memset(deep[0..depth], '[');
     @memset(deep[depth..], ']');
@@ -700,4 +712,47 @@ test "a shape summary stays bounded on deep, wide, and odd input" {
         \\wrote 55 bytes of JSON: [2 × {"a\u001bb": "x", "c,d": "y"}]
     , odd_summary);
     try std.testing.expect(std.mem.findScalar(u8, odd_summary, 0x1b) == null);
+}
+
+/// Arguments nested `levels` deep, as the user types them.
+fn nestedArguments(comptime levels: usize) []const u8 {
+    return text_utils.repeat("{\"a\":", levels - 1) ++ "{}" ++ text_utils.repeat("}", levels - 1);
+}
+
+test "fx mcp call refuses arguments nested 129 levels, says why, and runs nothing" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var err: std.Io.Writer.Allocating = .init(arena);
+    try std.testing.expectEqual(exit.usage, try run(arena, std.testing.io, &out.writer, &err.writer, .{ .call = .{
+        .tool = "mcp_s_t",
+        .arguments = nestedArguments(129),
+    } }));
+    try std.testing.expectEqualStrings("fx mcp call: the arguments nest deeper than 128 levels.\n", err.written());
+    try std.testing.expectEqual(@as(usize, 0), out.written().len);
+}
+
+test "fx mcp call reads arguments nested 128 levels" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var err: std.Io.Writer.Allocating = .init(arena);
+    const arguments = nestedArguments(128);
+    try std.testing.expectEqualStrings(arguments, (try readArguments(arena, &err.writer, arguments)).?);
+    try std.testing.expectEqualStrings("", err.written());
+}
+
+test "a shape summary of a million nested arrays says so, parses nothing, and allocates under 64 KiB" {
+    const levels = 1_000_000;
+    const bytes = try std.testing.allocator.alloc(u8, levels * 2);
+    defer std.testing.allocator.free(bytes);
+    @memset(bytes[0..levels], '[');
+    @memset(bytes[levels..], ']');
+    var counting: testing_allocator.Counting = .{};
+    var arena_state = std.heap.ArenaAllocator.init(counting.allocator());
+    defer arena_state.deinit();
+    const summary = try shapeSummary(arena_state.allocator(), bytes);
+    try std.testing.expectEqualStrings("wrote 2000000 bytes, nested more than 128 levels deep", summary);
+    try std.testing.expect(counting.requested_bytes < 64 * 1024);
 }
