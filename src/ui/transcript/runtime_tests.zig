@@ -11250,14 +11250,23 @@ test "a call's Ctrl+O line that comes after the turn's Cancelled line goes above
     try runtime.writeTranscript(alloc, &metrics, "KEPT_PART\n", true);
     // Esc writes the turn's end at once; the calls it stopped settle after.
     try runtime.writeTurnCancellation(alloc, &metrics, true);
-    var inline_before = try runtime.prepareTranscriptSource(alloc, null);
-    defer inline_before.deinit(alloc);
     try runtime.writeNotice(alloc, &metrics, call_line("FAILED_CALL_LINE"), true);
     try runtime.writeNotice(alloc, &metrics, call_line("STOPPED_CALL_LINE"), true);
 
-    var inline_after = try runtime.prepareTranscriptSource(alloc, null);
-    defer inline_after.deinit(alloc);
-    try std.testing.expectEqualStrings(inline_before.bytes, inline_after.bytes);
+    // The same lines appended after the turn's end draw the same rows
+    // inline: a line shown only in Ctrl+O draws none.
+    var appended = TranscriptRuntime{};
+    defer appended.deinit(alloc);
+    var appended_metrics = Metrics{};
+    try appended.writeTranscript(alloc, &appended_metrics, "KEPT_PART\n", true);
+    try appended.writeTurnCancellation(alloc, &appended_metrics, true);
+    _ = try appended.appendSemanticNotice(alloc, call_line("FAILED_CALL_LINE"));
+    _ = try appended.appendSemanticNotice(alloc, call_line("STOPPED_CALL_LINE"));
+    var inline_appended = try appended.prepareTranscriptSource(alloc, null);
+    defer inline_appended.deinit(alloc);
+    var inline_moved = try runtime.prepareTranscriptSource(alloc, null);
+    defer inline_moved.deinit(alloc);
+    try std.testing.expectEqualStrings(inline_appended.bytes, inline_moved.bytes);
     const entries = runtime.notebook.entries.items;
     try std.testing.expectEqual(@as(usize, 4), entries.len);
     try std.testing.expectEqualStrings("FAILED_CALL_LINE", entries[1].semantic_notice.body);
