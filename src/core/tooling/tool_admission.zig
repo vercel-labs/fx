@@ -1680,6 +1680,13 @@ fn requestPermissionOutcomeResolved(
             return .{ .tool_failure = refusal.model, .display_output = refusal.display };
         }
     }
+    // A rule that takes the tool away from the tools fx sends refuses its
+    // call too, by name or through toolbox: a shell or monitor call is
+    // otherwise judged only as `bash` or `terminal`, which a rule keyed
+    // `shell` never names (FXC-2496).
+    if (permission_mode != .yolo and permissions.rulesHideTool(input.permission_rules, call.name)) {
+        return .{ .decision = .policy_denied };
+    }
     if (!toolHasPermissionContract(input, call.name) and
         !is_mcp_tool and
         !command_call)

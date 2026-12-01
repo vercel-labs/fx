@@ -166,6 +166,49 @@ async function runTtyPromptPermissionsCase(
 
 describe("generic permission typed errors", () => {
   test(
+    "a deny rule keyed by the tool name shell refuses a shell call by name and through toolbox (FXC-2496)",
+    async () => {
+      const root = createIsolatedRoot("fx-permission-tool-name-deny-");
+      const direct = join(root.workspace, "direct-marker.txt");
+      const carried = join(root.workspace, "toolbox-marker.txt");
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("direct_shell", "shell", { action: "run", command: `touch ${JSON.stringify(direct)}`, timeout_ms: 600_000 }),
+        fakeGatewayToolCall("toolbox_shell", "toolbox", {
+          run: "shell",
+          arguments: { action: "run", command: `touch ${JSON.stringify(carried)}`, timeout_ms: 600_000 },
+        }),
+        fakeGatewayFinalText("tool name deny observed"),
+      ]);
+      try {
+        // The rule takes the shell tool out of the tools fx sends; a call of
+        // it, by name or through toolbox, must be refused all the same.
+        writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission: { shell: "deny" } }));
+        const result = await runFx(["ask", "--json", "--no-save", "--auto", "Run both commands."], {
+          cwd: root.workspace,
+          env: permissionEnv(root.home, gateway),
+          timeoutMs: TIMEOUT,
+        });
+        parseFxJson(result);
+        expect(existsSync(direct)).toBe(false);
+        expect(existsSync(carried)).toBe(false);
+        expect(gateway.requests).toHaveLength(3);
+        const tools = (JSON.parse(gateway.requests[0]!.body) as { tools?: Array<{ name?: string }> }).tools ?? [];
+        expect(tools.map((tool) => tool.name)).not.toContain("shell");
+        const last = gateway.requests[2]!.body;
+        for (const id of ["direct_shell", "toolbox_shell"]) {
+          const echo = (JSON.parse(executionDeniedReason(last, id)) as { error: PermissionEcho }).error;
+          expect(echo.reason).toBe("policy_denied");
+          expect(echo.denied).toBe(true);
+        }
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a deny rule stops a shell call whose request wrapper is JSON text",
     async () => {
       const root = createIsolatedRoot("fx-permission-error-text-");
