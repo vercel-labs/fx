@@ -55,6 +55,15 @@ TEST_STEP_BUILDS: dict[str, tuple[str, tuple[str, ...]]] = {
             "test_step.dependOn(&run_session_manager_tests.step);",
         ),
     ),
+    "zig build test-session-manager (hooks)": (
+        "core/session_manager/api.zig",
+        (
+            'root_source_file = b.path("src/core/session_manager/api.zig")',
+            "const session_manager_hook_tests = b.addTest(.{ .root_module = sessionManagerModule(b, target, optimize, null, true, fuzz_corpora), });",
+            "const run_session_manager_hook_tests = b.addRunArtifact(session_manager_hook_tests);",
+            "test_step.dependOn(&run_session_manager_hook_tests.step);",
+        ),
+    ),
     "its own module in zig build test": (
         "fuzz_seed.zig",
         (
@@ -84,8 +93,8 @@ OUTSIDE_FX_TESTS = {
     "core/session_manager/schema": "zig build test-session-manager",
     "core/session_manager/session": "zig build test-session-manager",
     "core/session_manager/storage": "zig build test-session-manager",
-    "core/session_manager/storage_fault": "zig build test-session-manager",
-    "core/session_manager/trace": "zig build test-session-manager",
+    "core/session_manager/storage_fault": "zig build test-session-manager (hooks)",
+    "core/session_manager/trace": "zig build test-session-manager (hooks)",
     "fuzz_seed": "its own module in zig build test",
     "core/flight_recorder/lab": "zig build test-flight-recorder-lab",
     "core/flight_recorder/lab_script": "zig build test-flight-recorder-lab",
@@ -256,6 +265,27 @@ def imports_problems(src: pathlib.Path = SRC, files: dict[str, int] | None = Non
 _ZIG_IMPORT = re.compile(r'@import\("([^"]+\.zig)"\)')
 
 
+# A double-quoted string on one line, which a comment marker may sit inside,
+# or a Zig `//` line comment.
+_ZIG_COMMENT = re.compile(r'("(?:[^"\\\n]|\\.)*")|//[^\n]*')
+# A double-quoted string, or a YAML or shell `#` comment, which starts after a
+# space or at a line's start.
+_YAML_COMMENT = re.compile(r'("(?:[^"\\\n]|\\.)*")|(?<!\S)#[^\n]*')
+
+
+def _without_comments(text: str, comment: re.Pattern[str]) -> str:
+    """`text` with each comment removed, except a marker inside a string."""
+    return comment.sub(lambda match: match.group(1) or "", text)
+
+
+def _has_snippet(normalized_build: str, snippet: str) -> bool:
+    """Whether `snippet`, with its spaces collapsed, is a whole statement of the
+    normalized build text. A longer name that ends with it, such as
+    `session_manager_test_step.dependOn(...)`, does not count."""
+    pattern = r"(?<![A-Za-z0-9_])" + re.escape(" ".join(snippet.split()))
+    return re.search(pattern, normalized_build) is not None
+
+
 def _reachable_zig_files(src: pathlib.Path, root_rel: str) -> set[str]:
     root_path = (src / root_rel).resolve()
     if not root_path.is_file():
@@ -273,11 +303,8 @@ def _reachable_zig_files(src: pathlib.Path, root_rel: str) -> set[str]:
             reachable.add(current.relative_to(src_resolved).as_posix())
         except ValueError:
             continue
-        lines = [
-            line.split("//", 1)[0]
-            for line in current.read_text(encoding="utf-8", errors="replace").splitlines()
-        ]
-        for rel in _ZIG_IMPORT.findall("\n".join(lines)):
+        code = _without_comments(current.read_text(encoding="utf-8", errors="replace"), _ZIG_COMMENT)
+        for rel in _ZIG_IMPORT.findall(code):
             target = (current.parent / rel).resolve()
             if target not in seen and target.is_file():
                 queue.append(target)
@@ -295,7 +322,8 @@ def outside_problems(
     `zig build test` runs and that reaches that file."""
     build_text = BUILD_ZIG.read_text(encoding="utf-8") if build_zig_text is None else build_zig_text
     ci_text = CI_YML.read_text(encoding="utf-8") if ci_yml_text is None else ci_yml_text
-    normalized_build = " ".join(build_text.split())
+    normalized_build = " ".join(_without_comments(build_text, _ZIG_COMMENT).split())
+    ci_text = _without_comments(ci_text, _YAML_COMMENT)
     found: list[str] = []
 
     if (
@@ -309,11 +337,7 @@ def outside_problems(
     build_reachable: dict[str, set[str]] = {}
     build_errors: dict[str, str] = {}
     for build_name, (root_rel, snippets) in TEST_STEP_BUILDS.items():
-        missing = [
-            " ".join(snippet.split())
-            for snippet in snippets
-            if " ".join(snippet.split()) not in normalized_build
-        ]
+        missing = [" ".join(snippet.split()) for snippet in snippets if not _has_snippet(normalized_build, snippet)]
         if missing:
             build_errors[build_name] = f"build.zig does not wire {build_name!r} into test_step (missing {missing[0]!r})"
         else:
