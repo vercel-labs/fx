@@ -155,6 +155,7 @@ pub const PermissionOutcome = struct {
     denial_reason: ?types.ToolPermissionDenialReason = null,
     requirement: ?PermissionRequirement = null,
     tool_failure: ?[]const u8 = null,
+    display_output: ?[]const u8 = null,
     feedback: ?[]const u8 = null,
     /// Owned by the allocator passed to the permission request.
     auto_review_result: ?auto_classifier.Result = null,

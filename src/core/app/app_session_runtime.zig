@@ -6112,7 +6112,7 @@ pub fn Runtime(comptime App: type) type {
                 decision.detail
             else if (!deferred and permission_denial_reason == null and result.status == .failure and
                 try toolbox.mcpToolAlias(action_arena.allocator(), call.name, call.arguments_json) != null)
-                try tool_presentation.mcpFailureCause(action_arena.allocator(), result.output)
+                try tool_presentation.mcpFailureCause(action_arena.allocator(), result.display_output orelse result.output)
             else
                 null;
             const formatted_action = if (action_detail) |detail|
@@ -16339,4 +16339,73 @@ test "a fresh switch that fails after it cleared the transcript still shows the 
     try std.testing.expectError(error.InjectedWelcomeFailure, Runtime(SwitchSaveNoticeApp).newSession(&app, app.agent()));
     try std.testing.expectEqual(@as(usize, 1), countTranscriptSaveFailureNotices(&app.shell));
     try std.testing.expect(app.agent().session_persistence.switch_deferred_save_failure == null);
+}
+
+test "FXC-2245: TUI resume uses display_output when present and falls back to output" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var writer = try TestApp.init(alloc, paths.workspace);
+    defer writer.deinit();
+    try configureTestPreferences(&writer);
+    try Runtime(TestApp).initializePersistence(&writer, (&writer).agent(), true);
+    try Runtime(TestApp).beginFresh(&writer, (&writer).agent(), .later, null);
+    const v2 = writer.agent().session_persistence.v2.?;
+    var calls = [_]types.ToolCall{
+        .{ .id = "call_new", .name = "read_file", .arguments_json = "{\"path\":\"nowhere\\\"dir\"}" },
+        .{ .id = "call_old", .name = "read_file", .arguments_json = "{\"path\":\"old\\\"dir\"}" },
+    };
+    var results = [_]types.PersistedToolResult{
+        .{
+            .tool_call_id = @constCast("call_new"),
+            .tool_name = @constCast("read_file"),
+            .status = .failure,
+            .output = @constCast("Path not found: nowhere&quot;dir"),
+            .display_output = @constCast("Path not found: nowhere\"dir"),
+            .output_bytes = 31,
+            .stored_output_bytes = 31,
+        },
+        .{
+            .tool_call_id = @constCast("call_old"),
+            .tool_name = @constCast("read_file"),
+            .status = .failure,
+            .output = @constCast("Path not found: old&quot;dir"),
+            .output_bytes = 27,
+            .stored_output_bytes = 27,
+        },
+    };
+    var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
+    var turn: types.HistoryTurn = .{ .assistant = .{
+        .user = .{ .text = @constCast("resume failures") },
+        .assistant = @constCast("done"),
+        .execution = .{ .tool_steps = &steps },
+    } };
+    try v2.prepareTurn(&turn);
+    defer for (&results) |result| {
+        if (result.output_handle) |handle| alloc.free(handle);
+        if (result.preview) |preview| alloc.free(preview);
+    };
+    try v2.commitTurn(turn, types.ConversationLanguage.default());
+    const sid = try alloc.dupe(u8, v2.id());
+    defer alloc.free(sid);
+    Runtime(TestApp).closeWritableSession(&writer, (&writer).agent());
+
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    const reopened = try session_adapter.Session.resumeSession(alloc, app.agent().session_persistence.v2_store.?, .{ .id = sid }, paths.workspace, .app);
+    try Runtime(TestApp).installResumedV2Session(&app, (&app).agent(), reopened, .session);
+    const resumed_results = app.agent().session.agent.history.items[0].assistant.execution.tool_steps[0].tool_results;
+    try std.testing.expectEqualStrings("Path not found: nowhere\"dir", resumed_results[0].display_output.?);
+    try std.testing.expectEqualStrings("Path not found: nowhere&quot;dir", resumed_results[0].output);
+    try std.testing.expect(resumed_results[1].display_output == null);
+    try std.testing.expectEqualStrings("Path not found: old&quot;dir", resumed_results[1].output);
 }

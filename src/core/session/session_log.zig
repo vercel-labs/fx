@@ -1498,6 +1498,14 @@ pub const ConversationTurnBuilder = struct {
         return true;
     }
 
+    pub fn attachDisplayOutput(self: *ConversationTurnBuilder, call_id: []const u8, display_output: []const u8) !bool {
+        const result = self.findResult(call_id) orelse return false;
+        if (result.status != .failure or result.display_output != null) return false;
+        if (display_output.len == 0 or std.mem.eql(u8, display_output, result.output)) return false;
+        result.display_output = try self.alloc.dupe(u8, display_output);
+        return true;
+    }
+
     /// The result of `call_id` in the open step or in a step this turn
     /// already finished.
     fn findResult(self: *ConversationTurnBuilder, call_id: []const u8) ?*types.PersistedToolResult {
@@ -2109,6 +2117,9 @@ fn dupeConversationToolResult(
         value.output_bytes orelse value.stored_bytes,
     ) orelse return error.ConversationSizeOverflow;
     const opened_record = try types.dupeOpenedRecord(alloc, value.opened_record);
+    errdefer types.freeOpenedRecord(alloc, opened_record);
+    const display_output = if (value.display_output) |d| try alloc.dupe(u8, d) else null;
+    errdefer if (display_output) |d| alloc.free(d);
     return .{
         .tool_call_id = call_id,
         .tool_name = tool_name,
@@ -2130,6 +2141,7 @@ fn dupeConversationToolResult(
         .terminal_action_presentation = value.terminal_action_presentation,
         .subagent_started = value.subagent_started,
         .opened_record = opened_record,
+        .display_output = display_output,
     };
 }
 
@@ -2153,6 +2165,7 @@ fn freeConversationToolResult(
         types.freeCommandOutputReplay(alloc, replay);
     }
     types.freeOpenedRecord(alloc, result.opened_record);
+    if (result.display_output) |d| alloc.free(d);
 }
 
 fn latestConversationCheckpointIndex(history: []const session.HistoryTurn) usize {

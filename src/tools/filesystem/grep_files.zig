@@ -231,7 +231,7 @@ fn callWithOps(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInp
         if (tool_result_errors.isFilesystemAccessDenied(err)) {
             return .{ .failure = try tool_result_errors.filesystemAccessDeniedJson(ctx.allocator, "grep_files", input.path, err) };
         }
-        return .{ .failure = try ctx.allocator.print("Unable to resolve grep search root: {f} ({s})", .{ model_context_encoding.scalar(input.path), @errorName(err) }) };
+        return tool_dispatch.failureWithScalar(ctx, "Unable to resolve grep search root: {f} ({s})", .{ model_context_encoding.scalar(input.path), @errorName(err) });
     };
 
     var include_pattern: ?glob_pattern.Pattern = null;
@@ -246,7 +246,7 @@ fn callWithOps(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInp
         if (tool_result_errors.isFilesystemAccessDenied(err)) {
             return .{ .failure = try tool_result_errors.filesystemAccessDeniedJson(ctx.allocator, "grep_files", absolute_root, err) };
         }
-        return .{ .failure = try ctx.allocator.print("Unable to stat grep search root: {f} ({s})", .{ model_context_encoding.scalar(absolute_root), @errorName(err) }) };
+        return tool_dispatch.failureWithScalar(ctx, "Unable to stat grep search root: {f} ({s})", .{ model_context_encoding.scalar(absolute_root), @errorName(err) });
     };
 
     return switch (try searchGrepRoot(ctx, arena, input, absolute_root, root_stat, include_pattern, ops)) {
@@ -272,35 +272,35 @@ fn searchGrepRoot(
     return switch (root_stat.kind) {
         .directory => switch (input.mode) {
             .count => .{ .count = ops.count_directory(ctx.scratch_allocator, arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, ctx.ignored_list_entries, include_pattern) catch |err| {
-                return searchFailure(ctx.allocator, absolute_root, "walk grep search root", err);
+                return searchFailure(ctx, absolute_root, "walk grep search root", err);
             } },
             .matches, .files_with_matches => .{ .matches = ops.collect_directory(ctx.scratch_allocator, arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, ctx.ignored_list_entries, include_pattern) catch |err| {
-                return searchFailure(ctx.allocator, absolute_root, "walk grep search root", err);
+                return searchFailure(ctx, absolute_root, "walk grep search root", err);
             } },
         },
         .file => switch (input.mode) {
             .count => .{ .count = ops.count_file(arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, include_pattern) catch |err| {
-                return searchFailure(ctx.allocator, absolute_root, "scan grep file root", err);
+                return searchFailure(ctx, absolute_root, "scan grep file root", err);
             } },
             .matches, .files_with_matches => .{ .matches = ops.collect_file(arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, include_pattern) catch |err| {
-                return searchFailure(ctx.allocator, absolute_root, "scan grep file root", err);
+                return searchFailure(ctx, absolute_root, "scan grep file root", err);
             } },
         },
-        else => .{ .failure = try ctx.allocator.print("Not a regular file or directory: {f}", .{model_context_encoding.scalar(absolute_root)}) },
+        else => .{ .failure = (try tool_dispatch.failureWithScalar(ctx, "Not a regular file or directory: {f}", .{model_context_encoding.scalar(absolute_root)})).failure },
     };
 }
 
 fn searchFailure(
-    alloc: Allocator,
+    ctx: tool_dispatch.DispatchContext,
     absolute_root: []const u8,
     action: []const u8,
     err: anyerror,
 ) tool_dispatch.DispatchError!SearchOutcome {
     if (err == error.OutOfMemory) return error.OutOfMemory;
     if (tool_result_errors.isFilesystemAccessDenied(err)) {
-        return .{ .failure = try tool_result_errors.filesystemAccessDeniedJson(alloc, "grep_files", absolute_root, err) };
+        return .{ .failure = try tool_result_errors.filesystemAccessDeniedJson(ctx.allocator, "grep_files", absolute_root, err) };
     }
-    return .{ .failure = try alloc.print("Unable to {s}: {f} ({s})", .{ action, model_context_encoding.scalar(absolute_root), @errorName(err) }) };
+    return .{ .failure = (try tool_dispatch.failureWithScalar(ctx, "Unable to {s}: {f} ({s})", .{ action, model_context_encoding.scalar(absolute_root), @errorName(err) })).failure };
 }
 
 fn statRoot(absolute_root: []const u8) anyerror!std.Io.File.Stat {

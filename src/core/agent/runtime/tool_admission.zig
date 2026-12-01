@@ -1023,9 +1023,9 @@ fn permissionErrorOutcome(
     target_class: []const u8,
     ctx: TraceContext,
 ) anyerror!command_admission.PermissionOutcome {
-    if (try tooling_tool_admission.permissionTargetResolutionFailureMessage(arena, call, err)) |failure| {
+    if (try tooling_tool_admission.permissionTargetResolutionFailureMessageTexts(arena, call, err)) |failure| {
         debug_trace.eventf("permission", "permission_target_resolution_error", ctx, "call_id={s} tool_name={s} permission_mode={s} err={s} outside_workspace={s} approval_source=tool_layer", .{ call.id, call.name, @tagName(mode), @errorName(err), target_class });
-        return .{ .tool_failure = failure };
+        return .{ .tool_failure = failure.model, .display_output = failure.display };
     }
     debug_trace.eventf("permission", "permission_error", ctx, "call_id={s} tool_name={s} permission_mode={s} err={s} outside_workspace={s}", .{ call.id, call.name, @tagName(mode), @errorName(err), target_class });
     return err;
@@ -1195,10 +1195,14 @@ fn propagateGrant(hooks: *const AgentRuntimeDeps, grant: PermissionGrant) !void 
 }
 
 pub fn registeredToolValidationFailure(hooks: *const AgentRuntimeDeps, arena: Allocator, call: ToolCall) !?ToolExecutionResult {
-    return switch (try toolCallValidation(hooks, arena, call)) {
-        .not_registered => null,
-        .valid => null,
-        .failure => |reason| .{ .model_output = reason, .status = .failure },
+    const texts = try toolCallValidationTexts(hooks, arena, call);
+    return switch (texts.result) {
+        .not_registered, .valid => null,
+        .failure => |reason| .{
+            .model_output = reason,
+            .display_output = texts.display_output,
+            .status = .failure,
+        },
     };
 }
 
@@ -1207,9 +1211,21 @@ pub fn toolCallValidation(
     arena: Allocator,
     call: ToolCall,
 ) !runtime_tool_contracts.ToolCallValidationResult {
-    if (call.provider_result != null) return .{ .valid = .{} };
-    const validate = hooks.validate_tool_call orelse return .{ .valid = .{} };
-    return validate(hooks.ctx, arena, call);
+    const texts = try toolCallValidationTexts(hooks, arena, call);
+    return texts.result;
+}
+
+pub fn toolCallValidationTexts(
+    hooks: *const AgentRuntimeDeps,
+    arena: Allocator,
+    call: ToolCall,
+) !runtime_tool_contracts.ToolCallValidationTexts {
+    if (call.provider_result != null) return .{ .result = .{ .valid = .{} } };
+    if (hooks.validate_tool_call_texts) |validate_texts| {
+        return validate_texts(hooks.ctx, arena, call);
+    }
+    const validate = hooks.validate_tool_call orelse return .{ .result = .{ .valid = .{} } };
+    return .{ .result = try validate(hooks.ctx, arena, call) };
 }
 
 pub fn toolAvailabilityFailure(hooks: *const AgentRuntimeDeps, arena: Allocator, call: ToolCall) !?ToolExecutionResult {
@@ -1224,10 +1240,11 @@ pub noinline fn recordRejectedToolCall(
     arena: Allocator,
     call: ToolCall,
     model_output: []const u8,
+    display_output: ?[]const u8,
     command_result_json: ?[]const u8,
 ) !void {
     const record = deps.record_tool_call_rejected orelse return;
-    try record(deps.ctx, arena, call, model_output, command_result_json);
+    try record(deps.ctx, arena, call, model_output, display_output, command_result_json);
 }
 
 /// Records a call that failed the tool's own preflight or content checks
@@ -1238,10 +1255,11 @@ pub noinline fn recordFailedToolCall(
     arena: Allocator,
     call: ToolCall,
     model_output: []const u8,
+    display_output: ?[]const u8,
     command_result_json: ?[]const u8,
 ) !void {
     const record = deps.record_tool_call_failed orelse return;
-    try record(deps.ctx, arena, call, model_output, command_result_json);
+    try record(deps.ctx, arena, call, model_output, display_output, command_result_json);
 }
 
 test "turn file mutation denial follows canonical action rather than call identity" {

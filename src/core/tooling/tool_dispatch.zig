@@ -372,6 +372,7 @@ pub const DispatchContext = struct {
     model_content_kind_sink: ?*ModelContentKind = null,
     command_result_json_sink: ?*?[]const u8 = null,
     result_commit_sink: ?*?result_commit.Token = null,
+    display_output_sink: ?*?[]u8 = null,
 };
 
 /// Function pointer used by ask_user_question to request live user answers.
@@ -517,6 +518,7 @@ pub const ToolboxRun = struct {
     /// tool, or nothing toolbox can find, and for an MCP tool its server's
     /// state. Allocated in `arena`.
     explain_fn: *const fn (context: *anyopaque, arena: Allocator, tool: []const u8) anyerror![]const u8,
+    explain_texts_fn: ?*const fn (context: *anyopaque, arena: Allocator, tool: []const u8) anyerror!model_context_encoding.ModelAndDisplay = null,
     /// What `toolbox {open}` gives a tool `run` can run. Null when there is
     /// no such built-in or MCP tool.
     describe_fn: *const fn (context: *anyopaque, arena: Allocator, tool: []const u8) anyerror!?ToolboxDescription,
@@ -530,6 +532,11 @@ pub const ToolboxRun = struct {
 
     pub fn explain(self: ToolboxRun, arena: Allocator, tool: []const u8) anyerror![]const u8 {
         return self.explain_fn(self.context, arena, tool);
+    }
+
+    pub fn explainTexts(self: ToolboxRun, arena: Allocator, tool: []const u8) anyerror!model_context_encoding.ModelAndDisplay {
+        if (self.explain_texts_fn) |func| return func(self.context, arena, tool);
+        return .{ .model = try arena.dupe(u8, try self.explain(arena, tool)) };
     }
 
     pub fn searchBuiltins(self: ToolboxRun, arena: Allocator, query: *const lexical_relevance.PreparedQuery) anyerror![]const ToolboxMatch {
@@ -622,29 +629,56 @@ fn registeredShellToolName(registry: Registry) ?[]const u8 {
     return null;
 }
 
+pub fn recordFailureDisplayOutput(ctx: DispatchContext, text: ?[]u8) void {
+    const plain = text orelse return;
+    if (ctx.display_output_sink) |sink| {
+        if (sink.*) |old| ctx.allocator.free(old);
+        sink.* = plain;
+    } else {
+        ctx.allocator.free(plain);
+    }
+}
+
+pub fn failureWithScalar(
+    ctx: DispatchContext,
+    comptime fmt: []const u8,
+    args: anytype,
+) Allocator.Error!ToolResult {
+    const pair = try model_context_encoding.formatModelAndDisplay(ctx.allocator, fmt, args);
+    recordFailureDisplayOutput(ctx, pair.display);
+    return .{ .failure = pair.model };
+}
+
 /// Formats the model-facing output for an unsupported tool call. Only a call
 /// to `bash` when no `bash` tool is registered and a visible shell tool exists
 /// adds a hint naming that shell tool.
 pub fn unsupportedToolOutput(alloc: Allocator, registry: Registry, name: []const u8) Allocator.Error![]u8 {
+    const texts = try unsupportedToolOutputTexts(alloc, registry, name);
+    if (texts.display) |d| alloc.free(d);
+    return texts.model;
+}
+
+pub fn unsupportedToolOutputTexts(
+    alloc: Allocator,
+    registry: Registry,
+    name: []const u8,
+) Allocator.Error!model_context_encoding.ModelAndDisplay {
     const shell_name = if (std.mem.eql(u8, name, "bash") and registry.lookup("bash") == null)
         registeredShellToolName(registry)
     else
         null;
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
-    writeUnsupportedTool(&out.writer, name, shell_name) catch return error.OutOfMemory;
-    return out.toOwnedSlice();
-}
-
-fn writeUnsupportedTool(writer: *std.Io.Writer, name: []const u8, shell_name: ?[]const u8) std.Io.Writer.Error!void {
-    try writer.writeAll("Unsupported tool: ");
     if (shell_name) |hint| {
-        try writer.writeAll("bash. Use ");
-        try model_context_encoding.writeScalar(writer, hint);
-        try writer.writeAll(" instead.");
-        return;
+        return model_context_encoding.formatModelAndDisplay(
+            alloc,
+            "Unsupported tool: bash. Use {f} instead.",
+            .{model_context_encoding.scalar(hint)},
+        );
     }
-    try model_context_encoding.writeScalar(writer, name);
+    return model_context_encoding.formatModelAndDisplay(
+        alloc,
+        "Unsupported tool: {f}",
+        .{model_context_encoding.scalar(name)},
+    );
 }
 
 pub const ProgressLabelKind = enum {
@@ -995,6 +1029,7 @@ pub const DispatchResult = struct {
     web_fetch_completion: ?core_types.WebFetchCompletion = null,
     tool_result_memory: ?core_types.ToolResultMemory = null,
     command_result_json: ?[]const u8 = null,
+    display_output: ?[]u8 = null,
 
     /// Tool-result status used only by tests and diagnostics.
     pub const Status = enum {
@@ -1008,6 +1043,7 @@ pub const DispatchResult = struct {
         core_types.freeToolImages(alloc, self.images);
         if (self.status_detail) |detail| alloc.free(detail);
         if (self.command_result_json) |json| alloc.free(@constCast(json));
+        if (self.display_output) |plain| alloc.free(plain);
         if (self.tool_result_memory) |memory| {
             if (memory.command_output_replay) |replay| switch (replay) {
                 .available => |descriptor| alloc.free(@constCast(descriptor.handle)),
@@ -1024,10 +1060,12 @@ pub const AuthorizedDispatchResult = struct {
     status: DispatchResult.Status,
     body: []u8,
     images: []core_types.ToolImage = &.{},
+    display_output: ?[]u8 = null,
 
     pub fn deinit(self: AuthorizedDispatchResult, alloc: Allocator) void {
         alloc.free(self.body);
         core_types.freeToolImages(alloc, self.images);
+        if (self.display_output) |plain| alloc.free(plain);
     }
 };
 
@@ -1039,6 +1077,7 @@ pub fn dispatchToolCall(ctx: DispatchContext, registry: Registry, call: message.
     var captured_tool_result_memory: ?core_types.ToolResultMemory = null;
     var captured_model_content_kind: ModelContentKind = .ordinary;
     var captured_command_result_json: ?[]const u8 = null;
+    var captured_display_output: ?[]u8 = null;
     var call_ctx = ctx;
     if (call_ctx.inner_usage_sink == null) call_ctx.inner_usage_sink = &captured_usage;
     if (call_ctx.web_search_completion_sink == null) call_ctx.web_search_completion_sink = &captured_web_search_completion;
@@ -1047,11 +1086,24 @@ pub fn dispatchToolCall(ctx: DispatchContext, registry: Registry, call: message.
     if (call_ctx.model_content_kind_sink == null) call_ctx.model_content_kind_sink = &captured_model_content_kind;
     call_ctx.model_content_kind_sink.?.* = .ordinary;
     if (call_ctx.command_result_json_sink == null) call_ctx.command_result_json_sink = &captured_command_result_json;
+    const own_display_sink = call_ctx.display_output_sink == null;
+    if (own_display_sink) call_ctx.display_output_sink = &captured_display_output;
+    errdefer if (own_display_sink) if (captured_display_output) |plain| ctx.allocator.free(plain);
 
     const admission = try admitToolCall(call_ctx, registry, call);
     switch (admission) {
-        .not_registered => return failure(try call_ctx.allocator.print("unknown tool: {f}", .{model_context_encoding.scalar(call.name)})),
-        .failure => |reason| return failure(reason),
+        .not_registered => {
+            const texts = try model_context_encoding.formatModelAndDisplay(call_ctx.allocator, "unknown tool: {f}", .{model_context_encoding.scalar(call.name)});
+            if (!own_display_sink) recordFailureDisplayOutput(call_ctx, texts.display);
+            var out = failure(texts.model);
+            out.display_output = if (own_display_sink) texts.display else null;
+            return out;
+        },
+        .failure => |reason| {
+            var out = failure(reason);
+            out.display_output = if (own_display_sink) captured_display_output else null;
+            return out;
+        },
         .admitted => |admitted| {
             defer admitted.deinit();
 
@@ -1061,6 +1113,7 @@ pub fn dispatchToolCall(ctx: DispatchContext, registry: Registry, call: message.
             const web_fetch_completion = if (admitted.context.web_fetch_completion_sink) |slot| slot.* else captured_web_fetch_completion;
             const tool_result_memory = if (admitted.context.tool_result_memory_sink) |slot| slot.* else captured_tool_result_memory;
             const command_result_json = if (admitted.context.command_result_json_sink) |slot| slot.* else captured_command_result_json;
+            const display_output = if (own_display_sink) captured_display_output else null;
             const output = result.intoAuthorized();
             return .{
                 .status = output.status,
@@ -1075,6 +1128,7 @@ pub fn dispatchToolCall(ctx: DispatchContext, registry: Registry, call: message.
                 .web_fetch_completion = web_fetch_completion,
                 .tool_result_memory = tool_result_memory,
                 .command_result_json = command_result_json,
+                .display_output = display_output,
             };
         },
     }
@@ -1086,22 +1140,42 @@ pub fn dispatchAuthorizedToolCall(
     registry: Registry,
     call: message.ToolCall,
 ) DispatchError!AuthorizedDispatchResult {
-    const validated = try decodeAndValidateRegisteredToolCall(ctx, registry, call);
-    switch (validated) {
-        .not_registered => return .{ .status = .failure, .body = try ctx.allocator.print("unknown tool: {f}", .{model_context_encoding.scalar(call.name)}) },
-        .failure => |reason| return .{ .status = .failure, .body = reason },
-        .input => |input| {
-            defer input.value.deinit(ctx.allocator);
+    var captured_display_output: ?[]u8 = null;
+    var call_ctx = ctx;
+    const own_display_sink = call_ctx.display_output_sink == null;
+    if (own_display_sink) call_ctx.display_output_sink = &captured_display_output;
+    errdefer if (own_display_sink) if (captured_display_output) |plain| ctx.allocator.free(plain);
 
-            const result = try input.tool.call(ctx, input.value);
+    const validated = try decodeAndValidateRegisteredToolCall(call_ctx, registry, call);
+    switch (validated) {
+        .not_registered => {
+            const texts = try model_context_encoding.formatModelAndDisplay(call_ctx.allocator, "unknown tool: {f}", .{model_context_encoding.scalar(call.name)});
+            if (!own_display_sink) recordFailureDisplayOutput(call_ctx, texts.display);
+            return .{
+                .status = .failure,
+                .body = texts.model,
+                .display_output = if (own_display_sink) texts.display else null,
+            };
+        },
+        .failure => |reason| return .{
+            .status = .failure,
+            .body = reason,
+            .display_output = if (own_display_sink) captured_display_output else null,
+        },
+        .input => |input| {
+            defer input.value.deinit(call_ctx.allocator);
+
+            const result = try input.tool.call(call_ctx, input.value);
             if (input.tool.cancel_if_requested_after_call and
-                ctx.cancel_flag != null and
-                ctx.cancel_flag.?.load(.seq_cst))
+                call_ctx.cancel_flag != null and
+                call_ctx.cancel_flag.?.load(.seq_cst))
             {
-                result.deinit(ctx.allocator);
+                result.deinit(call_ctx.allocator);
                 return error.Cancelled;
             }
-            return result.intoAuthorized();
+            var authorized = result.intoAuthorized();
+            authorized.display_output = if (own_display_sink) captured_display_output else null;
+            return authorized;
         },
     }
 }
