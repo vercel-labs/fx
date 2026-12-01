@@ -430,6 +430,10 @@ test "a saved profile block stays canonical for fuzzed spawn data" {
     });
 }
 
+test "every saved input of the subagent_started_with fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").subagent_started_with);
+}
+
 test "a mod profile started_with round trips with its mod name and never carries permission_mode" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();

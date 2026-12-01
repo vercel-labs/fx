@@ -2664,6 +2664,10 @@ test "edit failure hints stay within their bounds for any file and old_string" {
     });
 }
 
+test "every saved input of the edit_failure_hints fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").edit_failure_hints);
+}
+
 /// Edits a copy of a random part of the file, as a model's remembered
 /// old_string does, and checks the failure text stays bounded and quotes
 /// only lines the file holds.

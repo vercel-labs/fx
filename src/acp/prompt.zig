@@ -371,6 +371,10 @@ test "a notice title is trimmed text or none on fuzzed text" {
     });
 }
 
+test "every saved input of the acp_notice_title fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").acp_notice_title);
+}
+
 const AgentMessageKind = enum {
     assistant,
     operational,

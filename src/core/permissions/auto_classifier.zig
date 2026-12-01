@@ -4760,6 +4760,10 @@ test "stored answer reads stay inside their limits and their text on fuzzed revi
     });
 }
 
+test "every saved input of the stored_answer_reads fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").stored_answer_reads);
+}
+
 const fuzz_answers_json = "[{\"question\":\"Which branch?\",\"answer\":\"main\"},{\"question\":\"Delete fixtures?\",\"answer\":\"No, keep them\"}]";
 const fuzz_foreign_handle = "answers-2";
 const fuzz_max_text_bytes: usize = 70 * 1024;
@@ -6442,4 +6446,8 @@ test "command environment evidence keeps its lines on fuzzed shells" {
             "\x00/\xff\xfe/zsh",
         }) ++ @import("fuzz_corpus").command_environment_evidence.*),
     });
+}
+
+test "every saved input of the command_environment_evidence fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").command_environment_evidence);
 }

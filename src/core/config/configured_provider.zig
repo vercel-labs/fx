@@ -1567,6 +1567,10 @@ test "configured provider settings parse or are refused on fuzzed bytes" {
     });
 }
 
+test "every saved input of the configured_provider_definition fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").configured_provider_definition);
+}
+
 /// Whatever bytes the settings hold, the parser refuses them or returns a
 /// registry that keeps its own limits: no fragment names a field fx writes
 /// for the connection's protocol, and no model offers more levels than fx can.
@@ -1683,6 +1687,10 @@ test "a model's request fields and effort levels reach the body as valid JSON on
             "[]\x00{\"a\":1}",
         }) ++ @import("fuzz_corpus").configured_request_fragments.*),
     });
+}
+
+test "every saved input of the configured_request_fragments fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").configured_request_fragments);
 }
 
 /// Two fragments from arbitrary bytes, the model's and a level's, split at

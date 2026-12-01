@@ -1189,6 +1189,10 @@ test "a Grok access token gives its Team, none, or a refusal on fuzzed bytes" {
     });
 }
 
+test "every saved input of the grok_access_token fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").grok_access_token);
+}
+
 test "Grok refresh uses form encoding and accepts omitted token rotation" {
     const State = struct {
         method: ?oauth_transport.Method = null,

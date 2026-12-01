@@ -1164,6 +1164,10 @@ test "a kept team file reads as valid team names or is refused on fuzzed bytes" 
     });
 }
 
+test "every saved input of the kept_team_file fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").kept_team_file);
+}
+
 pub fn stringify(alloc: Allocator, session: Session) ![]u8 {
     var wiping: secret.Wiping = .init(alloc);
     var out: std.Io.Writer.Allocating = .init(wiping.allocator());

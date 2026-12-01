@@ -266,6 +266,10 @@ test "provider framing fuzzes chunk-invariant event data" {
     try std.testing.fuzz({}, Probe.run, .{ .corpus = &(@import("fuzz_seed").slices(.{ "", "one", "split every field" }) ++ @import("fuzz_corpus").sse_framing.*) });
 }
 
+test "every saved input of the sse_framing fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").sse_framing);
+}
+
 fn check_allocations(alloc: std.mem.Allocator) !void {
     var fixed = std.Io.Reader.fixed("data: first\ndata: second\n\n");
     var buffer: [3]u8 = undefined;

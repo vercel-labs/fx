@@ -623,6 +623,10 @@ test "a reply's text reaches stderr terminal-safe whatever bytes the server send
     });
 }
 
+test "every saved input of the mcp_call_error_text fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_call_error_text);
+}
+
 /// Whatever the bytes, the reply's text on stderr holds no control but line
 /// breaks and tabs, is valid UTF-8 with no C1 control, ends with one line
 /// break, and costs at most four bytes for each byte of the text. Text that

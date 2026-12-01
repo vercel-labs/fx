@@ -7084,6 +7084,10 @@ test "durable session optional fields handle fuzzed ownership paths" {
     }) ++ @import("fuzz_corpus").session_optional_fields.*) });
 }
 
+test "every saved input of the session_optional_fields fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").session_optional_fields);
+}
+
 test "per-turn work provenance parser handles fuzzed ownership paths" {
     // The fourth to sixth seeds hold context notes (schema 11, D93) and a
     // saved runtime context (schema 12, D94).
@@ -7097,6 +7101,10 @@ test "per-turn work provenance parser handles fuzzed ownership paths" {
         "",
         "{}",
     }) ++ @import("fuzz_corpus").session_work_provenance.*) });
+}
+
+test "every saved input of the session_work_provenance fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").session_work_provenance);
 }
 
 fn fuzzWorkProvenanceHistoryTurn(_: void, smith: *std.testing.Smith) !void {

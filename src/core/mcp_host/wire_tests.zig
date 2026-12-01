@@ -129,6 +129,10 @@ test "the engine reads an object's field names as std.json decodes them" {
     });
 }
 
+test "every saved input of the mcp_object_fields fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_object_fields);
+}
+
 test "a round the engine read gets the answer the text form gets, with its keys and state as written" {
     try testing.fuzz({}, fuzzInputRound, .{
         .corpus = &(@import("fuzz_seed").slices(.{
@@ -137,6 +141,10 @@ test "a round the engine read gets the answer the text form gets, with its keys 
             "{\"inputRequests\":{\"a\":{\"method\":\"elicitation/create\",\"params\":{\"x\":{\"a\":0,\"a\":1}}}}}",
         }) ++ @import("fuzz_corpus").mcp_input_round.*),
     });
+}
+
+test "every saved input of the mcp_input_round fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_input_round);
 }
 
 /// More than the round's own limit (128 KiB) and a key, so a saved input at that edge fits.
@@ -971,6 +979,10 @@ test "the engine's equality and length limits of a form's strings and an answer'
     });
 }
 
+test "every saved input of the mcp_elicitation_escapes fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_elicitation_escapes);
+}
+
 // ---- the grace for a refused line that names no request ----
 //
 // `src/mcp/core/request.zig` holds the rules, and `tests/tla/mcp/Request.tla` states them.
@@ -979,6 +991,10 @@ test "a fuzzed run of requests, lines that name no request, replies, progress an
     try testing.fuzz({}, fuzzGrace, .{
         .corpus = &(.{""} ++ @import("fuzz_corpus").mcp_request_grace.*),
     });
+}
+
+test "every saved input of the mcp_request_grace fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_request_grace);
 }
 
 /// Each byte is one step: its last decimal digit picks the step and the rest picks a request, so a
@@ -1169,6 +1185,10 @@ test "a WWW-Authenticate challenge is read within its bounds on fuzzed bytes" {
             "Bearer error=, error_description=\"unterminated",
         }) ++ @import("fuzz_corpus").mcp_challenge.*),
     });
+}
+
+test "every saved input of the mcp_challenge fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_challenge);
 }
 
 /// What a server's challenge can make the engine keep, whatever its bytes:

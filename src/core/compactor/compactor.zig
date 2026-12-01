@@ -908,6 +908,10 @@ test "a checkpoint's provider block survives a round trip on fuzzed bytes" {
     });
 }
 
+test "every saved input of the checkpoint_provider_block fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").checkpoint_provider_block);
+}
+
 /// A provider block a saved checkpoint holds reads back unchanged after fx
 /// writes it again, and another model still gets fx's text for it. So does
 /// the runtime context the checkpoint keeps.

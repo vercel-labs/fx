@@ -548,10 +548,18 @@ test "the bring-back archive decodes and writes only files whose names pass the 
     });
 }
 
+test "every saved input of the vercel_back_archive fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vercel_back_archive);
+}
+
 test "a stderr note and a deferred path parse or are ignored, a deferred path survives its escaping, and an accepted name is clean, on fuzzed bytes" {
     try testing.fuzz({}, fuzzBackText, .{
         .corpus = &@import("fuzz_corpus").vercel_back_text.*,
     });
+}
+
+test "every saved input of the vercel_back_text fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vercel_back_text);
 }
 
 test "a deferred path unescapes exactly, and a bad escape is refused (V9)" {

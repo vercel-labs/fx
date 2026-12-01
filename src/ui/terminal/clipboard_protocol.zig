@@ -1657,6 +1657,10 @@ test "the clipboard reader stays bounded and gives one outcome per request on fu
     });
 }
 
+test "every saved input of the terminal_clipboard_reply fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").terminal_clipboard_reply);
+}
+
 /// The bytes that reach fx while one request is open. A NUL stands for a
 /// pause longer than every deadline, and Ctrl+V asks again when no request
 /// is pending, as the input loop does.

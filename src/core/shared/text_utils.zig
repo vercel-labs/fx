@@ -3687,6 +3687,10 @@ test "maskSecretPieces masks every piece of a wrapped value and keeps other byte
     });
 }
 
+test "every saved input of the secret_pieces fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").secret_pieces);
+}
+
 test "redactUrlForDisplay masks credential-like query values" {
     const alloc = std.testing.allocator;
     const redacted = try redactUrlForDisplay(

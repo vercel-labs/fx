@@ -12,6 +12,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const schema = @import("schema.zig");
 const storage = @import("storage.zig");
+const testing_corpus = @import("testing_corpus.zig");
 const trace = if (storage.hooks) @import("trace.zig") else struct {};
 
 const hooks = storage.hooks;
@@ -774,6 +775,10 @@ test "any prefix of a valid log scans to its last complete line" {
 
 test "scanning never panics on arbitrary bytes" {
     try testing.fuzz({}, fuzzScan, .{ .corpus = &(.{""} ++ @import("build_options").fuzz_corpus_session_log_scan.*) });
+}
+
+test "every saved input of the session_log_scan fuzz target starts with the length of the bytes it holds" {
+    try testing_corpus.expectSavedSlices(@import("build_options").fuzz_corpus_session_log_scan);
 }
 
 fn fuzzScan(_: void, smith: *testing.Smith) anyerror!void {

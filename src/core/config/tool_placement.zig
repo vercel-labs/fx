@@ -289,3 +289,7 @@ test "tool placement parsing reads a placement or an error from any text" {
         }) ++ @import("fuzz_corpus").tool_placement_parse.*),
     });
 }
+
+test "every saved input of the tool_placement_parse fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").tool_placement_parse);
+}

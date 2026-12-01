@@ -2088,6 +2088,10 @@ test "elicitation request and response parsers stay bounded under fuzzed bytes" 
     });
 }
 
+test "every saved input of the mcp_elicitation fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_elicitation);
+}
+
 // A server's JSON is written again by `std.json.Stringify`, which holds 256 levels in a safe build, so a
 // form nested past 128 levels is refused (`src/core/mcp/server_json_depth.zig`).
 
