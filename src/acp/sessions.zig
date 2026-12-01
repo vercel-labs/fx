@@ -44,6 +44,8 @@ const host_target = @import("../core/hosts/target.zig");
 const image_attachments = @import("../core/images/image_attachments.zig");
 const credentials = @import("../core/auth/credentials.zig");
 const model_provider = @import("../core/config/model_provider.zig");
+const provider_catalog = @import("../core/auth/provider_catalog.zig");
+const provider_picker_catalog = @import("../core/auth/provider_picker_catalog.zig");
 const mode_registry = @import("../core/modes/mode_registry.zig");
 const types = @import("../core/shared/types.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
@@ -2335,18 +2337,26 @@ pub fn writeProviderConfigOption(
 ) !void {
     try w.writeAll("{\"id\":\"provider\",\"name\":\"Provider\",\"category\":\"model_config\",\"type\":\"select\",\"currentValue\":");
     try writeJsonStr(current.label(), w);
-    try w.writeAll(",\"options\":[{\"value\":\"gateway\",\"name\":\"Vercel AI Gateway\"},{\"value\":\"codex\",\"name\":\"Codex subscription\"}");
+    try w.writeAll(",\"options\":[");
+    var first = true;
+    for (&provider_catalog.entries) |*entry| {
+        if (!provider_picker_catalog.providerVisible(entry.id)) continue;
+        try writeProviderChoice(w, &first, entry.id.label(), entry.route_name);
+    }
     if (comptime !host_target.is_wasm) {
-        try w.writeAll(",{\"value\":\"grok\",\"name\":\"Grok subscription\"}");
-        for (definitions) |definition| {
-            try w.writeAll(",{\"value\":");
-            try writeJsonStr(definition.id, w);
-            try w.writeAll(",\"name\":");
-            try writeJsonStr(definition.id, w);
-            try w.writeAll("}");
-        }
+        for (definitions) |definition| try writeProviderChoice(w, &first, definition.id, definition.id);
     }
     try w.writeAll("]}");
+}
+
+fn writeProviderChoice(w: *std.Io.Writer, first: *bool, value: []const u8, name: []const u8) !void {
+    if (!first.*) try w.writeAll(",");
+    first.* = false;
+    try w.writeAll("{\"value\":");
+    try writeJsonStr(value, w);
+    try w.writeAll(",\"name\":");
+    try writeJsonStr(name, w);
+    try w.writeAll("}");
 }
 
 pub fn writeModeConfigOption(
@@ -2570,6 +2580,38 @@ test "formatIso8601 has no value outside 1970 to 9999 and keeps 9999-12-31" {
     const last = (try formatIso8601(alloc, local_time.max_timestamp_ms)) orelse return error.TestUnexpectedResult;
     defer alloc.free(last);
     try std.testing.expectEqualStrings("9999-12-31T23:59:59Z", last);
+}
+
+test "provider option lists the catalog providers in order, then configured connections" {
+    const alloc = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    const definitions = [_]@import("../core/config/configured_provider.zig").Definition{.{
+        .id = "remote",
+        .protocol = .@"openai-chat-completions",
+        .base_url = "http://127.0.0.1:1",
+        .auth = .none,
+    }};
+    try writeProviderConfigOption(&out.writer, .google, &definitions);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("google", parsed.value.object.get("currentValue").?.string);
+    const expected = if (comptime host_target.is_wasm)
+        &[_][2][]const u8{ .{ "gateway", "Vercel AI Gateway" }, .{ "codex", "Codex subscription" } }
+    else
+        &[_][2][]const u8{
+            .{ "gateway", "Vercel AI Gateway" },
+            .{ "google", "Google" },
+            .{ "codex", "Codex subscription" },
+            .{ "grok", "Grok subscription" },
+            .{ "remote", "remote" },
+        };
+    const options = parsed.value.object.get("options").?.array.items;
+    try std.testing.expectEqual(expected.len, options.len);
+    for (expected, options) |want, option| {
+        try std.testing.expectEqualStrings(want[0], option.object.get("value").?.string);
+        try std.testing.expectEqualStrings(want[1], option.object.get("name").?.string);
+    }
 }
 
 // ACP clients take the first option with category `model` as the model

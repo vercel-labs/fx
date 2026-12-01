@@ -113,7 +113,8 @@ pub fn parseMethod(value: []const u8) ?Method {
     return null;
 }
 
-fn providerVisible(id: model_provider.ProviderId) bool {
+/// The WASM runtime cannot sign in to Grok or Google, so its lists leave them out.
+pub fn providerVisible(id: model_provider.ProviderId) bool {
     if (comptime host_target.is_wasm) return id != .grok and id != .google;
     return true;
 }
