@@ -13591,8 +13591,13 @@ describe("acp: model-independent", () => {
             (message: any) => message.method === "session/request_permission",
           );
           expect(asked).toHaveLength(1);
-          // A 401 is not sent again; the person sees why fx asks.
+          // A 401 is not sent again; the person sees the write's diff and why fx asks.
           expect(asked[0].params.toolCall.content).toEqual([{
+            type: "diff",
+            path: target,
+            oldText: "before",
+            newText: "FX_ACP_PERSON_ALLOWED",
+          }, {
             type: "content",
             content: {
               type: "text",

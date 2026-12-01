@@ -116,7 +116,8 @@ function spawnAcp(fxBin: string, run: Run, gateway: Gateway, extra: Record<strin
 }
 
 async function startSession(acp: Acp, run: Run, mode: string): Promise<{ sessionId: string; configOptions: any[] }> {
-  await acp.call("initialize", { protocolVersion: 1 });
+  // The client lists prompt delivery, so a steer's answer says how it ran.
+  await acp.call("initialize", { protocolVersion: 1, clientCapabilities: { _meta: { "sh.fx/promptDelivery": {} } } });
   const created = await acp.call("session/new", { cwd: run.workspace, mcpServers: [] });
   const sessionId = created?.result?.sessionId;
   if (typeof sessionId !== "string") throw new Error(`session/new failed: ${JSON.stringify(created)}`);
@@ -354,13 +355,13 @@ async function stopReasons(fxBin: string, helpers: Helpers): Promise<StopObserva
       acp.send(first, "session/prompt", { sessionId, prompt: [{ type: "text", text: "First question." }] });
       await asked.promise;
       const steer = acp.allocateId();
-      acp.send(steer, "session/prompt", { sessionId, prompt: [{ type: "text", text: "Second question too." }], _meta: { "sh.fx/steer": true } });
+      acp.send(steer, "session/prompt", { sessionId, prompt: [{ type: "text", text: "Second question too." }], _meta: { "sh.fx/delivery": "steer" } });
       release.resolve();
       const answers = await acp.responses([first, steer]);
       const original = answers.get(first);
       const steeredAnswer = answers.get(steer);
       if (original?.error || steeredAnswer?.error) throw new Error(`${name}: ${JSON.stringify({ original, steeredAnswer })}`);
-      if (steeredAnswer.result?._meta?.fx?.steering !== "absorbed") throw new Error(`${name}: not absorbed: ${JSON.stringify(steeredAnswer)}`);
+      if (steeredAnswer.result?._meta?.["sh.fx/steeringDelivery"] !== "absorbed") throw new Error(`${name}: not absorbed: ${JSON.stringify(steeredAnswer)}`);
       requireGatewayRequests(gateway, 2, name);
       observations.push({ cause, response: "prompt", wire: String(original.result.stopReason), history: "unseen" });
       observations.push({ cause, response: "steering", wire: String(steeredAnswer.result.stopReason), history: "unseen" });
