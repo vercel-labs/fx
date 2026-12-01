@@ -1854,10 +1854,12 @@ const App = struct {
 
     /// As the picker's open installs its session: whether this is the
     /// startup picker, which resumes a whole host, where an in-app
-    /// `/resume` brings back only the session chosen. Asked once.
+    /// `/resume` brings back only the session chosen. Asked once. A
+    /// conversation that saves no session also has none, so only one
+    /// before any conversation began is the startup picker's.
     pub fn takeStartupPickerGroupRestore(self: *App, agent: *agents.Agent) bool {
         const startup_pick = self.instances.restore_on_pick and agent == &self.main_agent and
-            SessionAppRuntime.activeSessionId(agent) == null;
+            SessionAppRuntime.activeSessionId(agent) == null and agent.session_persistence.conversation == 0;
         if (agent == &self.main_agent) self.instances.restore_on_pick = false;
         return startup_pick;
     }
