@@ -5298,22 +5298,87 @@ fn noteModelCall(
 /// `noteModelCall` for a turn request that settled. One whose attempt showed
 /// text waits in `held` until the step accepts the attempt or retries it: a
 /// retry gives that text back only while the attempt added nothing after it
-/// (`discardAssistantAttempt`), so the line shows once that is done.
+/// (`discardAssistantAttempt`), so the line shows once that is done. A failed
+/// one waits in `failed_call` until the recovery module hears of the failure.
 fn noteSettledCall(
     deps: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
     held: *?types.ModelCallRecord,
+    failed_call: *FailedCall,
     attempt_showed_text: bool,
     record: types.ModelCallRecord,
 ) void {
+    failed_call.settle(null);
     finalization.recordModelCall(record);
-    if (!attempt_showed_text) return publishModelCall(deps, record);
+    if (record.outcome == .failed) failed_call.in_held = attempt_showed_text;
+    if (!attempt_showed_text) {
+        if (record.outcome == .failed) return failed_call.hold(record);
+        return publishModelCall(deps, record);
+    }
     if (held.*) |earlier| publishHeldModelCall(deps, earlier);
     held.* = types.dupeModelCallRecord(std.heap.c_allocator, record) catch |err| {
         debug_trace.logf("agent", "model call record dropped err={s} dropped=live_call_record", .{@errorName(err)});
         held.* = null;
         return;
     };
+}
+
+/// A turn call that failed, until the recovery module hears of the failure
+/// and says whether fx sends the request again on its own. Its live Ctrl+O
+/// line then names that try ("retrying (try 2)") instead of showing every
+/// failure as final. The turn's saved record stays as it was first written,
+/// since the session log never rewrites a piece; a replay reads the try from
+/// the turn's records (`full_transcript_metadata.savedNextTry`). A failure
+/// the module never hears of shows as it is when the next send starts or the
+/// step ends.
+const FailedCall = struct {
+    deps: *const AgentRuntimeDeps,
+    /// The step's `held_live_call`, which keeps a failed call whose attempt
+    /// showed text.
+    held: *?types.ModelCallRecord,
+    /// A failed call whose attempt showed no text, owned with
+    /// `std.heap.c_allocator` until `settle` shows it.
+    waiting: ?types.ModelCallRecord = null,
+    /// The failed call is the one in `held`.
+    in_held: bool = false,
+
+    fn hold(self: *FailedCall, record: types.ModelCallRecord) void {
+        self.waiting = types.dupeModelCallRecord(std.heap.c_allocator, record) catch |err| {
+            debug_trace.logf("agent", "model call record dropped err={s} dropped=live_call_record", .{@errorName(err)});
+            return;
+        };
+    }
+
+    /// Marks the failed call with the try fx makes on its own next, if any,
+    /// and shows it unless `held` still keeps it.
+    fn settle(self: *FailedCall, next_try: ?u16) void {
+        if (self.in_held) if (self.held.*) |*held| {
+            held.next_try = next_try;
+        };
+        if (self.waiting) |record| {
+            var shown = record;
+            shown.next_try = next_try;
+            publishHeldModelCall(self.deps, shown);
+        }
+        self.* = .{ .deps = self.deps, .held = self.held };
+    }
+
+    fn hook(self: *FailedCall) runtime_request_recovery.FailureNoted {
+        return .{ .ctx = self, .noted = noted };
+    }
+
+    fn noted(ctx: *anyopaque, next_try: ?u16) void {
+        const self: *FailedCall = @ptrCast(@alignCast(ctx));
+        self.settle(next_try);
+    }
+};
+
+/// A completed call's record names the try that worked when earlier tries of
+/// its request failed.
+fn withRecoveredTry(record: types.ModelCallRecord, attempt: u16) types.ModelCallRecord {
+    var marked = record;
+    if (marked.outcome == .completed and attempt > 1) marked.recovered_on_try = attempt;
+    return marked;
 }
 
 /// Tells the person that a custom connection's reply named another model,
@@ -9388,6 +9453,8 @@ fn processQueuedPromptLoop(
         // attempt or a retry has given that text back (`noteSettledCall`).
         var held_live_call: ?types.ModelCallRecord = null;
         defer if (held_live_call) |held| publishHeldModelCall(deps, held);
+        var failed_call: FailedCall = .{ .deps = deps, .held = &held_live_call };
+        defer failed_call.settle(null);
         // The current failure's HTTP error notice is already on screen.
         var http_failure_notice_shown = false;
         // The next send reads the stored credential again, after a sign-in.
@@ -9420,6 +9487,7 @@ fn processQueuedPromptLoop(
         request_recovery.continue_flag = config.recovery_continue_flag;
         request_recovery.sign_in_closed_flag = config.recovery_sign_in_closed_flag;
         request_recovery.retry_budget_ms = config.recovery_retry_budget_ms;
+        request_recovery.failure_noted = failed_call.hook();
         if (config.recovery_retry_budget_exhausted) |out| out.* = false;
         // `deinit` clears a status still shown on every exit; an error exit
         // reports `failed` first.
@@ -9463,6 +9531,7 @@ fn processQueuedPromptLoop(
             if (reset_stream_for_next_attempt) {
                 try stream_ctx.beginRecoveryAttempt();
                 reset_stream_for_next_attempt = false;
+                failed_call.settle(null);
                 if (held_live_call) |held| publishHeldModelCall(deps, held);
                 held_live_call = null;
             }
@@ -10246,7 +10315,7 @@ fn processQueuedPromptLoop(
                 const cancel_requested = config.cancel_flag.load(.seq_cst);
                 // A stopped call is noted once its text is out (below).
                 const thrown_at_ms = io_mod.milliTimestamp();
-                if (!cancel_requested) noteSettledCall(deps, finalization, &held_live_call, stream_ctx.raw_text.items.len > 0, model_call_record.ofError(job.provider.label(), gateway_model, .turn, gateway_wait_started_ms, thrown_at_ms, false, err));
+                if (!cancel_requested) noteSettledCall(deps, finalization, &held_live_call, &failed_call, stream_ctx.raw_text.items.len > 0, model_call_record.ofError(job.provider.label(), gateway_model, .turn, gateway_wait_started_ms, thrown_at_ms, false, err));
                 const consumed_attempts = (request_recovery.attempt() - 1) +
                     @as(usize, @intFromBool(gateway_attempt_evidence.provider_admitted));
                 const network_failure = if (gateway_attempt_evidence.network_failure) |evidence| blk: {
@@ -10467,7 +10536,7 @@ fn processQueuedPromptLoop(
                 return err;
             };
             stream_result_set = true;
-            noteSettledCall(deps, finalization, &held_live_call, stream_ctx.raw_text.items.len > 0, settledCallRecord(&job.provider, gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history));
+            noteSettledCall(deps, finalization, &held_live_call, &failed_call, stream_ctx.raw_text.items.len > 0, withRecoveredTry(settledCallRecord(&job.provider, gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history), request_recovery.attempt()));
             const first_failure = streamFailure(stream_result);
             const renews_on_replay = first_failure != null and first_failure.?.renews_credential_on_replay;
             const auth_replay = auth_transition.decideAuthReplay(.{
@@ -10501,7 +10570,7 @@ fn processQueuedPromptLoop(
                     request_started_ms = replay_wait_started_ms;
                     var replay_hooks = modelRequestHooks(&user_hooks, job.permission_mode, deps);
                     stream_result = try streamMainCompletion(deps, arena, model_request, if (replay_hooks) |*turn_hooks| turn_hooks else null);
-                    noteSettledCall(deps, finalization, &held_live_call, stream_ctx.raw_text.items.len > 0, settledCallRecord(&job.provider, gateway_model, replay_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history));
+                    noteSettledCall(deps, finalization, &held_live_call, &failed_call, stream_ctx.raw_text.items.len > 0, withRecoveredTry(settledCallRecord(&job.provider, gateway_model, replay_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history), request_recovery.attempt()));
                     debug_trace.eventf(
                         "auth",
                         "authenticated_request_replayed",

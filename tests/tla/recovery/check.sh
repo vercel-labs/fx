@@ -30,7 +30,7 @@
 #
 #   unbounded-wait      a Retry-After past the 30-second cap               WaitBounded
 #   frozen-countdown    the countdown stops changing every second          StatusFresh
-#   no-handoff          a retry status left over a model thinking quietly  HandsOff
+#   handoff             a resend shown as plain thinking after two seconds RetryStaysUntilAnswer
 #
 # Resume.tla models the app around the module across process exits,
 # including the restart Ctrl+G makes for an upgrade.
@@ -127,7 +127,7 @@ Recovery recovery-mutation-updates-return DropsUpdatesOnce
 RecoveryTimed recovery-timed -
 RecoveryTimed recovery-mutation-unbounded-wait WaitBounded
 RecoveryTimed recovery-mutation-frozen-countdown StatusFresh
-RecoveryTimed recovery-mutation-no-handoff HandsOff
+RecoveryTimed recovery-mutation-handoff RetryStaysUntilAnswer
 RecoveryTimed recovery-mutation-poll-hot PollWaits
 RecoveryTimed recovery-mutation-never-poll PollBounded
 Resume resume -

@@ -5534,11 +5534,11 @@ pub fn Runtime(comptime App: type) type {
                             sink.setCreatedAtMs(summary.completed_at_ms);
                         }
                         const final_calls = full_transcript_metadata.stepModelCalls(entry.execution.model_calls, entry.execution.tool_steps.len);
-                        try writeModelCallNotices(sink, final_calls.before);
+                        try writeModelCallNotices(sink, final_calls, .before);
                         if (entry.assistant.len > 0) {
                             try writeAssistantHistoryMarkdownToSink(app, sink, entry.assistant);
                         }
-                        try writeModelCallNotices(sink, final_calls.after);
+                        try writeModelCallNotices(sink, final_calls, .after);
                         if (entry.execution.turn_summary) |summary| {
                             try sink.appendTurnSummary(summary);
                         }
@@ -5552,11 +5552,11 @@ pub fn Runtime(comptime App: type) type {
                             sink.setCreatedAtMs(summary.completed_at_ms);
                         }
                         const final_calls = full_transcript_metadata.stepModelCalls(entry.execution.model_calls, entry.execution.tool_steps.len);
-                        try writeModelCallNotices(sink, final_calls.before);
+                        try writeModelCallNotices(sink, final_calls, .before);
                         if (entry.assistant) |assistant| {
                             if (assistant.len > 0) try writeAssistantHistoryMarkdownToSink(app, sink, assistant);
                         }
-                        try writeModelCallNotices(sink, final_calls.after);
+                        try writeModelCallNotices(sink, final_calls, .after);
                         var wrote_cancelled_call = false;
                         if (entry.cancelled_command) |presentation| {
                             try writeCancelledCommandPresentation(app, agent, sink, entry.tool_call.?, presentation, labels);
@@ -5803,11 +5803,11 @@ pub fn Runtime(comptime App: type) type {
                     step_index,
                 );
                 const calls = full_transcript_metadata.stepModelCalls(execution.model_calls, step_index);
-                try writeModelCallNotices(sink, calls.before);
+                try writeModelCallNotices(sink, calls, .before);
                 if (step.assistant) |assistant| {
                     if (assistant.len > 0) try writeAssistantHistoryMarkdownToSink(app, sink, assistant);
                 }
-                try writeModelCallNotices(sink, calls.after);
+                try writeModelCallNotices(sink, calls, .after);
 
                 for (step.tool_calls) |call| {
                     if (findPersistedToolResult(step.tool_results, call.id)) |result| {
@@ -5847,17 +5847,22 @@ pub fn Runtime(comptime App: type) type {
             return value.started_at_ms;
         }
 
-        /// Writes each call record as the full-only notice Ctrl+O shows, at
-        /// the time the call settled.
-        fn writeModelCallNotices(sink: anytype, records: []const types.ModelCallRecord) !void {
-            for (records) |record| {
+        /// Writes each call record of one part of a step as the full-only
+        /// notice Ctrl+O shows, at the time the call settled. A failed call
+        /// that was sent again shows its next try, as it did live.
+        fn writeModelCallNotices(sink: anytype, calls: full_transcript_metadata.StepCalls, part: enum { before, after }) !void {
+            const records = if (part == .before) calls.before else calls.after;
+            const first = if (part == .before) 0 else calls.before.len;
+            for (records, first..) |saved, index| {
+                var record = saved;
+                if (record.next_try == null) record.next_try = full_transcript_metadata.savedNextTry(calls.all, index);
                 var body: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
                 defer body.deinit();
                 try full_transcript_metadata.writeModelCallText(&body.writer, record);
                 sink.setCreatedAtMs(record.at_ms);
                 try sink.appendNotice(.{
                     .topic = full_transcript_metadata.model_call_topic,
-                    .tone = if (record.outcome == .failed) .@"error" else .neutral,
+                    .tone = full_transcript_metadata.modelCallTone(record),
                     .body = body.written(),
                     .visibility = .full_only,
                 });

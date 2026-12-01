@@ -191,14 +191,14 @@ const LIVE_TURN_STATUS_ROW =
   /^(?:•\s+|\s*)(?:Thinking|Generating|Running|Compacting \d+%|Stopping compaction)(?: \(|…|[ \t]*$)/m;
 // Fixed-prefix recovery statuses from `src/core/recovery/recovery.zig`.
 const LIVE_TURN_RECOVERY_ROWS = [
-  /^(?:•\s+|\s*)(?:Conversation too long ·(?:\s+(?:compacting|retrying)|[ \t]*$)|Resuming the interrupted\b|Signed in · retrying\b|Retrying · (?:retrying|attempt)\b|Retrying without the effort\b|Blocked by the content filter(?:\s+·|[ \t]*$)|(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited) · retrying\b|Gateway refused the login ·(?:\s+retrying|[ \t]*$))/m,
+  /^(?:•\s+|\s*)(?:Conversation too long ·(?:\s+(?:compacting|retrying)|[ \t]*$)|Resuming the interrupted\b|Signed in · retrying\b|Retrying (?:· retrying\b|\(try \d+\))|Retrying without the effort\b|Blocked by the content filter(?:\s+·|[ \t]*$)|(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited) · retrying\b|Gateway refused the login ·(?:\s+retrying|[ \t]*$))/m,
   /^⚠ (?:Offline · next try\b|(?:Connection lost|Unreadable reply|Gateway error|Rate limited|Conversation too long|Retrying) · next\b|Gateway refused the login ·(?: next\b|[ \t]*$)|Sign-in expired · waiting\b)/m,
 ];
 
 // Cause-text suffix and expired-wait rules match only the live status row block immediately above the composer box (max 3 wrapped lines per `max_static_status_activity_rows`), never transcript reply text.
 const LIVE_TURN_CAUSE_STATUS_ROWS = [
   /^(?:⚠\s+|  (?:\.\.\.)?)[^\n]*(?:· next try in \d+\w*|\bin \d+(?:s|m(?: \d+s)?|h(?: \d+m)?) · attempt \d+)/m,
-  /^(?:•\s+|\s*)[^\n]* · retrying · attempt \d+/m,
+  /^(?:•\s+|\s*)[^\n]* · retrying \(try \d+\)/m,
   /^• [A-Za-z0-9_-]+ did not send a first\b/m,
 ];
 
