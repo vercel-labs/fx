@@ -40,9 +40,10 @@ const EXTERNAL_REFRESH_BUDGETS_MS = { p50: 17, p90: 17, p95: 17 } as const;
 const ACTIVE_TURN_DESCRIPTOR_BUDGET = 7;
 const TIMEOUT = 60_000;
 const TAPE_FRAME_WAIT_TIMEOUT_MS = 100;
-// After the query, a frame repaints only the changed cells, so the marker is
-// the part of the new `↓ 139 more` row that differs from the row before it.
-const SKILLS_QUERY_TAPE_MARKER = "139 more";
+// After the query, a frame repaints only the changed cells. The first row the
+// query changes is drawn whole; the rows under it change only their digits,
+// and the count of `↓ 139 more` too.
+const SKILLS_QUERY_TAPE_MARKER = "needle-skill-002";
 
 const LOCAL_MENU_ACTIONS = [
   { name: "helpOpen", command: "/help", marker: "[All]  General" },
