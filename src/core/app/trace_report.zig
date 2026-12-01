@@ -84,11 +84,12 @@
 //!   `total_ms`, `recorded_at`, and `stages`, a list of {`name`, `step_ms`}.
 //! - `last_crash`: `status` (`recorded`, `none`, `too_large`, `unreadable`, `stale`, `future`, or `undated`), the crash
 //!   report that `writeCrashReport` saved. A missing file is `none`, and a file
-//!   that cannot be read is `unreadable`. When `recorded`: `error` and `message` (from the
-//!   `fatal_error` record), `at` and `at_ms`, `fx_version` and `git_commit`
-//!   (from the header), `records` (the lines embedded), and `skipped` (the
-//!   lines that are not JSON objects). Then a `last_crash_record` per embedded
-//!   line, with the line's object as `record`.
+//!   that cannot be read is `unreadable`. When `recorded`: `error`, `message`,
+//!   and `pc_offset` when present (from the `fatal_error` record), `at` and
+//!   `at_ms`, `fx_version` and `git_commit` (from the header), `records` (the
+//!   lines embedded), and `skipped` (the lines that are not JSON objects). Then
+//!   a `last_crash_record` per embedded line, with the line's object as
+//!   `record`.
 //! - `compaction`: `retained`, `failed`, `overwritten_before`, the events the
 //!   bounded ring dropped; then a `compaction_event` per retained event:
 //!   `at`, `sequence`, `event`, `turn_id`, `step_id`, `subagent_id`, `failed`,
@@ -1391,6 +1392,7 @@ fn writeLastCrash(r: *Records, contents: ?[]const u8, now_ms: i64) !void {
     try r.text("status", "recorded");
     try textField(r, "error", crash, "error");
     try maskedTextField(r, "message", crash, "message");
+    try textField(r, "pc_offset", crash, "pc_offset");
     if (known_at_ms) |ms| try r.time("at", ms);
     try textField(r, "fx_version", head, "fx_version");
     try textField(r, "git_commit", head, "git_commit");
@@ -3974,7 +3976,25 @@ test "trace last crash record reads a signal record as recorded" {
     try std.testing.expectEqualStrings("recorded", try testString(crash, "status"));
     try std.testing.expectEqualStrings("signal", try testString(crash, "error"));
     try std.testing.expectEqualStrings("Segmentation fault at address 0x1234", try testString(crash, "message"));
+    try std.testing.expect(crash.get("pc_offset") == null);
     try std.testing.expectEqual(@as(usize, 2), trace.count("last_crash_record"));
+}
+
+test "trace last crash record includes pc_offset on last_crash and last_crash_record when present" {
+    var buf: [8192]u8 = undefined;
+    const record = crash_panic.formatRecordWithPcOffset(&buf, "9.9.9", "abc1234", 1_700_000_000_123, "panic", "index out of bounds", 0x2f4a8);
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeLastCrash(&w.records, record, crash_test_now_ms);
+    var trace = try w.trace();
+    defer trace.deinit();
+    const crash = try trace.one("last_crash");
+    try std.testing.expectEqualStrings("recorded", try testString(crash, "status"));
+    try std.testing.expectEqualStrings("panic", try testString(crash, "error"));
+    try std.testing.expectEqualStrings("index out of bounds", try testString(crash, "message"));
+    try std.testing.expectEqualStrings("0x2f4a8", try testString(crash, "pc_offset"));
+    const shown = try testObject(try trace.nth("last_crash_record", 1), "record");
+    try std.testing.expectEqualStrings("0x2f4a8", try testString(shown, "pc_offset"));
 }
 
 test "trace last crash record masks a secret in the panic message in both places" {

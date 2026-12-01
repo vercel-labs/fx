@@ -1049,6 +1049,34 @@ def _select_arm(llvm: Llvm, inst, value) -> tuple | None:
     return cond, true_arm == value
 
 
+def _length_reads(llvm: Llvm, pointer) -> None:
+    """Verifies every use of `pointer` is a 64-bit integer load."""
+    for user in _users(llvm, pointer):
+        ty = llvm.TypeOf(user)
+        if not llvm.IsALoadInst(user) or llvm.TypeKind(ty) != INTEGER or llvm.IntWidth(ty) != 64:
+            raise _Skip("error name length used other than by a load")
+
+
+def _passes_to_length_reader(llvm: Llvm, call, field) -> bool:
+    """Whether `call` passes `field` only as arguments of a function defined in
+    the module that only loads a 64-bit length from them."""
+    callee = llvm.IsAFunction(llvm.CalledValue(call))
+    if not callee or llvm.IsDeclaration(callee):
+        return False
+    arguments = llvm.NumOperands(call) - 1
+    if arguments != llvm.CountParams(callee):
+        return False
+    passed = False
+    for i in range(arguments):
+        if llvm.GetOperand(call, i) == field:
+            passed = True
+            try:
+                _length_reads(llvm, llvm.GetParam(callee, i))
+            except _Skip:
+                return False
+    return passed
+
+
 def _passes_to_reader(llvm: Llvm, call, entry) -> bool:
     """Whether `call` passes `entry` only as arguments of a function defined in
     the module that only reads them, like the pair copies the IR outliner
@@ -1077,13 +1105,23 @@ def _entry_reads(
     allow_phi: bool,
     allow_calls: bool = True,
     allow_select: bool = False,
-) -> tuple[list, list, list, list, list, list, list]:
+) -> tuple[list, list, list, list, list, list, list, list, list]:
     """The loads of an entry's name pointer and length, the length-field
     addresses, the PHIs that merge entries, the calls that pass the entry to a
-    function that only reads it, and the scalar selects that choose between the
-    entry (or its length field) and another pointer before reading. Anything
-    else stops the pass."""
-    name_loads, length_loads, length_fields, phis, calls, entry_selects, length_selects = [], [], [], [], [], [], []
+    function that only reads it, the scalar selects that choose between the
+    entry (or its length field) and another pointer before reading, and the
+    PHIs and read-only calls on the length field. Anything else stops the pass."""
+    (
+        name_loads,
+        length_loads,
+        length_fields,
+        phis,
+        calls,
+        entry_selects,
+        length_selects,
+        length_phis,
+        length_calls,
+    ) = [], [], [], [], [], [], [], [], []
     for user in _users(llvm, entry):
         if llvm.IsALoadInst(user) and llvm.TypeKind(llvm.TypeOf(user)) == POINTER:
             name_loads.append(user)
@@ -1100,11 +1138,13 @@ def _entry_reads(
                 ty = llvm.TypeOf(load)
                 if llvm.IsALoadInst(load) and llvm.TypeKind(ty) == INTEGER and llvm.IntWidth(ty) == 64:
                     length_loads.append(load)
+                elif allow_phi and llvm.IsAPHINode(load):
+                    _length_reads(llvm, load)
+                    length_phis.append((load, user))
+                elif allow_calls and llvm.IsACallInst(load) and _passes_to_length_reader(llvm, load, user):
+                    length_calls.append((load, user))
                 elif allow_select and _select_arm(llvm, load, user) is not None:
-                    for sel_use in _users(llvm, load):
-                        sel_ty = llvm.TypeOf(sel_use)
-                        if not llvm.IsALoadInst(sel_use) or llvm.TypeKind(sel_ty) != INTEGER or llvm.IntWidth(sel_ty) != 64:
-                            raise _Skip("error name length used other than by a load")
+                    _length_reads(llvm, load)
                     length_selects.append((load, user))
                 else:
                     raise _Skip("error name length used other than by a load")
@@ -1119,7 +1159,17 @@ def _entry_reads(
             entry_selects.append(user)
         else:
             raise _Skip("error name entry used other than by reading it")
-    return name_loads, length_loads, length_fields, phis, calls, entry_selects, length_selects
+    return (
+        name_loads,
+        length_loads,
+        length_fields,
+        phis,
+        calls,
+        entry_selects,
+        length_selects,
+        length_phis,
+        length_calls,
+    )
 
 
 def _select_plan(llvm: Llvm, gep, entry_selects: list, length_selects: list):
@@ -1220,7 +1270,7 @@ def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) 
             try:
                 reads = _entry_reads(llvm, user, allow_phi=True, allow_select=True)
                 sel_plan = _select_plan(llvm, user, reads[5], reads[6])
-                if sel_plan is not None and any(reads[i] for i in (0, 1, 3, 4)):
+                if sel_plan is not None and any(reads[i] for i in (0, 1, 3, 4, 7, 8)):
                     raise _Skip("error name entry used other than by reading it")
             except _Skip as reason:
                 summary["function"] = llvm.name(llvm.BlockParent(llvm.InstParent(user)))
@@ -1258,8 +1308,22 @@ def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) 
         llvm.SetAlignment(llvm.BuildStore(builder, length, length_at), 8)
         return length_at
 
-    slots = {phi: new_slot(phi) for phi in phis}
-    for gep, index, (name_loads, length_loads, length_fields, gep_phis, gep_calls, entry_selects, length_selects), sel_plan in plans:
+    for (
+        gep,
+        index,
+        (
+            name_loads,
+            length_loads,
+            length_fields,
+            gep_phis,
+            gep_calls,
+            entry_selects,
+            length_selects,
+            gep_length_phis,
+            gep_length_calls,
+        ),
+        sel_plan,
+    ) in plans:
         if sel_plan is not None:
             first_sel, cond, picks_true = sel_plan
             slot = new_slot(first_sel)
@@ -1286,7 +1350,8 @@ def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) 
             summary["spilled_reads"] += 1
             llvm.Erase(gep)
             continue
-        call_slot = new_slot(gep) if gep_calls else None
+        needs_slot = bool(gep_phis or gep_calls or gep_length_phis or gep_length_calls)
+        spill_slot = new_slot(gep) if needs_slot else None
         llvm.PositionBefore(builder, gep)
         call = llvm.BuildCall2(builder, fn_type, fn, (P * 1)(index), 1, b"")
         name = llvm.BuildExtractValue(builder, call, 0, b"")
@@ -1297,22 +1362,27 @@ def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) 
         for load in length_loads:
             llvm.ReplaceAllUses(load, length)
             llvm.Erase(load)
-        for field in length_fields:
-            llvm.Erase(field)
-        for phi in gep_phis:
-            slot = slots[phi]
-            store_pair(slot, name, length)
-            for k in range(llvm.CountIncoming(phi)):
-                if llvm.IncomingValue(phi, k) == gep:
-                    llvm.SetOperand(phi, k, slot)
-            summary["spilled_reads"] += 1
-        if call_slot is not None:
-            store_pair(call_slot, name, length)
+        if spill_slot is not None:
+            length_at = store_pair(spill_slot, name, length)
+            for phi in gep_phis:
+                for k in range(llvm.CountIncoming(phi)):
+                    if llvm.IncomingValue(phi, k) == gep:
+                        llvm.SetOperand(phi, k, spill_slot)
+            for lphi, lf in gep_length_phis:
+                for k in range(llvm.CountIncoming(lphi)):
+                    if llvm.IncomingValue(lphi, k) == lf:
+                        llvm.SetOperand(lphi, k, length_at)
             for passing in gep_calls:
                 for k in range(llvm.NumOperands(passing) - 1):
                     if llvm.GetOperand(passing, k) == gep:
-                        llvm.SetOperand(passing, k, call_slot)
+                        llvm.SetOperand(passing, k, spill_slot)
+            for passing, lf in gep_length_calls:
+                for k in range(llvm.NumOperands(passing) - 1):
+                    if llvm.GetOperand(passing, k) == lf:
+                        llvm.SetOperand(passing, k, length_at)
             summary["spilled_reads"] += 1
+        for field in length_fields:
+            llvm.Erase(field)
         if name_loads or length_loads:
             summary["rewritten_reads"] += 1
         llvm.Erase(gep)
