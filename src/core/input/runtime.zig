@@ -50,6 +50,11 @@ pub const Runtime = struct {
     workspace_menu: workspace_menu.State = .{},
     composer_history: composer_history.State = .{},
     paste: paste_framing.State = .{},
+    /// Set while the sign-in or key picker reads a bracketed paste as its
+    /// own keys: it took the paste start, so no paste capture opened. The
+    /// rest of the paste stays the picker's until its end marker, even when
+    /// a prompt shows meanwhile.
+    auth_picker_paste: bool = false,
     entities: registered_entities.State = .{},
     text_scalar: text_scalar.State = .{},
     gestures: gesture_state.State = .{},
