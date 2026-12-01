@@ -13248,6 +13248,49 @@ test "app_input_runtime a long key-field paste whose reads come with no settle b
     try std.testing.expectEqual(@as(usize, 6), app.auth.pickerView().api_key_mask_count);
 }
 
+test "app_input_runtime a device sign-in drops any paste with the same notice, whatever it holds" {
+    const alloc = std.testing.allocator;
+    const too_long: [9000]u8 = @splat('k');
+    // Too long for a key, control bytes only, and invalid UTF-8.
+    const pastes = [_][]const u8{ &too_long, "\x03\x04\x1b", "ab\xffcd" };
+    for (pastes) |text| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try enterPendingTestSignIn(&app, alloc, false);
+        try feedRoutingBytes(&app, "\x1b[200~");
+        try feedRoutingBytes(&app, text);
+        try feedRoutingBytes(&app, "\x1b[201~");
+
+        try std.testing.expectEqualStrings("this prompt doesn't take pasted text", app.notice_body.items);
+        try std.testing.expect(app.auth.signInEntryActive());
+        try std.testing.expect(!app.input_runtime.paste.active());
+    }
+}
+
+test "app_input_runtime a key paste that does not fit beside the key already typed is refused whole, with a notice" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.auth.openApiKeyPicker(alloc);
+    const typed: [8000]u8 = @splat('t');
+    try feedRoutingBytes(&app, &typed);
+    const typed_len = app.auth.api_key_input.items.len;
+    try std.testing.expectEqual(@as(usize, 8000), typed_len);
+
+    const pasted: [300]u8 = @splat('p');
+    try feedRoutingBytes(&app, "\x1b[200~" ++ pasted ++ "\x1b[201~");
+
+    // Not one pasted byte is kept: the key is the person's typed text.
+    try std.testing.expectEqual(typed_len, app.auth.api_key_input.items.len);
+    try std.testing.expectEqualStrings("The pasted key is too long.", app.notice_body.items);
+    try std.testing.expect(app.auth.apiKeyEntryActive());
+
+    // A paste that fits still lands whole.
+    const fits: [192]u8 = @splat('f');
+    try feedRoutingBytes(&app, "\x1b[200~" ++ fits ++ "\x1b[201~");
+    try std.testing.expectEqual(@as(usize, 8192), app.auth.api_key_input.items.len);
+}
+
 test "app_input_runtime control bytes in a key-field paste close nothing, and its text fills the field" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);

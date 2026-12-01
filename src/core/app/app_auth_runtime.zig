@@ -1012,14 +1012,13 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Whether the sign-in or key picker takes `action` as its key. A
-        /// paste start is never its key: the paste is captured whole for the
+        /// paste marker is never its key: the paste is captured whole for the
         /// picker's entry (`pasteCaptureTarget`), so no pasted byte acts as a
-        /// key.
+        /// key, and a lone end marker is no key at all.
         pub fn routeAuthPickerEscapeAction(app: *App, action: anytype) bool {
             if (!app.auth.signInEntryActive() and !app.auth.apiKeyEntryActive()) return false;
             return switch (action) {
-                .escape, .remapped_byte, .paste_start => false,
-                .paste_end => !app.auth.signInCodeEntryActive(),
+                .escape, .remapped_byte, .paste_start, .paste_end => false,
                 else => true,
             };
         }
