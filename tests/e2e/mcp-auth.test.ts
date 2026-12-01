@@ -19,6 +19,7 @@ import { delimiter, join } from "node:path";
 import { traceReportNames, waitForNewTraceReport, type TraceReport } from "./trace-report";
 import { spawnSync } from "node:child_process";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { loadsPreloadedLibraries } from "./preloaded-libraries";
 import { startIdleDropProxy } from "./fixtures/idle-drop-proxy";
 import { startLegacyStreamableHttpFixture } from "./fixtures/mcp-legacy-remote";
 import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
@@ -2447,7 +2448,7 @@ describe("MCP login", () => {
   // The macOS test above, on Linux, where revoke(2) does not exist: stdin-eio-linux.c
   // answers stdin as a revoked terminal does once FX_STDIN_EIO_ARM exists, so
   // the paste wait's read fails with EIO and the terminal no longer answers as one.
-  test.skipIf(process.platform !== "linux")("a terminal that reads EIO and stops answering as one ends fx mcp login --no-browser quietly on Linux", async () => {
+  test.skipIf(process.platform !== "linux" || !loadsPreloadedLibraries(FX_BIN))("a terminal that reads EIO and stops answering as one ends fx mcp login --no-browser quietly on Linux", async () => {
     upstream = startModernMcpHttpFixture("json");
     auth = startAuthFixture(upstream.url);
     const root = createRoot(auth, true, "http", auth.url, false);

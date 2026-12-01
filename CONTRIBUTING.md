@@ -235,10 +235,11 @@ CI retries a failed end-to-end file once. A file that passes only on the retry g
 
 When the detector can't read the change, the `macOS arm64` check fails instead of passing.
 
-`scripts/detect-ci-need.sh` decides whether a pull request runs CI's six model checks. The libfx durable-session model check takes about 40 minutes and runs when the change touches:
+`scripts/detect-ci-need.sh` decides whether a pull request runs CI's six model checks. The libfx durable-session model check takes about 45 minutes in all, split over four `SDK durable model check` parts that run side by side (`scripts/sdk-model-check.sh`), and runs when the change touches:
 
 - `sdk/`
 - The SDK models in `tests/tla/sdk/` or their drivers in `tests/tla/drivers/*.mjs` and `tests/tla/drivers/sdk/`
+- `scripts/sdk-model-check.sh`, which lists the parts
 - The shared driver code in `tests/tla/drivers/lib/`
 - The shared TLC code in `tests/tla/lib/`
 - The Node-API or WebAssembly core entry point

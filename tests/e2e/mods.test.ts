@@ -3,6 +3,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync,
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { loadsPreloadedLibraries } from "./preloaded-libraries";
 import { completion, createConfiguredProviderFixture as fixture, toolCompletion } from "./fixtures/chat-completions";
 import { collectFiles, runGit, waitForCondition } from "./fixtures/shared-helpers";
 import { PtySession } from "./pty-session";
@@ -132,7 +133,7 @@ function terminalCommand(args: string[]): string {
   return `/bin/sh -c ${shellQuote(script)}`;
 }
 
-describe.skipIf(process.platform !== "linux")("fx mod add on a revoked terminal, Linux", () => {
+describe.skipIf(process.platform !== "linux" || !loadsPreloadedLibraries(FX_BIN))("fx mod add on a revoked terminal, Linux", () => {
   test.each([
     ["a read error", { FX_STDIN_KEEP_ISATTY: "1" }, "readv-eio"],
     ["end of input", { FX_STDIN_KEEP_ISATTY: "1", FX_STDIN_HANGUP_EOF: "1" }, "readv-eof"],
