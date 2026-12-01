@@ -848,6 +848,7 @@ pub fn Runtime(comptime App: type) type {
                             }
                         }
                         defer settleModelPickerDraft(app);
+                        defer endAuthPickerPasteIfPickerClosed(app);
                         try resolveEscape(app, agent, decoded.cancel_pending, now);
                     },
                     .paste_byte, .raw => unreachable,
@@ -1150,8 +1151,9 @@ pub fn Runtime(comptime App: type) type {
 
             if (comptime runtime_profile.allows(App, .native_auth)) {
                 if (!modalPromptShows(app, agent)) {
+                    defer endAuthPickerPasteIfPickerClosed(app);
                     if (try app_auth_runtime.Runtime(App).routeAuthPickerByte(app, agent, byte)) return endArmedExitOnCtrlC(app, byte);
-                } else if (authPickerPasteOpen(app)) {
+                } else if (app.input_runtime.auth_picker_paste) {
                     // The rest of a paste the picker took stays its own, so
                     // a prompt that showed meanwhile never reads it as keys.
                     if (!try app_auth_runtime.Runtime(App).routeAuthPickerByte(app, agent, byte)) {
@@ -2637,20 +2639,22 @@ pub fn Runtime(comptime App: type) type {
             return agent.wait_card_prompt.isActive() and !agentsMenuActive(app);
         }
 
-        /// Whether the sign-in or key picker still reads a paste it took as its
-        /// own keys. The paste ends with its picker: once the picker closes,
-        /// later keys are the person's, even if the end marker never came.
-        fn authPickerPasteOpen(app: *App) bool {
-            if (comptime !@hasField(App, "auth")) return false;
-            if (!app.input_runtime.auth_picker_paste) return false;
-            if (app.auth.signInEntryActive() or app.auth.apiKeyEntryActive()) return true;
+        /// Ends the picker's paste once its picker has closed with no prompt
+        /// over it, so later keys are the person's even if the end marker
+        /// never came. Under a prompt the paste stays marked: the rest of a
+        /// paste that closed its own picker, such as a key and Enter, still
+        /// reaches no prompt.
+        fn endAuthPickerPasteIfPickerClosed(app: *App) void {
+            if (comptime !@hasField(App, "auth")) return;
+            if (!app.input_runtime.auth_picker_paste) return;
+            if (app.auth.signInEntryActive() or app.auth.apiKeyEntryActive()) return;
             app.input_runtime.auth_picker_paste = false;
             debug_trace.logf("input", "auth picker paste ended reason=picker_closed", .{});
-            return false;
         }
 
         fn authPickerPasteHiddenByPrompt(app: *App, agent: *AppAgent) bool {
-            return authPickerPasteOpen(app) and modalPromptShows(app, agent);
+            if (comptime !@hasField(App, "auth")) return false;
+            return app.input_runtime.auth_picker_paste and modalPromptShows(app, agent);
         }
 
         /// Keeps the rest of a paste the sign-in or key picker took away from
@@ -2667,7 +2671,11 @@ pub fn Runtime(comptime App: type) type {
                 },
                 else => {},
             }
-            if (!authPickerPasteHiddenByPrompt(app, agents.screenAgentOf(app))) return null;
+            if (!app.input_runtime.auth_picker_paste) return null;
+            if (!modalPromptShows(app, agents.screenAgentOf(app))) {
+                endAuthPickerPasteIfPickerClosed(app);
+                return null;
+            }
             switch (resolved) {
                 // The raw byte path keeps it with the picker as well.
                 .remapped_byte => |byte| return .{ .remapped_byte = byte },
@@ -12911,8 +12919,9 @@ test "app_input_runtime a card that shows mid-paste over the key field or a devi
                 .approval => try activateRoutingDecision(&app, .approval),
             }
             // Typed, Down, `1`, Esc, and Enter would answer the prompt that
-            // showed meanwhile. They are the rest of the picker's paste.
-            try feedRoutingBytes(&app, "\x1b[B1\x1b\r\x1b[201~");
+            // showed meanwhile. They are the rest of the picker's paste, and
+            // its Ctrl+C closes the picker first, which ends nothing.
+            try feedRoutingBytes(&app, "\x03\x1b[B1\x1b\r\x1b[201~");
 
             switch (prompt) {
                 .wait_card => {
@@ -12950,6 +12959,23 @@ test "app_input_runtime a picker paste that never ends stops at its picker, so a
 
     try std.testing.expectEqual(@as(usize, 1), app.wait_card_answers);
     try std.testing.expect(!app.input_runtime.auth_picker_paste);
+}
+
+test "app_input_runtime a picker paste that never ends does not follow the person into a reopened key field" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.auth.openApiKeyPicker(alloc);
+    try feedRoutingBytes(&app, "\x1b[200~ab");
+    try feedRoutingBytes(&app, "\x03");
+    try std.testing.expect(!app.input_runtime.auth_picker_paste);
+
+    // The person opens the key field again, and a card shows over it.
+    app.auth.openApiKeyPicker(alloc);
+    app.agent().wait_card_prompt.active = true;
+    try feedRoutingBytes(&app, "\r");
+
+    try std.testing.expectEqual(@as(usize, 1), app.wait_card_answers);
 }
 
 test "app_input_runtime a lone Esc that ends a read in a picker's paste never reaches a card that showed meanwhile" {
