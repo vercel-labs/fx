@@ -795,7 +795,7 @@ export type FxEngineOptions = FxSharedOptions<FxEngineEvent> & FxModelChoice & F
     /** The AI Gateway credential. Required. */
     apiKey: string;
   })
-  | ((FxCodexProvider | FxGrokProvider | FxGoogleProvider | FxCustomProvider) & {
+  | ((FxGoogleProvider | FxCodexProvider | FxGrokProvider | FxCustomProvider) & {
     /** The AI Gateway credential, unused by this provider's turns. */
     apiKey?: string | undefined;
     /** The provider's own model. Required: fx's built-in model is an AI Gateway id. */
@@ -831,7 +831,7 @@ export declare function memory(options?: MemoryOptions): Durability;
 // Durable agents
 
 /** Options for `createFxAgent()`. */
-export type FxAgentOptions = Omit<FxSharedOptions<FxAgentEvent>, "tools"> & FxModelChoice & (FxGatewayProvider | FxCodexProvider | FxGrokProvider | FxGoogleProvider | FxCustomProvider) & {
+export type FxAgentOptions = Omit<FxSharedOptions<FxAgentEvent>, "tools"> & FxModelChoice & (FxGatewayProvider | FxGoogleProvider | FxCodexProvider | FxGrokProvider | FxCustomProvider) & {
   /** Every host tool sets `idempotent`. */
   tools?: FxAgentTools;
   /** The AI Gateway credential. Without it, libfx uses `AI_GATEWAY_API_KEY`, then on Vercel the deployment's OIDC token. */
