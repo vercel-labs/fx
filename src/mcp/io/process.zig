@@ -1286,9 +1286,13 @@ test "deinit kills the server's whole process group, so its children stop too" {
     const argv = shell("sleep 30 & echo $! >&2; wait");
     var p: Process = undefined;
     initTest(&p, &argv);
+    // A failure before the explicit `deinit` below still kills the server's group.
+    var deinited = false;
+    defer if (!deinited) p.deinit();
     try p.start();
     const child = try std.fmt.parseInt(std.posix.pid_t, (try p.next(test_wait_ms)).stderr, 10);
     p.deinit();
+    deinited = true;
     if (child <= 0) return error.TestUnexpectedResult;
     var child_alive = true;
     defer if (child_alive) std.posix.kill(child, .KILL) catch {};
