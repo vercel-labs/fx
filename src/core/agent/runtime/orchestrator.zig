@@ -3073,14 +3073,18 @@ fn prepareValidationTerminal(
     call: ToolCall,
 ) anyerror!?tool_preparation.CallbackTerminal {
     const ctx: *PreparationClassifierContext = @ptrCast(@alignCast(raw_ctx.?));
-    const execution = try runtime_tool_admission.registeredToolValidationFailure(
+    const texts = try runtime_tool_admission.toolCallValidationTexts(
         ctx.deps,
         alloc,
         call,
-    ) orelse return null;
-    return .{
-        .model_output = @constCast(execution.model_output),
-        .status = preparationExecutionStatus(execution.status),
+    );
+    return switch (texts.result) {
+        .not_registered, .valid => null,
+        .failure => |reason| .{
+            .model_output = @constCast(reason),
+            .display_output = if (texts.display_output) |d| @constCast(d) else null,
+            .status = .failure,
+        },
     };
 }
 
@@ -3223,9 +3227,22 @@ fn preparedTerminalModelOutput(
     call: ToolCall,
     terminal: tool_preparation.Terminal,
 ) Allocator.Error![]const u8 {
-    if (terminal.model_output) |model_output| return model_output;
+    const outputs = try preparedTerminalOutputs(alloc, tool_registry, call, terminal);
+    return outputs.model;
+}
+
+fn preparedTerminalOutputs(
+    alloc: Allocator,
+    tool_registry: tool_dispatch.Registry,
+    call: ToolCall,
+    terminal: tool_preparation.Terminal,
+) Allocator.Error!struct { model: []const u8, display: ?[]const u8 = null } {
+    if (terminal.model_output) |model_output| return .{ .model = model_output, .display = terminal.display_output };
     return switch (terminal.kind) {
-        .unsupported => try tool_dispatch.unsupportedToolOutput(alloc, tool_registry, call.name),
+        .unsupported => blk: {
+            const texts = try tool_dispatch.unsupportedToolOutputTexts(alloc, tool_registry, call.name);
+            break :blk .{ .model = texts.model, .display = texts.display };
+        },
         else => unreachable,
     };
 }
@@ -10408,6 +10425,10 @@ fn processQueuedPromptLoop(
                     // all, once its send's record is saved again.
                     .go_on => try request_recovery.reopenAfterYield(),
                     .cancelled => {
+                        // The request never went out, so its token count
+                        // ends here; the step that the steering starts
+                        // opens its own.
+                        _ = summary_accumulator.finishTokenRequestWithoutUsage(false);
                         // As at every cancel, steering that waits goes on
                         // in place of the request that never went out.
                         if (try append_immediate_steering_after_cancel(deps, arena, &within_turn_suffix, turn_id, "")) {
@@ -13096,6 +13117,7 @@ fn processQueuedPromptLoop(
                         const failure: ToolExecutionResult = .{
                             .status = .failure,
                             .model_output = failure_output,
+                            .display_output = permission_outcome.display_output,
                             .status_detail = "preflight failed",
                             .failure_kind = .preflight,
                         };
@@ -13307,6 +13329,7 @@ fn processQueuedPromptLoop(
                             arena,
                             parallel_call,
                             execution.model_output,
+                            execution.display_output,
                             null,
                         ),
                         .none, .denied => try runtime_tool_admission.recordRejectedToolCall(
@@ -13314,6 +13337,7 @@ fn processQueuedPromptLoop(
                             arena,
                             parallel_call,
                             execution.model_output,
+                            execution.display_output,
                             null,
                         ),
                     }
@@ -13429,6 +13453,7 @@ fn processQueuedPromptLoop(
                         tool_call,
                         prepared.model_output,
                         null,
+                        null,
                     );
                     debug_trace.eventf(
                         "tool",
@@ -13517,17 +13542,23 @@ fn processQueuedPromptLoop(
                 switch (preparation) {
                     .candidate => {},
                     .terminal => |terminal| {
-                        const model_output = try preparedTerminalModelOutput(
+                        const terminal_outputs = try preparedTerminalOutputs(
                             arena,
                             deps.tool_registry,
                             tool_call,
                             terminal,
                         );
-                        const prepared_terminal = try runtime_execution_memory.prepareToolModelOutput(
+                        const model_output = terminal_outputs.model;
+                        const prepared_terminal = try runtime_execution_memory.prepareToolExecutionOutput(
                             arena,
                             config,
                             tool_call,
-                            model_output,
+                            .{
+                                .status = if (terminal.status == .success) .success else .failure,
+                                .model_output = model_output,
+                                .display_output = terminal_outputs.display,
+                            },
+                            null,
                         );
                         const safe_output = prepared_terminal.model_output;
                         switch (terminal.kind) {
@@ -13576,6 +13607,7 @@ fn processQueuedPromptLoop(
                                 const execution: ToolExecutionResult = .{
                                     .status = .failure,
                                     .model_output = safe_output,
+                                    .display_output = prepared_terminal.memory.display_output,
                                 };
                                 _ = try stream_ctx.provisional_statuses.finishExecutedCall(
                                     deps,
@@ -13596,6 +13628,7 @@ fn processQueuedPromptLoop(
                                     arena,
                                     tool_call,
                                     safe_output,
+                                    null,
                                     null,
                                 );
                                 try runtime_tool_batch.appendToolResultContent(
@@ -13654,12 +13687,14 @@ fn processQueuedPromptLoop(
                                     tool_call,
                                     safe_output,
                                     null,
+                                    null,
                                 );
                             },
                             .unsupported => {
                                 const execution: ToolExecutionResult = .{
                                     .status = .failure,
                                     .model_output = safe_output,
+                                    .display_output = prepared_terminal.memory.display_output,
                                 };
                                 _ = try stream_ctx.provisional_statuses.finishExecutedCall(
                                     deps,
@@ -13680,6 +13715,7 @@ fn processQueuedPromptLoop(
                                     arena,
                                     tool_call,
                                     safe_output,
+                                    prepared_terminal.memory.display_output,
                                     null,
                                 );
                                 try runtime_tool_batch.appendToolResultContent(
@@ -13726,7 +13762,8 @@ fn processQueuedPromptLoop(
                     tool_call.name,
                 );
             if (requires_action_validation) {
-                const validation_failure: ?ToolExecutionResult = switch (try runtime_tool_admission.toolCallValidation(deps, arena, tool_call)) {
+                const validation_texts = try runtime_tool_admission.toolCallValidationTexts(deps, arena, tool_call);
+                const validation_failure: ?ToolExecutionResult = switch (validation_texts.result) {
                     .not_registered => null,
                     .valid => |witness| valid: {
                         expected_mcp_runtime_generation = witness.mcp_runtime_generation;
@@ -13734,6 +13771,7 @@ fn processQueuedPromptLoop(
                     },
                     .failure => |reason| .{
                         .model_output = reason,
+                        .display_output = validation_texts.display_output,
                         .status = .failure,
                     },
                 };
@@ -13764,6 +13802,7 @@ fn processQueuedPromptLoop(
                         arena,
                         tool_call,
                         safe_tool_output,
+                        execution.display_output,
                         null,
                     );
                     debug_trace.eventf("tool", "execution_result", step_ctx, "call_id={s} name={s} result_kind=validation_failure model_output_bytes={d}", .{ tool_call.id, tool_call.name, safe_tool_output.len });
@@ -13801,6 +13840,7 @@ fn processQueuedPromptLoop(
                         arena,
                         tool_call,
                         safe_tool_output,
+                        prepared.memory.display_output,
                         null,
                     );
                     debug_trace.eventf("tool", "execution_result", step_ctx, "call_id={s} name={s} result_kind=availability_failure model_output_bytes={d}", .{ tool_call.id, tool_call.name, safe_tool_output.len });
@@ -14269,14 +14309,16 @@ fn processQueuedPromptLoop(
                 const failure: ToolExecutionResult = .{
                     .status = .failure,
                     .model_output = failure_output,
+                    .display_output = permission_result.display_output,
                     .status_detail = "preflight failed",
                     .failure_kind = .preflight,
                 };
-                const prepared_failure = try runtime_execution_memory.prepareToolModelOutput(
+                const prepared_failure = try runtime_execution_memory.prepareToolExecutionOutput(
                     arena,
                     config,
                     tool_call,
-                    failure_output,
+                    failure,
+                    null,
                 );
                 _ = try stream_ctx.provisional_statuses.finishExecutedCall(
                     deps,
@@ -14309,6 +14351,7 @@ fn processQueuedPromptLoop(
                     arena,
                     tool_call,
                     prepared_failure.model_output,
+                    prepared_failure.memory.display_output,
                     null,
                 );
                 debug_trace.eventf(
@@ -14403,6 +14446,7 @@ fn processQueuedPromptLoop(
                     arena,
                     tool_call,
                     denied_output,
+                    null,
                     null,
                 );
                 if (deps.tool_activity_recorder) |recorder| {

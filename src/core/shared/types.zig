@@ -1356,6 +1356,9 @@ pub const PersistedToolResult = struct {
     /// What the saved call a `read_tool_result` call reopened did, which a v2
     /// session saves as an item of its own beside the result (D105). Owned.
     opened_record: ?OpenedRecord = null,
+    /// Plain human-facing output when it differs from the scalar-encoded
+    /// model `output`, saved as a separate v2 `tool_display_output` item. Owned.
+    display_output: ?[]u8 = null,
 };
 
 /// What the saved tool call a `read_tool_result` call reopened by its record
@@ -1630,6 +1633,8 @@ pub const ToolResultMemory = struct {
     /// Where an admitted shell command ran, when admission placed it.
     /// Live memory only; saved sessions never write it (R3.5).
     command_placement: ?CommandPlacement = null,
+    /// Plain human-facing output when it differs from the scalar-encoded model text.
+    display_output: ?[]const u8 = null,
 };
 
 /// A shell command that crossed the quiet limit during a wait: its command
@@ -2045,6 +2050,9 @@ pub fn dupeToolResultMemory(alloc: std.mem.Allocator, memory: ToolResultMemory) 
         null;
     errdefer if (quiet_crossing) |crossing| alloc.free(crossing.command);
     const opened_record = try dupeOpenedRecord(alloc, memory.opened_record);
+    errdefer freeOpenedRecord(alloc, opened_record);
+    const display_output = if (memory.display_output) |value| try alloc.dupe(u8, value) else null;
+    errdefer if (display_output) |value| alloc.free(value);
     return .{
         .review_feedback = memory.review_feedback,
         .tool_images = tool_images,
@@ -2063,6 +2071,7 @@ pub fn dupeToolResultMemory(alloc: std.mem.Allocator, memory: ToolResultMemory) 
         .subagent_started = memory.subagent_started,
         .opened_record = opened_record,
         .command_placement = memory.command_placement,
+        .display_output = display_output,
     };
 }
 
@@ -2077,6 +2086,7 @@ pub fn freeToolResultMemory(alloc: std.mem.Allocator, memory: ToolResultMemory) 
     if (memory.command_output_replay) |replay| freeCommandOutputReplay(alloc, replay);
     if (memory.quiet_crossing) |crossing| alloc.free(crossing.command);
     freeOpenedRecord(alloc, memory.opened_record);
+    if (memory.display_output) |value| alloc.free(value);
 }
 
 test "dupeToolResultMemory copies survive teardown of every source allocation" {
@@ -4215,6 +4225,8 @@ fn dupePersistedToolResult(alloc: std.mem.Allocator, result: PersistedToolResult
     errdefer if (tool_image_handle) |handle| alloc.free(handle);
     const opened_record = try dupeOpenedRecord(alloc, result.opened_record);
     errdefer freeOpenedRecord(alloc, opened_record);
+    const display_output = if (result.display_output) |value| try alloc.dupe(u8, value) else null;
+    errdefer if (display_output) |value| alloc.free(value);
     const tool_images = try dupeToolImages(alloc, result.tool_images);
     return .{
         .tool_images = tool_images,
@@ -4238,6 +4250,7 @@ fn dupePersistedToolResult(alloc: std.mem.Allocator, result: PersistedToolResult
         .terminal_action_presentation = result.terminal_action_presentation,
         .subagent_started = result.subagent_started,
         .opened_record = opened_record,
+        .display_output = display_output,
     };
 }
 
@@ -4255,6 +4268,7 @@ pub fn freePersistedToolResult(alloc: std.mem.Allocator, result: PersistedToolRe
     }
     if (result.command_output_replay) |replay| freeCommandOutputReplay(alloc, replay);
     freeOpenedRecord(alloc, result.opened_record);
+    if (result.display_output) |value| alloc.free(value);
 }
 
 pub fn dupeCommandOutputReplay(

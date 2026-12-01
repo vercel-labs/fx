@@ -1629,6 +1629,7 @@ test "FXC-2450: readMember returns OutOfMemory when validating session.json runs
 
     var problem: Problem = .{};
     var saw_oom = false;
+    var saw_non_oom = false;
     var fail_index: usize = 0;
     while (fail_index < 256) : (fail_index += 1) {
         var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
@@ -1636,12 +1637,14 @@ test "FXC-2450: readMember returns OutOfMemory when validating session.json runs
         if (!failing.has_induced_failure) {
             try std.testing.expectError(error.InvalidSessionFormat, res);
             try std.testing.expectEqualStrings("session.json is not valid JSON", problem.text());
+            saw_non_oom = true;
             break;
         }
         try std.testing.expectError(error.OutOfMemory, res);
         saw_oom = true;
     }
     try std.testing.expect(saw_oom);
+    try std.testing.expect(saw_non_oom);
 }
 
 test "FXC-2450: FrameReader.frame returns OutOfMemory when event validation runs out of memory" {
@@ -1655,6 +1658,7 @@ test "FXC-2450: FrameReader.frame returns OutOfMemory when event validation runs
     const line = "{\"pad\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1";
 
     var saw_oom = false;
+    var saw_non_oom = false;
     var fail_index: usize = 0;
     while (fail_index < 128) : (fail_index += 1) {
         var failing = std.testing.FailingAllocator.init(arena.allocator(), .{ .fail_index = fail_index });
@@ -1670,12 +1674,53 @@ test "FXC-2450: FrameReader.frame returns OutOfMemory when event validation runs
         if (!failing.has_induced_failure) {
             try std.testing.expectError(error.InvalidSessionFormat, res);
             try std.testing.expectEqualStrings("events.jsonl line 1 is not valid JSON", problem.text());
+            saw_non_oom = true;
             break;
         }
         try std.testing.expectError(error.OutOfMemory, res);
         saw_oom = true;
     }
     try std.testing.expect(saw_oom);
+    try std.testing.expect(saw_non_oom);
+}
+
+test "FXC-2450: FrameReader.frame names valid JSON that is not an event, and runs out of memory cleanly" {
+    const alloc = testing_allocator.no_resize;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var problem: Problem = .{};
+    var dir: io_mod.VerifiedDir = undefined;
+    // Closed nesting of 64 arrays: valid JSON with no event fields, and std.json.validate allocates its bitstack.
+    const depth = 64;
+    var line: [9 + 2 * depth]u8 = undefined;
+    @memcpy(line[0..7], "{\"pad\":");
+    @memset(line[7 .. 7 + depth], '[');
+    line[7 + depth] = '1';
+    @memset(line[8 + depth .. 8 + 2 * depth], ']');
+    line[8 + 2 * depth] = '}';
+
+    var saw_non_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 512) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(arena.allocator(), .{ .fail_index = fail_index });
+        var reader = FrameReader{
+            .arena = failing.allocator(),
+            .dir = &dir,
+            .id = "v1oomframe2",
+            .problem = &problem,
+            .builder = undefined,
+            .line = 1,
+        };
+        const res = reader.frame(&line);
+        if (!failing.has_induced_failure) {
+            try std.testing.expectError(error.InvalidSessionFormat, res);
+            try std.testing.expectEqualStrings("events.jsonl line 1 is not a valid event", problem.text());
+            saw_non_oom = true;
+            break;
+        }
+        try std.testing.expectError(error.OutOfMemory, res);
+    }
+    try std.testing.expect(saw_non_oom);
 }
 
 /// Fails only the allocation at `target`, so a later allocation cannot hide
