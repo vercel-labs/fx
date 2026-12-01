@@ -56,16 +56,21 @@ fn scan(alloc: std.mem.Allocator, targets: *std.ArrayList(Target), names: *Names
         if (was_blank and block.hasIndentedCodePrefix(line) and
             (list_item == null or std.mem.startsWith(u8, text_util.leftTrim(line), "+ ")))
         {
+            // Blank lines join the block only when more code follows them.
             var label = firstContent(line);
+            var code_end = pos;
             while (pos < reply.len) {
                 var next = pos;
                 const code_line = nextLine(reply, &next);
-                if (!text_util.isBlankMarkdownLine(code_line) and !block.hasIndentedCodePrefix(code_line)) break;
-                previous_blank = text_util.isBlankMarkdownLine(code_line);
-                if (label.len == 0) label = firstContent(code_line);
+                const blank = text_util.isBlankMarkdownLine(code_line);
+                if (!blank and !block.hasIndentedCodePrefix(code_line)) break;
                 pos = next;
+                if (blank) continue;
+                if (label.len == 0) label = firstContent(code_line);
+                code_end = pos;
             }
-            const code = try deindent(alloc, reply[start..pos], 0, true);
+            pos = code_end;
+            const code = try deindent(alloc, reply[start..code_end], 0, true);
             defer alloc.free(code);
             try add(alloc, targets, names, "code", label, code);
             continue;
@@ -279,7 +284,7 @@ fn listOwnsPipe(line: []const u8, reply: []const u8, after_line: usize) bool {
     var next = after_line;
     const separator = nextLine(reply, &next);
     return indentation(separator) >= listContentColumn(line).? and
-        block.isPipeLine(separator) and isTableSeparator(separator);
+        block.isPipeLine(separator) and block.isSeparatorLine(separator);
 }
 
 fn indentation(line: []const u8) usize {
@@ -326,10 +331,50 @@ fn firstCodeLine(content: []const u8, shell: bool) []const u8 {
 
 fn addCode(alloc: std.mem.Allocator, targets: *std.ArrayList(Target), names: *Names, language: []const u8, content: []const u8) !void {
     const shell = isShellLanguage(language);
-    var label = firstCodeLine(content, shell);
-    const prompt = language.len == 0 and std.mem.startsWith(u8, label, "$ ");
-    if ((prompt or shell) and std.mem.startsWith(u8, label, "$ ")) label = label[2..];
-    try add(alloc, targets, names, if (shell or prompt) "cmd" else "code", if (label.len == 0) language else label, content);
+    const first_line = firstCodeLine(content, shell);
+    const prompt = language.len == 0 and promptCommand(first_line) != null;
+    if (!shell and !prompt) {
+        try add(alloc, targets, names, "code", if (first_line.len == 0) language else first_line, content);
+        return;
+    }
+    const commands = try shellCommands(alloc, content);
+    defer alloc.free(commands);
+    const label = firstCodeLine(commands, true);
+    try add(alloc, targets, names, "cmd", if (label.len == 0) language else label, commands);
+}
+
+/// The text after a `$ ` prompt, or null when the line has no prompt.
+fn promptCommand(line: []const u8) ?[]const u8 {
+    const trimmed = text_util.leftTrim(line);
+    return if (std.mem.startsWith(u8, trimmed, "$ ")) trimmed[2..] else null;
+}
+
+/// What a person pastes into a shell. In a block that shows `$ ` prompts, the
+/// lines without one are the commands' output, so only the prompted commands
+/// stay, without the prompt, with the lines that a trailing backslash joins to
+/// them. A block without prompts stays as it is. The caller owns the result.
+fn shellCommands(alloc: std.mem.Allocator, content: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var pos: usize = 0;
+    var prompted = false;
+    var continued = false;
+    while (pos < content.len) {
+        const start = pos;
+        const line = nextLine(content, &pos);
+        const kept = if (promptCommand(line)) |command| blk: {
+            prompted = true;
+            break :blk command;
+        } else if (continued) line else continue;
+        try out.appendSlice(alloc, kept);
+        try out.appendSlice(alloc, content[start + line.len .. pos]);
+        continued = std.mem.endsWith(u8, kept, "\\");
+    }
+    if (!prompted) {
+        out.deinit(alloc);
+        return alloc.dupe(u8, content);
+    }
+    return out.toOwnedSlice(alloc);
 }
 
 // Only ASCII letters and digits enter labels; source control bytes cannot reach the terminal.
@@ -487,25 +532,12 @@ fn pipeBlock(reply: []const u8, first: []const u8, after_first: usize) struct { 
         const line = nextLine(reply, &next);
         if (!block.isPipeLine(line) or bytes > ansi.max_pipe_buffer_bytes or
             line.len + 1 > ansi.max_pipe_buffer_bytes - bytes) break;
-        if (second) is_table = isTableSeparator(line);
+        if (second) is_table = block.isSeparatorLine(line);
         second = false;
         bytes += line.len + 1;
         pos = next;
     }
     return .{ .end = pos, .is_table = is_table };
-}
-
-// Mirrors the private separator check in presentation/block_parse.zig.
-fn isTableSeparator(line: []const u8) bool {
-    var dash = false;
-    var pipe = false;
-    for (line) |byte| switch (byte) {
-        '-' => dash = true,
-        '|' => pipe = true,
-        ':', ' ', '\t' => {},
-        else => return false,
-    };
-    return dash and pipe;
 }
 
 test "empty replies and newest reply own names and text" {
@@ -791,6 +823,18 @@ test "indented code removes markdown indentation but keeps python nesting" {
     try std.testing.expectEqualStrings("if True:\r\n    print(1)\r\n", targets[1].text);
 }
 
+test "indented code copies its lines without the blank lines after it" {
+    const reply = "Intro\n\n    first line\n\n    after a gap\n\n\nNext paragraph\n\n    last block\r\n\r\n  \r\n";
+    const targets = try collect(std.testing.allocator, &.{reply});
+    defer free(std.testing.allocator, targets);
+    try std.testing.expectEqual(@as(usize, 5), targets.len);
+    try std.testing.expectEqualStrings("code_first_line", targets[2].name);
+    try std.testing.expectEqualStrings("first line\n\nafter a gap\n", targets[2].text);
+    try std.testing.expectEqualStrings("paragraph_next_paragraph", targets[3].name);
+    try std.testing.expectEqualStrings("code_last_block", targets[4].name);
+    try std.testing.expectEqualStrings("last block\r\n", targets[4].text);
+}
+
 test "nested quote depth is bounded" {
     const alloc = std.testing.allocator;
     for ([_]usize{ max_nesting, max_nesting + 1, 200 }) |depth| {
@@ -956,6 +1000,27 @@ test "commands require a shell language or an unlabelled prompt" {
     try std.testing.expectEqualStrings("code_echo_hi", targets[5].name);
 }
 
+test "command targets copy only the prompted commands" {
+    const reply = "```bash\n# comment\n$ npm test -- --watch\n```\n" ++
+        "```\r\n$ git status\r\nOn branch main\r\n  $ docker run \\\r\n    -it ubuntu\r\nexited\r\n```\r\n" ++
+        "```sh\n# setup\necho plain\n```\n" ++
+        "```python\n$ echo hi\n```\n";
+    const targets = try collect(std.testing.allocator, &.{reply});
+    defer free(std.testing.allocator, targets);
+    const expected = [_]Target{
+        .{ .name = "all", .text = reply },
+        .{ .name = "cmd_npm_test_watch", .text = "npm test -- --watch\n" },
+        .{ .name = "cmd_git_status", .text = "git status\r\ndocker run \\\r\n    -it ubuntu\r\n" },
+        .{ .name = "cmd_echo_plain", .text = "# setup\necho plain\n" },
+        .{ .name = "code_echo_hi", .text = "$ echo hi\n" },
+    };
+    try std.testing.expectEqual(expected.len, targets.len);
+    for (expected, targets) |want, got| {
+        try std.testing.expectEqualStrings(want.name, got.name);
+        try std.testing.expectEqualStrings(want.text, got.text);
+    }
+}
+
 test "three replies extract owned targets in appearance order" {
     const replies = [_][]const u8{
         "> Once upon a time...\r\n> the end\r\n\r\n| A | B | C |\r\n| - | - | - |\r\n| 1 | 2 | 3 |\r\n",
@@ -1072,4 +1137,64 @@ test "names are bounded safe and collision suffixes do not shadow content" {
     try std.testing.expectEqualStrings("quote_a", targets[6].name);
     try std.testing.expectEqualStrings("quote_a_2", targets[7].name);
     try std.testing.expectEqualStrings("quote_a_3", targets[8].name);
+}
+
+const max_fuzz_bytes = 4096;
+
+test "copy targets keep safe unique names and bounded text for fuzzed replies" {
+    try std.testing.fuzz({}, fuzzCollect, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "# Title\n\nIntro text.\n\n```bash\n# note\n$ npm test \\\n  --watch\nok\n```\n",
+            "> quote\n> - item\n>   ```sh\n>   $ echo hi\n>   ```\n\x00| a | b |\n| - | - |\n| 1 | 2 |\n",
+            "- one\n  - two\n    - three\n\n    indented\n\n\n[^1]: note\n  more\x00Term\n: definition\n\n---\n\n\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\n\x00older",
+            "~~~~\n```\nunclosed\r\n",
+        }) ++ @import("fuzz_corpus").copy_targets.*),
+    });
+}
+
+test "every saved input of the copy_targets fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").copy_targets);
+}
+
+/// Splits the input at NUL bytes into at most three replies, newest first.
+fn fuzzCollect(_: void, smith: *std.testing.Smith) !void {
+    var input: [max_fuzz_bytes]u8 = undefined;
+    const len = smith.slice(&input);
+    var replies: [3][]const u8 = undefined;
+    var count: usize = 0;
+    var parts = std.mem.splitScalar(u8, input[0..len], 0);
+    while (count < replies.len) : (count += 1) replies[count] = parts.next() orelse break;
+    try expectTargetProperties(std.testing.allocator, replies[0..count]);
+}
+
+/// `all` comes first with the newest reply's bytes. Every name is 1 to 48
+/// bytes of lowercase ASCII letters, digits, and `_`, starts with a letter,
+/// and is unique, so `/copy <name>` picks one target and draws safely. No
+/// target is longer than the longest reply, and all targets together hold at
+/// most one copy of each reply byte per nesting level plus `all`.
+fn expectTargetProperties(alloc: std.mem.Allocator, replies: []const []const u8) !void {
+    const targets = try collect(alloc, replies);
+    defer free(alloc, targets);
+    try std.testing.expectEqualStrings("all", targets[0].name);
+    try std.testing.expectEqualStrings(if (replies.len == 0) "" else replies[0], targets[0].text);
+
+    var longest: usize = 0;
+    var total: usize = 0;
+    for (replies) |reply| {
+        longest = @max(longest, reply.len);
+        total += reply.len;
+    }
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(alloc);
+    var copied: usize = 0;
+    for (targets) |target| {
+        try std.testing.expect(target.name.len > 0 and target.name.len <= max_name_len);
+        try std.testing.expect(std.ascii.isLower(target.name[0]));
+        for (target.name) |byte| try std.testing.expect(std.ascii.isLower(byte) or std.ascii.isDigit(byte) or byte == '_');
+        try std.testing.expect(try seen.fetchPut(alloc, target.name, {}) == null);
+        try std.testing.expect(target.text.len <= longest);
+        copied += target.text.len;
+    }
+    try std.testing.expect(copied <= (max_nesting + 2) * total);
 }
