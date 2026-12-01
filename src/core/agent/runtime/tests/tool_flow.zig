@@ -968,6 +968,42 @@ test "a held turn that is cancelled keeps the reply text an attempt wrote before
     }
 }
 
+test "a held turn cancelled by steering sends its request in the last step" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{toolCall("call_search", "web_search", "{\"query\":\"current news\"}")};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "final" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var fixture = PromptFixture{};
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.enable_recovery_record = true;
+    hooks.exec_plans = &.{.{ .result = .{ .model_output = "search output" } }};
+    const steering = [_][]const u8{"STEER_WHILE_HELD"};
+    hooks.immediate_steering_messages = &steering;
+    hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+    // Set before the turn starts: the first request still goes out.
+    var yield_flag = std.atomic.Value(bool).init(true);
+    var config = fixture.config();
+    config.yield_flag = &yield_flag;
+    // The yield happens at the second step's request, which is the last step:
+    // the held request that the steer joins must not spend a step.
+    config.agent_step_limit = 2;
+    hooks.restart_hold_end = .cancelled;
+    hooks.restart_yield_flag = &yield_flag;
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try expectBodyContainsInOrder(&gateway, 1, &.{ "search output", "user_steering", "STEER_WHILE_HELD" });
+    try std.testing.expectEqual(@as(usize, 1), hooks.restart_holds);
+    try std.testing.expectEqual(@as(usize, 0), hooks.interrupted_history_count);
+    try std.testing.expectEqualStrings("final", hooks.finish_assistant_text.?);
+}
+
 test "a yielded turn is traced as yielded, not as an HTTP error" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

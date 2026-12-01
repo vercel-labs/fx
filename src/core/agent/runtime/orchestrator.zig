@@ -9725,10 +9725,13 @@ fn processQueuedPromptLoop(
             .stop_state = stop_state,
             .finish_trace = &finish_trace,
         };
-        // The step has no request yet, so it wrote nothing.
-        if (config.cancel_flag.load(.seq_cst)) switch (try step_cancel.end("", .turn)) {
-            .steered => continue :agent_steps_loop,
-            .interrupted => return,
+        // The request never went out and wrote nothing, so steering that
+        // joins here goes into this step's request, and the step is not
+        // spent.
+        if (config.cancel_flag.load(.seq_cst)) if (!try step_cancel.joinSteering("")) {
+            runtime_telemetry.traceCancelObserved(step_ctx, false);
+            try step_cancel.interrupt("", .turn);
+            return;
         };
         _ = overlay_arena_state.reset(.retain_capacity);
         const overlay_arena = overlay_arena_state.allocator();
@@ -10683,13 +10686,18 @@ fn processQueuedPromptLoop(
                     .go_on => try request_recovery.reopenAfterYield(),
                     .cancelled => {
                         // The request never went out, so its token count
-                        // ends here; the step that the steering starts
-                        // opens its own.
+                        // ends here; the rebuilt request opens its own.
                         _ = summary_accumulator.finishTokenRequestWithoutUsage(false);
-                        switch (try step_cancel.end(try step_cancel.stopRequest(&request_recovery, &stream_ctx), .turn)) {
-                            .steered => continue :agent_steps_loop,
-                            .interrupted => return,
+                        // Steering that waits joins this step's request in place
+                        // of the one that never went out, so the step is not
+                        // spent. The request reopens as `.go_on` does, so its
+                        // send's record is saved before the rebuilt send.
+                        if (try step_cancel.steerInStep(&stream_ctx)) {
+                            try request_recovery.reopenAfterYield();
+                            continue;
                         }
+                        try step_cancel.interrupt(try step_cancel.stopRequest(&request_recovery, &stream_ctx), .turn);
+                        return;
                     },
                 };
             }

@@ -6,18 +6,20 @@ repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
 
 # -a reads binary files, such as saved fuzz inputs, as text, so the
-# allowed paths in them are filtered like any other line.
+# allowed paths in them are filtered like any other line. -o prints each
+# match on a line of its own, after its file and line number, so an allowed
+# path cannot hide a personal one on the same line.
 personal_paths="$({
-  git grep -a -n -E '/Users/[^/[:space:]]+/' -- . ':(exclude)scripts/check-public-surface.sh' || true
-} | grep -a -Ev '/Users/(example|tester|private|me|<you>)/' || true)"
+  git grep -a -n -o -E '/Users/[^/[:space:]]+/' -- . ':(exclude)scripts/check-public-surface.sh' || true
+} | grep -a -Ev ':/Users/(example|tester|private|me|<you>)/$' || true)"
 if [[ -n "$personal_paths" ]]; then
   printf 'Tracked personal paths found:\n%s\n' "$personal_paths" >&2
   exit 1
 fi
 
 real_team_ids="$({
-  git grep -a -n -E 'team_[A-Za-z0-9]{24}' -- . ':(exclude)scripts/check-public-surface.sh' || true
-} | grep -a -Fv 'team_000000000000000000000000' || true)"
+  git grep -a -n -o -E 'team_[A-Za-z0-9]{24}' -- . ':(exclude)scripts/check-public-surface.sh' || true
+} | grep -a -Ev ':team_0{24}$' || true)"
 if [[ -n "$real_team_ids" ]]; then
   printf 'Tracked real-looking team identifiers found:\n%s\n' "$real_team_ids" >&2
   exit 1
@@ -51,9 +53,12 @@ extract_dir="$(mktemp -d)"
 trap 'rm -rf "$extract_dir"' EXIT
 tar -xzf "$capture" -C "$extract_dir"
 
+# As above, one match per line. The filter needs -a too: without it, GNU grep
+# drops a line it reads as binary and only warns about it on stderr, so a
+# match from a binary file in the archive would pass.
 archive_matches="$({
-  grep -R -a -n -E '/Users/[^/[:space:]]+/|team_[A-Za-z0-9]{24}' "$extract_dir" || true
-} | grep -Ev '/Users/(guest|example|tester|private|me)/|team_000000000000000000000000' || true)"
+  grep -R -a -n -o -E '/Users/[^/[:space:]]+/|team_[A-Za-z0-9]{24}' "$extract_dir" || true
+} | grep -a -Ev ':(/Users/(guest|example|tester|private|me)/|team_0{24})$' || true)"
 if [[ -n "$archive_matches" ]]; then
   printf 'Render fixture contains personal or internal data:\n%s\n' "$archive_matches" >&2
   exit 1

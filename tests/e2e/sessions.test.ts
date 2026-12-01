@@ -1014,7 +1014,9 @@ test.skipIf(fileModesIgnored)("a listing answers on a read-only store, and heals
     expect(healed.code).toBe(0);
     expect(readFileSync(indexPath, "utf8")).not.toContain('"id":"unreadable"');
   } finally {
-    chmodSync(store, 0o700);
+    // A failed ask can leave the profile missing, so restoring its modes must
+    // not skip the cleanup.
+    if (existsSync(store)) chmodSync(store, 0o700);
     gateway.stop();
     rmSync(fixture.root, { recursive: true, force: true });
   }

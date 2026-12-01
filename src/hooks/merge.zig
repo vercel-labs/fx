@@ -148,7 +148,10 @@ pub fn merge(
         switch (result.result) {
             .failure => |failure| {
                 const what = try builder.failureWhat(failure);
-                try builder.addFormatted(.failure, result.hook_id, "{s} failed: {s}", .{ result.hook_id, what });
+                // fx cancelled the hook, so it did not fail: the cancel already shows where it happened.
+                if (failure.kind != .cancelled) {
+                    try builder.addFormatted(.failure, result.hook_id, "{s} failed: {s}", .{ result.hook_id, what });
+                }
                 if (result.on_failure == .block and caps.deny) {
                     const reason = try builder.format("{s} failed and is set to block on failure: {s}", .{ result.hook_id, what });
                     effective[index] = .{ .decision = .deny, .reason = reason };
@@ -509,6 +512,34 @@ test "merge turns a blocking failure into a deny" {
     try std.testing.expectEqual(@as(usize, 1), outcome.notices.len);
     try std.testing.expectEqual(answer.NoticeKind.failure, outcome.notices[0].kind);
     try std.testing.expectEqualStrings("A failed: exited with code 1: boom", outcome.notices[0].text);
+}
+
+test "merge gives no failure notice for a hook fx cancelled, and still notes a timed-out one" {
+    const alloc = std.testing.allocator;
+    const results = [_]answer.HandlerResult{
+        failed("A", .proceed, .{ .kind = .cancelled }),
+        failed("B", .proceed, .{ .kind = .timed_out }),
+    };
+    var outcome = try merge(alloc, .pre_tool_use, &results);
+    defer outcome.deinit(alloc);
+
+    try std.testing.expectEqual(answer.Decision.proceed, outcome.decision);
+    try std.testing.expectEqual(@as(usize, 1), outcome.notices.len);
+    try std.testing.expectEqual(answer.NoticeKind.failure, outcome.notices[0].kind);
+    try std.testing.expectEqualStrings("B failed: timed out", outcome.notices[0].text);
+}
+
+test "merge keeps the deny of a blocking hook that fx cancelled, with no failure notice" {
+    const alloc = std.testing.allocator;
+    const results = [_]answer.HandlerResult{
+        failed("A", .block, .{ .kind = .cancelled }),
+    };
+    var outcome = try merge(alloc, .pre_tool_use, &results);
+    defer outcome.deinit(alloc);
+
+    try std.testing.expectEqual(answer.Decision.deny, outcome.decision);
+    try std.testing.expectEqualStrings("A failed and is set to block on failure: was cancelled", outcome.reason.?);
+    try std.testing.expectEqual(@as(usize, 0), outcome.notices.len);
 }
 
 test "merge cannot block on an event that does not deny" {
