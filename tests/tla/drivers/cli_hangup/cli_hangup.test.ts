@@ -466,6 +466,44 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
       }
     }
 
+    // 3d. fx slack install with stdin, stdout and stderr on a terminal that hung up
+    // before it started, in text and --json modes: its first progress write finds the
+    // terminal gone, so it exits 129 quietly (FXC-2595). The config comes from a local
+    // server, as in 3c.
+    for (const argv of [["slack", "install"], ["slack", "install", "--json"]]) {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-slack-closed-")));
+      const home = join(root, "home");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      const slackConfig = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(request) {
+          if (new URL(request.url).pathname !== "/api/slack/install/config") return new Response("Not found", { status: 404 });
+          return Response.json({ client_id: "123.456", app_id: "AFX", team_id: "TVERCEL", scope: "app_mentions:read", redirect_uri: "https://fx.sh/api/slack/oauth/callback" });
+        },
+      });
+      try {
+        const closedSlackStart = await runPty({
+          mode: "immediate_hung_err",
+          argv,
+          cwd: root,
+          env: {
+            HOME: home,
+            FX_SOUND: "0",
+            FX_NO_OPEN_BROWSER: "1",
+            FX_TEST_SLACK_ORIGIN: `http://127.0.0.1:${slackConfig.port}`,
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_AUTO_UPGRADE: "0",
+            FX_TEST_SKIP_ONBOARDING: "1",
+          },
+        });
+        expect(closedSlackStart).toEqual({ status: 129, stderr: "" });
+      } finally {
+        slackConfig.stop(true);
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+
     // 3b. A bare fx login on a terminal that hung up before it started ends
     // quietly before its provider question, without starting the Vercel sign-in.
     // Linux reports such a pty as not a terminal, which must not read as a pipe.
