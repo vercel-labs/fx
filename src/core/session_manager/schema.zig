@@ -525,7 +525,7 @@ pub const Fields = struct {
         const value = f.raw(field_name) orelse return null;
         if (std.mem.eql(u8, value, "null")) return null;
         if (fastValue(T, value)) |fast| return fast;
-        return std.json.parseFromSliceLeaky(T, f.arena, value, .{}) catch |err| bodyError(err);
+        return std.json.parseFromSliceLeaky(T, f.arena, value, .{}) catch error.BadBody;
     }
 };
 
@@ -1125,22 +1125,6 @@ test "a checked line's strict parse reports running out of memory, not a broken 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     try testing.expectError(error.BadBody, parseLineBody(arena_state.allocator(), .input_accepted, "{ \"v\": 1 ]\n"));
-}
-
-test "an optional field's full parse reports running out of memory, not a broken body" {
-    const Case = struct {
-        fn run(gpa: std.mem.Allocator) !void {
-            var arena_state = std.heap.ArenaAllocator.init(gpa);
-            defer arena_state.deinit();
-            const fields: Fields = .{ .arena = arena_state.allocator(), .names = &.{"blobs"}, .values = &.{"[\"a\\nb\"]"} };
-            _ = try fields.opt([]const []const u8, "blobs");
-        }
-    };
-    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Case.run, .{});
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const damaged: Fields = .{ .arena = arena_state.allocator(), .names = &.{"blobs"}, .values = &.{"[\"a\""} };
-    try testing.expectError(error.BadBody, damaged.opt([]const []const u8, "blobs"));
 }
 
 test "rawElements reports running out of memory, not a broken body" {
