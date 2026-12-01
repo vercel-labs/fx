@@ -1052,8 +1052,8 @@ pub fn Bindings(comptime App: type) type {
             if (comptime !@hasDecl(App, "providerSet")) return .no_catalog;
             if (!app.providerSet().select(provider_runtime.providerOf(app, agent)).capabilities.authoritative_model_catalog) return .no_catalog;
             if (comptime @hasDecl(App, "resolveModelCapabilitiesForRequest")) {
-                // Wait out a still-loading catalog so early delegation does not
-                // skip matching. Only cancellation maps to passthrough.
+                // Wait a moment for a still-loading catalog so early delegation
+                // does not skip matching. Only cancellation maps to passthrough.
                 _ = app.resolveModelCapabilitiesForRequest(agent, raw_model) catch return .no_catalog;
             }
             if (comptime @hasDecl(App, "snapshotCachedModelIds")) {
