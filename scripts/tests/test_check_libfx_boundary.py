@@ -80,6 +80,24 @@ class CheckLibfxBoundaryTests(unittest.TestCase):
         )
         self.assertEqual([("src/acp/server.zig", 2)], [(c.source, c.line) for c in found])
 
+    def test_an_import_zig_fmt_splits_over_lines_counts_at_its_first_line(self) -> None:
+        found = self.crossings(
+            {
+                "src/acp/server.zig": 'const std = @import("std");\nconst lifecycle = @import(\n    "../core/app/app_lifecycle.zig",\n);\n',
+                "src/core/app/app_lifecycle.zig": "",
+            }
+        )
+        self.assertEqual([("src/acp/server.zig", 2, "src/core/app/app_lifecycle.zig")], [(c.source, c.line, c.target) for c in found])
+
+    def test_an_import_path_with_string_escapes_counts(self) -> None:
+        found = self.crossings(
+            {
+                "src/acp/server.zig": 'const ui = @import("..\\x2fui/render.zig");\n',
+                "src/ui/render.zig": "",
+            }
+        )
+        self.assertEqual(["src/ui/render.zig"], [c.target for c in found])
+
     def test_an_import_in_a_comment_or_a_multiline_string_does_not_count(self) -> None:
         found = self.crossings(
             {

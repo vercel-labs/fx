@@ -7,9 +7,10 @@ files: libfx has no terminal, and a host draws its own screen.
 
 The check follows every @import of a .zig path from those two files, the way
 the source reads: an import inside a test block or a comptime branch counts
-too, and an import in a comment does not. It prints each import that crosses
-into a banned folder, with the chain of imports that reaches it from an entry
-point.
+too, as does one that zig fmt splits over several lines or whose path uses
+string escapes, and an import in a comment does not. It prints each import
+that crosses into a banned folder, with the chain of imports that reaches it
+from an entry point.
 
 Run from the repository root: python3 -m scripts.check_libfx_boundary
 """
@@ -26,7 +27,10 @@ from pathlib import Path
 ROOTS = ("src/wasm_core_main.zig", "src/napi_core_main.zig")
 BANNED = ("src/ui/", "src/core/app/")
 
-IMPORT = re.compile(r'@import\("([^"]+\.zig)"\)')
+# zig fmt may split the call over lines, with a comma after the path.
+IMPORT = re.compile(r'@import\(\s*"((?:[^"\\]|\\.)*)"\s*,?\s*\)')
+ESCAPE = re.compile(r'\\(x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.)')
+SIMPLE_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"', "'": "'"}
 
 
 @dataclass(frozen=True)
@@ -61,16 +65,34 @@ def code_of(line: str) -> str:
     return line
 
 
+def string_value(literal: str) -> str:
+    """The text of a Zig string literal's contents, with its escapes decoded."""
+
+    def decode(match: re.Match[str]) -> str:
+        escape = match.group(1)
+        if escape[0] == "x":
+            return chr(int(escape[1:], 16))
+        if escape[0] == "u" and len(escape) > 1:
+            return chr(int(escape[2:-1], 16))
+        return SIMPLE_ESCAPES.get(escape, match.group(0))
+
+    return ESCAPE.sub(decode, literal)
+
+
 def imports_of(repo: Path, source: str) -> list[tuple[int, str]]:
     """Each (line, repo-relative path) that `source` imports and that exists."""
     found = []
     text = (repo / source).read_text(encoding="utf-8")
-    for number, line in enumerate(text.splitlines(), start=1):
-        for name in IMPORT.findall(code_of(line)):
-            target = (repo / source).parent / name
-            if not target.is_file():
-                continue
-            found.append((number, target.resolve().relative_to(repo.resolve()).as_posix()))
+    code = "\n".join(code_of(line) for line in text.splitlines())
+    for match in IMPORT.finditer(code):
+        name = string_value(match.group(1))
+        if not name.endswith(".zig"):
+            continue
+        target = (repo / source).parent / name
+        if not target.is_file():
+            continue
+        line = code.count("\n", 0, match.start()) + 1
+        found.append((line, target.resolve().relative_to(repo.resolve()).as_posix()))
     return found
 
 
