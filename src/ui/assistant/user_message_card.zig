@@ -17,6 +17,9 @@ const reset_style = "\x1b[0m";
 const prompt_text_style = "\x1b[1m";
 const erase_cells_format = "\x1b[{d}X";
 const default_background_style = "\x1b[49m";
+/// The terminal's own text color and background, for text that leaves a
+/// fill which set a text color of its own.
+const default_colors_style = "\x1b[39;49m";
 const user_turn_rail = "┃";
 const osc8_prefix = "\x1b]8;;";
 const osc8_terminator = "\x1b\\";
@@ -46,6 +49,9 @@ const CardStyles = struct {
     /// The `message_background` setting. Off draws the card as it was
     /// before the fill: the rail and the text, with no fill bytes at all.
     filled: bool = false,
+    /// Whether the fill sets a text color of its own, as a guessed fill does.
+    /// Text that leaves the fill must then take the terminal's color back.
+    fill_sets_foreground: bool = false,
     /// Changes with every change to these styles, so a cache of drawn
     /// cards can tell that they are stale.
     generation: u32 = 0,
@@ -77,11 +83,14 @@ pub fn setStyle(light: bool, terminal_bg: ?Rgb) void {
 
 pub fn applyTheme(theme: shared_theme.Theme, terminal_bg: ?Rgb, truecolor: bool) void {
     var fill_buf: [fill_style_capacity]u8 = undefined;
-    const styles: CardStyles = .init(
+    var styles: CardStyles = .init(
         theme.user_card_marker_style,
         theme.user_card_accent_style,
         cardFillStyle(theme.light, terminal_bg, truecolor, &fill_buf),
     );
+    // Only a guessed fill sets a text color; the others leave the text as
+    // the terminal draws it.
+    styles.fill_sets_foreground = terminal_bg == null;
     styles_mutex.lockUncancelable(io_mod.getIo());
     defer styles_mutex.unlock(io_mod.getIo());
     const filled = active_styles.filled;
@@ -161,10 +170,10 @@ const fill_edge_columns: u16 = 1;
 
 /// Ends a card row. With the fill, the blank cells up to the fill's last
 /// column take the fill's color by an erase that keeps the cursor still, and
-/// text in a column past it keeps the terminal's background. The text stays
-/// where it wraps.
-fn emitRow(writer: *std.Io.Writer, content: []const u8, cols: u16, filled: bool) !void {
-    if (!filled) {
+/// text in a column past it takes the terminal's own colors back. The text
+/// stays where it wraps.
+fn emitRow(writer: *std.Io.Writer, content: []const u8, cols: u16, styles: *const CardStyles) !void {
+    if (!styles.filled) {
         try writer.writeAll(content);
     } else {
         const fill_end = cols - fill_edge_columns;
@@ -175,7 +184,7 @@ fn emitRow(writer: *std.Io.Writer, content: []const u8, cols: u16, filled: bool)
         } else {
             const on_fill = display_width.prefixByWidthIgnoringAnsi(content, fill_end);
             try writer.writeAll(on_fill);
-            try writer.writeAll(default_background_style);
+            try writer.writeAll(if (styles.fill_sets_foreground) default_colors_style else default_background_style);
             try writer.writeAll(content[on_fill.len..]);
         }
     }
@@ -409,7 +418,7 @@ fn buildUserPromptCardWithSkillTokensAndLinksInterruptible(
     );
 
     for (rows.items) |content| {
-        try emitRow(&out.writer, content, cols, styles.filled);
+        try emitRow(&out.writer, content, cols, &styles);
     }
 
     return out.toOwnedSlice();
@@ -563,7 +572,11 @@ const TabExpandedRow = struct {
                 if (width >= window) break;
                 // `width < window` keeps the column inside the screen.
                 const column: u16 = @intCast(text_start_column + width);
-                const advance = display_width.nextTabStopColumn(column, cols) - column;
+                // A tab that starts in the last column the row can fill
+                // covers no column of this row, since the tab stops stop at
+                // the right margin. It stays one space, so the row still
+                // breaks at the tab as it does without the fill.
+                const advance = @max(1, display_width.nextTabStopColumn(column, cols) - column);
                 for (0..advance) |_| try self.append(alloc, " ", index + 1);
                 width += advance;
                 index += 1;
@@ -1438,6 +1451,84 @@ test "a tab in a filled message fills every cell it skips and keeps the last col
     try std.testing.expectEqual(@as(u21, 'a'), wrapped_grid.cellAt(1, 18).?.codepoint);
     try std.testing.expectEqual(@as(u21, 'b'), wrapped_grid.cellAt(2, 4).?.codepoint);
     try std.testing.expectEqual(@as(u21, 'c'), wrapped_grid.cellAt(2, 9).?.codepoint);
+}
+
+/// The visible rows of `card` on a grid of `cols`, trailing spaces cut and
+/// empty rows left out, joined by line breaks. Owned by the caller.
+fn cardRowsText(alloc: std.mem.Allocator, card: []const u8, cols: u16, rows: u16) ![]u8 {
+    var grid = try gridWithCard(alloc, card, cols, rows);
+    defer grid.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var row: u16 = 1;
+    while (row <= rows) : (row += 1) {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(alloc);
+        try grid.rowTextTrimmed(row, &text);
+        if (text.items.len == 0) continue;
+        if (out.items.len > 0) try out.append(alloc, '\n');
+        try out.appendSlice(alloc, text.items);
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+test "a full-width row in a guessed fill keeps the terminal's own text color in the last column" {
+    const alloc = std.testing.allocator;
+    defer resetCardStyles();
+    const Case = struct { light: bool, terminal: Rgb, terminal_fg: Rgb, fill: vt_emulator.Color, fill_fg: vt_emulator.Color };
+    // No background answer, and a theme on either side of the terminal: fx
+    // guesses, so the fill brings its own text color, and the text that
+    // leaves the fill must go back to the terminal's.
+    const cases = [_]Case{
+        .{ .light = false, .terminal = .{ .r = 255, .g = 255, .b = 255 }, .terminal_fg = .{ .r = 0, .g = 0, .b = 0 }, .fill = dark_fill_256, .fill_fg = .{ .indexed = 255 } },
+        .{ .light = true, .terminal = .{ .r = 0, .g = 0, .b = 0 }, .terminal_fg = .{ .r = 255, .g = 255, .b = 255 }, .fill = light_fill_256, .fill_fg = .{ .indexed = 235 } },
+    };
+    const cols: u16 = 24;
+    for (cases) |case| {
+        useFill(case.light, null, false);
+        // A row as wide as the screen, so its last character leaves the fill.
+        const card = try buildUserPromptCard(alloc, "abcdefghijklmnopqrstuv", &.{}, cols);
+        defer alloc.free(card);
+        var grid = try gridWithCard(alloc, card, cols, 2);
+        defer grid.deinit();
+        const body = grid.cellAt(1, 3).?;
+        try std.testing.expect(body.style.bg.eql(case.fill));
+        try std.testing.expect(body.style.fg.eql(case.fill_fg));
+        const last = grid.cellAt(1, cols).?;
+        try std.testing.expectEqual(@as(u21, 'v'), last.codepoint);
+        try std.testing.expect(last.style.bg.eql(.default));
+        try std.testing.expect(last.style.fg.eql(.default));
+        // Readable on the terminal it was drawn for.
+        const ratio = contrast(shownRgb(last.style.bg, case.terminal), shownRgb(last.style.fg, case.terminal_fg));
+        try std.testing.expect(ratio >= 4.5);
+    }
+}
+
+test "a tab at the last column of a filled row keeps its line break" {
+    const alloc = std.testing.allocator;
+    defer resetCardStyles();
+    const cols: u16 = 24;
+    // The tab starts in the last column the fill can reach, so the spaces it
+    // covers fall past this row.
+    const text = "123456789012345678901\tbar";
+    const expected = "┃ 123456789012345678901\n┃ bar";
+
+    useFill(false, dark_terminal, false);
+    const filled = try buildUserPromptCard(alloc, text, &.{}, cols);
+    defer alloc.free(filled);
+    const filled_rows = try cardRowsText(alloc, filled, cols, 3);
+    defer alloc.free(filled_rows);
+
+    setFillEnabled(false);
+    const plain = try buildUserPromptCard(alloc, text, &.{}, cols);
+    defer alloc.free(plain);
+    const plain_rows = try cardRowsText(alloc, plain, cols, 3);
+    defer alloc.free(plain_rows);
+
+    // The fill draws the tab as spaces, and the text stays where it wraps
+    // without it.
+    try std.testing.expectEqualStrings(expected, plain_rows);
+    try std.testing.expectEqualStrings(expected, filled_rows);
 }
 
 test "a theme change never tears the fill of a card built on another thread" {
