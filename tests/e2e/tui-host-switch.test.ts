@@ -8350,6 +8350,67 @@ describe("a subagent's wait shows in the view the person is on", () => {
   );
 
   test(
+    "FXC-2429: Down then Enter on a subagent's card over a hidden /statusline runs its choice 2, not 1, and leaves the setting",
+    async () => {
+      const childWaits = held();
+      let childCalls = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            if (childCalls === 1) {
+              await childWaits.promise;
+              return refused();
+            }
+            return text("child_2429_retried", "FXC2429_CHILD_RETRIED");
+          }
+          if (!body.includes('"main_2429"')) {
+            return toolCall("main_2429", "subagent", { request: { action: "message", agent: "choicekeeper", message: "FXC2429_CHILD" } });
+          }
+          return text("main_2429_done", "FXC2429_MAIN_DONE");
+        },
+        async (session, context) => {
+          await session.sendText("SWITCH_USER FXC2429_TASK");
+          await session.waitForText("FXC2429_MAIN_DONE", 30_000);
+          await session.sendText("/statusline");
+          const before = await session.waitForPane(
+            (pane) => pane.includes("Context") && pane.includes("Workspace") && pane.includes("←→ change"),
+            15_000,
+          );
+          expect(before).toMatch(/Context\s+off/);
+
+          childWaits.release();
+          await session.waitForPane(
+            (pane) => pane.includes("choicekeeper: The provider rejected this request") && pane.includes("Stop choicekeeper"),
+            30_000,
+          );
+
+          await session.sendKeys("Down");
+          await session.waitForPane((pane) => /▸ 2 Sign in/.test(pane), 2_000);
+          await session.sendKeys("Enter");
+          await until(
+            "the card's answer to be Sign in",
+            () => traceText().includes("wait_card_answered") && traceText().includes("choice=sign_in"),
+            15_000,
+          );
+          expect(traceText()).not.toContain("choice=retry");
+          expect(childCalls).toBe(1);
+
+          const settingsPath = join(context.home, ".fx", "settings.json");
+          if (existsSync(settingsPath)) {
+            const parsed = JSON.parse(readFileSync(settingsPath, "utf8")) as { status_line?: { context?: boolean } };
+            expect(parsed.status_line?.context).not.toBe(true);
+          }
+        },
+        () => {},
+        false,
+        { FX_TRACE_SCOPES: "input,host" },
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
     "S6: the full transcript hides the card, and the card returns when it closes",
     async () => {
       const childWaits = held();
