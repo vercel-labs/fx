@@ -7658,7 +7658,8 @@ test "slash main page renders title categories selection and a more row" {
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
 
-    try expectGridNotContains(&h, "Commands 40");
+    try expectGridNotContains(&h, "Commands ");
+    try expectGridContains(&h, "commands");
     try expectGridNotContains(&h, "type to filter");
     try expectGridContains(&h, "↓ 39 more");
     try expectGridContains(&h, "/help");
