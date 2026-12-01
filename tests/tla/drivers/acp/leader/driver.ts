@@ -166,8 +166,10 @@ class Run {
     this.evidence.push({ op: "read", lock: text });
     this.record = null;
     let target: "none" | Proc | "other" = "none";
-    if (text.trim() !== "") {
-      const parsed = JSON.parse(text);
+    const parsed = text.trim() === "" ? null : JSON.parse(text);
+    // A process that leads no socket leaves only its PID, a bare number, which
+    // names no leader.
+    if (parsed !== null && typeof parsed === "object") {
       this.record = { socket: parsed.socket, pid: parsed.pid };
       target = this.names.get(parsed.pid) ?? "other";
     }
