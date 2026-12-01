@@ -1184,7 +1184,6 @@ fn expectFilledCardRow(
     try std.testing.expect(rail.style.fg.eql(rail_fg));
     var col: u16 = 2;
     while (col <= grid.cols) : (col += 1) {
-        errdefer std.debug.print("row {d} col {d} of {d} is off the fill\n", .{ row, col, grid.cols });
         try std.testing.expect(grid.cellAt(row, col).?.style.bg.eql(fill));
     }
 }
