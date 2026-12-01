@@ -1356,6 +1356,10 @@ fn composeFileApprovalReasonRow(
     var row: std.ArrayList(u8) = .empty;
     errdefer row.deinit(alloc);
     const text = explanation orelse return row;
+    // `appendTerminalSafeClipped` takes encoded text, as a preview's path
+    // is; an explanation is not encoded until here (R4.6).
+    const encoded = try alloc.print("{f}", .{text_utils.terminalSafe(text)});
+    defer alloc.free(encoded);
     var remaining: usize = width;
     try appendSpacesWithinWidth(
         alloc,
@@ -1364,7 +1368,7 @@ fn composeFileApprovalReasonRow(
         &remaining,
     );
     try row.appendSlice(alloc, ui_render.dim_style);
-    _ = try appendTerminalSafeClipped(alloc, &row, text, remaining);
+    _ = try appendTerminalSafeClipped(alloc, &row, encoded, remaining);
     try row.appendSlice(alloc, ui_render.reset_style);
     return row;
 }
@@ -1964,8 +1968,9 @@ fn approvalReasonLine(
 ) []const u8 {
     const dim = ui_render.dim_style;
     const r = ui_render.reset_style;
+    // An explanation is drawn as text: its controls show as escapes (R4.6).
     if (explanation) |text| {
-        return std.mem.print(buf, "  {s}{s}{s}", .{ dim, text, r }) catch "  Auto agent couldn’t approve because this request needs your review.";
+        return std.mem.print(buf, "  {s}{f}{s}", .{ dim, text_utils.terminalSafe(text), r }) catch "  Auto agent couldn’t approve because this request needs your review.";
     }
     if (approvalAnnotation(target)) |annotation| {
         return std.mem.print(buf, "  {s}Reason:{s} {s}", .{ dim, r, annotation }) catch "  Reason: permission required";
@@ -2492,6 +2497,28 @@ test "scrollable file approval hint keeps the wheel notice and Esc at 80 columns
     try std.testing.expect(std.mem.find(u8, row.text.items, "wheel scroll") != null);
     try std.testing.expect(std.mem.find(u8, row.text.items, "esc cancel") != null);
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.text.items) <= 80);
+}
+
+test "approval panel shows control bytes in an explanation as text" {
+    var prompt = ApprovalPrompt{};
+    defer prompt.deinit(std.testing.allocator);
+    try std.testing.expect(try prompt.syncRequest(std.testing.allocator, .{
+        .label = "shell.run touch marker.txt",
+        .explanation = "Safety review unavailable: \x1b]0;PLANTED\x07\x1b[5i(HTTP 400).",
+    }));
+    var reason_buf: [512]u8 = undefined;
+    const reason = buildApprovalPanelLine(
+        &reason_buf,
+        prompt.projection().?,
+        3,
+        interaction_state.approval_panel_rows_spacious,
+        120,
+    );
+    try std.testing.expect(std.mem.find(u8, reason, "\x1b]") == null);
+    try std.testing.expect(std.mem.find(u8, reason, "\x07") == null);
+    try std.testing.expect(std.mem.find(u8, reason, "\x1b[5i") == null);
+    try std.testing.expect(std.mem.find(u8, reason, "PLANTED") != null);
+    try std.testing.expect(std.mem.find(u8, reason, "(HTTP 400).") != null);
 }
 
 test "approval panel renders the shared auto-permission explanation as its reason row" {
