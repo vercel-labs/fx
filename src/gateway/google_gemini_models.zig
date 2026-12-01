@@ -773,6 +773,10 @@ test "google model list parses or refuses fuzzed list bytes cleanly" {
     });
 }
 
+test "every saved input of the google_model_list fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").google_model_list);
+}
+
 /// Serves one raw HTTP answer for each request, in order, and keeps the head
 /// of each request.
 const ListServer = struct {
