@@ -66,7 +66,7 @@ const SourceProbeFn = *const fn (?*anyopaque, Allocator, credentials.Source) any
 const CredentialLoaderFn = *const fn (?*anyopaque, Allocator, credentials.Source) anyerror!?credentials.Credential;
 const StoredKeyStoreFn = *const fn (?*anyopaque, Allocator, []const u8) anyerror!void;
 
-const max_api_key_entry_bytes: usize = 8 * 1024;
+pub const max_api_key_entry_bytes: usize = 8 * 1024;
 const max_api_key_mask_glyphs = provider_picker_catalog.max_key_mask_glyphs;
 const max_manual_code_mask_glyphs: usize = 32;
 const max_team_query_bytes: usize = 256;
@@ -3570,6 +3570,14 @@ pub const Runtime = struct {
         // unzeroed buffer holding part of the key.
         try self.api_key_input.ensureTotalCapacityPrecise(alloc, max_api_key_entry_bytes);
         self.api_key_input.appendAssumeCapacity(byte);
+        return true;
+    }
+
+    /// Adds pasted text to the key field. Bytes the field never takes, and
+    /// bytes past its ceiling, are dropped, as when typed.
+    pub fn appendApiKeySlice(self: *Self, alloc: Allocator, bytes: []const u8) !bool {
+        if (!self.apiKeyEntryActive()) return false;
+        for (bytes) |byte| _ = try self.appendApiKeyByte(alloc, byte);
         return true;
     }
 

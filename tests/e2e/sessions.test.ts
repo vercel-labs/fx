@@ -942,6 +942,43 @@ test("fx ask saves to v2, resumes by id and by last, and never writes v1", async
   }
 }, TIMEOUT * 3);
 
+test("fx sessions repairs an entry that a lost index write left behind (D107)", async () => {
+  const fixture = createFixture("fx-v2-index-repair-");
+  const gateway = startFakeGateway([
+    fakeGatewayFinalText("REPAIR_FIRST_ANSWER"),
+    fakeGatewayFinalText("REPAIR_SECOND_ANSWER"),
+  ]);
+  try {
+    const created = await ask(fixture, gateway, ["First repair question."]);
+    expect(created.code).toBe(0);
+    expect(created.stderr).toBe("");
+    const id: string = JSON.parse(created.stdout).session_id;
+    const indexPath = join(storeRoot(fixture.home), "index.jsonl");
+    const afterFirstTurn = readFileSync(indexPath);
+    const firstListing = JSON.parse((await command(fixture, gateway, ["sessions", "--json"])).stdout);
+    const firstRow = firstListing.sessions.find((session: any) => session.id === id);
+    expect(firstRow.history_len).toBe(1);
+
+    const second = await ask(fixture, gateway, ["--resume", id, "Second repair question."]);
+    expect(second.code).toBe(0);
+    // A crash between the log's append and the index write, or a tab that
+    // closed before either: the entry stays as it was while the log moved on.
+    writeFileSync(indexPath, afterFirstTurn);
+    const repairedListing = JSON.parse((await command(fixture, gateway, ["sessions", "--json"])).stdout);
+    const repairedRow = repairedListing.sessions.find((session: any) => session.id === id);
+    // One listing reads the log again and shows what it holds.
+    expect(repairedRow.history_len).toBe(2);
+    expect(repairedRow.updated_at_ms).toBeGreaterThan(firstRow.updated_at_ms);
+    // And the repair is written, so the next listing need not read the log.
+    const listedLines = readFileSync(indexPath, "utf8").split("\n").filter(Boolean).length;
+    await command(fixture, gateway, ["sessions", "--json"]);
+    expect(readFileSync(indexPath, "utf8").split("\n").filter(Boolean).length).toBe(listedLines);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 3);
+
 test("a v2 session saved before model identity existed emits one <fx-context-update> with the model on first resume and none on the next", async () => {
   const fixture = createFixture("fx-v2-pre-model-resume-");
   const gateway = startFakeGateway([

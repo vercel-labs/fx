@@ -48,6 +48,11 @@ pub const Summary = struct {
     /// For each host, the session's activity time when that host last
     /// worked in it (D104); older indexes hold the open time. 0 means never.
     opened_ms: [host_count]u64 = @splat(0),
+    /// The log these facts were read from. A reader re-reads the log only
+    /// when its own stamp differs, so an entry that a crash, an older build,
+    /// or a missing write left behind is repaired on the next list instead of
+    /// staying wrong (D107). Zero means an entry no reader can trust.
+    log: session_mod.LogStamp = .{},
 };
 
 pub const Record = union(enum) {
@@ -89,6 +94,9 @@ pub fn encodeRecord(gpa: std.mem.Allocator, out: *std.ArrayList(u8), record: Rec
                 try payload.print(gpa, "{d}", .{ts});
             }
             try payload.append(gpa, ']');
+            // The log the entry was made from. An entry without it, such as
+            // one an older fx wrote, is repaired by the next list.
+            try payload.print(gpa, ",\"log\":{d},\"log_mtime\":{d}", .{ p.log.len, p.log.mtime_ms });
         },
         .opened => |o| {
             try payload.appendSlice(gpa, "{\"op\":\"opened\",\"id\":");
@@ -128,6 +136,12 @@ pub fn decodeRecord(arena: std.mem.Allocator, line: []const u8) error{OutOfMemor
             .updated_ms = f.req(u64, "updated") catch return null,
             .turns = f.req(u64, "turns") catch return null,
         };
+        // An older build wrote no stamp, so the entry cannot be trusted and
+        // the next list repairs it from the log (D107).
+        if (f.opt(u64, "log") catch null) |len| {
+            const mtime_ms = f.req(u64, "log_mtime") catch return null;
+            summary.log = .{ .len = len, .mtime_ms = mtime_ms };
+        }
         const opened = f.raw("opened") orelse return null;
         summary.opened_ms = plainTimes(opened) orelse blk: {
             const times = f.req([]const u64, "opened") catch return null;
@@ -339,13 +353,20 @@ pub const Catalog = struct {
     }
 
     /// Root sessions, newest updated first, `limit` per page. Entries whose
-    /// folder is gone are tombstoned and skipped (self-heal).
+    /// folder is gone are tombstoned and skipped (self-heal), and entries
+    /// whose log no longer matches them are re-read from that log first, so a
+    /// listing never shows a time or a turn count the log does not hold
+    /// (D107).
     pub fn list(cat: Catalog, gpa: std.mem.Allocator, filter: Filter, cursor: ?Cursor, limit: usize) Error!Page {
         var index = try cat.load(gpa);
         defer index.deinit();
         var page: Page = .{ .arena = .init(gpa), .items = &.{}, .next = null };
         errdefer page.deinit();
         const arena = page.arena.allocator();
+        cat.refreshStale(arena, &index) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |io_err| return storage.ioFault(io_err),
+        };
         const candidates = try sorted(arena, &index, filter, cursor);
         var items: std.ArrayList(Summary) = .empty;
         var i: usize = 0;
@@ -367,6 +388,9 @@ pub const Catalog = struct {
     pub fn resolve(cat: Catalog, gpa: std.mem.Allocator, workspace: []const u8, target: Target) Error!?[]u8 {
         var index = try cat.load(gpa);
         defer index.deinit();
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        try cat.refreshStale(arena_state.allocator(), &index);
         while (true) {
             var best: ?*const Summary = null;
             var best_key: u64 = 0;
@@ -591,6 +615,69 @@ pub const Catalog = struct {
     /// One `stat` of the folder, no open: a published folder always holds
     /// its synced log (publish renames it in whole, delete renames it away),
     /// so the folder alone decides. `rebuild` checks the logs themselves.
+    /// Reads the log behind every live root entry whose stamp no longer
+    /// matches it, and writes the entry again from that log. One stat per
+    /// entry, and the log is read only when it changed, so a listing stays
+    /// cheap while no entry can keep a time or a turn count the log dropped
+    /// (D107). An entry an older fx wrote carries no stamp, so it is re-read
+    /// once and then matches.
+    fn refreshStale(cat: Catalog, arena: std.mem.Allocator, index: *Index) Error!void {
+        var stale: std.ArrayList([]const u8) = .empty;
+        var it = index.entries.iterator();
+        while (it.next()) |kv| {
+            const entry = kv.value_ptr;
+            if (entry.deleted or entry.summary.role != .root) continue;
+            const stamp = cat.logStamp(entry.summary.id) orelse continue;
+            if (stamp.same(entry.summary.log)) continue;
+            try stale.append(arena, kv.key_ptr.*);
+        }
+        for (stale.items) |id| {
+            const before = index.entries.getPtr(id) orelse continue;
+            var summary = session_mod.readSummary(cat.env, id) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                // Unreadable or damaged: the entry stands, and the doctor's
+                // recover path is where it gets fixed (D70).
+                else => continue,
+            };
+            defer summary.deinit(cat.env.gpa);
+            var fixed = summaryFrom(arena, &summary) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+            // The host times a resume or a turn credited are in the index
+            // only, so they carry over (D104).
+            fixed.opened_ms = before.summary.opened_ms;
+            try index.apply(.{ .put = fixed });
+            try cat.put(fixed);
+        }
+    }
+
+    /// The log's stamp for `id`, which a cached entry must match, or null
+    /// when there is no log to match. A session whose folder or log cannot be
+    /// read is no reason to fail the whole listing, so this probe answers
+    /// null and says so in the trace; the entry then stands as it is, and the
+    /// heal, the live listing, or the doctor report that session by its own
+    /// rules (R3.1).
+    fn logStamp(cat: Catalog, id: []const u8) ?session_mod.LogStamp {
+        const s = cat.env.s;
+        const dir = s.openDir(cat.env.root, id) catch |err| switch (err) {
+            error.NotFound => return null,
+            else => {
+                diag.report(cat.env.diagnostics, .{ .kind = .index_unreadable, .session_id = id });
+                return null;
+            },
+        };
+        defer s.closeDir(dir);
+        const st = s.stat(dir, "log.jsonl") catch |err| switch (err) {
+            error.NotFound => return null,
+            else => {
+                diag.report(cat.env.diagnostics, .{ .kind = .index_unreadable, .session_id = id });
+                return null;
+            },
+        };
+        if (st.kind != .file) return null;
+        return .{ .len = st.size, .mtime_ms = std.math.cast(u64, st.mtime_ms) orelse 0 };
+    }
+
     fn healIfGone(cat: Catalog, id: []const u8) Error!bool {
         const s = cat.env.s;
         const present = if (s.stat(cat.env.root, id)) |st| st.kind == .directory else |err| switch (err) {
@@ -703,6 +790,7 @@ pub fn summaryFrom(arena: std.mem.Allocator, summary: *const session_mod.Summary
         .created_ms = summary.created_ms,
         .updated_ms = summary.updated_ms,
         .turns = state.committed + state.interrupted,
+        .log = summary.log,
     };
 }
 
@@ -968,6 +1056,73 @@ const catalog_model_tests = struct {
         var page = try m.list(gpa, .all, null, 10);
         defer page.deinit();
         return page.items.len;
+    }
+
+    /// The one entry the index holds for `id`, read through a listing, with
+    /// its facts copied out so the page can go.
+    fn listedFacts(m: *api.Manager, id: []const u8) !?struct { updated: u64, turns: u64 } {
+        var page = try m.list(gpa, .all, null, 10);
+        defer page.deinit();
+        for (page.items) |item| {
+            if (std.mem.eql(u8, item.id, id)) return .{ .updated = item.updated_ms, .turns = item.turns };
+        }
+        return null;
+    }
+
+    fn indexLineCount(tmp: *testing.TmpDir) !usize {
+        const bytes = try tmp.dir.readFileAlloc(io, "sessions/v2/index.jsonl", gpa, .limited(1 << 20));
+        defer gpa.free(bytes);
+        return std.mem.count(u8, bytes, "\n");
+    }
+
+    test "an entry that no longer matches its log is repaired by the next list, once (D107)" {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(base);
+        const root_path = try std.Io.Dir.path.join(gpa, &.{ base, "sessions", "v2" });
+        defer gpa.free(root_path);
+        try tmp.dir.createDirPath(io, "sessions/v2");
+        const m = try api.Manager.init(gpa, io, .{ .root = root_path, .lock_wait_ms = 50 });
+        defer m.deinit();
+        const id = try publish(m);
+        defer gpa.free(id);
+
+        // What the log holds, which every entry below has to end up agreeing
+        // with.
+        const truth = (try listedFacts(m, id)).?;
+        try testing.expectEqual(@as(u64, 1), truth.turns);
+
+        // Two shapes of a wrong entry, both real: one an older build wrote
+        // with the open time and no stamp at all, and one whose stamp names a
+        // log that has since moved on, as a crash between the log's append
+        // and the index write leaves behind.
+        const Shape = struct { stamp: []const u8, why: []const u8 };
+        for ([_]Shape{
+            .{ .stamp = "", .why = "an entry an older build wrote" },
+            .{ .stamp = ",\"log\":1,\"log_mtime\":1", .why = "an entry a lost write left behind" },
+        }) |shape| {
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(gpa);
+            // A time too new and one turn too few: what rauchg's list showed.
+            const line = try gpa.print(
+                "{{\"op\":\"put\",\"id\":\"{s}\",\"role\":\"root\",\"host\":\"app\",\"workspace\":\"/w\",\"created\":{d},\"updated\":{d},\"turns\":0,\"opened\":[0,0,0,0,0]{s}",
+                .{ id, truth.updated + 1000, truth.updated + 5000, shape.stamp },
+            );
+            defer gpa.free(line);
+            try log_mod.appendFramed(gpa, &out, line);
+            try tmp.dir.writeFile(io, .{ .sub_path = "sessions/v2/index.jsonl", .data = out.items });
+
+            // One listing reads the log and writes the entry from it.
+            const repaired = (try listedFacts(m, id)).?;
+            try testing.expectEqual(truth.updated, repaired.updated);
+            try testing.expectEqual(truth.turns, repaired.turns);
+
+            // And a second list writes nothing: the repaired entry matches.
+            const lines = try indexLineCount(&tmp);
+            _ = try listedFacts(m, id);
+            try testing.expectEqual(lines, try indexLineCount(&tmp));
+        }
     }
 
     fn runCatalogTrace(case: []const u8, planted: trace.Planted) !void {

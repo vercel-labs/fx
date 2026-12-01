@@ -11826,7 +11826,16 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
       expect(run.questions).toBe(1);
       expect(run.modelRequests).toBe(run.modelRequestsAtHangUp);
       const trace = readFileSync(traceLog, "utf8");
-      expect(trace).toContain("reason=terminal_hung_up");
+      // One tree stop, with a fixed format. Whether main had taken the asker's report depends on timing, so either
+      // value can show; `src/core/cli/cli_ask.zig` "a hang-up closes the subagent tree and traces whether a queued
+      // prompt was dropped" pins both.
+      const treeStops = trace.split("\n").filter((line) => line.includes("closed the subagent tree"));
+      expect(treeStops).toHaveLength(1);
+      expect(treeStops[0]).toMatch(/\[cli_ask\] terminal hung up: closed the subagent tree, queued_prompt_dropped=(true|false) reason=terminal_hung_up$/);
+      // The trace names what was dropped, never the words of a prompt.
+      expect(trace).not.toContain("Spawn the ticker and the asker");
+      expect(trace).not.toContain("RUN_TICK");
+      expect(trace).not.toContain("RUN_ASK");
       // The teardown joins the subagents while the presenter they push to is still alive.
       expect(trace).not.toContain("the presentation was freed before the ask's subagents were joined");
     } finally {

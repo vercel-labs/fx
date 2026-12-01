@@ -594,10 +594,13 @@ pub const Session = struct {
         // that stays held in memory does no disk I/O at all (D2).
         if (!s.inner.staysHeld(events)) try s.manager.ready();
         const result = try s.inner.appendReport(events, ts_ms);
-        // Each turn's start is written at once, one index line per turn, so
-        // `-c` finds the session a host worked in last even when fx dies
-        // before the close and another window worked meanwhile (D104, R3.7).
-        if (result.published or result.listing_changed or result.turn_started) s.updateIndex();
+        // A turn's start is written at once, one index line per turn, so `-c`
+        // finds the session a host worked in last even when fx dies before
+        // the close and another window worked meanwhile (D104, R3.7). Its end
+        // is written at once too, so the list's time and turn count are final
+        // without waiting for a close that a crash or a closed tab never
+        // reaches (D107).
+        if (result.published or result.listing_changed or result.turn_started or result.turn_ended) s.updateIndex();
         return result.last_seq;
     }
 
@@ -669,6 +672,9 @@ pub const Session = struct {
         defer arena.deinit();
         var summary = s.indexSummary(arena.allocator()) catch return m.indexStale(s.id());
         if (s.inner.workedIn()) summary.opened_ms[@backingInt(s.resumed_by orelse summary.host)] = summary.updated_ms;
+        // The log this entry describes, so a reader can tell whether the
+        // entry still matches it and repair it when it does not (D107).
+        summary.log = s.inner.logStamp();
         m.catalog().put(summary) catch m.indexStale(s.id());
     }
 
@@ -1267,7 +1273,7 @@ const api_tests = struct {
         try testing.expectEqualStrings(a_id, continued);
     }
 
-    test "a long turn writes one index line, at its start (D104, R3.7)" {
+    test "a long turn writes the index at its start and its end, and at nothing else (D104, D107, R3.7)" {
         var f: Fixture = undefined;
         try f.init();
         defer f.deinit();
@@ -1278,9 +1284,11 @@ const api_tests = struct {
         for (0..3) |_| {
             const before = try indexLines(&f);
             _ = try s.append(&.{ .turn_started, piece });
+            // The 50 items in the turn write nothing: the entry is written
+            // when the turn's facts become final, not on every line.
             for (0..50) |_| _ = try s.append(&.{piece});
             _ = try s.append(&.{.turn_committed});
-            try testing.expectEqual(before + 1, try indexLines(&f));
+            try testing.expectEqual(before + 2, try indexLines(&f));
         }
     }
 
@@ -1781,6 +1789,45 @@ const api_tests = struct {
         defer forked.deinit(gpa);
         try testing.expect(forked.created_ms >= st.updated_ms);
         try testing.expectEqual(forked.created_ms, forked.updated_ms);
+    }
+
+    test "a turn's end writes the index at once, and an open handle leaves it right (D104)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        // The handle stays open until after the check, so no close writes the
+        // entry: only the turn's own lines can.
+        defer s.release();
+        _ = try s.append(&.{.turn_started});
+        try nextMillisecond();
+        _ = try s.append(&.{piece});
+        try nextMillisecond();
+        _ = try s.append(&.{.turn_committed});
+        var listed = try m.list(gpa, .all, null, 10);
+        defer listed.deinit();
+        try testing.expectEqual(@as(usize, 1), listed.items.len);
+        try testing.expectEqual(@as(u64, 1), listed.items[0].turns);
+        try testing.expectEqual(try newestTs(m, s.id()), listed.items[0].updated_ms);
+    }
+
+    test "a cancelled turn writes the index at once, with its time and count (D104, D107)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        defer s.release();
+        _ = try s.append(&.{.turn_started});
+        try nextMillisecond();
+        const before = try newestTs(m, s.id());
+        _ = try s.append(&.{.{ .turn_interrupted = .cancel }});
+        var listed = try m.list(gpa, .all, null, 10);
+        defer listed.deinit();
+        try testing.expectEqual(@as(u64, 1), listed.items[0].turns);
+        try testing.expectEqual(try newestTs(m, s.id()), listed.items[0].updated_ms);
+        try testing.expect(listed.items[0].updated_ms > before);
     }
 
     test "a converted session with no turn lists at its created time and stamps no host (D104)" {
