@@ -53,6 +53,11 @@ export function parseCompleteJsonlLines<T = LogLine>(text: string): T[] {
   return text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter((line) => line.trim().length > 0).map((line) => JSON.parse(line));
 }
 
+/// The first complete line of a JSONL text, parsed, or null while line 1 is still being written.
+export function firstCompleteJsonlLine<T = LogLine>(text: string): T | null {
+  return parseCompleteJsonlLines<T>(text.slice(0, text.indexOf("\n") + 1))[0] ?? null;
+}
+
 /// Every complete line of a session's log. A line fx is still appending is
 /// left out, so a test may read the log while fx runs.
 function readLog(home: string, id: string): LogLine[] {

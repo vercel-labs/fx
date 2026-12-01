@@ -29,6 +29,7 @@ import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { REPO_ROOT, outDir, sha256File, sha256Text, tlcToolchain, writeJson } from "../../lib/tlc";
+import { targetModule } from "../../lib/context";
 import {
   Acp,
   byteClass,
@@ -40,6 +41,8 @@ import {
   type OutputFrame,
   type StopObservation,
 } from "./trace";
+
+const { parseCompleteJsonlLines } = await targetModule("saved-sessions.ts");
 
 type Gateway = { baseUrl: string; chatUrl: string; requests: unknown[]; stop: () => void };
 type Helpers = {
@@ -129,7 +132,7 @@ async function startSession(acp: Acp, run: Run, mode: string): Promise<{ session
 /// the interrupted turns' reasons, and how many turns it superseded.
 function savedTurnEnds(run: Run, sessionId: string): { ends: string[]; superseded: number } {
   const text = readFileSync(join(run.home, ".fx", "sessions", "v2", sessionId, "log.jsonl"), "utf8");
-  const lines = text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const lines: any[] = parseCompleteJsonlLines(text);
   return {
     ends: lines.filter((line) => line.kind === "turn_interrupted").map((line) => line.reason),
     superseded: lines.filter((line) => line.type === "superseded").length,
