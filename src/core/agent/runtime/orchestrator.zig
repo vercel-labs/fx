@@ -5522,20 +5522,44 @@ pub fn keptReasoningToRefold(arena: Allocator, provider: agent_stream_provider.P
     return model;
 }
 
-/// Says why a turn ends before its first request: a PreCompact hook blocked
+/// Says why a turn ends before its first request: a PreCompact hook stopped
 /// the summary that the session's kept turns need before `model` can
 /// continue. Without it the request sends kept reasoning the model refuses
 /// after fx's old summary, and no reasoning is dropped to get around that.
 /// `model` comes from the saved session, so it is shown terminal-safe
 /// (R4.6). The reason is the turn's failure text, which ACP sends as an agent
 /// message (`tests/tla/acp/AcpNotices.tla` NoTurnEndingNotice).
-fn reportBlockedRefold(deps: *const AgentRuntimeDeps, arena: Allocator, model: []const u8) !void {
-    const shown = text_utils.terminalSafe(model);
-    debug_trace.logf("context_compaction", "turn stopped before its first request: a PreCompact hook blocked the summary that kept turns need model={f}", .{shown});
-    const reason = try arena.print("This session needs a new summary before {f} can continue; a PreCompact hook blocked it.", .{shown});
+fn reportBlockedRefold(deps: *const AgentRuntimeDeps, arena: Allocator, model: []const u8, stopped_by_changed_hook: bool) !void {
+    debug_trace.logf("context_compaction", "turn stopped before its first request: a PreCompact hook blocked the summary that kept turns need model={f}", .{text_utils.terminalSafe(model)});
+    const reason = try blockedRefoldReason(arena, model, stopped_by_changed_hook);
     deps.pushTurnFailureWarning(reason) catch |err| {
         debug_trace.logf("hooks", "blocked summary notice dropped: {s}", .{@errorName(err)});
     };
+}
+
+/// The turn's failure text for a refold a PreCompact hook stopped. A changed hook did not run, so it did not
+/// block the summary: fx stopped it. `model` is shown terminal-safe. Allocated with `arena`.
+fn blockedRefoldReason(arena: Allocator, model: []const u8, stopped_by_changed_hook: bool) ![]u8 {
+    const shown = text_utils.terminalSafe(model);
+    if (stopped_by_changed_hook) {
+        return arena.print("This session needs a new summary before {f} can continue; fx stopped it because a PreCompact hook changed since you trusted it.", .{shown});
+    }
+    return arena.print("This session needs a new summary before {f} can continue; a PreCompact hook blocked it.", .{shown});
+}
+
+test "a refold a changed PreCompact hook stopped says fx stopped it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try std.testing.expectEqualStrings(
+        "This session needs a new summary before anthropic/claude-sonnet-4.6 can continue; fx stopped it because a PreCompact hook changed since you trusted it.",
+        try blockedRefoldReason(arena, "anthropic/claude-sonnet-4.6", true),
+    );
+    try std.testing.expectEqualStrings(
+        "This session needs a new summary before anthropic/claude-sonnet-4.6 can continue; a PreCompact hook blocked it.",
+        try blockedRefoldReason(arena, "anthropic/claude-sonnet-4.6", false),
+    );
 }
 
 fn projectEmptyHistoryReplay(
@@ -9952,7 +9976,7 @@ fn processQueuedPromptLoop(
                             debug_trace.logf("hooks", "compaction block notice dropped: {s}", .{@errorName(err)});
                         };
                         if (refold_kept) |model| {
-                            try reportBlockedRefold(deps, arena, model);
+                            try reportBlockedRefold(deps, arena, model, pre_compact.stopped_by_changed_hook);
                             return error.CompactionBlockedByHook;
                         }
                     };

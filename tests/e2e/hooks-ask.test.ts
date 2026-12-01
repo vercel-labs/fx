@@ -457,7 +457,7 @@ describe("fx ask with hooks", () => {
     expect(out.notices).toContainEqual({
       topic: "hooks",
       tone: "warning",
-      text: "Hook guard blocked shell: hook guard changed since you trusted it. Run fx hook trust guard to trust it again.",
+      text: "Call to shell stopped: hook guard changed since you trusted it. Run fx hook trust guard to trust it again.",
     });
   }, TIMEOUT);
 
