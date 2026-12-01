@@ -282,14 +282,12 @@ pub const State = struct {
                 }
             },
             .input_limit => |owner| {
-                const dropped_bytes = if (owner == .composer)
-                    self.attemptedBytes()
-                else
-                    self.buffer.items.len;
+                // The whole paste is dropped, so the trace counts every byte
+                // it brought, past the limit too (R3.8).
                 debug_trace.logf(
                     "input",
                     "{s} paste dropped bytes={d} reason=input_limit",
-                    .{ ownerLabel(owner), dropped_bytes },
+                    .{ ownerLabel(owner), self.attemptedBytes() },
                 );
             },
             .invalid_utf8 => {

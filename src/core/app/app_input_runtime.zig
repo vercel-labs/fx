@@ -681,14 +681,17 @@ pub fn Runtime(comptime App: type) type {
         /// was a secret and is only part of the paste, so it is dropped.
         fn endStalledPaste(app: *App, now: i64) !void {
             if (!app.input_runtime.paste.stalled(now)) return;
+            // A paste with nowhere to go, such as one over a device sign-in,
+            // gets the notice it gets when it ends: pasting again won't help.
+            const takes_text = paste_rt.captureTakesText(app, app.input_runtime.paste.owner);
             app.input_runtime.paste.resetSecretWithTrace(.stalled);
             app.terminal_input_runtime.resetEscapeDecoder();
             shell_runtime.resumeResizeCursorProbeAfterPaste(&app.terminal_input_runtime.terminal_cursor_probe, now);
             app.shell.render_requests.request(.footer);
             try app.writeDomainNotice(.{
                 .topic = "input",
-                .tone = .warning,
-                .body = "The paste stopped before it finished, so fx dropped it. Paste again.",
+                .tone = if (takes_text) .warning else .neutral,
+                .body = if (takes_text) "The paste stopped before it finished, so fx dropped it. Paste again." else input_paste_runtime.no_text_notice,
             }, true);
         }
 
@@ -13289,6 +13292,48 @@ test "app_input_runtime a key paste that does not fit beside the key already typ
     const fits: [192]u8 = @splat('f');
     try feedRoutingBytes(&app, "\x1b[200~" ++ fits ++ "\x1b[201~");
     try std.testing.expectEqual(@as(usize, 8192), app.auth.api_key_input.items.len);
+}
+
+test "app_input_runtime a stalled paste over a device sign-in gets the notice that the sign-in takes no paste" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try enterPendingTestSignIn(&app, alloc, false);
+    try feedRoutingBytes(&app, "\x1b[200~ab");
+    try passStalledSignInPaste(&app);
+
+    try std.testing.expect(!app.input_runtime.paste.active());
+    try std.testing.expectEqualStrings("this prompt doesn't take pasted text", app.notice_body.items);
+    try std.testing.expect(app.auth.signInEntryActive());
+}
+
+test "app_input_runtime a key paste refused for its size traces every byte it brought" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "key-paste-limit.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.auth.openApiKeyPicker(alloc);
+    const typed: [8000]u8 = @splat('t');
+    try feedRoutingBytes(&app, &typed);
+    // 193 bytes into a field with room for 192.
+    const pasted: [193]u8 = @splat('p');
+    try feedRoutingBytes(&app, "\x1b[200~" ++ pasted ++ "\x1b[201~");
+    try std.testing.expectEqual(@as(usize, 8000), app.auth.api_key_input.items.len);
+    debug_trace.shutdown();
+
+    const trace = try readTraceFileForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "sign-in paste dropped bytes=193 reason=input_limit"));
 }
 
 test "app_input_runtime control bytes in a key-field paste close nothing, and its text fills the field" {
