@@ -1107,10 +1107,11 @@ test "every saved input of the OAuth answers target holds the length of the body
 }
 
 /// What a token endpoint's answer can make the engine say or do, whatever its bytes and status: every reader
-/// returns, `tokenFailure` shows the answer's error code exactly when it is non-empty and printable, and otherwise
-/// one of fx's own phrases, and `refreshRefusal` refuses a refresh only with one of fx's own codes, at the status it
-/// was given and a status that can refuse, and with a code that `tokenFailure` shows too. `error_description` is
-/// not part of it: every surface that shows it escapes it.
+/// returns, `tokenFailure` gives exactly the words `expectedTokenFailure` gives (the answer's error code when it is
+/// non-empty and printable, with its description after ": " when there is one, and otherwise fx's own phrase for
+/// that answer), and `refreshRefusal` refuses a refresh only with one of fx's own codes, at the status it was given
+/// and a status that can refuse, and with a code that `tokenFailure` shows too. The description is shown as the
+/// server sent it, because every surface that shows it escapes it.
 fn fuzzOauthAnswers(_: void, smith: *testing.Smith) anyerror!void {
     const oauth = mcp.auth.oauth;
     var buffer: [1024]u8 = undefined;
@@ -1126,23 +1127,7 @@ fn fuzzOauthAnswers(_: void, smith: *testing.Smith) anyerror!void {
         error.OutOfMemory => return err,
     };
     const words = try oauth.tokenFailure(a, status, body);
-    // The answer's own code, read from the body as `tokenFailure` reads it. A code may hold ": " or start with
-    // "its ", so the words alone cannot say where it ends.
-    var fields: [4]?[]const u8 = .{ null, null, null, null };
-    const json = if (wire.objectFields(body, &.{ "error", "error_description", "token_type", "access_token" }, &fields)) true else |_| false;
-    const code: ?[]const u8 = if (!json) null else if (fields[0]) |raw| try wire.decodeString(a, raw) else null;
-    const shown = if (code) |c| c.len != 0 and for (c) |byte| {
-        if (byte < 0x20 or byte == 0x7f) break false;
-    } else true else false;
-    if (shown) {
-        // The code, then its description after ": " when there is one.
-        try testing.expect(std.mem.startsWith(u8, words, code.?));
-        const rest = words[code.?.len..];
-        try testing.expect(rest.len == 0 or std.mem.startsWith(u8, rest, ": "));
-    } else {
-        // Every phrase of fx's own starts with "its ".
-        try testing.expect(std.mem.startsWith(u8, words, "its "));
-    }
+    try testing.expectEqualStrings(try expectedTokenFailure(a, status, body), words);
     const refusal = oauth.refreshRefusal(status, body) orelse return;
     try testing.expectEqual(status, refusal.status);
     try testing.expect(status == 200 or (status >= 400 and status < 500 and status != 429));
@@ -1150,6 +1135,34 @@ fn fuzzOauthAnswers(_: void, smith: *testing.Smith) anyerror!void {
     for (oauth.refresh_refusals) |name| own = own or (refusal.code.ptr == name.ptr and refusal.code.len == name.len);
     try testing.expect(own);
     try testing.expect(std.mem.startsWith(u8, words, refusal.code));
+}
+
+/// The words `tokenFailure` gives for `body` at `status`, written again from its rules. A code may hold ": " or
+/// start with "its ", so only the body can say what the words must be.
+fn expectedTokenFailure(a: std.mem.Allocator, status: u16, body: []const u8) ![]const u8 {
+    var fields: [4]?[]const u8 = .{ null, null, null, null };
+    const json = if (wire.objectFields(body, &.{ "error", "error_description", "token_type", "access_token" }, &fields)) true else |_| false;
+    if (!json) fields = .{ null, null, null, null };
+    const code: []const u8 = if (fields[0]) |raw| (try wire.decodeString(a, raw)) orelse "" else "";
+    const shown = code.len != 0 and for (code) |byte| {
+        if (byte < 0x20 or byte == 0x7f) break false;
+    } else true;
+    if (shown) {
+        const description = if (fields[1]) |raw| try wire.decodeString(a, raw) else null;
+        return if (description) |text| try std.mem.concat(a, u8, &.{ code, ": ", text }) else code;
+    }
+    if (status != 200) return a.print("its token endpoint answered HTTP {d}", .{status});
+    if (!json) return "its token endpoint's answer isn't a JSON object";
+    const kind = (try wire.decodeString(a, fields[2] orelse return "its token response has no token_type")) orelse
+        return "its token_type isn't a string";
+    for ([_][]const u8{ "dpop", "pop", "mac", "n_a" }) |bound| {
+        if (std.ascii.eqlIgnoreCase(kind, bound)) return a.print("its token is of type {s}, which can't be sent as a Bearer token", .{kind});
+    }
+    if (fields[3]) |raw| {
+        const access = (try wire.decodeString(a, raw)) orelse return "its access_token isn't a string";
+        if (access.len != 0 and !mcp.auth.oauth.validToken(access)) return "its token has characters OAuth doesn't allow";
+    }
+    return "its token response has no access_token";
 }
 
 test "a WWW-Authenticate challenge is read within its bounds on fuzzed bytes" {
