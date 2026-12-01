@@ -2339,9 +2339,8 @@ pub fn writeProviderConfigOption(
     try writeJsonStr(current.label(), w);
     try w.writeAll(",\"options\":[");
     var first = true;
-    for (&provider_catalog.entries) |*entry| {
-        if (!provider_picker_catalog.providerVisible(entry.id)) continue;
-        try writeProviderChoice(w, &first, entry.id.label(), entry.route_name);
+    for (provider_picker_catalog.visible_providers) |id| {
+        try writeProviderChoice(w, &first, id.label(), provider_catalog.label(id));
     }
     if (comptime !host_target.is_wasm) {
         for (definitions) |definition| try writeProviderChoice(w, &first, definition.id, definition.id);
