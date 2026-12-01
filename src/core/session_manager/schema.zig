@@ -655,13 +655,13 @@ pub fn appendJsonString(gpa: std.mem.Allocator, out: *std.ArrayList(u8), s: []co
     try out.append(gpa, '"');
 }
 
-// ---------------------------------------------------------------------------
 /// JSON's whitespace: space, tab, CR and LF. The fast path refuses a value
 /// with it at either end, and `api.zig` refuses a raw value that has it there.
 pub fn isJsonSpace(byte: u8) bool {
     return byte == ' ' or byte == '\t' or byte == '\r' or byte == '\n';
 }
 
+// ---------------------------------------------------------------------------
 // Session ids
 
 /// v1's id alphabet, so converted sessions keep their ids, minus the names
