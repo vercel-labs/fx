@@ -729,7 +729,7 @@ pub fn Runtime(comptime App: type) type {
             const visible_effort = if (effort_command_preview) |effort|
                 effort
             else if (pending_model != null and model_supports_effort)
-                pendingPickerEffort(app, visible_model, model_query, app.input_runtime.picker.model_picker_effort_index)
+                pendingPickerEffort(visible_capabilities, model_query, app.input_runtime.picker.model_picker_effort_index)
             else if (active_capabilities_pending or model_capabilities.reasoningEffortSupported(visible_capabilities, agent.effort))
                 agent.effort
             else
@@ -752,7 +752,9 @@ pub fn Runtime(comptime App: type) type {
                     app_permission_runtime.Runtime(App).yoloWarningActive(app)
                 else
                     false;
-            const settings_snapshot = app_commands.settingsCatalogSnapshot(app);
+            // The settings menu reads the screen model's capabilities, which are the visible ones unless a picker shows another model.
+            const settings_capabilities = if (std.mem.eql(u8, visible_model, provider_runtime.model(app))) visible_capabilities else null;
+            const settings_snapshot = app_commands.settingsCatalogSnapshotFrom(app, settings_capabilities);
             const now_ms = io_mod.milliTimestamp();
             var visible_stream = agent.stream;
             if (visible_stream.active) {
@@ -783,7 +785,7 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
 
-            var statusline = buildStatuslineItems(app, agent, visible_model);
+            var statusline = buildStatuslineItems(app, agent, visible_capabilities);
             statusline.ultrafast_indicator_active = if (pending_model != null)
                 visible_capabilities.supports_ultrafast_mode and std.mem.eql(u8, pendingPickerSpeed(model_query, app.input_runtime.picker.model_picker_fast_index), "ultrafast")
             else if (comptime @hasField(@TypeOf(agent.worker), "agent_turn_settings"))
@@ -963,8 +965,7 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
-        fn pendingPickerEffort(app: *App, model: []const u8, query: ?picker_state.ModelPickerQuery, effort_index: usize) types.ReasoningEffort {
-            const capabilities = model_capabilities.resolveForApp(App, app, model);
+        fn pendingPickerEffort(capabilities: model_capabilities.Capabilities, query: ?picker_state.ModelPickerQuery, effort_index: usize) types.ReasoningEffort {
             if (query) |picker_query| {
                 if (picker_query.stage == .effort) {
                     const typed = std.mem.trim(u8, picker_query.query, " \t");
@@ -979,7 +980,7 @@ pub fn Runtime(comptime App: type) type {
         fn buildStatuslineItems(
             app: *App,
             agent: *AppAgent,
-            visible_model: []const u8,
+            visible_capabilities: model_capabilities.Capabilities,
         ) ui_render.StatuslineItems {
             var items: ui_render.StatuslineItems = .{};
             if (comptime @hasField(App, "workspace_identity") and
@@ -994,7 +995,7 @@ pub fn Runtime(comptime App: type) type {
             }
             if (app.statusline_context) {
                 items.context_used = agents.loadTotal(&agent.total_input_tokens);
-                items.context_total = model_capabilities.resolveForApp(App, app, visible_model).context_window;
+                items.context_total = visible_capabilities.context_window;
             }
             if (comptime @hasField(App, "statusline_session")) {
                 if (app.statusline_session) {
@@ -4556,6 +4557,7 @@ const CoordinatorTestApp = struct {
     terminal_client: CoordinatorTestTerminalClient = .{},
     file_completion_values: []const file_index.SearchResult = &.{},
     file_completion_calls: usize = 0,
+    capability_reads: usize = 0,
     pending_frame_commits: usize = 0,
 
     pub fn notePendingFrameCommitted(self: *CoordinatorTestApp, _: anytype) void {
@@ -4619,6 +4621,7 @@ const CoordinatorTestApp = struct {
     }
 
     pub fn resolvedModelCapabilities(self: *CoordinatorTestApp, model: []const u8) model_capabilities.Capabilities {
+        self.capability_reads += 1;
         var fallback = model_capabilities.Capabilities{
             .context_window = 1_000_000,
             .catalog_loading = self.model_cache_loading,
@@ -5241,6 +5244,62 @@ test "core.app_render_runtime keeps configured controls visible while model capa
     );
 }
 
+test "core.app_render_runtime hides an effort a listed model does not offer while its catalog reloads" {
+    const alloc = std.testing.allocator;
+    var app = CoordinatorTestApp{
+        .alloc = alloc,
+        .shell = .{},
+        .model_cache_loading = true,
+        .gateway_metadata_model = "anthropic/claude-opus-4.8",
+        .main_agent = .{ .effort = types.ReasoningEffort.literal("xhigh") },
+    };
+    defer app.deinit();
+    try app.selected_model.appendSlice(alloc, "anthropic/claude-opus-4.8");
+
+    var upgrade_status_buf: [64]u8 = undefined;
+
+    var waiting_note_buf: [128]u8 = undefined;
+    const steering: SteeringProjection = .{};
+    const ctx = Runtime(CoordinatorTestApp).footerContext(
+        &app,
+        (&app).agent(),
+        &upgrade_status_buf,
+        &waiting_note_buf,
+        0,
+        &steering,
+    );
+
+    // The listed model offers no levels, so the catalog's reload is not a reason to show the chosen one.
+    try std.testing.expect(!ctx.model_supports_effort);
+    try std.testing.expectEqual(types.ReasoningEffort.auto, ctx.effort);
+}
+
+test "core.app_render_runtime reads the active model's capabilities once for the footer" {
+    const alloc = std.testing.allocator;
+    var app = CoordinatorTestApp{
+        .alloc = alloc,
+        .shell = .{},
+        .statusline_context = true,
+    };
+    defer app.deinit();
+    try app.selected_model.appendSlice(alloc, "anthropic/claude-opus-4.8");
+
+    var upgrade_status_buf: [64]u8 = undefined;
+
+    var waiting_note_buf: [128]u8 = undefined;
+    const steering: SteeringProjection = .{};
+    _ = Runtime(CoordinatorTestApp).footerContext(
+        &app,
+        (&app).agent(),
+        &upgrade_status_buf,
+        &waiting_note_buf,
+        0,
+        &steering,
+    );
+
+    try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
+}
+
 test "core.app_render_runtime keeps Kimi fast indicator stable across catalog hydration" {
     const cases = [_]struct {
         model: []const u8,
@@ -5388,7 +5447,7 @@ test "core.app_render_runtime projects Opus 4.8 one million token context to foo
     const statusline = Runtime(CoordinatorTestApp).buildStatuslineItems(
         &app,
         (&app).agent(),
-        "anthropic/claude-opus-4.8",
+        model_capabilities.resolveForApp(CoordinatorTestApp, &app, "anthropic/claude-opus-4.8"),
     );
     try std.testing.expectEqual(@as(u64, 43_000), statusline.context_used);
     try std.testing.expectEqual(@as(?u32, 1_000_000), statusline.context_total);
@@ -5424,7 +5483,7 @@ test "core.app_render_runtime uses Gateway context window from resolved capabili
     const statusline = Runtime(CoordinatorTestApp).buildStatuslineItems(
         &app,
         (&app).agent(),
-        "provider/new-long-context",
+        model_capabilities.resolveForApp(CoordinatorTestApp, &app, "provider/new-long-context"),
     );
     try std.testing.expectEqual(@as(u64, 12_000), statusline.context_used);
     try std.testing.expectEqual(@as(?u32, 750_000), statusline.context_total);
