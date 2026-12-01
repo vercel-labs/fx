@@ -5411,7 +5411,7 @@ test "each write of a turn's pieces to a session log marks the turn saved" {
             fixture.workspace_root,
         ));
         defer finalization.deinit();
-        persistPromptBeforeCapture(&deps, &finalization, fixture.job(), &.{});
+        persistPromptAtStart(&deps, &finalization, fixture.job(), &.{});
         try std.testing.expectError(error.SessionCommitFailed, appendRunningToolCalls(&deps, &finalization, fixture.job(), &messages, &running));
         try std.testing.expect(!finalization.turn_saved);
     }
