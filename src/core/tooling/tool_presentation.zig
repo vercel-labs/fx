@@ -683,7 +683,8 @@ fn writeStreamedObject(alloc: Allocator, out: *std.ArrayList(u8), tape: *Streame
         try writeStreamedSeparator(alloc, out, tape, &first);
         try out.append(alloc, '"');
         try out.appendSlice(alloc, key);
-        try out.appendSlice(alloc, "\":");
+        try out.append(alloc, '"');
+        try writeStreamedColon(alloc, out, tape);
         try writeStreamedFiller(alloc, out, tape, level + 1);
     }
     if (named_at == streamed_filler_keys.len) try writeStreamedPairs(alloc, out, tape, &first, pairs);
@@ -695,7 +696,8 @@ fn writeStreamedPairs(alloc: Allocator, out: *std.ArrayList(u8), tape: *Streamed
         try writeStreamedSeparator(alloc, out, tape, first);
         try out.append(alloc, '"');
         try out.appendSlice(alloc, pair.key);
-        try out.appendSlice(alloc, "\":");
+        try out.append(alloc, '"');
+        try writeStreamedColon(alloc, out, tape);
         try out.appendSlice(alloc, pair.json);
     }
 }
@@ -706,8 +708,16 @@ fn writeStreamedSeparator(alloc: Allocator, out: *std.ArrayList(u8), tape: *Stre
     try out.appendSlice(alloc, streamed_spacing[tape.pick(streamed_spacing.len)]);
 }
 
+/// The `:` after a key, with the spacing JSON allows on either side of it.
+fn writeStreamedColon(alloc: Allocator, out: *std.ArrayList(u8), tape: *StreamedTape) !void {
+    try out.appendSlice(alloc, streamed_spacing[tape.pick(streamed_spacing.len)]);
+    try out.append(alloc, ':');
+    try out.appendSlice(alloc, streamed_spacing[tape.pick(streamed_spacing.len)]);
+}
+
 /// A filler value: a scalar, or a nested array or object while the depth allows.
 fn writeStreamedFiller(alloc: Allocator, out: *std.ArrayList(u8), tape: *StreamedTape, level: usize) Allocator.Error!void {
+    if (out.items.len > streamed_filler_limit) return out.appendSlice(alloc, "null");
     const choice = tape.pick(8);
     if (level <= streamed_filler_depth and choice == 0) return writeStreamedObject(alloc, out, tape, level, &no_pairs);
     if (level <= streamed_filler_depth and choice == 1) return writeStreamedArray(alloc, out, tape, level);
@@ -715,6 +725,7 @@ fn writeStreamedFiller(alloc: Allocator, out: *std.ArrayList(u8), tape: *Streame
 }
 
 fn writeStreamedArray(alloc: Allocator, out: *std.ArrayList(u8), tape: *StreamedTape, level: usize) Allocator.Error!void {
+    if (out.items.len > streamed_filler_limit) return out.appendSlice(alloc, "[]");
     try out.append(alloc, '[');
     const count = tape.pick(3);
     for (0..count) |index| {
@@ -783,20 +794,20 @@ fn expectedStreamedReadings(alloc: Allocator, root: std.json.ObjectMap) !Streame
     const scope = objectField(root, "request") orelse root;
     const arguments = objectField(root, "arguments");
     return .{
-        .agent = stringField(scope, "agent"),
-        .action = stringField(scope, "action"),
-        .path = stringField(root, "path"),
-        .query = stringField(root, "query"),
-        .url = stringField(root, "url"),
-        .run_path = if (arguments) |object| stringField(object, "path") else null,
-        .run_url = if (arguments) |object| stringField(object, "url") else null,
+        .agent = tool_args.optionalStringArg(scope, "agent"),
+        .action = tool_args.optionalStringArg(scope, "action"),
+        .path = tool_args.optionalStringArg(root, "path"),
+        .query = tool_args.optionalStringArg(root, "query"),
+        .url = tool_args.optionalStringArg(root, "url"),
+        .run_path = if (arguments) |object| tool_args.optionalStringArg(object, "path") else null,
+        .run_url = if (arguments) |object| tool_args.optionalStringArg(object, "url") else null,
         .toolbox = try expectedToolboxAction(alloc, root),
     };
 }
 
 fn expectedToolboxAction(alloc: Allocator, root: std.json.ObjectMap) !?[]const u8 {
     for ([_][]const u8{ "run", "search", "open" }) |key| {
-        const value = stringField(root, key) orelse continue;
+        const value = tool_args.optionalStringArg(root, key) orelse continue;
         if (std.mem.eql(u8, key, "search") and std.mem.trim(u8, value, " \t\r\n").len == 0) continue;
         return try std.mem.concat(alloc, u8, &.{ "{\"", key, "\":\"", value, "\"}" });
     }
@@ -807,14 +818,6 @@ fn objectField(object: std.json.ObjectMap, key: []const u8) ?std.json.ObjectMap 
     const value = object.get(key) orelse return null;
     return switch (value) {
         .object => |nested| nested,
-        else => null,
-    };
-}
-
-fn stringField(object: std.json.ObjectMap, key: []const u8) ?[]const u8 {
-    const value = object.get(key) orelse return null;
-    return switch (value) {
-        .string => |text| text,
         else => null,
     };
 }
@@ -865,7 +868,7 @@ fn checkDamagedStreamedArguments(alloc: Allocator, json: []const u8, damage_at: 
             if (damage_at) |at| try expectStreamedValueBefore(prefix, value, at);
         }
         try expectSafeToolboxValue(prefix, got.toolbox);
-        if (damage_at) |at| try expectToolboxValueBefore(prefix, got.toolbox, at);
+        if (damage_at) |at| try expectToolboxValueBefore(alloc, prefix, got.toolbox, at);
     }
 }
 
@@ -875,13 +878,15 @@ fn expectStreamedValueBefore(json: []const u8, value: ?[]const u8, damage_at: us
     try std.testing.expect(offset + slice.len < damage_at);
 }
 
-/// The toolbox copy is `{"key":"value"}`, so its pair is the text between the
-/// braces. The pair's closing quote must come before the damage.
-fn expectToolboxValueBefore(json: []const u8, owned: ?[]const u8, damage_at: usize) !void {
+/// The reader returns a value only once its closing quote has streamed in. So
+/// the value must be complete before the damage exactly when the reader, given
+/// the text cut at the damage, returns the same value. The copy is not in the
+/// text as written, because the text may space its colon.
+fn expectToolboxValueBefore(alloc: Allocator, json: []const u8, owned: ?[]const u8, damage_at: usize) !void {
     const result = owned orelse return;
-    const pair = result[1 .. result.len - 1];
-    const at = std.mem.find(u8, json, pair) orelse return error.TestUnexpectedResult;
-    try std.testing.expect(at + pair.len - 1 < damage_at);
+    const before = try toolboxStreamedAction(alloc, json[0..@min(damage_at, json.len)]);
+    defer if (before) |bytes| alloc.free(bytes);
+    try std.testing.expectEqualStrings(result, before orelse return error.TestUnexpectedResult);
 }
 
 /// Whether `index` lies outside every string in `json`, so a closer there is structural.
@@ -951,6 +956,17 @@ fn flipStreamedCloser(bytes: []u8, tape: *StreamedTape) ?usize {
     return null;
 }
 
+/// The raw fuzz bytes are no call, so no value is expected. Each reader may
+/// return only a safe slice of them.
+fn checkRawStreamedArguments(alloc: Allocator, bytes: []const u8) !void {
+    var got = try readStreamedReadings(alloc, bytes);
+    defer got.deinit(alloc);
+    for ([_]?[]const u8{ got.agent, got.action, got.path, got.query, got.url, got.run_path, got.run_url }) |value| {
+        try expectSafeStreamedValue(bytes, value);
+    }
+    try expectSafeToolboxValue(bytes, got.toolbox);
+}
+
 fn fuzzStreamedArguments(_: void, smith: *std.testing.Smith) !void {
     var buffer: [1024]u8 = undefined;
     const len = smith.slice(&buffer);
@@ -960,6 +976,7 @@ fn fuzzStreamedArguments(_: void, smith: *std.testing.Smith) !void {
     defer text.deinit(alloc);
     try writeStreamedArguments(alloc, &text, &tape);
     try checkStreamedArguments(alloc, text.items);
+    try checkRawStreamedArguments(alloc, buffer[0..len]);
     if (tape.pick(4) != 0) return;
     var damaged: std.ArrayList(u8) = .empty;
     defer damaged.deinit(alloc);
