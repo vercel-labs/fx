@@ -1107,9 +1107,10 @@ test "every saved input of the OAuth answers target holds the length of the body
 }
 
 /// What a token endpoint's answer can make the engine say or do, whatever its bytes and status: every reader
-/// returns, `tokenFailure` shows an error code only when it is printable, and `refreshRefusal` refuses a refresh only
-/// with one of fx's own codes, at the status it was given and a status that can refuse, and with a code that
-/// `tokenFailure` shows too. `error_description` is not part of it: every surface that shows it escapes it.
+/// returns, `tokenFailure` shows the answer's error code exactly when it is non-empty and printable, and otherwise
+/// one of fx's own phrases, and `refreshRefusal` refuses a refresh only with one of fx's own codes, at the status it
+/// was given and a status that can refuse, and with a code that `tokenFailure` shows too. `error_description` is
+/// not part of it: every surface that shows it escapes it.
 fn fuzzOauthAnswers(_: void, smith: *testing.Smith) anyerror!void {
     const oauth = mcp.auth.oauth;
     var buffer: [1024]u8 = undefined;
@@ -1125,11 +1126,22 @@ fn fuzzOauthAnswers(_: void, smith: *testing.Smith) anyerror!void {
         error.OutOfMemory => return err,
     };
     const words = try oauth.tokenFailure(a, status, body);
-    // Every phrase of fx's own starts with "its "; anything else is the server's code, up to its description.
-    if (!std.mem.startsWith(u8, words, "its ")) {
-        const code_part = words[0 .. std.mem.find(u8, words, ": ") orelse words.len];
-        try testing.expect(code_part.len != 0);
-        for (code_part) |byte| try testing.expect(byte >= 0x20 and byte != 0x7f);
+    // The answer's own code, read from the body as `tokenFailure` reads it. A code may hold ": " or start with
+    // "its ", so the words alone cannot say where it ends.
+    var fields: [4]?[]const u8 = .{ null, null, null, null };
+    const json = if (wire.objectFields(body, &.{ "error", "error_description", "token_type", "access_token" }, &fields)) true else |_| false;
+    const code: ?[]const u8 = if (!json) null else if (fields[0]) |raw| try wire.decodeString(a, raw) else null;
+    const shown = if (code) |c| c.len != 0 and for (c) |byte| {
+        if (byte < 0x20 or byte == 0x7f) break false;
+    } else true else false;
+    if (shown) {
+        // The code, then its description after ": " when there is one.
+        try testing.expect(std.mem.startsWith(u8, words, code.?));
+        const rest = words[code.?.len..];
+        try testing.expect(rest.len == 0 or std.mem.startsWith(u8, rest, ": "));
+    } else {
+        // Every phrase of fx's own starts with "its ".
+        try testing.expect(std.mem.startsWith(u8, words, "its "));
     }
     const refusal = oauth.refreshRefusal(status, body) orelse return;
     try testing.expectEqual(status, refusal.status);
