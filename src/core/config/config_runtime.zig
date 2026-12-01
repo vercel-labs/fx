@@ -2551,7 +2551,7 @@ fn parseShortcutsSetting(alloc: Allocator, settings: *Settings, value: std.json.
 
 /// `shortcuts`, `shortcuts.<chord>`, or `shortcuts.<chord>.<field>`, with the
 /// user's text bounded and made printable so it can't write control bytes. A
-/// reserved chord adds the chord module's reason after `; `.
+/// reserved chord or a refused command adds its reason after `; `.
 fn shortcutProblemKey(alloc: Allocator, problem: shortcut_rules.Problem) ![]u8 {
     var chord_buffer: [max_shortcut_problem_bytes]u8 = undefined;
     var field_buffer: [max_shortcut_problem_bytes]u8 = undefined;
