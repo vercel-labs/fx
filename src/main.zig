@@ -13044,7 +13044,8 @@ test "a typed query menu's query never becomes the draft when another surface re
 
 test "Ctrl+C or Ctrl+D that closes a query menu or help traces the close once, with its own reason" {
     const alloc = std.testing.allocator;
-    const Menu = enum { help, settings, model, mcp, command_skills, session_picker };
+    // `settings_with_model` is `/settings` with its `/model` list open.
+    const Menu = enum { help, settings, settings_with_model, model, mcp, command_skills, session_picker };
     const Key = struct { bytes: []const u8, reason: []const u8, query: []const u8 };
     // Ctrl+D closes a menu only over an empty query; with text it deletes.
     const keys = [_]Key{
@@ -13074,6 +13075,10 @@ test "Ctrl+C or Ctrl+D that closes a query menu or help traces the close once, w
             switch (menu) {
                 .help => app.input_runtime.openHelpMenu(),
                 .settings => app.input_runtime.settings_menu.open(),
+                .settings_with_model => {
+                    app.input_runtime.settings_menu.open();
+                    app.model_cache.menu.active = true;
+                },
                 .model => app.model_cache.menu.active = true,
                 .mcp => app.mcp.openHostMenu(),
                 .command_skills => {
@@ -13103,6 +13108,7 @@ test "Ctrl+C or Ctrl+D that closes a query menu or help traces the close once, w
                 switch (menu) {
                     .help => "help",
                     .settings => "settings",
+                    .settings_with_model => "settings,model",
                     .model => "model",
                     .mcp => "mcp",
                     .command_skills => "skills",

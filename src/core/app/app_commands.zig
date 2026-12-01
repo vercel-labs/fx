@@ -1498,17 +1498,21 @@ pub fn Handlers(comptime App: type) type {
         /// `agent` is the agent whose session picker counts, of any runtime's
         /// agent type; an app without session pickers passes `{}`.
         pub fn closeQueryMenus(app: *App, agent: anytype, reason: []const u8) bool {
-            var query_menu: ?[]const u8 = null;
+            // `/settings` can hold an open `/model` list, so more than one can close.
+            var closed: [5][]const u8 = undefined;
+            var closed_count: usize = 0;
             if (comptime @hasField(App, "input_runtime") and @hasField(@TypeOf(app.input_runtime), "settings_menu")) {
                 if (app.input_runtime.settings_menu.active) {
                     app.input_runtime.settings_menu.close();
-                    query_menu = "settings";
+                    closed[closed_count] = "settings";
+                    closed_count += 1;
                 }
             }
             if (comptime @hasField(App, "model_cache")) {
                 if (app.model_cache.menu.active) {
                     app.model_cache.closeMenu();
-                    query_menu = "model";
+                    closed[closed_count] = "model";
+                    closed_count += 1;
                 }
             }
             if (comptime @hasField(App, "mcp") and
@@ -1517,23 +1521,32 @@ pub fn Handlers(comptime App: type) type {
             {
                 if (app.mcp.hostMenuActive()) {
                     app.mcp.closeHostMenu();
-                    query_menu = "mcp";
+                    closed[closed_count] = "mcp";
+                    closed_count += 1;
                 }
             }
             if (comptime @hasField(App, "skills")) {
                 if (app.skills.menu.active and !app.skills.menu.origin.isMention()) {
                     app.skills.closeMenu();
-                    query_menu = "skills";
+                    closed[closed_count] = "skills";
+                    closed_count += 1;
                 }
             }
             if (comptime agents.hasAgentField(App, "session_persistence")) {
                 if (agent.session_persistence.session_picker.active) {
                     app_session_runtime.Runtime(App).cancelSessionPickerToComposer(app, agent);
-                    query_menu = "sessions";
+                    closed[closed_count] = "sessions";
+                    closed_count += 1;
                 }
             }
-            const menu = query_menu orelse return false;
-            clearClosedMenuQuery(app, reason, menu);
+            if (closed_count == 0) return false;
+            var names_buf: [64]u8 = undefined;
+            var names: std.Io.Writer = .fixed(&names_buf);
+            for (closed[0..closed_count], 0..) |name, index| {
+                if (index > 0) names.writeByte(',') catch {};
+                names.writeAll(name) catch {};
+            }
+            clearClosedMenuQuery(app, reason, names.buffered());
             return true;
         }
 
