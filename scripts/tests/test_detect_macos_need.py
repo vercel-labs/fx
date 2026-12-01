@@ -343,6 +343,31 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
             "run_id": "9008",
             "head_repo": "contributor/fx",
             "repository": "vercel-labs/fx",
+            "state": "open",
+            "should_dispatch": False,
+        },
+        {
+            "name": "labeled ci:macos deleted fork",
+            "action": "labeled",
+            "label": "ci:macos",
+            "pr_number": "42",
+            "ref": "refs/pull/42/merge",
+            "run_id": "9010",
+            "head_repo": None,
+            "repository": "vercel-labs/fx",
+            "state": "open",
+            "should_dispatch": False,
+        },
+        {
+            "name": "labeled ci:macos on closed or merged PR",
+            "action": "labeled",
+            "label": "ci:macos",
+            "pr_number": "42",
+            "ref": "refs/pull/42/merge",
+            "run_id": "9011",
+            "head_repo": "vercel-labs/fx",
+            "repository": "vercel-labs/fx",
+            "state": "closed",
             "should_dispatch": False,
         },
     )
@@ -410,6 +435,7 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
                     "github.event.action": case["action"],
                     "github.event.label.name": case["label"],
                     "github.event.pull_request.number": case["pr_number"],
+                    "github.event.pull_request.state": case.get("state", "open"),
                     "github.event.pull_request.head.repo.full_name": case.get("head_repo"),
                     "github.repository": case.get("repository"),
                     "github.ref": case["ref"],
@@ -623,6 +649,9 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
 
     def test_f_label_workflow_dispatches_only_for_ci_macos_on_same_repo(self) -> None:
         lines = self._workflow_lines("macos-label.yml")
+        workflow_text = "\n".join(lines)
+        self.assertIn("  pull_request:", lines)
+        self.assertNotIn("pull_request_target", workflow_text)
         self.assertIn("    types: [labeled]", lines)
         self.assertIn("  actions: write", lines)
         self.assertIn("  contents: read", lines)
@@ -638,6 +667,8 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
                 )
 
         dispatch_text = "\n".join(self._job_lines(lines, "dispatch"))
+        self.assertIn("GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}", dispatch_text)
+        self.assertIn("HEAD_REF: ${{ github.event.pull_request.head.ref }}", dispatch_text)
         self.assertIn("gh workflow run macos.yml", dispatch_text)
         self.assertIn("-R \"$GITHUB_REPOSITORY\"", dispatch_text)
         self.assertIn("--ref \"$HEAD_REF\"", dispatch_text)
