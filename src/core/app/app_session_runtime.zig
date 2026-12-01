@@ -3180,6 +3180,10 @@ pub fn Runtime(comptime App: type) type {
             cancelSessionPicker(app, agent);
             if (comptime !agents.hasAgentField(App, "session")) return;
             if (agent.session_persistence.v2 != null) return;
+            // A conversation that saves no session stays as it was: only a
+            // startup picker, before any conversation began, opens the
+            // instance's first one.
+            if (agent.session_persistence.conversation != 0) return;
             // With no session yet, this is the one the instance opens with.
             beginInstanceSession(app, agent) catch |err| {
                 debug_trace.logf(
@@ -11288,6 +11292,38 @@ test "canceling a startup session picker starts a writable fresh session" {
 
     try std.testing.expect(!app.agent().session_persistence.session_picker.active);
     try std.testing.expect(app.agent().session_persistence.v2 != null);
+}
+
+test "canceling the picker in a conversation that saves no session keeps that conversation" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    // A conversation began but saved no session, as after a /new whose
+    // session could not be created.
+    app.agent().session_persistence.conversation = 1;
+    try Runtime(TestApp).openSessionPicker(&app, (&app).agent());
+    try std.testing.expect(app.agent().session_persistence.session_picker.active);
+    try std.testing.expect(app.agent().session_persistence.v2 == null);
+
+    Runtime(TestApp).cancelSessionPickerToComposer(&app, (&app).agent());
+
+    try std.testing.expect(!app.agent().session_persistence.session_picker.active);
+    try std.testing.expect(app.agent().session_persistence.v2 == null);
+    try std.testing.expectEqual(@as(u64, 1), app.agent().session_persistence.conversation);
 }
 
 test "a resumed session's subagent host finds abandoned child work interrupted" {
