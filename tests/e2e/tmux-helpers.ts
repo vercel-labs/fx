@@ -842,12 +842,31 @@ export class TmuxSession {
   readonly name: string;
   private readonly socketName?: string;
   private readonly exitStatusPath: string;
+  private readonly stderrPath?: string;
   private killed = false;
 
-  private constructor(name: string, exitStatusPath: string, socketName?: string) {
+  private constructor(name: string, exitStatusPath: string, socketName?: string, stderrPath?: string) {
     this.name = name;
     this.exitStatusPath = exitStatusPath;
     this.socketName = socketName;
+    this.stderrPath = stderrPath;
+  }
+
+  /** Why a wait saw nothing: when the session is gone, the program's exit status and the end of its stderr. */
+  private endedNote(): string {
+    if (this.isAlive()) return "";
+    let status = "not recorded";
+    try {
+      status = readFileSync(this.exitStatusPath, "utf8").trim() || status;
+    } catch {}
+    let stderrTail = "";
+    if (this.stderrPath) {
+      try {
+        stderrTail = readFileSync(this.stderrPath, "utf8").slice(-2000);
+      } catch {}
+    }
+    return `\nThe tmux session has ended; its program's exit status: ${status}.` +
+      (this.stderrPath ? `\nIts stderr (last 2000 bytes):\n${stderrTail}` : "");
   }
 
   static async create(opts?: {
@@ -1083,7 +1102,7 @@ export class TmuxSession {
       rmSync(exitStatusPath, { force: true });
       throw err;
     }
-    const session = new TmuxSession(name, exitStatusPath, resolvedSocketName);
+    const session = new TmuxSession(name, exitStatusPath, resolvedSocketName, stderrPath);
     liveSessions.add(session);
     try {
       for (const key of CREDENTIAL_ENV_KEYS) {
@@ -1577,7 +1596,7 @@ export class TmuxSession {
       await sleep(25);
     }
     throw new Error(
-      `Timed out waiting for pane predicate in ${this.name}.\nLast pane:\n${lastPane}`,
+      `Timed out waiting for pane predicate in ${this.name}.\nLast pane:\n${lastPane}${this.endedNote()}`,
     );
   }
 
