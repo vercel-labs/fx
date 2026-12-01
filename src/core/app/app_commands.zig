@@ -1488,6 +1488,9 @@ pub fn Handlers(comptime App: type) type {
 
         /// Closes every footer menu and panel, so another can open in its place.
         pub fn closeFooterMenus(app: *App) void {
+            // The session picker is a footer menu too, and its open is dropped
+            // with it (`tests/tla/session_picker/SessionOpen.tla` SwitchAway).
+            if (comptime @hasDecl(App, "closeSessionMenu")) app.closeSessionMenu(agents.screenAgentOf(app));
             if (comptime @hasField(App, "skills")) app.skills.closeMenu();
             if (comptime @hasField(App, "model_cache")) app.model_cache.closeMenu();
             closeHelpMenuIfPresent(app);

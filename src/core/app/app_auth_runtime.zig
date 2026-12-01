@@ -28,6 +28,7 @@ const token_pass_check = @import("token_pass_check.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const picker_state = @import("../input/picker_state.zig");
 const provider_picker_runtime = @import("provider_picker_runtime.zig");
+const input_completion_runtime = @import("input_completion_runtime.zig");
 const types = @import("../shared/types.zig");
 
 fn oauthAuthEnabled(comptime App: type) bool {
@@ -2696,8 +2697,13 @@ pub fn Runtime(comptime App: type) type {
             const source = app.auth.credentialSource() orelse return;
             debug_trace.logf("auth", "request waits for sign-in source={t}", .{source});
             switch (source) {
-                .fx_login, .chatgpt_subscription, .grok_subscription, .google_subscription => closeSessionPickerForSignIn(app),
-                .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key, .host_managed, .configured => {},
+                .fx_login, .chatgpt_subscription, .grok_subscription, .google_subscription => {},
+                .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key, .host_managed, .configured => return,
+            }
+            // The sign-in picker takes the footer and Enter, as every picker
+            // a worker or a card opens does, the session picker's open too.
+            if (comptime @hasField(App, "input_runtime")) {
+                input_completion_runtime.CompletionRuntime(App).closeComposerMenusForPicker(app, "recovery_sign_in");
             }
             switch (source) {
                 .fx_login => try beginSignIn(app, agent, false),
@@ -2706,15 +2712,6 @@ pub fn Runtime(comptime App: type) type {
                 .google_subscription => try beginGoogleSignIn(app, agent),
                 .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key, .host_managed, .configured => {},
             }
-        }
-
-        /// The sign-in picker takes the footer and Enter, as the model picker
-        /// a card opens does (`closeComposerMenusForPicker`), so the session
-        /// picker on screen closes and drops its open first. A sign-in opened
-        /// for a hidden subagent's request shows on the instance on screen.
-        fn closeSessionPickerForSignIn(app: *App) void {
-            if (comptime !@hasDecl(App, "closeSessionMenu")) return;
-            app.closeSessionMenu(if (app.agent_on_screen) |child| &child.agent else &app.main_agent);
         }
 
         /// The request that waits for a sign-in took a login another fx
