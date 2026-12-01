@@ -3663,6 +3663,74 @@ test "FXC-2113: a shell placement refusal gives the plain provider reason as dis
     try std.testing.expectEqualStrings(tool_admission.refusal_prefix ++ "the sandbox provider cannot be used: fx-test \"reason", plain);
 }
 
+test "FXC-2621: a settings read refusal fills the display sink with the plain settings path" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home_name = "bad\x1b[31m\x07\n\"home";
+    try tmp.dir.createDirPath(io_mod.getIo(), home_name ++ "/sandbox");
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = home_name ++ "/sandbox/config.json", .data = remote_rule_config });
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = home_name ++ "/settings.json", .data = "{" });
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx_home = try io_mod.dirRealpathAlloc(arena, tmp.dir, home_name);
+    const policy = try sandbox_runner.load(std.testing.allocator, fx_home, "/Users/example", "/usr/bin:/bin");
+    defer policy.destroy();
+    policy.remote_host.env = .{ .vercel_token = remote_test_token, .home = "/Users/example" };
+    try primeRemoteLoginUser(policy);
+    var display: ?[]u8 = null;
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = arena,
+        .sandbox_policy = policy,
+        .workspace_root = "/Users/example/work",
+        .mcp_input_responder = form_responder,
+        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
+        .display_output_sink = &display,
+    };
+    const text = (try remoteSetupRefusal(ctx, arena, "zig build test", .remote)) orelse return error.TestExpectedRefusal;
+    try std.testing.expect(std.mem.find(u8, text, "could not read settings ") != null);
+    try std.testing.expect(std.mem.find(u8, text, "bad\\x1b[31m\\x07\\x0a&quot;home/settings.json") != null);
+    try std.testing.expect(std.mem.findScalar(u8, text, 0x1b) == null);
+    const plain = display orelse return error.TestExpectedDisplay;
+    try std.testing.expect(std.mem.find(u8, plain, "could not read settings ") != null);
+    try std.testing.expect(std.mem.find(u8, plain, "bad\\x1b[31m\\x07\\x0a\"home/settings.json") != null);
+    try std.testing.expect(std.mem.findScalar(u8, plain, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, plain, 0x07) == null);
+    try std.testing.expect(std.mem.findScalar(u8, plain, '\n') == null);
+}
+
+test "FXC-2621: an ensureRemote refusal fills the display sink with the plain workspace folder" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const policy = try loadRemoteSetupPolicy(std.testing.allocator, tmp.dir, remote_rule_config);
+    defer policy.destroy();
+    try primeRemoteLoginUser(policy);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io_mod.getIo(), "work");
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, "work");
+    const missing_root = try arena.print("{s}/bad\x1b[31m\x07\n\"ws", .{root});
+    var display: ?[]u8 = null;
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = arena,
+        .sandbox_policy = policy,
+        .workspace_root = missing_root,
+        .mcp_input_responder = form_responder,
+        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
+        .display_output_sink = &display,
+    };
+    const text = (try remoteSetupRefusal(ctx, arena, "zig build test", .remote)) orelse return error.TestExpectedRefusal;
+    try std.testing.expect(std.mem.find(u8, text, "the workspace folder ") != null);
+    try std.testing.expect(std.mem.find(u8, text, "bad\\x1b[31m\\x07\\x0a&quot;ws could not be resolved") != null);
+    try std.testing.expect(std.mem.findScalar(u8, text, 0x1b) == null);
+    const plain = display orelse return error.TestExpectedDisplay;
+    try std.testing.expect(std.mem.find(u8, plain, "bad\\x1b[31m\\x07\\x0a\"ws could not be resolved") != null);
+    try std.testing.expect(std.mem.findScalar(u8, plain, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, plain, 0x07) == null);
+    try std.testing.expect(std.mem.findScalar(u8, plain, '\n') == null);
+}
+
 test "a run whose provider failed to prepare is refused, and starts nothing" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

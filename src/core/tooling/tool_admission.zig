@@ -3123,58 +3123,34 @@ pub fn placeErrorText(
 ) Allocator.Error!model_context_encoding.ModelAndDisplay {
     switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.SandboxConfigInvalid => return try refusalTexts(
+        error.SandboxConfigInvalid => return try model_context_encoding.formatModelAndDisplay(
             arena,
             "{s}{f}{s}",
             .{ refusal_prefix, model_context_encoding.scalar(sandbox.message()), invalid_config_suffix },
-            .{ refusal_prefix, text_utils.terminalSafe(sandbox.message()), invalid_config_suffix },
         ),
         error.SandboxLoginMissing => return .{ .model = try arena.dupe(u8, sandbox_policy.login_missing_text) },
         error.SandboxRunnerNotPrepared => return .{ .model = try arena.dupe(u8, runner_not_prepared_text) },
         error.RemoteRunnerUnavailable => return .{ .model = try arena.dupe(u8, refusal_prefix ++ "remote runners are not available in this host.") },
-        error.SandboxWorkspaceUnresolved => return try refusalTexts(
+        error.SandboxWorkspaceUnresolved => return try model_context_encoding.formatModelAndDisplay(
             arena,
             "{s}the workspace folder {f} could not be resolved: {f}",
             .{ refusal_prefix, model_context_encoding.scalar(refusal.path), model_context_encoding.scalar(refusal.detail) },
-            .{ refusal_prefix, text_utils.terminalSafe(refusal.path), text_utils.terminalSafe(refusal.detail) },
         ),
-        error.SandboxStateUnavailable => return try refusalTexts(
+        error.SandboxStateUnavailable => return try model_context_encoding.formatModelAndDisplay(
             arena,
             "{s}the sandbox state folder {f} could not be created: {f}",
             .{ refusal_prefix, model_context_encoding.scalar(refusal.path), model_context_encoding.scalar(refusal.detail) },
-            .{ refusal_prefix, text_utils.terminalSafe(refusal.path), text_utils.terminalSafe(refusal.detail) },
         ),
         error.SandboxProviderUnavailable => {
             if (tty) return .{ .model = try arena.dupe(u8, refusal_prefix ++ tty_sandbox_reason) };
             const reason = if (refusal.reason.len > 0) refusal.reason else sandbox.message();
-            return try refusalTexts(
+            return try model_context_encoding.formatModelAndDisplay(
                 arena,
                 "{s}the sandbox provider cannot be used: {f}",
                 .{ refusal_prefix, model_context_encoding.scalar(reason) },
-                .{ refusal_prefix, text_utils.terminalSafe(reason) },
             );
         },
     }
-}
-
-/// A refusal's two texts: the model's, with each outside value encoded as a
-/// scalar, and the person's, with quotes as written and control bytes as
-/// visible escapes, since the TUI and ACP show it as it is. The display text is
-/// null when the two match.
-fn refusalTexts(
-    arena: Allocator,
-    comptime fmt: []const u8,
-    model_args: anytype,
-    display_args: anytype,
-) Allocator.Error!model_context_encoding.ModelAndDisplay {
-    const model = try arena.print(fmt, model_args);
-    errdefer arena.free(model);
-    const display = try arena.print(fmt, display_args);
-    if (std.mem.eql(u8, model, display)) {
-        arena.free(display);
-        return .{ .model = model, .display = null };
-    }
-    return .{ .model = model, .display = display };
 }
 
 /// A placement the policy gives now, with the reason the request did not decide it.
