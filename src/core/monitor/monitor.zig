@@ -457,7 +457,9 @@ pub const Registry = struct {
     }
 
     /// Monitors of a session that is no longer open. Free with `freeDeparted`.
-    pub const Departed = struct { session: []u8, ids: [][]u8 };
+    /// The monitors of the conversation that closed, and its session; a
+    /// conversation that saved no session has none.
+    pub const Departed = struct { session: ?[]u8, ids: [][]u8 };
 
     /// What `followSession` saw: the monitors of the session that closed, if
     /// any ran, and whether another session opened, whichever way it opened
@@ -465,7 +467,7 @@ pub const Registry = struct {
     pub const Followed = struct { departed: ?Departed = null, opened: bool = false };
 
     pub fn freeDeparted(self: *Registry, departed: Departed) void {
-        self.alloc.free(departed.session);
+        if (departed.session) |session| self.alloc.free(session);
         for (departed.ids) |id| self.alloc.free(id);
         self.alloc.free(departed.ids);
     }
@@ -484,9 +486,11 @@ pub const Registry = struct {
         const replacement: ?[]u8 = if (id) |open| try self.alloc.dupe(u8, open) else null;
         errdefer if (replacement) |value| self.alloc.free(value);
         var departed: ?Departed = null;
-        if (self.session != null and self.items.items.len > 0) {
-            const old = try self.alloc.dupe(u8, self.session.?);
-            errdefer self.alloc.free(old);
+        // Monitors belong to the conversation that started them, even one
+        // that saved no session.
+        if (self.items.items.len > 0) {
+            const old: ?[]u8 = if (self.session) |known| try self.alloc.dupe(u8, known) else null;
+            errdefer if (old) |value| self.alloc.free(value);
             const ids = try self.alloc.alloc([]u8, self.items.items.len);
             var copied: usize = 0;
             errdefer {
@@ -667,7 +671,7 @@ test "a session that leaves for none drops its restart note and hands back its m
     try std.testing.expect(!left.opened);
     const departed = left.departed.?;
     defer registry.freeDeparted(departed);
-    try std.testing.expectEqualStrings("crashed", departed.session);
+    try std.testing.expectEqualStrings("crashed", departed.session.?);
     try std.testing.expectEqual(@as(usize, 1), departed.ids.len);
     try std.testing.expect(registry.takeRestartNote(10_000) == null);
     try std.testing.expect(registry.session == null);
@@ -676,6 +680,22 @@ test "a session that leaves for none drops its restart note and hands back its m
     try std.testing.expect(!still.opened and still.departed == null);
     // The same session opening again counts as opening.
     try std.testing.expect((try registry.followSession("crashed")).opened);
+}
+
+test "monitors started with no session stop when a saved session opens" {
+    var registry: Registry = .{ .alloc = std.testing.allocator };
+    defer registry.deinit();
+    // A conversation that saves no session starts a monitor.
+    try std.testing.expect(!(try registry.followSession(null)).opened);
+    try registry.add("shell-1", "ci", "true");
+    const opened = try registry.followSession("resumed");
+    try std.testing.expect(opened.opened);
+    const departed = opened.departed.?;
+    defer registry.freeDeparted(departed);
+    try std.testing.expect(departed.session == null);
+    try std.testing.expectEqual(@as(usize, 1), departed.ids.len);
+    try std.testing.expectEqualStrings("shell-1", departed.ids[0]);
+    try std.testing.expectEqual(@as(usize, 0), registry.count());
 }
 
 test "the restart note is kept once and replaced by a newer one" {
@@ -744,7 +764,7 @@ test "a switch to another session hands back the monitors of the old one" {
     try std.testing.expect(switched.opened);
     const departed = switched.departed.?;
     defer registry.freeDeparted(departed);
-    try std.testing.expectEqualStrings("one", departed.session);
+    try std.testing.expectEqualStrings("one", departed.session.?);
     try std.testing.expectEqual(@as(usize, 2), departed.ids.len);
     try std.testing.expectEqualStrings("shell-1", departed.ids[0]);
     try std.testing.expectEqual(@as(usize, 0), registry.count());
