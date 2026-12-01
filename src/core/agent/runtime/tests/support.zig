@@ -745,6 +745,10 @@ pub const FakeAgentRuntimeDeps = struct {
     /// until its end (`session_log_turns`), counting the pieces it takes.
     enable_session_log: bool = false,
     session_log_pieces: usize = 0,
+    /// Wires `save_prompt_images`, counting the saves: a session writes each
+    /// prompt image before the request, which opens an image turn on disk.
+    enable_prompt_image_save: bool = false,
+    prompt_image_saves: usize = 0,
     /// How many times the turn was marked as yielded (`mark_turn_yielded`).
     turn_yielded_marks: usize = 0,
     /// The host marks a yielded turn; false is a host that saves no session.
@@ -942,6 +946,7 @@ pub const FakeAgentRuntimeDeps = struct {
             .save_recovery_record = if (self.enable_recovery_record) saveRecoveryRecord else null,
             .append_turn_piece = if (self.enable_session_log) appendSessionLogPiece else null,
             .session_log_turns = self.enable_session_log,
+            .save_prompt_images = if (self.enable_prompt_image_save) savePromptImages else null,
             .mark_turn_yielded = if (self.enable_turn_yield_marks) markTurnYielded else null,
             .hold_for_restart = if (self.restart_hold_end != null) holdForRestart else null,
             .available_model_capabilities = availableModelCapabilities,
@@ -1155,6 +1160,11 @@ pub const FakeAgentRuntimeDeps = struct {
     fn appendSessionLogPiece(raw: *anyopaque, _: runtime_deps.TurnProgress) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         self.session_log_pieces += 1;
+    }
+
+    fn savePromptImages(raw: *anyopaque, _: Allocator, _: []types.ImageAttachment) !void {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        self.prompt_image_saves += 1;
     }
 
     fn saveRecoveryRecord(raw: *anyopaque, write: types.RecoveryRecordWrite) !bool {
