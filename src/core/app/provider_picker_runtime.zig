@@ -13,7 +13,10 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
+const config_runtime = @import("../config/config_runtime.zig");
+const configured_provider = @import("../config/configured_provider.zig");
 const credentials = @import("../auth/credentials.zig");
+const mod_manifest = @import("../mods/manifest.zig");
 const provider_catalog = @import("../auth/provider_catalog.zig");
 const provider_picker_catalog = @import("../auth/provider_picker_catalog.zig");
 const model_provider = @import("../config/model_provider.zig");
@@ -23,9 +26,11 @@ const runtime_profile = @import("../hosts/runtime_profile.zig");
 const app_auth_runtime = @import("app_auth_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const provider_runtime = @import("provider_runtime.zig");
+const types = @import("../shared/types.zig");
 
 const ProviderPickerStage = picker_state.ProviderPickerStage;
 const max_options = provider_picker_catalog.max_column_options;
+const max_configured_annotation_bytes = "mod ".len + mod_manifest.max_name_bytes + " · current".len;
 
 /// Scratch for one column: stack-local in key handlers, container-retained in
 /// the render path. Team labels borrow from the auth runtime's team list, so
@@ -37,6 +42,8 @@ pub const ColumnBuffer = struct {
     /// Backing bytes for the API key column, whose single row is composed per
     /// frame rather than picked from a list.
     field: [provider_picker_catalog.max_key_field_bytes]u8 = undefined,
+    /// Backing bytes for configured connection annotations (`mod <name>`).
+    configured_annotations: [configured_provider.max_providers][max_configured_annotation_bytes]u8 = undefined,
 };
 
 /// Hosts without a composer, an auth runtime, a provider selection, or native
@@ -91,6 +98,20 @@ pub fn Runtime(comptime App: type) type {
                         const is_current = id.eql(active_provider) and
                             model_provider.authorizesCredential(id, app.auth.credentialSource());
                         column.annotations[i] = providerAnnotation(id, is_current, app.auth.credentialSource());
+                    }
+                    if (comptime @hasField(App, "provider_selection")) {
+                        for (app.provider_selection.definitions.definitions, 0..) |definition, def_index| {
+                            if (count >= max_options or def_index >= column.configured_annotations.len) break;
+                            column.labels[count] = definition.id;
+                            const is_current = active_provider == .configured and
+                                std.mem.eql(u8, active_provider.label(), definition.id);
+                            column.annotations[count] = configuredProviderAnnotation(
+                                &column.configured_annotations[def_index],
+                                definition.mod_name,
+                                is_current,
+                            );
+                            count += 1;
+                        }
                     }
                 },
                 .method => {
@@ -291,18 +312,20 @@ pub fn Runtime(comptime App: type) type {
 
             switch (query.stage) {
                 .provider => {
-                    const provider = provider_catalog.parse(selected) orelse return false;
-                    if (provider_picker_catalog.providerMethods(provider).len == 0) {
-                        try commit(app, .{ .provider = provider });
+                    if (provider_catalog.parse(selected)) |provider| {
+                        if (provider_picker_catalog.providerMethods(provider).len == 0) {
+                            try commit(app, .{ .provider = provider });
+                            return true;
+                        }
+                        // Nothing is applied yet: the provider is only a heading
+                        // until the method, and then the team, are chosen too.
+                        const slug = provider_catalog.find(provider).slug;
+                        try setComposerText(app, "{s}{s} ", .{ query.prefix, slug });
+                        try app.input_runtime.picker.beginProviderPickerFlow(app.alloc, slug, "", .method);
+                        app.shell.render_requests.request(.footer);
                         return true;
                     }
-                    // Nothing is applied yet: the provider is only a heading
-                    // until the method, and then the team, are chosen too.
-                    const slug = provider_catalog.find(provider).slug;
-                    try setComposerText(app, "{s}{s} ", .{ query.prefix, slug });
-                    try app.input_runtime.picker.beginProviderPickerFlow(app.alloc, slug, "", .method);
-                    app.shell.render_requests.request(.footer);
-                    return true;
+                    return try submitConfiguredProvider(app, selected);
                 },
                 .method => {
                     const method = provider_picker_catalog.parseMethod(selected) orelse return false;
@@ -479,6 +502,111 @@ pub fn Runtime(comptime App: type) type {
             app.input_runtime.picker.clearProviderPickerFlow();
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
             app.shell.render_requests.request(.footer);
+        }
+
+        fn submitConfiguredProvider(app: *App, selected: []const u8) !bool {
+            if (comptime !@hasField(App, "provider_selection")) return false;
+            const definition = app.provider_selection.definitions.get(selected) orelse return false;
+            const raw_id = model_provider.parse(definition.id) orelse return false;
+            const bound = raw_id.bind(app.provider_selection.definitions) catch return false;
+
+            const workspace_root = if (comptime @hasField(App, "workspace_root")) app.workspace_root else ".";
+            var settings = config_runtime.loadMergedSettings(app.alloc, workspace_root) catch |err| {
+                debug_trace.logf("provider", "configured switch settings load failed err={s}", .{@errorName(err)});
+                app.input_runtime.picker.clearProviderPickerFlow();
+                app.input_runtime.inputResetState().clearCurrent(app.alloc);
+                try writeProviderNotice(app, .{
+                    .topic = "provider",
+                    .tone = .@"error",
+                    .body = "Could not load the saved provider selection. The current provider is unchanged.",
+                });
+                app.shell.render_requests.request(.footer);
+                return true;
+            };
+            defer settings.deinit(app.alloc);
+
+            const model = settings.models.get(bound) orelse configured_provider.firstDeclaredModel(definition) orelse {
+                app.input_runtime.picker.clearProviderPickerFlow();
+                app.input_runtime.inputResetState().clearCurrent(app.alloc);
+                const body = try app.alloc.print(
+                    "No model is saved or declared for {s}; choose one with /model.",
+                    .{definition.id},
+                );
+                defer app.alloc.free(body);
+                try writeProviderNotice(app, .{
+                    .topic = "provider",
+                    .tone = .warning,
+                    .body = body,
+                });
+                app.shell.render_requests.request(.footer);
+                return true;
+            };
+
+            try provider_runtime.replaceSelection(app, bound, model);
+            if (comptime @hasField(App, "model_cache")) app.model_cache.resetForProviderChange();
+            app.input_runtime.picker.clearProviderPickerFlow();
+            app.input_runtime.inputResetState().clearCurrent(app.alloc);
+
+            const body = try app.alloc.print("Switched to {s} with {s}.", .{ bound.label(), model });
+            defer app.alloc.free(body);
+
+            var save_failed = false;
+            if (comptime @hasDecl(App, "persistRuntimePreferences")) {
+                var persistence = app.persistRuntimePreferences(agents.screenAgentOf(app), .{
+                    .provider = bound,
+                    .model = model,
+                });
+                defer persistence.deinit(app.alloc);
+                if (persistence.settings_error != null or persistence.session_error != null) {
+                    debug_trace.logf(
+                        "provider",
+                        "configured switch persistence failed settings={s} session={s}",
+                        .{
+                            if (persistence.settings_error) |err| @errorName(err) else "none",
+                            if (persistence.session_error) |err| @errorName(err) else "none",
+                        },
+                    );
+                    save_failed = true;
+                }
+            } else {
+                var persistence = config_runtime.attemptUserPreferences(app.alloc, .{
+                    .provider = bound,
+                    .model_preference = .{
+                        .provider = bound,
+                        .model = model,
+                    },
+                });
+                defer persistence.deinit(app.alloc);
+                switch (persistence) {
+                    .outcome => {},
+                    .failure => |failure| {
+                        debug_trace.logf("provider", "configured switch persistence failed err={s}", .{@errorName(failure.err)});
+                        save_failed = true;
+                    },
+                }
+            }
+
+            if (save_failed) {
+                try writeProviderNotice(app, .{
+                    .topic = "provider",
+                    .tone = .warning,
+                    .body = "Provider switched for this run, but the selection could not be saved.",
+                });
+            } else {
+                try writeProviderNotice(app, .{
+                    .topic = "provider",
+                    .tone = .neutral,
+                    .body = body,
+                });
+            }
+            app.shell.render_requests.request(.footer);
+            return true;
+        }
+
+        fn writeProviderNotice(app: *App, notice: types.SemanticNotice) !void {
+            if (comptime @hasDecl(App, "writeDomainNotice")) {
+                try app.writeDomainNotice(notice, true);
+            }
         }
 
         fn commit(app: *App, choice: auth_runtime.Choice) !void {
@@ -713,6 +841,23 @@ fn providerAnnotation(
     return "current";
 }
 
+fn configuredProviderAnnotation(
+    buf: *[max_configured_annotation_bytes]u8,
+    mod_name: ?[]const u8,
+    is_current: bool,
+) []const u8 {
+    if (mod_name) |name| {
+        var writer = std.Io.Writer.fixed(buf);
+        const printed = if (is_current)
+            writer.print("mod {s} · current", .{name})
+        else
+            writer.print("mod {s}", .{name});
+        printed catch return if (is_current) "mod · current" else "mod";
+        return writer.buffered();
+    }
+    return if (is_current) "settings · current" else "settings";
+}
+
 fn methodAnnotation(
     provider: model_provider.ProviderId,
     method: provider_picker_catalog.Method,
@@ -836,10 +981,10 @@ fn fillColumn(app: *ColumnTestApp, stage: ProviderPickerStage, query: []const u8
     }, column);
 }
 
-/// Returns a copy of the column, so it serves only stages whose labels do not
-/// point into the buffer's own `field`. The key stage writes its row there, and
-/// a copy's label would still point at this function's dead stack frame; use
-/// `fillColumn` with a caller-owned buffer for it.
+/// Returns a copy of the column, so it serves only stages whose labels and
+/// annotations do not point into the buffer's own `field` or
+/// `configured_annotations`. Use `fillColumn` with a caller-owned buffer for
+/// `.api_key` and for `.provider` when configured connections are loaded.
 fn columnFor(app: *ColumnTestApp, stage: ProviderPickerStage, query: []const u8) ColumnBuffer {
     std.debug.assert(stage != .api_key);
     var column: ColumnBuffer = .{};
@@ -1031,4 +1176,83 @@ test "key source column offers only detected keys plus new" {
     try std.testing.expect(std.mem.find(u8, full.annotations[0], "current") != null);
     try std.testing.expectEqualStrings("saved", full.labels[1]);
     try std.testing.expect(std.mem.find(u8, full.annotations[1], "current") == null);
+}
+
+test "provider column lists configured connections after built-ins with source and current state" {
+    const alloc = std.testing.allocator;
+    var app = ColumnTestApp.init(alloc);
+    defer app.deinit();
+
+    const arena = try alloc.create(std.heap.ArenaAllocator);
+    arena.* = .init(alloc);
+    const owned = arena.allocator();
+    const defs = try owned.alloc(configured_provider.Definition, 2);
+    defs[0] = .{
+        .id = "local",
+        .protocol = .@"openai-chat-completions",
+        .base_url = "http://127.0.0.1:11434/v1",
+        .auth = .none,
+        .mod_name = null,
+    };
+    defs[1] = .{
+        .id = "gw-demo",
+        .protocol = .@"openai-chat-completions",
+        .base_url = "http://127.0.0.1:11435/v1",
+        .auth = .none,
+        .mod_name = "demo-kit",
+    };
+    app.provider_selection.definitions = .{ .definitions = defs, .arena = arena };
+
+    var column: ColumnBuffer = .{};
+    fillColumn(&app, .provider, "", &column);
+    try std.testing.expectEqual(@as(usize, 6), column.count);
+    try std.testing.expectEqualStrings("vercel", column.labels[0]);
+    try std.testing.expectEqualStrings("local", column.labels[4]);
+    try std.testing.expectEqualStrings("settings", column.annotations[4]);
+    try std.testing.expectEqualStrings("gw-demo", column.labels[5]);
+    try std.testing.expectEqualStrings("mod demo-kit", column.annotations[5]);
+
+    const demo_id = try model_provider.parse("gw-demo").?.bind(app.provider_selection.definitions);
+    try app.provider_selection.replaceSelection(demo_id, "openai/gpt-4.1-mini");
+    fillColumn(&app, .provider, "", &column);
+    try std.testing.expectEqualStrings("settings", column.annotations[4]);
+    try std.testing.expectEqualStrings("mod demo-kit \u{00b7} current", column.annotations[5]);
+
+    const local_id = try model_provider.parse("local").?.bind(app.provider_selection.definitions);
+    try app.provider_selection.replaceSelection(local_id, "local-model");
+    fillColumn(&app, .provider, "", &column);
+    try std.testing.expectEqualStrings("settings \u{00b7} current", column.annotations[4]);
+    try std.testing.expectEqualStrings("mod demo-kit", column.annotations[5]);
+
+    fillColumn(&app, .provider, "gw-", &column);
+    try std.testing.expectEqual(@as(usize, 1), column.count);
+    try std.testing.expectEqualStrings("gw-demo", column.labels[0]);
+    try std.testing.expectEqualStrings("mod demo-kit", column.annotations[0]);
+}
+
+test "provider column fits all built-ins plus max configured connections" {
+    const alloc = std.testing.allocator;
+    var app = ColumnTestApp.init(alloc);
+    defer app.deinit();
+
+    const arena = try alloc.create(std.heap.ArenaAllocator);
+    arena.* = .init(alloc);
+    const owned = arena.allocator();
+    const defs = try owned.alloc(configured_provider.Definition, configured_provider.max_providers);
+    for (defs, 0..) |*def, i| {
+        def.* = .{
+            .id = try owned.print("conn-{d}", .{i}),
+            .protocol = .@"openai-chat-completions",
+            .base_url = "http://127.0.0.1:11434/v1",
+            .auth = .none,
+            .mod_name = "pack",
+        };
+    }
+    app.provider_selection.definitions = .{ .definitions = defs, .arena = arena };
+
+    var column: ColumnBuffer = .{};
+    fillColumn(&app, .provider, "", &column);
+    try std.testing.expectEqual(@as(usize, 4 + configured_provider.max_providers), column.count);
+    try std.testing.expectEqualStrings("conn-31", column.labels[column.count - 1]);
+    try std.testing.expectEqualStrings("mod pack", column.annotations[column.count - 1]);
 }

@@ -2261,6 +2261,125 @@ describe("mod connections in fx models and fx provider", () => {
       expect(f.requests).toHaveLength(0);
     } finally { f.close(); }
   }, 60000);
+
+  test.skipIf(!tmuxAvailable())("/provider lists a mod connection, switches to it at once, saves it, and sends the next prompt there", async () => {
+    const modRequests: Array<{ path: string; body: any }> = [];
+    const modServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        const path = new URL(request.url).pathname;
+        const body = request.method === "POST" ? await request.json() : null;
+        modRequests.push({ path, body });
+        if (path !== "/v1/chat/completions") return new Response("unexpected endpoint", { status: 500 });
+        return completion(body.model, "DEMO_MOD_REPLY");
+      },
+    });
+    const f = fixture(() => completion("local-model", "unused"));
+    let session: TmuxSession | null = null;
+    try {
+      delete (f.settings.providers as Record<string, unknown>).remote;
+      delete (f.settings.models as Record<string, unknown>).remote;
+      f.save();
+      const folder = makeModFolder(f, "demo-kit", demoKitManifest(`http://127.0.0.1:${modServer.port}/v1`));
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+
+      session = await openTui(f);
+      await session.waitForComposer(TIMEOUT_MS);
+
+      await session.sendLiteral("/provider ");
+      const pane = await session.waitForPane(
+        (text) =>
+          text.includes("gw-demo") &&
+          text.includes("mod demo-kit") &&
+          text.includes("local") &&
+          text.includes("settings · current"),
+        10_000,
+      );
+      expect(pane).toContain("gw-demo");
+      expect(pane).toContain("mod demo-kit");
+
+      for (let i = 0; i < 5; i += 1) await session.sendKeys("Down");
+      await session.sendKeys("Enter");
+      await session.waitForText("Switched to gw-demo with openai/gpt-4.1-mini.", TIMEOUT_MS);
+
+      const saved = JSON.parse(readFileSync(f.settingsPath, "utf8"));
+      expect(saved.provider).toBe("gw-demo");
+      expect(saved.models["gw-demo"]).toBe(DEMO_MODEL);
+
+      await session.sendLiteral("/provider ");
+      const currentPane = await session.waitForPane(
+        (text) =>
+          text.includes("gw-demo") &&
+          text.includes("mod demo-kit · current") &&
+          !text.includes("settings · current"),
+        10_000,
+      );
+      expect(currentPane).toContain("mod demo-kit · current");
+      await session.sendKeys("Escape");
+      await session.sendKeys("C-u");
+      await session.waitForComposer(TIMEOUT_MS);
+
+      await session.sendText("hello from mod connection");
+      await session.waitForReplyAndTurnEnd("DEMO_MOD_REPLY", TIMEOUT_MS);
+
+      expect(modRequests).toHaveLength(1);
+      expect(modRequests[0]?.path).toBe("/v1/chat/completions");
+      expect(modRequests[0]?.body.model).toBe(DEMO_MODEL);
+      expect(f.requests).toHaveLength(0);
+    } finally {
+      if (session) await session.kill();
+      modServer.stop(true);
+      f.close();
+    }
+  }, 60000);
+
+  test.skipIf(!tmuxAvailable())("/provider keeps the active provider and hints /model when a connection declares no models", async () => {
+    const f = fixture(() => completion("local-model", "LOCAL_STILL_ACTIVE"));
+    let session: TmuxSession | null = null;
+    try {
+      delete (f.settings.providers as Record<string, unknown>).remote;
+      delete (f.settings.models as Record<string, unknown>).remote;
+      f.save();
+      const folder = makeModFolder(f, "quiet-kit", {
+        name: "quiet-kit",
+        version: "1.0.0",
+        description: "No declared models",
+        providers: {
+          "gw-quiet": {
+            protocol: "openai-chat-completions",
+            base_url: f.settings.providers.local.base_url,
+            auth: { type: "none" },
+          },
+        },
+      });
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+
+      session = await openTui(f);
+      await session.waitForComposer(TIMEOUT_MS);
+
+      await session.sendLiteral("/provider ");
+      await session.waitForPane(
+        (text) => text.includes("gw-quiet") && text.includes("mod quiet-kit"),
+        10_000,
+      );
+
+      for (let i = 0; i < 5; i += 1) await session.sendKeys("Down");
+      await session.sendKeys("Enter");
+      await session.waitForText("/model", TIMEOUT_MS);
+
+      const saved = JSON.parse(readFileSync(f.settingsPath, "utf8"));
+      expect(saved.provider).toBe("local");
+
+      await session.sendText("still on local");
+      await session.waitForReplyAndTurnEnd("LOCAL_STILL_ACTIVE", TIMEOUT_MS);
+      expect(f.requests).toHaveLength(1);
+      expect(f.requests[0]?.body.model).toBe("local-model");
+    } finally {
+      if (session) await session.kill();
+      f.close();
+    }
+  }, 60000);
 });
 
 /** The pids whose parent is `pid`. */
