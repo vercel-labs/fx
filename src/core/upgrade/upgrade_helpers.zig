@@ -336,6 +336,11 @@ fn fetchTextBounded(
         if (n == 0) break;
         if (n > max_bytes -| out.writer.buffered().len) return error.FetchFailed;
         out.writer.writeAll(chunk[0..n]) catch return error.FetchFailed;
+        if (n < chunk.len) {
+            // The loop top's cancel check would run before the read that shows the end; this check takes its place.
+            if (controlCancelled(control)) return error.Cancelled;
+            break;
+        }
     }
     const chunked = response.head.transfer_encoding != .none;
     if (bodyCutShort(response.head.content_length, chunked, out.writer.buffered().len)) return error.FetchFailed;
@@ -467,6 +472,11 @@ pub fn downloadFileStreamingWithProgress(client: *std.http.Client, url: []const 
         file_writer.interface.writeAll(copy_buf[0..n]) catch return error.DownloadFailed;
         downloaded += n;
         if (progress) |p| p.update(p.ctx, downloaded, total);
+        if (n < copy_buf.len) {
+            // The loop top's cancel check would run before the read that shows the end; this check takes its place.
+            if (controlCancelled(control)) return error.Cancelled;
+            break;
+        }
     }
 
     if (bodyCutShort(total, chunked, downloaded)) return error.DownloadFailed;
@@ -498,8 +508,8 @@ pub fn verifyChecksum(client: *std.http.Client, file_path: []const u8, checksum_
     var buf: [64 * 1024]u8 = undefined;
     while (true) {
         const n = r.interface.readSliceShort(&buf) catch return error.ChecksumMismatch;
-        if (n == 0) break;
         hasher.update(buf[0..n]);
+        if (n < buf.len) break;
     }
     const digest = hasher.finalResult();
     const actual_hex = bytesToHex(&digest);
@@ -996,6 +1006,84 @@ test "a trimmed latest.txt version keeps untrimmed text and copies trimmed text"
     const padded = try trimOwnedVersion(alloc, try alloc.dupe(u8, " \t0.4.10\r\n"));
     defer alloc.free(padded);
     try std.testing.expectEqualStrings("0.4.10", padded);
+}
+
+test "FXC-2597: upgrade text, download, and checksum reads stop at each chunk edge" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const payload = try alloc.alloc(u8, 65537);
+    defer alloc.free(payload);
+    @memset(payload, 'x');
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const source_path = try std.Io.Dir.path.join(alloc, &.{ root, "source.bin" });
+    defer alloc.free(source_path);
+
+    const sizes = [_]usize{ 0, 1023, 1024, 1025, 65535, 65536, 65537 };
+    for (sizes) |size| {
+        const body = payload[0..size];
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        hasher.update(body);
+        var digest: [32]u8 = undefined;
+        hasher.final(&digest);
+        const hex = bytesToHex(&digest);
+        try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "source.bin", .data = body });
+
+        var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
+        defer client.deinit();
+
+        {
+            const answer = try alloc.print("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ size, body });
+            defer alloc.free(answer);
+            var server: OneAnswerServer = .{};
+            try server.start(answer);
+            defer server.deinit();
+            const base = try server.url(alloc);
+            defer alloc.free(base);
+            const url = try alloc.print("{s}/latest.txt", .{base});
+            defer alloc.free(url);
+            const text = try fetchTextBounded(&client, alloc, url, 70_000, .{});
+            defer alloc.free(text);
+            try std.testing.expectEqualSlices(u8, body, text);
+        }
+
+        {
+            const answer = try alloc.print("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ size, body });
+            defer alloc.free(answer);
+            var server: OneAnswerServer = .{};
+            try server.start(answer);
+            defer server.deinit();
+            const base = try server.url(alloc);
+            defer alloc.free(base);
+            const url = try alloc.print("{s}/fx.tar.gz", .{base});
+            defer alloc.free(url);
+            const dest_name = try alloc.print("download-{d}.bin", .{size});
+            defer alloc.free(dest_name);
+            const dest = try std.Io.Dir.path.join(alloc, &.{ root, dest_name });
+            defer alloc.free(dest);
+            try downloadFileStreaming(&client, url, dest, .{});
+            var file = try tmp.dir.openFile(io_mod.getIo(), dest_name, .{});
+            defer file.close(io_mod.getIo());
+            const downloaded = try io_mod.readFileToEnd(alloc, &file, 70_000);
+            defer alloc.free(downloaded);
+            try std.testing.expectEqualSlices(u8, body, downloaded);
+        }
+
+        {
+            const answer = try alloc.print("HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\n{s}", .{hex[0..]});
+            defer alloc.free(answer);
+            var server: OneAnswerServer = .{};
+            try server.start(answer);
+            defer server.deinit();
+            const base = try server.url(alloc);
+            defer alloc.free(base);
+            const url = try alloc.print("{s}/source.sha256", .{base});
+            defer alloc.free(url);
+            try verifyChecksum(&client, source_path, url, .{});
+        }
+    }
 }
 
 test "upgrade download takes a whole archive answer" {

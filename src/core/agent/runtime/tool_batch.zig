@@ -210,7 +210,9 @@ pub fn reserveCommittedFileBookkeeping(
 
 /// Prepares one batch result: the model text, the plain display text, and the
 /// retained memory. The caller owns no extra state; every slice lives in `arena`.
-fn prepareParallelResult(
+/// A sequential permission denial prepares its output here too, so it is bounded
+/// and sanitized as a parallel one is.
+pub fn prepareParallelResult(
     arena: Allocator,
     config: runtime_config.Config,
     call: ToolCall,

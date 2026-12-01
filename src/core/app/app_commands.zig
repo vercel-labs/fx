@@ -11,7 +11,6 @@ const session_display_metadata = @import("../session/session_display_metadata.zi
 const app_bootstrap_runtime = @import("app_bootstrap_runtime.zig");
 const io_mod = @import("../shared/io.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
-const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
 const credits_lookup = @import("../gateway/credits_lookup.zig");
 const gateway_provider = @import("../gateway/gateway_provider.zig");
@@ -22,12 +21,11 @@ const update_target = @import("../upgrade/update_target.zig");
 const host = @import("../hosts/host.zig");
 const change_tracker_mod = @import("../workspace/change_tracker.zig");
 const command_router = @import("../slash_commands/command_router.zig");
-const command_specs = @import("../slash_commands/command_specs.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const runner = @import("../runner/runner.zig");
 const host_target = @import("../hosts/target.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
-const editor_state = @import("../input/editor_state.zig");
+const core_input_runtime = @import("../input/runtime.zig");
 const settings_catalog = @import("../config/settings_catalog.zig");
 const setting_change = @import("../config/setting_change.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -37,9 +35,7 @@ const output_contracts = @import("../output/output_contracts.zig");
 const workspace_commands = @import("../workspace/workspace_commands.zig");
 const image_commands = @import("../images/image_commands.zig");
 const app_mcp_runtime = @import("app_mcp_runtime.zig");
-const model_cache_runtime = @import("model_cache_runtime.zig");
 const provider_runtime = @import("provider_runtime.zig");
-const permissions = @import("../permissions/permissions.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
 const skill_commands = @import("../skills/skill_commands.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
@@ -58,7 +54,6 @@ const worker_runtime = @import("../agent/worker_runtime.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const ui_render = @import("../../ui/render.zig");
 const app_render_runtime = @import("app_render_runtime.zig");
-const hook_verbs = @import("../cli/hook_verbs.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
 const test_builtin_skills = if (@import("builtin").is_test)
     @import("../../builtins/skills.zig")
@@ -642,8 +637,7 @@ pub fn Handlers(comptime App: type) type {
 
         fn commandShowHelp(ctx: *anyopaque) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
-            if (comptime @hasField(App, "skills")) app.skills.closeMenu();
-            if (comptime @hasField(App, "model_cache")) app.model_cache.closeMenu();
+            closeFooterMenus(app);
             // A shortcut bound to `/help` runs it over the draft; the menu
             // sets that draft aside and gives it back when it closes.
             if (comptime @hasDecl(@TypeOf(app.input_runtime), "openHelpMenu")) {
@@ -1328,8 +1322,7 @@ pub fn Handlers(comptime App: type) type {
                 },
                 .show => |name| switch (skill_runtime.resolveSkill(app.skills.items, name, null)) {
                     .ambiguous_name => {
-                        closeModelMenuIfPresent(app);
-                        closeHelpMenuIfPresent(app);
+                        closeFooterMenus(app);
                         try app.input_runtime.textReplacementState().replace(app.alloc, name);
                         app.skills.openMenuWithQuery(.command, null, name);
                         app.shell.render_requests.request(.footer);
@@ -1397,14 +1390,12 @@ pub fn Handlers(comptime App: type) type {
         fn applySkillsCommandResult(app: *App, result: *const skill_commands.CommandResult) !void {
             switch (result.*) {
                 .open_menu => {
-                    closeModelMenuIfPresent(app);
-                    closeHelpMenuIfPresent(app);
+                    closeFooterMenus(app);
                     app.skills.openMenu();
                     app.shell.render_requests.request(.footer);
                 },
                 .focus_menu => |name| {
-                    closeModelMenuIfPresent(app);
-                    closeHelpMenuIfPresent(app);
+                    closeFooterMenus(app);
                     if (app.skills.openMenuFocusedByName(name)) {
                         app.shell.render_requests.request(.footer);
                     }
@@ -1455,10 +1446,6 @@ pub fn Handlers(comptime App: type) type {
             );
         }
 
-        fn closeModelMenuIfPresent(app: *App) void {
-            if (comptime @hasField(App, "model_cache")) app.model_cache.closeMenu();
-        }
-
         noinline fn closeHelpMenuIfPresent(app: *App) void {
             if (comptime @hasField(App, "input_runtime")) {
                 if (comptime @hasDecl(@TypeOf(app.input_runtime), "closeHelpMenu")) {
@@ -1481,6 +1468,26 @@ pub fn Handlers(comptime App: type) type {
             closeInlineCommandMenusIfPresent(app);
         }
 
+        /// Gives back the draft that a Ctrl+P model picker flow set aside,
+        /// because another surface takes the composer. What the composer
+        /// still holds is the flow's query, or its effort or fast stage once
+        /// the catalog closed, so it is dropped, with a trace when there is
+        /// any. False when no Ctrl+P flow holds a draft.
+        pub fn giveBackShortcutModelPickerDraft(app: *App, reason: []const u8) bool {
+            if (comptime !@hasField(App, "input_runtime") or
+                !@hasField(@TypeOf(app.input_runtime), "model_picker_draft")) return false;
+            if (app.input_runtime.model_picker_draft == null) return false;
+            const query_bytes = app.input_runtime.edit_state.input.items.len;
+            if (query_bytes > 0) {
+                debug_trace.logf("input", "model picker closed and its query cleared reason={s} query_bytes={d}", .{ reason, query_bytes });
+            }
+            return app.input_runtime.restoreShortcutModelPickerDraft(app.alloc);
+        }
+
+        /// The menus `closeQueryMenus` closes, in its order; a trace names
+        /// each by its tag.
+        const QueryMenu = enum { settings, model, mcp, skills, sessions };
+
         /// Closes the menu that searches with the composer, if one is open,
         /// and clears its query once (`clearClosedMenuQuery`), so the surface
         /// that replaces it never keeps the query as the draft: `/settings`,
@@ -1492,17 +1499,21 @@ pub fn Handlers(comptime App: type) type {
         /// `agent` is the agent whose session picker counts, of any runtime's
         /// agent type; an app without session pickers passes `{}`.
         pub fn closeQueryMenus(app: *App, agent: anytype, reason: []const u8) bool {
-            var query_menu: ?[]const u8 = null;
+            // `/settings` can hold an open `/model` list, so more than one can close.
+            var closed: [std.enums.values(QueryMenu).len]QueryMenu = undefined;
+            var closed_count: usize = 0;
             if (comptime @hasField(App, "input_runtime") and @hasField(@TypeOf(app.input_runtime), "settings_menu")) {
                 if (app.input_runtime.settings_menu.active) {
                     app.input_runtime.settings_menu.close();
-                    query_menu = "settings";
+                    closed[closed_count] = .settings;
+                    closed_count += 1;
                 }
             }
             if (comptime @hasField(App, "model_cache")) {
                 if (app.model_cache.menu.active) {
                     app.model_cache.closeMenu();
-                    query_menu = "model";
+                    closed[closed_count] = .model;
+                    closed_count += 1;
                 }
             }
             if (comptime @hasField(App, "mcp") and
@@ -1511,31 +1522,53 @@ pub fn Handlers(comptime App: type) type {
             {
                 if (app.mcp.hostMenuActive()) {
                     app.mcp.closeHostMenu();
-                    query_menu = "mcp";
+                    closed[closed_count] = .mcp;
+                    closed_count += 1;
                 }
             }
             if (comptime @hasField(App, "skills")) {
                 if (app.skills.menu.active and !app.skills.menu.origin.isMention()) {
                     app.skills.closeMenu();
-                    query_menu = "skills";
+                    closed[closed_count] = .skills;
+                    closed_count += 1;
                 }
             }
             if (comptime agents.hasAgentField(App, "session_persistence")) {
                 if (agent.session_persistence.session_picker.active) {
                     app_session_runtime.Runtime(App).cancelSessionPickerToComposer(app, agent);
-                    query_menu = "sessions";
+                    closed[closed_count] = .sessions;
+                    closed_count += 1;
                 }
             }
-            const menu = query_menu orelse return false;
-            clearClosedMenuQuery(app, reason, menu);
+            if (closed_count == 0) return false;
+            // Sized for all five names and their commas, so it always fits.
+            var names: [query_menu_names_max_len]u8 = undefined;
+            var len: usize = 0;
+            for (closed[0..closed_count], 0..) |menu, index| {
+                const name = @tagName(menu);
+                if (index > 0) {
+                    names[len] = ',';
+                    len += 1;
+                }
+                @memcpy(names[len..][0..name.len], name);
+                len += name.len;
+            }
+            clearClosedMenuQuery(app, reason, names[0..len]);
             return true;
         }
+
+        const query_menu_names_max_len = blk: {
+            const menus = std.enums.values(QueryMenu);
+            var total: usize = menus.len - 1;
+            for (menus) |menu| total += @tagName(menu).len;
+            break :blk total;
+        };
 
         /// Clears the composer that a closed menu searched with, so its query
         /// is never kept as the draft. Only for menus that a typed command
         /// opens over an empty composer and that set no draft aside: no
         /// shortcut opens them over a draft (`command_router.chordCommandRoute`).
-        pub fn clearClosedMenuQuery(app: *App, reason: []const u8, menu: []const u8) void {
+        fn clearClosedMenuQuery(app: *App, reason: []const u8, menu: []const u8) void {
             debug_trace.logf("input", "menu closed and its query cleared reason={s} menu={s} query_bytes={d}", .{ reason, menu, app.input_runtime.edit_state.input.items.len });
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
             pasted_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
@@ -2747,30 +2780,9 @@ const ClipboardCommandFakeApp = struct {
 };
 
 const SkillsInstallReplayApp = struct {
-    const FakeInputRuntime = struct {
-        const TextReplacementState = struct {
-            edit: *editor_state.State,
-
-            fn replace(self: TextReplacementState, alloc: std.mem.Allocator, text: []const u8) !void {
-                try self.edit.setText(alloc, text);
-            }
-        };
-
-        edit_state: editor_state.State = .{},
-        help_menu: command_specs.HelpMenu = .{},
-
-        fn deinit(self: *FakeInputRuntime, alloc: std.mem.Allocator) void {
-            self.edit_state.deinit(alloc);
-        }
-
-        fn textReplacementState(self: *FakeInputRuntime) TextReplacementState {
-            return .{ .edit = &self.edit_state };
-        }
-    };
-
     main_agent: struct {} = .{},
     alloc: std.mem.Allocator,
-    input_runtime: FakeInputRuntime = .{},
+    input_runtime: core_input_runtime.Runtime = .{},
     skills: skill_runtime.Runtime = .{},
     shell: transcript_runtime.TranscriptRuntime = .{},
     write_count: usize = 0,

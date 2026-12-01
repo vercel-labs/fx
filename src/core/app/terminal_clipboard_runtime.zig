@@ -843,6 +843,34 @@ test "terminal clipboard paste event into the key field answers no card that sho
     try TestStd.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 }
 
+test "terminal clipboard paste event into the key field is refused whole when keys typed during the read leave too little room" {
+    const alloc = TestStd.testing.allocator;
+    var app = ClipboardTestFakeApp{ .alloc = alloc };
+    defer app.deinit();
+    app.attachWriteSink();
+    app.auth.picker_active = true;
+    app.auth.picker_stage = .api_key;
+
+    // The field is empty when fx asks for the text.
+    try deliverTestListing(&app, ":pw=c2VjcmV0MTIz", "text/plain");
+    try Runtime(ClipboardTestFakeApp).collectFacts(&app);
+    // The person types a key while the terminal reads the clipboard, so
+    // the field has room for 2 more bytes when the 8-byte text comes.
+    for (0..TestAuthRuntime.max_api_key_entry_bytes - 2) |_| {
+        try TestStd.testing.expect(try app.auth.appendApiKeyByte(alloc, 't'));
+    }
+    deliverTestClipboardPacket(&app, "type=read:status=OK");
+    try deliverTestDataChunk(&app, "dGV4dC9wbGFpbg==", "sk-12345");
+    deliverTestClipboardPacket(&app, "type=read:status=DONE");
+    try Runtime(ClipboardTestFakeApp).collectFacts(&app);
+
+    try TestStd.testing.expect(app.auth.apiKeyEntryActive());
+    try TestStd.testing.expectEqual(TestAuthRuntime.max_api_key_entry_bytes - 2, app.auth.api_key_input.items.len);
+    try TestStd.testing.expect(TestStd.mem.allEqual(u8, app.auth.api_key_input.items, 't'));
+    try TestStd.testing.expectEqual(@as(usize, 1), app.notice_count);
+    try TestStd.testing.expectEqualStrings("The pasted key is too long.", app.notice_body.items);
+}
+
 test "terminal clipboard paste event fills an open API key field, and a non-code sign-in drops it with notice" {
     const alloc = TestStd.testing.allocator;
 

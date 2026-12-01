@@ -1181,11 +1181,12 @@ fn pollForTokenWithPrompt(
     url_opener: host.UrlOpener,
 ) !oauth.TokenSet {
     // The CLI owns this process's stdin and stdout, so only this wait checks
-    // them for a hang-up; a `SignInRuntime` worker keeps the default, which
-    // never reads process stdio.
+    // them for a hang-up and reads Enter from stdin; a `SignInRuntime` worker
+    // keeps the defaults, which never read process stdio.
     return pollForTokenWithDeps(alloc, transport, metadata, client_id, device, prompt, .{
         .url_opener = url_opener,
         .terminal_hung_up = if (host_target.is_wasm) unavailableTerminalHungUp else realTerminalHungUp,
+        .wait_for_enter = if (host_target.is_wasm) unavailableWaitForEnter else realWaitForEnter,
     });
 }
 
@@ -1204,10 +1205,7 @@ pub const LoginPollDeps = struct {
     ) anyerror!oauth.PollResult = realPollDeviceToken,
     sleep_ms: *const fn (?*anyopaque, u64) void = realSleepMs,
     terminal_hung_up: *const fn (?*anyopaque) error{TerminalHungUp}!void = unavailableTerminalHungUp,
-    wait_for_enter: *const fn (?*anyopaque, u64) error{TerminalHungUp}!bool = if (host_target.is_wasm)
-        unavailableWaitForEnter
-    else
-        realWaitForEnter,
+    wait_for_enter: *const fn (?*anyopaque, u64) error{TerminalHungUp}!bool = unavailableWaitForEnter,
     url_opener: host.UrlOpener = host.unavailable_url_opener,
     is_cancelled: *const fn (?*anyopaque) bool = neverCancelled,
     cancel_flag: ?*std.atomic.Value(bool) = null,
@@ -1656,6 +1654,8 @@ fn pickTeamFromLines(alloc: Allocator, teams: []const Team, default_index: usize
     var read_buf: [1024]u8 = undefined;
     var reader = file.readerStreaming(io_mod.getIo(), &read_buf);
     while (true) {
+        // Checked before each prompt, so a terminal that hung up after an invalid answer gets no new prompt (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+        if (terminal_hangup.terminalHungUp(file.handle)) return error.TerminalHungUp;
         const prompt = try alloc.print("Team [{d}]: ", .{default_index + 1});
         defer alloc.free(prompt);
         try sink.write(sink.ctx, prompt);
@@ -3134,6 +3134,11 @@ test "FXC-2568: a login poll checks process stdio for a hang-up only when the CL
     try std.testing.expect(defaults.terminal_hung_up == &unavailableTerminalHungUp);
 }
 
+test "FXC-2595: a login poll reads process stdin for Enter only when the CLI asks for it" {
+    const defaults: LoginPollDeps = .{};
+    try std.testing.expect(defaults.wait_for_enter == &unavailableWaitForEnter);
+}
+
 test "FXC-2532: failIfTerminalHungUp reports a hang-up only on a checked descriptor that hung up" {
     const test_pty = @import("../shared/test_pty.zig");
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
@@ -3539,6 +3544,42 @@ test "the browser open prompt ends with TerminalHungUp when stdin hung up, and n
     _ = try BrowserOpenPrompt.initFromStdin("https://vercel.test/oauth/device", stdin_file);
     _ = std.c.close(pty.master);
     try std.testing.expectError(error.TerminalHungUp, BrowserOpenPrompt.initFromStdin("https://vercel.test/oauth/device", stdin_file));
+}
+
+/// A team sink that hangs up the terminal when the picker refuses an answer,
+/// which is after the read and before the next prompt.
+const HangUpOnRefusedTeam = struct {
+    out: *std.Io.Writer,
+    master: ?std.Io.File,
+
+    fn write(ctx: ?*anyopaque, text: []const u8) anyerror!void {
+        const self: *HangUpOnRefusedTeam = @ptrCast(@alignCast(ctx.?));
+        try self.out.writeAll(text);
+        if (std.mem.find(u8, text, "Enter a team number") == null) return;
+        if (self.master) |master| master.close(io_mod.getIo());
+        self.master = null;
+    }
+};
+
+test "team picker on a terminal that hangs up after an invalid answer writes no new prompt" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+
+    const pty = try test_pty.TestPty.open();
+    const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
+    defer slave.close(io_mod.getIo());
+    var out_buf: [4096]u8 = undefined;
+    var out = std.Io.Writer.fixed(&out_buf);
+    var sink: HangUpOnRefusedTeam = .{ .out = &out, .master = .{ .handle = pty.master, .flags = .{ .nonblocking = false } } };
+    defer if (sink.master) |master| master.close(io_mod.getIo());
+    try sink.master.?.writeStreamingAll(io_mod.getIo(), "9\n");
+
+    var teams = testTeams();
+    try std.testing.expectError(error.TerminalHungUp, pickTeamFromLines(alloc, &teams, 0, slave, .{ .ctx = &sink, .write = HangUpOnRefusedTeam.write }));
+    try std.testing.expect(sink.master == null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.buffered(), "Enter a team number"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.buffered(), "Team [1]: "));
 }
 
 test "login team picker readLineFromFile and readTeamPickerKeyFromFd return TerminalHungUp on a closed TestPty" {

@@ -1,6 +1,5 @@
 const std = @import("std");
 const build_options = @import("build_options");
-const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");

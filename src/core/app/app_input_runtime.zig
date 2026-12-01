@@ -18,7 +18,6 @@ const shortcut_rules = @import("../shortcuts/shortcuts.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const app_workspace_runtime = @import("app_workspace_runtime.zig");
 const app_commands = @import("app_commands.zig");
-const project_config = @import("../mcp/project_config.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
 const app_render_runtime = @import("app_render_runtime.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
@@ -69,7 +68,6 @@ const approval_ui = @import("../../ui/footer/approval_ui.zig");
 const interaction_state = @import("../../ui/footer/interaction_state.zig");
 const approval_prompt = @import("../permissions/approval_prompt.zig");
 const picker_presentation = @import("../../ui/footer/picker_presentation.zig");
-const compact_command_menu_presentation = @import("../../ui/footer/compact_command_menu_presentation.zig");
 const render_input = @import("../../ui/footer/render_input.zig");
 const info_panel_presentation = @import("../../ui/footer/info_panel_presentation.zig");
 const paste_blocks = @import("../input/pasted_blocks.zig");
@@ -2052,19 +2050,6 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        /// Ctrl+C, and Ctrl+D on an empty filter, close the MCP menu from any
-        /// screen instead of arming or starting the exit; its filter lives in
-        /// the composer, so that goes too, as when Esc closes the list.
-        fn exitMcpHostMenuIfActive(app: *App) bool {
-            if (comptime !@hasField(App, "mcp") or !@hasDecl(@TypeOf(app.mcp), "closeHostMenu")) return false;
-            if (!mcpHostMenuActive(app)) return false;
-            app.mcp.closeHostMenu();
-            app.input_runtime.inputResetState().clearCurrent(app.alloc);
-            paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
-            app.shell.render_requests.request(.footer);
-            return true;
-        }
-
         /// Like the model picker, the open `/effort` menu borrows the
         /// composer; Ctrl+C and Ctrl+D back out of it and give the draft
         /// back instead of clearing that draft's images or exiting.
@@ -2078,22 +2063,13 @@ pub fn Runtime(comptime App: type) type {
         /// box is the composer and clear that query, as Esc does, instead of
         /// arming or starting the exit. `/usage` keeps its own handling.
         fn exitComposerMenuIfActive(app: *App, agent: *AppAgent, reason: []const u8) bool {
-            const query_bytes = app.input_runtime.edit_state.input.items.len;
-            const menu: []const u8 = if (exitMcpHostMenuIfActive(app))
-                "mcp"
-            else if (cancelHelpMenu(app))
-                "help"
-            else if (cancelSettingsMenu(app))
-                "settings"
-            else if (cancelModelMenu(app))
-                "model"
-            else if (commandSkillsMenuActive(app) and cancelSkillsMenu(app))
-                "skills"
-            else if (!sessionPickerOpening(agent) and cancelSessionMenu(app, agent))
-                "sessions"
-            else
-                return false;
-            debug_trace.logf("input", "menu closed and its query cleared reason={s} menu={s} query_bytes={d}", .{ reason, menu, query_bytes });
+            // Each close traces once, with this key's reason.
+            if (!app.input_runtime.closeHelpMenu(app.alloc, reason)) {
+                // A row that opens keeps its picker; Ctrl+C or Ctrl+D then
+                // goes on to the exit rules.
+                if (sessionPickerOpening(agent)) return false;
+                if (!app_commands.Handlers(App).closeQueryMenus(app, agent, reason)) return false;
+            }
             app.shell.render_requests.request(.footer);
             return true;
         }
@@ -13332,6 +13308,49 @@ test "app_input_runtime a key paste refused for its size traces every byte it br
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "sign-in paste dropped bytes=193 reason=input_limit"));
 }
 
+test "app_input_runtime a sign-in paste dropped whole traces every byte it brought" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const Case = enum { stalled_into_full_field, control_bytes_over_device_sign_in };
+    for (std.enums.values(Case)) |case| {
+        const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, @tagName(case) });
+        defer alloc.free(trace_path);
+        debug_trace.resetForTest();
+        defer debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const expected = switch (case) {
+            .stalled_into_full_field => expected: {
+                app.auth.openApiKeyPicker(alloc);
+                const typed: [auth_runtime.max_api_key_entry_bytes]u8 = @splat('t');
+                try feedRoutingBytes(&app, &typed);
+                try feedRoutingBytes(&app, "\x1b[200~abcde");
+                try passStalledSignInPaste(&app);
+                break :expected "sign-in paste dropped bytes=5 reason=stalled";
+            },
+            .control_bytes_over_device_sign_in => expected: {
+                try enterPendingTestSignIn(&app, alloc, false);
+                try feedRoutingBytes(&app, "\x1b[200~\x03\x04\x01\x1b[201~");
+                break :expected "sign-in paste dropped bytes=3 reason=no_key_field";
+            },
+        };
+        debug_trace.shutdown();
+
+        try std.testing.expect(!app.input_runtime.paste.active());
+        const trace = try readTraceFileForTest(alloc, trace_path);
+        defer alloc.free(trace);
+        std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, expected)) catch |err| {
+            std.debug.print("case={s} trace:\n{s}\n", .{ @tagName(case), trace });
+            return err;
+        };
+    }
+}
+
 test "app_input_runtime control bytes in a key-field paste close nothing, and its text fills the field" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
@@ -21117,7 +21136,9 @@ test "FXC-2205: app.mcp-only probes work without mcpHostMenuKey" {
     try std.testing.expectEqual(@as(usize, 1), app.mcp.filter_calls);
     try std.testing.expectEqualStrings("gh", app.mcp.last_filter[0..app.mcp.last_filter_len]);
 
-    try std.testing.expect(Runtime(McpOnlyFakeApp).exitMcpHostMenuIfActive(&app));
+    // This app has no agents, so its agent type is empty.
+    var no_agent: Runtime(McpOnlyFakeApp).AppAgent = .{};
+    try std.testing.expect(Runtime(McpOnlyFakeApp).exitComposerMenuIfActive(&app, &no_agent, "ctrl_c"));
     try std.testing.expectEqual(@as(usize, 1), app.mcp.close_calls);
     try std.testing.expect(!app.mcp.active);
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.input.items.len);

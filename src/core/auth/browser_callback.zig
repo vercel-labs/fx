@@ -819,13 +819,8 @@ const CorsCallbackProbe = struct {
 
         var read_buffer: [1024]u8 = undefined;
         var reader = stream.reader(io, &read_buffer);
-        var total: usize = 0;
-        while (total < response.len) {
-            const read_len = reader.interface.readSliceShort(response[total..]) catch return null;
-            if (read_len == 0) break;
-            total += read_len;
-        }
-        return total;
+        // `readSliceShort` reads until `response` is full or the stream ends.
+        return reader.interface.readSliceShort(response) catch return null;
     }
 
     fn markFailed(self: *CorsCallbackProbe) void {

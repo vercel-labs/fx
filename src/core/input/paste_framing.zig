@@ -287,7 +287,7 @@ pub const State = struct {
                 debug_trace.logf(
                     "input",
                     "{s} paste dropped bytes={d} reason=input_limit",
-                    .{ ownerLabel(owner), self.attemptedBytes() },
+                    .{ ownerLabel(owner), self.carried_bytes },
                 );
             },
             .invalid_utf8 => {
@@ -302,7 +302,7 @@ pub const State = struct {
             .stalled => debug_trace.logf(
                 "input",
                 "{s} paste dropped bytes={d} reason=stalled",
-                .{ ownerLabel(self.owner), self.buffer.items.len },
+                .{ ownerLabel(self.owner), self.carried_bytes },
             ),
             .new_paste_stale_state => {
                 if (self.decision_bytes > 0) {
@@ -981,6 +981,8 @@ fn fuzzPasteFraming(_: void, smith: *std.testing.Smith) anyerror!void {
     try expectOwnerLawsOnInput(.approval_amendment, fuzz_prompt_limit_bytes, input);
     try expectOwnerLawsOnInput(.auth_code, fuzz_prompt_limit_bytes, input);
     try expectOwnerLawsOnInput(.auth_picker, fuzz_prompt_limit_bytes, input);
+    // A full key field has no room left.
+    try expectOwnerLawsOnInput(.auth_picker, 0, input);
     try expectOwnerLawsOnInput(.decision_prompt, fuzz_prompt_limit_bytes, input);
 }
 
