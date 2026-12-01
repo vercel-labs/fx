@@ -22,7 +22,7 @@ import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { LineQueue } from "./line-queue";
-import { commandReplays, onlySessionId, savedSessionIds, savedText, storeRoot } from "./saved-sessions";
+import { commandReplays, onlySessionId, parseCompleteJsonlLines, savedSessionIds, savedText, storeRoot } from "./saved-sessions";
 import { latestTraceReportPath, readTraceReport, traceReportNames, waitForNewTraceReport } from "./trace-report";
 import {
   canonicalSubagentIdForStore,
@@ -2204,7 +2204,7 @@ describe("effect-aware command permissions", () => {
 
       // The call ID finds the call in the session log.
       const log = readFileSync(join(storeRoot(root.home), onlySessionId(root.home), "log.jsonl"), "utf8");
-      const records = log.split("\n").filter(Boolean).map((line) => JSON.parse(line));
+      const records = parseCompleteJsonlLines<{ type?: string; data?: { call_id?: string } }>(log);
       expect(records.some((record) => record.type === "tool_call" && record.data?.call_id === "trace_failed_first"))
         .toBe(true);
 
