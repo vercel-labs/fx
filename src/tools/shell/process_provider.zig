@@ -202,9 +202,12 @@ const SystemMacOS = struct {
     }
 };
 
+/// `PROC_PIDTBSDINFO`: the `proc_pidinfo` flavor that reads a process's BSD info.
+const proc_pidtbsdinfo: c_int = 3;
+
 const LibcBsdInfo = struct {
     fn call(pid: std.posix.pid_t, info: *MacOSBsdInfo) c_int {
-        return SystemMacOS.proc_pidinfo(pid, 3, 0, info, @sizeOf(MacOSBsdInfo));
+        return SystemMacOS.proc_pidinfo(pid, proc_pidtbsdinfo, 0, info, @sizeOf(MacOSBsdInfo));
     }
 
     fn clearErrno() void {
@@ -343,6 +346,7 @@ const ScriptedRead = union(enum) {
     filled,
     short,
     failed: std.c.E,
+    negative: std.c.E,
 };
 
 /// A `proc_pidinfo` and a boot session read that answer as the test scripted
@@ -364,6 +368,7 @@ const ScriptedMacOS = struct {
             .filled => .{ .len = @sizeOf(MacOSBsdInfo), .errno = .SUCCESS },
             .short => .{ .len = @sizeOf(MacOSBsdInfo) - 1, .errno = .SUCCESS },
             .failed => |errno| .{ .len = 0, .errno = errno },
+            .negative => |errno| .{ .len = -1, .errno = errno },
         };
     }
 
@@ -398,6 +403,27 @@ test "a macOS capture of a process that cannot be read says so, not that it is g
     try std.testing.expectError(
         error.ProcessIdentityUnavailable,
         macOSProviderToken(ScriptedMacOS, 7),
+    );
+}
+
+test "FXC-2431: a macOS capture with a negative read length reads its errno" {
+    ScriptedMacOS.reset();
+    ScriptedMacOS.bsd = .{ .negative = .SRCH };
+    try std.testing.expectError(
+        error.ProcessNotFound,
+        captureMacOSTokenWith(ScriptedMacOS, 7),
+    );
+
+    ScriptedMacOS.bsd = .{ .negative = .PERM };
+    try std.testing.expectError(
+        error.ProcessIdentityUnavailable,
+        captureMacOSTokenWith(ScriptedMacOS, 7),
+    );
+
+    ScriptedMacOS.bsd = .{ .negative = .SUCCESS };
+    try std.testing.expectError(
+        error.ProcessIdentityUnavailable,
+        captureMacOSTokenWith(ScriptedMacOS, 7),
     );
 }
 
@@ -637,6 +663,14 @@ test "FXC-2261: bsdInfoWith clears stale errno before proc_pidinfo and handles o
 
     FakeRaw.next_len = -1;
     FakeRaw.set_on_call = std.math.maxInt(c_int);
+    try std.testing.expectEqual(std.c.E.SUCCESS, bsdInfoWith(FakeRaw, 7, &info).errno);
+
+    // The two ends of c_int and the first value past the u16 errno range.
+    FakeRaw.next_len = 0;
+    FakeRaw.set_on_call = std.math.minInt(c_int);
+    try std.testing.expectEqual(std.c.E.SUCCESS, bsdInfoWith(FakeRaw, 7, &info).errno);
+
+    FakeRaw.set_on_call = std.math.maxInt(u16) + 1;
     try std.testing.expectEqual(std.c.E.SUCCESS, bsdInfoWith(FakeRaw, 7, &info).errno);
 
     // Valid errno values on len <= 0 are preserved; positive len ignores errno.

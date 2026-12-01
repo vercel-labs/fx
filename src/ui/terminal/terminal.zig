@@ -57,6 +57,7 @@ pub fn queryLayout(fd: std.posix.fd_t, footer_rows: u16) !types.Layout {
     const req: c_int = @intCast(std.c.T.IOCGWINSZ);
     const rc = std.c.ioctl(fd, req, &ws);
     if (rc == -1 or ws.row == 0 or ws.col == 0) {
+        if (terminal_hangup.terminalHungUp(fd)) return error.TerminalHungUp;
         return error.UnableToReadTerminalSize;
     }
     return layoutFromSize(ws.row, ws.col, footer_rows);
@@ -292,6 +293,12 @@ test "requireTerminals calls a hung-up pty on either side a hang-up, never not a
     const pty = try test_pty.TestPty.open();
     defer _ = std.c.close(pty.slave);
     try terminal_hangup.requireTerminals(pty.slave, pty.slave);
+    // While the master is open, a live terminal beside a non-terminal is never a hang-up.
+    const zero_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/zero", .{ .mode = .read_write });
+    defer zero_file.close(io_mod.getIo());
+    try std.testing.expectError(error.NotATerminal, terminal_hangup.requireTerminals(null_file.handle, pty.slave));
+    try std.testing.expectError(error.NotATerminal, terminal_hangup.requireTerminals(pty.slave, null_file.handle));
+    try std.testing.expectError(error.NotATerminal, terminal_hangup.requireTerminals(zero_file.handle, pty.slave));
     _ = std.c.close(pty.master);
     // Linux no longer counts the slave as a terminal once the master closes;
     // macOS still does. Either way a pair with the hung-up slave on one side
@@ -307,6 +314,47 @@ test "requireTerminals calls a hung-up pty on either side a hang-up, never not a
     } else {
         terminal_hangup.requireTerminals(pty.slave, pty.slave) catch |err| try std.testing.expectEqual(error.TerminalHungUp, err);
     }
+}
+
+test "terminalHungUp is true only for a pty whose master closed" {
+    const test_pty = @import("../../core/shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+
+    const pty = try test_pty.TestPty.open();
+    defer _ = std.c.close(pty.slave);
+    try std.testing.expect(!terminal_hangup.terminalHungUp(pty.slave));
+    _ = std.c.close(pty.master);
+    try std.testing.expect(terminal_hangup.terminalHungUp(pty.slave));
+
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer _ = std.c.close(pipe[0]);
+    _ = std.c.close(pipe[1]);
+    try std.testing.expect(!terminal_hangup.terminalHungUp(pipe[0]));
+
+    const null_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/null", .{ .mode = .read_write });
+    defer null_file.close(io_mod.getIo());
+    try std.testing.expect(!terminal_hangup.terminalHungUp(null_file.handle));
+
+    const zero_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/zero", .{ .mode = .read_write });
+    defer zero_file.close(io_mod.getIo());
+    try std.testing.expect(!terminal_hangup.terminalHungUp(zero_file.handle));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "plain.txt", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    try std.testing.expect(!terminal_hangup.terminalHungUp(file.handle));
+}
+
+test "queryLayout reports a 0x0 pty that hung up as a hang-up, and an open 0x0 pty as an unreadable size" {
+    const test_pty = @import("../../core/shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+
+    const pty = try test_pty.TestPty.open();
+    defer _ = std.c.close(pty.slave);
+    try std.testing.expectError(error.UnableToReadTerminalSize, queryLayout(pty.slave, 0));
+    _ = std.c.close(pty.master);
+    try std.testing.expectError(error.TerminalHungUp, queryLayout(pty.slave, 0));
 }
 
 test "tcsetattrOrHangUp reports a pty that hung up after its attributes were read as a hang-up" {

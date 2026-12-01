@@ -119,7 +119,7 @@ pub const Engine = struct {
                 .exited => |exited| if (exited.stdout_overflow)
                     failure(.output_too_large, null, "")
                 else
-                    try protocol.readOutput(arena, ev.name, hook.on_failure, .{
+                    try protocol.readOutput(arena, ev.name, hook.on_failure, ev.updated_input_max_depth, .{
                         .code = exited.code,
                         .stdout = exited.stdout,
                         .stderr = exited.stderr,

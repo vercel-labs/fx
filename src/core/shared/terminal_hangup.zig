@@ -178,6 +178,17 @@ pub fn requireTerminals(in_fd: std.posix.fd_t, out_fd: std.posix.fd_t) error{ No
     return error.NotATerminal;
 }
 
+/// Whether `fd` is a terminal that hung up, checked at once and without a wait
+/// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`). Linux reports such a pty
+/// as not a terminal, so Linux probes only a descriptor that is not one. Other
+/// systems still call it a terminal, so they poll only one that is.
+pub fn terminalHungUp(fd: std.posix.fd_t) bool {
+    const is_terminal = fdIsTerminal(fd);
+    if (comptime builtin.target.os.tag == .linux) return !is_terminal and terminalInputGone(fd);
+    if (comptime builtin.target.os.tag == .wasi) return false;
+    return is_terminal and (pollGoneFlags(fd) catch false);
+}
+
 /// Sets the attributes of terminal `fd`, and reports a terminal that hung up
 /// between reading and setting them as `TerminalHungUp` instead of the errno's
 /// own error (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).

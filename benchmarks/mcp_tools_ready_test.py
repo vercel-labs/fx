@@ -630,17 +630,22 @@ class McpToolsReadyTests(unittest.TestCase):
             root = pathlib.Path(tmp)
             fx_home = root / "run with space" / "home" / ".fx"
             other_home = root / "run with space" / "home" / ".fx2"
+            spaced_sibling = root / "run with space" / "home" / ".fx 2"
             fx_home.mkdir(parents=True)
             other_home.mkdir(parents=True)
+            spaced_sibling.mkdir(parents=True)
 
             proc, _ = spawn_fake_owner(fx_home)[:2]
             other, _ = spawn_fake_owner(other_home)[:2]
+            sibling, _ = spawn_fake_owner(spaced_sibling)[:2]
             try:
                 pids = mcp_tools_ready.owner_pids_for(fx_home)
                 self.assertIn(proc.pid, pids)
                 self.assertNotIn(other.pid, pids)
+                self.assertNotIn(sibling.pid, pids)
+                self.assertIn(proc.pid, mcp_tools_ready.owner_pids_for(os.fsencode(fx_home)))
             finally:
-                for owner in (proc, other):
+                for owner in (proc, other, sibling):
                     if owner.poll() is None:
                         owner.kill()
                         owner.wait()

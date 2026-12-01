@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import pathlib
+import re
 import subprocess
 import tempfile
 import unittest
@@ -672,6 +673,27 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
         self.assertIn("gh workflow run macos.yml", dispatch_text)
         self.assertIn("-R \"$GITHUB_REPOSITORY\"", dispatch_text)
         self.assertIn("--ref \"$HEAD_REF\"", dispatch_text)
+
+    def test_f2_every_label_triggered_workflow_runs_only_for_open_pull_requests(self) -> None:
+        # A label added to a closed or merged pull request must not start a run.
+        workflows = pathlib.Path(__file__).resolve().parents[2] / ".github" / "workflows"
+        labeled = re.compile(r"^    types: \[[^\]]*\blabeled\b[^\]]*\]$", re.M)
+        checked = []
+        for path in sorted(workflows.glob("*.yml")):
+            text = path.read_text()
+            if not labeled.search(text):
+                continue
+            lines = text.splitlines()
+            jobs_at = lines.index("jobs:")
+            job_ids = [m.group(1) for line in lines[jobs_at + 1 :] if (m := re.match(r"^  ([A-Za-z0-9_-]+):$", line))]
+            self.assertTrue(job_ids, path.name)
+            for job_id in job_ids:
+                job_text = "\n".join(self._job_lines(lines, job_id)).split("    steps:", 1)[0]
+                with self.subTest(workflow=path.name, job=job_id):
+                    self.assertIn("github.event.pull_request.state == 'open'", job_text)
+            checked.append(path.name)
+        self.assertIn("macos-label.yml", checked)
+        self.assertIn("tla-mods.yml", checked)
 
     def test_g_eval_gha_value_discards_dead_branch_always_in_parens_and_args(self) -> None:
         opened = self.CASES[0]

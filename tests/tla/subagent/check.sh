@@ -108,6 +108,10 @@
 #   wait-always-follows  wait says it follows whatever the mail does   WaitHonest
 #   lost-at-finish       a finished turn drops the mail left for it    NoneLost
 #   close-with-mail      a final boundary closes with mail unread      JoinsOpenTurn
+#   hangup-next-turn     the loop starts a turn after the terminal hung up  NoTurnAfterHangUp
+#
+# main-mail-hangup.cfg is fx ask with the terminal hang-up: a tool question
+# that finds it gone starts no turn after it (`HangUp`, `NoTurnAfterHangUp`).
 #
 # main-mail-commit.cfg is the design where the host commits a finished turn
 # in a step of its own, as the app's main loop does: mail that missed the
@@ -187,7 +191,7 @@
 set -eu
 
 cd "$(dirname "$0")"
-# shellcheck source=../lib/tlc.sh
+# shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
 . ../lib/tlc.sh
 
 tlc_verdicts "$@" <<'VERDICTS'
@@ -243,6 +247,8 @@ MainMail main-mail-handoff -
 MainMail main-mail-mutation-nudge-blind NoNudgeWithMail
 MainMail main-mail-mutation-unbounded-wait WaitBounded
 MainMail main-mail-mutation-wait-behind NoPointlessWait
+MainMail main-mail-hangup -
+MainMail main-mail-mutation-hangup-next-turn NoTurnAfterHangUp
 QuietRelay quiet-relay -
 QuietRelay quiet-relay-deep -
 QuietRelay quiet-relay-mutation-relay-late-notice OnePerSpell
