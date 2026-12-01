@@ -4342,20 +4342,16 @@ fn resumeRecord(saved: ?recovery_rules.Record, yielded: bool) ?recovery_rules.Re
 
 /// Gives the history back the stopped turn a native resume took, when the
 /// continued turn did not reach the history: the continuation ends, and the
-/// turn goes back as a resume reads it from the log
+/// turn goes back whole, as a reload reads it
 /// (`session_adapter.Session.endFailedContinuation`). A turn that cannot go
 /// back is freed, with a trace line.
 fn returnStoppedTurn(session_alloc: Allocator, session: *server.ActiveSessionState, taken: session_runtime.SessionRuntime.TakenTurn) void {
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    var back = taken;
-    back.turn = session.v2.?.endFailedContinuation(session_alloc, taken.turn) orelse {
-        debug_trace.logf("session", "event=acp_resume_turn_dropped reason=log_keeps_only_the_continuation", .{});
-        return;
-    };
-    session.session_rt.restoreTakenTurn(session_alloc, back) catch |err| {
+    session.v2.?.endFailedContinuation();
+    session.session_rt.restoreTakenTurn(session_alloc, taken) catch |err| {
         debug_trace.logf("session", "event=acp_resume_turn_dropped reason=history_append_failed err={s}", .{@errorName(err)});
-        types.freeHistoryTurn(session_alloc, back.turn);
+        types.freeHistoryTurn(session_alloc, taken.turn);
         return;
     };
     debug_trace.logf("session", "event=acp_resume_turn_returned reason=continued_turn_not_in_history", .{});

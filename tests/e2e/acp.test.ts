@@ -4218,8 +4218,8 @@ describe("acp: model-independent", () => {
       TIMEOUT * 3,
     );
 
-    test(
-      `ACP continueRecovery that compacts and then fails to save, with ${steps}, keeps the history a reload reads`,
+    for (const then of ["a follow-up", "a second continueRecovery"]) test(
+      `ACP continueRecovery that compacts and then fails to save, with ${steps}, then ${then}, keeps the history a reload reads`,
       async () => {
         const root = createIsolatedRoot("fx-acp-continue-compacts-");
         writeFileSync(join(root.workspace, "big.md"), "context padding line ".repeat(400));
@@ -4257,6 +4257,13 @@ describe("acp: model-independent", () => {
           // The failed continuation leaves a superseded turn, so the log is read as it is.
           const log = parseCompleteJsonlLines<{ kind?: string }>(readFileSync(join(sessionDir(root.home, sessionId), "log.jsonl"), "utf8"));
           expect(log.some((line) => line.kind === "compacted")).toBe(true);
+          if (then === "a second continueRecovery") {
+            // The stopped turn stands again, whole, and this time it finishes.
+            const again = await continueRecovery(client, 20);
+            expect(again.error).toBeUndefined();
+            expect(again.result.stopReason).toBe("end_turn");
+            expect(continued).toBe(3);
+          }
           sendPrompt(client, 13, "ACP follow-up in the same process");
           const live = await readResponse(client, 13, TIMEOUT) as any;
           expect(live.result.stopReason).toBe("end_turn");
@@ -4270,9 +4277,11 @@ describe("acp: model-independent", () => {
           const reloaded = await readResponse(client, 14, TIMEOUT) as any;
           expect(reloaded.result.stopReason).toBe("end_turn");
           const reloadedBody = gateway.requests.at(-1)!.body;
-          for (const text of ["ACP_COMPACTED_SUMMARY", prompt, "context padding line", first, notice]) {
+          for (const text of ["ACP_COMPACTED_SUMMARY", prompt, "context padding line", first, notice, "ACP_CONTINUED_OK"]) {
             expect(occurrenceCount(reloadedBody, text), text).toBe(occurrenceCount(liveBody, text));
           }
+          // The stopped prompt stays in the model's history.
+          expect(occurrenceCount(liveBody, prompt)).toBe(1);
           expect(client.stderr).toBe("");
         } finally {
           await client?.close();
