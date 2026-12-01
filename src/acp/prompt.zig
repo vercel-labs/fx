@@ -6484,11 +6484,6 @@ test "a hook's tone is the ACP notice severity" {
     try std.testing.expectEqualStrings("warning", hookNoticeSeverity(.warning));
 }
 
-/// A JSON-RPC writer whose every send fails, as one to a closed client does.
-fn failingAcpWrite(_: ?*anyopaque, _: []const u8) anyerror!void {
-    return error.BrokenPipe;
-}
-
 test "a failed ACP send of turn text, a diff, or a system notice is traced on the acp topic" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -6503,7 +6498,7 @@ test "a failed ACP send of turn text, a diff, or a system notice is traced on th
 
     var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
     defer state.deinit();
-    state.writer = jsonrpc.Writer.initCallback(null, failingAcpWrite);
+    state.writer = jsonrpc.Writer.initCallback(null, failEveryFrame);
     var ctx = AcpContext{
         .alloc = alloc,
         .state = &state,
