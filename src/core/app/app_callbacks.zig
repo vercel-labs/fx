@@ -356,7 +356,6 @@ pub fn Bindings(comptime App: type) type {
                 .wait_for_handoff_mail = if (comptime @hasField(App, "child_handoffs") and @hasDecl(@TypeOf(agent.worker), "waitForJoinedMail")) agentWaitForHandoffMail else null,
                 .append_runtime_context = agentAppendRuntimeContext,
                 .append_static_context = agentAppendStaticContext,
-                .validate_tool_call = agentValidateToolCall,
                 .snapshot_mcp_definition = agentSnapshotMcpDefinition,
                 .resolve_unselected_mcp_tool = if (comptime @hasDecl(App, "resolveUnselectedMcpTool")) agentResolveUnselectedMcpTool else null,
                 .check_tool_availability = agentCheckToolAvailability,
@@ -1158,12 +1157,6 @@ pub fn Bindings(comptime App: type) type {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             return app.resolveUnselectedMcpTool(agent, arena, name);
-        }
-
-        fn agentValidateToolCall(ctx: *anyopaque, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationResult {
-            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
-            const app = appOf(agent);
-            return app.validateToolCall(agent, arena, call);
         }
 
         fn agentValidateToolCallTexts(ctx: *anyopaque, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationTexts {
@@ -2471,9 +2464,9 @@ const FakeApp = struct {
         };
     }
 
-    fn validateToolCall(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationResult {
+    pub fn validateToolCallTexts(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationTexts {
         _ = self;
-        return .{ .failure = try arena.print("invalid {s}", .{call.name}) };
+        return .{ .result = .{ .failure = try arena.print("invalid {s}", .{call.name}) } };
     }
 
     fn checkToolAvailability(self: *FakeApp, _: anytype, _: Allocator, _: ToolCall) !?[]const u8 {
@@ -2817,11 +2810,11 @@ test "agent deps forward app callbacks through core types" {
     try std.testing.expectEqual(@as(usize, 1), app.agent().worker.propagated_grants);
     try std.testing.expectEqual(@as(usize, 0), app.agent().worker.active_snapshot_transfers);
 
-    const validation = try (deps.validate_tool_call orelse return error.TestExpectedEqual)(deps.ctx, std.testing.allocator, .{
+    const validation = (try (deps.validate_tool_call_texts orelse return error.TestExpectedEqual)(deps.ctx, std.testing.allocator, .{
         .id = "fetch",
         .name = "web_fetch",
         .arguments_json = "{\"url\":1}",
-    });
+    })).result;
     defer std.testing.allocator.free(validation.failure);
     try std.testing.expectEqualStrings("invalid web_fetch", validation.failure);
 
@@ -3668,8 +3661,8 @@ test "eb03: buildWorkerDeps wires withdraw_accepted_input only when v2 session i
             return &self.main_agent;
         }
         fn appendRuntimeContextMessage(_: *@This(), _: anytype, _: Allocator, _: []const u8, _: *std.ArrayList(ChatMessage)) !void {}
-        fn validateToolCall(_: *@This(), _: anytype, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationResult {
-            return .{ .failure = try arena.print("invalid {s}", .{call.name}) };
+        pub fn validateToolCallTexts(_: *@This(), _: anytype, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationTexts {
+            return .{ .result = .{ .failure = try arena.print("invalid {s}", .{call.name}) } };
         }
         fn checkToolAvailability(_: *@This(), _: anytype, _: Allocator, _: ToolCall) !?[]const u8 {
             return null;

@@ -19,6 +19,7 @@
 const std = @import("std");
 const schema = @import("schema.zig");
 const storage = @import("storage.zig");
+const lock_wait = @import("lock_wait.zig");
 const fold = @import("fold.zig");
 const log_mod = @import("log.zig");
 const session_mod = @import("session.zig");
@@ -752,9 +753,17 @@ fn checkJsonString(gpa: std.mem.Allocator, raw: []const u8) AppendError!void {
 /// (D18); any bytes, so every v1 value converts.
 fn checkLanguage(gpa: std.mem.Allocator, raw: []const u8) AppendError!void {
     try checkJsonString(gpa, raw);
-    const parsed = std.json.parseFromSlice([]const u8, gpa, raw, .{}) catch return error.InvalidArgument;
+    const parsed = std.json.parseFromSlice([]const u8, gpa, raw, .{}) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidArgument,
+    };
     defer parsed.deinit();
     if (parsed.value.len == 0 or parsed.value.len > max_language_bytes) return error.InvalidArgument;
+}
+
+test "checkLanguage reports running out of memory, never a bad language" {
+    const testing_allocator = @import("testing_allocator.zig");
+    try testing_allocator.expectOutOfMemoryNotLost(testing_allocator.no_resize, checkLanguage, .{"\"\\u0065n\""});
 }
 
 const max_language_bytes = 24;
@@ -1923,8 +1932,11 @@ const api_tests = struct {
         try testing.expectEqual(st.size, snapshot.log.len);
         try testing.expectEqual(@as(u64, @intCast(st.mtime.toMilliseconds())), snapshot.log.mtime_ms);
 
-        // Every entry the race wrote is a moment of the log, so neither the
-        // count nor the stamp ever goes backwards (D107).
+        // Every entry the race wrote is one moment of the log: folding the
+        // log's first `log.len` bytes gives exactly its turn count. Two
+        // threads may append out of order, and a listing repairs an entry the
+        // log has moved past, so only a pair that never existed is wrong
+        // (D107).
         const id = try gpa.dupe(u8, s.id());
         defer gpa.free(id);
         var dir = try f.dir();
@@ -1932,8 +1944,7 @@ const api_tests = struct {
         const index_bytes = try dir.readFileAlloc(io, "index.jsonl", gpa, .limited(1 << 20));
         defer gpa.free(index_bytes);
         var lines: usize = 0;
-        var last_turns: u64 = 0;
-        var last_len: u64 = 0;
+        var max_turns: u64 = 0;
         // Each record is parsed with its newline, as the fold reads it.
         var at: usize = 0;
         while (std.mem.findScalarPos(u8, index_bytes, at, '\n')) |nl| : (at = nl + 1) {
@@ -1943,22 +1954,105 @@ const api_tests = struct {
                 else => continue,
             };
             if (!std.mem.eql(u8, put.id, id)) continue;
-            if (put.turns < last_turns or put.log.len < last_len) {
-                std.debug.print("entry went backwards: turns {d}->{d} len {d}->{d}\n", .{ last_turns, put.turns, last_len, put.log.len });
+            // Folding the log's first `log.len` bytes must give this entry's
+            // own count; a stale count with a newer stamp is the poisoning
+            // the single snapshot exists to prevent.
+            const log_bytes = try f.tmp.dir.readFileAlloc(io, log_path, gpa, .limited(1 << 20));
+            defer gpa.free(log_bytes);
+            const prefix = log_bytes[0..@min(log_bytes.len, put.log.len)];
+            const committed = std.mem.count(u8, prefix, "\"kind\":\"turn_committed\"");
+            if (committed != put.turns) {
+                std.debug.print("entry disagrees with its log: turns={d} log={d} len={d}\n", .{ put.turns, committed, put.log.len });
                 return error.TestUnexpectedResult;
             }
-            last_turns = put.turns;
-            last_len = put.log.len;
+            max_turns = @max(max_turns, put.turns);
             lines += 1;
         }
         try testing.expect(lines > 1);
-        try testing.expectEqual(@as(u64, 40), last_turns);
+        // The race reached the last turn: some entry holds all forty.
+        try testing.expectEqual(@as(u64, 40), max_turns);
 
         // And the listing agrees with the log without repairing anything.
         var listed = try m.list(gpa, .all, null, 10);
         defer listed.deinit();
         try testing.expectEqual(@as(usize, 1), listed.items.len);
         try testing.expectEqual(@as(u64, 40), listed.items[0].turns);
+    }
+
+    /// Holds the index lock from this process, as another fx would, and
+    /// answers the file that holds it. Free it with `releaseIndexLockOfTest`.
+    fn holdIndexLockOfTest(m: *api.Manager) !storage.File {
+        const s = m.env.s;
+        const file = s.openFile(m.env.root, "index.lock", .read_write) catch
+            try s.createFile(m.env.root, "index.lock");
+        errdefer s.closeFile(file);
+        if (!try s.tryLock(file)) return error.TestUnexpectedResult;
+        return file;
+    }
+
+    fn releaseIndexLockOfTest(m: *api.Manager, file: storage.File) void {
+        m.env.s.unlock(file);
+        m.env.s.closeFile(file);
+    }
+
+    test "a listing pays the store's lock wait once, however many entries need a write (D107, R2.3)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        // A wait long enough to measure, and short enough for a test.
+        m.env.options.lock_wait_ms = 100;
+
+        const first = try m.openNew(.{ .workspace = "/w", .host = .app });
+        _ = try first.append(&.{ .turn_started, piece, .turn_committed });
+        const kept = try gpa.dupe(u8, first.id());
+        defer gpa.free(kept);
+        first.release();
+        var gone: [3][]u8 = undefined;
+        for (&gone) |*id| {
+            const other = try m.openNew(.{ .workspace = "/w", .host = .app });
+            _ = try other.append(&.{ .turn_started, piece, .turn_committed });
+            id.* = try gpa.dupe(u8, other.id());
+            other.release();
+        }
+        defer for (gone) |id| gpa.free(id);
+
+        var dir = try f.dir();
+        defer dir.close(io);
+        const index_path = "index.jsonl";
+        const good = try dir.readFileAlloc(io, index_path, gpa, .limited(1 << 20));
+        defer gpa.free(good);
+        const damaged = try std.mem.concat(gpa, u8, &.{ good, "{\"op\":\"put\",\"id\":\"unreadable\"}\n" });
+        defer gpa.free(damaged);
+        try dir.writeFile(io, .{ .sub_path = index_path, .data = damaged });
+
+        const lock = try holdIndexLockOfTest(m);
+        var held = true;
+        defer if (held) releaseIndexLockOfTest(m, lock);
+
+        // One refusal for the damaged line, then the same listing again with
+        // three more sessions whose folders are gone. The pass pays the wait
+        // once, so the second costs about what the first did, not one wait
+        // per entry that wanted a write.
+        const one = try timeList(m);
+        for (gone) |id| {
+            const path = try std.Io.Dir.path.join(gpa, &.{ "sessions", "v2", id });
+            defer gpa.free(path);
+            try f.tmp.dir.deleteTree(io, path);
+        }
+        const many = try timeList(m);
+        releaseIndexLockOfTest(m, lock);
+        held = false;
+
+        try testing.expect(one >= m.env.options.lock_wait_ms / 2);
+        try testing.expect(many <= one * 2);
+    }
+
+    fn timeList(m: *api.Manager) !u64 {
+        const started = std.Io.Timestamp.now(io, .awake);
+        var page = try m.list(gpa, .all, null, 10);
+        defer page.deinit();
+        return lock_wait.elapsedMs(started, std.Io.Timestamp.now(io, .awake));
     }
 
     test "a converted session with no turn lists at its created time and stamps no host (D104)" {

@@ -38,6 +38,7 @@ const workspace_access = @import("../workspace/workspace_access.zig");
 const terminal_client_runtime = @import("../terminal/client.zig");
 const terminal_contracts = @import("../terminal/contracts.zig");
 const tool_args = @import("tool_args.zig");
+const tool_presentation = @import("tool_presentation.zig");
 const result_commit = @import("result_commit.zig");
 
 const Allocator = std.mem.Allocator;
@@ -785,12 +786,15 @@ pub fn toolCallPresentation(
     return presentationForArgs(tool.*, args);
 }
 
+/// What a call does, live and when a saved session replays it. A provider
+/// runs its own web search, such as `exa_search`, which fx does not hold,
+/// and the search only reads.
 pub fn toolActivityKindForCall(
     registry: Registry,
     call: core_types.ToolCall,
 ) core_types.ToolActivityKind {
     const presentation = toolCallPresentation(registry, call) orelse
-        return unregisteredActivityKind(call.name);
+        return if (tool_presentation.isProviderSearchAlias(call.name)) .read else unregisteredActivityKind(call.name);
     return presentation.activity_kind;
 }
 
@@ -1415,6 +1419,23 @@ test "Registry.lookup returns hit and miss" {
 
     try std.testing.expect(registry.lookup("mock_tool") != null);
     try std.testing.expect(registry.lookup("missing") == null);
+}
+
+test "a saved call to a provider's own web search reads as a read, as it does live" {
+    const registry = Registry{ .tools = &.{mock_tool} };
+    const Case = struct { name: []const u8, kind: core_types.ToolActivityKind };
+    const cases = [_]Case{
+        .{ .name = "exa_search", .kind = .read },
+        .{ .name = "perplexity_search", .kind = .read },
+        .{ .name = "parallel_search", .kind = .read },
+        // Other names fx does not hold keep their kinds.
+        .{ .name = "mcp_github_search_code", .kind = .mcp },
+        .{ .name = "retired_tool", .kind = .command },
+    };
+    for (cases) |case| {
+        const call = core_types.ToolCall{ .id = "call_1", .name = case.name, .arguments_json = "{\"query\":\"zig 0.17\"}" };
+        try std.testing.expectEqual(case.kind, toolActivityKindForCall(registry, call));
+    }
 }
 
 test "classifyProgressLabel preserves registered order and label boundaries" {

@@ -146,8 +146,8 @@ function mainLog(home: string): string {
     const path = join(root, id, "log.jsonl");
     if (!existsSync(path)) continue;
     const text = readFileSync(path, "utf8");
-    const first = text.split("\n", 1)[0];
-    if (first && JSON.parse(first).role !== "child") return text;
+    const first = parseCompleteJsonlLines(text.slice(0, text.indexOf("\n") + 1))[0];
+    if (first && first.role !== "child") return text;
   }
   return "";
 }

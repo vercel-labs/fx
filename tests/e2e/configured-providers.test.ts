@@ -3096,6 +3096,26 @@ describe("served model on openai-chat-completions", () => {
     } finally { f.close(); }
   });
 
+  // A saved run writes its call record with the model ID, up to the 1024-byte model ID bound.
+  test.each([300, 1024])("a saved run with a %d-byte model ID saves its session and resumes it", async length => {
+    const longModel = `local-${"m".repeat(length - "local-".length)}`;
+    const f = fixture(body => completion(body.model, "local reply"));
+    try {
+      f.settings.models.local = longModel;
+      (f.settings.providers.local.model_metadata as Record<string, unknown>)[longModel] = { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true };
+      f.save();
+      const first = await runFx(["ask", "--json", "say hello"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      if (first.code !== 0) throw new Error(first.stdout + first.stderr);
+      expect(longModel).toHaveLength(length);
+      const session = JSON.parse(first.stdout).session_id;
+      expect(session.length).toBeGreaterThan(0);
+      const second = await runFx(["ask", "--json", "--resume", session, "continue"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      if (second.code !== 0) throw new Error(second.stdout + second.stderr);
+      expect(f.requests).toHaveLength(2);
+      expect(f.requests[1].body.model).toBe(longModel);
+    } finally { f.close(); }
+  }, 60000);
+
   // The JSON names the model of the run's last model call only.
   test.each([
     ["a matching last call clears an earlier mismatch", "served-model-AAA", undefined],

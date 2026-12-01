@@ -1275,7 +1275,7 @@ pub fn Runtime(comptime App: type) type {
                     // The list sets the draft aside itself, so the draft a
                     // Ctrl+P or a card's model picker holds goes back to the
                     // composer first, and a card's picker drops its target.
-                    _ = exitModelPickerShortcutIfActive(app);
+                    _ = exitModelPickerShortcutIfActive(app, screen_agent, "agent_list_opened");
                     try app.openAgentsMenu();
                 }
                 return .done;
@@ -1829,6 +1829,8 @@ pub fn Runtime(comptime App: type) type {
                         try completion_rt.openCurrentModelPicker(app);
                     } else if (picker_state.isBareEffortCommandAtCursor(&app.input_runtime.edit_state)) {
                         try completion_rt.openCurrentEffortPicker(app);
+                    } else if (completion_rt.hasCopyQuery(app)) {
+                        _ = try completion_rt.autocompleteCopyPickerSelection(app, agent);
                     } else if (completion_rt.hasFileQuery(app)) {
                         if ((try completion_rt.autocompleteFilePickerSelection(app, agent, max_input_len)) == .limit_exceeded) {
                             try input_limit_feedback.report(App, app, .composer, 1);
@@ -1934,6 +1936,17 @@ pub fn Runtime(comptime App: type) type {
                         if (try submitSessionPickerSelection(app, agent)) return;
                         if (try submitForkMenuSelection(app, agent, null, max_input_len)) return;
                     }
+                    if (app.input_runtime.picker.rawCopyPickerQuery(&app.input_runtime.edit_state)) |query| {
+                        const picker = &app.input_runtime.picker;
+                        if ((query.query.len > 0 or picker.copy_completion_moved) and try completion_rt.copyPickerStale(app, agent)) {
+                            picker.revealStaleCopyPicker();
+                            app.shell.render_requests.request(.footer);
+                            return;
+                        }
+                        if (completion_rt.hasCopyQuery(app) and (query.query.len > 0 or picker.copy_completion_moved)) {
+                            _ = try completion_rt.autocompleteCopyPickerSelection(app, agent);
+                        }
+                    }
                     if (try completion_rt.submitFilePickerOnEnter(app, agent, max_input_len)) |result| {
                         if (result == .limit_exceeded) {
                             try input_limit_feedback.report(App, app, .composer, 1);
@@ -1955,7 +1968,7 @@ pub fn Runtime(comptime App: type) type {
                     if (try submitExplicitModelSelection(
                         app,
                         agent,
-                        resolveExplicitModelSelection(app, app.input_runtime.edit_state.input.items),
+                        parseExplicitModelSelection(app.input_runtime.edit_state.input.items),
                     )) return;
                     // A Ctrl+P flow's or a card's borrowed composer holds only
                     // a picker query. Submitting it as a prompt or command
@@ -2032,11 +2045,13 @@ pub fn Runtime(comptime App: type) type {
         /// sets the draft aside. This covers a Ctrl+P flow, including
         /// its inline stages, and a card's "Change model", whose card comes
         /// back once the query is gone (`settleModelChoiceTarget`).
-        fn exitModelPickerShortcutIfActive(app: *App) bool {
+        fn exitModelPickerShortcutIfActive(app: *App, agent: *AppAgent, reason: []const u8) bool {
             if (comptime !@hasField(App, "model_cache")) return false;
             if (app.input_runtime.model_picker_draft != null) {
-                _ = closeModelMenu(app, true);
-                restoreModelPickerDraft(app);
+                // The catalog's query, or an effort or fast stage's, is traced
+                // once, and the draft comes back.
+                _ = app_commands.Handlers(App).closeQueryMenus(app, agent, reason);
+                _ = app_commands.Handlers(App).giveBackShortcutModelPickerDraft(app, reason);
             } else if (app.input_runtime.card_model_picker_draft != null) {
                 debug_trace.logf("input", "card model picker closed and its query cleared reason=ctrl_key query_bytes={d}", .{app.input_runtime.edit_state.input.items.len});
                 // Cleared before the draft comes back: a draft that itself
@@ -2099,7 +2114,7 @@ pub fn Runtime(comptime App: type) type {
         fn handleSemanticCtrlC(app: *App, agent: *AppAgent) !void {
             // A Ctrl+C that closes a menu is not the first of an exit pair,
             // and it ends one armed before the menu opened, as `/usage`'s does.
-            if (exitModelPickerShortcutIfActive(app) or
+            if (exitModelPickerShortcutIfActive(app, agent, "ctrl_c") or
                 exitEffortMenuIfActive(app, "ctrl_c") or
                 exitComposerMenuIfActive(app, agent, "ctrl_c"))
             {
@@ -2193,7 +2208,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn handleSemanticCtrlD(app: *App, agent: *AppAgent, max_input_len: usize) !void {
-            if (exitModelPickerShortcutIfActive(app)) return;
+            if (exitModelPickerShortcutIfActive(app, agent, "ctrl_d")) return;
             if (exitEffortMenuIfActive(app, "ctrl_d")) return;
             if (app.input_runtime.edit_state.input.items.len == 0 and
                 exitComposerMenuIfActive(app, agent, "ctrl_d")) return;
@@ -2658,18 +2673,6 @@ pub fn Runtime(comptime App: type) type {
             return null;
         }
 
-        fn cancelMcpHostMenu(app: *App) !bool {
-            if (comptime !@hasDecl(App, "mcpHostMenuKey")) return false;
-            if (!mcpHostMenuActive(app)) return false;
-            // Back a screen; closing the list clears its filter too.
-            try app.mcpHostMenuKey(.escape);
-            if (!mcpHostMenuActive(app)) {
-                app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
-            }
-            return true;
-        }
-
         /// Whether the menu asks Remove or Reject on the choice's row, where
         /// ← and → choose between yes and no.
         fn mcpHostMenuAsksOnRow(app: *App) bool {
@@ -2773,28 +2776,6 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        fn closeSettingsMenu(app: *App, clear_query: bool) bool {
-            if (!app.input_runtime.settings_menu.active) return false;
-            app.input_runtime.settings_menu.close();
-            if (clear_query) {
-                app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
-            }
-            return true;
-        }
-
-        fn closeModelMenu(app: *App, clear_query: bool) bool {
-            if (comptime !@hasField(App, "model_cache")) return false;
-            if (!app.model_cache.menu.active) return false;
-            app.model_cache.closeMenu();
-            if (clear_query) {
-                app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
-            }
-            restoreModelPickerDraft(app);
-            return true;
-        }
-
         /// Opens the model picker on the cached catalog and revalidates it in
         /// the background, so models released mid-session appear once it lands.
         fn openModelMenu(app: *App) !void {
@@ -2804,8 +2785,10 @@ pub fn Runtime(comptime App: type) type {
 
         fn openModelBrowseCatalog(app: *App) !void {
             if (comptime !@hasField(App, "model_cache")) return;
-            if (comptime @hasField(App, "skills")) app.skills.closeMenu();
+            // `/effort` names `/model` as what closed it; the other footer
+            // menus close as for any typed command's menu.
             _ = cancelEffortMenu(app, "model_menu_opened");
+            app_commands.Handlers(App).closeFooterMenus(app);
             try openModelMenu(app);
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
             paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
@@ -2817,9 +2800,9 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !@hasField(App, "model_cache")) return;
             // A second Ctrl+P backs out of the shortcut's flow
             // from the catalog or its inline effort and fast stages.
-            if (exitModelPickerShortcutIfActive(app)) return;
+            if (exitModelPickerShortcutIfActive(app, agent, "ctrl_p")) return;
             if (modelMenuActive(app)) {
-                _ = closeModelMenu(app, true);
+                _ = app_commands.Handlers(App).closeQueryMenus(app, agent, "ctrl_p");
                 app.shell.render_requests.request(.footer);
                 return;
             }
@@ -3446,6 +3429,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn nonSlashPickerOwnsEnter(app: *App, agent: *AppAgent) bool {
+            if (completion_rt.hasCopyQuery(app)) return true;
             if (completion_rt.filePickerOwnsSurface(app, agent)) return true;
             // Bare `/model` and `/model …` own Enter over slash/skill bind. Mid-turn
             // commit is gated separately when the model list stays hidden.
@@ -3462,14 +3446,8 @@ pub fn Runtime(comptime App: type) type {
             return false;
         }
 
-        fn resolveExplicitModelSelection(app: *App, input: []const u8) ExplicitModelSelectionParse {
-            return switch (parseExplicitModelSelection(input)) {
-                .selection => |selection| validateExplicitModelSelection(selection, model_capabilities.resolveForApp(App, app, selection.model)),
-                .none => .none,
-                .invalid => .invalid,
-            };
-        }
-
+        /// Validates a typed `/model <id> <effort> [speed]` and applies it. The model's
+        /// capabilities are read once, for the validation and the apply alike.
         fn submitExplicitModelSelection(
             app: *App,
             agent: *AppAgent,
@@ -3477,32 +3455,41 @@ pub fn Runtime(comptime App: type) type {
         ) !bool {
             switch (parsed) {
                 .none => return false,
-                .invalid => {
-                    try app.writeDomainNotice(.{
-                        .topic = "",
-                        .tone = .@"error",
-                        .body = "usage: /model <id> <effort> [normal|fast|ultrafast]",
-                    }, true);
-                },
+                .invalid => try writeExplicitModelUsage(app),
                 .selection => |selection| {
-                    // `selection.model` points into the composer, which is
-                    // cleared before the choice applies: the choice gives a
-                    // card's stashed draft back in its place.
-                    const model = try app.alloc.dupe(u8, selection.model);
-                    defer app.alloc.free(model);
-                    app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                    try session_commands.Commands(App).selectModelFromPicker(
-                        app,
-                        agent,
-                        model,
-                        selection.effort,
-                        selection.fast_mode,
-                        selection.ultrafast_mode,
-                    );
+                    const capabilities = model_capabilities.resolveForApp(App, app, selection.model);
+                    switch (validateExplicitModelSelection(selection, capabilities)) {
+                        .selection => {
+                            // `selection.model` points into the composer, which is
+                            // cleared before the choice applies: the choice gives a
+                            // card's stashed draft back in its place.
+                            const model = try app.alloc.dupe(u8, selection.model);
+                            defer app.alloc.free(model);
+                            app.input_runtime.inputResetState().clearCurrent(app.alloc);
+                            try session_commands.Commands(App).selectModelFromPickerFrom(
+                                app,
+                                agent,
+                                model,
+                                capabilities,
+                                selection.effort,
+                                selection.fast_mode,
+                                selection.ultrafast_mode,
+                            );
+                        },
+                        .none, .invalid => try writeExplicitModelUsage(app),
+                    }
                 },
             }
             app.shell.render_requests.request(.footer);
             return true;
+        }
+
+        fn writeExplicitModelUsage(app: *App) !void {
+            try app.writeDomainNotice(.{
+                .topic = "",
+                .tone = .@"error",
+                .body = "usage: /model <id> <effort> [normal|fast|ultrafast]",
+            }, true);
         }
 
         fn bindSelectedSlashSkill(app: *App, selected_index: usize) !bool {
@@ -3839,7 +3826,7 @@ pub fn Runtime(comptime App: type) type {
                     _ = disarmEscapeInterrupt(app, "approval_prompt");
                     return;
                 }
-                if (cancelCompactCommandMenu(app) or (try cancelMcpHostMenu(app)) or cancelUsageMenu(app, "esc") or cancelSettingsMenu(app) or cancelHelpMenu(app) or cancelModelMenu(app) or cancelSkillsMenu(app) or cancelSessionMenu(app, agent) or cancelForkMenu(app, agent) or cancelEffortMenu(app, "escape")) {
+                if (try cancelMenuOnEscape(app, agent)) {
                     _ = disarmEscapeClear(app);
                     _ = disarmEscapeInterrupt(app, "menu");
                     app.shell.render_requests.request(.footer);
@@ -3893,7 +3880,7 @@ pub fn Runtime(comptime App: type) type {
                 _ = disarmEscapeClear(app);
                 return;
             }
-            if (cancelCompactCommandMenu(app) or (try cancelMcpHostMenu(app)) or cancelUsageMenu(app, "esc") or cancelSettingsMenu(app) or cancelHelpMenu(app) or cancelModelMenu(app) or cancelSkillsMenu(app) or cancelSessionMenu(app, agent) or cancelForkMenu(app, agent) or cancelEffortMenu(app, "escape")) {
+            if (try cancelMenuOnEscape(app, agent)) {
                 _ = disarmEscapeClear(app);
                 app.shell.render_requests.request(.footer);
                 return;
@@ -3941,20 +3928,6 @@ pub fn Runtime(comptime App: type) type {
             return app.shell.worker_status_state().waitsForSignIn();
         }
 
-        fn cancelSkillsMenu(app: *App) bool {
-            if (comptime !@hasField(App, "skills")) return false;
-            if (!app.skills.menuVisible()) return false;
-            const mention = app.skills.menu.origin.isMention();
-            const clear_query = !mention;
-            app.skills.closeMenu();
-            if (mention) app.input_runtime.picker.dismissInlinePicker(.skill);
-            if (clear_query) {
-                app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
-            }
-            return true;
-        }
-
         fn cancelCompactCommandMenu(app: *App) bool {
             if (app.input_runtime.statusline_menu.active) {
                 app.input_runtime.statusline_menu.close();
@@ -3981,33 +3954,50 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        fn cancelHelpMenu(app: *App) bool {
-            return app.input_runtime.closeHelpMenu(app.alloc, "cancel");
+        /// Esc closes the menu on top. Every menu that searches with the
+        /// composer closes through `closeQueryMenus`, which traces it once
+        /// and closes a `/model` list open inside `/settings` too. An MCP
+        /// server's screen goes back to the list, and a session row that
+        /// opens drops its open while the picker stays.
+        fn cancelMenuOnEscape(app: *App, agent: *AppAgent) !bool {
+            if (cancelCompactCommandMenu(app)) return true;
+            if (comptime @hasDecl(App, "mcpHostMenuKey")) {
+                if (mcpHostMenuActive(app) and !mcpHostMenuOnList(app)) {
+                    try app.mcpHostMenuKey(.escape);
+                    return true;
+                }
+            }
+            if (cancelUsageMenu(app, "esc")) return true;
+            if (cancelHelpMenu(app)) return true;
+            if (comptime agents.hasAgentField(App, "session_persistence")) {
+                if (sessionPickerOpening(agent) and app_session_runtime.Runtime(App).cancelSessionPickerOpen(app, agent)) return true;
+            }
+            if (app_commands.Handlers(App).closeQueryMenus(app, agent, "escape")) {
+                _ = app_commands.Handlers(App).giveBackShortcutModelPickerDraft(app, "escape");
+                return true;
+            }
+            if (dismissSkillMention(app)) return true;
+            if (cancelForkMenu(app, agent)) return true;
+            return cancelEffortMenu(app, "escape");
         }
 
-        fn cancelSettingsMenu(app: *App) bool {
-            return closeSettingsMenu(app, true);
+        fn mcpHostMenuOnList(app: *App) bool {
+            if (comptime !@hasField(App, "mcp") or !@hasDecl(@TypeOf(app.mcp), "hostMenuOnList")) return true;
+            return app.mcp.hostMenuOnList();
         }
 
-        fn cancelModelMenu(app: *App) bool {
-            return closeModelMenu(app, true);
-        }
-
-        fn cancelSessionMenu(app: *App, agent: *AppAgent) bool {
-            if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
-            if (!agent.session_persistence.session_picker.active) return false;
-            // Esc while a row opens drops that open; the picker stays.
-            if (app_session_runtime.Runtime(App).cancelSessionPickerOpen(app, agent)) return true;
-            closeSessionMenu(app, agent);
+        /// A `$` or pasted skill mention list closes and keeps its text,
+        /// which is part of the draft.
+        fn dismissSkillMention(app: *App) bool {
+            if (comptime !@hasField(App, "skills")) return false;
+            if (!app.skills.menuVisible() or !app.skills.menu.origin.isMention()) return false;
+            app.skills.closeMenu();
+            app.input_runtime.picker.dismissInlinePicker(.skill);
             return true;
         }
 
-        /// Closes the session picker and drops the open its row runs, as two
-        /// Esc presses do, and clears its query (`closeQueryMenus`).
-        fn closeSessionMenu(app: *App, agent: *AppAgent) void {
-            if (comptime !agents.hasAgentField(App, "session_persistence")) return;
-            if (!agent.session_persistence.session_picker.active) return;
-            _ = app_commands.Handlers(App).closeQueryMenus(app, agent, "cancel");
+        fn cancelHelpMenu(app: *App) bool {
+            return app.input_runtime.closeHelpMenu(app.alloc, "escape");
         }
 
         fn cancelForkMenu(app: *App, agent: *AppAgent) bool {
@@ -4586,6 +4576,7 @@ const RoutingFakeApp = struct {
     terminal: shell_runtime.TerminalState = .{},
     subagents: RoutingSubagents = .{},
     permission_engine: permissions.PermissionEngine = .{},
+    capability_reads: usize = 0,
     upgrader: RoutingUpgradeStatus = .{},
     instances: struct {
         agents_menu: struct {
@@ -4851,6 +4842,7 @@ const RoutingFakeApp = struct {
     }
 
     pub fn resolvedModelCapabilities(self: *RoutingFakeApp, model: []const u8) model_capabilities.Capabilities {
+        self.capability_reads += 1;
         var capabilities = model_capabilities.capabilitiesForModel(model);
         if (self.gateway_metadata_model) |metadata_model| {
             if (std.mem.eql(u8, metadata_model, model)) {
@@ -7628,6 +7620,99 @@ test "model picker spaces do not commit before enter" {
         "/model anthropic/claude-sonnet-4.6 auto",
         app.input_runtime.edit_state.input.items,
     );
+}
+
+test "model picker space from effort reads the picked model's capabilities once" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const efforts = [_]types.ReasoningEffort{types.ReasoningEffort.literal("high")};
+    app.setGatewayControls("anthropic/claude-sonnet-4.6", &efforts, false);
+
+    try app.input_runtime.textReplacementState().replace(
+        alloc,
+        "/model anthropic/claude-sonnet-4.6 high",
+    );
+    try app.input_runtime.picker.beginModelPickerFlow(
+        alloc,
+        "anthropic/claude-sonnet-4.6",
+        0,
+        false,
+        false,
+        .effort,
+    );
+    app.capability_reads = 0;
+
+    // The model has no speed stage, so the space does not open one.
+    try std.testing.expect(!try input_completion_runtime.CompletionRuntime(RoutingFakeApp).advanceModelPickerOnSpace(&app, (&app).agent()));
+    try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
+}
+
+test "model picker submit from effort reads the picked model's capabilities once" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const efforts = [_]types.ReasoningEffort{types.ReasoningEffort.literal("high")};
+    app.setGatewayControls("anthropic/claude-sonnet-4.6", &efforts, false);
+
+    try app.input_runtime.textReplacementState().replace(
+        alloc,
+        "/model anthropic/claude-sonnet-4.6 high",
+    );
+    try app.input_runtime.picker.beginModelPickerFlow(
+        alloc,
+        "anthropic/claude-sonnet-4.6",
+        0,
+        false,
+        false,
+        .effort,
+    );
+    app.capability_reads = 0;
+
+    try std.testing.expect(try input_completion_runtime.CompletionRuntime(RoutingFakeApp).submitModelPicker(&app, (&app).agent()));
+    try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
+}
+
+test "model picker submit from speed reads the picked model's capabilities once" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const efforts = [_]types.ReasoningEffort{types.ReasoningEffort.literal("high")};
+    app.setGatewayControls("anthropic/claude-opus-4.7", &efforts, true);
+
+    try app.input_runtime.textReplacementState().replace(
+        alloc,
+        "/model anthropic/claude-opus-4.7 auto ",
+    );
+    try app.input_runtime.picker.beginModelPickerFlow(
+        alloc,
+        "anthropic/claude-opus-4.7",
+        0,
+        false,
+        false,
+        .fast,
+    );
+    app.capability_reads = 0;
+
+    try std.testing.expect(try input_completion_runtime.CompletionRuntime(RoutingFakeApp).submitModelPicker(&app, (&app).agent()));
+    try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
+}
+
+test "model picker typed explicit selection reads the picked model's capabilities once" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const efforts = [_]types.ReasoningEffort{types.ReasoningEffort.literal("high")};
+    app.setGatewayControls("anthropic/claude-opus-4.7", &efforts, true);
+
+    try app.input_runtime.textReplacementState().replace(
+        alloc,
+        "/model anthropic/claude-opus-4.7 high",
+    );
+    app.capability_reads = 0;
+
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
+    try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
 }
 
 test "model picker enter commits normal speed from the speed stage" {
@@ -14578,6 +14663,48 @@ test "app_input_runtime clipboard text traces an allocation failure while copyin
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "composer paste dropped bytes=5 reason=finalize_failed error=OutOfMemory"));
     // One dropped paste writes one drop trace.
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "paste dropped"));
+}
+
+test "app_input_runtime a sign-in code paste whose copy fails traces once with every byte and holds no code bytes" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "code-alloc-failed.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try enterPendingDecodedTestSignIn(&app, alloc);
+    try std.testing.expect(app.auth.toggleSignInCodeEntry());
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    app.alloc = failing.allocator();
+
+    // A terminal paste event's text, as `terminal_clipboard_runtime` hands it
+    // over. The two control bytes are dropped, so the copy fails at the
+    // third byte.
+    const paste = input_paste_runtime.PasteEditRuntime(RoutingFakeApp);
+    const target = paste.pasteCaptureTarget(&app, (&app).agent(), RoutingFakeApp.input_byte_limit);
+    try std.testing.expectEqual(paste_framing.Owner.auth_code, target.owner);
+    try std.testing.expectError(error.OutOfMemory, paste.pasteDecodedText(&app, (&app).agent(), target, "\x01\x02abc123", RoutingFakeApp.input_byte_limit));
+    app.alloc = alloc;
+    debug_trace.shutdown();
+
+    try std.testing.expectEqual(paste_framing.Owner.none, app.input_runtime.paste.owner);
+    // The code buffer takes its whole limit in its first allocation, which is
+    // the one that failed, so no code byte ever reached memory.
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.paste.buffer.capacity);
+    try std.testing.expectEqual(@as(usize, 0), app.auth.sign_in_code_input.items.len);
+    const trace = try readTraceFileForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "authorization code paste dropped bytes=8 reason=finalize_failed error=OutOfMemory"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "paste dropped"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "abc123"));
 }
 
 test "app_input_runtime decision paste start clears pending ctrl-c and esc gestures" {
