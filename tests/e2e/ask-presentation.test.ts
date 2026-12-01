@@ -27,6 +27,7 @@ import {
   fakeGatewayToolCall,
   fakeShellRun,
   heldFakeGatewayFinalText,
+  shellQuote,
   startDynamicFakeGateway,
   startFakeGateway,
   terminalFixtureShell,
@@ -109,10 +110,6 @@ function gatewayEnv(
     FX_GATEWAY_CHAT_URL: gateway.chatUrl,
     FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
   };
-}
-
-function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
 function terminalCommand(args: string[], stdinFrom?: string): string {

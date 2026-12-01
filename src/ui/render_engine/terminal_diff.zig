@@ -1528,14 +1528,24 @@ fn appendDocumentMovement(
         try post_movement.writePendingWrapRestore(document_append.start_row, &bytes.writer);
     }
     const document_start = bytes.written().len;
-    try bytes.writer.writeAll(document_append.bytes);
+    var wire_skip_len = if (document_append.skip) |skip| skip.len else 0;
+    if (vt_emulator.colors_enabled) {
+        try bytes.writer.writeAll(document_append.bytes);
+    } else {
+        // A skip ends between rows, at the default presentation, so the bytes
+        // before it lose their colors apart from the rest.
+        const split = @min(wire_skip_len, document_append.bytes.len);
+        try vt_emulator.writeWithoutColors(&bytes.writer, document_append.bytes[0..split]);
+        wire_skip_len = bytes.written().len - document_start;
+        try vt_emulator.writeWithoutColors(&bytes.writer, document_append.bytes[split..]);
+    }
     if (!autowrap_was_enabled) try bytes.writer.writeAll("\x1b[?7l");
 
     const append_segment = try feedMovementSegment(
         bytes,
         post_movement,
         append_start,
-        documentWireSkip(document_append, document_start, start_col, target_cols, target_rows),
+        documentWireSkip(document_append, document_start, wire_skip_len, start_col, target_cols, target_rows),
     );
     return .{
         .segment = append_segment,
@@ -1548,6 +1558,7 @@ fn appendDocumentMovement(
 fn documentWireSkip(
     document_append: frame_scroll_plan.FrameDocumentAppend,
     document_start: usize,
+    wire_skip_len: usize,
     start_col: u16,
     target_cols: u16,
     target_rows: u16,
@@ -1560,7 +1571,7 @@ fn documentWireSkip(
     }
     return .{
         .start = document_start,
-        .end = document_start + skip.len,
+        .end = document_start + wire_skip_len,
         .rows = skip.rows,
         .resume_bytes = skip.resume_bytes,
     };

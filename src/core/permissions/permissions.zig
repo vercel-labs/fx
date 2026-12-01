@@ -1088,6 +1088,27 @@ pub fn allowsExternalPath(tool_name: []const u8) bool {
     return false;
 }
 
+test "a deny keyed by a tool's name hides it, and a shell deny hides monitor too" {
+    var shell_denied = [_]types.PermissionRule{.{ .permission = @constCast("shell"), .pattern = @constCast("*"), .action = .deny }};
+    const denied: types.PermissionRuleSet = .{ .rules = &shell_denied };
+    try std.testing.expect(rulesHideTool(denied, "shell"));
+    try std.testing.expect(rulesHideTool(denied, "monitor"));
+    try std.testing.expect(!rulesHideTool(denied, "read_file"));
+
+    var monitor_denied = [_]types.PermissionRule{.{ .permission = @constCast("monitor"), .pattern = @constCast("*"), .action = .deny }};
+    try std.testing.expect(rulesHideTool(.{ .rules = &monitor_denied }, "monitor"));
+    try std.testing.expect(!rulesHideTool(.{ .rules = &monitor_denied }, "shell"));
+
+    // An allow or a deny of one command hides nothing.
+    var narrow = [_]types.PermissionRule{
+        .{ .permission = @constCast("shell"), .pattern = @constCast("*"), .action = .allow },
+        .{ .permission = @constCast("shell"), .pattern = @constCast("rm *"), .action = .deny },
+    };
+    try std.testing.expect(!rulesHideTool(.{ .rules = &narrow }, "shell"));
+    try std.testing.expect(!rulesHideTool(.{ .rules = &narrow }, "monitor"));
+    try std.testing.expect(!rulesHideTool(.{}, "shell"));
+}
+
 test "the hooks trust file is refused as a file-mutation target, and a file beside it is not" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1173,6 +1194,17 @@ pub fn rulesDenyAllTargetsForPermission(rules: types.PermissionRuleSet, permissi
 pub fn rulesDenyAllTargetsForTool(rules: types.PermissionRuleSet, tool_name: []const u8) bool {
     if (isWebFetchToolName(tool_name)) return false;
     return rulesDenyAllTargetsForPermissionAndTool(rules, permissionNameForTool(tool_name), tool_name);
+}
+
+/// Whether a rule takes `tool_name` away: a deny of every target keyed by the
+/// tool's name, or for `monitor`, which runs commands as the shell tool
+/// does, keyed by `shell`. fx leaves such a tool out of the tools it sends
+/// and refuses a call of it all the same, by name or through toolbox, even
+/// when the call's own permission, such as `bash` for a shell run, has no
+/// rule (FXC-2496). Only a deny counts, so no allow gets wider.
+pub fn rulesHideTool(rules: types.PermissionRuleSet, tool_name: []const u8) bool {
+    if (rulesDenyAllTargetsForTool(rules, tool_name)) return true;
+    return std.mem.eql(u8, tool_name, "monitor") and rulesDenyAllTargetsForTool(rules, "shell");
 }
 
 fn rulesDenyAllTargetsForPermissionAndTool(rules: types.PermissionRuleSet, permission: []const u8, tool_name: ?[]const u8) bool {
