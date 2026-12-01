@@ -753,6 +753,9 @@ pub const FakeAgentRuntimeDeps = struct {
     /// prompt image before the request, which opens an image turn on disk.
     enable_prompt_image_save: bool = false,
     prompt_image_saves: usize = 0,
+    /// Returned by `save_prompt_images` after it counts the save, as a write
+    /// that does not land; null saves.
+    prompt_image_save_error: ?anyerror = null,
     /// How many times the turn was marked as yielded (`mark_turn_yielded`).
     turn_yielded_marks: usize = 0,
     /// The host marks a yielded turn; false is a host that saves no session.
@@ -1171,6 +1174,7 @@ pub const FakeAgentRuntimeDeps = struct {
     fn savePromptImages(raw: *anyopaque, _: Allocator, _: []types.ImageAttachment) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         self.prompt_image_saves += 1;
+        if (self.prompt_image_save_error) |err| return err;
     }
 
     fn saveRecoveryRecord(raw: *anyopaque, write: types.RecoveryRecordWrite) !bool {
