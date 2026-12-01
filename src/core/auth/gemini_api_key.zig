@@ -112,12 +112,12 @@ fn presenceInProfile() host.SecretStorePresence {
         var chunk: [256]u8 = undefined;
         defer std.crypto.secureZero(u8, &chunk);
         const n = r.interface.readSliceShort(&chunk) catch return .unavailable;
-        if (n == 0) break;
         total_bytes += n;
         if (total_bytes > max_key_file_bytes) return .unavailable;
         if (!has_non_whitespace and std.mem.trim(u8, chunk[0..n], " \t\r\n").len > 0) {
             has_non_whitespace = true;
         }
+        if (n < chunk.len) break;
     }
     return if (has_non_whitespace) .present else .missing;
 }
@@ -376,6 +376,36 @@ test "gemini key presence treats whitespace-only and newline-only files as missi
 }
 
 extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+
+test "FXC-2597: gemini key presence reads each chunk edge exactly" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, ".fx");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+    const env = try TestEnv.install(alloc, home);
+    defer env.deinit();
+
+    const rel = try alloc.print(".fx/{s}", .{profile_paths.gemini_api_key_file_name});
+    defer alloc.free(rel);
+    const key = try alloc.alloc(u8, 257);
+    defer alloc.free(key);
+    @memset(key, 'k');
+
+    const sizes = [_]usize{ 0, 255, 256, 257 };
+    for (sizes) |size| {
+        var file = try tmp.dir.createFile(std.testing.io, rel, .{
+            .truncate = true,
+            .permissions = std.Io.File.Permissions.fromMode(0o600),
+        });
+        try file.writeStreamingAll(std.testing.io, key[0..size]);
+        file.close(std.testing.io);
+        const expected: host.SecretStorePresence = if (size == 0) .missing else .present;
+        try std.testing.expectEqual(expected, presence());
+    }
+}
 
 test "gemini key presence and load refuse a fifo without blocking" {
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;

@@ -546,11 +546,14 @@ fn builtinOffered(tool: tool_dispatch.Tool, kind: BuildKind, tool_set: tool_set_
     if (!tool.model_visible) return false;
     if (!includeBuiltinForKind(tool.name, kind, tool_set)) return false;
     if (std.mem.eql(u8, tool.name, "subagent") and !options.subagent_available) return false;
-    if (std.mem.eql(u8, tool.name, "monitor")) {
-        if (!options.monitor_available) return false;
-        // A monitor runs a command as the shell tool does, so a rule that
-        // takes the shell tool away takes it too.
-        if (options.permission_mode != .yolo and permissions.rulesDenyAllTargetsForTool(options.permission_rules, "shell")) return false;
+    if (std.mem.eql(u8, tool.name, "monitor") and !options.monitor_available) return false;
+    // fx calls vision by name while attached images wait; it is never offered.
+    if (std.mem.eql(u8, tool.name, "vision")) return false;
+    if (options.permission_mode != .yolo) {
+        if (tool.provider_executed and !providerExecutionIsAllowed(tool.name, options.permission_rules)) return false;
+        // A deny keyed by the tool's name, and for monitor one keyed by
+        // shell, takes it away; admission refuses its calls by the same rule.
+        if (permissions.rulesHideTool(options.permission_rules, tool.name)) return false;
     }
     return true;
 }
@@ -570,11 +573,6 @@ fn appendBuiltinTool(
     // (`tests/tla/toolbox/Toolbox.tla` ToolsFixed), and with toolbox denied
     // they're denied too.
     if (toolNameInSet(options.behind_toolbox, tool.name)) return;
-    if (std.mem.eql(u8, tool.name, "vision")) return;
-    if (options.permission_mode != .yolo) {
-        if (tool.provider_executed and !providerExecutionIsAllowed(tool.name, options.permission_rules)) return;
-        if (permissions.rulesDenyAllTargetsForTool(options.permission_rules, tool.name)) return;
-    }
     try advertised_names.append(alloc, tool.name);
     if (!tool.provider_executed and tool.write_provider_advertisement_fn == null) {
         try advertised_functions.append(alloc, tool.model_schema);
@@ -899,5 +897,38 @@ test "toolbox lists a tool behind it only where the agent is offered that tool" 
         try expectContainsName(projection.toolbox_builtins, "install_skill");
         try std.testing.expectEqual(case.monitor_listed, containsName(projection.toolbox_builtins, "monitor"));
         try expectNotContainsName(projection.advertised_names, "monitor");
+    }
+}
+
+test "toolbox leaves out a tool behind it that a rule denies, as the tools list would" {
+    const alloc = std.testing.allocator;
+    const tools = test_all_tools ++ [_]tool_dispatch.Tool{ test_toolbox, test_monitor };
+    const order = test_order ++ [_][]const u8{ "toolbox", "monitor" };
+    const set = tool_set_contract.ToolSet{
+        .registry = .{ .tools = &tools },
+        .order = &order,
+        .read_only_tool_names = test_read_only_names[0..],
+    };
+    const behind = [_][]const u8{ "install_skill", "monitor", "shell" };
+    var monitor_denied = [_]types.PermissionRule{.{ .permission = @constCast("monitor"), .pattern = @constCast("*"), .action = .deny }};
+    var shell_denied = [_]types.PermissionRule{.{ .permission = @constCast("shell"), .pattern = @constCast("*"), .action = .deny }};
+    var skill_denied = [_]types.PermissionRule{.{ .permission = @constCast("skill"), .pattern = @constCast("*"), .action = .deny }};
+    const cases = [_]struct { rules: []types.PermissionRule, mode: types.PermissionMode, listed: []const []const u8, left_out: []const []const u8 }{
+        .{ .rules = &monitor_denied, .mode = .auto, .listed = &.{ "install_skill", "shell" }, .left_out = &.{"monitor"} },
+        .{ .rules = &shell_denied, .mode = .auto, .listed = &.{"install_skill"}, .left_out = &.{ "shell", "monitor" } },
+        .{ .rules = &skill_denied, .mode = .auto, .listed = &.{ "monitor", "shell" }, .left_out = &.{"install_skill"} },
+        // Full access ignores the rules, as it does for a direct tool.
+        .{ .rules = &skill_denied, .mode = .yolo, .listed = &.{ "install_skill", "monitor", "shell" }, .left_out = &.{} },
+    };
+    for (cases) |case| {
+        var projection = try buildModelToolProjectionForSet(alloc, set, .{
+            .behind_toolbox = &behind,
+            .monitor_available = true,
+            .permission_mode = case.mode,
+            .permission_rules = .{ .rules = case.rules },
+        });
+        defer projection.deinit(alloc);
+        for (case.listed) |name| try expectContainsName(projection.toolbox_builtins, name);
+        for (case.left_out) |name| try expectNotContainsName(projection.toolbox_builtins, name);
     }
 }

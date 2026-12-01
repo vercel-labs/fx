@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
@@ -831,6 +831,39 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
       expect(toolNames(requestFor("MONITOR_FIRST"))).toContain("monitor");
       expect(toolNames(requestFor("MONITOR_SECOND"))).not.toContain("monitor");
       expect(toolNames(requestFor("MONITOR_SECOND"))).toContain("shell");
+    },
+    120_000,
+  );
+
+  test(
+    "/close on the first instance removes its monitor record, so a later resume reports no restart",
+    async () => {
+      // The model starts one long monitor, then answers once the start is back.
+      const startThenAnswer = (body: string): Response =>
+        answered(body)
+          ? text("monitor_started", "MONITOR_CLOSE_STARTED")
+          : call("start_monitor", "monitor", { action: "start", command: "sleep 600", label: "sleeper" });
+      await withHost(startThenAnswer, {
+        instances: 2,
+        settings: { experimental: { monitor: true } },
+        env: { FX_PERMISSION_MODE: "full-access" },
+      }, async ({ home, session }) => {
+        await session.sendText("MONITOR_CLOSE start it");
+        await session.waitForReplyAndTurnEnd("MONITOR_CLOSE_STARTED", 30_000);
+        const id = sessionHolding(home, "MONITOR_CLOSE_STARTED");
+        expect(id).not.toBeNull();
+        const record = join(home, ".fx", "monitors", `${id}.json`);
+        const deadline = Date.now() + 15_000;
+        while (!existsSync(record)) {
+          if (Date.now() > deadline) throw new Error(`no monitor record at ${record}`);
+          await Bun.sleep(50);
+        }
+        await session.sendText("/close");
+        await session.waitForPane((pane) => !/fx 1\/2/.test(pane) && !pane.includes("1 monitor"), 15_000);
+        await session.waitForComposer(15_000);
+        expect(existsSync(record)).toBe(false);
+        expect(existsSync(join(home, ".fx", "monitors", id!))).toBe(false);
+      });
     },
     120_000,
   );
@@ -2049,6 +2082,43 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
           await session.waitForPane(() => hostRecords(home).some((ids) => ids.length === 2 && !ids.includes(a!)), 15_000);
         });
         expect(c).not.toBeNull();
+      } finally {
+        cleanupIsolatedTestHome(home);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "an in-app /resume after an Esc on the startup picker into a conversation that saves no session brings back one session",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-picker-esc-")));
+      const sessions = join(home, ".fx", "sessions");
+      const aside = join(home, ".fx", "sessions-aside");
+      try {
+        await saveGroup(home, workspace);
+        await withHost(answerByLetter, { args: "-r", reuse: { home, workspace } }, async ({ session }) => {
+          await session.waitForPane((pane) => pane.includes("Sessions 3"), 30_000);
+          // With the store unusable, the Esc leaves a conversation that
+          // saves no session.
+          renameSync(sessions, aside);
+          writeFileSync(sessions, "not a folder\n");
+          await session.sendKeys("Escape");
+          await session.waitForText("continuing non-durably", 15_000);
+          rmSync(sessions);
+          renameSync(aside, sessions);
+          await session.sendText("/resume");
+          await session.waitForPane((pane) => /Sessions \d+/.test(pane), 15_000);
+          await session.sendLiteralText("HOST_C");
+          await session.waitForPane((pane) => pane.includes("Sessions 1"), 15_000);
+          await session.sendKeys("Enter");
+          const pane = await session.waitForPane((value) => value.includes("HOST_ANSWER_C"), 30_000);
+          expect(pane).not.toMatch(/fx \d+\/\d+/);
+          await Bun.sleep(500);
+          expect(await session.capturePane()).not.toMatch(/fx \d+\/\d+/);
+        });
       } finally {
         cleanupIsolatedTestHome(home);
         rmSync(workspace, { recursive: true, force: true });

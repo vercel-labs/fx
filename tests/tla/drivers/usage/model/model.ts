@@ -84,7 +84,7 @@ export function checks(): Check[] {
       mutant: { find: "today |-> IF r.todayDay = Day(w) THEN r.todayAt ELSE None", replace: "today |-> r.todayAt" },
     },
     {
-      // Needs a backward clock correction (SKEW > 0): only Hostile has one.
+      // Needs a backward clock correction (SKEW > 0), which Hostile and HostileSwitch have; it runs on Hostile.
       label: "bug-view-shows-future-finished", expect: "CAUGHT", names: "FinishedNotFuture", config: target(hostile, "FinishedNotFuture"),
       mutant: { find: "fin |-> IF r.finDay # None /\\ r.finDay <= Day(w) THEN r.finDay ELSE None]", replace: "fin |-> r.finDay]" },
     },

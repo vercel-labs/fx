@@ -3784,7 +3784,7 @@ describe("Vision route fake Gateway", () => {
         });
       let session: TmuxSession | null = null;
       try {
-        session = await launch(FX_BIN);
+        session = await launch(shellQuote(FX_BIN));
         await session.waitForPane(hasEmptyComposer, TIMEOUT);
         await session.sendText("Describe the logo file in this folder.");
         const live = await session.waitForReplyAndTurnEnd("Vision unavailable final answer", TIMEOUT);

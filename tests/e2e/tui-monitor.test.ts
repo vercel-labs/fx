@@ -321,6 +321,7 @@ scenario("a crashed session opened from the /resume picker tells the agent which
 for (const [name, settings, listed] of [
   ["with the experiment off", { tool_placement: { monitor: "toolbox" } }, false],
   ["with the shell tool denied", { ...ON, tool_placement: { monitor: "toolbox" }, permission: { shell: "deny" } }, false],
+  ["with the monitor tool denied", { ...ON, tool_placement: { monitor: "toolbox" }, permission: { monitor: "deny" } }, false],
   ["with the experiment on", { ...ON, tool_placement: { monitor: "toolbox" } }, true],
 ] as const) {
   test.skipIf(!tmuxAvailable())(`toolbox placement lists the monitor tool only where it is offered: ${name}`, async () => {
@@ -341,7 +342,7 @@ for (const [name, settings, listed] of [
       await shell.session.sendText("Say hello.");
       await shell.session.waitForText("HELLO_TOOLBOX", 30_000);
       const menu = toolboxMenu(profile);
-      if ("permission" in settings) expect(offeredTools(profile)).not.toContain("shell");
+      if ((settings as { permission?: Record<string, string> }).permission?.shell) expect(offeredTools(profile)).not.toContain("shell");
       // The menu is there, with the default tool behind it, so a missing
       // monitor line is a real absence.
       expect(menu).toContain("- install_skill:");
@@ -350,9 +351,7 @@ for (const [name, settings, listed] of [
       // Open gives its definition and run lists the monitors only where the
       // tool is offered.
       expect(toolResult(profile, "open_monitor").includes("Watch something that takes time")).toBe(listed);
-      // A run is judged by the bash and terminal keys; a rule keyed shell
-      // does not reach it yet (FXC-2496), so that case checks no run.
-      if (!("permission" in settings)) expect(toolResult(profile, "run_monitor").includes("No monitors")).toBe(listed);
+      expect(toolResult(profile, "run_monitor").includes("No monitors")).toBe(listed);
       passed = true;
     } finally {
       await profile.close(!passed);
@@ -427,6 +426,80 @@ scenario("a new conversation stops the monitors of the old one and removes their
   await waitFor(() => !existsSync(recordPath(profile, id)), "the record to go");
   expect(await shell.session.capturePane()).toContain("monitors of the earlier conversation were stopped");
 });
+
+scenario("a new conversation that saves no session stops the monitors of the one before", async (profile) => {
+  profile.blockStore();
+  profile.script("Watch the unsaved job.", [
+    () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: QUIET, label: "quiet" }),
+    () => fakeGatewayFinalText("UNSAVED_STARTED"),
+  ]);
+  const shell = await profile.launch({ env: TRACED });
+  expect(shell.current()).toBeNull();
+  await shell.session.sendText("Watch the unsaved job.");
+  await shell.session.waitForText("UNSAVED_STARTED", 30_000);
+  await waitFor(() => existsSync(join(profile.workspace, "pid.txt")), "the command's pid");
+  const pid = pidOf(profile);
+  expect(processAlive(pid)).toBe(true);
+  // Neither conversation saves a session, so only the new conversation tells.
+  await shell.command("/new");
+  await waitFor(() => monitorTrace(profile, "event=session_changed count=1").length === 1, "the monitor to be stopped");
+  await waitFor(() => !processAlive(pid), "the command to end");
+  expect(await shell.session.capturePane()).toContain("monitors of the earlier conversation were stopped");
+});
+
+scenario("monitors started with no saved session stop when a saved session is resumed", async (profile) => {
+  const shell = await profile.launch({ env: TRACED });
+  const saved = shell.current()!;
+  await shell.prompt("Saved session prompt.", "SAVED_ANSWER");
+  // A /new that cannot save leaves a conversation with no session.
+  profile.blockStore();
+  await shell.command("/new");
+  profile.script("Watch the unsaved job.", [
+    () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: QUIET, label: "quiet" }),
+    () => fakeGatewayFinalText("UNSAVED_STARTED"),
+  ]);
+  await shell.session.sendText("Watch the unsaved job.");
+  await shell.session.waitForText("UNSAVED_STARTED", 30_000);
+  await waitFor(() => existsSync(join(profile.workspace, "pid.txt")), "the command's pid");
+  const pid = pidOf(profile);
+  expect(processAlive(pid)).toBe(true);
+  profile.unblockStore();
+  expect(await shell.resume("Saved session")).toBe(saved);
+  await waitFor(() => monitorTrace(profile, "event=session_changed count=1").length === 1, "the monitor to be stopped");
+  await waitFor(() => !processAlive(pid), "the command to end");
+  expect(await shell.session.capturePane()).toContain("monitors of the earlier conversation were stopped");
+  // The resumed session never records the other conversation's monitor.
+  expect(existsSync(recordPath(profile, saved))).toBe(false);
+});
+
+for (const store of ["unusable", "usable again"] as const) {
+  scenario(`an Esc on the /resume picker keeps a conversation that saves no session and its monitors (store ${store})`, async (profile) => {
+    profile.blockStore();
+    profile.script("Watch the unsaved job.", [
+      () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: QUIET, label: "quiet" }),
+      () => fakeGatewayFinalText("UNSAVED_STARTED"),
+    ]);
+    const shell = await profile.launch({ env: TRACED });
+    expect(shell.current()).toBeNull();
+    await shell.session.sendText("Watch the unsaved job.");
+    await shell.session.waitForText("UNSAVED_STARTED", 30_000);
+    await waitFor(() => existsSync(join(profile.workspace, "pid.txt")), "the command's pid");
+    const pid = pidOf(profile);
+    if (store === "usable again") profile.unblockStore();
+    await shell.session.sendKeys("C-u");
+    await shell.session.sendText("/resume");
+    await shell.session.waitForPane((pane) => pane.includes("Sessions"), 15_000);
+    await shell.session.sendKeys("Escape");
+    await shell.session.waitForStableComposer(15_000);
+    // The loop looks about once a second: give it several looks.
+    await Bun.sleep(3_000);
+    expect(processAlive(pid)).toBe(true);
+    expect(monitorTrace(profile, "event=session_changed")).toHaveLength(0);
+    expect(await shell.session.capturePane()).toContain("1 monitor");
+    // The Esc opened no new conversation, saved or not.
+    expect(shell.current()).toBeNull();
+  });
+}
 
 scenario("a blocked agent gets the newest twenty events, a count of the rest, and a file with everything", async (profile) => {
   const fast = "echo $$ > pid.txt; i=0; while true; do i=$((i+1)); echo tick-$i; sleep 0.1; done";

@@ -7,7 +7,6 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const question_answer = @import("../agent/question_answer.zig");
 const config_runtime = @import("../config/config_runtime.zig");
-const model_capabilities = @import("../config/model_capabilities.zig");
 const model_provider = @import("../config/model_provider.zig");
 const assistant_presentation = @import("../agent/assistant_presentation.zig");
 const tool_admission = @import("../agent/runtime/tool_admission.zig");
@@ -23,7 +22,6 @@ const diagnostics = @import("../workspace/diagnostics.zig");
 const app_lifecycle = @import("app_lifecycle.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const provider_runtime = @import("provider_runtime.zig");
-const token_pass = @import("../gateway/token_pass.zig");
 const token_pass_team = @import("../gateway/token_pass_team.zig");
 const input_completion_runtime = @import("input_completion_runtime.zig");
 const image_attachments = @import("../images/image_attachments.zig");
@@ -32,14 +30,12 @@ const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const self_exe = @import("../shared/self_exe.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
-const list_window = @import("../shared/list_window.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const session_runtime = @import("../session/session.zig");
 const session_catalog = @import("../session/session_catalog.zig");
 const session_codec = @import("../session/session_codec.zig");
 const continuation = @import("../continuation/continuation.zig");
 const js_host_session_store = @import("../session/js_host_session_store.zig");
-const session_event = @import("../session/session_event.zig");
 const session_child_store = @import("../session/session_child_store.zig");
 const result_store = @import("../session/result_store.zig");
 const command_replay_store = @import("../session/command_replay_store.zig");
@@ -48,8 +44,6 @@ const tooling_presentation = @import("../tooling/tool_presentation.zig");
 const tool_args = @import("../tooling/tool_args.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const toolbox = @import("../tooling/toolbox.zig");
-const skill_contract = @import("../skills/skill_contract.zig");
-const skill_invocation = @import("../skills/skill_invocation.zig");
 const captured_command = @import("../tooling/captured_command.zig");
 const tool_result_errors = @import("../tooling/tool_result_errors.zig");
 const session_display_metadata = @import("../session/session_display_metadata.zig");
@@ -84,7 +78,7 @@ const ui_input = @import("../../ui/input/runtime.zig");
 const ui_render = @import("../../ui/render.zig");
 const update_notes = @import("../upgrade/update_notes.zig");
 const update_target = @import("../upgrade/update_target.zig");
-const session_persistence = @import("session_persistence.zig");
+const session_persistence = @import("../session/session_persistence.zig");
 const BackgroundSessionPolicy = session_persistence.BackgroundSessionPolicy;
 const LiveSessionWait = session_persistence.LiveSessionWait;
 pub const SessionPickerScope = session_persistence.SessionPickerScope;
@@ -880,6 +874,7 @@ pub fn Runtime(comptime App: type) type {
         /// place of the workspace's preferences. The caller keeps it.
         fn beginFresh(app: *App, agent: *AppAgent, start: FreshStart, carried: ?session_codec.DurableSessionPreferences) !void {
             closeWritableSession(app, agent);
+            agent.session_persistence.conversation +%= 1;
             // A fresh session starts with no usage, whether or not it persists.
             agent.total_input_tokens = 0;
             agent.total_output_tokens = 0;
@@ -3179,6 +3174,10 @@ pub fn Runtime(comptime App: type) type {
             cancelSessionPicker(app, agent);
             if (comptime !agents.hasAgentField(App, "session")) return;
             if (agent.session_persistence.v2 != null) return;
+            // A conversation that saves no session stays as it was: only a
+            // startup picker, before any conversation began, opens the
+            // instance's first one.
+            if (agent.session_persistence.conversation != 0) return;
             // With no session yet, this is the one the instance opens with.
             beginInstanceSession(app, agent) catch |err| {
                 debug_trace.logf(
@@ -5581,11 +5580,11 @@ pub fn Runtime(comptime App: type) type {
                             sink.setCreatedAtMs(summary.completed_at_ms);
                         }
                         const final_calls = full_transcript_metadata.stepModelCalls(entry.execution.model_calls, entry.execution.tool_steps.len);
-                        try writeModelCallNotices(sink, final_calls.before);
+                        try writeModelCallNotices(sink, final_calls, .before);
                         if (entry.assistant.len > 0) {
                             try writeAssistantHistoryMarkdownToSink(app, sink, entry.assistant);
                         }
-                        try writeModelCallNotices(sink, final_calls.after);
+                        try writeModelCallNotices(sink, final_calls, .after);
                         if (entry.execution.turn_summary) |summary| {
                             try sink.appendTurnSummary(summary);
                         }
@@ -5599,11 +5598,11 @@ pub fn Runtime(comptime App: type) type {
                             sink.setCreatedAtMs(summary.completed_at_ms);
                         }
                         const final_calls = full_transcript_metadata.stepModelCalls(entry.execution.model_calls, entry.execution.tool_steps.len);
-                        try writeModelCallNotices(sink, final_calls.before);
+                        try writeModelCallNotices(sink, final_calls, .before);
                         if (entry.assistant) |assistant| {
                             if (assistant.len > 0) try writeAssistantHistoryMarkdownToSink(app, sink, assistant);
                         }
-                        try writeModelCallNotices(sink, final_calls.after);
+                        try writeModelCallNotices(sink, final_calls, .after);
                         var wrote_cancelled_call = false;
                         if (entry.cancelled_command) |presentation| {
                             try writeCancelledCommandPresentation(app, agent, sink, entry.tool_call.?, presentation, labels);
@@ -5850,11 +5849,11 @@ pub fn Runtime(comptime App: type) type {
                     step_index,
                 );
                 const calls = full_transcript_metadata.stepModelCalls(execution.model_calls, step_index);
-                try writeModelCallNotices(sink, calls.before);
+                try writeModelCallNotices(sink, calls, .before);
                 if (step.assistant) |assistant| {
                     if (assistant.len > 0) try writeAssistantHistoryMarkdownToSink(app, sink, assistant);
                 }
-                try writeModelCallNotices(sink, calls.after);
+                try writeModelCallNotices(sink, calls, .after);
 
                 for (step.tool_calls) |call| {
                     if (findPersistedToolResult(step.tool_results, call.id)) |result| {
@@ -5894,17 +5893,22 @@ pub fn Runtime(comptime App: type) type {
             return value.started_at_ms;
         }
 
-        /// Writes each call record as the full-only notice Ctrl+O shows, at
-        /// the time the call settled.
-        fn writeModelCallNotices(sink: anytype, records: []const types.ModelCallRecord) !void {
-            for (records) |record| {
+        /// Writes each call record of one part of a step as the full-only
+        /// notice Ctrl+O shows, at the time the call settled. A failed call
+        /// that was sent again shows its next try, as it did live.
+        fn writeModelCallNotices(sink: anytype, calls: full_transcript_metadata.StepCalls, part: enum { before, after }) !void {
+            const records = if (part == .before) calls.before else calls.after;
+            const first = if (part == .before) 0 else calls.before.len;
+            for (records, first..) |saved, index| {
+                var record = saved;
+                if (record.next_try == null) record.next_try = full_transcript_metadata.savedNextTry(calls.all, index);
                 var body: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
                 defer body.deinit();
                 try full_transcript_metadata.writeModelCallText(&body.writer, record);
                 sink.setCreatedAtMs(record.at_ms);
                 try sink.appendNotice(.{
                     .topic = full_transcript_metadata.model_call_topic,
-                    .tone = if (record.outcome == .failed) .@"error" else .neutral,
+                    .tone = full_transcript_metadata.modelCallTone(record),
                     .body = body.written(),
                     .visibility = .full_only,
                 });
@@ -6107,7 +6111,7 @@ pub fn Runtime(comptime App: type) type {
                 decision.detail
             else if (!deferred and permission_denial_reason == null and result.status == .failure and
                 try toolbox.mcpToolAlias(action_arena.allocator(), call.name, call.arguments_json) != null)
-                try tool_presentation.mcpFailureCause(action_arena.allocator(), result.output)
+                try tool_presentation.mcpFailureCause(action_arena.allocator(), result.display_output orelse result.output)
             else
                 null;
             const formatted_action = if (action_detail) |detail|
@@ -11284,6 +11288,38 @@ test "canceling a startup session picker starts a writable fresh session" {
     try std.testing.expect(app.agent().session_persistence.v2 != null);
 }
 
+test "canceling the picker in a conversation that saves no session keeps that conversation" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    // A conversation began but saved no session, as after a /new whose
+    // session could not be created.
+    app.agent().session_persistence.conversation = 1;
+    try Runtime(TestApp).openSessionPicker(&app, (&app).agent());
+    try std.testing.expect(app.agent().session_persistence.session_picker.active);
+    try std.testing.expect(app.agent().session_persistence.v2 == null);
+
+    Runtime(TestApp).cancelSessionPickerToComposer(&app, (&app).agent());
+
+    try std.testing.expect(!app.agent().session_persistence.session_picker.active);
+    try std.testing.expect(app.agent().session_persistence.v2 == null);
+    try std.testing.expectEqual(@as(u64, 1), app.agent().session_persistence.conversation);
+}
+
 test "a resumed session's subagent host finds abandoned child work interrupted" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -15582,6 +15618,97 @@ test "eb03-b4d: restore while help holds a set-aside draft closes help and meets
     try std.testing.expectEqualStrings("keep my draft\n\nrestored prompt", app.input_runtime.edit_state.input.items);
 }
 
+test "eb03-b4d: restore over an edited recalled entry gives the browsed-away draft back first" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try eb03ResumeWithRestoredPrompt(alloc, paths, &app);
+
+    // Up recalled an entry over a typed draft, and the person edited it.
+    try app.input_runtime.composer_history.installTextEntries(alloc, &.{"history entry"});
+    try app.input_runtime.textReplacementState().replace(alloc, "history entry, edited");
+    app.input_runtime.composer_history.index = 0;
+    app.input_runtime.composer_history.draft = .{};
+    try app.input_runtime.composer_history.draft.?.text.appendSlice(alloc, "browsed draft");
+    try eb03DrainPendingInputRestore(&app, (&app).agent());
+
+    // As Down does, the edit goes and the draft comes back; the entry stays.
+    try std.testing.expectEqualStrings("browsed draft\n\nrestored prompt", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(?usize, null), app.input_runtime.composer_history.activeIndex());
+    try std.testing.expectEqualStrings("history entry", app.input_runtime.composer_history.entryText(0).?);
+}
+
+test "eb03-b4d: restore while help holds a browsed-away draft gives the draft back first" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try eb03ResumeWithRestoredPrompt(alloc, paths, &app);
+
+    // History browsing set the draft aside behind an empty composer, then a
+    // shortcut opened help over that state, and "mo" is help's query.
+    try app.input_runtime.composer_history.installTextEntries(alloc, &.{"history entry"});
+    app.input_runtime.composer_history.index = 0;
+    app.input_runtime.composer_history.draft = .{};
+    try app.input_runtime.composer_history.draft.?.text.appendSlice(alloc, "browsed draft");
+    app.input_runtime.openHelpMenu();
+    try app.input_runtime.textReplacementState().replace(alloc, "mo");
+    try eb03DrainPendingInputRestore(&app, (&app).agent());
+
+    try std.testing.expect(!app.input_runtime.help_menu.active);
+    try std.testing.expectEqualStrings("browsed draft\n\nrestored prompt", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(?usize, null), app.input_runtime.composer_history.activeIndex());
+}
+
+test "eb03-b4d: restore of only unreadable prompts leaves an open help menu as it was" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try eb03ResumeWithRestoredPrompt(alloc, paths, &app);
+
+    try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
+    app.input_runtime.openHelpMenu();
+    try app.input_runtime.textReplacementState().replace(alloc, "mo");
+    var unreadable = [_]u64{424242};
+    var task: session_persistence.PendingInputRestore.Task = .{
+        .session_id = @constCast(app.agent().session_persistence.v2.?.id()),
+        .reader = undefined,
+        .pending = .{ .ids = &.{}, .texts = &.{}, .images = &.{}, .unreadable_ids = &unreadable },
+    };
+    try Runtime(TestApp).applyPendingInputRestore(&app, (&app).agent(), &task);
+
+    // Nothing came back to the composer, so help and its query stay.
+    try std.testing.expect(app.input_runtime.help_menu.active);
+    try std.testing.expectEqualStrings("mo", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("keep my draft", app.input_runtime.help_menu_draft.?.edit.input.items);
+}
+
 test "eb03: restore skips pending record with deleted blob, restores others, withdraws bad id, and adds sentence" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -16334,4 +16461,75 @@ test "a fresh switch that fails after it cleared the transcript still shows the 
     try std.testing.expectError(error.InjectedWelcomeFailure, Runtime(SwitchSaveNoticeApp).newSession(&app, app.agent()));
     try std.testing.expectEqual(@as(usize, 1), countTranscriptSaveFailureNotices(&app.shell));
     try std.testing.expect(app.agent().session_persistence.switch_deferred_save_failure == null);
+}
+
+test "FXC-2245: TUI resume uses display_output when present and falls back to output" {
+    const new_output = "Path not found: nowhere&quot;dir";
+    const old_output = "Path not found: old&quot;dir";
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var writer = try TestApp.init(alloc, paths.workspace);
+    defer writer.deinit();
+    try configureTestPreferences(&writer);
+    try Runtime(TestApp).initializePersistence(&writer, (&writer).agent(), true);
+    try Runtime(TestApp).beginFresh(&writer, (&writer).agent(), .later, null);
+    const v2 = writer.agent().session_persistence.v2.?;
+    var calls = [_]types.ToolCall{
+        .{ .id = "call_new", .name = "read_file", .arguments_json = "{\"path\":\"nowhere\\\"dir\"}" },
+        .{ .id = "call_old", .name = "read_file", .arguments_json = "{\"path\":\"old\\\"dir\"}" },
+    };
+    var results = [_]types.PersistedToolResult{
+        .{
+            .tool_call_id = @constCast("call_new"),
+            .tool_name = @constCast("read_file"),
+            .status = .failure,
+            .output = @constCast(new_output),
+            .display_output = @constCast("Path not found: nowhere\"dir"),
+            .output_bytes = new_output.len,
+            .stored_output_bytes = new_output.len,
+        },
+        .{
+            .tool_call_id = @constCast("call_old"),
+            .tool_name = @constCast("read_file"),
+            .status = .failure,
+            .output = @constCast(old_output),
+            .output_bytes = old_output.len,
+            .stored_output_bytes = old_output.len,
+        },
+    };
+    var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
+    var turn: types.HistoryTurn = .{ .assistant = .{
+        .user = .{ .text = @constCast("resume failures") },
+        .assistant = @constCast("done"),
+        .execution = .{ .tool_steps = &steps },
+    } };
+    try v2.prepareTurn(&turn);
+    defer for (&results) |result| {
+        if (result.output_handle) |handle| alloc.free(handle);
+        if (result.preview) |preview| alloc.free(preview);
+    };
+    try v2.commitTurn(turn, types.ConversationLanguage.default());
+    const sid = try alloc.dupe(u8, v2.id());
+    defer alloc.free(sid);
+    Runtime(TestApp).closeWritableSession(&writer, (&writer).agent());
+
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    const reopened = try session_adapter.Session.resumeSession(alloc, app.agent().session_persistence.v2_store.?, .{ .id = sid }, paths.workspace, .app);
+    try Runtime(TestApp).installResumedV2Session(&app, (&app).agent(), reopened, .session);
+    const resumed_results = app.agent().session.agent.history.items[0].assistant.execution.tool_steps[0].tool_results;
+    try std.testing.expectEqualStrings("Path not found: nowhere\"dir", resumed_results[0].display_output.?);
+    try std.testing.expectEqualStrings("Path not found: nowhere&quot;dir", resumed_results[0].output);
+    try std.testing.expect(resumed_results[1].display_output == null);
+    try std.testing.expectEqualStrings("Path not found: old&quot;dir", resumed_results[1].output);
 }

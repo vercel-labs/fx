@@ -3,6 +3,7 @@ const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const host = @import("../core/hosts/host.zig");
 const io_mod = @import("../core/shared/io.zig");
+const testing_fifo = @import("../core/shared/testing_fifo.zig");
 const model_context_encoding = @import("../core/shared/model_context_encoding.zig");
 const scoped_rules_tag = model_context_encoding.scoped_rules_tag;
 const pathing = @import("../core/workspace/pathing.zig");
@@ -703,28 +704,19 @@ fn loadFilesystemRule(
             return .{ .omitted = .symlink };
         };
         defer parent_dir.close(io_mod.getIo());
-        break :blk parent_dir.openFile(io_mod.getIo(), target_name, .{
-            .allow_directory = false,
-            .follow_symlinks = false,
-        }) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
+        break :blk io_mod.openExistingReadOnlyRegularFile(parent_dir, target_name, .no_follow) catch {
             return .{ .omitted = .symlink };
         };
-    } else std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{
-        .allow_directory = false,
-        .follow_symlinks = false,
-    }) catch |err| {
+    } else io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), path, .no_follow) catch |err| {
         return switch (err) {
             error.FileNotFound, error.NotDir => .missing,
-            error.SymLinkLoop => .{ .omitted = .symlink },
-            error.IsDir => .{ .omitted = .non_regular },
+            error.DurablePathUnsafe => .{ .omitted = .non_regular },
             else => .{ .omitted = .unreadable },
         };
     };
     defer file.close(io_mod.getIo());
 
     const opened_stat = file.stat(io_mod.getIo()) catch return .{ .omitted = .unreadable };
-    if (opened_stat.kind != .file) return .{ .omitted = if (stat.kind == .sym_link) .symlink else .non_regular };
     const observed_bytes = std.math.cast(usize, opened_stat.size) orelse return .{ .omitted = .oversized };
     if (observed_bytes > context_limits.emergency_ceiling_bytes) return .{ .omitted = .oversized };
 
@@ -3293,8 +3285,10 @@ fn alignGitIndexEntryLen(len: usize) usize {
     return (len + 7) & ~@as(usize, 7);
 }
 
+/// Reads a small git metadata file. A path that is not a regular file, such as a
+/// FIFO, or a link to one, is refused before it opens, so a turn cannot wait on it.
 fn readSmallFile(arena: Allocator, path: []const u8, max_bytes: usize) ![]const u8 {
-    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{});
+    var file = try io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), path, .follow);
     defer file.close(io_mod.getIo());
     return io_mod.readFileToEnd(arena, &file, max_bytes);
 }
@@ -3582,6 +3576,119 @@ test "git info reads branch from HEAD" {
     const info = try collectGitInfo(arena, workspace);
     try std.testing.expectEqualStrings("main", info.branch.?);
     try std.testing.expectEqual(GitWorktreeState.unknown, info.worktree);
+}
+
+test "FXC-2533: git info refuses a FIFO HEAD, or a link to one, at once instead of waiting for a writer" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |through_link| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        try tmp.dir.createDirPath(io_mod.getIo(), "workspace/.git");
+        const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+        defer alloc.free(workspace);
+        const fifo_name = if (through_link) "HEAD.fifo" else "HEAD";
+        const fifo = try std.Io.Dir.path.joinZ(alloc, &.{ workspace, ".git", fifo_name });
+        defer alloc.free(fifo);
+        try testing_fifo.makeFifo(fifo.ptr);
+        if (through_link) try tmp.dir.symLink(io_mod.getIo(), "HEAD.fifo", "workspace/.git/HEAD", .{});
+
+        var guard: testing_fifo.WriterGuard = .{};
+        try guard.start(fifo.ptr);
+        defer guard.finish();
+
+        const info = collectGitInfo(arena, workspace);
+        if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+        try std.testing.expectEqual(@as(?[]const u8, null), (try info).branch);
+    }
+}
+
+test "FXC-2533: git info refuses a FIFO commondir or config at once" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "commondir", "config" }) |name| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        try writeTestFile(tmp.dir, "workspace/.git/HEAD", "ref: refs/heads/main\n");
+        const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+        defer alloc.free(workspace);
+        const fifo = try std.Io.Dir.path.joinZ(alloc, &.{ workspace, ".git", name });
+        defer alloc.free(fifo);
+        try testing_fifo.makeFifo(fifo.ptr);
+
+        var guard: testing_fifo.WriterGuard = .{};
+        try guard.start(fifo.ptr);
+        defer guard.finish();
+
+        const info = collectGitInfo(arena, workspace);
+        if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+        const got = try info;
+        try std.testing.expectEqualStrings("main", got.branch.?);
+        try std.testing.expect(got.remote == null);
+    }
+}
+
+test "FXC-2591: a rules file linked to a FIFO is omitted at once instead of waiting for a writer" {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const rule_limit = (context_limits.Values{}).project_instruction_file_bytes;
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "work");
+    const work = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "work");
+    defer alloc.free(work);
+    const fifo = try std.Io.Dir.path.joinZ(alloc, &.{ work, "rules.fifo" });
+    defer alloc.free(fifo);
+    try testing_fifo.makeFifo(fifo.ptr);
+    try tmp.dir.symLink(io_mod.getIo(), "rules.fifo", "work/AGENTS.md", .{ .is_directory = false });
+    const rules = try std.Io.Dir.path.join(alloc, &.{ work, "AGENTS.md" });
+    defer alloc.free(rules);
+
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(fifo.ptr);
+    defer guard.finish();
+
+    const loaded = try loadFilesystemRule(arena, rules, rule_limit, null);
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try std.testing.expectEqual(RuleLoad{ .omitted = .symlink }, loaded);
+}
+
+test "FXC-2591: a rules file that is itself a FIFO is omitted at once" {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const rule_limit = (context_limits.Values{}).project_instruction_file_bytes;
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "work");
+    const work = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "work");
+    defer alloc.free(work);
+    const rules = try std.Io.Dir.path.joinZ(alloc, &.{ work, "AGENTS.md" });
+    defer alloc.free(rules);
+    try testing_fifo.makeFifo(rules.ptr);
+
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(rules.ptr);
+    defer guard.finish();
+
+    const loaded = try loadFilesystemRule(arena, rules, rule_limit, null);
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try std.testing.expectEqual(RuleLoad{ .omitted = .non_regular }, loaded);
 }
 
 test "turn context reports the shell tool's login shell" {
@@ -3945,7 +4052,7 @@ fn appendStatic(input: StaticContextInput, arena: Allocator, messages: *std.Arra
 fn permissionModeContext(permission_mode: types.PermissionMode) []const u8 {
     return switch (permission_mode) {
         .ask => "Runtime context: permission mode is ask. Sensitive tool calls may need user approval unless configured rules or session grants decide them.",
-        .auto => "Runtime context: permission mode is auto. fx sends each action that rules and grants leave unresolved to a safety reviewer. A clear result allows only that exact action. A caution or unavailable review holds only that action and returns advice without ending the turn. Cautions are reused for this turn, so choose a materially different safe action or explain why no safe path remains.",
+        .auto => "Runtime context: permission mode is auto. fx sends each action that rules and grants leave unresolved to a safety reviewer. A clear result allows only that exact action. A caution or unavailable review holds only that action and returns advice without ending the turn. Cautions are reused for this turn, so choose a materially different safe action or explain why no safe path remains. After an unavailable review, wait, then try the same action again.",
         .yolo => "Runtime context: permission mode is full access; fx permission policy is off. Argument validation, limits, and operating-system permissions still apply.",
     };
 }
@@ -4050,7 +4157,7 @@ test "runtime context composes exact auto mode with noninteractive blockers" {
     try std.testing.expectEqual(@as(usize, 2), messages.items.len);
     try std.testing.expectEqual(types.ChatRole.system, messages.items[1].role);
     try std.testing.expectEqualStrings(
-        "Runtime context: permission mode is auto. fx sends each action that rules and grants leave unresolved to a safety reviewer. A clear result allows only that exact action. A caution or unavailable review holds only that action and returns advice without ending the turn. Cautions are reused for this turn, so choose a materially different safe action or explain why no safe path remains.",
+        "Runtime context: permission mode is auto. fx sends each action that rules and grants leave unresolved to a safety reviewer. A clear result allows only that exact action. A caution or unavailable review holds only that action and returns advice without ending the turn. Cautions are reused for this turn, so choose a materially different safe action or explain why no safe path remains. After an unavailable review, wait, then try the same action again.",
         messages.items[1].content.?,
     );
 }

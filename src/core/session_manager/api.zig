@@ -594,10 +594,13 @@ pub const Session = struct {
         // that stays held in memory does no disk I/O at all (D2).
         if (!s.inner.staysHeld(events)) try s.manager.ready();
         const result = try s.inner.appendReport(events, ts_ms);
-        // Each turn's start is written at once, one index line per turn, so
-        // `-c` finds the session a host worked in last even when fx dies
-        // before the close and another window worked meanwhile (D104, R3.7).
-        if (result.published or result.listing_changed or result.turn_started) s.updateIndex();
+        // A turn's start is written at once, one index line per turn, so `-c`
+        // finds the session a host worked in last even when fx dies before
+        // the close and another window worked meanwhile (D104, R3.7). Its end
+        // is written at once too, so the list's time and turn count are final
+        // without waiting for a close that a crash or a closed tab never
+        // reaches (D107).
+        if (result.published or result.listing_changed or result.turn_started or result.turn_ended) s.updateIndex();
         return result.last_seq;
     }
 
@@ -662,20 +665,22 @@ pub const Session = struct {
     /// in it through this handle, that host gets the session's activity time
     /// as its open time, so `-c` finds the session the host last worked in,
     /// not one it only opened. An import's own lines are no host's work
-    /// (D104).
+    /// (D104). The whole entry comes from one read of the session, so it can
+    /// never describe a log at one moment with a time from another (D107).
     fn updateIndex(s: Session) void {
         const m = s.manager;
         var arena = std.heap.ArenaAllocator.init(m.gpa);
         defer arena.deinit();
-        var summary = s.indexSummary(arena.allocator()) catch return m.indexStale(s.id());
-        if (s.inner.workedIn()) summary.opened_ms[@backingInt(s.resumed_by orelse summary.host)] = summary.updated_ms;
+        const snapshot = s.inner.indexSnapshot(arena.allocator()) catch return m.indexStale(s.id());
+        var summary = s.indexSummary(arena.allocator(), &snapshot.state) catch return m.indexStale(s.id());
+        if (snapshot.worked) summary.opened_ms[@backingInt(s.resumed_by orelse summary.host)] = summary.updated_ms;
+        summary.log = snapshot.log;
         m.catalog().put(summary) catch m.indexStale(s.id());
     }
 
-    fn indexSummary(s: Session, arena: std.mem.Allocator) error{OutOfMemory}!Summary {
-        const st = try s.inner.stateCopy(arena);
+    fn indexSummary(s: Session, arena: std.mem.Allocator, st: *const State) error{OutOfMemory}!Summary {
         const identity = &s.inner.identity;
-        const workspace = try session_mod.currentWorkspace(&st, identity.workspace, arena);
+        const workspace = try session_mod.currentWorkspace(st, identity.workspace, arena);
         const created_ms = if (st.created_ms != 0) st.created_ms else s.manager.nowMs();
         return .{
             .id = identity.id,
@@ -1267,7 +1272,7 @@ const api_tests = struct {
         try testing.expectEqualStrings(a_id, continued);
     }
 
-    test "a long turn writes one index line, at its start (D104, R3.7)" {
+    test "a long turn writes the index at its start and its end, and at nothing else (D104, D107, R3.7)" {
         var f: Fixture = undefined;
         try f.init();
         defer f.deinit();
@@ -1278,9 +1283,11 @@ const api_tests = struct {
         for (0..3) |_| {
             const before = try indexLines(&f);
             _ = try s.append(&.{ .turn_started, piece });
+            // The 50 items in the turn write nothing: the entry is written
+            // when the turn's facts become final, not on every line.
             for (0..50) |_| _ = try s.append(&.{piece});
             _ = try s.append(&.{.turn_committed});
-            try testing.expectEqual(before + 1, try indexLines(&f));
+            try testing.expectEqual(before + 2, try indexLines(&f));
         }
     }
 
@@ -1781,6 +1788,177 @@ const api_tests = struct {
         defer forked.deinit(gpa);
         try testing.expect(forked.created_ms >= st.updated_ms);
         try testing.expectEqual(forked.created_ms, forked.updated_ms);
+    }
+
+    test "a turn's end writes the index at once, and an open handle leaves it right (D104)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        // The handle stays open until after the check, so no close writes the
+        // entry: only the turn's own lines can.
+        defer s.release();
+        _ = try s.append(&.{.turn_started});
+        try nextMillisecond();
+        _ = try s.append(&.{piece});
+        try nextMillisecond();
+        _ = try s.append(&.{.turn_committed});
+        var listed = try m.list(gpa, .all, null, 10);
+        defer listed.deinit();
+        try testing.expectEqual(@as(usize, 1), listed.items.len);
+        try testing.expectEqual(@as(u64, 1), listed.items[0].turns);
+        try testing.expectEqual(try newestTs(m, s.id()), listed.items[0].updated_ms);
+    }
+
+    test "a cancelled turn writes the index at once, with its time and count (D104, D107)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        defer s.release();
+        _ = try s.append(&.{.turn_started});
+        try nextMillisecond();
+        const before = try newestTs(m, s.id());
+        _ = try s.append(&.{.{ .turn_interrupted = .cancel }});
+        var listed = try m.list(gpa, .all, null, 10);
+        defer listed.deinit();
+        try testing.expectEqual(@as(u64, 1), listed.items[0].turns);
+        try testing.expectEqual(try newestTs(m, s.id()), listed.items[0].updated_ms);
+        try testing.expect(listed.items[0].updated_ms > before);
+    }
+
+    test "a clean close writes the log's own stamp, and the first listing after it writes nothing (D107)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        _ = try s.append(&.{ .turn_started, piece, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        const newest = try newestTs(m, id);
+        s.release();
+
+        // The entry the close wrote describes the log as the close left it,
+        // so it carries a real stamp and not the zeros a closed handle used
+        // to answer with.
+        var dir = try f.dir();
+        defer dir.close(io);
+        const before = try dir.readFileAlloc(io, "index.jsonl", gpa, .limited(1 << 20));
+        defer gpa.free(before);
+        const last_put = std.mem.findLast(u8, before, "{\"op\":\"put\"").?;
+        const line = before[last_put..];
+        try testing.expect(std.mem.find(u8, line, "\"log\":0,") == null);
+        const lines_after_close = std.mem.count(u8, before, "\n");
+
+        // Nothing is owed, so the first listing repairs nothing and writes
+        // nothing: a read-only profile lists a clean session (D107).
+        var listed = try m.list(gpa, .all, null, 10);
+        defer listed.deinit();
+        try testing.expectEqual(@as(usize, 1), listed.items.len);
+        try testing.expectEqual(@as(u64, 1), listed.items[0].turns);
+        try testing.expectEqual(newest, listed.items[0].updated_ms);
+        try testing.expectEqual(lines_after_close, try indexLines(&f));
+    }
+
+    test "an entry pairs one read of the session with the log that read describes (D107)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        defer s.release();
+        _ = try s.append(&.{.turn_started});
+        try nextMillisecond();
+        _ = try s.append(&.{piece});
+        try nextMillisecond();
+        _ = try s.append(&.{.turn_committed});
+
+        // The state and the stamp a writer builds an entry from are one read,
+        // so what it writes describes one moment of the log and no later
+        // listing has to guess which (D107).
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        var snapshot = try s.inner.indexSnapshot(arena.allocator());
+        defer snapshot.state.deinit(arena.allocator());
+        try testing.expectEqual(@as(u64, 1), snapshot.state.committed);
+        try testing.expectEqual(try newestTs(m, s.id()), snapshot.state.updated_ms);
+        // The stamp is the log the state came from, so it is real.
+        try testing.expect(snapshot.log.len > 0);
+    }
+
+    test "turns from two threads keep the entry with the log they describe (D107)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        defer s.release();
+        // Two windows on one session append at once, each write racing the
+        // other's index write.
+        const Run = struct {
+            fn turns(session: Session) void {
+                // A failed append shows in the count the test checks after
+                // the join, which is what this test is about.
+                for (0..20) |_| _ = session.append(&.{ .turn_started, piece, .turn_committed }) catch {};
+            }
+        };
+        var threads: [2]std.Thread = undefined;
+        for (&threads) |*thread| thread.* = try std.Thread.spawn(.{}, Run.turns, .{s});
+        for (threads) |thread| thread.join();
+
+        // The entry is built from one read of the session, so its count and
+        // the stamp of the log it names cannot come from two moments and
+        // leave a stale entry that no later listing repairs (D107).
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        var snapshot = try s.inner.indexSnapshot(arena.allocator());
+        defer snapshot.state.deinit(arena.allocator());
+        try testing.expectEqual(@as(u64, 40), snapshot.state.committed);
+        const log_path = try std.Io.Dir.path.join(gpa, &.{ "sessions", "v2", s.id(), "log.jsonl" });
+        defer gpa.free(log_path);
+        const st = try f.tmp.dir.statFile(io, log_path, .{ .follow_symlinks = false });
+        try testing.expectEqual(st.size, snapshot.log.len);
+        try testing.expectEqual(@as(u64, @intCast(st.mtime.toMilliseconds())), snapshot.log.mtime_ms);
+
+        // Every entry the race wrote is a moment of the log, so neither the
+        // count nor the stamp ever goes backwards (D107).
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        var dir = try f.dir();
+        defer dir.close(io);
+        const index_bytes = try dir.readFileAlloc(io, "index.jsonl", gpa, .limited(1 << 20));
+        defer gpa.free(index_bytes);
+        var lines: usize = 0;
+        var last_turns: u64 = 0;
+        var last_len: u64 = 0;
+        // Each record is parsed with its newline, as the fold reads it.
+        var at: usize = 0;
+        while (std.mem.findScalarPos(u8, index_bytes, at, '\n')) |nl| : (at = nl + 1) {
+            const record = (try catalog_mod.decodeRecord(arena.allocator(), index_bytes[at .. nl + 1])) orelse continue;
+            const put = switch (record) {
+                .put => |summary| summary,
+                else => continue,
+            };
+            if (!std.mem.eql(u8, put.id, id)) continue;
+            if (put.turns < last_turns or put.log.len < last_len) {
+                std.debug.print("entry went backwards: turns {d}->{d} len {d}->{d}\n", .{ last_turns, put.turns, last_len, put.log.len });
+                return error.TestUnexpectedResult;
+            }
+            last_turns = put.turns;
+            last_len = put.log.len;
+            lines += 1;
+        }
+        try testing.expect(lines > 1);
+        try testing.expectEqual(@as(u64, 40), last_turns);
+
+        // And the listing agrees with the log without repairing anything.
+        var listed = try m.list(gpa, .all, null, 10);
+        defer listed.deinit();
+        try testing.expectEqual(@as(usize, 1), listed.items.len);
+        try testing.expectEqual(@as(u64, 40), listed.items[0].turns);
     }
 
     test "a converted session with no turn lists at its created time and stamps no host (D104)" {

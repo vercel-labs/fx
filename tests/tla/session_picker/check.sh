@@ -1,7 +1,7 @@
 #!/bin/sh
 # Model-check SessionOpen.tla, opening a saved session from the session
 # picker (`fx -r`, `/resume`): SessionPickerOpen in
-# src/core/app/session_persistence.zig and its steps in
+# src/core/session/session_persistence.zig and its steps in
 # src/core/app/app_session_runtime.zig. Each config must meet its verdict.
 #
 # design-b.cfg is the design and must pass, with its liveness rules.
@@ -31,6 +31,9 @@
 #   switch-keeps-picker     Ctrl+X shows another instance and
 #                           leaves the picker's open running, so
 #                           the hidden instance holds the theme    ThemeNotWedged (temporal)
+#   card-keeps-picker       a subagent's wait card, lent over the
+#                           picker, shows that subagent and leaves
+#                           the picker's open running              ThemeNotWedged (temporal)
 #
 # current.cfg, design-a.cfg, and each mutant check only TypeOK and the rule
 # they must break, so the verdict does not depend on which TLC worker finds a
@@ -62,6 +65,7 @@ SessionOpen mutant-shell-freed-before-join ShellOutlivesWorker
 SessionOpen mutant-failure-on-selection FailureOnItsRow
 SessionOpen mutant-hold-until-polled temporal
 SessionOpen mutant-switch-keeps-picker temporal
+SessionOpen mutant-card-keeps-picker temporal
 SessionOpen simulate-ideal simulate $sim
 SessionOpen simulate-nonideal simulate $sim
 EOF2

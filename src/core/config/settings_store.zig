@@ -134,6 +134,7 @@ pub const UserSettingsPatch = struct {
     context: ?bool = null,
     cache_warming: ?bool = null,
     rex_session_rename: ?bool = null,
+    message_background: ?bool = null,
     /// `experimental.sandbox_execution`, the profile-only switch for sandboxed shell runs.
     experimental_sandbox_execution: ?bool = null,
     /// `experimental.monitor`, the profile-only switch for the monitor tool.
@@ -179,6 +180,7 @@ pub const UserSettingsPatch = struct {
             self.context == null and
             self.cache_warming == null and
             self.rex_session_rename == null and
+            self.message_background == null and
             self.experimental_sandbox_execution == null and
             self.experimental_monitor == null and
             self.tool_placement == null and
@@ -1306,6 +1308,22 @@ test "collapse tool calls user patch writes the profile preference" {
     try std.testing.expect(root.object.get("collapse_tool_calls").?.bool);
 }
 
+test "message background user patch writes the profile preference" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var parsed = try std.json.parseFromSlice(std.json.Value, arena.allocator(), "{}", .{});
+    defer parsed.deinit();
+    var root = parsed.value;
+
+    const on = try applyUserPatchToRoot(arena.allocator(), &root, .{ .message_background = true });
+    try std.testing.expect(on.changed);
+    try std.testing.expect(root.object.get("message_background").?.bool);
+    const off = try applyUserPatchToRoot(arena.allocator(), &root, .{ .message_background = false });
+    try std.testing.expect(off.changed);
+    try std.testing.expect(!root.object.get("message_background").?.bool);
+}
+
 test "provider patch writes one bounded provider model collection" {
     const alloc = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(alloc);
@@ -1484,6 +1502,7 @@ fn applyUserPatchToRoot(
     if (patch.context) |value| application.changed = try putBool(arena, &root.object, "context", value) or application.changed;
     if (patch.cache_warming) |value| application.changed = try putBool(arena, &root.object, "cache_warming", value) or application.changed;
     if (patch.rex_session_rename) |value| application.changed = try putBool(arena, &root.object, "rex_session_rename", value) or application.changed;
+    if (patch.message_background) |value| application.changed = try putBool(arena, &root.object, "message_background", value) or application.changed;
     if (patch.tool_placement) |entry| {
         const placements = if (root.object.getPtr("tool_placement")) |value| blk: {
             if (value.* != .object) return error.InvalidSettingsFormat;
@@ -1660,7 +1679,7 @@ fn cleanupLegacyWorkspacePreferences(
 
 /// The settings paths a patch from `fx config set` or `unset` writes that the
 /// `/settings` cleanup above doesn't already cover.
-fn configWrittenPaths(patch: UserSettingsPatch) [13]?[]const u8 {
+fn configWrittenPaths(patch: UserSettingsPatch) [14]?[]const u8 {
     return .{
         if (patch.theme != null) "theme" else null,
         if (patch.sandbox_team != null) "sandbox_team" else null,
@@ -1674,6 +1693,7 @@ fn configWrittenPaths(patch: UserSettingsPatch) [13]?[]const u8 {
         if (patch.context != null) "context" else null,
         if (patch.cache_warming != null) "cache_warming" else null,
         if (patch.rex_session_rename != null) "rex_session_rename" else null,
+        if (patch.message_background != null) "message_background" else null,
         patch.remove,
     };
 }

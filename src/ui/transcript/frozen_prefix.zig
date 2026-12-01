@@ -16,6 +16,7 @@
 
 const std = @import("std");
 const transcript_blocks = @import("../render_engine/transcript_blocks.zig");
+const user_message_card = @import("../assistant/user_message_card.zig");
 
 const Allocator = std.mem.Allocator;
 const TranscriptEntry = transcript_blocks.TranscriptEntry;
@@ -155,7 +156,7 @@ fn actionsFor(actions: []const EntryRenderAction, count: usize) []const EntryRen
 }
 
 /// The content key of a prefix: its entries, their render actions, the width,
-/// and the styles. A key covers every entry of the finished turns and is
+/// and the styles, the sent-message card's own styles too. A key covers every entry of the finished turns and is
 /// checked on every preparation, so it folds small fields with an integer mix
 /// and hashes each byte payload once, instead of streaming every field.
 pub fn key(
@@ -169,6 +170,7 @@ pub fn key(
     h = mix(h, @backingInt(mode));
     h = mix(h, cols);
     h = mix(h, deepHash(styles));
+    h = mix(h, user_message_card.stylesGeneration());
     h = mix(h, entries.len);
     for (entries) |entry| h = hashEntry(h, entry);
     h = mix(h, actions.len);
@@ -315,6 +317,11 @@ test "the key changes with an entry, an action, the width, and the styles" {
     try testing.expect(base != key(.prepared, &entries, &actions, 81, .{}));
     try testing.expect(base != key(.prepared, &entries, &actions, 80, .{ .dim_style = "\x1b[2m" }));
     try testing.expect(base != key(.plain, &entries, &.{}, 80, .{}));
+    // A sent message draws in the card's styles, so a theme or setting
+    // change to them changes the key too.
+    defer user_message_card.setFillEnabled(false);
+    user_message_card.setFillEnabled(!user_message_card.fillEnabled());
+    try testing.expect(base != key(.prepared, &entries, &actions, 80, .{}));
     const pinned = [_]TranscriptEntry{ rawEntry(1, "one\n", .unknown_raw), .{ .raw_bytes = .{ .id = 2, .bytes = "two\n", .class = .tool_status, .lifecycle_pinned = true } } };
     try testing.expect(base != key(.prepared, &pinned, &actions, 80, .{}));
     const header = [_]transcript_blocks.LineProvenance{.{ .entry = .{ .entry_id = 2, .entry_class = .tool_status, .projection_part = .group_header } }};

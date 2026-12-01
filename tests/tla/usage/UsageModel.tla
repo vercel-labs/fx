@@ -64,8 +64,8 @@ EmptyRec == [todayDay |-> None, todayAt |-> None, finDay |-> None]
 Recs == [todayDay : Opt(Days), todayAt : Opt(Times), finDay : Opt(Days)]
 
 \* view.buildParts: today counts only on its own UTC day; a finished day counts
-\* only when it is not after w's day (cache.finishedBy). The 7d row is
-\* finished + today.
+\* only when it is not after w's day (cache.finishedBy). The 7d row is the
+\* finished total, plus today only when the finished day is today.
 ViewOf(r, i, w) ==
     [ident |-> i,
      today |-> IF r.todayDay = Day(w) THEN r.todayAt ELSE None,

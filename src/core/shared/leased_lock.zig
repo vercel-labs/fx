@@ -40,15 +40,16 @@ pub fn acquire(
             debug_trace.logf(scope, "{s} lock taken stamp={d} started={d}", .{ label, now, started });
             return .{ .lock = advisory, .stamp_ms = now };
         } else |err| if (err != error.LockBusy) return err;
-        if (!waited) {
-            waited = true;
-            debug_trace.logf(scope, "{s} lock waiting started={d}", .{ label, started });
-        }
         const stamp = readStamp(dir, name);
         const now = io_mod.awakeMilliTimestamp();
         if (expired(stamp, started, now, wait_ms)) {
             debug_trace.logf(scope, "{s} lock given up stamp={?d} started={d} at={d}", .{ label, stamp, started, now });
             return error.LockBusy;
+        }
+        // Only a waiter that sleeps says it waits; a try-lock gives up above.
+        if (!waited) {
+            waited = true;
+            debug_trace.logf(scope, "{s} lock waiting started={d}", .{ label, started });
         }
         if (comptime builtin.is_test) {
             if (test_busy_event.load(.acquire)) |ev| ev.set(io_mod.getIo());
@@ -137,4 +138,39 @@ test "a held lock's stamp reads back, and a waiter that can't wait gives up at o
     const again = restamp(held.lock.file, "test", "test");
     try testing.expectEqual(@as(?i64, again), readStamp(&dir, "test.lock"));
     try testing.expectError(error.LockBusy, acquire(&dir, "test.lock", io_mod.awakeMilliTimestamp(), 0, .{}, "test", "test"));
+}
+
+test "a waiter traces lock waiting once for a real wait and never for a try-lock" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir: io_mod.VerifiedDir = .{ .dir = try tmp.dir.openDir(testing.io, ".", .{ .iterate = true }) };
+    defer dir.close();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+
+    var held = try acquire(&dir, "test.lock", io_mod.awakeMilliTimestamp(), 0, .{}, "locktest", "held");
+    defer held.lock.release();
+
+    for ([_]struct { wait_ms: i64, waiting_lines: usize }{
+        .{ .wait_ms = 0, .waiting_lines = 0 },
+        .{ .wait_ms = 40, .waiting_lines = 1 },
+    }) |case| {
+        const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "lock-trace.log" });
+        defer alloc.free(trace_path);
+        debug_trace.resetForTest();
+        defer debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(alloc, trace_path, "locktest");
+
+        try testing.expectError(error.LockBusy, acquire(&dir, "test.lock", io_mod.awakeMilliTimestamp(), case.wait_ms, .{}, "locktest", "waiter"));
+
+        debug_trace.shutdown();
+        var file = try std.Io.Dir.openFileAbsolute(testing.io, trace_path, .{});
+        defer file.close(testing.io);
+        const trace = try io_mod.readFileToEnd(alloc, &file, 64 * 1024);
+        defer alloc.free(trace);
+        try testing.expectEqual(case.waiting_lines, std.mem.count(u8, trace, "waiter lock waiting"));
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "waiter lock given up"));
+        try std.Io.Dir.deleteFileAbsolute(testing.io, trace_path);
+    }
 }

@@ -4,8 +4,7 @@
 const std = @import("std");
 const builtin_commands = @import("../../builtins/commands.zig");
 const cli_flags = @import("cli_flags.zig");
-const command_router = @import("../slash_commands/command_router.zig");
-const app_lifecycle = @import("../app/app_lifecycle.zig");
+const startup_state = @import("../config/startup_state.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const env_settings = @import("../config/env_settings.zig");
 const model_provider = @import("../config/model_provider.zig");
@@ -136,6 +135,7 @@ const Writable = enum {
     fast_mode,
     max_agent_steps,
     max_tool_result_bytes,
+    message_background,
     @"prompt_history.enabled",
     provider_strict,
     rex_resume_rule,
@@ -255,6 +255,7 @@ pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSett
         .@"experimental.monitor" => patch.experimental_monitor = enabled,
         .@"experimental.sandbox_execution" => patch.experimental_sandbox_execution = enabled,
         .fast_mode => patch.fast_mode = enabled,
+        .message_background => patch.message_background = enabled,
         .@"prompt_history.enabled" => patch.prompt_history_enabled = enabled,
         .provider_strict => patch.provider_strict = enabled,
         .rex_resume_rule => patch.rex_resume_rule = enabled,
@@ -333,12 +334,13 @@ fn shortcutChange(options: Options, entry: []const u8, problem: *WriteProblem) e
         const patch: settings_store.ShortcutPatch = .{ .chord = chord, .action_json = raw, .check = checkShortcutMap };
         return .{ .patch = .{ .shortcut = patch }, .value = .{ .string = raw } };
     }
-    _ = shortcut_rules.parseAction(.{ .string = raw }) catch return invalid(problem, shortcut_value_expected);
-    const parsed = command_router.parse(builtin_commands.slash_registry, raw);
-    if (command_router.chordCommandRoute(parsed) == .refuse) {
-        problem.* = .{ .refused = "this command is not available from shortcuts; type it yourself if you intend to run it" };
-        return error.RefusedConfigSetting;
-    }
+    _ = shortcut_rules.parseAction(.{ .string = raw }, builtin_commands.shortcutMayBind) catch |err| switch (err) {
+        error.RefusedCommand => {
+            problem.* = .{ .refused = "this command is not available from shortcuts; type it yourself if you intend to run it" };
+            return error.RefusedConfigSetting;
+        },
+        else => return invalid(problem, shortcut_value_expected),
+    };
     const patch: settings_store.ShortcutPatch = .{ .chord = chord, .action_json = null, .command = raw, .check = checkShortcutMap };
     return .{ .patch = .{ .shortcut = patch }, .value = .{ .string = raw } };
 }
@@ -372,34 +374,39 @@ fn validatePresetText(raw: []const u8, problem: *WriteProblem) error{InvalidConf
     var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
     const value = std.json.parseFromSliceLeaky(std.json.Value, fixed.allocator(), raw, .{}) catch
         return invalid(problem, shortcut_value_expected);
-    _ = shortcut_rules.parseAction(value) catch return invalid(problem, shortcut_value_expected);
+    _ = shortcut_rules.parseAction(value, builtin_commands.shortcutMayBind) catch return invalid(problem, shortcut_value_expected);
 }
 
 /// The check the settings store runs on the whole `shortcuts` object after a
 /// write: the same grammar `parseJsonObject` applies at load time.
 fn checkShortcutMap(shortcuts: std.json.Value) bool {
-    _ = shortcut_rules.parseJsonObject(shortcuts) catch return false;
+    _ = shortcut_rules.parseJsonObject(shortcuts, builtin_commands.shortcutMayBind) catch return false;
     return true;
 }
 
-/// The hint for the `experimental` group: every switch in `Writable`, so a new
-/// one shows here without a second list.
-const experimental_hint = blk: {
-    var names: []const []const u8 = &.{};
-    for (@typeInfo(Writable).@"enum".field_names) |name| {
-        if (std.mem.startsWith(u8, name, "experimental.")) names = names ++ .{name};
-    }
-    var text: []const u8 = "set ";
-    for (names, 0..) |name, index| {
-        if (index > 0) text = text ++ if (index + 1 < names.len) ", " else if (names.len > 2) ", or " else " or ";
-        text = text ++ name;
-    }
-    break :blk text;
-};
+/// "set a, b, or c" for every key in `Writable` under `group`, such as
+/// `sound`, so a switch added to `Writable` shows in its group's hint without
+/// a second list.
+fn groupHint(comptime group: []const u8) []const u8 {
+    return comptime blk: {
+        var names: []const []const u8 = &.{};
+        for (@typeInfo(Writable).@"enum".field_names) |name| {
+            if (std.mem.startsWith(u8, name, group ++ ".")) names = names ++ .{name};
+        }
+        if (names.len == 0) @compileError("fx config sets no key under " ++ group);
+        var text: []const u8 = "set ";
+        for (names, 0..) |name, index| {
+            if (index > 0) text = text ++ if (index + 1 < names.len) ", " else if (names.len > 2) ", or " else " or ";
+            text = text ++ name;
+        }
+        const hint = text;
+        break :blk hint;
+    };
+}
 
 /// What to use instead of `fx config` for a setting it doesn't change.
 fn ownerHint(key: []const u8) []const u8 {
-    if (std.mem.eql(u8, key, "experimental")) return experimental_hint;
+    if (std.mem.eql(u8, key, "experimental")) return groupHint("experimental");
     const head = key[0 .. std.mem.findScalar(u8, key, '.') orelse key.len];
     const hints = [_]struct { keys: []const []const u8, hint: []const u8 }{
         .{ .keys = &.{ "model", "models", "codex_model", "grok_model" }, .hint = "use /model in a session" },
@@ -414,9 +421,9 @@ fn ownerHint(key: []const u8) []const u8 {
         .{ .keys = &.{"context_limits"}, .hint = profile_paths.displayText("use --context-limit for one run, or edit ~/.fx/settings.json") },
         .{ .keys = &.{"provider_order"}, .hint = profile_paths.displayText("use --provider-order for one run, or edit ~/.fx/settings.json") },
         .{ .keys = &.{ "yolo_acknowledged", "fast_mode_model_bound", "skill_match_fuzzy" }, .hint = "fx manages it" },
-        .{ .keys = &.{"status_line"}, .hint = "set status_line.context, status_line.session, or status_line.workspace" },
-        .{ .keys = &.{"sound"}, .hint = "set sound.turn_end, sound.attention_required, or sound.max" },
-        .{ .keys = &.{"prompt_history"}, .hint = "set prompt_history.enabled" },
+        .{ .keys = &.{"status_line"}, .hint = groupHint("status_line") },
+        .{ .keys = &.{"sound"}, .hint = groupHint("sound") },
+        .{ .keys = &.{"prompt_history"}, .hint = groupHint("prompt_history") },
         .{ .keys = &.{"tool_placement"}, .hint = "set tool_placement.<tool> to toolbox or direct, for one of " ++ config_runtime.tool_placement.movable_list },
         .{ .keys = &.{"shortcuts"}, .hint = "set shortcuts.<chord> to a command such as /fast or a model preset, or unset it" },
     };
@@ -608,18 +615,18 @@ pub const Effective = union(enum) {
 /// The keys `fx config` reads from the resolved state instead of the files.
 /// A test checks that each plain key is here or in `files_only_keys`.
 pub const resolved_keys = [_][]const u8{
-    "auto_compact_percent",           "auto_upgrade",          "cache_warming",
-    "collapse_tool_calls",            "context",               "effort",
-    "experimental.hooks",             "experimental.monitor",  "experimental.sandbox_execution",
-    "experimental.workspace_capture", "fast_mode",             "first_call_tool_choice",
-    "max_agent_steps",                "max_tool_result_bytes", "permission_mode",
-    "prompt_history.enabled",         "provider",              "provider_order",
-    "provider_strict",                "review_model",          "rex_resume_rule",
-    "rex_session_rename",             "sandbox_project",       "sandbox_team",
-    "session_titles",                 "slash_menu_categories", "sound.attention_required",
-    "sound.max",                      "sound.turn_end",        "status_line.context",
-    "status_line.session",            "status_line.workspace", "theme",
-    "ultrafast_mode",                 "update_channel",
+    "auto_compact_percent",           "auto_upgrade",           "cache_warming",
+    "collapse_tool_calls",            "context",                "effort",
+    "experimental.hooks",             "experimental.monitor",   "experimental.sandbox_execution",
+    "experimental.workspace_capture", "fast_mode",              "first_call_tool_choice",
+    "max_agent_steps",                "max_tool_result_bytes",  "message_background",
+    "permission_mode",                "prompt_history.enabled", "provider",
+    "provider_order",                 "provider_strict",        "review_model",
+    "rex_resume_rule",                "rex_session_rename",     "sandbox_project",
+    "sandbox_team",                   "session_titles",         "slash_menu_categories",
+    "sound.attention_required",       "sound.max",              "sound.turn_end",
+    "status_line.context",            "status_line.session",    "status_line.workspace",
+    "theme",                          "ultrafast_mode",         "update_channel",
 };
 
 /// Keys `fx config` shows as the files set them: objects fx checks with its
@@ -635,11 +642,11 @@ const files_only_keys = [_][]const u8{
 };
 
 /// The value a run uses for `key`, read from a state that
-/// `app_lifecycle.resolveSettings` filled; `provider` is the provider the run
+/// `startup_state.resolveSettings` filled; `provider` is the provider the run
 /// selects. Strings borrow from `state`, and `arena` holds anything built here.
 pub fn effectiveValue(
     arena: Allocator,
-    state: *const app_lifecycle.StartupState,
+    state: *const startup_state.StartupState,
     provider: model_provider.ProviderId,
     key: []const u8,
 ) Allocator.Error!Effective {
@@ -674,6 +681,7 @@ pub fn effectiveValue(
     if (eql(u8, key, "session_titles")) return boolean(state.session_title_generation);
     if (eql(u8, key, "cache_warming")) return boolean(state.cache_warming);
     if (eql(u8, key, "rex_session_rename")) return boolean(state.rex_session_rename);
+    if (eql(u8, key, "message_background")) return boolean(state.message_background);
     if (eql(u8, key, "slash_menu_categories")) return boolean(state.slash_menu_categories);
     if (eql(u8, key, "sound.attention_required")) return boolean(state.notification_attention_required);
     if (eql(u8, key, "sound.max")) return boolean(state.notification_max);
@@ -682,7 +690,7 @@ pub fn effectiveValue(
     if (eql(u8, key, "status_line.session")) return boolean(state.statusline_session);
     if (eql(u8, key, "status_line.workspace")) return boolean(state.statusline_workspace);
     if (eql(u8, key, "theme")) {
-        if (app_lifecycle.themeEnvOverride()) |value| return string(value);
+        if (startup_state.themeEnvOverride()) |value| return string(value);
         return if (state.theme) |value| string(value) else .none;
     }
     if (eql(u8, key, "ultrafast_mode")) return boolean(state.ultrafast_mode);
@@ -781,7 +789,7 @@ fn integer(arena: Allocator, value: usize) Allocator.Error!Effective {
 /// fx doesn't resolve keeps its last entry in `set`. Everything is in `arena`.
 pub fn effectiveEntries(
     arena: Allocator,
-    state: *const app_lifecycle.StartupState,
+    state: *const startup_state.StartupState,
     provider: model_provider.ProviderId,
     set: []const settings_entries.Entry,
 ) ![]settings_entries.Entry {
@@ -1030,7 +1038,7 @@ test "rex_resume_rule set writes the profile and get reads the value in use" {
 
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
-    var state = app_lifecycle.StartupState{ .agent_step_limit = 25 };
+    var state = startup_state.StartupState{ .agent_step_limit = 25 };
     state.rex_resume_rule = false;
     const effective = try effectiveValue(arena_state.allocator(), &state, .gateway, "rex_resume_rule");
     switch (effective) {
@@ -1066,6 +1074,15 @@ test "experimental.sandbox_execution resolves from settings.json as the boolean 
         }
         try std.testing.expect(found);
     }
+}
+
+test "a group's hint names every key fx config sets in it" {
+    try std.testing.expectEqualStrings("set experimental.hooks, experimental.monitor, or experimental.sandbox_execution", ownerHint("experimental"));
+    try std.testing.expectEqualStrings("set status_line.context, status_line.session, or status_line.workspace", ownerHint("status_line"));
+    try std.testing.expectEqualStrings("set sound.attention_required, sound.max, or sound.turn_end", ownerHint("sound"));
+    try std.testing.expectEqualStrings("set prompt_history.enabled", ownerHint("prompt_history"));
+    // A key under a group that fx config doesn't set keeps the general hint.
+    try std.testing.expect(std.mem.find(u8, ownerHint("experimental.workspace_capture"), "edit") != null);
 }
 
 test "config set explains a bad value or a key it doesn't change" {
@@ -1399,7 +1416,7 @@ test "effective entries show the value in use and the layer that set it" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var state = app_lifecycle.StartupState{ .agent_step_limit = 25 };
+    var state = startup_state.StartupState{ .agent_step_limit = 25 };
     state.permission_mode = .yolo;
     state.agent_step_limit = 25;
     const set = [_]settings_entries.Entry{
@@ -1430,7 +1447,7 @@ test "effectiveValue and effectiveEntries drop rejected sandbox_team and sandbox
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const state = app_lifecycle.StartupState{ .agent_step_limit = 25 };
+    const state = startup_state.StartupState{ .agent_step_limit = 25 };
     try std.testing.expect((try effectiveValue(arena, &state, .gateway, settings_keys.sandbox_team_key)) == .none);
     try std.testing.expect((try effectiveValue(arena, &state, .gateway, settings_keys.sandbox_project_key)) == .none);
 
@@ -1444,7 +1461,7 @@ test "effectiveValue and effectiveEntries drop rejected sandbox_team and sandbox
         try std.testing.expect(!std.mem.eql(u8, entry.key, settings_keys.sandbox_project_key));
     }
 
-    var resolved = app_lifecycle.StartupState{
+    var resolved = startup_state.StartupState{
         .agent_step_limit = 25,
         .sandbox_team = @constCast("acme"),
         .sandbox_project = @constCast("fx-sandbox"),

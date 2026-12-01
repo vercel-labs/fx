@@ -3203,10 +3203,13 @@ pub fn prepareResetReplayDocumentWithSkip(
     const visual_rows = totalVisualRows(line_visual_rows);
     if (visual_rows == 0) return .{};
     // The skip ends at the last line end that leaves at least a screen of
-    // rows, with two to spare, after it.
+    // rows, with `reset_skip_spare_rows` to spare, after it.
     const skip_limit: ?u32 = if (screen_rows) |rows| blk: {
         const total = @as(u64, visual_rows) + padding_rows;
-        break :blk if (total > @as(u64, rows) + 2) @intCast(@min(total - rows - 2, std.math.maxInt(u16))) else null;
+        break :blk if (total > @as(u64, rows) + reset_skip_spare_rows)
+            @intCast(@min(total - rows - reset_skip_spare_rows, std.math.maxInt(u16)))
+        else
+            null;
     } else null;
     var advances: u32 = 0;
     var skip_len: ?usize = null;
@@ -3269,14 +3272,12 @@ pub fn prepareResetReplayDocumentWithSkip(
             if (terminate_line) {
                 try output.writer.writeAll("\r\n");
                 try feedCountingAdvances(&presentation, "\r\n", &advances);
-                if (skip_limit) |limit| {
-                    const next_rows: u32 = if (row.line_index + 1 < line_visual_rows.len) line_visual_rows[row.line_index + 1] else 0;
-                    if (advances <= limit and (next_rows == 0 or advances + next_rows > limit)) {
-                        skip_len = output.written().len;
-                        skip_rows = advances;
-                        skip_resume.clearRetainingCapacity();
-                        try presentation.writePresentationResume(&skip_resume.writer);
-                    }
+                const next_rows: u32 = if (row.line_index + 1 < line_visual_rows.len) line_visual_rows[row.line_index + 1] else 0;
+                if (endsResetSkip(presentation, skip_limit, advances, next_rows)) {
+                    skip_len = output.written().len;
+                    skip_rows = advances;
+                    skip_resume.clearRetainingCapacity();
+                    try presentation.writePresentationResume(&skip_resume.writer);
                 }
             }
         }
@@ -3319,6 +3320,19 @@ pub fn prepareResetReplayDocumentWithSkip(
     };
 }
 
+/// Rows a reset replay skip leaves after it beyond a screen. The last line
+/// may end without a row advance, and `keep_skip` checks the exact count.
+const reset_skip_spare_rows: u64 = 2;
+
+/// Whether a reset replay skip may end at this line end: the last one
+/// within `skip_limit` advances, where only the presentation that
+/// `writePresentationResume` writes carries over to the rows after it.
+fn endsResetSkip(presentation: vt_emulator.Grid, skip_limit: ?u32, advances: u32, next_rows: u32) bool {
+    const limit = skip_limit orelse return false;
+    return advances <= limit and (next_rows == 0 or advances + next_rows > limit) and
+        presentation.appliesNextByteAtOnce() and presentation.autowrap;
+}
+
 /// Feeds `bytes` into the 1-row `presentation` grid, where every row
 /// advance scrolls, and adds the advances to `advances`.
 fn feedCountingAdvances(presentation: *vt_emulator.Grid, bytes: []const u8, advances: *u32) !void {
@@ -3349,6 +3363,15 @@ fn advanceResetReplayDocumentCursor(
         start_line.* += 1;
         partial_skip_rows.* = 0;
     }
+}
+
+test "a control boundary inside a character split across reads is refused" {
+    const alloc = std.testing.allocator;
+    // The engine holds the two bytes of an unfinished character, which a
+    // boundary's resume bytes, column, and wrap state cannot carry: resumed
+    // from there, `cd` would land one column left of where a full feed puts it.
+    const bytes = "ab\xe7\x95cd\n";
+    try std.testing.expectError(error.InvalidTranscriptTransition, controlBoundaryAt(alloc, bytes, 20, 4, null));
 }
 
 test "reset replay document preserves folded rows without filler" {
@@ -3386,14 +3409,14 @@ test "a reset replay skip leaves the same screen as feeding the whole document" 
     const alloc = std.testing.allocator;
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(alloc);
-    // Colors that span lines, wide runes, a line exactly as wide as the
-    // terminal, empty lines, and lines that wrap.
+    // Colors and backgrounds that span lines, wide runes, a line exactly as
+    // wide as the terminal, empty lines, and lines that wrap.
     for (0..40) |index| switch (index % 5) {
-        0 => try text.print(alloc, "\x1b[1;38;5;81mbold {d}\n", .{index}),
+        0 => try text.print(alloc, "\x1b[1;38;5;81;48;5;236mbold {d}\n", .{index}),
         1 => try text.print(alloc, "still blue\x1b[0m \xe7\x95\x8c\xe7\x95\x8c {d}\n", .{index}),
         2 => try text.appendSlice(alloc, "0123456789\n"),
         3 => try text.appendSlice(alloc, "\n"),
-        else => try text.print(alloc, "\x1b[7mwrapped across rows and rows {d}\x1b[27m\n", .{index}),
+        else => try text.print(alloc, "\x1b[7;44mwrapped across rows and rows {d}\x1b[27;49m\n", .{index}),
     };
     try text.appendSlice(alloc, "tail");
     var batch = try transcriptTestBatch(alloc, text.items, 10);
@@ -3414,10 +3437,11 @@ test "a reset replay skip leaves the same screen as feeding the whole document" 
     var skipped = try vt_emulator.Grid.init(alloc, 10, 8);
     defer skipped.deinit();
     var skipped_stats: vt_emulator.FeedStats = .{};
+    skipped.skipRowAdvances(skip.rows, &skipped_stats);
     try skipped.feedWithStats(skip.resume_bytes, &skipped_stats);
     try skipped.feedWithStats(replay.document()[skip.len..], &skipped_stats);
     try std.testing.expect(skipped.sameVisibleState(whole));
-    try std.testing.expectEqual(whole_stats.scroll_rows, skipped_stats.scroll_rows + skip.rows);
+    try std.testing.expectEqual(whole_stats.scroll_rows, skipped_stats.scroll_rows);
 
     // A hyperlink in the rows a skip would cover keeps the whole document,
     // because a grid numbers its hyperlinks in the order it meets them.

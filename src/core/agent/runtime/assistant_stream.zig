@@ -2880,7 +2880,6 @@ const StagedTailCapture = struct {
 
     fn push(raw: *anyopaque, a: Allocator, events: []assistant_presentation.Event) anyerror!void {
         const self: *StagedTailCapture = @ptrCast(@alignCast(raw));
-        defer assistant_presentation.freeEventSlice(a, events);
         self.calls += 1;
         self.last_events = events.len;
         self.last_text.clearRetainingCapacity();
@@ -2888,6 +2887,8 @@ const StagedTailCapture = struct {
             .text => |text| try self.last_text.appendSlice(self.alloc, text),
             else => {},
         };
+        // Freed only on success: on an error the events stay the stream's.
+        assistant_presentation.freeEventSlice(a, events);
     }
 
     fn nopTable(_: *anyopaque, table: TablePayload) anyerror!void {

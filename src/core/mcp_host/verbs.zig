@@ -23,7 +23,8 @@ const login_words = @import("login_words.zig");
 const runtime_mod = @import("runtime.zig");
 const mcp = @import("../../mcp/mcp.zig");
 const mcp_call_client = @import("mcp_call_client.zig");
-const ui_terminal = @import("../../ui/terminal/terminal.zig");
+const terminal_hangup = @import("../shared/terminal_hangup.zig");
+const login_flow = @import("../auth/login_flow.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const Host = @import("host.zig").Host;
 
@@ -347,15 +348,16 @@ pub fn writeUsage(w: *Writer, surface: Surface, verb: ?Verb) Writer.Error!void {
             \\  list prints every tool of SERVER and search the tools that best
             \\  match QUERY, one per line: the name, a tab, and the description.
             \\  help prints the arguments TOOL takes and what it does.
-            \\  Works only in a command that fx's shell tool runs, while that shell
-            \\  call runs, so check a slow job with one short shell call per check,
-            \\  not one long loop. Asks permission as a direct call of TOOL would;
-            \\  list, search, and help need none and show only the tools that agent
-            \\  may use.
+            \\  Works only in a command that fx's shell tool runs, until that command
+            \\  ends. When the shell call returns first, the command's calls wait
+            \\  until a shell interact checks on it, for up to 2 minutes. Asks
+            \\  permission as a direct call of TOOL would; list, search, and help
+            \\  need none and show only the tools that agent may use.
             \\  Exits 0 on success, 1 when the call fails, 2 for a usage mistake,
-            \\  3 outside a running fx shell call, 4 when too many calls are
-            \\  running, 5 when permission is not granted, and 6 when the tool
-            \\  returns an error.
+            \\  3 outside a command fx's shell tool runs, after that command ends,
+            \\  after 2 minutes with no shell call checking on it, or against another
+            \\  fx version, 4 when too many calls are running, 5 when permission is
+            \\  not granted, and 6 when the tool returns an error.
             \\
         , .{ p, p, p, p }),
     }
@@ -1003,6 +1005,8 @@ fn add(c: Context, arena: Allocator, name: []const u8, file: config_file.File, e
         }
         signInAfterAdd(c, arena, name) catch |err| {
             debug_trace.logf("mcp", "MCP sign-in after add failed server={s} err={s}", .{ name, @errorName(err) });
+            // A hung-up terminal ends the command quietly, as it does for `login`.
+            if (err == error.TerminalHungUp) return err;
             try c.err.print("Couldn't check whether {s} needs a login: {s}. {s} login {s} signs in.\n", .{ name, describe(err), c.surface.prog(), name });
         };
     }
@@ -1313,6 +1317,8 @@ fn login(c: Context, arena: Allocator, name: []const u8, browser: bool) !u8 {
         try c.err.print("{s} runs a command, so it has no login.\n", .{try safe(arena, name)});
         return 1;
     }
+    // A browser opens only into a live terminal (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    if (open and c.surface == .cli and terminal_hangup.terminalHungUp(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
     if (try beginLogin(c, arena, host, server, name, open)) |code| return code;
     // The shell's host reports the address and the outcome in the transcript.
     if (c.surface == .shell) return 0;
@@ -1345,6 +1351,7 @@ fn waitForLogin(c: Context, arena: Allocator, host: *Host, waiter: *Waiter, open
     const name = waiter.name;
     var line: std.ArrayList(u8) = .empty;
     while (true) {
+        if (c.surface == .cli) try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
         var done: ?bool = null;
         var unchecked = false;
         var url: ?[]const u8 = null;
@@ -1402,7 +1409,14 @@ fn waitForLogin(c: Context, arena: Allocator, host: *Host, waiter: *Waiter, open
 fn readPasted(arena: Allocator, line: *std.ArrayList(u8)) !?[]const u8 {
     var fds = [_]std.posix.pollfd{.{ .fd = std.posix.STDIN_FILENO, .events = std.posix.POLL.IN, .revents = 0 }};
     if (try std.posix.poll(&fds, 100) == 0) return null;
-    return readPastedFrom(arena, line, std.posix.STDIN_FILENO, std.posix.read, ui_terminal.terminalGone, sleepPasteSlice);
+    return readPastedFrom(arena, line, std.posix.STDIN_FILENO, std.posix.read, pasteReadGone, sleepPasteSlice);
+}
+
+/// Whether a paste read that failed, or ended, means the terminal hung up. End of
+/// file is no read error, so only the hang-up check decides it.
+fn pasteReadGone(fd: std.posix.fd_t, err: anyerror) bool {
+    if (err == error.EndOfStream) return terminal_hangup.terminalInputGone(fd);
+    return terminal_hangup.terminalGone(fd, err);
 }
 
 /// Reads what waits on `fd` and takes a complete line from it. Test seam for the read, the hang-up check, and the wait.
@@ -1413,8 +1427,9 @@ fn readPastedFrom(arena: Allocator, line: *std.ArrayList(u8), fd: std.posix.fd_t
         sleepFn();
         return null;
     };
-    // stdin closed: wait for the browser instead.
+    // stdin closed: wait for the browser instead, unless the terminal hung up.
     if (n == 0) {
+        if (goneFn(fd, error.EndOfStream)) return error.TerminalHungUp;
         sleepFn();
         return null;
     }
@@ -1498,6 +1513,15 @@ test "a complete pasted line is returned without its line break, without sleepin
     CountingSleep.calls = 0;
     const pasted = (try readPastedFrom(arena_state.allocator(), &line, std.posix.STDIN_FILENO, readPastedLine, goneNo, CountingSleep.sleep)).?;
     try testing.expectEqualStrings("abc", pasted);
+    try testing.expectEqual(@as(usize, 0), CountingSleep.calls);
+}
+
+test "FXC-2568: a paste read at end of file on a terminal that hung up ends the login as a hang-up, without sleeping" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var line: std.ArrayList(u8) = .empty;
+    CountingSleep.calls = 0;
+    try testing.expectError(error.TerminalHungUp, readPastedFrom(arena_state.allocator(), &line, std.posix.STDIN_FILENO, readNothing, goneYes, CountingSleep.sleep));
     try testing.expectEqual(@as(usize, 0), CountingSleep.calls);
 }
 

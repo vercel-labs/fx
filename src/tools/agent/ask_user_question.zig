@@ -4,6 +4,7 @@ const question_answer = @import("../../core/agent/question_answer.zig");
 const question_prompt = @import("../../core/agent/question_prompt.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const core_types = @import("../../core/shared/types.zig");
+const subagent_model_contract = @import("../../core/subagent/model_contract.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const tool_args = @import("../../core/tooling/tool_args.zig");
@@ -16,6 +17,11 @@ const legacy_permission_request_sentinel =
     "(ask_user_question: permission_request_id is no longer supported; use the safety review advice to choose a different action)";
 
 pub const cancel_sentinel = "(user cancelled the question)";
+/// What a subagent reads once its question went to its parent
+/// (`tests/tla/subagent/QuestionRoute.tla` NoChildAsksUser).
+pub const sent_to_parent_text = "fx sent your question to your parent, not to the user. Its answer arrives as a message from your parent, which starts your next turn once this one ends. End this turn now with a short status, unless other work in your task does not need the answer.";
+const not_sent_lead = "fx could not send your question to your parent: ";
+const not_sent_tail = " Decide from your task, or end your turn with the question as your report.";
 pub const not_available_sentinel = "(ask_user_question is only available in the interactive shell; ask the user freeform instead)";
 
 const invalid_args_sentinel = "(ask_user_question: invalid arguments; provide {questions})";
@@ -106,10 +112,11 @@ fn hasLegacyPermissionRequestId(
 }
 
 pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    const input = erased.as(Input);
+    if (ctx.questions_go_to_parent) return askParent(ctx, input.args_json);
     const request = ctx.ask_question_batch orelse {
         return .{ .success = try ctx.allocator.dupe(u8, not_available_sentinel) };
     };
-    const input = erased.as(Input);
     const output = executeWithRequester(ctx.allocator, ctx.scratch_allocator, input.args_json, .{
         .observer = ctx.observer,
         .call_id = ctx.tool_call_id,
@@ -121,6 +128,62 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
         else => return .{ .failure = try ctx.allocator.print("ask_user_question failed: {s}", .{@errorName(err)}) },
     };
     return .{ .success = output };
+}
+
+/// A subagent's questions go to its parent as its own message, the one
+/// `message` to "parent" sends, and never to the user, on every surface. The
+/// call returns at once: the parent's answer is a message back, which starts
+/// the child's next turn (`tests/tla/subagent/QuestionRoute.tla`).
+fn askParent(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var position: ParsePosition = .{};
+    const entries = parseQuestionBatch(arena, args_json, &position) catch |err|
+        return .{ .success = try invalidArgsBody(ctx.allocator, err, position) };
+    const provider = ctx.subagent_provider orelse
+        return .{ .success = try notSentBody(ctx.allocator, "this run has no way to reach it.") };
+    const text = try parentQuestionText(arena, entries);
+    // The limits a `message` to the parent keeps, from the one place that
+    // defines them.
+    var request = subagent_model_contract.validateRequest(arena, .{ .message = .{
+        .agent = subagent_model_contract.parent_agent,
+        .message = text,
+    } }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .success = try notSentBody(ctx.allocator, "the question is too long to send; ask a shorter one.") },
+    };
+    const result = try provider.execute(arena, &request, ctx.tool_call_id);
+    return switch (result.status) {
+        .success => .{ .success = try ctx.allocator.dupe(u8, sent_to_parent_text) },
+        .failure => .{ .success = try notSentBody(ctx.allocator, result.body) },
+    };
+}
+
+fn notSentBody(alloc: Allocator, why: []const u8) Allocator.Error![]u8 {
+    return std.mem.concat(alloc, u8, &.{ not_sent_lead, why, not_sent_tail });
+}
+
+/// The child's message to its parent: each question with its options, and
+/// how to answer. Allocated in `arena`.
+fn parentQuestionText(arena: Allocator, entries: []const core_types.QuestionBatchEntry) Allocator.Error![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const writer = &out.writer;
+    writeParentQuestion(writer, entries) catch return error.OutOfMemory;
+    return out.written();
+}
+
+fn writeParentQuestion(writer: *std.Io.Writer, entries: []const core_types.QuestionBatchEntry) std.Io.Writer.Error!void {
+    try writer.writeAll(if (entries.len == 1) "I have a question for you. fx sends it to you instead of the user.\n" else "I have questions for you. fx sends them to you instead of the user.\n");
+    for (entries, 1..) |entry, number| {
+        try writer.print("\n{d}. {s}\n", .{ number, entry.question });
+        for (entry.options) |option| {
+            try writer.print("   - {s}", .{option.label});
+            if (option.description) |description| try writer.print(": {s}", .{description});
+            try writer.writeAll("\n");
+        }
+    }
+    try writer.writeAll("\nAnswer with the subagent tool: action \"message\" to me, with the answer. If only the user can answer, ask the user with ask_user_question and tell them who asks and why, then send me their answer.");
 }
 
 /// The caller owns the returned text, allocated in `result_alloc`. The parsed
@@ -1257,4 +1320,108 @@ test "parseQuestionBatch returns OutOfMemory on parse OOM and InvalidArguments o
     var position: ParsePosition = .{};
     try std.testing.expectError(error.InvalidArguments, parseQuestionBatch(alloc, "{not json", &position));
     try expectRequesterOutput("{not json", invalid_args_sentinel);
+}
+
+const ParentRouteFixture = struct {
+    sent: ?[]u8 = null,
+    agent: ?[]u8 = null,
+    refuse: bool = false,
+    /// A run with no subagent provider, which has no way to reach a parent.
+    no_provider: bool = false,
+    asked_user: bool = false,
+
+    fn execute(raw: ?*anyopaque, alloc: Allocator, request: *subagent_model_contract.Request, _: []const u8) @import("../../core/subagent/tool_provider.zig").ExecuteError!@import("../../core/subagent/tool_provider.zig").Result {
+        const self: *ParentRouteFixture = @ptrCast(@alignCast(raw.?));
+        self.agent = try std.testing.allocator.dupe(u8, request.message.agent);
+        self.sent = try std.testing.allocator.dupe(u8, request.message.message);
+        if (self.refuse) return .{ .status = .failure, .body = try alloc.dupe(u8, "{\"ok\":false,\"error\":\"queue_full\"}") };
+        return .{ .status = .success, .body = try alloc.dupe(u8, "{\"ok\":true}") };
+    }
+
+    fn askUser(raw: ?*anyopaque, _: Allocator, _: []const core_types.QuestionBatchEntry) anyerror!?[][]u8 {
+        const self: *ParentRouteFixture = @ptrCast(@alignCast(raw.?));
+        self.asked_user = true;
+        return error.TestUnexpectedQuestionBatch;
+    }
+
+    fn deinit(self: *ParentRouteFixture) void {
+        if (self.sent) |text| std.testing.allocator.free(text);
+        if (self.agent) |name| std.testing.allocator.free(name);
+    }
+
+    fn run(self: *ParentRouteFixture, args_json: []const u8) !tool_dispatch.ToolResult {
+        const alloc = std.testing.allocator;
+        const decoded = try decode(.{ .allocator = alloc }, args_json);
+        const input = switch (decoded) {
+            .failure => |body| {
+                alloc.free(body);
+                return error.TestExpectedEqual;
+            },
+            .input => |owned| owned,
+        };
+        defer input.deinit(alloc);
+        return call(.{
+            .allocator = alloc,
+            .scratch_allocator = alloc,
+            .tool_call_id = "child-ask",
+            .ask_question_ctx = self,
+            .ask_question_batch = askUser,
+            .questions_go_to_parent = true,
+            .subagent_provider = if (self.no_provider) null else .{ .context = self, .execute_fn = execute },
+        }, input);
+    }
+};
+
+test "a subagent's question goes to its parent as its message, with every option, and never to the user" {
+    var fixture: ParentRouteFixture = .{};
+    defer fixture.deinit();
+    const result = try fixture.run("{\"questions\":[{\"question\":\"What should I inspect?\",\"options\":[{\"label\":\"The open file\",\"description\":\"Name it.\"},{\"label\":\"The workspace\"}]}]}");
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expect(!fixture.asked_user);
+    try std.testing.expectEqualStrings("parent", fixture.agent.?);
+    try std.testing.expectEqualStrings(
+        "I have a question for you. fx sends it to you instead of the user.\n\n1. What should I inspect?\n   - The open file: Name it.\n   - The workspace\n\n" ++
+            "Answer with the subagent tool: action \"message\" to me, with the answer. If only the user can answer, ask the user with ask_user_question and tell them who asks and why, then send me their answer.",
+        fixture.sent.?,
+    );
+    try std.testing.expectEqualStrings(sent_to_parent_text, result.success);
+}
+
+test "a subagent's question its parent cannot take reads why, and a bad batch reads what is wrong" {
+    var refused: ParentRouteFixture = .{ .refuse = true };
+    defer refused.deinit();
+    const result = try refused.run("{\"questions\":[{\"question\":\"Proceed?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}]}");
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expect(!refused.asked_user);
+    try std.testing.expectEqualStrings(not_sent_lead ++ "{\"ok\":false,\"error\":\"queue_full\"}" ++ not_sent_tail, result.success);
+
+    var bad: ParentRouteFixture = .{};
+    defer bad.deinit();
+    const invalid = try bad.run("{\"questions\":[{\"question\":\"Proceed?\",\"options\":[{\"label\":\"Yes\"}]}]}");
+    defer invalid.deinit(std.testing.allocator);
+    try std.testing.expect(bad.sent == null and !bad.asked_user);
+    try std.testing.expectEqualStrings("(ask_user_question: question 1: provide 2 to 6 options)", invalid.success);
+}
+
+test "a subagent's question with no way to its parent, or too long to send, reads why and is never sent" {
+    var unreachable_parent: ParentRouteFixture = .{ .no_provider = true };
+    defer unreachable_parent.deinit();
+    const unreached = try unreachable_parent.run("{\"questions\":[{\"question\":\"Proceed?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}]}");
+    defer unreached.deinit(std.testing.allocator);
+    try std.testing.expect(unreachable_parent.sent == null and !unreachable_parent.asked_user);
+    try std.testing.expectEqualStrings(not_sent_lead ++ "this run has no way to reach it." ++ not_sent_tail, unreached.success);
+
+    // One question past the limit of a message to the parent.
+    const alloc = std.testing.allocator;
+    const long_question = try alloc.alloc(u8, subagent_model_contract.max_message_bytes + 1);
+    defer alloc.free(long_question);
+    @memset(long_question, 'q');
+    const args = try std.mem.concat(alloc, u8, &.{ "{\"questions\":[{\"question\":\"", long_question, "\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}]}" });
+    defer alloc.free(args);
+    var long: ParentRouteFixture = .{};
+    defer long.deinit();
+    const too_long = try long.run(args);
+    defer too_long.deinit(alloc);
+    try std.testing.expect(long.sent == null and !long.asked_user);
+    try std.testing.expectEqualStrings(not_sent_lead ++ "the question is too long to send; ask a shorter one." ++ not_sent_tail, too_long.success);
 }

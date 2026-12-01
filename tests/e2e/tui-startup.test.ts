@@ -933,7 +933,7 @@ describe.skipIf(SKIP_TMUX)("tui: startup errors", () => {
       mkdirSync(join(home, ".fx", "sessions"), { recursive: true });
       writeFileSync(join(home, ".fx", "sessions", "v2"), "not a folder\n");
       writeFileSync(stderrPath, "");
-      const quotedFx = `'${FX_BIN.replaceAll("'", "'\\''")}'`;
+      const quotedFx = shellQuote(FX_BIN);
 
       try {
         session = await TmuxSession.create({
@@ -982,7 +982,7 @@ describe.skipIf(SKIP_TMUX)("tui: startup errors", () => {
       mkdirSync(home, { recursive: true });
       writeFileSync(
         limited,
-        `#!/bin/sh\ntrap '' XFSZ\nLLVM_PROFILE_FILE='${join(root, "limited-%p.profraw").replaceAll("'", "'\\''")}'\nexport LLVM_PROFILE_FILE\nulimit -f 0\nexec '${FX_BIN.replaceAll("'", "'\\''")}'\n`,
+        `#!/bin/sh\ntrap '' XFSZ\nLLVM_PROFILE_FILE=${shellQuote(join(root, "limited-%p.profraw"))}\nexport LLVM_PROFILE_FILE\nulimit -f 0\nexec ${shellQuote(FX_BIN)}\n`,
         { mode: 0o700 },
       );
 
@@ -1133,6 +1133,8 @@ describe.skipIf(SKIP_TMUX)("tui: credential onboarding", () => {
       );
       expect(picker).not.toContain("Connections");
       expect(picker).not.toContain("Credential source");
+      const providerRows = [...picker.matchAll(/^\s*[›>]?\s*(vercel|google|codex|grok)\b/gm)].map((match) => match[1]);
+      expect(providerRows).toEqual(["vercel", "google", "codex", "grok"]);
       await session.sendKeys("Enter");
       await session.waitForPane(
         (pane) => pane.includes("oauth") && pane.includes("api-key"),
@@ -1172,6 +1174,19 @@ describe.skipIf(SKIP_TMUX)("tui: credential onboarding", () => {
       expect(initial).toContain("Sign in with Vercel");
       expect(initial).toContain("Add an API key");
       expect(initial).toContain("esc to set up later");
+      const choiceRows = initial
+        .split("\n")
+        .map((line) => line.replace(/^\s*›?\s*/, "").trimEnd())
+        .filter((line) => /^(Sign in with|Gemini API key|Add an API key)/.test(line))
+        .map((line) => line.replace(/\s{2,}.*$/, ""));
+      expect(choiceRows).toEqual([
+        "Sign in with Vercel",
+        "Sign in with Google (AI Ultra)",
+        "Gemini API key",
+        "Sign in with Codex",
+        "Sign in with Grok",
+        "Add an API key",
+      ]);
       expect(initial).not.toContain("Change team");
       expect(initial).not.toContain("Switch credential");
       expect(initial).not.toContain("Skip for now");
@@ -1595,7 +1610,7 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
       writeFileSync(stderrPath, "");
       const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("NEW_FOLDER_OK"));
       gatewayToStop = gateway;
-      const quotedFx = `'${FX_BIN.replaceAll("'", "'\\''")}'`;
+      const quotedFx = shellQuote(FX_BIN);
 
       try {
         session = await TmuxSession.create({

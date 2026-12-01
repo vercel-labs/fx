@@ -79,7 +79,7 @@ pub fn Runtime(comptime App: type) type {
         /// and one that opened, by launch, the picker, or `/resume`, gets the
         /// note of the monitors a restart ended, if any.
         fn followOpenSession(app: *App, registry: *monitor.Registry) void {
-            const followed = registry.followSession(Session.activeSessionId(&app.main_agent)) catch return;
+            const followed = registry.followSession(Session.activeSessionId(&app.main_agent), app.main_agent.session_persistence.conversation) catch return;
             if (followed.departed) |departed| stopDeparted(app, registry, departed);
             if (followed.opened) noteLeftRunning(app);
         }
@@ -89,13 +89,15 @@ pub fn Runtime(comptime App: type) type {
         /// session's record.
         fn stopDeparted(app: *App, registry: *monitor.Registry, departed: monitor.Registry.Departed) void {
             debug_trace.logf("monitor", "event=session_changed count={d}", .{departed.ids.len});
-            if (io_mod.homeDir()) |home| {
-                saved.clear(app.alloc, home, departed.session);
-                output_log.removeSession(app.alloc, home, departed.session);
+            if (departed.session) |session| {
+                if (io_mod.homeDir()) |home| {
+                    saved.clear(app.alloc, home, session);
+                    output_log.removeSession(app.alloc, home, session);
+                }
+                registry.alloc.free(session);
             }
             const runtime = &app.main_agent.managed_executions;
             const ids = departed.ids;
-            registry.alloc.free(departed.session);
             runtime.startBackground(stopAll, .{ runtime, registry.alloc, ids }) catch |err| {
                 // No thread to stop them on: stop them here, once.
                 debug_trace.logf("monitor", "event=stop_inline reason={s}", .{@errorName(err)});

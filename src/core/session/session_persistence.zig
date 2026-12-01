@@ -1,7 +1,7 @@
 //! An agent's session state: its open session and store, the picker and
 //! fork menu over its sessions, and what its session commands have pending.
 //! The agents folder holds one per agent, so this file imports nothing from
-//! the screen; `app_session_runtime.zig` runs it.
+//! the screen; `src/core/app/app_session_runtime.zig` runs it.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -12,17 +12,17 @@ const runtime_profile = @import("../hosts/runtime_profile.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const io_mod = @import("../shared/io.zig");
 const list_window = @import("../shared/list_window.zig");
-const session_catalog = @import("../session/session_catalog.zig");
-const session_codec = @import("../session/session_codec.zig");
-const js_host_session_store = @import("../session/js_host_session_store.zig");
-const session_title_generation = @import("../session/session_title_generation.zig");
+const session_catalog = @import("session_catalog.zig");
+const session_codec = @import("session_codec.zig");
+const js_host_session_store = @import("js_host_session_store.zig");
+const session_title_generation = @import("session_title_generation.zig");
 const session_open_test_controls = @import("session_open_test_controls.zig");
-const session_adapter = @import("../session/session_adapter.zig");
+const session_adapter = @import("session_adapter.zig");
 const tool_call_identities = @import("../mcp/tool_call_identities.zig");
 const turn_capture = @import("../workspace/turn_capture.zig");
-const session_store = @import("../session/session_store.zig");
-const session_catalog_cache = @import("../session/session_catalog_cache.zig");
-const session_summary_codec = @import("../session/session_summary_codec.zig");
+const session_store = @import("session_store.zig");
+const session_catalog_cache = @import("session_catalog_cache.zig");
+const session_summary_codec = @import("session_summary_codec.zig");
 const subagent_tool_host = @import("../subagent/tool_host.zig");
 const subagent_child_state = @import("../subagent/child_state.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -1774,6 +1774,10 @@ pub const Persistence = struct {
     /// What the session `/new` replaces had saved, read just before that
     /// session closes; the new session starts with it.
     next_session_preferences: ?session_codec.DurableSessionPreferences = null,
+    /// Counts the conversations this agent has begun: an instance's first,
+    /// then each `/new` or `/clear`, saved or not. Monitors follow it, so a
+    /// new conversation that saves no session still ends the old one's.
+    conversation: u64 = 0,
     fast_mode_model_bound: bool = false,
     /// `experimental.workspace_capture`, from startup.
     workspace_capture: bool = false,
@@ -1847,7 +1851,7 @@ pub const Persistence = struct {
     /// in a static release-binary template.
     pub fn initInto(storage: *Persistence) void {
         comptime {
-            if (@typeInfo(Persistence).@"struct".field_names.len != 44) {
+            if (@typeInfo(Persistence).@"struct".field_names.len != 45) {
                 @compileError("update Persistence.initInto for the changed field set");
             }
         }
@@ -1858,6 +1862,7 @@ pub const Persistence = struct {
         storage.workspace_preferences = null;
         storage.session_preferences = null;
         storage.next_session_preferences = null;
+        storage.conversation = 0;
         storage.fast_mode_model_bound = false;
         storage.workspace_capture = false;
         storage.turn_capture = .{};

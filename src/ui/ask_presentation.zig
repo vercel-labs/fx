@@ -7,12 +7,14 @@ const render_engine = @import("render_engine.zig");
 const render_request = @import("render_request.zig");
 const shared_theme = @import("../core/shared/theme.zig");
 const shell_runtime = @import("shell_runtime.zig");
+const test_pty = @import("../core/shared/test_pty.zig");
 const shimmer_runtime = @import("transcript/shimmer_runtime.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const transcript_painter = @import("transcript/painter.zig");
 const transcript_runtime = @import("transcript/runtime.zig");
 const ui_render = @import("render.zig");
 const ui_terminal = @import("terminal/terminal.zig");
+const terminal_hangup = @import("../core/shared/terminal_hangup.zig");
 
 const Allocator = std.mem.Allocator;
 const Metrics = types.Metrics;
@@ -48,10 +50,7 @@ pub const Runtime = struct {
         header: ui_render.AskHeader,
         no_color: bool,
     ) !Runtime {
-        const raw_layout = ui_terminal.queryLayout(std.posix.STDOUT_FILENO, 0) catch |err| {
-            if (ui_terminal.terminalInputGone(std.posix.STDOUT_FILENO)) return error.TerminalHungUp;
-            return err;
-        };
+        const raw_layout = try ui_terminal.queryLayout(std.posix.STDOUT_FILENO, 0);
         const layout = zeroFooterLayout(raw_layout);
         var terminal = shell_runtime.TerminalState{};
         const cursor = probeTerminal(&terminal, layout, no_color, .startup);
@@ -185,10 +184,8 @@ pub const Runtime = struct {
         const self: *Runtime = @ptrCast(@alignCast(raw));
         self.lock();
         defer self.unlock();
-        self.checkPendingError() catch |err| {
-            assistant_presentation.freeEventSlice(alloc, events);
-            return err;
-        };
+        // On an error `events` stays the caller's, as `SemanticPresentationSink.assistant_tail` says.
+        try self.checkPendingError();
         const id = self.shell.stageAssistantTail(alloc, events);
         self.shell.applyStagedAssistantTail(self.alloc, id);
         self.render() catch |err| self.rememberFailure(err);
@@ -440,7 +437,7 @@ pub const Runtime = struct {
 
     fn writeTerminalBytes(self: *Runtime, bytes: []const u8) !void {
         self.shell.stdout_file.writeStreamingAll(io_mod.getIo(), bytes) catch |err| {
-            if (ui_terminal.terminalGone(self.shell.stdout_file.handle, err)) return error.TerminalHungUp;
+            if (terminal_hangup.terminalGone(self.shell.stdout_file.handle, err)) return error.TerminalHungUp;
             return err;
         };
         self.metrics.ansi_bytes += bytes.len;
@@ -855,6 +852,47 @@ test "ask presentation retains a streaming write failure until finish" {
     try std.testing.expectError(write_err, runtime.finish());
 }
 
+test "ask presentation leaves a refused tail's events to the caller after a write failure" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const output = try tmp.dir.createFile(std.testing.io, "ask-tail-failure.log", .{ .read = true });
+
+    var runtime = try Runtime.initConfigured(
+        alloc,
+        .{ .model = "openai/gpt-5" },
+        false,
+        output,
+        zeroFooterLayout(.{
+            .rows = 12,
+            .cols = 48,
+            .content_bottom = 12,
+            .divider_top_row = 12,
+            .input_row = 12,
+            .divider_bottom_row = 12,
+            .hint_row = 12,
+        }),
+        .{ .row = 1, .col = 1 },
+        true,
+    );
+    defer runtime.deinit();
+    output.close(io_mod.getIo());
+
+    var observed: ?anyerror = null;
+    runtime.pushText("answer\n") catch |err| {
+        observed = err;
+    };
+    const write_err = observed orelse return error.TestExpectedError;
+
+    // The stream frees the events itself when the sink fails, so the sink must not.
+    const events = try alloc.alloc(assistant_presentation.Event, 1);
+    events[0] = .{ .text = try alloc.dupe(u8, "tail after the hang-up") };
+    const sink = runtime.semanticSink();
+    try std.testing.expectError(write_err, sink.assistant_tail.?(sink.ctx, alloc, events));
+    assistant_presentation.freeEventSlice(alloc, events);
+    try std.testing.expectEqual(@as(usize, 0), runtime.shell.assistant_tail.items.len);
+}
+
 fn testShadowContains(alloc: Allocator, runtime: *const Runtime, needle: []const u8) !bool {
     const shadow = runtime.shell.shadow_vt orelse return error.TestExpectedShadowVt;
     var row_buf: std.ArrayList(u8) = .empty;
@@ -1105,9 +1143,9 @@ fn pushFromWorker(runtime: *Runtime, pushed: *std.atomic.Value(bool)) void {
 }
 
 test "ask presentation maps closed TestPty EIO to TerminalHungUp and keeps open-file errors" {
-    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
     const alloc = std.testing.allocator;
-    const pty = try shell_runtime.TestPty.open();
+    const pty = try test_pty.TestPty.open();
     var master: ?std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
     defer if (master) |file| file.close(io_mod.getIo());
     const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
@@ -1140,5 +1178,5 @@ test "ask presentation maps closed TestPty EIO to TerminalHungUp and keeps open-
     defer tmp.cleanup();
     var file = try tmp.dir.createFile(std.testing.io, "readonly.txt", .{ .read = true });
     defer file.close(io_mod.getIo());
-    try std.testing.expect(!ui_terminal.terminalGone(file.handle, error.InputOutput));
+    try std.testing.expect(!terminal_hangup.terminalGone(file.handle, error.InputOutput));
 }

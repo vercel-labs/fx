@@ -3,7 +3,6 @@ const agents = @import("../agents/agents.zig");
 const profiles = @import("../profiles/profiles.zig");
 const agent_runtime = @import("../agent/agent_runtime.zig");
 const runtime_deps = @import("../agent/runtime/deps.zig");
-const auto_classifier = @import("../permissions/auto_classifier.zig");
 const agent_stream_provider = @import("../agent/stream_provider.zig");
 const compaction_activity = @import("../output/compaction_activity.zig");
 const command_admission = @import("../permissions/command_admission.zig");
@@ -19,19 +18,18 @@ const runtime_lifecycle = @import("../agent/runtime/lifecycle.zig");
 const runtime_user_hooks = @import("../agent/runtime/user_hooks.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_hook_gate_runtime = @import("app_hook_gate_runtime.zig");
+const setting_change = @import("../config/setting_change.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
 const change_tracker = @import("../workspace/change_tracker.zig");
-const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
 const hooks = @import("../hooks/hooks.zig");
 const io_mod = @import("../shared/io.zig");
 const settings_catalog = @import("../config/settings_catalog.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const mcp_elicitation_interaction = @import("../mcp/elicitation_interaction.zig");
-const permission_gate = @import("../permissions/permission_gate.zig");
 const permissions = @import("../permissions/permissions.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const prompt_policy_contract = @import("../config/prompt_policy.zig");
@@ -43,7 +41,6 @@ const session_child_store = @import("../session/session_child_store.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
 const subagent_agent_adapter = @import("../subagent/agent_adapter.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
-const app_auth_runtime = @import("app_auth_runtime.zig");
 const subagent_domain = @import("../subagent/domain.zig");
 const subagent_execution = @import("../subagent/execution.zig");
 const subagent_authority = @import("../subagent/authority.zig");
@@ -89,7 +86,7 @@ const ToolPermissionDecision = types.ToolPermissionDecision;
 /// waits, or the check could not start (a notice says so). False when no trusted hook would run for it: the caller
 /// applies the change now. A refusal arrives when the check finishes (`finishGatedSetting`). An App without a hook gate
 /// never asks. The gate copies the change, so its strings may go away once this returns.
-pub fn holdConfigChange(app: anytype, agent: anytype, change: app_hook_gate_runtime.SettingChange) !bool {
+pub fn holdConfigChange(app: anytype, agent: anytype, change: setting_change.SettingChange) !bool {
     if (comptime !@hasField(@TypeOf(app.*), "hook_gate")) return false;
     const lifecycle = Runtime(@TypeOf(app.*)).lifecycleContext(app, agent);
     const session_id = app_session_runtime.Runtime(@TypeOf(app.*)).activeSessionId(agent);
@@ -108,37 +105,15 @@ pub fn holdConfigChange(app: anytype, agent: anytype, change: app_hook_gate_runt
 
 /// `holdConfigChange` for the screen agent, which the settings, statusline, sound, and history commands act on. The guard
 /// comes first, so an App without a hook gate never reaches `screenAgentOf`.
-pub fn holdScreenConfigChange(app: anytype, change: app_hook_gate_runtime.SettingChange) !bool {
+pub fn holdScreenConfigChange(app: anytype, change: setting_change.SettingChange) !bool {
     if (comptime !@hasField(@TypeOf(app.*), "hook_gate")) return false;
     return holdConfigChange(app, agents.screenAgentOf(app), change);
-}
-
-/// The text an on/off setting shows when it is `enabled`, and the text it had before it changed to `enabled`.
-pub fn onOffText(enabled: bool) []const u8 {
-    return if (enabled) "on" else "off";
-}
-
-pub fn previousOnOff(enabled: bool) []const u8 {
-    return if (enabled) "off" else "on";
-}
-
-/// The ConfigChange fields of an on/off setting turning to `enabled`. Its text is static, so the change borrows nothing.
-/// A caller that adds to it (a picker pick's effort or model) sets those fields itself.
-pub fn onOffSettingChange(setting: settings_catalog.SettingId, enabled: bool) app_hook_gate_runtime.SettingChange {
-    const text = onOffText(enabled);
-    return .{
-        .setting = setting,
-        .source = "settings",
-        .old_value = previousOnOff(enabled),
-        .new_value = text,
-        .value = text,
-    };
 }
 
 /// Holds an on/off change of a screen setting for its ConfigChange hooks (R2.1). True when it must not apply now. The
 /// settings menu, the typed settings commands, and the picker's speed all ask through this one shape.
 pub fn holdOnOffSetting(app: anytype, setting: settings_catalog.SettingId, enabled: bool) !bool {
-    return holdScreenConfigChange(app, onOffSettingChange(setting, enabled));
+    return holdScreenConfigChange(app, setting_change.onOffSettingChange(setting, enabled));
 }
 
 /// Shows the notices of a settings or model hook, each under the `hooks` topic with its tone. A
@@ -370,7 +345,9 @@ pub fn Runtime(comptime App: type) type {
                 if (run.startedByParent()) ctx.permission_prompter = turn.permissionPrompter();
             }
             ctx.interactive = false;
-            ctx.ask_user_questions = true;
+            // Its questions go to its parent, never to the user
+            // (`tests/tla/subagent/QuestionRoute.tla` NoChildAsksUser).
+            ctx.questions_go_to_parent = true;
             ctx.provider = run.admission.provider;
             ctx.model = run.admission.model;
             if (comptime @hasDecl(App, "providerSet")) {
@@ -1070,6 +1047,23 @@ pub fn Runtime(comptime App: type) type {
             return tool_runtime.validateToolCall(toolContext(app, agent, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), arena, call);
         }
 
+        pub fn validateToolCallTexts(
+            app: *App,
+            agent: *AppAgent,
+            arena: Allocator,
+            call: ToolCall,
+            ignored_list_entries: []const []const u8,
+            max_list_entries: usize,
+            max_read_file_bytes: usize,
+            max_read_file_lines: usize,
+            max_read_file_line_len: usize,
+            max_command_output_bytes: usize,
+            gateway_retry_count: usize,
+            gateway_chat_url: []const u8,
+        ) !agent_runtime.ToolCallValidationTexts {
+            return tool_runtime.validateToolCallTexts(toolContext(app, agent, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), arena, call);
+        }
+
         /// The current definition of a live MCP tool the model called without
         /// loading it this turn, or null when no permitted tool has that name.
         pub fn resolveUnselectedMcpTool(
@@ -1165,8 +1159,8 @@ pub fn Runtime(comptime App: type) type {
             ctx.root_user_evidence_complete = request.root_user_evidence_complete;
             // The execution reads the approvals the call began with, from the
             // request, and the copy ends with the call. A command's
-            // `fx mcp call` borrows it only while the call runs, since
-            // `mcp_call_bridge.unregister` waits for its borrowers.
+            // `fx mcp call` borrows it only while a shell call follows the
+            // command, since `mcp_call_bridge.unfollow` waits for its borrowers.
             var copy = std.heap.ArenaAllocator.init(app.alloc);
             defer copy.deinit();
             ctx.advertised_dynamic_tool_names = request.advertised_dynamic_tool_names;
@@ -1455,6 +1449,14 @@ pub fn Runtime(comptime App: type) type {
                 config.advertised_functions = try subagent_agent_adapter.childFunctions(
                     child_tools.allocator(),
                     config.advertised_functions,
+                    deps.tool_registry,
+                    shown,
+                );
+                // Its toolbox lists, finds, and opens only the tools behind it
+                // that the run was admitted with.
+                if (comptime @hasField(App, "toolbox_behind")) config.toolbox_behind = try subagent_agent_adapter.childToolNames(
+                    child_tools.allocator(),
+                    config.toolbox_behind,
                     deps.tool_registry,
                     shown,
                 );

@@ -9,6 +9,7 @@ const runtime_lifecycle = @import("../agent/runtime/lifecycle.zig");
 const user_hooks = @import("../agent/runtime/user_hooks.zig");
 const types = @import("../shared/types.zig");
 const settings_catalog = @import("../config/settings_catalog.zig");
+const setting_change = @import("../config/setting_change.zig");
 const io_mod = @import("../shared/io.zig");
 const testing_listener = @import("../shared/testing_listener.zig");
 const hooks_view = @import("../hooks/hooks.zig");
@@ -24,33 +25,6 @@ pub const PermissionModeChange = struct {
     target: types.PermissionMode,
     reset: bool,
     typed: bool,
-};
-
-/// How a setting's apply step reports itself: the feedback the synchronous path gave. `saved`, `named`, and `none`
-/// are the effort's reports; `announce` and `silent` are the statusline's.
-pub const SettingFeedback = enum { none, announce, silent, saved, named };
-
-/// The model a picker pick chose, with the speed it chose. It waits behind the effort's check: once the effort is
-/// allowed, the model changes with it (R2.1).
-pub const PickedModel = struct {
-    model: []const u8,
-    fast_mode: bool,
-    ultrafast_mode: bool,
-};
-
-/// A setting change: which setting, the hook fields it presents (`source`, `old_value`, `new_value`, and the key, which
-/// is the setting's tag name), and the text its apply step reads (`value`). `effort` is set for the effort setting and
-/// for a picker pick's speed step, which carries the pick's effort on to the model. `picked` is set for a model picker
-/// pick. The strings are borrowed when a change starts; the pending change owns copies.
-pub const SettingChange = struct {
-    setting: settings_catalog.SettingId,
-    source: []const u8,
-    old_value: []const u8,
-    new_value: []const u8,
-    value: []const u8,
-    effort: ?types.ReasoningEffort = null,
-    feedback: SettingFeedback = .none,
-    picked: ?PickedModel = null,
 };
 
 /// The effort and speed the model picker chose. They apply after the model changes.
@@ -79,7 +53,7 @@ pub const ModelSwitch = struct {
 /// What waits for its hooks. A permission-mode, setting, or model change waits for its refusal. A model switch only observes.
 pub const Change = union(enum) {
     permission_mode: PermissionModeChange,
-    setting: SettingChange,
+    setting: setting_change.SettingChange,
     model: ModelChange,
     model_switched: ModelSwitch,
 
@@ -102,7 +76,7 @@ pub const Change = union(enum) {
     }
 };
 
-fn dupeSetting(alloc: std.mem.Allocator, setting: SettingChange) !SettingChange {
+fn dupeSetting(alloc: std.mem.Allocator, setting: setting_change.SettingChange) !setting_change.SettingChange {
     var copy = setting;
     copy.source = try alloc.dupe(u8, setting.source);
     copy.old_value = try alloc.dupe(u8, setting.old_value);
@@ -528,7 +502,7 @@ test "a refusing ConfigChange hook answers a waiting effort change as refused, a
     try testing.expectEqualStrings("high", setting.value);
     const effort = setting.effort orelse return error.MissingEffort;
     try testing.expectEqualStrings("high", effort.label());
-    try testing.expectEqual(SettingFeedback.named, setting.feedback);
+    try testing.expectEqual(setting_change.SettingFeedback.named, setting.feedback);
     try testing.expect(setting.picked == null);
     try testing.expectEqual(@as(usize, 5), taken.agent_key);
 }

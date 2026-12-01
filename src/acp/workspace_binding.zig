@@ -10,7 +10,7 @@
 const std = @import("std");
 const server = @import("server.zig");
 const host_target = @import("../core/hosts/target.zig");
-const app_runtime_setup = @import("../core/app/app_runtime_setup.zig");
+const skill_loading = @import("../core/skills/skill_loading.zig");
 const builtin_skills = @import("../builtins/skills.zig");
 const config_runtime = @import("../core/config/config_runtime.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
@@ -33,7 +33,7 @@ pub const PrepareError = Allocator.Error || error{
 pub const Binding = struct {
     root: []u8,
     access: workspace_access.WorkspaceAccess,
-    skills: app_runtime_setup.LoadedSkills,
+    skills: skill_loading.LoadedSkills,
 
     pub fn deinit(self: *Binding, alloc: Allocator) void {
         alloc.free(self.root);
@@ -82,7 +82,7 @@ pub fn prepare(state: *const server.ServerState, alloc: Allocator, params_raw: ?
 
     var access = try loadAccess(state, alloc, root);
     errdefer access.deinit(alloc);
-    var skills = try app_runtime_setup.loadSkills(alloc, root, builtin_skills.root_policy);
+    var skills = try skill_loading.loadSkills(alloc, root, builtin_skills.root_policy);
     errdefer skills.deinit(alloc);
     skill_runtime.traceDiagnostics("acp_session_workspace", skills.diagnostics);
 

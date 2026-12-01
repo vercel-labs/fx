@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const host = @import("../../core/hosts/host.zig");
 const io_mod = @import("../../core/shared/io.zig");
+const darwin_pidinfo = @import("../../core/execution/darwin_pidinfo.zig");
 const process_identity = @import("../../core/execution/process_identity.zig");
 const process_provider = @import("../../core/execution/process_provider.zig");
 const process_tree = @import("../../core/execution/process_tree.zig");
@@ -142,46 +143,7 @@ fn captureLinuxToken(
     return process_identity.ProcessInstanceToken.parse(text);
 }
 
-const MacOSBsdInfo = extern struct {
-    pbi_flags: u32,
-    pbi_status: u32,
-    pbi_xstatus: u32,
-    pbi_pid: u32,
-    pbi_ppid: u32,
-    pbi_uid: u32,
-    pbi_gid: u32,
-    pbi_ruid: u32,
-    pbi_rgid: u32,
-    pbi_svuid: u32,
-    pbi_svgid: u32,
-    rfu_1: u32,
-    pbi_comm: [16]u8,
-    pbi_name: [32]u8,
-    pbi_nfiles: u32,
-    pbi_pgid: u32,
-    pbi_pjobc: u32,
-    e_tdev: u32,
-    e_tpgid: u32,
-    pbi_nice: i32,
-    pbi_start_tvsec: u64,
-    pbi_start_tvusec: u64,
-};
-
-/// One `proc_pidinfo` call: the bytes it filled, and why it failed when it
-/// filled none.
-const PidInfoRead = struct {
-    len: c_int,
-    errno: std.c.E,
-};
-
 const SystemMacOS = struct {
-    extern "c" fn proc_pidinfo(
-        pid_value: c_int,
-        flavor: c_int,
-        arg: u64,
-        buffer: *anyopaque,
-        buffersize: c_int,
-    ) c_int;
     extern "c" fn sysctlbyname(
         name: [*:0]const u8,
         oldp: ?*anyopaque,
@@ -190,8 +152,14 @@ const SystemMacOS = struct {
         newlen: usize,
     ) c_int;
 
-    fn bsdInfo(pid: std.posix.pid_t, info: *MacOSBsdInfo) PidInfoRead {
-        return bsdInfoWith(LibcBsdInfo, pid, info);
+    fn bsdInfo(pid: std.posix.pid_t, info: *darwin_pidinfo.BsdInfo) darwin_pidinfo.Read {
+        return darwin_pidinfo.read(
+            darwin_pidinfo.Libc,
+            pid,
+            darwin_pidinfo.bsd_info_flavor,
+            0,
+            std.mem.asBytes(info),
+        );
     }
 
     /// The text of `kern.bootsessionuuid` in `buffer`, or null when the read fails.
@@ -201,37 +169,6 @@ const SystemMacOS = struct {
         return buffer[0..len];
     }
 };
-
-/// `PROC_PIDTBSDINFO`: the `proc_pidinfo` flavor that reads a process's BSD info.
-const proc_pidtbsdinfo: c_int = 3;
-
-const LibcBsdInfo = struct {
-    fn call(pid: std.posix.pid_t, info: *MacOSBsdInfo) c_int {
-        return SystemMacOS.proc_pidinfo(pid, proc_pidtbsdinfo, 0, info, @sizeOf(MacOSBsdInfo));
-    }
-
-    fn clearErrno() void {
-        std.c._errno().* = 0;
-    }
-
-    fn readErrno() c_int {
-        return std.c._errno().*;
-    }
-};
-
-fn bsdInfoWith(comptime Raw: type, pid: std.posix.pid_t, info: *MacOSBsdInfo) PidInfoRead {
-    Raw.clearErrno();
-    const len = Raw.call(pid, info);
-    // Read at once: nothing else may run between the call and this read.
-    const errno: std.c.E = if (len <= 0) errnoFromCode(Raw.readErrno()) else .SUCCESS;
-    return .{ .len = len, .errno = errno };
-}
-
-fn errnoFromCode(code: c_int) std.c.E {
-    const Backing = @typeInfo(std.c.E).@"enum".tag_type;
-    const backing = std.math.cast(Backing, code) orelse return .SUCCESS;
-    return @fromBackingInt(backing);
-}
 
 /// The provider's error for one macOS capture. Only a process that is gone is
 /// `ProcessNotFound`.
@@ -249,17 +186,18 @@ fn captureMacOSTokenWith(
     comptime Macos: type,
     pid: std.posix.pid_t,
 ) !process_identity.ProcessInstanceToken {
-    var info: MacOSBsdInfo = undefined;
+    var info: darwin_pidinfo.BsdInfo = undefined;
     const read = Macos.bsdInfo(pid, &info);
-    // A zero return says why in errno: ESRCH means the process is gone.
-    // Anything else, such as EPERM for a process that a setuid program such as
-    // `sudo` owns, means it exists and this user cannot read it. It must not
-    // count as gone, because the terminal store ends a record whose owner is.
+    // A zero or negative return says why in errno: ESRCH means the process is
+    // gone. Anything else, such as EPERM for a process that a setuid program
+    // such as `sudo` owns, means it exists and this user cannot read it. It
+    // must not count as gone, because the terminal store ends a record whose
+    // owner is.
     if (read.len <= 0) return switch (read.errno) {
         .SRCH => error.ProcessNotFound,
         else => error.ProcessIdentityUnavailable,
     };
-    if (read.len != @sizeOf(MacOSBsdInfo)) return error.ProcessIdentityUnavailable;
+    if (read.len != @sizeOf(darwin_pidinfo.BsdInfo)) return error.ProcessIdentityUnavailable;
 
     var uuid_buf: [64]u8 = undefined;
     const uuid_text = Macos.bootSessionUuid(&uuid_buf) orelse
@@ -360,13 +298,13 @@ const ScriptedMacOS = struct {
         boot_session = "00112233-4455-6677-8899-AABBCCDDEEFF";
     }
 
-    fn bsdInfo(_: std.posix.pid_t, info: *MacOSBsdInfo) PidInfoRead {
-        info.* = std.mem.zeroes(MacOSBsdInfo);
+    fn bsdInfo(_: std.posix.pid_t, info: *darwin_pidinfo.BsdInfo) darwin_pidinfo.Read {
+        info.* = std.mem.zeroes(darwin_pidinfo.BsdInfo);
         info.pbi_start_tvsec = 100;
         info.pbi_start_tvusec = 7;
         return switch (bsd) {
-            .filled => .{ .len = @sizeOf(MacOSBsdInfo), .errno = .SUCCESS },
-            .short => .{ .len = @sizeOf(MacOSBsdInfo) - 1, .errno = .SUCCESS },
+            .filled => .{ .len = @sizeOf(darwin_pidinfo.BsdInfo), .errno = .SUCCESS },
+            .short => .{ .len = @sizeOf(darwin_pidinfo.BsdInfo) - 1, .errno = .SUCCESS },
             .failed => |errno| .{ .len = 0, .errno = errno },
             .negative => |errno| .{ .len = -1, .errno = errno },
         };
@@ -625,60 +563,48 @@ test "signalling a process this user owns ends it" {
     try std.testing.expect(term == .signal);
 }
 
-test "FXC-2261: bsdInfoWith clears stale errno before proc_pidinfo and handles out-of-range errno" {
-    const FakeRaw = struct {
-        var next_len: c_int = 0;
-        var errno_value: c_int = 0;
-        var set_on_call: ?c_int = null;
+/// A libc read that fails with no errno of its own, so the errno it reports is
+/// whatever an earlier call left behind, unless the shared reader clears it.
+const StaleErrnoRaw = struct {
+    var errno: c_int = 0;
 
-        fn call(_: std.posix.pid_t, info: *MacOSBsdInfo) c_int {
-            info.* = std.mem.zeroes(MacOSBsdInfo);
-            if (set_on_call) |code| errno_value = code;
-            return next_len;
-        }
+    pub fn call(_: std.posix.pid_t, _: c_int, _: u64, _: []u8) c_int {
+        return 0;
+    }
 
-        fn clearErrno() void {
-            errno_value = 0;
-        }
+    pub fn clearErrno() void {
+        errno = 0;
+    }
 
-        fn readErrno() c_int {
-            return errno_value;
-        }
-    };
+    pub fn readErrno() c_int {
+        return errno;
+    }
+};
 
-    var info: MacOSBsdInfo = undefined;
+const StaleErrnoMacOS = struct {
+    fn bsdInfo(pid: std.posix.pid_t, info: *darwin_pidinfo.BsdInfo) darwin_pidinfo.Read {
+        return darwin_pidinfo.read(
+            StaleErrnoRaw,
+            pid,
+            darwin_pidinfo.bsd_info_flavor,
+            0,
+            std.mem.asBytes(info),
+        );
+    }
 
-    // A stale ESRCH before the call is cleared when the call does not set errno.
-    FakeRaw.next_len = 0;
-    FakeRaw.errno_value = @backingInt(std.c.E.SRCH);
-    FakeRaw.set_on_call = null;
-    const cleared = bsdInfoWith(FakeRaw, 7, &info);
-    try std.testing.expectEqual(@as(c_int, 0), cleared.len);
-    try std.testing.expectEqual(std.c.E.SUCCESS, cleared.errno);
+    fn bootSessionUuid(_: *[64]u8) ?[]const u8 {
+        return null;
+    }
+};
 
-    // Out-of-range negative or huge errno codes fall back to .SUCCESS instead of panicking.
-    FakeRaw.next_len = 0;
-    FakeRaw.set_on_call = -1;
-    try std.testing.expectEqual(std.c.E.SUCCESS, bsdInfoWith(FakeRaw, 7, &info).errno);
-
-    FakeRaw.next_len = -1;
-    FakeRaw.set_on_call = std.math.maxInt(c_int);
-    try std.testing.expectEqual(std.c.E.SUCCESS, bsdInfoWith(FakeRaw, 7, &info).errno);
-
-    // The two ends of c_int and the first value past the u16 errno range.
-    FakeRaw.next_len = 0;
-    FakeRaw.set_on_call = std.math.minInt(c_int);
-    try std.testing.expectEqual(std.c.E.SUCCESS, bsdInfoWith(FakeRaw, 7, &info).errno);
-
-    FakeRaw.set_on_call = std.math.maxInt(u16) + 1;
-    try std.testing.expectEqual(std.c.E.SUCCESS, bsdInfoWith(FakeRaw, 7, &info).errno);
-
-    // Valid errno values on len <= 0 are preserved; positive len ignores errno.
-    FakeRaw.next_len = 0;
-    FakeRaw.set_on_call = @backingInt(std.c.E.SRCH);
-    try std.testing.expectEqual(std.c.E.SRCH, bsdInfoWith(FakeRaw, 7, &info).errno);
-
-    FakeRaw.next_len = @sizeOf(MacOSBsdInfo);
-    FakeRaw.set_on_call = @backingInt(std.c.E.PERM);
-    try std.testing.expectEqual(std.c.E.SUCCESS, bsdInfoWith(FakeRaw, 7, &info).errno);
+test "a macOS capture whose read fails with an errno left by an earlier call says unavailable, not gone" {
+    StaleErrnoRaw.errno = @backingInt(std.c.E.SRCH);
+    try std.testing.expectError(
+        error.ProcessIdentityUnavailable,
+        captureMacOSTokenWith(StaleErrnoMacOS, 7),
+    );
+    try std.testing.expectError(
+        error.ProcessIdentityUnavailable,
+        macOSProviderToken(StaleErrnoMacOS, 7),
+    );
 }
