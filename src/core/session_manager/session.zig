@@ -3301,6 +3301,31 @@ const session_tests = struct {
         try testing.expectEqual(@as(usize, 1), page.entries.len);
     }
 
+    test "a failed read of a log's last line reports its OS cause, not a corrupt session" {
+        if (!hooks) return error.SkipZigTest;
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        try closeAndDestroy(s);
+
+        // In each reader, the first read is the one that finds where the
+        // complete lines end.
+        t.fault.fail_error = error.Refused;
+        t.fault.fail_next_read = true;
+        try testing.expectError(error.AccessDenied, session_mod.verifySession(&t.env, id, .{}));
+        t.fault.fail_next_read = true;
+        try testing.expectError(error.AccessDenied, session_mod.readSummary(&t.env, id));
+        t.fault.fail_next_read = true;
+        try testing.expectError(error.AccessDenied, session_mod.openFork(&t.env, .{ .source = id, .at = .last_good, .workspace = "/w", .host = .app }));
+        // The fault was one read: the session reads back whole.
+        const verified = try session_mod.verifySession(&t.env, id, .{});
+        try testing.expect(verified.damaged_at == null);
+    }
+
     test "a failed write or sync reports its OS cause, and every later call reports it too (D40)" {
         if (!hooks) return error.SkipZigTest;
         var t: TestEnv = undefined;
@@ -3341,31 +3366,6 @@ const session_tests = struct {
         try testing.expectError(error.AccessDenied, n.append(&.{ .turn_started, item }));
         try testing.expectError(error.AccessDenied, n.append(&.{.turn_started}));
         try closeAndDestroy(n);
-    }
-
-    test "a failed read of a log's last line reports its OS cause, not a corrupt session" {
-        if (!hooks) return error.SkipZigTest;
-        var t: TestEnv = undefined;
-        t.init(.{});
-        defer t.deinit();
-        const s = try newRoot(&t);
-        _ = try s.append(&.{ .turn_started, item, .turn_committed });
-        const id = try gpa.dupe(u8, s.id());
-        defer gpa.free(id);
-        try closeAndDestroy(s);
-
-        // In each reader, the first read is the one that finds where the
-        // complete lines end.
-        t.fault.fail_error = error.Refused;
-        t.fault.fail_next_read = true;
-        try testing.expectError(error.AccessDenied, session_mod.verifySession(&t.env, id, .{}));
-        t.fault.fail_next_read = true;
-        try testing.expectError(error.AccessDenied, session_mod.readSummary(&t.env, id));
-        t.fault.fail_next_read = true;
-        try testing.expectError(error.AccessDenied, session_mod.openFork(&t.env, .{ .source = id, .at = .last_good, .workspace = "/w", .host = .app }));
-        // The fault was one read: the session reads back whole.
-        const verified = try session_mod.verifySession(&t.env, id, .{});
-        try testing.expect(verified.damaged_at == null);
     }
 
     // ---------------------------------------------------------------------------

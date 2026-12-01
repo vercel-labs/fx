@@ -27,7 +27,7 @@ pub const Fault = struct {
     next_write: ?WritePlan = null,
     /// One-shot: the next sync fails, so durability is unknown.
     fail_next_sync: bool = false,
-    /// One-shot: the next read fails, as a disk or permission fault would.
+    /// One-shot: the next read fails, so the reader gets `fail_error`.
     fail_next_read: bool = false,
     /// What a planned write failure or a failed sync reports: `Io` unless
     /// a test names an OS cause (D29).
