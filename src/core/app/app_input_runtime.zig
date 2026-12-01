@@ -15583,8 +15583,11 @@ test "app_input_runtime new paste traces and clears stale inactive state" {
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
     try std.testing.expect(try app.agent().approval_prompt.syncRequest(alloc, .{ .label = "shell.run npm test" }));
+    // A composer capture whose owner was cleared, left beside decision bytes.
+    app.input_runtime.paste.begin(.composer, std.math.maxInt(usize));
+    try app.input_runtime.paste.ingestDecodedSlice(alloc, "old");
+    app.input_runtime.paste.owner = .none;
     app.input_runtime.paste.decision_bytes = 7;
-    try app.input_runtime.paste.buffer.appendSlice(alloc, "old");
 
     try feedRoutingBytes(&app, "\x1b[200~");
 
@@ -20658,8 +20661,8 @@ test "app_input_runtime composer paste finalization failure clears inactive stat
 
     var app = FakeSubmitApp{ .alloc = base };
     defer app.deinit();
-    app.input_runtime.paste.owner = .composer;
-    try app.input_runtime.paste.buffer.appendSlice(base, "pending");
+    app.input_runtime.paste.begin(.composer, std.math.maxInt(usize));
+    try app.input_runtime.paste.ingestDecodedSlice(base, "pending");
 
     var failing = std.testing.FailingAllocator.init(base, .{ .fail_index = 0 });
     app.alloc = failing.allocator();

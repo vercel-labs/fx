@@ -269,21 +269,21 @@ pub const State = struct {
     }
 
     /// Logs any discarded capture before returning to the inactive state.
+    /// A dropped paste's trace counts every byte it brought, before the
+    /// owner's filter and its limit (`carried_bytes`), whatever the reason.
     pub fn resetWithTrace(self: *State, reason: ResetReason) void {
         const clear_secret = holdsSecret(self.owner);
         switch (reason) {
             .finalize_failed => |failure| {
-                if (self.buffer.items.len > 0) {
+                if (self.carried_bytes > 0) {
                     debug_trace.logf(
                         "input",
                         "{s} paste dropped bytes={d} reason=finalize_failed error={s}",
-                        .{ ownerLabel(failure.owner), self.buffer.items.len, failure.error_name },
+                        .{ ownerLabel(failure.owner), self.carried_bytes, failure.error_name },
                     );
                 }
             },
             .input_limit => |owner| {
-                // The whole paste is dropped, so the trace counts every byte
-                // it brought, past the limit too (R3.8).
                 debug_trace.logf(
                     "input",
                     "{s} paste dropped bytes={d} reason=input_limit",
@@ -291,11 +291,11 @@ pub const State = struct {
                 );
             },
             .invalid_utf8 => {
-                if (self.buffer.items.len > 0) {
+                if (self.carried_bytes > 0) {
                     debug_trace.logf(
                         "input",
                         "{s} paste dropped bytes={d} reason=invalid_utf8",
-                        .{ ownerLabel(self.owner), self.buffer.items.len },
+                        .{ ownerLabel(self.owner), self.carried_bytes },
                     );
                 }
             },
@@ -312,11 +312,11 @@ pub const State = struct {
                         .{self.decision_bytes},
                     );
                 }
-                if (self.buffer.items.len > 0) {
+                if (self.carried_bytes > 0) {
                     debug_trace.logf(
                         "input",
                         "{s} paste dropped bytes={d} reason=new_paste_stale_state",
-                        .{ ownerLabel(self.owner), self.buffer.items.len },
+                        .{ ownerLabel(self.owner), self.carried_bytes },
                     );
                 }
             },
@@ -328,11 +328,11 @@ pub const State = struct {
                         .{ self.decision_bytes, resetReasonName(reason) },
                     ),
                     .composer, .question_freeform, .approval_amendment, .auth_code, .auth_picker => {
-                        if (self.buffer.items.len > 0) {
+                        if (self.carried_bytes > 0) {
                             debug_trace.logf(
                                 "input",
                                 "{s} paste dropped bytes={d} reason={s}",
-                                .{ ownerLabel(self.owner), self.buffer.items.len, resetReasonName(reason) },
+                                .{ ownerLabel(self.owner), self.carried_bytes, resetReasonName(reason) },
                             );
                         }
                     },
@@ -819,18 +819,23 @@ test "traced reset reports dropped captures and clears only paste state" {
     var composer: State = .{};
     defer composer.deinit(alloc);
     composer.begin(.composer, std.math.maxInt(usize));
-    try composer.buffer.appendSlice(alloc, "buffered");
+    try composer.ingestDecodedSlice(alloc, "buffered");
     composer.resetWithTrace(.shutdown);
 
     var stale: State = .{};
     defer stale.deinit(alloc);
+    // A composer capture whose owner was cleared, left beside decision bytes.
+    stale.begin(.composer, std.math.maxInt(usize));
+    try stale.ingestDecodedSlice(alloc, "old");
+    stale.owner = .none;
     stale.decision_bytes = 3;
-    try stale.buffer.appendSlice(alloc, "old");
     stale.resetWithTrace(.new_paste_stale_state);
 
     var failed: State = .{};
     defer failed.deinit(alloc);
-    try failed.buffer.appendSlice(alloc, "pending");
+    failed.begin(.composer, std.math.maxInt(usize));
+    try failed.ingestDecodedSlice(alloc, "pending");
+    failed.beginHandling();
     failed.resetWithTrace(.{ .finalize_failed = .{
         .owner = .composer,
         .error_name = "OutOfMemory",
@@ -844,6 +849,42 @@ test "traced reset reports dropped captures and clears only paste state" {
     try std.testing.expect(std.mem.find(u8, trace, "decision prompt paste dropped bytes=3 reason=new_paste_stale_state") != null);
     try std.testing.expect(std.mem.find(u8, trace, "composer paste dropped bytes=3 reason=new_paste_stale_state") != null);
     try std.testing.expect(std.mem.find(u8, trace, "composer paste dropped bytes=7 reason=finalize_failed error=OutOfMemory") != null);
+}
+
+test "a sign-in paste that kept no bytes still traces every byte it brought when it is dropped" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "kept-nothing.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
+    // A paste into a full key field keeps nothing: every byte is past its room.
+    var full_field: State = .{};
+    defer full_field.deinit(alloc);
+    full_field.begin(.auth_picker, 0);
+    try full_field.ingestDecodedSlice(alloc, "abc");
+    try std.testing.expectEqual(@as(usize, 0), full_field.buffer.items.len);
+    full_field.resetWithTrace(.shutdown);
+
+    // A paste of control bytes alone keeps nothing either.
+    var control_only: State = .{};
+    defer control_only.deinit(alloc);
+    control_only.begin(.auth_picker, 64);
+    try control_only.ingestDecodedSlice(alloc, "\x03\x04");
+    try std.testing.expectEqual(@as(usize, 0), control_only.buffer.items.len);
+    control_only.resetWithTrace(.new_paste_stale_state);
+
+    debug_trace.shutdown();
+    const trace = try readTraceFileForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "sign-in paste dropped bytes=3 reason=shutdown"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "sign-in paste dropped bytes=2 reason=new_paste_stale_state"));
 }
 
 test "deinit traces an active capture once" {
@@ -868,7 +909,7 @@ test "deinit traces an active capture once" {
     {
         var composer: State = .{};
         composer.begin(.composer, std.math.maxInt(usize));
-        try composer.buffer.appendSlice(alloc, "pending");
+        try composer.ingestDecodedSlice(alloc, "pending");
         composer.deinit(alloc);
     }
 
