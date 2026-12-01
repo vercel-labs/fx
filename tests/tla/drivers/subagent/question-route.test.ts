@@ -13,7 +13,7 @@
 //   bun test ./tests/tla/drivers/subagent/question-route.test.ts
 //   FX_BIN=<binary>   drives another build; fx before the change fails every walk
 import { expect, test } from "bun:test";
-import { copyFileSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { artifacts, binary, targetHelpers, testEnvironment } from "../lib/context";
 import { TLA_ROOT, tlcToolchain } from "../lib/tlc";
@@ -345,24 +345,33 @@ const answerSelf: Walk = {
   ],
 };
 
-/** main is in a long shell command when c asks: the question waits for the command, then joins main's turn. */
-let shellStarted: () => void = () => {};
-let shellRunning = new Promise<void>((resolve) => (shellStarted = resolve));
+/** main is in a shell command when c asks: the question waits for the command, then joins main's turn.
+ * The command says it started with one file, and runs until the driver sees c's question sent and
+ * writes the other, so c asks inside it whatever the timing. */
 let tookAfterShell = false;
 const busyParent: Walk = {
   name: "busy-parent",
   surface: "ask",
   step: async (who, body) => {
+    const started = join(dir, "busy-parent-shell-started");
+    const release = join(dir, "busy-parent-shell-release");
     if (who !== "main") {
       if (said(body, "QRA_")) return final("QRW_c_USED");
-      if (!turnHasResult(body)) await shellRunning.then(() => Bun.sleep(500));
+      if (turnHasResult(body)) {
+        if (toolResults(body).some(([id, output]) => id === "ask_c_c" && output.includes(SENT))) writeFileSync(release, "");
+        return childAsks(who, body);
+      }
+      await until("main's shell command to start", () => existsSync(started), 30_000);
       return childAsks(who, body);
     }
     const ids = toolCallIds(body);
     if (!ids.includes("task_c")) return task("c");
     if (!ids.includes("main_shell")) {
-      shellStarted();
-      return call("main_shell", "shell", { action: "run", command: "sleep 3; echo QRW_SHELL_DONE" });
+      rmSync(started, { force: true });
+      rmSync(release, { force: true });
+      // Bounded at 30 s, so a walk that never sends the question still ends.
+      const command = `touch '${started}'; i=0; while [ ! -e '${release}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; echo QRW_SHELL_DONE`;
+      return call("main_shell", "shell", { action: "run", command });
     }
     if (userTexts(body).some((text) => text.includes(question("c", "c"))) && !ids.includes("answer_c_c")) {
       tookAfterShell = toolResults(body).some(([id, output]) => id === "main_shell" && output.includes("QRW_SHELL_DONE"));
