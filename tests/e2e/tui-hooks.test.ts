@@ -1454,3 +1454,121 @@ test.skipIf(!tmuxAvailable())(
   },
   TEST_TIMEOUT,
 );
+
+// The turn resumes a saved session whose reply is over the threshold, so its first request, step 1, compacts. Steering
+// sent during that PreCompact hook joins the turn: it is not a cancel of the compaction. The hook runs once, so the
+// next step's hook run exits at once and only the first run waits.
+test.skipIf(!tmuxAvailable())(
+  "steering during the PreCompact hook of a step-1 automatic compaction joins the turn",
+  async () => {
+    const fixture = makeFixture();
+    writeFileSync(join(fixture.home, ".fx", "settings.json"), JSON.stringify({
+      experimental: { hooks: true }, auto_compact_percent: AUTO_COMPACT_PERCENT,
+    }));
+    const seedReply = "a b c d e f g h i j k l m n o p q r s t\n".repeat(1200);
+    const seedGateway = startDynamicFakeGateway(() => fakeGatewaySse([
+      { type: "text-delta", id: "seed_reply", delta: seedReply },
+      { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+    ]), { models: () => autoCatalog });
+    let sessionId = "";
+    try {
+      const seed = await runFx(["ask", "--json", "--auto", "Seed a long reply."], {
+        cwd: fixture.workspace,
+        env: {
+          HOME: fixture.home,
+          AI_GATEWAY_API_KEY: "tui-hooks-key",
+          FX_MODEL: MODEL,
+          FX_GATEWAY_BASE_URL: seedGateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: seedGateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: seedGateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${seedGateway.baseUrl}/coding-agent/v1/models`,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_AUTO_UPGRADE: "0",
+        },
+        timeoutMs: TIMEOUT,
+      });
+      expect(seed.code).toBe(0);
+      sessionId = JSON.parse(seed.stdout).session_id;
+    } finally {
+      seedGateway.stop();
+    }
+
+    const pidFile = join(fixture.workspace, "auto-pre-steer.pid");
+    const fifo = join(fixture.workspace, "auto-pre-steer.fifo");
+    const onceFile = join(fixture.workspace, "auto-pre-steer.once");
+    makeFifo(fifo);
+    writeProjectHooks(fixture, {
+      hooks: {
+        PreCompact: [{ hooks: [{
+          type: "command",
+          id: "auto-pre-steer",
+          command: `if [ ! -f '${onceFile}' ]; then touch '${onceFile}'; exec 3> '${fifo}'; echo $$ > '${pidFile}'; exec sleep 30; fi`,
+          timeout: 60,
+          on_failure: "block",
+        }] }],
+      },
+    });
+    await trust(fixture, "auto-pre-steer");
+    const gateway = startDynamicFakeGateway((raw) => {
+      const request = JSON.parse(raw);
+      const summary = (request.toolChoice?.type === "none" && request.tools?.length === 0) ||
+        raw.includes("Write the compaction notes") || raw.includes("Your notes on the turns above left some out");
+      if (summary) return fakeGatewayFinalText(COMPACT_SUMMARY);
+      return fakeGatewayFinalText("STEERED_TURN_DONE");
+    }, { models: () => autoCatalog });
+    const { session } = await launchGateway(fixture, gateway, {}, sessionId);
+    let hookPid: number | undefined;
+    try {
+      await session.waitForStableComposer(20_000);
+      const hookGone = untilWritersGone(fifo);
+      await session.sendText("Start step 1 prompt.");
+      await untilChange(fixture.workspace, () => pidWritten(pidFile));
+      hookPid = Number(readFileSync(pidFile, "utf8").trim());
+      expect(processGroupAlive(hookPid)).toBe(true);
+
+      await session.sendText("STEER_FOCUS_NOW");
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const bounded = new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), COMPACT_HOOK_STOP_MS);
+      });
+      const stopped = await Promise.race([hookGone, bounded]);
+      clearTimeout(timer);
+      expect(stopped).toBe(true);
+
+      await session.waitForReplyAndTurnEnd("STEERED_TURN_DONE", TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback).not.toContain("A hook blocked this compaction");
+      expect(scrollback).not.toContain("Cancelled");
+
+      const dir = sessionDir(fixture.home, onlySessionId(fixture.home));
+      const log = join(dir, "log.jsonl");
+      type SavedLine = { kind?: string; type?: string; turn?: number };
+      const lines = () => existsSync(log) ? parseCompleteJsonlLines<SavedLine>(readFileSync(log, "utf8")) : [];
+      const steeredTurn = () => lines().find((line) =>
+        line.kind === "item" && line.type === "steering" && JSON.stringify(line).includes("STEER_FOCUS_NOW"))?.turn;
+      const savedWithin = (ready: () => boolean) => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const bounded = new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), TIMEOUT);
+        });
+        return Promise.race([untilChange(dir, ready).then(() => true), bounded]).finally(() => clearTimeout(timer));
+      };
+      expect(await savedWithin(() => steeredTurn() !== undefined)).toBe(true);
+      const turn = steeredTurn();
+      expect(await savedWithin(() => lines().some((line) => line.kind === "turn_committed" && line.turn === turn))).toBe(true);
+
+      const promptTurn = lines().find((line) =>
+        line.kind === "item" && line.type === "user" && JSON.stringify(line).includes("Start step 1 prompt."))?.turn;
+      expect(turn).toBe(promptTurn);
+      expect(lines().filter((line) => line.kind === "item" && line.type === "user" && JSON.stringify(line).includes("STEER_FOCUS_NOW"))).toEqual([]);
+      expect(lines().filter((line) => line.kind === "item" && line.type === "interruption")).toEqual([]);
+      expect(lines().filter((line) => line.kind === "turn_interrupted")).toEqual([]);
+      expect(lines().some((line) =>
+        line.kind === "item" && line.type === "assistant" && line.turn === turn && JSON.stringify(line).includes("STEERED_TURN_DONE"))).toBe(true);
+    } finally {
+      if (hookPid !== undefined && processGroupAlive(hookPid)) process.kill(-hookPid, "SIGKILL");
+    }
+  },
+  TEST_TIMEOUT,
+);
