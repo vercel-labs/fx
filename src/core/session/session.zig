@@ -1803,6 +1803,14 @@ pub const SessionRuntime = struct {
         if (taken.unversioned) self.unversioned_history_len = self.agent.history.items.len;
     }
 
+    /// Puts back a turn `takeNewestTurn` took, once turns may have been added
+    /// or the history replaced since, as a compaction replaces it: the
+    /// history may need to grow. On failure the caller still owns the turn.
+    pub fn restoreTakenTurn(self: *SessionRuntime, alloc: Allocator, taken: TakenTurn) Allocator.Error!void {
+        try self.agent.history.append(alloc, taken.turn);
+        if (taken.unversioned) self.unversioned_history_len = self.agent.history.items.len;
+    }
+
     pub fn historyLen(self: *const SessionRuntime) usize {
         return self.agent.history.items.len;
     }
@@ -5493,4 +5501,26 @@ test "the newest turn can be taken out and given back" {
     const first = runtime.takeNewestTurn().?;
     freeHistoryTurn(alloc, first.turn);
     try std.testing.expect(runtime.takeNewestTurn() == null);
+}
+
+test "a taken turn goes back after a compaction replaced the history with no room left" {
+    const alloc = std.testing.allocator;
+    var runtime = SessionRuntime.init(8);
+    defer runtime.deinit(alloc);
+    try runtime.appendAssistantHistoryTurn(alloc, "first", "one");
+    try runtime.appendAssistantHistoryTurn(alloc, "stopped", "two");
+    runtime.unversioned_history_len = 2;
+    const taken = runtime.takeNewestTurn().?;
+
+    // A compaction during the continued turn: its history holds exactly the summary.
+    const compacted = try alloc.alloc(HistoryTurn, 1);
+    compacted[0] = .{ .compacted_summary = .{ .summary = try alloc.dupe(u8, "summary"), .removed_turn_count = 1, .compaction_count = 1 } };
+    runtime.commitCompactedHistory(alloc, compacted);
+    try std.testing.expectEqual(runtime.agent.history.items.len, runtime.agent.history.capacity);
+
+    try runtime.restoreTakenTurn(alloc, taken);
+    try std.testing.expectEqual(@as(usize, 2), runtime.historyLen());
+    try std.testing.expect(runtime.agent.history.items[0] == .compacted_summary);
+    try std.testing.expectEqualStrings("stopped", runtime.agent.history.items[1].assistant.user.text);
+    try std.testing.expectEqual(@as(usize, 2), runtime.unversionedHistoryEnd());
 }
