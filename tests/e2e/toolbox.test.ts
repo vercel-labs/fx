@@ -575,6 +575,31 @@ describe("toolbox", () => {
     expectEveryRequestExtendsThePrevious(raws);
   }, 40_000);
 
+  test("fx ask never lists, finds, or opens the monitor tool, even placed behind toolbox", async () => {
+    const root = createRoot();
+    const active = start([
+      fakeGatewayToolCall("open_monitor", "toolbox", { open: "monitor" }),
+      fakeGatewayToolCall("find_monitor", "toolbox", { search: "watch command output monitor" }),
+      fakeGatewayFinalText("TOOLBOX_MONITOR_DONE"),
+    ]);
+    // fx ask has no monitors, so the placement must have no effect there.
+    const result = await runFx(["--tool-placement", "monitor=toolbox", "ask", "--json", "--auto", "--no-save", "Watch the build."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    const raws = modelRequests(active);
+    expect(raws.length).toBe(3);
+    const menu = systemTexts(body(raws[0]!)).find((text) => text.includes("<toolbox>")) ?? "";
+    expect(menu).toContain("- install_skill:");
+    expect(menu).not.toContain("- monitor:");
+    const last = body(raws.at(-1)!);
+    expect(resultValue(last, "open_monitor")).not.toContain("Watch something that takes time");
+    const found = JSON.parse(resultValue(last, "find_monitor") || "{}") as { tools?: Array<{ name: string }> };
+    expect((found.tools ?? []).map((tool) => tool.name)).not.toContain("monitor");
+  }, 40_000);
+
   test("a subagent's profile limits what it runs and opens through toolbox", async () => {
     const root = createRoot();
     // The profile lists mcp_select_tool, one of the tools toolbox replaced,
