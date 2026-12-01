@@ -584,6 +584,32 @@ test "transcript presentation pins reading position to a command output line acr
     );
 }
 
+test "transcript presentation resolve_command_line_row falls back to preceding ordinal or entry bookmark" {
+    const preceding_rows = [_]ItemRow{
+        .{ .entry_id = 7, .row = 18 },
+        .{ .entry_id = 7, .row = 36, .command_line = .{ .owner_entry_id = 7, .record_ordinal = 18 } },
+        .{ .entry_id = 7, .row = 43, .command_line = .{ .owner_entry_id = 7, .record_ordinal = 25 } },
+    };
+    const preceding_state = State{
+        .depth = .full,
+        .bookmark_entry_id = 28,
+        .bookmark_command_line = .{ .owner_entry_id = 7, .record_ordinal = 20 },
+        .bookmark_pending = true,
+        .follow_tail = false,
+    };
+    const from_preceding = preceding_state.select_visual_offset(100, 12, &preceding_rows);
+    try std.testing.expectEqual(@as(u32, 36), from_preceding.offset);
+
+    const missing_rows = [_]ItemRow{
+        .{ .entry_id = 7, .row = 18 },
+        .{ .entry_id = 7, .row = 30, .command_line = .{ .owner_entry_id = 7, .record_ordinal = 25 } },
+        .{ .entry_id = 9, .row = 45, .command_line = .{ .owner_entry_id = 9, .record_ordinal = 20 } },
+        .{ .entry_id = 28, .row = 60 },
+    };
+    const from_entry_fallback = preceding_state.select_visual_offset(100, 12, &missing_rows);
+    try std.testing.expectEqual(@as(u32, 60), from_entry_fallback.offset);
+}
+
 test "transcript presentation bookmark skips synthetic id-0 full-detail records" {
     const item_rows = [_]ItemRow{
         .{ .entry_id = 0, .row = 1 },

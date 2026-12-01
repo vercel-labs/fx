@@ -8,6 +8,8 @@ import sys
 import tempfile
 import unittest
 
+from scripts.tests.workflow_text import comment_out, has_line, workflow_step
+
 from scripts.binary_size import (
     BinarySizeError,
     append_delta_table,
@@ -343,6 +345,17 @@ def checkout_fetches_full_history(workflow: str) -> bool:
     return re.search(r"^          fetch-depth: 0(?:[ \t]+(?:#.*)?)?$", workflow, re.MULTILINE) is not None
 
 
+# The step gates the workflow tests check: the cache save on a push, the
+# base measurement, and the comparison.
+# The cache save step; its push gate keeps pull requests from saving.
+SAVE_STEP = "      - name: Save head binary\n"
+GATE_LINES = (
+    "if: github.event_name == 'push'",
+    "if: steps.base-cache.outputs.cache-hit == 'true' || steps.base-build.outputs.built == 'true'",
+    "if: steps.base.outcome == 'success'",
+)
+
+
 def reads_contents(workflow: str) -> bool:
     """The workflow token gets read access to the repository contents."""
     return re.search(r"^permissions:\n  contents: read(?:[ \t]+(?:#.*)?)?$", workflow, re.MULTILINE) is not None
@@ -387,8 +400,7 @@ class BinarySizeWorkflowTests(unittest.TestCase):
             ],
             keys,
         )
-        save = self.workflow.index("uses: actions/cache/save@v4")
-        self.assertIn("if: github.event_name == 'push'", self.workflow[save - 200 : save])
+        self.assertTrue(has_line(workflow_step(self.workflow, SAVE_STEP), GATE_LINES[0]))
 
     def test_main_saves_from_the_path_pull_requests_restore(self) -> None:
         # actions/cache folds the path list into the cache version, so a save
@@ -411,11 +423,16 @@ class BinarySizeWorkflowTests(unittest.TestCase):
     def test_a_base_that_does_not_build_warns_and_skips_the_comparison(self) -> None:
         self.assertIn("::warning title=Base commit does not build::", self.workflow)
         self.assertIn('echo "built=false" >> "$GITHUB_OUTPUT"', self.workflow)
-        self.assertIn(
-            "if: steps.base-cache.outputs.cache-hit == 'true' || steps.base-build.outputs.built == 'true'",
-            self.workflow,
-        )
-        self.assertIn("if: steps.base.outcome == 'success'", self.workflow)
+        for gate in GATE_LINES[1:]:
+            self.assertTrue(has_line(self.workflow, gate), gate)
+
+    def test_a_commented_out_step_gate_is_not_a_gate(self) -> None:
+        save_step = workflow_step(self.workflow, SAVE_STEP)
+        broken = self.workflow.replace(save_step, comment_out(save_step, GATE_LINES[0]), 1)
+        self.assertFalse(has_line(workflow_step(broken, SAVE_STEP), GATE_LINES[0]))
+        for gate in GATE_LINES[1:]:
+            with self.subTest(gate):
+                self.assertFalse(has_line(comment_out(self.workflow, gate), gate))
 
     def test_the_full_history_check_sees_a_commented_out_depth(self) -> None:
         self.assertFalse(checkout_fetches_full_history(self.workflow.replace("fetch-depth: 0", "# fetch-depth: 0")))

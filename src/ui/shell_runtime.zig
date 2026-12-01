@@ -5,6 +5,7 @@ const clipboard_protocol = @import("terminal/clipboard_protocol.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const io_mod = @import("../core/shared/io.zig");
 const child_wait = @import("../core/shared/child_wait.zig");
+const poll_once = @import("../core/shared/poll_once.zig");
 const terminal_env = @import("../core/shared/terminal_env.zig");
 const types = @import("../core/shared/types.zig");
 const transcript_runtime = @import("transcript/runtime.zig");
@@ -141,9 +142,9 @@ pub const TerminalState = struct {
 
     pub fn ensureInteractive(self: TerminalState) !void {
         if (comptime builtin.target.os.tag == .wasi) return;
-        if (std.c.isatty(self.stdin_fd) == 0 or std.c.isatty(std.posix.STDOUT_FILENO) == 0) {
-            return error.NotATerminal;
-        }
+        // A terminal that hung up before startup ends the launch quietly
+        // (`tests/tla/terminal_hangup/TerminalHangup.tla` `GoneIsQuiet`).
+        try ui_terminal.requireTerminals(self.stdin_fd, std.posix.STDOUT_FILENO);
         // The session draws with cursor movement, which TERM=dumb lacks.
         if (terminal_env.dumbTerminal()) return error.DumbTerminal;
     }
@@ -378,6 +379,9 @@ pub const TerminalState = struct {
         };
     }
 
+    /// Waits at most `timeout_ms` for input. A signal ends the wait with
+    /// nothing to read, so a caller with a deadline, such as the theme
+    /// query, works out the time left again.
     pub fn pollInput(self: TerminalState, timeout_ms: i32) !PollResult {
         if (comptime builtin.target.os.tag == .wasi) {
             return switch (wasm_terminal.pollInput(timeout_ms)) {
@@ -393,7 +397,7 @@ pub const TerminalState = struct {
                 .events = std.posix.POLL.IN,
                 .revents = 0,
             }};
-            _ = try std.posix.poll(&fds, timeout_ms);
+            if (try poll_once.pollOnce(&fds, timeout_ms) == .interrupted) return .{};
             return pollResultFromRevents(fds[0].revents);
         }
 
@@ -409,7 +413,7 @@ pub const TerminalState = struct {
                 .revents = 0,
             },
         };
-        _ = try std.posix.poll(&fds, timeout_ms);
+        if (try poll_once.pollOnce(&fds, timeout_ms) == .interrupted) return .{};
         if ((fds[1].revents & std.posix.POLL.IN) != 0) {
             drainNonblockingPipe(wake_fd);
         }

@@ -40,6 +40,10 @@ pub const Deps = struct {
 const restart_waits_notice = "update ready · restarts when the turn stops · ctrl+g cancel · esc esc stop turn · /quit skip";
 const restart_cancelled_notice = "restart cancelled; Ctrl+G restarts for the update later";
 const restart_releasing_notice = "fx is restarting for the update now";
+/// What a prompt sent in the moment after the held turns were let go for an
+/// update's restart gets: they stopped for the relaunch, which comes once the
+/// composer is empty (`finishWaitingRestart`).
+const restart_held_submit_notice = "fx restarts for the update once the prompt is empty; clear it, or send it after the restart";
 /// What Ctrl+G says when stopping now would lose or cut off work.
 const restart_when_idle_notice = "update ready · restarts when idle · ctrl+g cancel · /quit skip";
 
@@ -126,8 +130,16 @@ pub fn Runtime(comptime App: type) type {
                 .none => return,
                 .waiting => {
                     if (app.anyTurnUnheld() or draftPending(app)) return;
+                    // Once the held turns go, the restart can no longer wait
+                    // for a prompt or be cancelled, so keys typed by now are
+                    // read first.
+                    if (terminalInputWaiting(app)) {
+                        debug_trace.logf("upgrade", "event=restart_release_waits_for_typed_input", .{});
+                        return;
+                    }
                     app.releaseTurnYields();
                     app.upgrader.restart = .releasing;
+                    clearReleaseNotices(app);
                     debug_trace.logf("upgrade", "event=restart_releases_held_turns", .{});
                 },
                 .releasing => {},
@@ -138,7 +150,7 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("upgrade", "event=restart_waits_for_typed_input", .{});
                 return;
             }
-            if (app.upgrader.restart == .when_idle and !handOffForIdleRestart(app)) return;
+            if (!handOffForIdleRestart(app)) return;
             app.upgrader.restart = .none;
             if (comptime @hasDecl(App, "logHeldWorkForRestart")) app.logHeldWorkForRestart();
             debug_trace.logf("upgrade", "event=restart_after_yield", .{});
@@ -166,7 +178,35 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// Whether keys the person typed wait to be read. The exit puts the
+        /// Says that a prompt stays in the composer because the held turns
+        /// were let go (`restartWhenIdleForPrompt` false), once for each
+        /// release, so Enter pressed again does not repeat it.
+        pub fn writeHeldPromptNotice(app: *App) !void {
+            try writeOncePerRelease(app, "held_prompt_noted", restart_held_submit_notice);
+        }
+
+        /// Writes `body` once while the held turns are let go: the upgrader
+        /// flag `field` records it, and the release clears it
+        /// (`clearReleaseNotices`). The flag is set only after the write, so
+        /// a write that failed is tried again on the next key.
+        fn writeOncePerRelease(app: *App, comptime field: []const u8, body: []const u8) !void {
+            const tracked = comptime @hasField(@FieldType(App, "upgrader"), field);
+            if (comptime tracked) {
+                if (@field(app.upgrader, field)) return;
+            }
+            try writeUpgradeNotice(app, .neutral, body);
+            if (comptime tracked) @field(app.upgrader, field) = true;
+        }
+
+        /// Lets the next release say each of its notices once again.
+        fn clearReleaseNotices(app: *App) void {
+            inline for (.{ "held_prompt_noted", "releasing_noted" }) |field| {
+                if (comptime @hasField(@FieldType(App, "upgrader"), field)) @field(app.upgrader, field) = false;
+            }
+        }
+
+        /// Whether keys the person typed wait to be read, or the terminal
+        /// hung up. The exit puts the
         /// terminal back with a flush that drops unread input, so the restart
         /// waits a tick and the loop reads them first: as a draft or a sent
         /// prompt, they then hold the restart as any other does.
@@ -179,7 +219,10 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("upgrade", "event=restart_input_poll_failed err={s}", .{@errorName(err)});
                 return false;
             };
-            return state.readable;
+            // A hung-up terminal waits too: the input loop then sees the
+            // hangup and fx ends without the relaunch, rather than starting
+            // the new build on a terminal that is gone.
+            return state.readable or state.closed();
         }
 
         /// Whether a restart that waits for idle can run now: it loses no
@@ -191,14 +234,23 @@ pub fn Runtime(comptime App: type) type {
 
         /// Whether Ctrl+G now would lose or cut off something, so the
         /// restart waits for idle instead of asking the turns to stop.
+        /// Prompts queued on `agent` do not count when the session keeps them
+        /// whole (`queuedWorkSurvivesRestart`): the turn takes them at its
+        /// step boundary before it stops and goes on with them after the
+        /// relaunch, and one left over comes back to the composer.
         fn restartBlocked(app: *App, agent: *AppAgent) bool {
-            return !nothingWaitsOnPerson(app, agent);
+            return !nothingElseWaitsOnPerson(app, agent) or !queuedWorkSurvivesRestart(agent);
         }
 
         /// What every idle restart waits for: nothing Ctrl+G would refuse
         /// for, no draft anywhere, no open menu, no agent waiting for an
-        /// answer, and no queued work elsewhere.
+        /// answer, and no queued work on `agent` or elsewhere.
         fn nothingWaitsOnPerson(app: *App, agent: *AppAgent) bool {
+            return nothingElseWaitsOnPerson(app, agent) and queuedPromptsNotice(agent) == null;
+        }
+
+        /// `nothingWaitsOnPerson` without `agent`'s own queue.
+        fn nothingElseWaitsOnPerson(app: *App, agent: *AppAgent) bool {
             if (upgradeUnavailableNotice(app, agent) != null) return false;
             if (hasDeferredSessionInput(app)) return false;
             if (menuOrPickerActive(app, agent)) return false;
@@ -212,10 +264,32 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
+        /// Whether `agent`'s queue comes back after the relaunch
+        /// (`WorkerRuntime.queuedWorkSurvivesRestart`). A prompt with an
+        /// image, a skill binding, or no saved record would come back without
+        /// it, or not at all, so it holds the restart until it runs.
+        fn queuedWorkSurvivesRestart(agent: *AppAgent) bool {
+            if (comptime agents.hasAgentField(App, "worker")) {
+                if (comptime @hasDecl(@TypeOf(agent.worker), "queuedWorkSurvivesRestart")) {
+                    return agent.worker.queuedWorkSurvivesRestart();
+                }
+            }
+            return queuedPromptsNotice(agent) == null;
+        }
+
+        fn queuedPromptsNotice(agent: *AppAgent) ?[]const u8 {
+            if (comptime agents.hasAgentField(App, "worker")) {
+                if (comptime @hasDecl(@TypeOf(agent.worker), "queuedPromptCount")) {
+                    if (agent.worker.queuedPromptCount() > 0) return "update is unavailable while prompts are queued";
+                }
+            }
+            return null;
+        }
+
         /// Writes why a host that cannot wait for its turns refuses Ctrl+G
         /// now, and returns whether it refused.
         fn writeRefusal(app: *App, agent: *AppAgent) !bool {
-            if (upgradeUnavailableNotice(app, agent)) |notice| {
+            if (upgradeUnavailableNotice(app, agent) orelse queuedPromptsNotice(agent)) |notice| {
                 try writeUpgradeNotice(app, .neutral, notice);
                 return true;
             }
@@ -241,11 +315,12 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Keeps the resume handoff Ctrl+G asked for while some agent still
-        /// holds it. What ran while the restart waited for idle can have
-        /// closed that session (`/new`, `/resume`), which drops the handoff;
-        /// then the agent on screen is asked again, as Ctrl+G does. When it
-        /// cannot hand off, the restart is cancelled with a notice rather than
-        /// relaunching without one.
+        /// holds it. What ran while the restart waited can have dropped it:
+        /// `/new` or `/resume` closed that session, or `/close` or Delete in
+        /// the agent list closed the instance that held it. Then the agent on
+        /// screen is asked again, as Ctrl+G does. When it cannot hand off, the
+        /// restart is cancelled with a notice rather than relaunching without
+        /// one.
         fn handOffForIdleRestart(app: *App) bool {
             if (anyAgentHoldsUpgradeHandoff(app)) return true;
             const agent = agents.screenAgentOf(app);
@@ -280,8 +355,8 @@ pub fn Runtime(comptime App: type) type {
         /// Whether `agent` holds the handoff an upgrade asked for
         /// (`requestResumeHandoffForUpgrade`). The test app keeps it as a flag.
         fn holdsUpgradeHandoff(agent: *const AppAgent) bool {
-            if (comptime @hasField(AppAgent, "upgrade_handoff")) return agent.upgrade_handoff;
-            if (comptime @hasField(AppAgent, "session_persistence") and
+            if (comptime agents.hasAgentField(App, "upgrade_handoff")) return agent.upgrade_handoff;
+            if (comptime agents.hasAgentField(App, "session_persistence") and
                 @hasField(@FieldType(AppAgent, "session_persistence"), "resume_handoff_intent"))
             {
                 return agent.session_persistence.resume_handoff_intent == .upgrade_requested;
@@ -377,7 +452,7 @@ pub fn Runtime(comptime App: type) type {
                         return .restart_cancelled;
                     },
                     .releasing => {
-                        try writeUpgradeNotice(app, .neutral, restart_releasing_notice);
+                        try writeOncePerRelease(app, "releasing_noted", restart_releasing_notice);
                         return .waiting;
                     },
                 }
@@ -441,10 +516,10 @@ pub fn Runtime(comptime App: type) type {
             // Relaunch), and fx exits once every turn holds or ends
             // (`collectUpgradeFacts`).
             if (comptime supportsYield(App)) {
-                // Queued prompts, a draft, a sent prompt, an open question or
-                // approval, or an open view would be lost or cut off by
-                // stopping now, so the turns go on and fx restarts once none
-                // is left (`finishWaitingRestart`).
+                // A draft, a sent prompt, an open question or approval, an
+                // open view, or prompts queued on another agent would be lost
+                // or cut off by stopping now, so the turns go on and fx
+                // restarts once none is left (`finishWaitingRestart`).
                 if (restartBlocked(app, agent)) {
                     app.upgrader.restart = .when_idle;
                     debug_trace.logf("upgrade", "event=restart_waits_for_idle reason=busy", .{});
@@ -474,6 +549,20 @@ pub fn Runtime(comptime App: type) type {
             try writeUpgradeNotice(app, .neutral, restart_cancelled_notice);
         }
 
+        /// The relaunch the exit runs, or null. An exit while the restart
+        /// still waits, such as `/quit` to skip it, drops the relaunch
+        /// (`AutoUpgrade.takeRelaunchRequest`), so it drops the handoffs
+        /// Ctrl+G asked for too: one left on an instance that saved nothing
+        /// would name that instance's unsaved session in the exit's resume
+        /// command, in place of the one `/quit` asked for.
+        pub fn takeRelaunchForExit(app: *App) ?auto_upgrade.RelaunchRequest {
+            if (app.upgrader.restart != .none) {
+                debug_trace.logf("upgrade", "event=upgrade_handoffs_dropped reason=exit_while_restart_waits", .{});
+                cancelUpgradeHandoffs(app);
+            }
+            return app.upgrader.takeRelaunchRequest();
+        }
+
         /// Ctrl+G asked the agent on screen, which can be a subagent, for a
         /// resume handoff, and that agent may no longer be on screen, so every
         /// agent drops the handoff the restart asked for. A subagent's left in
@@ -499,13 +588,6 @@ pub fn Runtime(comptime App: type) type {
             // A host that stops turns between steps waits for them instead.
             if (comptime agents.hasAgentField(App, "stream") and !supportsYield(App)) {
                 if (agent.stream.active) return "update is unavailable until the response finishes";
-            }
-            if (comptime agents.hasAgentField(App, "worker")) {
-                if (comptime @hasDecl(@TypeOf(agent.worker), "queuedPromptCount")) {
-                    if (agent.worker.queuedPromptCount() > 0) {
-                        return "update is unavailable while prompts are queued";
-                    }
-                }
             }
             if (comptime agents.hasAgentField(App, "question_prompt")) {
                 if (agent.question_prompt.isActive()) return "update is unavailable while a question is open";
@@ -693,6 +775,8 @@ const TestUpgrader = struct {
     stop_count: usize = 0,
     render_dirty: bool = false,
     restart: auto_upgrade.RestartWait = .none,
+    held_prompt_noted: bool = false,
+    releasing_noted: bool = false,
     cancel_count: usize = 0,
     last_user_input_ms: ?i64 = null,
     ready_since_ms: ?i64 = null,
@@ -711,6 +795,12 @@ const TestUpgrader = struct {
         self.restart = .none;
     }
 
+    /// The test app records the relaunch in `TestApp.requestUpgradeRelaunch`,
+    /// so the upgrader holds none to hand over.
+    fn takeRelaunchRequest(_: *TestUpgrader) ?auto_upgrade.RelaunchRequest {
+        return null;
+    }
+
     pub fn takeRenderDirty(self: *TestUpgrader) bool {
         const dirty = self.render_dirty;
         self.render_dirty = false;
@@ -720,10 +810,16 @@ const TestUpgrader = struct {
 
 const TestWorker = struct {
     queued_count: usize = 0,
+    /// Whether the queue holds only prompts the session keeps whole.
+    queue_survives_restart: bool = true,
     shutdown_count: usize = 0,
 
     pub fn queuedPromptCount(self: *const TestWorker) usize {
         return self.queued_count;
+    }
+
+    pub fn queuedWorkSurvivesRestart(self: *const TestWorker) bool {
+        return self.queue_survives_restart;
     }
 
     fn requestShutdown(self: *TestWorker) void {
@@ -815,13 +911,23 @@ const TestSubagents = struct {
 const TestTerminal = struct {
     full_transcript_active: bool = false,
     readable: bool = false,
+    hung_up: bool = false,
+
+    const PollResult = struct {
+        readable: bool,
+        hung_up: bool,
+
+        fn closed(self: PollResult) bool {
+            return self.hung_up;
+        }
+    };
 
     pub fn fullTranscriptScreenActive(self: *const TestTerminal) bool {
         return self.full_transcript_active;
     }
 
-    fn pollInput(self: TestTerminal, _: i32) !struct { readable: bool } {
-        return .{ .readable = self.readable };
+    fn pollInput(self: TestTerminal, _: i32) !PollResult {
+        return .{ .readable = self.readable, .hung_up = self.hung_up };
     }
 };
 
@@ -1088,6 +1194,46 @@ test "app_upgrade_runtime lets queued prompts elsewhere run before the restart, 
     Runtime(TestApp).collectUpgradeFacts(&app);
     try std.testing.expect(app.should_exit);
     try std.testing.expectEqual(@as(usize, 0), app.release_count);
+}
+
+test "app_upgrade_runtime stops the turns for prompts queued on the agent on screen, since the session keeps them" {
+    var app = TestApp{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    app.upgrader.state = .ready;
+    app.turn_running = true;
+    app.agent().worker.queued_count = 2;
+    var deps_state = TestDepsState{};
+    const outcome = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, (&app).agent(), deps_state.deps());
+
+    try std.testing.expectEqual(ApplyOutcome.waiting, outcome);
+    try std.testing.expectEqual(auto_upgrade.RestartWait.waiting, app.upgrader.restart);
+    try std.testing.expectEqual(@as(usize, 1), app.yield_request_count);
+    try std.testing.expect(app.agent().upgrade_handoff);
+
+    // The turn holds; the queue does not hold the release or the exit, since
+    // the session keeps the prompts.
+    app.turn_held = true;
+    Runtime(TestApp).collectUpgradeFacts(&app);
+    try std.testing.expectEqual(auto_upgrade.RestartWait.releasing, app.upgrader.restart);
+    app.turn_running = false;
+    app.turn_held = false;
+    Runtime(TestApp).collectUpgradeFacts(&app);
+    try std.testing.expect(app.should_exit);
+}
+
+test "app_upgrade_runtime waits for idle when a prompt queued on screen would come back without its image" {
+    var app = TestApp{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    app.upgrader.state = .ready;
+    app.turn_running = true;
+    app.agent().worker.queued_count = 1;
+    app.agent().worker.queue_survives_restart = false;
+    var deps_state = TestDepsState{};
+    const outcome = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, (&app).agent(), deps_state.deps());
+
+    try std.testing.expectEqual(ApplyOutcome.waiting, outcome);
+    try std.testing.expectEqual(auto_upgrade.RestartWait.when_idle, app.upgrader.restart);
+    try std.testing.expectEqual(@as(usize, 0), app.yield_request_count);
 }
 
 test "app_upgrade_runtime validates then requests normal relaunch handoff" {
@@ -1371,6 +1517,127 @@ test "app_upgrade_runtime asks running turns to yield and exits once they stop" 
     try std.testing.expectEqual(@as(usize, 1), app.held_work_logs);
 }
 
+test "app_upgrade_runtime says its notices again once a later restart lets its held turns go" {
+    var app = TestApp{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    // An earlier restart said it, and was then cancelled.
+    app.upgrader.held_prompt_noted = true;
+    app.upgrader.releasing_noted = true;
+    app.upgrader.restart = .waiting;
+    app.turn_running = true;
+    app.turn_held = true;
+
+    Runtime(TestApp).collectUpgradeFacts(&app);
+    try std.testing.expectEqual(auto_upgrade.RestartWait.releasing, app.upgrader.restart);
+    try std.testing.expect(!app.upgrader.held_prompt_noted);
+    try std.testing.expect(!app.upgrader.releasing_noted);
+    try std.testing.expect(!Runtime(TestApp).restartWhenIdleForPrompt(&app));
+    try Runtime(TestApp).writeHeldPromptNotice(&app);
+    try Runtime(TestApp).writeHeldPromptNotice(&app);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.notices.items, restart_held_submit_notice));
+}
+
+test "app_upgrade_runtime drops the handoffs Ctrl+G asked for when fx exits while the restart waits" {
+    const alloc = std.testing.allocator;
+    var app = TestApp{ .alloc = alloc };
+    defer app.deinit();
+    app.upgrader.state = .ready;
+    app.turn_running = true;
+    var child = TestChild{};
+    try app.child_agents.append(alloc, &child);
+    var deps_state = TestDepsState{};
+    // Ctrl+G on the child's screen asks it for the handoff and waits.
+    const outcome = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, &child.agent, deps_state.deps());
+    try std.testing.expectEqual(ApplyOutcome.waiting, outcome);
+    try std.testing.expect(child.agent.upgrade_handoff);
+
+    // `/quit` while it waits: no relaunch, and no handoff left behind for
+    // the exit's resume command.
+    try std.testing.expect(Runtime(TestApp).takeRelaunchForExit(&app) == null);
+    try std.testing.expect(!child.agent.upgrade_handoff);
+    try std.testing.expect(!app.main_agent.upgrade_handoff);
+}
+
+test "app_upgrade_runtime keeps the handoff when fx exits for the relaunch" {
+    const alloc = std.testing.allocator;
+    var app = TestApp{ .alloc = alloc };
+    defer app.deinit();
+    app.upgrader.state = .ready;
+    var deps_state = TestDepsState{};
+    const outcome = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, (&app).agent(), deps_state.deps());
+    try std.testing.expectEqual(ApplyOutcome.relaunch_requested, outcome);
+    try std.testing.expect(app.main_agent.upgrade_handoff);
+
+    _ = Runtime(TestApp).takeRelaunchForExit(&app);
+    try std.testing.expect(app.main_agent.upgrade_handoff);
+    try std.testing.expectEqual(@as(usize, 0), app.cancel_handoff_count);
+}
+
+test "app_upgrade_runtime reads keys typed before it lets the held turns go" {
+    const alloc = std.testing.allocator;
+    var app = TestApp{ .alloc = alloc };
+    defer app.deinit();
+    app.upgrader.state = .ready;
+    app.turn_running = true;
+    var deps_state = TestDepsState{};
+    const outcome = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, (&app).agent(), deps_state.deps());
+    try std.testing.expectEqual(ApplyOutcome.waiting, outcome);
+
+    // The turn holds, but keys wait unread: a prompt or a second Ctrl+G
+    // typed now must reach fx while the restart can still wait or cancel,
+    // so the held turns are not let go yet.
+    app.turn_held = true;
+    app.terminal.readable = true;
+    Runtime(TestApp).collectUpgradeFacts(&app);
+    try std.testing.expectEqual(@as(usize, 0), app.release_count);
+    try std.testing.expectEqual(auto_upgrade.RestartWait.waiting, app.upgrader.restart);
+    app.terminal.readable = false;
+    app.terminal_input_runtime.input_pending = true;
+    Runtime(TestApp).collectUpgradeFacts(&app);
+    try std.testing.expectEqual(@as(usize, 0), app.release_count);
+    try std.testing.expectEqual(auto_upgrade.RestartWait.waiting, app.upgrader.restart);
+    app.terminal_input_runtime.input_pending = false;
+
+    // Once the keys are read, the held turns go.
+    Runtime(TestApp).collectUpgradeFacts(&app);
+    try std.testing.expectEqual(@as(usize, 1), app.release_count);
+    try std.testing.expectEqual(auto_upgrade.RestartWait.releasing, app.upgrader.restart);
+}
+
+test "app_upgrade_runtime leaves a hung-up terminal to the input loop instead of exiting for the relaunch" {
+    const alloc = std.testing.allocator;
+    for ([_]auto_upgrade.RestartWait{ .releasing, .when_idle }) |wait| {
+        var app = TestApp{ .alloc = alloc };
+        defer app.deinit();
+        app.upgrader.state = .ready;
+        app.turn_running = true;
+        var deps_state = TestDepsState{};
+        _ = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, (&app).agent(), deps_state.deps());
+        switch (wait) {
+            .releasing => {
+                app.turn_held = true;
+                Runtime(TestApp).collectUpgradeFacts(&app);
+            },
+            .when_idle => try std.testing.expect(Runtime(TestApp).restartWhenIdleForPrompt(&app)),
+            else => unreachable,
+        }
+        try std.testing.expectEqual(wait, app.upgrader.restart);
+        app.turn_running = false;
+        app.turn_held = false;
+
+        // The terminal hung up: fx does not exit for the relaunch, so the
+        // input loop sees the hangup and fx ends without one.
+        app.terminal.hung_up = true;
+        Runtime(TestApp).collectUpgradeFacts(&app);
+        try std.testing.expect(!app.should_exit);
+        try std.testing.expectEqual(wait, app.upgrader.restart);
+
+        app.terminal.hung_up = false;
+        Runtime(TestApp).collectUpgradeFacts(&app);
+        try std.testing.expect(app.should_exit);
+    }
+}
+
 test "app_upgrade_runtime holds the restart while a sent prompt waits for sign-in" {
     var app = TestApp{ .alloc = std.testing.allocator };
     defer app.deinit();
@@ -1519,6 +1786,25 @@ test "app_upgrade_runtime says the restart is under way once the held turns are 
     try std.testing.expectEqual(ApplyOutcome.waiting, again);
     try std.testing.expect(std.mem.endsWith(u8, app.notices.items, restart_releasing_notice));
     try std.testing.expectEqual(@as(usize, 0), app.upgrader.cancel_count);
+    try std.testing.expectEqual(auto_upgrade.RestartWait.releasing, app.upgrader.restart);
+}
+
+test "app_upgrade_runtime says the restart is under way once however often Ctrl+G is pressed" {
+    var app = TestApp{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    app.upgrader.state = .ready;
+    app.turn_running = true;
+    var deps_state = TestDepsState{};
+    _ = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, (&app).agent(), deps_state.deps());
+    app.turn_held = true;
+    Runtime(TestApp).collectUpgradeFacts(&app);
+    try std.testing.expectEqual(auto_upgrade.RestartWait.releasing, app.upgrader.restart);
+
+    for (0..3) |_| {
+        const again = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, (&app).agent(), deps_state.deps());
+        try std.testing.expectEqual(ApplyOutcome.waiting, again);
+    }
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.notices.items, restart_releasing_notice));
     try std.testing.expectEqual(auto_upgrade.RestartWait.releasing, app.upgrader.restart);
 }
 

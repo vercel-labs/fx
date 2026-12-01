@@ -265,6 +265,10 @@ pub const FakeGateway = struct {
     /// A continued tail means history projection ended on an assistant
     /// message. Only tests of that repair may accept it.
     allow_assistant_tail_continuation: bool = false,
+    /// A provider compaction request sends the start of the conversation,
+    /// which ends on a reply; the compaction option is what it asks for.
+    /// Only tests that answer one with a block may accept it.
+    allow_compaction_reply_tail: bool = false,
 
     pub fn init(alloc: Allocator, completions: []const FakeCompletion) FakeGateway {
         return .{ .alloc = alloc, .completions = completions };
@@ -301,7 +305,9 @@ pub const FakeGateway = struct {
         const payload = request.prepared_request_body orelse
             try builtin_gateway.buildAgentRequest(alloc, request.data());
         defer if (request.prepared_request_body == null) alloc.free(payload);
-        try expectReplyablePromptTail(alloc, payload, self.allow_assistant_tail_continuation);
+        if (!(self.allow_compaction_reply_tail and request.purpose == .compaction)) {
+            try expectReplyablePromptTail(alloc, payload, self.allow_assistant_tail_continuation);
+        }
         try self.request_bodies.append(self.alloc, try self.alloc.dupe(u8, payload));
         try self.request_models.append(self.alloc, try self.alloc.dupe(u8, request.model));
         try self.request_api_keys.append(self.alloc, try self.alloc.dupe(u8, request.credential.secret() orelse ""));
@@ -636,6 +642,11 @@ pub const FakeAgentRuntimeDeps = struct {
     continue_on_need_user: ?*std.atomic.Value(bool) = null,
     /// Presses Esc (sets the flag) when a request waits for the user.
     cancel_on_need_user: ?*std.atomic.Value(bool) = null,
+    /// Asks for a compaction when a request is sent again, as a `/compact`
+    /// the person sends while it retries does: `runFakePrompt` points
+    /// `pending_compaction` at the running agent's `compaction_requested`.
+    compact_on_retrying: bool = false,
+    pending_compaction: ?*bool = null,
     /// Closes the sign-in (sets the flag) when a request waits for one.
     sign_in_closed_on_sign_in_wait: ?*std.atomic.Value(bool) = null,
     /// Records prompts handed back to the composer.
@@ -2081,6 +2092,9 @@ pub const FakeAgentRuntimeDeps = struct {
             return error.TestRouteRecoveryPublicationFailed;
         }
         try self.route_recovery_statuses.append(self.alloc, status);
+        if (status.kind == .retrying and self.compact_on_retrying) {
+            if (self.pending_compaction) |pending| pending.* = true;
+        }
         if (status.kind == .need_user) {
             if (self.continue_on_need_user) |flag| flag.store(true, .seq_cst);
             if (self.cancel_on_need_user) |flag| flag.store(true, .seq_cst);
@@ -2332,6 +2346,8 @@ pub fn runFakePromptWithLifecycle(
     var agent: runtime_agent.Agent = .{};
     defer agent.deinit(hooks.alloc);
     try agent.restoreHistory(hooks.alloc, job.history);
+    hooks.pending_compaction = &agent.compaction_requested;
+    defer hooks.pending_compaction = null;
     try runtime_orchestrator.processAgentPrompt(
         &agent,
         &deps,

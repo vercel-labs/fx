@@ -1303,6 +1303,52 @@ describe("ultrafast fake Gateway", () => {
     );
 
     test(
+      "a catalog entry with the tier off the openai/ route cannot turn Ultrafast on",
+      async () => {
+        const offRouteModel = "partner/gpt-6-astra";
+        const root = createIsolatedRoot({ models: { gateway: offRouteModel } });
+        const settingsPath = join(root.home, ".fx", "settings.json");
+        const settingsBefore = readFileSync(settingsPath, "utf8");
+        const gateway = startFakeGateway([], { models: [{ ...ultrafastCatalogModel(), id: offRouteModel }] });
+        const stderrPath = join(root.root, "stderr.txt");
+        let session: TmuxSession | null = null;
+        try {
+          session = await TmuxSession.create({
+            cwd: root.workspace,
+            isolated: true,
+            stderrPath,
+            env: fakeGatewayEnv(root, gateway, { FX_MODEL: undefined, FX_PROVIDER: undefined }),
+          });
+          await session.waitForComposer(TIMEOUT);
+          await waitForGatewayModelCatalog(gateway);
+
+          await session.sendText("/ultrafast on");
+          await session.waitForText("* ultrafast: This model does not come with an Ultrafast mode.", TIMEOUT);
+          await session.sendText("/ultrafast status");
+          await session.waitForPane(
+            (pane) => (pane.match(/does not come with an Ultrafast mode/g) ?? []).length === 2,
+            TIMEOUT,
+          );
+          const scrollback = await session.captureFullScrollback();
+          expect(scrollback).not.toContain("requested on");
+          expect(scrollback).not.toContain("requested: on");
+          expect(await session.capturePane()).not.toContain("⚡︎");
+          expect(readFileSync(settingsPath, "utf8")).toBe(settingsBefore);
+          expect(gateway.requests).toEqual([]);
+          await session.sendText("/quit");
+          await session.waitForSessionEnd(TIMEOUT);
+          expect(session.paneStatus()).toEqual({ dead: true, status: 0 });
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+        } finally {
+          if (session) await session.kill();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+
+    test(
       "an OpenAI model whose catalog did not load is never called a model without Ultrafast",
       async () => {
         const root = createIsolatedRoot();

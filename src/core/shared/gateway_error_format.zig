@@ -224,6 +224,200 @@ test "refusesEffortUpdates reads only the fallback's refusal of effort updates" 
     try std.testing.expect(!refusesEffortUpdates(alloc, ""));
 }
 
+fn fuzzRefusesEffortUpdates(_: void, smith: *std.testing.Smith) anyerror!void {
+    const alloc = std.testing.allocator;
+    var buffer: [4096]u8 = undefined;
+    const detail = buffer[0..@intCast(smith.slice(buffer[0 .. buffer.len - 1]))];
+    if (!refusesEffortUpdates(alloc, detail)) return;
+    // Only a whole JSON body is a refusal: the same body with bytes after
+    // it, or without its last one, is none.
+    try std.testing.expect(std.json.validate(alloc, detail) catch false);
+    buffer[detail.len] = 'x';
+    try std.testing.expect(!refusesEffortUpdates(alloc, buffer[0 .. detail.len + 1]));
+    const body = std.mem.trimEnd(u8, detail, " \t\r\n");
+    try std.testing.expect(!refusesEffortUpdates(alloc, body[0 .. body.len - 1]));
+}
+
+test "an effort update refusal is read or refused on fuzzed Gateway error bodies" {
+    try std.testing.fuzz({}, fuzzRefusesEffortUpdates, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            \\{"error":{"message":"Configuration updates are only supported by GPT-6 and later models","type":"AI_UnsupportedFunctionalityError","param":{"functionality":"Message-level reasoningEffortUpdate"}}}
+            ,
+            \\{"error":{"message":"Updates are not supported here.","type":"AI_UnsupportedFunctionalityError","param":{"functionality":"Message-level reasoningEffortUpdate"}}}
+            ,
+            \\{"error":{"message":"Image input is not supported","type":"AI_UnsupportedFunctionalityError","param":{"functionality":"image input"}}}
+            ,
+            \\{"error":{"type":"AI_UnsupportedFunctionalityError","param":"Message-level reasoningEffortUpdate"}}
+            ,
+            \\{"error":"AI_UnsupportedFunctionalityError"}
+            ,
+            \\[{"error":{"type":"AI_UnsupportedFunctionalityError"}}]
+            ,
+            "",
+            "\xff\x00{",
+        }) ++ @import("fuzz_corpus").effort_update_refusal.*),
+    });
+}
+
+/// The bytes `appendSafeToken` writes, and the `name=` and space around them.
+fn isSchemaDiagnosticByte(byte: u8) bool {
+    return switch (byte) {
+        'a'...'z', 'A'...'Z', '0'...'9', '_', '-', '.', '[', ']', '=', ' ' => true,
+        else => false,
+    };
+}
+
+fn fuzzFormatSchemaDiagnostic(_: void, smith: *std.testing.Smith) anyerror!void {
+    const alloc = std.testing.allocator;
+    var buffer: [4096]u8 = undefined;
+    const detail = buffer[0..@intCast(smith.slice(&buffer))];
+    const diagnostic = (try formatSchemaDiagnostic(alloc, detail)) orelse return;
+    defer alloc.free(diagnostic);
+    // Only a whole JSON body names a schema problem, and every name in it
+    // went through the safe token writer.
+    try std.testing.expect(std.json.validate(alloc, detail) catch false);
+    try std.testing.expect(diagnostic.len > 0);
+    for (diagnostic) |byte| try std.testing.expect(isSchemaDiagnosticByte(byte));
+}
+
+test "a schema diagnostic is safe tokens or nothing on fuzzed Gateway error bodies" {
+    try std.testing.fuzz({}, fuzzFormatSchemaDiagnostic, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            \\{"error":{"message":"Invalid input: expected string, received number","param":["messages",0,"content"]}}
+            ,
+            \\{"error":{"message":"bad","param":[{"path":["tools",3,{"param":"name"}]}],"expected":"array","received":"object"}}
+            ,
+            \\{"error":{"param":{"path":{"path":{"path":{"path":{"path":{"path":{"path":{"path":{"path":{"path":{"path":{"path":{"path":{"path":{"path":{"path":{"path":"deep"}}}}}}}}}}}}}}}}}}}
+            ,
+            \\{"error":{"param":["\u001b[31m",1e400,-0,null,true]}}
+            ,
+            \\{"error":{"message":"expected `` received '"}}
+            ,
+            \\{"error":"expected string"}
+            ,
+            "",
+            "\xff\x00{",
+        }) ++ @import("fuzz_corpus").schema_diagnostic.*),
+    });
+}
+
+fn fuzzFormatHttpErrorNotice(_: void, smith: *std.testing.Smith) anyerror!void {
+    const alloc = std.testing.allocator;
+    var buffer: [4096]u8 = undefined;
+    const detail = buffer[0..@intCast(smith.slice(&buffer))];
+    const status: std.http.Status = @fromBackingInt(smith.valueRangeAtMost(u10, 100, 599));
+    // Every input also runs as a 403, the only status that adds Token Pass rows.
+    for ([_]std.http.Status{ status, .forbidden }) |each| {
+        const notice = try formatHttpErrorNotice(alloc, each, detail);
+        defer notice.deinit(alloc);
+        // The provider's text is bounded and draws as it is; only the Token
+        // Pass rows fx writes after it start a new line.
+        const first_line = notice.body[0 .. std.mem.findScalar(u8, notice.body, '\n') orelse notice.body.len];
+        try std.testing.expect(first_line.len <= max_published_error_bytes);
+        try std.testing.expect(text_utils.isTerminalSafe(first_line));
+        if (each != .forbidden) try std.testing.expectEqual(notice.body.len, first_line.len);
+        try std.testing.expect(notice.codes.len <= max_published_error_bytes);
+        try std.testing.expect(text_utils.isTerminalSafe(notice.codes));
+        try std.testing.expect(std.mem.startsWith(u8, notice.codes, "HTTP "));
+    }
+}
+
+test "an HTTP error notice stays bounded and terminal-safe on fuzzed error bodies" {
+    try std.testing.fuzz({}, fuzzFormatHttpErrorNotice, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            \\{"error":{"message":"Your Vercel Token Pass credits are used up until your next billing cycle.","type":"no_providers_available"}}
+            ,
+            \\{"error":{"message":"","param":{"message":"Restricted.","name":"AccessError"},"provider":"bedrock"}}
+            ,
+            \\{"error":{"code":"insufficient_quota","message":"\u001b]52;c;aGk=\u0007 sk-proj-abcdefghijklmnopqrstuvwxyz0123456789"}}
+            ,
+            \\{"error":{"message":"No provider available. Provider: openai"}}
+            ,
+            \\{"error":[1,2,3]}
+            ,
+            "plain text \x1b[2J from a proxy",
+            "",
+            "\xff\x00{",
+        }) ++ @import("fuzz_corpus").http_error_notice.*),
+    });
+}
+
+fn fuzzNamesOutOfCredits(_: void, smith: *std.testing.Smith) anyerror!void {
+    const alloc = std.testing.allocator;
+    var buffer: [4096]u8 = undefined;
+    const detail = buffer[0..@intCast(smith.slice(buffer[0 .. buffer.len - 1]))];
+    if (!namesOutOfCredits(alloc, detail)) return;
+    // Only a whole JSON body names the code: the same body with bytes after
+    // it, or without its last one, is none.
+    try std.testing.expect(std.json.validate(alloc, detail) catch false);
+    buffer[detail.len] = 'x';
+    try std.testing.expect(!namesOutOfCredits(alloc, buffer[0 .. detail.len + 1]));
+    const body = std.mem.trimEnd(u8, detail, " \t\r\n");
+    try std.testing.expect(!namesOutOfCredits(alloc, body[0 .. body.len - 1]));
+}
+
+test "an out-of-credits code is read or refused on fuzzed Gateway error bodies" {
+    try std.testing.fuzz({}, fuzzNamesOutOfCredits, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            \\{"error":{"code":"credit_card_required","message":"Buy credits to use AI Gateway."}}
+            ,
+            \\{"error":{"type":"insufficient_quota","message":"You exceeded your current quota."}}
+            ,
+            \\{"error":{"code":7,"type":"insufficient_quota"}}
+            ,
+            \\{"error":{"code":"invalid_api_key"}}
+            ,
+            \\{"error":"credit_card_required"}
+            ,
+            \\[{"error":{"code":"credit_card_required"}}]
+            ,
+            "",
+            "\xff\x00{",
+        }) ++ @import("fuzz_corpus").out_of_credits.*),
+    });
+}
+
+fn fuzzFormatHttpDiagnostic(_: void, smith: *std.testing.Smith) anyerror!void {
+    const alloc = std.testing.allocator;
+    var buffer: [4096]u8 = undefined;
+    const detail = buffer[0..@intCast(smith.slice(&buffer))];
+    const status: std.http.Status = @fromBackingInt(smith.valueRangeAtMost(u10, 100, 599));
+    for ([_]std.http.Status{ status, .forbidden }) |each| {
+        const title = httpErrorTitle(@backingInt(each));
+        const message = try formatHttpErrorMessage(alloc, each, detail);
+        defer alloc.free(message);
+        try std.testing.expect(message.len <= max_published_error_bytes);
+        try std.testing.expect(text_utils.isTerminalSafe(message));
+        try std.testing.expect(std.mem.startsWith(u8, message, title) or std.mem.startsWith(u8, message, "HTTP "));
+
+        const recovery = try formatHttpRecoveryDiagnostic(alloc, each, detail);
+        defer alloc.free(recovery);
+        try std.testing.expect(recovery.len <= max_recovery_diagnostic_bytes);
+        try std.testing.expect(text_utils.isTerminalSafe(recovery));
+        try std.testing.expect(std.mem.startsWith(u8, recovery, "HTTP "));
+    }
+}
+
+test "an HTTP diagnostic stays bounded and terminal-safe on fuzzed error bodies" {
+    try std.testing.fuzz({}, fuzzFormatHttpDiagnostic, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            \\{"error":{"message":"Your Vercel Token Pass credits are used up until your next billing cycle.","type":"no_providers_available"}}
+            ,
+            \\{"error":{"code":"invalid_request_error","message":"invalid_request_error","provider":"anthropic"}}
+            ,
+            \\{"error":{"param":{"name":"AI_APICallError","message":"\u009b31m upstream failed"}}}
+            ,
+            \\{"error":{"message":"api key sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789 rejected"}}
+            ,
+            \\{"error":null}
+            ,
+            "<html>\x1b[2J 502 Bad Gateway</html>",
+            "",
+            "\xff\x00{",
+        }) ++ @import("fuzz_corpus").http_diagnostic.*),
+    });
+}
+
 fn formatHttpDiagnostic(
     alloc: Allocator,
     status: std.http.Status,

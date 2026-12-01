@@ -2740,6 +2740,140 @@ test "full transcript opening follows the tail instead of consuming its compact 
     try std.testing.expect(!runtime.full_transcript.anchor_pending);
 }
 
+test "synchronous full transcript paint keeps pinned command line past row cap" {
+    const command_replay_store = @import("../../core/session/command_replay_store.zig");
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io_mod.getIo(), "session", std.Io.File.Permissions.fromMode(0o700));
+    var session_dir = try tmp.dir.openDir(io_mod.getIo(), "session", .{
+        .iterate = true,
+        .follow_symlinks = false,
+    });
+    defer session_dir.close(io_mod.getIo());
+    const session_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "session");
+    defer alloc.free(session_path);
+    var capability = try session_child_store.SessionChildCapability.initForTesting(
+        alloc,
+        session_dir,
+        session_path,
+        .writable,
+        .{},
+    );
+    defer capability.deinit();
+
+    var capture_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer capture_arena.deinit();
+    const capture_alloc = capture_arena.allocator();
+
+    const makeReplay = struct {
+        fn build(
+            cap_alloc: Allocator,
+            cap: *session_child_store.SessionChildCapability,
+            seed: u32,
+            line_count: usize,
+            prefix: []const u8,
+        ) !types.CommandOutputReplay {
+            const capture = try command_replay_store.Capture.create(cap_alloc, seed, cap);
+            for (1..line_count + 1) |idx| {
+                const line = try cap_alloc.print("{s} {d:0>5}\n", .{ prefix, idx });
+                capture.appendAccepted(cap_alloc, .stdout, line);
+            }
+            return capture.retain(cap_alloc) orelse error.TestExpectedReplay;
+        }
+    }.build;
+
+    const replay1 = try makeReplay(capture_alloc, &capability, 1, 20_000, "SYNC_C1");
+    defer switch (replay1) {
+        // Cleanup only: tmp.cleanup() removes the artifact if this delete fails.
+        .available => |v| capability.delete(.command_artifacts, v.handle) catch {},
+        .unavailable => {},
+    };
+    const replay2 = try makeReplay(capture_alloc, &capability, 2, 20_000, "SYNC_C2");
+    defer switch (replay2) {
+        // Cleanup only: tmp.cleanup() removes the artifact if this delete fails.
+        .available => |v| capability.delete(.command_artifacts, v.handle) catch {},
+        .unavailable => {},
+    };
+    const replay3 = try makeReplay(capture_alloc, &capability, 3, 40, "SYNC_C3");
+    defer switch (replay3) {
+        // Cleanup only: tmp.cleanup() removes the artifact if this delete fails.
+        .available => |v| capability.delete(.command_artifacts, v.handle) catch {},
+        .unavailable => {},
+    };
+
+    var runtime = TranscriptRuntime{
+        .layout = .{
+            .rows = 14,
+            .cols = 80,
+            .content_bottom = 10,
+            .divider_top_row = 11,
+            .input_row = 12,
+            .divider_bottom_row = 13,
+            .hint_row = 14,
+        },
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+
+    const addCompletedCommand = struct {
+        fn add(
+            rt: *TranscriptRuntime,
+            a: Allocator,
+            turn_id: u64,
+            call_id: []const u8,
+            summary: []const u8,
+            replay: types.CommandOutputReplay,
+        ) !u32 {
+            const id = types.ToolLifecycleId{ .turn_id = turn_id, .call_id = call_id };
+            _ = try rt.applyToolLifecycle(a, .{ .authoritative_started = .{
+                .id = id,
+                .reconciles_provisional_call_id = null,
+                .tool_name = "shell",
+                .activity_kind = .command,
+                .arguments_json = "{\"command\":\"seq\"}",
+            } });
+            _ = try rt.applyToolLifecycle(a, .{ .terminal = .{
+                .id = id,
+                .outcome = .{ .kind = .completed, .summary = summary },
+                .result_memory = .{ .command_output_replay = replay },
+            } });
+            return rt.notebook.tool_details.items[rt.notebook.tool_details.items.len - 1].entry_id;
+        }
+    }.add;
+
+    _ = try addCompletedCommand(&runtime, alloc, 1, "c1", "Ran c1", replay1);
+    _ = try addCompletedCommand(&runtime, alloc, 2, "c2", "Ran c2", replay2);
+    const c3_entry_id = try addCompletedCommand(&runtime, alloc, 3, "c3", "Ran c3", replay3);
+
+    runtime.full_transcript = .{
+        .depth = .full,
+        .bookmark_entry_id = c3_entry_id,
+        .bookmark_command_line = .{
+            .owner_entry_id = c3_entry_id,
+            .record_ordinal = 10,
+        },
+        .bookmark_pending = true,
+        .follow_tail = false,
+    };
+
+    var projection = try runtime.buildFullTranscriptProjection(alloc, null);
+    defer projection.deinit(alloc);
+    var metrics: Metrics = .{};
+    var staged = try runtime.prepareFullTranscriptSurfacePaint(
+        alloc,
+        &metrics,
+        &projection,
+        &capability,
+        .{ .top = 1, .bottom = 10 },
+    );
+    defer staged.deinit(alloc);
+
+    var lines = std.mem.splitScalar(u8, staged.source().bytes, '\n');
+    try std.testing.expect(std.mem.find(u8, lines.first(), "SYNC_C3 00011") != null);
+}
+
 test "full transcript primary restore repairs resize debt after geometry returns" {
     var runtime = TranscriptRuntime{ .layout = .{
         .rows = 24,
@@ -14155,7 +14289,11 @@ pub const TranscriptRuntime = struct {
             capability,
             self.layout.cols,
             area.height(),
-            .{ .context = self, .select_offset = selectProjectionViewportOffset },
+            .{
+                .context = self,
+                .select_offset = selectProjectionViewportOffset,
+                .priority_bookmark = self.full_transcript.bookmark_command_line,
+            },
             checkpoint,
         );
         var source = try self.prepareFullTranscriptViewportSource(alloc, source_bytes);

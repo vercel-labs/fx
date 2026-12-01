@@ -56,6 +56,7 @@
 //! cancelled turn's end capture is too.
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const io_mod = @import("../shared/io.zig");
 const testing_threads = @import("../shared/testing_threads.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -71,9 +72,10 @@ const Allocator = std.mem.Allocator;
 const Session = session_adapter.Session;
 
 /// Whether this build can capture: it needs processes for git and threads
-/// for the indexer, which the libfx WebAssembly builds do not have. Hosts
-/// leave the start hook unset and skip the end capture when it is false.
-pub const supported = !builtin.single_threaded and switch (builtin.target.os.tag) {
+/// for the indexer, which the libfx kernel and WebAssembly builds do not
+/// use. Hosts leave the start hook unset and skip the end capture when it
+/// is false.
+pub const supported = !build_options.libfx_kernel and !builtin.single_threaded and switch (builtin.target.os.tag) {
     .wasi, .freestanding => false,
     else => true,
 };

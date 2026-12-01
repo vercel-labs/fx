@@ -14,7 +14,9 @@
 #   screen-agent     the image goes to the agent on screen             ImageToRequester
 #   drop-hidden      the image is dropped when its agent is hidden     DropOnlyWhenClosed
 #   no-forget        a new agent at a closed one's address takes it    ImageToRequester
+#   no-forget-first  the image goes into the closed first instance     NothingIntoClosed
 #   no-borrow-check  the image goes into the picker's composer         PickerComposerUntouched
+#   no-handoff-check a hidden agent's screen swaps in during a handoff NoSwapDuringHandoff
 #   silent-drop      shutdown frees a read without logging it          EveryReadSettles
 #   text-to-screen   Ctrl+V's text goes to the agent on screen         ImageToRequester
 #   paste-reads-text /paste pastes clipboard text with no image        PasteStaysImageOnly
@@ -45,7 +47,9 @@ ClipboardRead clipboard-read-mutation-no-cancel ShutdownNeverWaitsForDeadline
 ClipboardRead clipboard-read-mutation-screen-agent ImageToRequester
 ClipboardRead clipboard-read-mutation-drop-hidden DropOnlyWhenClosed
 ClipboardRead clipboard-read-mutation-no-forget ImageToRequester
+ClipboardRead clipboard-read-mutation-no-forget-first NothingIntoClosed
 ClipboardRead clipboard-read-mutation-no-borrow-check PickerComposerUntouched
+ClipboardRead clipboard-read-mutation-no-handoff-check NoSwapDuringHandoff
 ClipboardRead clipboard-read-mutation-silent-drop EveryReadSettles
 ClipboardRead clipboard-read-mutation-text-to-screen ImageToRequester
 ClipboardRead clipboard-read-mutation-paste-reads-text PasteStaysImageOnly

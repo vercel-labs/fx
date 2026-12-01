@@ -297,6 +297,7 @@ pub const missing_chatgpt_credential_message = "fx needs a Codex subscription lo
 pub const missing_chatgpt_interactive_credential_message = "Codex needs a subscription login. Run /login, open Connections, then choose Codex subscription.";
 pub const missing_grok_credential_message = "fx needs a Grok subscription login for this model. Run fx login grok.";
 pub const missing_grok_interactive_credential_message = "Grok needs a subscription login. Run /login, open Connections, then choose Grok subscription.";
+pub const missing_google_credential_message = "fx needs a Google login or Gemini API key for this model. Run fx login google, fx login google --api-key, or set GEMINI_API_KEY.";
 pub const google_sign_in_required_message = "Sign in with Google again: run fx login google.";
 pub const google_session_damaged_message = "Your saved Google sign-in is damaged. Run fx login google to sign in again.";
 pub const unreadable_store_message = "fx could not read the stored API key from " ++ stored_key_backend_label ++ ". A key may be saved but unreadable. Set FX_TRACE_LOG for the failing step, or set AI_GATEWAY_API_KEY.";
@@ -305,6 +306,7 @@ pub const host_managed_auth_message = "Authentication is managed by the host.";
 test "public credential guidance spells fx lowercase" {
     try std.testing.expect(std.mem.startsWith(u8, missing_credential_message, "fx needs"));
     try std.testing.expect(std.mem.startsWith(u8, missing_interactive_credential_message, "fx needs"));
+    try std.testing.expect(std.mem.startsWith(u8, missing_google_credential_message, "fx needs"));
     try std.testing.expect(std.mem.startsWith(u8, unreadable_store_message, "fx could"));
 }
 
@@ -447,7 +449,7 @@ pub fn resolveForProvider(
                 return .{ .credential = chosen };
             }
         }
-        // Prefer the Google AI Pro or Ultra plan login over a Gemini API key when both exist,
+        // Prefer the Google AI Ultra plan login over a Gemini API key when both exist,
         // and never fall back between sources once the plan login fails (SEC-31).
         const plan = loadPreferredSource(alloc, transport, secret_store, mode, .google_subscription) catch |err| {
             if (err == error.OutOfMemory) return err;
@@ -499,7 +501,7 @@ pub fn resolvePreferring(
         }
 
         const chosen = loadPreferredSource(alloc, transport, secret_store, mode, source) catch |err| {
-            if (err == error.OutOfMemory) return err;
+            if (err == error.OutOfMemory or err == error.Cancelled) return err;
             debug_trace.logf("auth", "explicit source load failed source={t} err={s}", .{ source, @errorName(err) });
             return unavailableExplicitResolution(source, err);
         };
@@ -514,11 +516,12 @@ pub fn resolvePreferring(
     // A login that cannot be loaded or refreshed is one silent source, not a
     // reason to abandon resolution: the sources on either side of it already
     // fall through on failure, and a rejected refresh token must not hide a
-    // stored key that works. OutOfMemory stays fatal, as it does for them.
+    // stored key that works. OutOfMemory stays fatal, as it does for them,
+    // and a cancel ends resolution, so a stopped fx reads no stored key.
     var fx_login_status: FxLoginReadStatus = .absent;
     var failure: ?LoadFailure = null;
     const fx_login = loadFxLoginForPrecedence(alloc, transport, mode) catch |err| blk: {
-        if (err == error.OutOfMemory) return err;
+        if (err == error.OutOfMemory or err == error.Cancelled) return err;
         fx_login_status = .unavailable;
         failure = .{ .source = .fx_login, .err = err };
         debug_trace.logf("auth", "fx login load failed mode={t} err={s}; using precedence", .{ mode, @errorName(err) });
@@ -1240,7 +1243,7 @@ pub fn sourceLabel(source: Source) []const u8 {
         .chatgpt_subscription => "Codex subscription",
         .grok_subscription => "Grok subscription",
         .gemini_api_key => "Gemini API key",
-        .google_subscription => "Google AI Pro or Ultra plan",
+        .google_subscription => "Google AI Ultra plan",
         .host_managed => "host managed",
         .configured => "configured provider",
     };
@@ -2359,6 +2362,52 @@ test "a cancel while an fx login refresh is on the wire never cuts it off, and t
     var persisted = (try oauth_session.load(alloc)).?;
     defer persisted.deinit(alloc);
     try std.testing.expectEqualStrings("renewed-refresh", persisted.refresh_token);
+}
+
+/// Answers an fx login's discovery, then gets a cancel before the token
+/// request sends, as a Ctrl-C does while the connect to the issuer stalls.
+const CancelBeforeFxLoginSend = struct {
+    cancel: *std.atomic.Value(bool),
+
+    fn provider(self: *CancelBeforeFxLoginSend) oauth_transport.Provider {
+        return .{ .context = self, .execute_fn = execute };
+    }
+
+    fn execute(raw: ?*anyopaque, alloc: std.mem.Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+        const self: *CancelBeforeFxLoginSend = @ptrCast(@alignCast(raw.?));
+        if (request.method == .get) return .{
+            .disposition = .accepted,
+            .body = try alloc.dupe(u8, "{\"issuer\":\"https://vercel.com\",\"device_authorization_endpoint\":\"https://vercel.com/oauth/device\",\"token_endpoint\":\"https://vercel.com/oauth/token\"}"),
+        };
+        self.cancel.store(true, .seq_cst);
+        const gate = request.send_gate orelse return error.TestUnexpectedResult;
+        if (gate.cancelBeforeSend()) return error.Cancelled;
+        return error.TestUnexpectedResult;
+    }
+};
+
+test "a cancel before the fx login refresh sends ends resolution without reading the stored key" {
+    const alloc = std.testing.allocator;
+    var fixture = try ExpiredFxLoginFixture.install(alloc);
+    defer fixture.deinit();
+    const before = try fixture.readSaved();
+    defer alloc.free(before);
+    var store_fixture = SecretStoreFixture{ .value = "stored-key" };
+
+    for ([_]?Source{ null, .fx_login }) |preferred| {
+        var cancel = std.atomic.Value(bool).init(false);
+        var issuer: CancelBeforeFxLoginSend = .{ .cancel = &cancel };
+        var cancellable: oauth_transport.Cancellable = .{ .inner = issuer.provider(), .cancel_flag = &cancel, .cancel_until_sent = true };
+        try std.testing.expectError(
+            error.Cancelled,
+            resolvePreferring(alloc, cancellable.provider(), store_fixture.provider(), .refresh_if_needed, preferred),
+        );
+    }
+    try std.testing.expectEqual(@as(usize, 0), store_fixture.load_calls);
+    try std.testing.expectEqual(@as(usize, 0), store_fixture.presence_calls);
+    const after = try fixture.readSaved();
+    defer alloc.free(after);
+    try std.testing.expectEqualStrings(before, after);
 }
 
 test "gemini api key prefers GEMINI_API_KEY env over stored key and stays isolated from gateway" {

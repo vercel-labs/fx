@@ -2308,6 +2308,77 @@ describe("effect-aware command permissions", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
+    "TUI trace masks the secrets in an always-approved command",
+    async () => {
+      const root = createIsolatedRoot();
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
+      // A stand-in for curl, run by its path, so the command reaches no network.
+      const fakeBin = join(root.root, "fake-bin");
+      mkdirSync(fakeBin);
+      const fakeCurl = join(fakeBin, "curl");
+      const ranMarker = join(root.root, "fake-curl-ran");
+      writeFileSync(fakeCurl, `#!/bin/sh\n: > ${JSON.stringify(ranMarker)}\n`);
+      chmodSync(fakeCurl, 0o755);
+      const bearer = "TuiGrantBearer1234567890abcdef";
+      const apiKey = "sk-ant-api03-TuiGrantKey1234567890abcdef";
+      const command = `${fakeCurl} -H 'Authorization: Bearer ${bearer}' -H 'x-api-key: ${apiKey}' https://example.com`;
+      const gateway = startFakeGateway([
+        toolCall(command, {}, "trace_grant_secret"),
+        finalText("secret approval complete"),
+      ]);
+
+      activeSession = await TmuxSession.create({
+        cmd: FX_BIN,
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, {
+          PATH: hostilePath(root),
+          TMPDIR: root.root,
+          FX_PERMISSION_MODE: "ask",
+        }),
+        stderrPath,
+        width: 120,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText("Call the API with the header.");
+      const approvalPane = await activeSession.waitForText(COMMAND_APPROVAL_PROMPT, TIMEOUT);
+      expect(approvalPane).toContain("Yes, and don't ask again for this exact command");
+      await activeSession.sendKeys("2");
+      await activeSession.sendKeys("Enter");
+      await activeSession.waitForReplyAndTurnEnd("secret approval complete", TIMEOUT);
+      expect(existsSync(ranMarker)).toBe(true);
+
+      await activeSession.sendText("/trace");
+      await activeSession.waitForText(
+        process.platform === "darwin" ? "Clipboard copy failed" : "Trace saved at",
+        TIMEOUT,
+      );
+      const report = readFileSync(latestTraceReportPath(root.root), "utf8");
+      const records = report
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { type: string; [field: string]: unknown });
+      const grants = records.filter((record) => record.type === "permission_grant");
+      expect(grants).toHaveLength(1);
+      const target = String(grants[0]!.target);
+      expect(target).not.toContain(bearer);
+      expect(target).not.toContain(apiKey);
+      expect(target).toContain(`${fakeCurl} -H 'Authorization: [redacted]' -H 'x-api-key: [redacted]' https://example.com`);
+      expect(report).not.toContain(bearer);
+      expect(report).not.toContain(apiKey);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+    },
+    90_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
     "TUI trace keeps no part of a secret that the screen wraps",
     async () => {
       const root = createIsolatedRoot();
@@ -3017,6 +3088,7 @@ describe("effect-aware command permissions", () => {
       expect(turnCalls).toHaveLength(1);
       expect(turnCalls[0]).toMatchObject({
         kind: "gateway",
+        provider: "gateway",
         model: MODEL,
         generation_id: GENERATION_ID,
         served_by: "bedrock",

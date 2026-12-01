@@ -627,7 +627,7 @@ fn loadedCatalogStatusText(state: model_cache_runtime.ModelMenuCatalogState) ?[]
             .chatgpt_subscription => "Codex catalog: authenticated with a subscription.",
             .grok_subscription => "Grok catalog: authenticated with a subscription.",
             .gemini_api_key => "Google catalog: authenticated with Gemini API key.",
-            .google_subscription => "Using your Google AI Pro or Ultra plan",
+            .google_subscription => "Using your Google AI Ultra plan",
             .host_managed => "Provider catalog: authentication is managed by the host.",
             .configured => "Provider catalog: models from profile settings.",
         };
@@ -1487,7 +1487,7 @@ test "model menu shows catalog display names when provided and shows_display_nam
     try std.testing.expect(std.mem.find(u8, text.items, "Google catalog: authenticated with Gemini API key.") != null);
 }
 
-test "model menu status shows Google AI Pro or Ultra plan active indicator" {
+test "model menu status shows Google AI Ultra plan active indicator" {
     const alloc = std.testing.allocator;
     const items = [_]model_cache_runtime.ModelMenuItem{
         .{ .id = @constCast("gemini-4-hydrogen"), .name = @constCast("Gemini 4 Hydrogen"), .provider = "google", .capabilities = .{ .context_window = 1_000_000 } },
@@ -1509,7 +1509,7 @@ test "model menu status shows Google AI Pro or Ultra plan active indicator" {
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(alloc);
     try grid.rowTextTrimmed(rows, &text);
-    try std.testing.expect(std.mem.find(u8, text.items, "Using your Google AI Pro or Ultra plan") != null);
+    try std.testing.expect(std.mem.find(u8, text.items, "Using your Google AI Ultra plan") != null);
 }
 
 test "model menu keeps ids for gateway-style projections when entries have names and shows_display_names is false" {

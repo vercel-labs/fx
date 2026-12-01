@@ -337,6 +337,7 @@ pub const SignInRuntime = struct {
     const Self = @This();
 
     mutex: std.Io.Mutex = .init,
+    state_changed: std.Io.Condition = .init,
     thread: ?std.Thread = null,
     cancel_requested: std.atomic.Value(bool) = .init(false),
     state: SignInState = .idle,
@@ -456,7 +457,10 @@ pub const SignInRuntime = struct {
         self.cancel_requested.store(true, .seq_cst);
         self.mutex.lockUncancelable(io_mod.getIo());
         const cancelled = self.state == .polling;
-        if (cancelled) self.state = .cancelled;
+        if (cancelled) {
+            self.state = .cancelled;
+            self.state_changed.broadcast(io_mod.getIo());
+        }
         const thread = self.thread;
         self.thread = null;
         self.mutex.unlock(io_mod.getIo());
@@ -544,6 +548,30 @@ pub const SignInRuntime = struct {
             .cancelled => .cancelled,
             .idle, .polling => .none,
         };
+    }
+
+    pub fn waitTransitionForTest(self: *Self, alloc: Allocator, timeout_ms: u32) !SignInTransition {
+        const io = io_mod.getIo();
+        const deadline = std.Io.Clock.Timestamp.fromNow(io, .{
+            .clock = .awake,
+            .raw = .fromMilliseconds(timeout_ms),
+        });
+        while (true) {
+            const next = self.pollTransition(alloc);
+            if (next != .none) return next;
+            self.mutex.lockUncancelable(io);
+            const wait_err: ?anyerror = while (self.state == .polling) {
+                const now = std.Io.Clock.Timestamp.now(io, .awake);
+                const remaining = now.durationTo(deadline);
+                if (remaining.raw.nanoseconds <= 0) break error.TimedOut;
+                self.state_changed.waitTimeout(io, &self.mutex, .{ .duration = remaining }) catch |err| switch (err) {
+                    error.Timeout => break error.TimedOut,
+                    error.Canceled => break error.TimedOut,
+                };
+            } else null;
+            self.mutex.unlock(io);
+            if (wait_err) |err| return err;
+        }
     }
 
     /// Requests the device code for a flow started without one, through a
@@ -658,11 +686,13 @@ pub const SignInRuntime = struct {
             debug_trace.logf("auth", "sign-in session save failed err={s}", .{@errorName(err)});
             self.failure = signInPersistenceError(err);
             self.state = .failed;
+            self.state_changed.broadcast(io_mod.getIo());
             return;
         };
         if (completionAccessToken(&completion)) |access_token| self.saved_token_digest = tokenDigest(access_token);
         self.completion = completion.take();
         self.state = .succeeded;
+        self.state_changed.broadcast(io_mod.getIo());
     }
 
     fn publishFailure(self: *Self, err: anyerror) void {
@@ -678,10 +708,12 @@ pub const SignInRuntime = struct {
         }
         if (err == error.Cancelled) {
             self.state = .cancelled;
+            self.state_changed.broadcast(io_mod.getIo());
             return;
         }
         self.failure = err;
         self.state = .failed;
+        self.state_changed.broadcast(io_mod.getIo());
     }
 
     fn clearFlow(self: *Self, alloc: Allocator) void {
@@ -1559,25 +1591,44 @@ fn currentTeamIndex(teams: []const Team, current: ?[]const u8) ?usize {
 }
 
 fn selectTeamByLine(alloc: Allocator, teams: []const Team, default_index: usize) !usize {
-    try writeStdout("\nSelect a Vercel team for AI Gateway:\n");
-    try writeStdout("Model requests will use the selected team; Gateway access may still require billing or API setup.\n\n");
+    return pickTeamFromLines(alloc, teams, default_index, std.Io.File.stdin(), .{ .ctx = null, .write = writeStdoutSink });
+}
+
+const TeamSink = struct {
+    ctx: ?*anyopaque,
+    write: *const fn (?*anyopaque, []const u8) anyerror!void,
+};
+
+fn writeStdoutSink(_: ?*anyopaque, text: []const u8) anyerror!void {
+    try writeStdout(text);
+}
+
+fn pickTeamFromLines(alloc: Allocator, teams: []const Team, default_index: usize, file: std.Io.File, sink: TeamSink) !usize {
+    try sink.write(sink.ctx, "\nSelect a Vercel team for AI Gateway:\n");
+    try sink.write(sink.ctx, "Model requests will use the selected team; Gateway access may still require billing or API setup.\n\n");
     for (teams, 0..) |team, i| {
         const marker = if (i == default_index) " (default)" else "";
-        try writeStdoutFmt("  {d}. {s} ({s}){s}\n", .{ i + 1, team.name, team.slug, marker });
+        const text = try alloc.print("  {d}. {s} ({s}){s}\n", .{ i + 1, team.name, team.slug, marker });
+        defer alloc.free(text);
+        try sink.write(sink.ctx, text);
     }
 
+    var read_buf: [1024]u8 = undefined;
+    var reader = file.readerStreaming(io_mod.getIo(), &read_buf);
     while (true) {
-        try writeStdoutFmt("Team [{d}]: ", .{default_index + 1});
-        const input = try readLine(alloc);
+        const prompt = try alloc.print("Team [{d}]: ", .{default_index + 1});
+        defer alloc.free(prompt);
+        try sink.write(sink.ctx, prompt);
+        const input = try readTeamLine(alloc, file, &reader);
         defer alloc.free(input);
         const trimmed = std.mem.trim(u8, input, " \t\r\n");
         if (trimmed.len == 0) return default_index;
         const parsed_index = std.fmt.parseUnsigned(usize, trimmed, 10) catch {
-            try writeStdout("Enter a team number from the list.\n");
+            try sink.write(sink.ctx, "Enter a team number from the list.\n");
             continue;
         };
         if (parsed_index >= 1 and parsed_index <= teams.len) return parsed_index - 1;
-        try writeStdout("Enter a team number from the list.\n");
+        try sink.write(sink.ctx, "Enter a team number from the list.\n");
     }
 }
 
@@ -1747,30 +1798,12 @@ fn parseEscapeTeamPickerKey(bytes: []const u8) TeamPickerKey {
     return .cancel;
 }
 
-/// Fails with `NotATerminal` when `in_fd` or `out_fd` is not a terminal, so
-/// the caller can fall back, or with `TerminalHungUp` when it was one that
-/// hung up. Linux reports a pty whose other side closed as not a terminal,
-/// and that run must end quietly instead of starting a sign-in
-/// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`). Only a descriptor
-/// that failed the terminal check is probed, so a live terminal never waits.
-/// Other systems still report such a pty as a terminal, and their `poll`
-/// calls devices such as `/dev/zero` gone, so only Linux probes.
-fn requireTerminals(in_fd: std.posix.fd_t, out_fd: std.posix.fd_t) error{ NotATerminal, TerminalHungUp }!void {
-    for ([_]std.posix.fd_t{ in_fd, out_fd }) |fd| {
-        if (std.c.isatty(fd) != 0) continue;
-        if (comptime builtin.target.os.tag == .linux) {
-            if (ui_terminal.terminalInputGone(fd)) return error.TerminalHungUp;
-        }
-        return error.NotATerminal;
-    }
-}
-
 const TeamPickerRawMode = struct {
     original: std.posix.termios = undefined,
     active: bool = false,
 
     fn enable() !TeamPickerRawMode {
-        try requireTerminals(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+        try ui_terminal.requireTerminals(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
 
         var self = TeamPickerRawMode{};
         self.original = io_mod.tcgetattr(std.posix.STDIN_FILENO) catch |err| {
@@ -1800,7 +1833,7 @@ const TeamPickerRawMode = struct {
             raw.cc[vtime_idx] = 0;
         }
 
-        try io_mod.tcsetattr(std.posix.STDIN_FILENO, .FLUSH, raw);
+        try ui_terminal.tcsetattrOrHangUp(std.posix.STDIN_FILENO, .FLUSH, raw);
         self.active = true;
         return self;
     }
@@ -2055,13 +2088,13 @@ test "login session transfer cleans up allocation failures" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, check_take_login_session_allocation_failures, .{});
 }
 
-fn readLine(alloc: Allocator) ![]u8 {
-    return readLineFromFile(alloc, std.Io.File.stdin());
-}
-
 fn readLineFromFile(alloc: Allocator, file: std.Io.File) ![]u8 {
     var read_buf: [1024]u8 = undefined;
-    var reader = file.reader(io_mod.getIo(), &read_buf);
+    var reader = file.readerStreaming(io_mod.getIo(), &read_buf);
+    return readTeamLine(alloc, file, &reader);
+}
+
+fn readTeamLine(alloc: Allocator, file: std.Io.File, reader: *std.Io.File.Reader) ![]u8 {
     const line = reader.interface.takeDelimiter('\n') catch |err| {
         if (ui_terminal.lineReadGone(file.handle, err, reader.err) or
             ui_terminal.terminalInputGone(file.handle))
@@ -2442,9 +2475,11 @@ test "sign-in cancellation notifies failure without saving" {
     try std.testing.expectEqual(@as(usize, 1), state.finish_count);
 }
 
-/// Answers the team list as a server error, or fails the request with `err`.
+/// Answers the team list as a server error, or as a 200 with `accepted_body`,
+/// or fails the request with `err`.
 const FailingTeamsTransport = struct {
     err: ?anyerror = null,
+    accepted_body: ?[]const u8 = null,
 
     fn provider(self: *FailingTeamsTransport) oauth_transport.Provider {
         return .{ .context = self, .execute_fn = execute };
@@ -2453,6 +2488,7 @@ const FailingTeamsTransport = struct {
     fn execute(raw: ?*anyopaque, alloc: Allocator, _: oauth_transport.Request) !oauth_transport.Response {
         const self: *FailingTeamsTransport = @ptrCast(@alignCast(raw.?));
         if (self.err) |err| return err;
+        if (self.accepted_body) |body| return .{ .disposition = .accepted, .body = try alloc.dupe(u8, body) };
         return .{ .disposition = .rejected, .body = try alloc.dupe(u8, "") };
     }
 };
@@ -2467,6 +2503,22 @@ test "a sign-in whose team list fails does not complete" {
     try std.testing.expectError(error.Cancelled, completeSignIn(null, alloc, cancelled.provider(), "https://vercel.test", "client", &token));
     var out_of_memory: FailingTeamsTransport = .{ .err = error.OutOfMemory };
     try std.testing.expectError(error.OutOfMemory, completeSignIn(null, alloc, out_of_memory.provider(), "https://vercel.test", "client", &token));
+}
+
+test "a sign-in whose team request fails in the transport fails as a team request failure" {
+    const alloc = std.testing.allocator;
+    var token = try testTokenSet(alloc);
+    defer token.deinit(alloc);
+    var failed_request: FailingTeamsTransport = .{ .err = error.OAuthRequestFailed };
+    try std.testing.expectError(error.TeamRequestFailed, completeSignIn(null, alloc, failed_request.provider(), "https://vercel.test", "client", &token));
+}
+
+test "a sign-in whose team list is not valid JSON fails as a team request failure" {
+    const alloc = std.testing.allocator;
+    var token = try testTokenSet(alloc);
+    defer token.deinit(alloc);
+    var malformed: FailingTeamsTransport = .{ .accepted_body = "{\"teams\":[" };
+    try std.testing.expectError(error.TeamRequestFailed, completeSignIn(null, alloc, malformed.provider(), "https://vercel.test", "client", &token));
 }
 
 fn countSave(raw: ?*anyopaque, _: Allocator, _: SignInCompletion) !void {
@@ -3161,21 +3213,6 @@ test "waiting for Enter with a huge timeout does not overflow its slice" {
     try std.testing.expectEqual(@as(usize, 0), FakeEnterInput.reads);
 }
 
-test "a team picker line read on a revoked terminal is a hang-up, not an empty answer" {
-    const shell_runtime = @import("../../ui/shell_runtime.zig");
-    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
-
-    const pty = try shell_runtime.TestPty.open();
-    var master: ?std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
-    defer if (master) |file| file.close(io_mod.getIo());
-    const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
-    defer slave.close(io_mod.getIo());
-
-    master.?.close(io_mod.getIo());
-    master = null;
-    try std.testing.expectError(error.TerminalHungUp, readLineFromFile(std.testing.allocator, slave));
-}
-
 test "a gone terminal that reads EIO ends the wait for Enter with TerminalHungUp, without a browser" {
     FakeEnterInput.reset();
     FakeEnterInput.ready = 1;
@@ -3246,30 +3283,115 @@ test "end of input on a live terminal still counts as Enter, as before" {
     try std.testing.expectEqual(true, try FakeEnterInput.waitForEnter(100));
 }
 
-test "the picker's terminal check calls a hung-up pty a hang-up and a pipe not a terminal" {
-    const shell_runtime = @import("../../ui/shell_runtime.zig");
-    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
-
-    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
-    defer _ = std.c.close(pipe[0]);
-    defer _ = std.c.close(pipe[1]);
-    try std.testing.expectError(error.NotATerminal, requireTerminals(pipe[0], pipe[1]));
-
-    const pty = try shell_runtime.TestPty.open();
-    defer _ = std.c.close(pty.slave);
-    try requireTerminals(pty.slave, pty.slave);
-    _ = std.c.close(pty.master);
-    // Linux no longer counts the slave as a terminal once the master closes;
-    // macOS still does. Either way it must not read as "not a terminal",
-    // which would start a sign-in on a terminal that is gone.
-    requireTerminals(pty.slave, pty.slave) catch |err| try std.testing.expectEqual(error.TerminalHungUp, err);
+fn writeTeamOutputForTest(ctx: ?*anyopaque, text: []const u8) anyerror!void {
+    const out: *std.Io.Writer = @ptrCast(@alignCast(ctx.?));
+    try out.writeAll(text);
 }
 
-test "the picker's terminal check calls a character device that is not a terminal not a terminal" {
-    if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return error.SkipZigTest;
-    const zero = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/zero", .{ .mode = .read_write });
-    defer zero.close(io_mod.getIo());
-    try std.testing.expectError(error.NotATerminal, requireTerminals(zero.handle, zero.handle));
+fn testTeams() [2]Team {
+    return .{
+        .{ .id = @constCast("team_a"), .slug = @constCast("alpha"), .name = @constCast("Alpha") },
+        .{ .id = @constCast("team_b"), .slug = @constCast("beta"), .name = @constCast("Beta") },
+    };
+}
+
+test "team picker reads a seekable choices file as one stream, so an invalid line advances to the next" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "choices.txt", .data = "99\n2\n" });
+    const choices = try tmp.dir.openFile(std.testing.io, "choices.txt", .{});
+    defer choices.close(std.testing.io);
+
+    var out_buf: [4096]u8 = undefined;
+    var out = std.Io.Writer.fixed(&out_buf);
+    var teams = testTeams();
+    const index = try pickTeamFromLines(alloc, &teams, 0, choices, .{ .ctx = &out, .write = writeTeamOutputForTest });
+    try std.testing.expectEqual(@as(usize, 1), index);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.buffered(), "Enter a team number"));
+}
+
+test "team picker on a file with an invalid line then end of input takes the default, as an empty line does" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "choices.txt", .data = "99\n" });
+    const choices = try tmp.dir.openFile(std.testing.io, "choices.txt", .{});
+    defer choices.close(std.testing.io);
+
+    var out_buf: [4096]u8 = undefined;
+    var out = std.Io.Writer.fixed(&out_buf);
+    var teams = testTeams();
+    const index = try pickTeamFromLines(alloc, &teams, 0, choices, .{ .ctx = &out, .write = writeTeamOutputForTest });
+    try std.testing.expectEqual(@as(usize, 0), index);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.buffered(), "Enter a team number"));
+}
+
+test "team picker on a file whose last choice has no newline reads that choice" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "choices.txt", .data = "99\n2" });
+    const choices = try tmp.dir.openFile(std.testing.io, "choices.txt", .{});
+    defer choices.close(std.testing.io);
+
+    var out_buf: [4096]u8 = undefined;
+    var out = std.Io.Writer.fixed(&out_buf);
+    var teams = testTeams();
+    const index = try pickTeamFromLines(alloc, &teams, 0, choices, .{ .ctx = &out, .write = writeTeamOutputForTest });
+    try std.testing.expectEqual(@as(usize, 1), index);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.buffered(), "Enter a team number"));
+}
+
+test "team picker reads a pipe as one stream, so a line buffered past the first is not lost" {
+    const alloc = std.testing.allocator;
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    const reader_end: std.Io.File = .{ .handle = pipe[0], .flags = .{ .nonblocking = false } };
+    defer reader_end.close(std.testing.io);
+    const writer_end: std.Io.File = .{ .handle = pipe[1], .flags = .{ .nonblocking = false } };
+    try writer_end.writeStreamingAll(std.testing.io, "99\n2\n");
+    writer_end.close(std.testing.io);
+
+    var out_buf: [4096]u8 = undefined;
+    var out = std.Io.Writer.fixed(&out_buf);
+    var teams = testTeams();
+    const index = try pickTeamFromLines(alloc, &teams, 0, reader_end, .{ .ctx = &out, .write = writeTeamOutputForTest });
+    try std.testing.expectEqual(@as(usize, 1), index);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.buffered(), "Enter a team number"));
+}
+
+test "team picker on a pipe with an invalid line then end of input takes the default, as an empty line does" {
+    const alloc = std.testing.allocator;
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    const reader_end: std.Io.File = .{ .handle = pipe[0], .flags = .{ .nonblocking = false } };
+    defer reader_end.close(std.testing.io);
+    const writer_end: std.Io.File = .{ .handle = pipe[1], .flags = .{ .nonblocking = false } };
+    try writer_end.writeStreamingAll(std.testing.io, "99\n");
+    writer_end.close(std.testing.io);
+
+    var out_buf: [4096]u8 = undefined;
+    var out = std.Io.Writer.fixed(&out_buf);
+    var teams = testTeams();
+    const index = try pickTeamFromLines(alloc, &teams, 0, reader_end, .{ .ctx = &out, .write = writeTeamOutputForTest });
+    try std.testing.expectEqual(@as(usize, 0), index);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.buffered(), "Enter a team number"));
+}
+
+test "team picker on a pipe whose last choice has no newline reads that choice" {
+    const alloc = std.testing.allocator;
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    const reader_end: std.Io.File = .{ .handle = pipe[0], .flags = .{ .nonblocking = false } };
+    defer reader_end.close(std.testing.io);
+    const writer_end: std.Io.File = .{ .handle = pipe[1], .flags = .{ .nonblocking = false } };
+    try writer_end.writeStreamingAll(std.testing.io, "99\n2");
+    writer_end.close(std.testing.io);
+
+    var out_buf: [4096]u8 = undefined;
+    var out = std.Io.Writer.fixed(&out_buf);
+    var teams = testTeams();
+    const index = try pickTeamFromLines(alloc, &teams, 0, reader_end, .{ .ctx = &out, .write = writeTeamOutputForTest });
+    try std.testing.expectEqual(@as(usize, 1), index);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.buffered(), "Enter a team number"));
 }
 
 test "login team picker readLineFromFile and readTeamPickerKeyFromFd return TerminalHungUp on a closed TestPty" {

@@ -122,6 +122,23 @@ pub const Snapshot = struct {
     }
 };
 
+/// Whether `a` and `b` name one file: equal strings, or paths that resolve to the same real path, as a symlink
+/// makes them. A path that cannot be resolved names no file another path can share, so it is not the same.
+fn samePath(alloc: std.mem.Allocator, a: []const u8, b: []const u8) std.mem.Allocator.Error!bool {
+    if (std.mem.eql(u8, a, b)) return true;
+    const real_a = io_mod.realpathAlloc(alloc, a) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    defer alloc.free(real_a);
+    const real_b = io_mod.realpathAlloc(alloc, b) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    defer alloc.free(real_b);
+    return std.mem.eql(u8, real_a, real_b);
+}
+
 /// Reads every hook file for `paths`. Only running out of memory is an error;
 /// every other problem is a `Problem` in the snapshot.
 pub fn load(alloc: std.mem.Allocator, paths: Paths) std.mem.Allocator.Error!Snapshot {
@@ -144,7 +161,7 @@ pub fn load(alloc: std.mem.Allocator, paths: Paths) std.mem.Allocator.Error!Snap
             .workspace_root = paths.workspace_root,
         }, true);
     }
-    const same_as_profile = if (profile_path) |text| std.mem.eql(u8, text, project_path) else false;
+    const same_as_profile = if (profile_path) |text| try samePath(alloc, text, project_path) else false;
     if (!same_as_profile) {
         _ = try builder.readCandidate(project_path, .{ .layer = .project }, false);
     }
@@ -157,7 +174,10 @@ pub fn load(alloc: std.mem.Allocator, paths: Paths) std.mem.Allocator.Error!Snap
 
             const project_settings = try std.Io.Dir.path.join(alloc, &.{ paths.workspace_root, ".claude/settings.json" });
             defer alloc.free(project_settings);
-            _ = try builder.readCandidate(project_settings, .{ .layer = .claude_project, .report_unknown_keys = false }, false);
+            // A workspace that is the home folder has the same settings file in both layers: load it once.
+            if (!try samePath(alloc, user_settings, project_settings)) {
+                _ = try builder.readCandidate(project_settings, .{ .layer = .claude_project, .report_unknown_keys = false }, false);
+            }
 
             const local_settings = try std.Io.Dir.path.join(alloc, &.{ paths.workspace_root, ".claude/settings.local.json" });
             defer alloc.free(local_settings);
@@ -713,6 +733,70 @@ test "Claude settings load only when the profile asks" {
     for (quiet.watched) |entry| {
         try std.testing.expect(std.mem.find(u8, entry.path, ".claude/settings.json") == null);
     }
+}
+
+const claude_guard_settings = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"id\":\"claude-guard\",\"command\":\"./guard.sh\"}]}]}}";
+
+test "a home workspace loads the Claude user settings once" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.claude");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+
+    const profile_file = try profile_paths.rootPath(alloc, home, &.{"hooks.json"});
+    defer alloc.free(profile_file);
+    try writeFixture(alloc, profile_file, "{\"claude_settings\":true}");
+    const claude_file = try std.Io.Dir.path.join(alloc, &.{ home, ".claude/settings.json" });
+    defer alloc.free(claude_file);
+    try writeFixture(alloc, claude_file, claude_guard_settings);
+
+    // The workspace is the home folder, so the user and the project Claude settings are one file.
+    var snapshot = try load(alloc, .{ .home = home, .workspace_root = home });
+    defer snapshot.deinit(alloc);
+
+    try std.testing.expectEqual(@as(usize, 1), snapshot.hooks.len);
+    try std.testing.expectEqualStrings("claude-guard", snapshot.hooks[0].id);
+    try std.testing.expectEqual(@as(usize, 0), snapshot.problems.len);
+}
+
+test "a home reached through a symlink loads each hook file once" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "base/home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "base/home/.claude");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "base/home");
+    defer alloc.free(home);
+    const base = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "base");
+    defer alloc.free(base);
+    const link = try std.Io.Dir.path.join(alloc, &.{ base, "link" });
+    defer alloc.free(link);
+    try tmp.dir.symLink(io_mod.getIo(), home, "base/link", .{ .is_directory = true });
+
+    const profile_file = try profile_paths.rootPath(alloc, home, &.{"hooks.json"});
+    defer alloc.free(profile_file);
+    try writeFixture(alloc, profile_file, "{\"claude_settings\":true,\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"id\":\"home-stop\",\"command\":\"./stop.sh\"}]}]}}");
+    const claude_file = try std.Io.Dir.path.join(alloc, &.{ home, ".claude/settings.json" });
+    defer alloc.free(claude_file);
+    try writeFixture(alloc, claude_file, claude_guard_settings);
+
+    // The profile reaches the home folder through the symlink, and the workspace is its real path.
+    var snapshot = try load(alloc, .{ .home = link, .workspace_root = home });
+    defer snapshot.deinit(alloc);
+
+    try std.testing.expectEqual(@as(usize, 2), snapshot.hooks.len);
+    try std.testing.expectEqual(@as(usize, 0), snapshot.problems.len);
+    var stops: usize = 0;
+    var guards: usize = 0;
+    for (snapshot.hooks) |hook| {
+        if (std.mem.eql(u8, hook.id, "home-stop")) stops += 1;
+        if (std.mem.eql(u8, hook.id, "claude-guard")) guards += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), stops);
+    try std.testing.expectEqual(@as(usize, 1), guards);
 }
 
 test "an id another file used is skipped" {

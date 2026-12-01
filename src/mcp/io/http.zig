@@ -17,11 +17,14 @@ const wire = @import("../protocol/wire.zig");
 const elicitation_url = @import("../protocol/elicitation_url.zig");
 const Budget = @import("budget.zig").Budget;
 const Read = @import("budget.zig").Read;
+const host_api = @import("../host.zig");
 
 pub const Options = struct {
     url: []const u8,
     /// Headers the host configured for every request, such as an API key.
     headers: []const std.http.Header = &.{},
+    /// The proxies and the send path the host gives this server.
+    proxy: host_api.Proxy = .{},
     /// The largest JSON body or SSE event.
     max_message: usize = @import("limits.zig").max_message_bytes,
     max_in_flight: usize = 32,
@@ -176,7 +179,7 @@ pub const Client = struct {
                 gpa.free(slots);
                 return error.InvalidUrl;
             },
-            .http = .{ .allocator = gpa, .io = io },
+            .http = .{ .allocator = gpa, .io = io, .http_proxy = options.proxy.http, .https_proxy = options.proxy.https },
             .queue = undefined,
             .slots = slots,
             .budget = .{ .max = options.max_message },
@@ -532,7 +535,7 @@ pub const Client = struct {
                 error.Canceled => return error.Canceled,
                 else => return null,
             };
-            var req = c.http.request(switch (method) {
+            var req = c.options.proxy.request(&c.http, switch (method) {
                 .post => .POST,
                 .get => .GET,
                 .delete => .DELETE,
@@ -779,7 +782,10 @@ fn closedByServer(kept: *std.http.Client.Connection) bool {
 /// `[` and anything but a port follows the `]` (`elicitation_url`'s rule):
 /// `std.Uri.parse` drops that part, so it reads `http://[::1].evil.example/`
 /// as `[::1]`. A request to a URL with no host fails before it connects.
+/// A space or control character is refused: the request line holds the
+/// path as written, so a CR or LF in it would add a header.
 fn parseUrl(url: []const u8) error{InvalidUrl}!std.Uri {
+    if (elicitation_url.hasSpaceOrControl(url)) return error.InvalidUrl;
     var uri = std.Uri.parse(url) catch return error.InvalidUrl;
     if (elicitation_url.bracketedAuthorityIsBad(url)) uri.host = null;
     return uri;
@@ -1430,6 +1436,31 @@ test "a kept connection is used again, unless the client sat idle past max_idle_
         try testing.expectEqual(connections, kept.connections.load(.monotonic));
         try testing.expectEqual(@as(u32, 2), kept.requests.load(.monotonic));
     }
+}
+
+test "a URL with a space or control character is refused before it connects, as the server's URL and in a fetch" {
+    var kept: Kept = undefined;
+    try kept.start(.keep);
+    defer kept.stop();
+    var bytes: [0x22]u8 = undefined;
+    for (bytes[0..0x21], 0..) |*byte, b| byte.* = @intCast(b);
+    bytes[0x21] = 0x7f;
+    var c: Client = undefined;
+    try c.init(testing.io, testing.allocator, .{ .url = kept.url });
+    defer c.deinit();
+    for (bytes) |byte| {
+        var url_buffer: [96]u8 = undefined;
+        const url = try std.mem.print(&url_buffer, "{s}{c}X-Injected:1", .{ kept.url, byte });
+        var refused: Client = undefined;
+        try testing.expectError(error.InvalidUrl, refused.init(testing.io, testing.allocator, .{ .url = url }));
+        try testing.expectError(error.InvalidUrl, c.fetch(byte, .post, url, "{}", "application/json", &.{}));
+    }
+    // The server accepts connections in order, so had any of those reached
+    // it, this one would not be its first.
+    try c.send(1, .post, "{}", &.{});
+    try testing.expectEqual(Ending.complete, try endingOf(&c));
+    try testing.expectEqual(@as(u32, 1), kept.connections.load(.monotonic));
+    try testing.expectEqual(@as(u32, 1), kept.requests.load(.monotonic));
 }
 
 /// A server on the IPv6 loopback address, or `error.SkipZigTest` on a host

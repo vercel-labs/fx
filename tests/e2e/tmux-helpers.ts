@@ -189,12 +189,76 @@ export function hasEmptyComposer(pane: string): boolean {
 
 const LIVE_TURN_STATUS_ROW =
   /^(?:•\s+|\s*)(?:Thinking|Generating|Running|Compacting \d+%|Stopping compaction)(?: \(|…|[ \t]*$)/m;
-const LIVE_TURN_RETRY_ROW =
-  /^(?:(?:•\s+|\s*).+ · retrying · attempt \d+|⚠ .+ · next try in \d+\w* · attempt \d+)/m;
+// Fixed-prefix recovery statuses from `src/core/recovery/recovery.zig`.
+const LIVE_TURN_RECOVERY_ROWS = [
+  /^(?:•\s+|\s*)(?:Conversation too long ·(?:\s+(?:compacting|retrying)|[ \t]*$)|Resuming the interrupted\b|Signed in · retrying\b|Retrying · (?:retrying|attempt)\b|Retrying without the effort\b|Blocked by the content filter(?:\s+·|[ \t]*$)|(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited) · retrying\b|Gateway refused the login ·(?:\s+retrying|[ \t]*$))/m,
+  /^⚠ (?:Offline · next try\b|(?:Connection lost|Unreadable reply|Gateway error|Rate limited|Conversation too long|Retrying) · next\b|Gateway refused the login ·(?: next\b|[ \t]*$)|Sign-in expired · waiting\b)/m,
+];
+
+// Cause-text suffix and expired-wait rules match only the live status row block immediately above the composer box (max 3 wrapped lines per `max_static_status_activity_rows`), never transcript reply text.
+const LIVE_TURN_CAUSE_STATUS_ROWS = [
+  /^(?:⚠\s+|  (?:\.\.\.)?)[^\n]*(?:· next try in \d+\w*|\bin \d+(?:s|m(?: \d+s)?|h(?: \d+m)?) · attempt \d+)/m,
+  /^(?:•\s+|\s*)[^\n]* · retrying · attempt \d+/m,
+  /^• [A-Za-z0-9_-]+ did not send a first\b/m,
+];
+
+const BLINK_OFF_EXPIRED_WAIT_LINE = /^  [A-Za-z0-9_-]+ did not send a first\b/;
+
+function statusRowRegionAboveComposer(pane: string): string {
+  const lines = pane.split("\n");
+  let composerTop = -1;
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    if (isComposerLine(lines[i]!)) {
+      composerTop = i;
+      while (composerTop > 0 && isComposerLine(lines[composerTop - 1]!)) {
+        composerTop -= 1;
+      }
+      break;
+    }
+  }
+  if (composerTop <= 0) return "";
+  let end = composerTop - 1;
+  while (end >= 0 && lines[end]!.trim().length === 0) {
+    end -= 1;
+  }
+  if (end < 0) return "";
+  let start = end;
+  while (start > 0 && lines[start - 1]!.trim().length > 0) {
+    start -= 1;
+  }
+  if (end - start + 1 > 3) return "";
+  return lines.slice(start, end + 1).join("\n");
+}
+
+function hasWrappedBlinkOffLiveCauseRow(statusRegion: string): boolean {
+  const lines = statusRegion.split("\n");
+  for (let i = 0; i < lines.length; i += 1) {
+    if (!BLINK_OFF_EXPIRED_WAIT_LINE.test(lines[i]!)) continue;
+    const prev = i > 0 ? lines[i - 1]! : "";
+    if (prev.startsWith("⚠ ") || prev.startsWith("✗ ")) continue;
+    const windowText = lines.slice(i, i + 3).join(" ");
+    if (windowText.includes("for this connection in settings") || /stopped after \d+ attempt/.test(windowText)) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
 
 /** The pane shows no running turn: none of the live turn, compaction, or retry activity rows remain. A reply's last line can show before its turn ends, so a reply marker alone does not mean the turn is over or saved. Post-turn rows such as `• waiting on N subagents ...`, `● Running <command>`, and completed `Ran ...` / `(↑... ↓...)` lines do not block settling. */
 export function turnSettled(pane: string): boolean {
-  return !LIVE_TURN_STATUS_ROW.test(pane) && !LIVE_TURN_RETRY_ROW.test(pane);
+  if (
+    LIVE_TURN_STATUS_ROW.test(pane) ||
+    LIVE_TURN_RECOVERY_ROWS.some((pattern) => pattern.test(pane))
+  ) {
+    return false;
+  }
+  const statusRegion = statusRowRegionAboveComposer(pane);
+  if (statusRegion.length === 0) return true;
+  return (
+    LIVE_TURN_CAUSE_STATUS_ROWS.every((pattern) => !pattern.test(statusRegion)) &&
+    !hasWrappedBlinkOffLiveCauseRow(statusRegion)
+  );
 }
 
 export function fakeGatewaySse(events: object[]) {

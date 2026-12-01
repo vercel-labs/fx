@@ -85,8 +85,9 @@ fn fuzzElicitationUrl(_: void, smith: *testing.Smith) !void {
         url_bracket_afters[smith.valueRangeAtMost(u8, 0, url_bracket_afters.len - 1)],
         url_tails[smith.valueRangeAtMost(u8, 0, url_tails.len - 1)],
     });
-    // The engine's rule for a bracketed authority and core's are one rule.
+    // The engine's rules for a bracketed authority and for a space or control character are core's.
     try testing.expectEqual(mcp.elicitation_url.bracketedAuthorityIsBad(url), url_authority.bracketedAuthorityIsBad(url));
+    try testing.expectEqual(mcp.elicitation_url.hasSpaceOrControl(url), url_authority.hasSpaceOrControl(url));
     if (mcp.elicitation_url.classify(url) != .ok) return;
     try testing.expect(mcp.auth.discovery.parseUrl(url) != null);
     try testing.expect(mcp.auth.discovery.secureOrLoopback(url));
@@ -109,6 +110,23 @@ test "the engine's bracketed-authority rule and the one core and the gateway sha
         var built: [128]u8 = undefined;
         const url = try std.mem.print(&built, "{s}://[{s}]{s}{s}", .{ scheme, inside, after, tail });
         try testing.expectEqual(mcp.elicitation_url.bracketedAuthorityIsBad(url), url_authority.bracketedAuthorityIsBad(url));
+    };
+}
+
+test "the engine's space and control rule and the one core shares answer alike on every byte and every built form" {
+    for (0..0x100) |b| {
+        const byte: u8 = @intCast(b);
+        var built: [64]u8 = undefined;
+        const url = try std.mem.print(&built, "http://[::1]:4321/mcp{c}X-Injected:1", .{byte});
+        testing.expectEqual(mcp.elicitation_url.hasSpaceOrControl(url), url_authority.hasSpaceOrControl(url)) catch |err| {
+            std.debug.print("byte 0x{x:0>2}\n", .{byte});
+            return err;
+        };
+    }
+    for (url_schemes) |scheme| for (url_hosts) |host| for (url_tails) |tail| {
+        var built: [128]u8 = undefined;
+        const url = try std.mem.print(&built, "{s}://{s}{s}", .{ scheme, host, tail });
+        try testing.expectEqual(mcp.elicitation_url.hasSpaceOrControl(url), url_authority.hasSpaceOrControl(url));
     };
 }
 
@@ -594,6 +612,7 @@ fn memberDisagrees(object: []const u8, comptime what: []const u8, args: anytype)
 
 fn fuzzWire(_: void, smith: *testing.Smith) !void {
     const alloc = testing.allocator;
+    defer fuzzArrayElements(smith);
     if (smith.value(bool)) return fuzzWellFormedWire(alloc, smith);
     var input: std.ArrayList(u8) = .empty;
     defer input.deinit(alloc);
@@ -643,6 +662,13 @@ fn fuzzWire(_: void, smith: *testing.Smith) !void {
         try expectFuzzValue(alloc, line, field.value);
     }
     try testing.expect(valid);
+}
+
+/// Reads one more byte string after the line and gives it to the array decoder: it returns, with a result or an error.
+fn fuzzArrayElements(smith: *testing.Smith) void {
+    var buffer: [256]u8 = undefined;
+    const bytes = buffer[0..smith.slice(&buffer)];
+    if (wire.arrayHasString(bytes, "S256")) |_| {} else |_| {}
 }
 
 const envelope_names = [_][]const u8{ "jsonrpc", "id", "method", "params", "result", "error" };
@@ -1057,6 +1083,59 @@ fn fuzzGrace(_: void, smith: *testing.Smith) !void {
             else => {},
         };
     }
+}
+
+test "a token endpoint's answer is read within the OAuth rules on fuzzed bytes and statuses" {
+    try testing.fuzz({}, fuzzOauthAnswers, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "{\"error\":\"invalid_grant\"}",
+            "{\"client_id\":\"c\",\"token_endpoint_auth_method\":\"none\"}",
+            "not json",
+        }) ++ @import("fuzz_corpus").mcp_oauth_answers.*),
+    });
+}
+
+test "every saved input of the OAuth answers target holds the length of the body it names, and the status that follows" {
+    // The target's first read is a 4-byte little-endian length and then that many bytes (`sliceWeightedBytes`), and its
+    // second is the status, which the fuzzer reads as 8 bytes (little-endian) whose value is an index into the statuses.
+    for (@import("fuzz_corpus").mcp_oauth_answers) |input| {
+        testing.expect(input.len >= 12 and std.mem.readInt(u32, input[0..4], .little) == input.len - 12 and std.mem.readInt(u64, input[input.len - 8 ..][0..8], .little) < 7) catch |err| {
+            std.debug.print("saved input {s}\n", .{input});
+            return err;
+        };
+    }
+}
+
+/// What a token endpoint's answer can make the engine say or do, whatever its bytes and status: every reader
+/// returns, `tokenFailure` shows an error code only when it is printable, and `refreshRefusal` refuses a refresh only
+/// with one of fx's own codes, at the status it was given and a status that can refuse, and with a code that
+/// `tokenFailure` shows too. `error_description` is not part of it: every surface that shows it escapes it.
+fn fuzzOauthAnswers(_: void, smith: *testing.Smith) anyerror!void {
+    const oauth = mcp.auth.oauth;
+    var buffer: [1024]u8 = undefined;
+    const body = buffer[0..smith.slice(&buffer)];
+    const statuses = [_]u16{ 200, 302, 400, 401, 429, 500, 503 };
+    const status = statuses[smith.valueRangeLessThan(u8, 0, statuses.len)];
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    _ = oauth.parseRegistration(a, body) catch |err| switch (err) {
+        error.Malformed => {},
+        error.OutOfMemory => return err,
+    };
+    const words = try oauth.tokenFailure(a, status, body);
+    // Every phrase of fx's own starts with "its "; anything else is the server's code, up to its description.
+    if (!std.mem.startsWith(u8, words, "its ")) {
+        for (words[0 .. std.mem.find(u8, words, ": ") orelse words.len]) |byte| try testing.expect(byte >= 0x20 and byte != 0x7f);
+    }
+    const refusal = oauth.refreshRefusal(status, body) orelse return;
+    try testing.expectEqual(status, refusal.status);
+    try testing.expect(status == 200 or (status >= 400 and status < 500 and status != 429));
+    var own = false;
+    for (oauth.refresh_refusals) |name| own = own or (refusal.code.ptr == name.ptr and refusal.code.len == name.len);
+    try testing.expect(own);
+    try testing.expect(std.mem.startsWith(u8, words, refusal.code));
 }
 
 test "a WWW-Authenticate challenge is read within its bounds on fuzzed bytes" {

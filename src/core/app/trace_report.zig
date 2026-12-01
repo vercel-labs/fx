@@ -155,8 +155,12 @@
 //!   `turns_evicted`. Then a `network_turn` per retained turn: `turn_id`,
 //!   `calls`, `errors`, `subagent_calls`, `total_ms`, `first_started_at`.
 //!   Then a `network_call` per retained call, oldest first: `at`, `model`,
-//!   `kind`, `source`, `error`, `status`, `duration_ms`, `response_bytes`,
-//!   `input_tokens`, `output_tokens`, `web_search_requests` (web search calls
+//!   `kind` (`gateway` for every model call, whatever its provider, or
+//!   `web_search` or `web_fetch_target`), `provider` (model calls only: the
+//!   provider the call went to, `gateway`, `codex`, `grok`, `google`, or a
+//!   custom connection's id), `source`, `error`, `status`, `duration_ms`,
+//!   `response_bytes`, `input_tokens`, `output_tokens`, `web_search_requests`
+//!   (web search calls
 //!   only), `stop_reason`, `provider_stop_reason`, `turn_id`, `step_id`, and
 //!   the masked `gateway_error`, `gateway_schema`, and `request_shape`. A
 //!   gateway call that got a provider result also has `generation_id` (the
@@ -260,9 +264,9 @@
 //!   `args_omitted_bytes` or `result_omitted_bytes`. A `web_fetch` call has no
 //!   arguments or result.
 //! - `permissions`: `grants`; then a `permission_grant` per grant: `tool`,
-//!   `target`. A crash report whose authority lock was busy writes `status`
-//!   (`unavailable`) and `reason` (`lock_busy`) in place of `grants`, and no
-//!   `permission_grant`.
+//!   `target` (masked). A crash report whose authority lock was busy writes
+//!   `status` (`unavailable`) and `reason` (`lock_busy`) in place of `grants`,
+//!   and no `permission_grant`.
 //! - `auto_reviews`: the auto-mode safety reviews this session. `reviews`
 //!   counts the reviews fx made or tried, `outcomes` {`clear`, `caution`,
 //!   `unavailable`, `held`, `error`} splits them, and `reused` counts the
@@ -516,6 +520,16 @@ const Records = struct {
         if (value.len > 0) try self.masked(name, value);
     }
 
+    /// A tool payload masked as `maskToolText` masks it.
+    fn maskedTool(self: *Records, name: []const u8, value: []const u8) !void {
+        try self.text(name, try maskToolText(self.arena, value));
+    }
+
+    /// A masked tool payload that is left out when it is empty.
+    fn optionalMaskedTool(self: *Records, name: []const u8, value: []const u8) !void {
+        if (value.len > 0) try self.maskedTool(name, value);
+    }
+
     fn number(self: *Records, name: []const u8, value: anytype) !void {
         // Text goes through `text`, which makes it valid UTF-8.
         comptime std.debug.assert(@typeInfo(@TypeOf(value)) == .int or @typeInfo(@TypeOf(value)) == .comptime_int);
@@ -580,6 +594,7 @@ fn validUtf8(arena: std.mem.Allocator, value: []const u8) ![]const u8 {
 }
 
 pub fn formatUtc(buf: []u8, ms: i64) ![]const u8 {
+    if (ms < 0 or ms > local_time.max_timestamp_ms) return error.TimestampOutOfRange;
     const secs: u64 = @intCast(@divFloor(ms, 1000));
     const ms_part: u64 = @intCast(@mod(ms, 1000));
     const epoch_secs: std.time.epoch.EpochSeconds = .{ .secs = secs };
@@ -1540,7 +1555,7 @@ fn writeInterruptedTurn(r: *Records, history: []const types.HistoryTurn) !void {
     if (entry.tool_call) |call| {
         try r.text("in_flight_tool", traceToolDisplayName(call.name));
         if (call.arguments_json.len > 0) {
-            try r.masked("in_flight_args", call.arguments_json[0..text_utils.secretSafePrefixLen(call.arguments_json, tool_args_max_bytes)]);
+            try r.maskedTool("in_flight_args", call.arguments_json[0..text_utils.secretSafePrefixLen(call.arguments_json, tool_args_max_bytes)]);
             try r.number("in_flight_args_bytes", call.arguments_json.len);
         }
     }
@@ -1812,6 +1827,7 @@ fn writeNetworkCallFields(r: *Records, call: *const diagnostics.NetworkCall) !vo
     try r.time("at", call.started_at_ms);
     try r.text("model", call.model());
     try r.text("kind", @tagName(call.kind));
+    try r.optionalText("provider", call.providerName());
     try r.source(call.subagent_id);
     try r.optionalText("error", call.errorName());
     if (call.status != 0) try r.number("status", call.status);
@@ -2296,11 +2312,11 @@ fn isTraceWordSeparator(byte: u8) bool {
 /// the kept bytes, `<name>_omitted_bytes` and `<name>_tail` (masked).
 fn writeKeptText(r: *Records, comptime name: []const u8, kept: *const diagnostics.KeptText) !void {
     if (kept.total_bytes == 0) return;
-    try r.masked(name, kept.head());
+    try r.maskedTool(name, kept.head());
     try r.number(name ++ "_bytes", kept.total_bytes);
     if (kept.omittedBytes() == 0) return;
     try r.number(name ++ "_omitted_bytes", kept.omittedBytes());
-    try r.optionalMasked(name ++ "_tail", kept.tail());
+    try r.optionalMaskedTool(name ++ "_tail", kept.tail());
 }
 
 /// Writes `<name>` (masked), `<name>_bytes`, and `<name>_omitted_bytes` when
@@ -2383,7 +2399,7 @@ fn writePermissions(r: *Records, grants: ?[]const types.PermissionGrant) !void {
     for (listed) |grant| {
         try r.begin("permission_grant");
         try r.text("tool", traceToolDisplayName(grant.tool_name));
-        try r.text("target", grant.target_path);
+        try r.masked("target", grant.target_path);
         try r.end();
     }
 }
@@ -3287,7 +3303,7 @@ pub fn writeFile(alloc: std.mem.Allocator, contents: []const u8) ![]u8 {
     const tmp_dir = io_mod.getenv("TMPDIR") orelse "/tmp";
     const trimmed = std.mem.trimEnd(u8, tmp_dir, "/");
     const now_ms = io_mod.milliTimestamp();
-    const now_secs: i64 = @max(@divFloor(now_ms, 1000), 0);
+    const now_secs: i64 = std.math.clamp(@divFloor(now_ms, 1000), 0, @divFloor(local_time.max_timestamp_ms, 1000));
     const epoch_secs: std.time.epoch.EpochSeconds = .{ .secs = @intCast(now_secs) };
     const day_seconds = epoch_secs.getDaySeconds();
     const year_day = epoch_secs.getEpochDay().calculateYearDay();
@@ -4092,6 +4108,13 @@ test "trace time to the minute reads as a UTC clock time" {
     try std.testing.expectEqualStrings("2023-11-14 22:13 UTC", try formatUtcMinute(&buf, 1_700_000_000_123));
 }
 
+test "formatUtc refuses a time outside 1970 to 9999 instead of panicking" {
+    var buf: [40]u8 = undefined;
+    try std.testing.expectError(error.TimestampOutOfRange, formatUtc(&buf, -1));
+    try std.testing.expectError(error.TimestampOutOfRange, formatUtc(&buf, std.math.maxInt(i64)));
+    try std.testing.expectEqualStrings("9999-12-31T23:59:59.999Z", try formatUtc(&buf, local_time.max_timestamp_ms));
+}
+
 test "trace last crash record shows a crash one hour old" {
     var buf: [8192]u8 = undefined;
     const crash_at = crash_test_now_ms - 60 * 60 * 1000;
@@ -4629,6 +4652,17 @@ test "trace transcript masks a secret that a line break splits" {
             .body = "Saved key " ++ api_head ++ "\n" ++ api_tail ++ " ok",
             .visibility = .compact_and_full,
         } },
+        // A secret that starts the line after a whole one keeps its prefix.
+        .{ .raw_bytes = .{ .id = 6, .bytes = "Two keys " ++ api_head ++ "\n  Bearer LEAKADJBEARER444TOKEN ok" } },
+        .{ .raw_bytes = .{ .id = 7, .bytes = "Two keys " ++ api_head ++ "\n  API_KEY='LEAKQUOTED888PASS' ok" } },
+        .{ .raw_bytes = .{ .id = 8, .bytes = api_head ++ "\nBearer HEADPART1234567890\nLEAKCHAIN555 end" } },
+        // A code block draws a rule before each line.
+        .{ .assistant_code_block = .{ .id = 9, .block = .{
+            .language = @constCast("sh"),
+            .code = @constCast("token = " ++ api_head ++ "\n" ++ api_tail ++ "LEAKCODE\n"),
+        } } },
+        // A token longer than a kilobyte, as an OIDC token can be.
+        .{ .raw_bytes = .{ .id = 10, .bytes = "Authorization: Bearer " ++ text_utils.repeat("J", 1100) ++ "\nLEAKLONGJWT333 ok" } },
     };
     const w = try TestWriter.create();
     defer w.destroy();
@@ -4654,6 +4688,14 @@ test "trace transcript masks a secret that a line break splits" {
         try std.testing.expect(std.mem.find(u8, own, "HEADPART") == null);
     }
     try std.testing.expect(std.mem.find(u8, try testString(try trace.nth("transcript_entry", 2), "text"), "Here is my key") != null);
+    try expectNotIn(w.out.written(), "LEAK");
+    try expectNotIn(w.out.written(), "BBBB");
+    try expectNotIn(w.out.written(), "JJJJ");
+    for ([_]usize{ 5, 6 }) |index| {
+        const text = try testString(try trace.nth("transcript_entry", index), "text");
+        try std.testing.expect(std.mem.find(u8, text, "Two keys") != null);
+        try std.testing.expect(std.mem.find(u8, text, " ok") != null);
+    }
 }
 
 test "trace transcript strips escapes, drops banner lines, masks secrets, and counts empty entries" {
@@ -6104,6 +6146,21 @@ test "trace tool payloads mask a secret that a line break splits" {
     shell.setArgs("{\"command\":\"curl -H 'Authorization: Bearer HEADPART1234567890\\nLIVEQARGS2233' x\"}");
     shell.setResult("ok");
     diagnostics.recordToolCall(shell);
+    // A secret that starts the line after a whole one keeps its prefix, and a
+    // token longer than a kilobyte is still read whole.
+    const key = "sk-ant-api03-" ++ text_utils.repeat("A", 40);
+    for ([_][]const u8{
+        "{\"command\":\"true '" ++ key ++ "\\n  Bearer LIVEQREGSECOND9999'\"}",
+        "{\"command\":\"true \\\"" ++ key ++ "\\n  API_KEY='LIVEQREGQUOTED8888'\\\"\"}",
+        "{\"command\":\"curl -H 'Authorization: Bearer " ++ text_utils.repeat("J", 1100) ++ "\\nLIVEQLONGARG' x\"}",
+        "{\"command\":\"echo ok # " ++ key ++ "\\nBearer LIVEQNOINDENT9999\\nAPI_KEY='LIVEQNOINDENT8888'\"}",
+    }, 3002..) |args, started| {
+        var call: diagnostics.ToolCallMetric = .{ .started_at_ms = @intCast(started), .duration_ms = 1, .outcome = .succeeded };
+        call.setName("shell");
+        call.setArgs(args);
+        call.setResult("ok");
+        diagnostics.recordToolCall(call);
+    }
 
     const w = try TestWriter.create();
     defer w.destroy();
@@ -6397,6 +6454,44 @@ test "trace network names the OS error behind a call that failed as Unexpected" 
     try std.testing.expectEqualStrings("os_error", try testString(newest, "kind"));
     try std.testing.expectEqualStrings("lookup", try testString(newest, "call"));
     try std.testing.expectEqualStrings("EINVAL", try testString(try trace.nth("problem", 1), "errno_name"));
+}
+
+test "trace network calls name their provider and keep the gateway kind" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+
+    var google: diagnostics.NetworkCall = .{ .started_at_ms = 1_000, .status = 403 };
+    google.setModel("gemini-4-hydrogen");
+    google.setProvider("google");
+    diagnostics.recordNetworkCall(google);
+    var gateway: diagnostics.NetworkCall = .{ .started_at_ms = 2_000, .status = 200 };
+    gateway.setModel("zai/glm-5.2-fast");
+    gateway.setProvider("gateway");
+    diagnostics.recordNetworkCall(gateway);
+    var search: diagnostics.NetworkCall = .{ .kind = .web_search, .started_at_ms = 3_000, .status = 200 };
+    search.setModel("gateway/native-search-worker");
+    diagnostics.recordNetworkCall(search);
+
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeNetwork(&w.records);
+    try writeNetworkProblems(&w.records);
+    var trace = try w.trace();
+    defer trace.deinit();
+
+    const first = try trace.nth("network_call", 0);
+    try std.testing.expectEqualStrings("gateway", try testString(first, "kind"));
+    try std.testing.expectEqualStrings("google", try testString(first, "provider"));
+    const second = try trace.nth("network_call", 1);
+    try std.testing.expectEqualStrings("gateway", try testString(second, "kind"));
+    try std.testing.expectEqualStrings("gateway", try testString(second, "provider"));
+    const third = try trace.nth("network_call", 2);
+    try std.testing.expectEqualStrings("web_search", try testString(third, "kind"));
+    try expectAbsent(third, "provider");
+    // The kept failure and its problem carry the same field.
+    try std.testing.expectEqualStrings("google", try testString(try trace.one("failed_network_call"), "provider"));
+    const problem_call = try testObject(try trace.one("problem"), "call");
+    try std.testing.expectEqualStrings("google", try testString(problem_call, "provider"));
 }
 
 test "trace network keeps a failed call after later calls fill the window" {
@@ -7081,6 +7176,31 @@ test "trace last shutdown reads a report or says why it cannot" {
     try std.testing.expectEqualStrings("exit", try testString(stages[2].object, "name"));
 }
 
+test "trace failed calls and in-flight arguments mask a secret that a line break splits" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    const key = "sk-ant-api03-" ++ text_utils.repeat("A", 40);
+    recordTraceTestRun(
+        "call_split",
+        "{\"action\":\"run\",\"command\":\"echo " ++ key ++ "\\nLEAKFAILARG777\"}",
+        "FAIL_OUT " ++ key ++ "\nLEAKFAILRES666\n",
+    );
+    const history = [_]types.HistoryTurn{.{ .interrupted = .{
+        .user = .{ .text = @constCast("go") },
+        .tool_call = .{ .id = "call_2", .name = "shell", .arguments_json = "{\"command\":\"echo " ++ key ++ "\\nLEAKINFLIGHT222\"}" },
+        .completed_tool_names = &.{},
+    } }};
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeToolCalls(&w.records, &.{}, null);
+    try writeInterruptedTurn(&w.records, &history);
+    var trace = try w.trace();
+    defer trace.deinit();
+    try std.testing.expectEqual(@as(usize, 1), trace.count("failed_tool_call"));
+    try expectNotIn(w.out.written(), "LEAK");
+    try expectNotIn(w.out.written(), "AAAA");
+}
+
 test "trace interrupted turn keeps the in-flight tool and masks its arguments" {
     var args_buf: [tool_args_max_bytes + 40]u8 = @splat('x');
     const secret = "{\"command\":\"PASSWORD=abcdefghijklmnop make\",\"pad\":\"";
@@ -7193,6 +7313,29 @@ test "trace permissions and MCP servers become records with errors masked" {
     var bare_trace = try bare.trace();
     defer bare_trace.deinit();
     try std.testing.expectEqual(@as(i64, 0), try testInt(try bare_trace.one("runtime_context"), "mcp_servers"));
+}
+
+test "trace permission grants mask the secrets in an always-approved command" {
+    const bearer = "TraceGrantBearer1234567890abcdef";
+    const api_key = "sk-ant-api03-TraceGrantKey1234567890abcdef";
+    const command = "curl -H 'Authorization: Bearer " ++ bearer ++ "' -H 'x-api-key: " ++ api_key ++ "' https://example.com";
+    const grants = [_]types.PermissionGrant{
+        .{ .tool_name = @constCast("shell"), .target_path = @constCast(command), .shell_epoch = 0 },
+    };
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writePermissions(&w.records, &grants);
+    var trace = try w.trace();
+    defer trace.deinit();
+
+    try expectNotIn(w.out.written(), bearer);
+    try expectNotIn(w.out.written(), api_key);
+    const grant = try trace.one("permission_grant");
+    try std.testing.expectEqualStrings("shell", try testString(grant, "tool"));
+    try std.testing.expectEqualStrings(
+        "curl -H 'Authorization: [redacted]' -H 'x-api-key: [redacted]' https://example.com",
+        try testString(grant, "target"),
+    );
 }
 
 test "trace lists how MCP sign-ins ended and names the newest reason for a server that needs a login" {

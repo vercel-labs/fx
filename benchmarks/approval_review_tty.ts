@@ -493,9 +493,20 @@ try {
     );
     const openWallMs = performance.now() - openStarted;
     assert(approvalPane.includes("approval-profile.txt"), `cycle ${cycle} missing file identity`);
-    const openFrames = readTapeFrames(tapePath);
-    const firstPaint = tapeLatency(openFrames, frameStart, 2, "Permission needed");
-    const ready = tapeLatency(openFrames, frameStart, 2, "Apply this change?");
+    const firstPaint = await waitForTapeLatency(
+      tapePath,
+      frameStart,
+      2,
+      "Permission needed",
+      TIMEOUT_MS,
+    );
+    const ready = await waitForTapeLatency(
+      tapePath,
+      frameStart,
+      2,
+      "Apply this change?",
+      TIMEOUT_MS,
+    );
     appendJson(samplesPath, {
       kind: "sample",
       run: cycle,
@@ -528,8 +539,7 @@ try {
       TIMEOUT_MS,
       `cycle ${cycle} navigation repaint`,
     );
-    const navFrames = readTapeFrames(tapePath);
-    const navigation = tapeLatency(navFrames, navStart, 2);
+    const navigation = await waitForTapeLatency(tapePath, navStart, 2, undefined, TIMEOUT_MS);
     appendJson(samplesPath, {
       kind: "sample",
       run: cycle,
@@ -634,9 +644,14 @@ try {
     );
     await waitForPane(session, hasEmptyComposer, TIMEOUT_MS, "composer");
     const decisionWallMs = performance.now() - decisionWallStarted;
-    const decisionFrames = readTapeFrames(tapePath);
-    const close = tapeLatency(decisionFrames, decisionStart, 2, "\u001b[?1049l");
-    const completion = tapeLatencyToLastOutput(decisionFrames, decisionStart, 2);
+    const close = await waitForTapeLatency(
+      tapePath,
+      decisionStart,
+      2,
+      "\u001b[?1049l",
+      TIMEOUT_MS,
+    );
+    const completion = tapeLatencyToLastOutput(readTapeFrames(tapePath), decisionStart, 2);
     appendJson(samplesPath, {
       kind: "sample",
       run: cycle,
