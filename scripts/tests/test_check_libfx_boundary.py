@@ -71,6 +71,15 @@ class CheckLibfxBoundaryTests(unittest.TestCase):
         )
         self.assertEqual([("src/acp/server.zig", "src/core/app/app_lifecycle.zig")], [(c.source, c.target) for c in found])
 
+    def test_the_cli_folder_is_banned_too(self) -> None:
+        found = self.crossings(
+            {
+                "src/acp/server.zig": 'const acp_runner = @import("../core/cli/acp_runner.zig");\n',
+                "src/core/cli/acp_runner.zig": "",
+            }
+        )
+        self.assertEqual([("src/acp/server.zig", "src/core/cli/acp_runner.zig")], [(c.source, c.target) for c in found])
+
     def test_an_import_in_a_test_block_counts(self) -> None:
         found = self.crossings(
             {
@@ -150,7 +159,7 @@ class CheckLibfxBoundaryTests(unittest.TestCase):
         self.assertIn("src/acp/server.zig:1 imports src/core/app/app.zig", stderr.getvalue())
         self.assertIn("reached by src/wasm_core_main.zig -> src/acp/server.zig", stderr.getvalue())
 
-    def test_this_repository_keeps_libfx_out_of_the_terminal_app(self) -> None:
+    def test_this_repository_keeps_libfx_out_of_the_terminal_app_and_the_cli(self) -> None:
         self.assertEqual([], check_libfx_boundary.crossings(REPO_ROOT))
 
 
