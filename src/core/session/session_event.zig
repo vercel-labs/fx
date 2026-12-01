@@ -9,6 +9,7 @@ const context_limits = @import("../config/context_limits.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const json_decode = @import("../shared/json_decode.zig");
+const durable_model = @import("../shared/durable_model.zig");
 
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -490,12 +491,18 @@ fn validateModelCallRecord(record: types.ModelCallRecord) ConversationTransition
     if (record.after_tool_step_count > max_model_call_step or record.after_steering_count > max_model_call_step) {
         return rejectInvalidConversationEvent("model-call-step");
     }
-    if (!types.validModelCallText(record.provider) or !types.validModelCallText(record.model)) {
-        return rejectInvalidConversationEvent("model-call-identity");
-    }
+    if (!types.validModelCallText(record.provider)) return rejectInvalidConversationEvent("model-call-identity");
+    if (!types.validModelCallModel(record.model)) return rejectInvalidConversationEvent("model-call-model");
     inline for (.{ record.served_by, record.served_model, record.generation_id, record.finish, record.failure }) |text| {
         if (text) |value| if (!types.validModelCallText(value)) return rejectInvalidConversationEvent("model-call-text");
     }
+}
+
+/// Whether a session reads `record` back, so a save writes only records it
+/// can read. The save uses the same check as the read.
+pub fn modelCallRecordReadable(record: types.ModelCallRecord) bool {
+    validateModelCallRecord(record) catch return false;
+    return true;
 }
 
 pub fn validateConversationEventShape(event: ConversationEvent, schema_version: u8) ConversationTransitionError!void {
@@ -3372,6 +3379,30 @@ fn identifier(seed: u8) Identifier {
     var value: Identifier = undefined;
     for (&value, 0..) |*byte, i| byte.* = seed +% @as(u8, @intCast(i));
     return value;
+}
+
+test "a model call record keeps a model ID up to the model ID bound, edge spaces included, and refuses a control byte or a longer one" {
+    const base: types.ModelCallRecord = .{ .at_ms = 1, .provider = "local", .model = "gpt-4o" };
+    inline for (.{ 1, 256, 257, 300, durable_model.max_bytes }) |length| {
+        var record = base;
+        record.model = text_utils.repeat("m", length);
+        try validateConversationEventShape(.{ .model_call = record }, conversation_schema_version);
+    }
+    // An older fx saved a model with edge spaces, so it must still read back.
+    for ([_][]const u8{ " leading", "trailing " }) |model| {
+        var record = base;
+        record.model = model;
+        try validateConversationEventShape(.{ .model_call = record }, conversation_schema_version);
+    }
+    const refused = [_][]const u8{ text_utils.repeat("m", durable_model.max_bytes + 1), "bad\x1b[2J" };
+    for (refused) |model| {
+        var record = base;
+        record.model = model;
+        try std.testing.expectError(error.InvalidConversationEvent, validateConversationEventShape(.{ .model_call = record }, conversation_schema_version));
+    }
+    var long_provider = base;
+    long_provider.provider = text_utils.repeat("p", types.model_call_text_max_bytes + 1);
+    try std.testing.expectError(error.InvalidConversationEvent, validateConversationEventShape(.{ .model_call = long_provider }, conversation_schema_version));
 }
 
 test "conversation transition validates sequence tool identity and checkpoint safety" {
