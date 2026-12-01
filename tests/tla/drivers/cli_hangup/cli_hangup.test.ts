@@ -875,3 +875,55 @@ describe.skipIf(!PYTHON)("fx login vercel wait on a live pty", () => {
     }
   }, 30_000);
 });
+
+// The terminal hangs up while fx waits for the model, and the answer then
+// streams a line that is not finished yet, here an open bold span. Such a line
+// reaches the screen as a provisional tail, and the hang-up must end the run
+// quietly, not crash it.
+describe.skipIf(!PYTHON)("fx ask answer that streams after a hang-up", () => {
+  test("fx ask whose terminal hangs up before an unfinished line streams ends quietly with 129", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-ask-tail-hangup-")));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    let releaseReply!: () => void;
+    const replyGate = new Promise<void>((resolve) => {
+      releaseReply = resolve;
+    });
+    const gateway = startDynamicFakeGateway(async () => {
+      await replyGate;
+      return fakeGatewaySse([
+        { type: "text-delta", id: "answer_1", delta: "An answer with **bold" },
+        { type: "text-delta", id: "answer_1", delta: " text still open" },
+        { type: "text-delta", id: "answer_1", delta: " and more words" },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 2 }, outputTokens: { total: 10 } } },
+      ]);
+    });
+    try {
+      const observed = await runPty({
+        mode: "ask_stream",
+        argv: ["ask", "--no-save", "Reply."],
+        cwd: workspace,
+        needle: "Thinking",
+        onPtyClosed: () => releaseReply(),
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "drv-key",
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_TEST_SKIP_ONBOARDING: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        },
+      });
+      expect(observed).toEqual({ status: 129, stderr: "" });
+    } finally {
+      releaseReply();
+      gateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+});

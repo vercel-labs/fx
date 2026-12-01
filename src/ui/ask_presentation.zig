@@ -184,10 +184,8 @@ pub const Runtime = struct {
         const self: *Runtime = @ptrCast(@alignCast(raw));
         self.lock();
         defer self.unlock();
-        self.checkPendingError() catch |err| {
-            assistant_presentation.freeEventSlice(alloc, events);
-            return err;
-        };
+        // On an error `events` stays the caller's, as `SemanticPresentationSink.assistant_tail` says.
+        try self.checkPendingError();
         const id = self.shell.stageAssistantTail(alloc, events);
         self.shell.applyStagedAssistantTail(self.alloc, id);
         self.render() catch |err| self.rememberFailure(err);
@@ -852,6 +850,47 @@ test "ask presentation retains a streaming write failure until finish" {
     };
     const write_err = observed orelse return error.TestExpectedError;
     try std.testing.expectError(write_err, runtime.finish());
+}
+
+test "ask presentation leaves a refused tail's events to the caller after a write failure" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const output = try tmp.dir.createFile(std.testing.io, "ask-tail-failure.log", .{ .read = true });
+
+    var runtime = try Runtime.initConfigured(
+        alloc,
+        .{ .model = "openai/gpt-5" },
+        false,
+        output,
+        zeroFooterLayout(.{
+            .rows = 12,
+            .cols = 48,
+            .content_bottom = 12,
+            .divider_top_row = 12,
+            .input_row = 12,
+            .divider_bottom_row = 12,
+            .hint_row = 12,
+        }),
+        .{ .row = 1, .col = 1 },
+        true,
+    );
+    defer runtime.deinit();
+    output.close(io_mod.getIo());
+
+    var observed: ?anyerror = null;
+    runtime.pushText("answer\n") catch |err| {
+        observed = err;
+    };
+    const write_err = observed orelse return error.TestExpectedError;
+
+    // The stream frees the events itself when the sink fails, so the sink must not.
+    const events = try alloc.alloc(assistant_presentation.Event, 1);
+    events[0] = .{ .text = try alloc.dupe(u8, "tail after the hang-up") };
+    const sink = runtime.semanticSink();
+    try std.testing.expectError(write_err, sink.assistant_tail.?(sink.ctx, alloc, events));
+    assistant_presentation.freeEventSlice(alloc, events);
+    try std.testing.expectEqual(@as(usize, 0), runtime.shell.assistant_tail.items.len);
 }
 
 fn testShadowContains(alloc: Allocator, runtime: *const Runtime, needle: []const u8) !bool {
