@@ -414,7 +414,7 @@ async function startFx(
   launchArgs: string[] = [],
 ): Promise<TmuxSession> {
   return TmuxSession.create({
-    cmd: [FX_BIN, ...launchArgs, ...(resumeId ? ["--resume", `'${resumeId}'`] : [])].join(" "),
+    cmd: [FX_BIN, ...launchArgs, ...(resumeId ? ["--resume", resumeId] : [])].map(shellQuote).join(" "),
     cwd,
     env: {
       HOME: testHome,
