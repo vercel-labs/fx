@@ -15,6 +15,7 @@ import {
   tmuxAvailable,
   turnSettled,
   hasEmptyComposer,
+  shellQuote,
 } from "./tmux-helpers";
 
 // One fx process hosting several identical fx instances: each has its own
@@ -218,7 +219,7 @@ async function withHost(
   let session: TmuxSession | null = null;
   try {
     session = await TmuxSession.create({
-      cmd: options.args ? `${JSON.stringify(FX_BIN)} ${options.args}` : FX_BIN,
+      cmd: options.args ? `${JSON.stringify(FX_BIN)} ${options.args}` : shellQuote(FX_BIN),
       cwd: workspace,
       env: {
         HOME: home,

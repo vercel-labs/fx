@@ -24,6 +24,7 @@ import {
   TmuxSession,
   tmuxAvailable,
   turnSettled,
+  shellQuote,
 } from "./tmux-helpers";
 
 const HAS_TMUX = tmuxAvailable();
@@ -142,7 +143,7 @@ async function startFx(
   }
 
   session = await TmuxSession.create({
-    cmd: FX_BIN,
+    cmd: shellQuote(FX_BIN),
     cwd: workspace,
     env: {
       HOME: home,
@@ -880,7 +881,7 @@ tmuxTest(
     pasteLines.push("", "- PENDING_PROBE_LAST_LINE");
 
     session = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       cwd: workspace,
       width: 168,
       height: 75,

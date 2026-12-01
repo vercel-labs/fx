@@ -18,6 +18,7 @@ import {
   tmuxAvailable,
   turnSettled,
   hasEmptyComposer,
+  shellQuote,
 } from "./tmux-helpers";
 import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
@@ -639,7 +640,7 @@ async function withFx(
   switchTrace = env.FX_TRACE_LOG ?? join(home, "fx-trace.log");
   const launch = async (args = "") => {
     const session = await TmuxSession.create({
-      cmd: args ? `${JSON.stringify(FX_BIN)} ${args}` : FX_BIN,
+      cmd: args ? `${JSON.stringify(FX_BIN)} ${args}` : shellQuote(FX_BIN),
       cwd: workspace,
       stderrPath,
       env: {

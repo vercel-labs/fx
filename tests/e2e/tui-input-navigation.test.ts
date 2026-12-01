@@ -17,6 +17,7 @@ import {
   fakeGatewayFinalText,
   hasEmptyComposer,
   isComposerLine,
+  lastComposerLine,
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
@@ -83,8 +84,8 @@ async function startFx(
   }
   const active = await TmuxSession.create({
     cmd: withGateway
-      ? FX_BIN
-      : `env -u AI_GATEWAY_API_KEY -u VERCEL_OIDC_TOKEN FX_DISABLE_KEYCHAIN=1 FX_TEST_SKIP_ONBOARDING=1 ${FX_BIN}`,
+      ? shellQuote(FX_BIN)
+      : `env -u AI_GATEWAY_API_KEY -u VERCEL_OIDC_TOKEN FX_DISABLE_KEYCHAIN=1 FX_TEST_SKIP_ONBOARDING=1 ${shellQuote(FX_BIN)}`,
     env: {
       HOME: testHome,
       ...(gateway
@@ -1266,7 +1267,7 @@ tmuxTest(
     );
     gateway = localGateway;
     const active = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       cwd: workspace,
       env: {
         HOME: testHome,
@@ -1432,7 +1433,7 @@ tmuxTest(
     );
     gateway = localGateway;
     const active = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       env: {
         HOME: testHome,
         AI_GATEWAY_API_KEY: "fake-repeated-image-key",
@@ -1464,7 +1465,7 @@ tmuxTest(
     expect(localGateway.requests).toHaveLength(0);
 
     const attachedGrid = await active.capturePaneGrid();
-    const attachedComposer = attachedGrid.filter(isComposerLine).at(-1);
+    const attachedComposer = lastComposerLine(attachedGrid.join("\n"));
     expect(attachedComposer).toBeDefined();
     expect(attachedComposer).toContain("[Image 1]");
     expect(attachedComposer).toContain("[Image 2]");
@@ -1502,7 +1503,7 @@ tmuxTest(
     expect(fullScrollback.match(/describe both/g) ?? []).toHaveLength(1);
 
     const finalGrid = await active.capturePaneGrid();
-    const finalComposer = finalGrid.filter(isComposerLine).at(-1);
+    const finalComposer = lastComposerLine(finalGrid.join("\n"));
     expect(finalComposer).toBeDefined();
     expect(finalComposer).not.toContain("[Image 1]");
     expect(finalComposer).not.toContain("[Image 2]");
@@ -1543,7 +1544,7 @@ tmuxTest(
     );
     gateway = localGateway;
     const active = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       env: {
         HOME: testHome,
         AI_GATEWAY_API_KEY: "fake-image-id-key",
@@ -1573,7 +1574,7 @@ tmuxTest(
     await active.waitForPane((pane) => pane.includes("[Image 2]"), READY_TIMEOUT);
 
     const attachedGrid = await active.capturePaneGrid();
-    const attachedComposer = attachedGrid.filter(isComposerLine).at(-1);
+    const attachedComposer = lastComposerLine(attachedGrid.join("\n"));
     expect(attachedComposer).toBeDefined();
     expect(attachedComposer).toContain("[Image 2]");
     expect(attachedComposer).not.toContain("[Image 1]");
@@ -1635,7 +1636,7 @@ tmuxTest(
     );
     gateway = localGateway;
     const active = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       env: {
         HOME: testHome,
         AI_GATEWAY_API_KEY: "fake-image-yank-key",
@@ -1705,7 +1706,7 @@ tmuxTest(
     );
     gateway = localGateway;
     const active = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       env: {
         HOME: testHome,
         AI_GATEWAY_API_KEY: "fake-pending-image-key",
@@ -1743,7 +1744,7 @@ tmuxTest(
     await active.waitForPane((pane) => pane.includes("cleared pending images"), READY_TIMEOUT);
     expect(localGateway.requests).toHaveLength(0);
     const clearedGrid = await active.capturePaneGrid();
-    const currentComposer = clearedGrid.filter(isComposerLine).at(-1);
+    const currentComposer = lastComposerLine(clearedGrid.join("\n"));
     expect(currentComposer).toBeDefined();
     expect(currentComposer).not.toContain("[Image 1]");
 
@@ -1823,7 +1824,7 @@ tmuxTest(
     ]);
     gateway = localGateway;
     const active = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       env: {
         HOME: testHome,
         AI_GATEWAY_API_KEY: "fake-current-rail-key",

@@ -10,7 +10,7 @@ import {
   unsignedFunctionCallError,
   unsignedFunctionCallResponse,
 } from "./gemini-review-fake";
-import { TmuxSession, tmuxAvailable } from "./tmux-helpers";
+import { TmuxSession, tmuxAvailable, shellQuote } from "./tmux-helpers";
 import { waitForNewTraceReport } from "./trace-report";
 
 const TIMEOUT = 30_000;
@@ -542,7 +542,7 @@ describe("Google provider (Gemini API key)", () => {
     const stderrPath = join(f.root, "google-trace-stderr.log");
     writeFileSync(stderrPath, "");
     const session = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       cwd: f.workspace,
       env: { ...f.env, FX_PROVIDER: "google", TMPDIR: f.root },
       stderrPath,
