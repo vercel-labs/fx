@@ -1,4 +1,5 @@
 const std = @import("std");
+const command_router = @import("../core/slash_commands/command_router.zig");
 const command_specs = @import("../core/slash_commands/command_specs.zig");
 
 const Allocator = std.mem.Allocator;
@@ -865,6 +866,13 @@ pub const slash_specs = [_]SlashSpec{
 };
 
 pub const slash_registry = SlashRegistry{ .commands = slash_specs[0..] };
+
+/// Whether a personal shortcut may bind this fx command line: the same command-kind
+/// rule the key press applies. A refused command is refused when the profile loads,
+/// when `fx config` writes it, and again when its key is pressed.
+pub fn shortcutMayBind(command: []const u8) bool {
+    return command_router.chordCommandRoute(command_router.parse(slash_registry, command)) != .refuse;
+}
 
 pub fn matchesSlashExact(cmd: []const u8, kind: SlashKind) bool {
     return command_specs.matchesSlashExact(slash_registry, cmd, kind);
