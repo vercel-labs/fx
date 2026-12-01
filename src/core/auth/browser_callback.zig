@@ -1,6 +1,8 @@
 const std = @import("std");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const poll_once = @import("../shared/poll_once.zig");
+const signal_storm = @import("../shared/testing_signal_storm.zig");
 const secret = @import("secret.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 
@@ -205,10 +207,13 @@ fn requestReadable(
             .events = std.posix.POLL.IN,
             .revents = 0,
         }};
-        const ready = try std.posix.poll(&fds, wait_ms);
+        const outcome = try poll_once.pollOnce(&fds, wait_ms);
         if (cancel_flag.cancelled()) return error.Cancelled;
-        if (ready != 0) return true;
-        if (remaining_ms <= 0) return false;
+        switch (outcome) {
+            .ready => return true,
+            .interrupted => continue,
+            .timed_out => if (remaining_ms <= 0) return false,
+        }
     }
 }
 
@@ -277,7 +282,8 @@ fn readRequest(
         const length = std.fmt.parseInt(usize, length_header, 10) catch return error.InvalidOAuthCallbackRequest;
         if (length == 0 or length > 8192) return error.OAuthCallbackRequestTooLarge;
         const body = try alloc.alloc(u8, length);
-        defer alloc.free(body);
+        // The body holds the authorization code.
+        defer secret.zeroAndFree(alloc, body);
         for (body) |*byte| {
             if (reader.interface.bufferedLen() == 0 and !try requestReadable(stream.socket.handle, cancel_flag, deadline_ms)) return null;
             byte.* = reader.interface.takeByte() catch return error.InvalidOAuthCallbackRequest;
@@ -618,6 +624,26 @@ const HeldPreconnectProbe = struct {
     }
 };
 
+test "an idle callback connection keeps its deadline while signals interrupt the wait" {
+    var handles: [2]std.posix.fd_t = undefined;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &handles) != 0) return error.SocketPairFailed;
+    defer for (handles) |fd| {
+        _ = std.c.close(fd);
+    };
+    var cancel_flag = std.atomic.Value(bool).init(false);
+
+    var storm: signal_storm.Storm = .{};
+    try storm.start();
+    defer storm.stop();
+    const started_ms = io_mod.milliTimestamp();
+    try std.testing.expect(!try requestReadable(handles[0], .{ .caller = &cancel_flag }, started_ms + 300));
+    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
+    std.testing.expect(elapsed_ms < 1_000) catch |err| {
+        std.debug.print("the request wait took {d} ms against its 300 ms deadline\n", .{elapsed_ms});
+        return err;
+    };
+}
+
 test "browser callback outruns an idle preconnect held open" {
     var listener = try bindTestListener();
     defer listener.deinit(io_mod.getIo());
@@ -685,7 +711,8 @@ test "browser callback cancels while an idle preconnect is open" {
 
 test "browser callback survives unrelated requests before the redirect" {
     var listener = try bindTestListener();
-    defer listener.deinit(io_mod.getIo());
+    var listener_open = true;
+    defer if (listener_open) listener.deinit(io_mod.getIo());
     const port = listener.socket.address.getPort();
 
     const requests = [_][]const u8{
@@ -696,7 +723,14 @@ test "browser callback survives unrelated requests before the redirect" {
     };
     const probe = CallbackProbe{ .port = port, .requests = &requests };
     const thread = try std.Thread.spawn(.{}, CallbackProbe.run, .{probe});
-    defer thread.join();
+    // A probe that connects after `await` gave up waits for an answer
+    // forever. Closing the listener first refuses or resets that connection,
+    // so the join ends.
+    defer {
+        listener.deinit(io_mod.getIo());
+        listener_open = false;
+        thread.join();
+    }
 
     var cancel_flag = std.atomic.Value(bool).init(false);
     var accepted = (try await(
@@ -785,13 +819,8 @@ const CorsCallbackProbe = struct {
 
         var read_buffer: [1024]u8 = undefined;
         var reader = stream.reader(io, &read_buffer);
-        var total: usize = 0;
-        while (total < response.len) {
-            const read_len = reader.interface.readSliceShort(response[total..]) catch return null;
-            if (read_len == 0) break;
-            total += read_len;
-        }
-        return total;
+        // `readSliceShort` reads until `response` is full or the stream ends.
+        return reader.interface.readSliceShort(response) catch return null;
     }
 
     fn markFailed(self: *CorsCallbackProbe) void {
@@ -801,28 +830,37 @@ const CorsCallbackProbe = struct {
 
 test "browser callback permits the xAI CORS private-network preflight" {
     var listener = try bindTestListener();
-    defer listener.deinit(io_mod.getIo());
+    var listener_open = true;
+    defer if (listener_open) listener.deinit(io_mod.getIo());
 
     var probe = CorsCallbackProbe{ .port = listener.socket.address.getPort() };
-    const thread = try std.Thread.spawn(.{}, CorsCallbackProbe.run, .{&probe});
+    // The probe's thread ends with this block, so the checks below read
+    // what it wrote only after it is gone, and an early return never leaves
+    // it running with a pointer to `probe`.
+    {
+        const thread = try std.Thread.spawn(.{}, CorsCallbackProbe.run, .{&probe});
+        // A probe that connects after `await` gave up waits for an answer
+        // forever. Closing the listener first refuses or resets that
+        // connection, so the join ends.
+        defer {
+            listener.deinit(io_mod.getIo());
+            listener_open = false;
+            thread.join();
+        }
 
-    var cancel_flag = std.atomic.Value(bool).init(false);
-    var accepted = (try await(
-        TestCallback,
-        parseTestCallback,
-        std.testing.allocator,
-        &listener,
-        null,
-        &cancel_flag,
-        "https://accounts.x.ai",
-    )) orelse return error.CallbackNeverArrived;
-    accepted.respond(.ok) catch |err| {
-        accepted.deinit();
-        thread.join();
-        return err;
-    };
-    accepted.deinit();
-    thread.join();
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var accepted = (try await(
+            TestCallback,
+            parseTestCallback,
+            std.testing.allocator,
+            &listener,
+            null,
+            &cancel_flag,
+            "https://accounts.x.ai",
+        )) orelse return error.CallbackNeverArrived;
+        defer accepted.deinit();
+        try accepted.respond(.ok);
+    }
 
     try std.testing.expect(!probe.failed);
     const preflight = probe.preflight_response[0..probe.preflight_len];
@@ -853,5 +891,49 @@ test "a callback request gives its target back without the authorization code" {
         .target = try alloc.dupe(u8, "/callback?code=AUTH_CODE_MARK&state=s"),
     };
     request.deinit(alloc);
+    try scan.expectWiped();
+}
+
+test "a form callback gives back no block that still holds the authorization code" {
+    // Safe build modes overwrite every block `free` gives back, so the request
+    // body's wipe shows only in ReleaseFast and ReleaseSmall builds. The
+    // decoded code shrinks by realloc, which shows in every mode.
+    const oauth = @import("oauth.zig");
+    var listener = try bindTestListener();
+    var listener_open = true;
+    defer if (listener_open) listener.deinit(io_mod.getIo());
+    const port = listener.socket.address.getPort();
+    const origin = "https://fx.sh";
+    const body = "state=S1&code=AUTH_CODE_MARK%2Bplus";
+    var request_buf: [512]u8 = undefined;
+    const request = try std.mem.print(&request_buf, "POST /slack/oauth/callback HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: {s}\r\n" ++
+        "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {d}\r\n\r\n{s}", .{ port, origin, body.len, body });
+    const requests = [_][]const u8{request};
+    const probe = CallbackProbe{ .port = port, .requests = &requests };
+    const thread = try std.Thread.spawn(.{}, CallbackProbe.run, .{probe});
+    // A probe that connects after `await_form` gave up waits for an answer
+    // forever. Closing the listener first refuses or resets that connection,
+    // so the join ends.
+    defer {
+        listener.deinit(io_mod.getIo());
+        listener_open = false;
+        thread.join();
+    }
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "AUTH_CODE_MARK" };
+    const alloc = scan.allocator();
+    var context: oauth.FormCallbackContext = .{
+        .expected_state = "S1",
+        .invalid_error = error.InvalidTestFormCallback,
+        .max_value_bytes = 256,
+    };
+    {
+        var accepted = (try await_form(oauth.FormCallback, oauth.parseFormCallback, alloc, &listener, &context, null, null, origin)) orelse
+            return error.CallbackNeverArrived;
+        defer accepted.deinit();
+        defer accepted.callback.deinit(alloc);
+        try accepted.respond(.ok);
+        try std.testing.expectEqualStrings("AUTH_CODE_MARK+plus", accepted.callback.code.?);
+    }
     try scan.expectWiped();
 }

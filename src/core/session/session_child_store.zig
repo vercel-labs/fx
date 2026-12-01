@@ -198,13 +198,7 @@ pub const ManagedFile = struct {
         var read_buf: [8192]u8 = undefined;
         var reader = self.impl.file.reader(io_mod.getIo(), &read_buf);
         try reader.seekTo(start);
-        var total: usize = 0;
-        while (total < out.len) {
-            const read_len = try reader.interface.readSliceShort(out[total..]);
-            if (read_len == 0) break;
-            total += read_len;
-        }
-        return total;
+        return reader.interface.readSliceShort(out);
     }
 
     pub fn relativeName(self: ManagedFile) []const u8 {
@@ -1864,6 +1858,38 @@ test "retained route handle contains pathname swaps" {
         .{},
     );
     try std.testing.expectEqual(std.Io.File.Kind.file, contained.kind);
+}
+
+test "FXC-2597: readRangeInto returns each chunk edge size exactly" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var session = try openTestSession(alloc, &tmp);
+    defer session.dir.close(io_mod.getIo());
+    defer alloc.free(session.display_path);
+    var capability = try SessionChildCapability.initForTesting(
+        alloc,
+        session.dir,
+        session.display_path,
+        .writable,
+        .{},
+    );
+    defer capability.deinit();
+
+    var out: [8193]u8 = undefined;
+    const sizes = [_]usize{ 0, 8191, 8192, 8193 };
+    for (sizes) |size| {
+        const bytes = try alloc.alloc(u8, size);
+        defer alloc.free(bytes);
+        @memset(bytes, 'r');
+        var written = try capability.atomicReplace(alloc, .tool_results, "edge.json", bytes);
+        written.deinit(alloc);
+        var file = try capability.openFileReadOnly(alloc, .tool_results, "edge.json");
+        defer file.deinit();
+        const got = try file.readRangeInto(0, &out);
+        try std.testing.expectEqual(size, got);
+        try std.testing.expectEqualSlices(u8, bytes, out[0..got]);
+    }
 }
 
 test "read only capability leaves every missing fixed route absent" {

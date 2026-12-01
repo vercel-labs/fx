@@ -42,7 +42,9 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          cache-key: ci-unit-ReleaseSafe
+          # Main saves the unit test cache per shard; the shard with index 0
+          # runs zig build test, the widest build.
+          cache-key: ci-unit-ReleaseSafe-0
 
       # The session manager's tests take a minute, so their races are always
       # reported, even if the fx tests below run out of time.

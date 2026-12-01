@@ -5,8 +5,8 @@
 (* waitForSend, and its ticker while a send is on the wire). The constants *)
 (* are small: Ceiling stands for the 30-second cap on every wait,          *)
 (* SendTicks for how long an answer may take once a send is on the wire,   *)
-(* HandoffTicks for how long a resend shows its retry status before fx's   *)
-(* thinking row takes the line back, HealTicks for how soon a request     *)
+(* HandoffTicks for how long the planted handoff defect shows a resend's  *)
+(* retry status, HealTicks for how soon a request                         *)
 (* must end once the world is healthy, and PollTicks for how long a wait   *)
 (* for a sign-in lasts before the module resends by itself.                *)
 (*                                                                         *)
@@ -21,7 +21,7 @@ EXTENDS Recovery
 CONSTANTS
     Ceiling,     \* the longest wait, in ticks (recovery.zig backoff_ms cap)
     SendTicks,   \* ticks a send may stay on the wire before its answer
-    HandoffTicks,\* ticks a resend shows its retry status (recovery.zig handoff_ms)
+    HandoffTicks,\* ticks the planted handoff defect shows a resend's retry status
     HealTicks,   \* ticks of a healthy world within which the request ends
     PollTicks    \* ticks a sign-in wait lasts before it resends (recovery.zig sign_in_poll_ms)
 
@@ -48,8 +48,9 @@ TTypeOK ==
     /\ signInAge \in 0..(PollTicks + 1)
     /\ pollWaited \in BOOLEAN
 
-\* Nothing in the world is failing the request.
-Healthy == net = "up" /\ gateway = "ok" /\ ~needUser /\ ~blocked
+\* Nothing in the world is failing the request. A fallback that refuses
+\* effort updates fails it only until the module leaves them out.
+Healthy == net = "up" /\ gateway = "ok" /\ ~needUser /\ ~blocked /\ ~Refusing
 
 \* A server's Retry-After longer than the ceiling.
 LongHint == Ceiling + 1
@@ -65,7 +66,7 @@ Waits(hinted) ==
 
 \* A send planned in this step: one where none was on the wire, or a block's
 \* resend at once, which replaces the send the filter blocked.
-NewSend == inflight' /\ (~inflight \/ Blocked)
+NewSend == inflight' /\ (~inflight \/ Blocked \/ Refused)
 
 \* The module waits for a sign-in.
 SignInWait == phase = "need_user" /\ askedSignIn
@@ -90,11 +91,11 @@ Follow(A, hinted) ==
 \* The status line must change at this tick: the countdown while waiting,
 \* and the time waited while waiting for a sign-in (recovery.zig onTick).
 \* A resend's retry status holds still, and its bullet blinks like the
-\* thinking row's until HandOff.
+\* thinking row's until the answer flows.
 MustRefresh == phase = "waiting" \/ SignInWait
 
-\* This tick ends a resend's retry status: it has shown for HandoffTicks
-\* and nothing has flowed or failed.
+\* Under the planted handoff defect, this tick ends a resend's retry
+\* status: it has shown for HandoffTicks and nothing has flowed or failed.
 HandOffDue ==
     /\ phase = "working" /\ inflight /\ ~flowing /\ status = "retrying"
     /\ sendAge + 1 >= HandoffTicks
@@ -120,9 +121,9 @@ Tick ==
           THEN /\ SignInPoll
                /\ pollWaited' = (signInAge + 1 >= PollTicks)
                /\ signInAge' = 0 /\ waitLeft' = 0 /\ fresh' = TRUE
-          \* `tick` past the hand-off time: the thinking row takes the line
-          \* back. Planted defect no_handoff: the retry status stays.
-          ELSE IF HandOffDue /\ Bug # "no_handoff"
+          \* Planted defect handoff: `tick` past the hand-off time gives the
+          \* line back to the thinking row while the resend is still out.
+          ELSE IF HandOffDue /\ Bug = "handoff"
           THEN /\ HandOff
                /\ waitLeft' = 0 /\ fresh' = TRUE
                /\ signInAge' = 0 /\ UNCHANGED pollWaited
@@ -143,16 +144,17 @@ TInit ==
 \* when the sign-in fx opened closes without a new login (`sign_in_closed`).
 \* A broken gateway's answer is the one failure that may carry Retry-After.
 \* A block's resend on a host that cannot ask goes out in the same step, so
-\* its retry status must hand off like any other resend's (HandsOff).
+\* its retry status must stay like any other resend's (RetryStaysUntilAnswer).
 TNext ==
     \/ Follow(Responding, FALSE)
     \/ Follow(Respond, net = "up" /\ ~needUser /\ gateway = "broken")
-    \/ Follow(Blocked, FALSE)
+    \/ Follow(Blocked, FALSE) \/ Follow(Refused, FALSE)
     \/ Follow(Drop, FALSE) \/ Follow(StaleSocket, FALSE)
     \/ Follow(NetDown, FALSE) \/ Follow(NetUp, FALSE)
     \/ Follow(GatewayBreak, FALSE) \/ Follow(GatewayHeal, FALSE)
     \/ Follow(NeedUserFault, FALSE) \/ Follow(TroubleClears, FALSE)
     \/ Follow(FilterFault, FALSE) \/ Follow(FilterClears, FALSE)
+    \/ Follow(RefusalFault, FALSE) \/ Follow(RefusalClears, FALSE)
     \/ Follow(SignInPoll, FALSE)
     \/ Follow(Crash, FALSE) \/ Follow(Close, FALSE) \/ Follow(Relaunch, FALSE)
     \/ Follow(UserCancels, FALSE) \/ Follow(UserActs, FALSE)
@@ -172,13 +174,6 @@ WaitBounded == waitLeft <= Ceiling
 \* While fx waits to resend, the countdown changes every tick, so the row
 \* never looks dead (recovery.zig onTick).
 StatusFresh == (alive /\ ~flowing /\ MustRefresh) => fresh
-
-\* A resend's retry status gives way to fx's thinking row within
-\* HandoffTicks, so a model thinking in silence never sits under
-\* "Connection lost" (recovery.zig handoff_ms).
-HandsOff ==
-    (alive /\ phase = "working" /\ inflight /\ ~flowing /\ status = "retrying")
-        => sendAge < HandoffTicks
 
 \* Once the world is healthy, with fx running and nobody asked, the request
 \* ends within HealTicks: at most one wait at the ceiling, then one send.

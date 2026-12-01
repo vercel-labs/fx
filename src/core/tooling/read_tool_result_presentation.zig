@@ -6,6 +6,7 @@ const json_depth = @import("../shared/json_depth.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const tool_args = @import("tool_args.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
+const tool_presentation = @import("tool_presentation.zig");
 const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
@@ -457,7 +458,6 @@ const naming_arguments = [_]NamingArgument{
     .{ .tool = "read_file", .kind = .read, .field = "path" },
     .{ .tool = "grep_files", .kind = .search, .field = "pattern" },
     .{ .tool = "glob_files", .kind = .search, .field = "pattern" },
-    .{ .tool = "web_search", .kind = .search, .field = "query" },
     .{ .tool = "shell", .kind = .run, .field = "command" },
     .{ .tool = "web_fetch", .kind = .fetch, .field = "url" },
     .{ .tool = "edit_file", .kind = .edit, .field = "path" },
@@ -492,9 +492,17 @@ fn namedCall(tool: []const u8, args: std.json.ObjectMap) ?types.OpenedRecord {
         if (inner != .object or std.mem.eql(u8, run, "toolbox")) return null;
         return namedCall(run, inner.object);
     }
-    for (naming_arguments) |naming| if (std.mem.eql(u8, tool, naming.tool)) {
-        return withTarget(naming.kind, tool_args.optionalStringArg(args, naming.field) orelse return null);
-    };
+    const naming = namingArgument(tool) orelse return null;
+    return withTarget(naming.kind, tool_args.optionalStringArg(args, naming.field) orelse return null);
+}
+
+/// The argument that names a saved call of `tool`. A web search, fx's own or
+/// a provider's, such as AI Gateway's `exa_search`, is named by its query, as
+/// the search's own row is (`tool_presentation.isWebSearchName` and
+/// `isProviderSearchAlias`).
+fn namingArgument(tool: []const u8) ?NamingArgument {
+    if (tool_presentation.isWebSearchName(tool) or tool_presentation.isProviderSearchAlias(tool)) return .{ .tool = tool, .kind = .search, .field = "query" };
+    for (naming_arguments) |naming| if (std.mem.eql(u8, tool, naming.tool)) return naming;
     return null;
 }
 
@@ -543,6 +551,23 @@ test "a reopened record names its saved call by the argument that names it" {
             try std.testing.expectEqualStrings(case.target, record.?.target);
         } else {
             try std.testing.expect(record == null);
+        }
+    }
+}
+
+test "a reopened record names a provider's web search by its query, as the search's own row does" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const call_head = "Call ID: call-1\n\nArguments:\n";
+    for ([_][]const u8{ "exa_search", "perplexity_search", "parallel_search", "web_search_preview", "google_search" }) |tool| {
+        const direct = try std.mem.concat(arena, u8, &.{ "T3 ", tool, ": zig 0.17\n", call_head, "{\"query\":\"zig 0.17\"}\n\nResult:\n" });
+        const through_toolbox = try std.mem.concat(arena, u8, &.{ "T4 toolbox: ", tool, " zig 0.17\n", call_head, "{\"run\":\"", tool, "\",\"arguments\":{\"query\":\"zig 0.17\"}}\n\nResult:\n" });
+        for ([_][]const u8{ direct, through_toolbox }) |head| {
+            errdefer std.debug.print("head: {s}\n", .{head});
+            const record = (try openedRecord(arena, head)) orelse return error.TestExpectedRecord;
+            try std.testing.expectEqual(types.OpenedRecord.Kind.search, record.kind);
+            try std.testing.expectEqualStrings("zig 0.17", record.target);
         }
     }
 }

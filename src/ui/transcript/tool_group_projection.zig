@@ -1385,6 +1385,10 @@ fn skipJsonValue(json: []const u8, start: usize) ?usize {
     switch (json[start]) {
         '"' => return skipJsonString(json, start),
         '{', '[' => {
+            // Bit `d` of `arrays` is 1 when the bracket open at depth `d` is `[`.
+            // Kinds are checked for the outer 64 levels; deeper brackets only count depth.
+            const max_checked = @bitSizeOf(u64);
+            var arrays: u64 = 0;
             var depth: usize = 0;
             var index = start;
             while (index < json.len) {
@@ -1393,9 +1397,19 @@ fn skipJsonValue(json: []const u8, start: usize) ?usize {
                         index = skipJsonString(json, index) orelse return null;
                         continue;
                     },
-                    '{', '[' => depth += 1,
+                    '{', '[' => {
+                        if (depth < max_checked) {
+                            const bit = @as(u64, 1) << @intCast(depth);
+                            arrays = if (json[index] == '[') arrays | bit else arrays & ~bit;
+                        }
+                        depth += 1;
+                    },
                     '}', ']' => {
                         depth -= 1;
+                        if (depth < max_checked) {
+                            const opened_array = (arrays & (@as(u64, 1) << @intCast(depth))) != 0;
+                            if (opened_array != (json[index] == ']')) return null;
+                        }
                         if (depth == 0) return index + 1;
                     },
                     else => {},
@@ -1662,7 +1676,9 @@ const StoryTally = struct {
                     } else {
                         self.tool_opens += 1;
                     }
-                } else if (isWebSearchName(name)) {
+                } else if (tooling_presentation.isWebSearchName(name)) {
+                    // A provider's search under its own name, such as
+                    // `exa_search`, counts among the other searches.
                     self.web_searches += 1;
                 } else if (std.mem.eql(u8, name, "web_fetch")) {
                     self.web_reads += 1;
@@ -2079,13 +2095,6 @@ test "a command check row keeps one verb while its command runs" {
     defer alloc.free(sent);
     errdefer std.debug.print("sent:\n{s}\n", .{sent});
     try std.testing.expectEqualStrings("● Sent input to fx-cloud run zig build test · 2 calls ✓", std.mem.trim(u8, sent, "\n"));
-}
-
-/// fx's own web search, or a provider's that a header counts as one. A
-/// provider's search under its own tool name, such as `exa_search`, counts
-/// as a search.
-fn isWebSearchName(name: []const u8) bool {
-    return std.mem.eql(u8, name, "web_search") or std.mem.eql(u8, name, "web_search_preview") or std.mem.eql(u8, name, "google_search");
 }
 
 fn pluralWord(count: usize, singular: []const u8, plural_form: []const u8) []const u8 {
@@ -3370,7 +3379,7 @@ fn searchedOutputName(
 ) !OutputSourceName {
     if (output_sources.get(handle)) |index| {
         const tool = details[index].tool_name;
-        if (isWebSearchName(tool) or tooling_presentation.isProviderSearchAlias(tool)) return .{ .full = handle, .short = web_results_label };
+        if (tooling_presentation.isWebSearchName(tool) or tooling_presentation.isProviderSearchAlias(tool)) return .{ .full = handle, .short = web_results_label };
     }
     const name = try savedOutputName(scratch, handle, phrase_source, details, output_sources) orelse
         OutputSourceName{ .full = handle, .short = read_tool_result_presentation.savedOutputNoun(handle) };
@@ -3670,6 +3679,41 @@ test "a group that searches the web, fetches two pages, and searches the saved r
         errdefer std.debug.print("{s}:\n{s}\n", .{ case.tool, text });
         try std.testing.expectEqualStrings(case.header, firstLineForTest(text));
         try std.testing.expect(std.mem.find(u8, text, "└ Searched web results for “\"url\":\"https://agentclientprotocol.com”") != null);
+    }
+}
+
+test "a row and its Ctrl+O line show a control byte in core's status as its escape, a search's query or a command's" {
+    const alloc = std.testing.allocator;
+    // Core writes a provider search's query into its status as the model
+    // sent it, and the status keeps every byte from 0x20 up, so a C1 control
+    // reaches the row (`normalizeCanonicalStatus`).
+    const searched = TranscriptEntry{ .raw_bytes = .{ .id = 1, .bytes = "● Searched a\xc2\x9b31mred\n", .class = .tool_status } };
+    const ran = TranscriptEntry{ .raw_bytes = .{ .id = 2, .bytes = "● Ran printf a\xc2\x9b31mred\n", .class = .tool_status } };
+    // Any word of the phrase can hold one, its label too.
+    const labelled = TranscriptEntry{ .raw_bytes = .{ .id = 3, .bytes = "● Ran\xc2\x9b31m printf ok\n", .class = .tool_status } };
+    const Case = struct { entry: TranscriptEntry, detail: ToolDetailRecord, row: ?[]const u8, shown: []const u8 };
+    const cases = [_]Case{
+        .{ .entry = searched, .detail = .{ .entry_id = 1, .tool_name = @constCast("exa_search"), .activity_kind = .read, .arguments_json = @constCast("{\"query\":\"a\\u009b31mred\"}"), .outcome = .completed }, .row = "● Searched a\\u{009b}31mred", .shown = "a\\u{009b}31mred" },
+        .{ .entry = searched, .detail = .{ .entry_id = 1, .tool_name = @constCast("web_search"), .activity_kind = .read, .arguments_json = @constCast("{\"query\":\"a\\u009b31mred\"}"), .outcome = .completed }, .row = "● Searched a\\u{009b}31mred", .shown = "a\\u{009b}31mred" },
+        // A command's line colors its syntax.
+        .{ .entry = ran, .detail = storyCommandDetail(2, "{\"action\":\"run\",\"command\":\"printf a\\u009b31mred\"}", 0, null), .row = null, .shown = "a\\u{009b}31mred" },
+        // A command's row words it from the command the model sent, so only
+        // its Ctrl+O line shows core's label.
+        .{ .entry = labelled, .detail = storyCommandDetail(3, "{\"action\":\"run\",\"command\":\"printf ok\"}", 0, null), .row = null, .shown = "Ran\\u{009b}31m printf" },
+    };
+    for (cases) |case| {
+        const row = try groupTextForTest(alloc, &.{case.entry}, &.{case.detail});
+        defer alloc.free(row);
+        const line = try formatExpandedChild(alloc, case.entry, &case.detail);
+        defer alloc.free(line);
+        errdefer std.debug.print("{s}:\nrow: {f}\nCtrl+O: {f}\n", .{ case.detail.tool_name, text_utils.terminalSafe(row), text_utils.terminalSafe(line) });
+        if (case.row) |shown| try std.testing.expectEqualStrings(shown, std.mem.trim(u8, row, "\n"));
+        var scratch_state = std.heap.ArenaAllocator.init(alloc);
+        defer scratch_state.deinit();
+        for ([_][]const u8{ row, line }) |drawn| try std.testing.expect(std.mem.find(u8, drawn, "\xc2\x9b") == null);
+        // The words the terminal shows, without the syntax colors.
+        const visible = (try normalizeStatusPhrase(scratch_state.allocator(), std.mem.trim(u8, line, "\n"))).?;
+        try std.testing.expect(std.mem.find(u8, visible, case.shown) != null);
     }
 }
 
@@ -4049,6 +4093,80 @@ test "a reopened record's saved call reaches its row terminal-safe" {
             for ([_][]const u8{ "\x1b[31m", "\x07", "\x1b]8", "\x1b\\", "\x1b[2J", "\x1b[0m_", "\r" }) |sequence| {
                 try std.testing.expect(std.mem.find(u8, shown, sequence) == null);
             }
+        }
+    }
+}
+
+/// MCP tool names with a color change, a link, and a C1 control in the
+/// tool's part of the name, after `mcp_<server>_`, and the words that show
+/// each escaped.
+const escaped_mcp_tools_for_test = [_]struct { alias: []const u8, words: []const u8 }{
+    .{ .alias = "mcp_s_\x1b[31mboom", .words = "S to \\x1b[31mboom" },
+    .{ .alias = "mcp_s_\x1b]8;;https://evil.example\x07click\x1b]8;;\x07", .words = "S to \\x1b]8;;https://evil.example\\x07click\\x1b]8;;\\x07" },
+    .{ .alias = "mcp_s_\xc2\x9b31mboom", .words = "S to \\u{009b}31mboom" },
+};
+
+/// Fails when `shown` holds a raw escape from `escaped_mcp_tools_for_test`.
+fn expectNoRawMcpEscapesForTest(shown: []const u8) !void {
+    errdefer std.debug.print("shown: {f}\n", .{text_utils.terminalSafe(shown)});
+    for ([_][]const u8{ "\x1b[31m", "\x1b]8;;https", "\x07", "\xc2\x9b" }) |sequence| {
+        try std.testing.expect(std.mem.find(u8, shown, sequence) == null);
+    }
+}
+
+test "a reopened MCP record names its tool terminal-safe in its row and in Ctrl+O" {
+    const alloc = std.testing.allocator;
+    const entries = [_]TranscriptEntry{reopenEntryForTest(1, "● Opened earlier tool call T1\n")};
+    for (escaped_mcp_tools_for_test) |tool| {
+        const details = [_]ToolDetailRecord{reopenForTest(1, "{\"handle\":\"T1\"}", .completed, .{ .kind = .mcp, .target = tool.alias })};
+        const words = try std.mem.concat(alloc, u8, &.{ "Reopened earlier use of ", tool.words });
+        defer alloc.free(words);
+        const painted = try paintedGroupForTest(alloc, &entries, &details, 120);
+        defer alloc.free(painted);
+        var projection = try buildExpandedStyledInterruptible(alloc, &entries, &details, 120, null);
+        defer projection.deinit(alloc);
+        for ([_][]const u8{ painted, projection.entry_actions.items[0].override.bytes }) |shown| {
+            try expectNoRawMcpEscapesForTest(shown);
+            try std.testing.expect(std.mem.find(u8, shown, words) != null);
+        }
+    }
+}
+
+test "a reopened provider web search reads as a search for its query" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const head = "T3 exa_search: zig 0.17\nCall ID: seed-exa\n\nArguments:\n{\"query\":\"zig 0.17\"}\n\nResult:\n";
+    const saved = try read_tool_result_presentation.openedRecord(arena_state.allocator(), head);
+    const entries = [_]TranscriptEntry{reopenEntryForTest(1, "● Opened earlier tool call T3\n")};
+    const details = [_]ToolDetailRecord{reopenForTest(1, "{\"handle\":\"T3\"}", .completed, saved)};
+    const text = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings("● Reopened earlier search for \"zig 0.17\"", std.mem.trim(u8, text, "\n"));
+}
+
+test "an MCP row names a tool terminal-safe whatever its name holds, run or not" {
+    const alloc = std.testing.allocator;
+    for (escaped_mcp_tools_for_test) |tool| {
+        const Case = struct { label: []const u8, outcome: types.ToolOutcomeKind, before: []const u8, after: []const u8 };
+        for ([_]Case{
+            .{ .label = "Ran MCP ", .outcome = .completed, .before = "● Used ", .after = "" },
+            .{ .label = "Failed ", .outcome = .failed, .before = "● Couldn't use ", .after = "" },
+            .{ .label = "Denied ", .outcome = .denied, .before = "● Didn't use ", .after = " · denied" },
+        }) |case| {
+            const phrase = try std.mem.concat(alloc, u8, &.{ "● ", case.label, tool.alias, "\n" });
+            defer alloc.free(phrase);
+            const entries = [_]TranscriptEntry{.{ .raw_bytes = .{ .id = 1, .bytes = phrase, .class = .tool_status } }};
+            const details = [_]ToolDetailRecord{.{ .entry_id = 1, .tool_name = @constCast(tool.alias), .activity_kind = .mcp, .outcome = case.outcome }};
+            const text = try groupTextForTest(alloc, &entries, &details);
+            defer alloc.free(text);
+            const row = try std.mem.concat(alloc, u8, &.{ case.before, tool.words, case.after });
+            defer alloc.free(row);
+            try expectNoRawMcpEscapesForTest(text);
+            // A status line keeps no byte below 0x20 (`normalizeCanonicalStatus`),
+            // so of these only a C1 control, two bytes of UTF-8, reaches the
+            // row's words.
+            if (std.mem.find(u8, tool.alias, "\x1b") == null) try std.testing.expectEqualStrings(row, std.mem.trim(u8, text, "\n"));
         }
     }
 }
@@ -5054,7 +5172,7 @@ fn mcpToolWords(scratch: std.mem.Allocator, alias: []const u8, server: []const u
     if (words.len == 0) return null;
     const name = try scratch.dupe(u8, parts.server);
     name[0] = std.ascii.toUpper(name[0]);
-    return try std.mem.concat(scratch, u8, &.{ try terminalSafeText(scratch, name), " to ", words });
+    return try std.mem.concat(scratch, u8, &.{ try terminalSafeText(scratch, name), " to ", try terminalSafeText(scratch, words) });
 }
 
 /// An MCP tool in words from the names core gave it (`StoryRow.mcp_tool`),
@@ -5096,8 +5214,10 @@ fn mcpRowWords(scratch: std.mem.Allocator, alias: []const u8, row: *const StoryR
 }
 
 /// A tool's name as lower-case words: "read thread" for read_thread, and
-/// "get issue" for getIssue. An alias holds only letters, digits, "_", and
-/// "-" (`isIdentifierByte` in src/core/mcp/tool_names.zig).
+/// "get issue" for getIssue. Core's aliases hold only letters, digits, "_",
+/// and "-" (`isIdentifierByte` in src/core/mcp/tool_names.zig), but a name a
+/// model sent or a session saved may hold any byte, so callers make the
+/// words terminal-safe.
 fn toolNameWords(scratch: std.mem.Allocator, name: []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (name, 0..) |byte, index| {
@@ -5909,7 +6029,7 @@ fn storyRowText(scratch: std.mem.Allocator, row: *const StoryRow, style: Summary
     else if (try shortenCommandPhrase(scratch, full_phrase, row.detail, row.launch_command, style.text_style)) |short|
         short
     else
-        try highlightCommandPhrase(scratch, full_phrase, row.detail, style.text_style) orelse full_phrase;
+        try shownStatusPhrase(scratch, full_phrase, row.detail, style.text_style);
     // A failed call says what it tried, whether its reason came in its
     // status or in its result. A command keeps core's label, such as
     // "Exited 1", which says how it ended.
@@ -8179,7 +8299,7 @@ fn heldCommandRowText(scratch: std.mem.Allocator, phrase: []const u8, record: *c
     // Core cuts a long command short in its row; the short form needs it whole.
     const full_phrase = try reprojectTruncatedCommandPhrase(scratch, phrase, record) orelse phrase;
     const shown = try shortenCommandPhrase(scratch, full_phrase, record, launch_command, style.text_style) orelse
-        try highlightCommandPhrase(scratch, full_phrase, record, style.text_style) orelse full_phrase;
+        try shownStatusPhrase(scratch, full_phrase, record, style.text_style);
     if (!std.mem.startsWith(u8, shown, label)) return null;
     return try heldRowText(scratch, shown[label.len..]);
 }
@@ -8350,6 +8470,23 @@ fn knownLabelPrefix(phrase: []const u8) ?usize {
     return null;
 }
 
+/// A status phrase as a row or a Ctrl+O line draws it: a command with its
+/// syntax colored, else the phrase terminal-safe. The phrase is core's status
+/// line, which can hold a model's words, such as a search's query, so a C1
+/// control or another byte the terminal acts on shows as its escape (RULES.md
+/// R4.6). Code that reads the phrase, to match a label or a command, reads it
+/// as core wrote it.
+fn shownStatusPhrase(
+    scratch: std.mem.Allocator,
+    phrase: []const u8,
+    detail: ?*const ToolDetailRecord,
+    base_style: []const u8,
+) ![]const u8 {
+    return try highlightCommandPhrase(scratch, phrase, detail, base_style) orelse try terminalSafeText(scratch, phrase);
+}
+
+/// A command's phrase with its command's syntax colored, terminal-safe; null
+/// when the phrase names no command or the command has nothing to color.
 fn highlightCommandPhrase(
     scratch: std.mem.Allocator,
     phrase: []const u8,
@@ -8381,8 +8518,8 @@ fn highlightCommandPhrase(
     else
         null;
     const split = label_end orelse display_end orelse knownLabelPrefix(phrase) orelse findByte(phrase, ' ') orelse return null;
-    const command = phrase[split + 1 ..];
-    if (command.len == 0) return null;
+    if (split + 1 >= phrase.len) return null;
+    const command = try terminalSafeText(scratch, phrase[split + 1 ..]);
     const theme = shared_theme.current();
     const profile = code_highlight_languages.resolve("sh") orelse return null;
     const variant: code_highlight.Theme = if (theme.light) .light else .dark;
@@ -8396,7 +8533,7 @@ fn highlightCommandPhrase(
         variant,
         if (base_style.len > 0) base_style else null,
     );
-    return try std.mem.concat(scratch, u8, &.{ phrase[0..split], " ", highlighted });
+    return try std.mem.concat(scratch, u8, &.{ try terminalSafeText(scratch, phrase[0..split]), " ", highlighted });
 }
 
 /// One expanded child as complete logical rows. Expanded rows are never
@@ -8428,7 +8565,7 @@ fn formatExpandedChild(
     const display_phrase = if (reopened) |call|
         try std.mem.concat(scratch, u8, &.{ call.phrase, " (", call.id, ")" })
     else
-        try highlightCommandPhrase(scratch, phrase, detail, "") orelse phrase;
+        try shownStatusPhrase(scratch, phrase, detail, "");
     const marker = statusMarker(entry);
     // A colored mark ends its color before the phrase.
     const marker_reset = if (findByte(marker, 0x1b) != null and
@@ -13498,6 +13635,52 @@ test "story fields come from a JSON scan that skips values it does not need" {
     try std.testing.expectError(error.NotObject, jsonObjectField(arena, "\"text\"", "path"));
 }
 
+/// A valid tool argument whose `a` holds `levels` nested values, arrays and
+/// objects in turn around `1`, followed by `"k":"v"`.
+fn nestedArgument(comptime levels: usize) []const u8 {
+    @setEvalBranchQuota(10_000);
+    var open: []const u8 = "";
+    var close: []const u8 = "";
+    for (0..levels) |d| {
+        if (d % 2 == 0) {
+            open = open ++ "[";
+            close = "]" ++ close;
+        } else {
+            open = open ++ "{\"b\":";
+            close = "}" ++ close;
+        }
+    }
+    return "{\"a\":" ++ open ++ "1" ++ close ++ ",\"k\":\"v\"}";
+}
+
+test "a damaged argument with a closer of the wrong kind gives no field, and valid arguments read as before" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A closer of the wrong kind ends the value early, so the key after it
+    // must give no field rather than the value that follows.
+    try std.testing.expect(jsonField(arena, "{\"a\":[1},\"k\":\"v\"}", "k") == null);
+    try std.testing.expect(jsonField(arena, "{\"a\":{\"b\":1],\"k\":\"v\"}", "k") == null);
+    try std.testing.expect(jsonField(arena, "{\"a\":[{\"b\":1]],\"k\":\"v\"}", "k") == null);
+    try std.testing.expect(jsonField(arena, "{\"a\":[[1}],\"k\":\"v\"}", "k") == null);
+    // Brackets and escaped quotes inside strings are not structure.
+    try std.testing.expectEqualStrings("v", jsonField(arena, "{\"a\":\"[}{]\\\"\",\"k\":\"v\"}", "k").?.string);
+    try std.testing.expectEqualStrings("v", jsonField(arena, "{\"a\":[\"[}{]\\\"\",1],\"k\":\"v\"}", "k").?.string);
+    try std.testing.expectEqualStrings("v", jsonField(arena, "{\"a\":[{\"b\":[1,{\"c\":2}]}],\"k\":\"v\"}", "k").?.string);
+    // Arrays and objects alternate, so each closer must match its own opener at every level.
+    const nested64 = comptime nestedArgument(64);
+    const nested70 = comptime nestedArgument(70);
+    try std.testing.expectEqualStrings("v", jsonField(arena, nested64, "k").?.string);
+    try std.testing.expectEqualStrings("v", jsonField(arena, nested70, "k").?.string);
+    // An object after an array at the same level must not inherit the array's kind.
+    try std.testing.expectEqualStrings("v", jsonField(arena, "{\"a\":[[1],{\"b\":1}],\"k\":\"v\"}", "k").?.string);
+    // The 64th level is still checked: this closer is the wrong kind for it.
+    try std.testing.expect(jsonField(arena, "{\"a\":" ++ text_utils.repeat("[", 64) ++ "}" ++ text_utils.repeat("]", 63) ++ ",\"k\":\"v\"}", "k") == null);
+    // Only the outer 64 levels have their kinds checked. This closer sits at
+    // level 69, so it is not caught, and the key reads "v" as head does.
+    try std.testing.expectEqualStrings("v", jsonField(arena, "{\"a\":" ++ text_utils.repeat("[", 70) ++ "}" ++ text_utils.repeat("]", 69) ++ ",\"k\":\"v\"}", "k").?.string);
+}
+
 test "session input alone gives no command count in the turn recap" {
     const alloc = std.testing.allocator;
     const entries = [_]TranscriptEntry{
@@ -14721,6 +14904,10 @@ test "story rows fit the width and stay plain text for fuzzed arguments and outp
             "\x05\x01\x02\x01\x10{\"path\":\"a.zig\"}\x00\x01\x01\x63",
         }) ++ @import("fuzz_corpus").tool_story_rows.*),
     });
+}
+
+test "every saved input of the tool_story_rows fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").tool_story_rows);
 }
 
 test "a session's input joins the run that started it, though the run's record keeps no session id" {

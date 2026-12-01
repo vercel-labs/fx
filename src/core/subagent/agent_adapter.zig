@@ -2,6 +2,7 @@ const std = @import("std");
 const skill_contract = @import("../skills/skill_contract.zig");
 const skill_invocation = @import("../skills/skill_invocation.zig");
 const agent_runtime = @import("../agent/agent_runtime.zig");
+const runtime_lifecycle = @import("../agent/runtime/lifecycle.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
@@ -67,7 +68,7 @@ pub const Config = struct {
     model_prompt_overlay: ?[]const u8 = null,
     skill_catalog: skill_invocation.Catalog = .{ .skills = &.{} },
     /// The built-in tools the parent offers through toolbox; the child offers
-    /// the same.
+    /// those of them its profile allows.
     toolbox_behind: []const []const u8 = &toolbox.default_behind,
     advertised_tool_names: []const []const u8 = &.{},
     advertised_functions: []const model_tool_schema.FunctionSchema = &.{},
@@ -79,6 +80,10 @@ pub const Config = struct {
     /// The parent's capture target while `experimental.workspace_capture` is
     /// on; the child's own session receives its captures (D98).
     workspace_capture: ?turn_capture.Target = null,
+    /// The parent's hooks runtime, or null when hooks run nowhere on this surface.
+    user_hooks: ?*runtime_lifecycle.UserHooksRuntime = null,
+    /// Whether only hooks a person trusted may run here. Always true in production; the default is the safe value.
+    hooks_trust_required: bool = true,
 };
 
 const Context = struct {
@@ -111,6 +116,7 @@ const Context = struct {
         result.subagent_caller_id = self.turn.child_id;
         result.session_child_capability = self.turn.childCapability() catch null;
         result.interactive = false;
+        result.questions_go_to_parent = true;
         result.remote_setup_allowed = false;
         result.output_chunk_ctx = self;
         result.on_output_chunk = pushLiveOutputChunk;
@@ -221,31 +227,31 @@ pub fn run(
     // The child has done work in this run, whatever its replies report: the
     // run's `subagents` result lists it (`usage_ledger.zig`).
     if (turn.child_id) |child_id| try config.host.noteChildTurnStarted(child_id, turn.child_name);
-    const history = turn.sessionRuntime().snapshotHistory(arena) catch return error.OutOfMemory;
+    const history = try turn.sessionRuntime().snapshotHistory(arena);
     const prompt = worker_runtime.QueuedPrompt{
         .turn_id = trace_context.turn_id,
-        .prompt = arena.dupe(u8, message.content) catch return error.OutOfMemory,
+        .prompt = try arena.dupe(u8, message.content),
         .images = &.{},
-        .model = arena.dupe(u8, admission.model) catch return error.OutOfMemory,
+        .model = try arena.dupe(u8, admission.model),
         .provider = admission.provider,
-        .api_key = arena.dupe(u8, routed_config.tool_context.api_key) catch return error.OutOfMemory,
+        .api_key = try arena.dupe(u8, routed_config.tool_context.api_key),
         .gateway_team = if (routed_config.tool_context.gateway_team) |team|
-            arena.dupe(u8, team) catch return error.OutOfMemory
+            try arena.dupe(u8, team)
         else
             null,
         .credential_source = routed_config.tool_context.credential_source,
         .account_id = if (routed_config.tool_context.account_id) |account_id|
-            arena.dupe(u8, account_id) catch return error.OutOfMemory
+            try arena.dupe(u8, account_id)
         else
             null,
         .permission_mode = admission.permission_mode,
         .history = history,
         .unversioned_history_count = turn.sessionRuntime().unversionedHistoryEnd(),
         .root_user_intent_context = if (message.root_user_intent_context.len > 0)
-            arena.dupe(u8, message.root_user_intent_context) catch return error.OutOfMemory
+            try arena.dupe(u8, message.root_user_intent_context)
         else
             &.{},
-        .grants = types.dupePermissionGrantSlice(arena, admission.grants) catch return error.OutOfMemory,
+        .grants = try types.dupePermissionGrantSlice(arena, admission.grants),
         .agent_settings = .{
             .max_tool_result_bytes = config.tool_context.max_tool_result_bytes,
             .auto_compact_percent = config.tool_context.auto_compact_percent,
@@ -273,15 +279,23 @@ pub fn run(
         config.tool_context.tool_registry,
         .{ .profile = .{ .value = profile, .behind = config.toolbox_behind } },
     );
+    // Its toolbox lists, finds, and opens only the tools behind it that the
+    // profile allows, as it is sent only those it allows directly.
+    const child_behind = try childToolNames(
+        arena,
+        config.toolbox_behind,
+        config.tool_context.tool_registry,
+        .{ .profile = .{ .value = profile, .behind = config.toolbox_behind } },
+    );
     // This engine never gives a child subagents of its own, so main
     // started every child it runs.
-    const child_system_prompt = childSystemPrompt(
+    const child_system_prompt = try childSystemPrompt(
         arena,
         profile,
         config.system_prompt,
         .{ .name = turn.child_name orelse turn.child_id orelse "subagent", .parent = profiles.main_name },
         message.system_prompt_overlay,
-    ) catch return error.OutOfMemory;
+    );
     debug_trace.eventf(
         "subagent",
         "trace_identity",
@@ -311,12 +325,14 @@ pub fn run(
                 .subagent_id = trace_context.subagent_id,
             },
             .outcome_allocator = turn.alloc,
+            .user_hooks = config.user_hooks,
+            .trust_required = config.hooks_trust_required,
         },
         .{
             .system_prompt = child_system_prompt,
             .model_prompt_overlay = config.model_prompt_overlay,
             .skill_catalog = config.skill_catalog,
-            .toolbox_behind = config.toolbox_behind,
+            .toolbox_behind = child_behind,
             .toolbox_mcp_servers = try viewServerNames(
                 arena_for_toolbox,
                 if (admission.mcp_view) |*view| view else null,
@@ -411,8 +427,9 @@ pub fn childSystemPrompt(
         "{s}\n\n<subagent_role>\nYou are the subagent \"{s}\", started by \"{s}\". When work it gives you " ++
             "ends, your output reaches it on its own as your report. To message it sooner, for example when the " ++
             "user asks you to tell {s} something, call the subagent tool with action \"message\" and agent " ++
-            "\"parent\", if you have that tool.\n</subagent_role>",
-        .{ base_prompt, role.name, role.parent, role.parent },
+            "\"parent\", if you have that tool. Your questions go to {s}, never the user: ask_user_question sends " ++
+            "them to it, and its answer comes back as a message.\n</subagent_role>",
+        .{ base_prompt, role.name, role.parent, role.parent, role.parent },
     );
     if (overlay.len == 0) return with_role;
     return alloc.print(
@@ -493,6 +510,7 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
         .append_runtime_context = appendRuntimeContext,
         .append_static_context = appendStaticContext,
         .validate_tool_call = validateToolCall,
+        .validate_tool_call_texts = validateToolCallTexts,
         .snapshot_mcp_definition = snapshotMcpDefinition,
         .check_tool_availability = checkToolAvailability,
         .resolve_unselected_mcp_tool = resolveUnselectedMcpTool,
@@ -800,18 +818,8 @@ test "a subagent's toolbox lists every server in its captured view" {
     defer arena_state.deinit();
     var servers = [_]mcp_access.ServerIdentity{ .{
         .name = @constCast("chrome-devtools"),
-        .source = .profile,
-        .scope = .profile,
-        .connection_generation = 1,
-        .catalog_generation = 2,
-        .auth_generation = 3,
     }, .{
         .name = @constCast("later"),
-        .source = .profile,
-        .scope = .profile,
-        .connection_generation = 0,
-        .catalog_generation = 0,
-        .auth_generation = 0,
     } };
     const view = mcp_access.View{
         .runtime_generation = 1,
@@ -857,6 +865,11 @@ fn snapshotMcpDefinition(raw: *anyopaque, arena: Allocator, name: []const u8, kn
 fn validateToolCall(raw: *anyopaque, arena: Allocator, call: types.ToolCall) !agent_runtime.ToolCallValidationResult {
     const context: *Context = @ptrCast(@alignCast(raw));
     return tool_runtime.validateToolCall(context.toolContext(), arena, call);
+}
+
+fn validateToolCallTexts(raw: *anyopaque, arena: Allocator, call: types.ToolCall) !agent_runtime.ToolCallValidationTexts {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    return tool_runtime.validateToolCallTexts(context.toolContext(), arena, call);
 }
 
 /// An MCP tool the child's request didn't send, for a toolbox run that carries
@@ -1053,7 +1066,7 @@ fn pushLiveText(raw: *anyopaque, emission: agent_runtime.TextEmission) !void {
         .assistant_source => {},
         .assistant_rendered => |text| context.turn.appendLiveText(text),
         .assistant_restarted => |text| context.turn.appendLiveText(text),
-        .operational => |text| context.turn.appendLiveText(text),
+        .operational, .turn_failure, .saved_reply => |text| context.turn.appendLiveText(text),
     }
 }
 fn pushLiveNotice(raw: *anyopaque, text: []const u8) !void {
@@ -1171,7 +1184,8 @@ test "a child's system prompt names it and who started it, then wraps the run's 
     const expected_role = "<subagent_role>\nYou are the subagent \"reviewer\", started by \"main\". When work it " ++
         "gives you ends, your output reaches it on its own as your report. To message it sooner, for example when " ++
         "the user asks you to tell main something, call the subagent tool with action \"message\" and agent " ++
-        "\"parent\", if you have that tool.\n</subagent_role>";
+        "\"parent\", if you have that tool. Your questions go to main, never the user: ask_user_question sends " ++
+        "them to it, and its answer comes back as a message.\n</subagent_role>";
     try std.testing.expectEqualStrings(
         "base prompt\n\n" ++ expected_role,
         try childSystemPrompt(arena.allocator(), null, "base prompt", role, ""),

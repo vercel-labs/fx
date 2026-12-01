@@ -144,9 +144,13 @@ pub fn getTeam(arena: Allocator, link: Link, slug_or_id: []const u8) Allocator.E
     return getTeamBySlug(arena, link, slug_or_id);
 }
 
+fn isSafePathSegment(segment: []const u8) bool {
+    return segment.len > 0 and !std.mem.eql(u8, segment, ".") and !std.mem.eql(u8, segment, "..");
+}
+
 /// One team by its slug. A slug is path text, so it is escaped.
 pub fn getTeamBySlug(arena: Allocator, link: Link, slug: []const u8) Allocator.Error!Outcome(Team) {
-    if (slug.len == 0) return failedAs(Team, "team", .bad_reply);
+    if (!isSafePathSegment(slug)) return failedAs(Team, "team", .bad_reply);
     const path = try arena.print("/v2/teams/{s}", .{try escapeComponent(arena, slug)});
     const fetched = try fetch(arena, link, "team", .GET, path, null);
     return settle(Team, arena, "team", fetched, parseTeamReply);
@@ -162,7 +166,7 @@ pub fn listProjects(arena: Allocator, link: Link, team_id: []const u8) Allocator
 
 /// One project of a team by its name. A name is path text, so it is escaped.
 pub fn getProjectByName(arena: Allocator, link: Link, team_id: []const u8, name: []const u8) Allocator.Error!Outcome(Project) {
-    if (team_id.len == 0 or name.len == 0) return failedAs(Project, "project", .bad_reply);
+    if (!isSafePathSegment(team_id) or !isSafePathSegment(name)) return failedAs(Project, "project", .bad_reply);
     const path = try arena.print("/v9/projects/{s}?teamId={s}", .{ try escapeComponent(arena, name), try escapeComponent(arena, team_id) });
     const fetched = try fetch(arena, link, "project", .GET, path, null);
     return settle(Project, arena, "project", fetched, parseProjectReply);
@@ -835,8 +839,13 @@ test "an empty slug, team id or name is refused without a request" {
     const link = linkTo(try originFor(&origin_buffer, server.port()), &cancel, capture.trace());
     const arena = arena_state.allocator();
     try expectFailed(Team, try getTeamBySlug(arena, link, ""), "team", .bad_reply);
+    try expectFailed(Team, try getTeamBySlug(arena, link, "."), "team", .bad_reply);
+    try expectFailed(Team, try getTeamBySlug(arena, link, ".."), "team", .bad_reply);
     try expectFailed([]const Project, try listProjects(arena, link, ""), "projects", .bad_reply);
     try expectFailed(Project, try getProjectByName(arena, link, "team_1", ""), "project", .bad_reply);
+    try expectFailed(Project, try getProjectByName(arena, link, "team_1", "."), "project", .bad_reply);
+    try expectFailed(Project, try getProjectByName(arena, link, "team_1", ".."), "project", .bad_reply);
+    try expectFailed(Project, try getProjectByName(arena, link, "..", "web"), "project", .bad_reply);
     server.close();
     try std.testing.expectEqual(@as(usize, 0), server.servedCount());
 }
@@ -937,4 +946,8 @@ test "a setup API reply parses or is refused, and a parsed id is non-empty and b
     try std.testing.fuzz({}, fuzzSetupReply, .{
         .corpus = &(@import("fuzz_seed").slices(reply_seeds) ++ @import("fuzz_corpus").vercel_setup_reply.*),
     });
+}
+
+test "every saved input of the vercel_setup_reply fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vercel_setup_reply);
 }

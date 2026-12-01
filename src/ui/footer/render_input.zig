@@ -528,8 +528,12 @@ pub const RenderContext = struct {
     waiting_note: []const u8 = "",
     /// What MCP has to say, after the notes above on the right.
     mcp_status: []const u8 = "",
+    /// The `/hook` command that runs, such as "Running /hook test… Esc twice stops it", shown with the other statuses.
+    hook_status: []const u8 = "",
+    /// A setting change that waits for its hooks, such as "Checking hooks for the permission mode… Esc twice stops it".
+    gate_status: []const u8 = "",
     /// Hidden subagents working, such as "1 subagent working", shown on the
-    /// right only when nothing else is.
+    /// right after the status above it; it gives way first when the row is short.
     working_note: []const u8 = "",
     /// The activity row while the agent on screen is idle and its own
     /// subagents still work, such as "• waiting on 3 subagents · ↓ to view".
@@ -894,7 +898,16 @@ fn turnActivityProjection(
 ) ActivityProjection {
     _ = shell;
     if (!ctx.stream.active) {
-        if (!ctx.writing_response and !ctx.completed_assistant_presentation_tail) return .none;
+        if (ctx.completed_assistant_presentation_tail) {
+            var deferred_stream = ctx.stream;
+            deferred_stream.phase = .generating;
+            deferred_stream.last_activity_kind = null;
+            if (activity_status.buildTurnLabel(buf, deferred_stream, ctx.now_ms)) |label| {
+                return .{ .turn_thinking = .{ .label = label } };
+            }
+            return .{ .turn_thinking = .{ .label = "• Generating" } };
+        }
+        if (!ctx.writing_response) return .none;
         return .{ .turn_thinking = .{
             .label = activity_status.buildCompletedTurnLabel(buf, ctx.stream),
             .tone = .neutral,
@@ -1355,7 +1368,7 @@ test "frame-owned activity keeps a live retrying status in place of the thinking
         .has_api_key = true,
         .model = "gpt-5.1",
         .activity = .{ .turn_thinking = .{
-            .label = "• Gateway error · retrying · attempt 4 · 1m 20s",
+            .label = "• Gateway error · retrying (try 4) · 1m 20s",
             .tone = .live,
         } },
         .input = &input,
@@ -1365,7 +1378,7 @@ test "frame-owned activity keeps a live retrying status in place of the thinking
     switch (frameOwnedActivityProjection(&active_buf, &shell, ctx, null)) {
         .turn_thinking => |thinking| {
             try std.testing.expectEqual(ActivityProjection.Tone.live, thinking.tone);
-            try std.testing.expectEqualStrings("• Gateway error · retrying · attempt 4 · 1m 20s", thinking.label);
+            try std.testing.expectEqualStrings("• Gateway error · retrying (try 4) · 1m 20s", thinking.label);
         },
         .none, .tool_slot => return error.TestUnexpectedResult,
     }
@@ -1473,11 +1486,17 @@ test "frame-owned activity shows live streaming token progress" {
     var tail_buf: [256]u8 = undefined;
     switch (frameOwnedActivityProjection(&tail_buf, &shell, tail_ctx, null)) {
         .turn_thinking => |thinking| {
-            try std.testing.expectEqualStrings("  (↑50k ↓1.2k)", thinking.label);
-            try std.testing.expectEqual(ActivityProjection.Tone.neutral, thinking.tone);
+            try std.testing.expectEqualStrings("• Generating (12s) (↑50k ↓1.2k)", thinking.label);
+            try std.testing.expectEqual(ActivityProjection.Tone.thinking, thinking.tone);
         },
         .none, .tool_slot => return error.TestUnexpectedResult,
     }
+
+    var done_ctx = tail_ctx;
+    done_ctx.writing_response = false;
+    done_ctx.completed_assistant_presentation_tail = false;
+    var done_buf: [256]u8 = undefined;
+    try std.testing.expect(frameOwnedActivityProjection(&done_buf, &shell, done_ctx, null) == .none);
 }
 
 test "static turn status reserves wrapped activity rows" {

@@ -2,6 +2,7 @@ const std = @import("std");
 const debug_trace = @import("debug_trace.zig");
 const display_width = @import("display_width.zig");
 const ascii_case = @import("ascii_case.zig");
+const testing_allocator = @import("testing_allocator.zig");
 
 pub const containsIgnoreCase = ascii_case.containsIgnoreCase;
 pub const hasMajorVersionAtLeast = ascii_case.hasMajorVersionAtLeast;
@@ -499,6 +500,25 @@ fn validUtf8SequenceLength(raw: []const u8, index: usize) ?usize {
     return sequence_len;
 }
 
+/// The most bytes of one UTF-8 sequence a buffer can end partway through. A
+/// sequence is at most four bytes, so only the last three can start one that
+/// the buffer cut short.
+pub const max_incomplete_utf8_tail = 3;
+
+/// Number of bytes at the end of `bytes` that start a UTF-8 sequence the buffer
+/// cut short, at most `max_incomplete_utf8_tail`. A byte that never starts a
+/// sequence, and a buffer that ends in continuation bytes alone, have none.
+pub fn incompleteUtf8Tail(bytes: []const u8) usize {
+    var back: usize = 1;
+    while (back <= @min(max_incomplete_utf8_tail, bytes.len)) : (back += 1) {
+        const byte = bytes[bytes.len - back];
+        if (byte & 0b1100_0000 == 0b1000_0000) continue;
+        const needed = std.unicode.utf8ByteSequenceLength(byte) catch return 0;
+        return if (needed > back) back else 0;
+    }
+    return 0;
+}
+
 /// Returns true when `raw` is valid printable terminal text and
 /// `encodeTerminalSafe` would preserve it byte-for-byte.
 pub fn isTerminalSafe(raw: []const u8) bool {
@@ -544,22 +564,73 @@ pub fn appendTerminalSafeText(
     out: *std.ArrayList(u8),
     raw: []const u8,
 ) error{OutOfMemory}!void {
-    var index: usize = 0;
-    while (index < raw.len) {
-        const byte = raw[index];
-        if (byte == '\n' or byte == '\t') {
-            try out.append(alloc, byte);
-            index += 1;
-            continue;
+    out.print(alloc, "{f}", .{terminalSafeText(raw)}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+}
+
+/// `appendTerminalSafeText` as an owned copy, for outside text that goes
+/// into a notice, such as a saved session's title. Caller owns it.
+pub fn dupeTerminalSafeText(alloc: std.mem.Allocator, raw: []const u8) error{OutOfMemory}![]u8 {
+    return alloc.print("{f}", .{terminalSafeText(raw)});
+}
+
+/// `raw` as a `{f}` format argument, written as `appendTerminalSafeText`
+/// appends it.
+pub fn terminalSafeText(raw: []const u8) TerminalSafeText {
+    return .{ .raw = raw, .one_line = false };
+}
+
+/// As `terminalSafeText`, for a field of one line, such as a file name in a
+/// report: a line break or tab shows as its escape too, so it cannot start a
+/// line that looks like the report's own.
+pub fn terminalSafeTextLine(raw: []const u8) TerminalSafeText {
+    return .{ .raw = raw, .one_line = true };
+}
+
+const TerminalSafeText = struct {
+    raw: []const u8,
+    one_line: bool,
+
+    pub fn format(self: TerminalSafeText, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        const raw = self.raw;
+        var index: usize = 0;
+        while (index < raw.len) {
+            const byte = raw[index];
+            if (!self.one_line and (byte == '\n' or byte == '\t')) {
+                try writer.writeByte(byte);
+                index += 1;
+                continue;
+            }
+            if (!self.one_line and byte == '\r' and index + 1 < raw.len and raw[index + 1] == '\n') {
+                index += 1;
+                continue;
+            }
+            var token_buf: [12]u8 = undefined;
+            const token = escapedToken(raw, index, &token_buf, .controls);
+            try writer.writeAll(token.bytes);
+            index += token.source_len;
         }
-        if (byte == '\r' and index + 1 < raw.len and raw[index + 1] == '\n') {
-            index += 1;
-            continue;
-        }
-        var token_buf: [12]u8 = undefined;
-        const token = escapedToken(raw, index, &token_buf, .controls);
-        try out.appendSlice(alloc, token.bytes);
-        index += token.source_len;
+    }
+};
+
+test "a terminal-safe copy shows controls as escapes and keeps emoji joiners" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { raw: []const u8, text: []const u8, line: []const u8 }{
+        .{ .raw = "", .text = "", .line = "" },
+        .{ .raw = "a\x1b[31mb\x07", .text = "a\\x1b[31mb\\x07", .line = "a\\x1b[31mb\\x07" },
+        .{ .raw = "c1 \xc2\x9b2J", .text = "c1 \\u{009b}2J", .line = "c1 \\u{009b}2J" },
+        .{ .raw = "one\r\ntwo\tthree", .text = "one\ntwo\tthree", .line = "one\\x0d\\x0atwo\\x09three" },
+        .{ .raw = "bad \xff end", .text = "bad \\xff end", .line = "bad \\xff end" },
+        .{ .raw = "team \u{1f469}\u{200d}\u{1f4bb}", .text = "team \u{1f469}\u{200d}\u{1f4bb}", .line = "team \u{1f469}\u{200d}\u{1f4bb}" },
+    };
+    for (cases) |case| {
+        const text = try dupeTerminalSafeText(alloc, case.raw);
+        defer alloc.free(text);
+        try std.testing.expectEqualStrings(case.text, text);
+        const line = try alloc.print("{f}", .{terminalSafeTextLine(case.raw)});
+        defer alloc.free(line);
+        try std.testing.expectEqualStrings(case.line, line);
     }
 }
 
@@ -657,30 +728,43 @@ test "maskLiteral masks every occurrence in place" {
     try std.testing.expectEqualStrings("ab", &shorter);
 }
 
-pub fn maskSecrets(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+pub fn maskSecrets(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
     return maskSecretsWith(arena, text, null);
 }
 
 /// `maskSecrets`, which also puts each secret value it masks in `values` when
 /// one is given. The values are slices of `text`, not copies, so `text` must
 /// outlive them.
-fn maskSecretsWith(arena: std.mem.Allocator, text: []const u8, values: ?*SecretValues) ![]const u8 {
+fn maskSecretsWith(arena: std.mem.Allocator, text: []const u8, values: ?*SecretValues) std.mem.Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     defer out.deinit();
+    const modified = writeMaskedSecrets(&out.writer, arena, text, values) catch |err| switch (err) {
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+    };
+    if (!modified) return text;
+    return out.toOwnedSlice();
+}
+
+fn writeMaskedSecrets(
+    writer: *std.Io.Writer,
+    arena: std.mem.Allocator,
+    text: []const u8,
+    values: ?*SecretValues,
+) (std.mem.Allocator.Error || std.Io.Writer.Error)!bool {
     var spans: SecretSpans = .{ .text = text };
     var written: usize = 0;
     var modified = false;
     while (spans.next()) |span| {
         modified = true;
         if (values) |collected| try collected.put(arena, text[span.prefix_end..][0..span.value_len]);
-        try out.writer.writeAll(text[written..span.prefix_end]);
-        try out.writer.writeAll(redaction_marker);
+        try writer.writeAll(text[written..span.prefix_end]);
+        try writer.writeAll(redaction_marker);
         debug_trace.logf("core", "secret redacted kind={s} bytes={d}", .{ span.kind, span.value_len });
         written = span.prefix_end + span.value_len;
     }
-    if (!modified) return text;
-    try out.writer.writeAll(text[written..]);
-    return try out.toOwnedSlice();
+    if (!modified) return false;
+    try writer.writeAll(text[written..]);
+    return true;
 }
 
 /// The text that replaces each secret span in masked output.
@@ -860,12 +944,22 @@ test "maskSecretsInto output is a prefix of maskSecrets with no secret body at e
 /// the brackets and separators of JSON and shell text end every such run,
 /// and so do bytes that are not ASCII, which no key or token holds.
 fn inSecretRun(c: u8) bool {
-    if (c >= 0x80 or std.ascii.isWhitespace(c)) return false;
-    return switch (c) {
-        '"', '\'', '`', '\\', ',', ';', '(', ')', '[', ']', '{', '}', '<', '>', '|' => false,
-        else => true,
-    };
+    return secret_run_bytes[c];
 }
+
+/// `inSecretRun` for each byte, looked up rather than tested, since masking
+/// asks it for every byte of a long run.
+const secret_run_bytes: [256]bool = blk: {
+    var table: [256]bool = undefined;
+    for (&table, 0..) |*entry, byte| {
+        const c: u8 = @intCast(byte);
+        entry.* = c < 0x80 and !std.ascii.isWhitespace(c) and switch (c) {
+            '"', '\'', '`', '\\', ',', ';', '(', ')', '[', ']', '{', '}', '<', '>', '|' => false,
+            else => true,
+        };
+    }
+    break :blk table;
+};
 
 /// The secret spans of a text in order, as `findSecretSpan` finds them. The
 /// masking walk and `SecretValues.collect` both use it, so they find the same
@@ -1300,6 +1394,536 @@ fn suffixStartStep(value: []const u8, start: usize) usize {
     return begin;
 }
 
+/// `text` with each line break taken out that splits a secret: one where a
+/// secret that masking finds in the line ends at the line's end and the next
+/// line starts, after its indent, with a byte a secret can hold and not with a
+/// secret of its own, whose prefix masking needs. The break and the indent go. A key or token that a typed or pasted line break splits then
+/// reads whole again, also where a display indents the next line, and a break
+/// before a key that starts its own line stays, so the key is still found. It
+/// is for collecting secret values, not for display. A secret whose part
+/// before the break is too short to be found is not joined. Returns `text` when
+/// it takes nothing out, with no copy; otherwise the result is allocated in
+/// `arena`.
+pub fn joinLinesInsideSecrets(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+    // Until the first join `out` stays empty and the current line is read from
+    // `text`; from then on it is read from `out`. Both index the same bytes up
+    // to that join, so `line_start` serves either.
+    var out: std.ArrayList(u8) = .empty;
+    var joined = false;
+    var line_start: usize = 0;
+    // Where the first join in the current line put its line's start, if any.
+    var first_join: ?usize = null;
+    var copied: usize = 0;
+    for (text, 0..) |byte, at| {
+        if (byte != '\n') continue;
+        const line_end = if (at > 0 and text[at - 1] == '\r') at - 1 else at;
+        const next = indentEnd(text, at + 1);
+        if (joined) {
+            try out.appendSlice(arena, text[copied..line_end]);
+            copied = line_end;
+        }
+        const line = if (joined) out.items[line_start..] else text[line_start..line_end];
+        const chain_bytes = if (first_join) |start| out.items.len - start else 0;
+        if (next < text.len and inSecretRun(text[next]) and chain_bytes <= max_cut_short_secret_len and
+            secretEndsLine(line) and !startsOwnSecret(text, next))
+        {
+            if (!joined) {
+                try out.appendSlice(arena, text[0..line_end]);
+                joined = true;
+            }
+            if (first_join == null) first_join = out.items.len;
+            copied = next;
+            continue;
+        }
+        line_start = if (joined) out.items.len + (at + 1 - line_end) else at + 1;
+        first_join = null;
+    }
+    if (!joined) return text;
+    try out.appendSlice(arena, text[copied..]);
+    return out.items;
+}
+
+/// How many bytes at the end of a line `secretEndsLine` reads at least: room
+/// for the longest secret masking needs whole, joined from a line that ends
+/// with one that long.
+const secret_line_end_window_bytes = 2 * max_cut_short_secret_len;
+
+/// How many bytes before a run of secret bytes `secretEndsLine` also reads, for
+/// the part of a secret that the run does not hold, such as `Bearer ` or an
+/// assignment's key and quote.
+const secret_prefix_room_bytes = 64;
+
+/// Whether the last secret that masking finds near the end of `line` ends at
+/// its end. It reads the last `secret_line_end_window_bytes` of the line. When
+/// none ends there and the run of secret bytes that ends the line starts
+/// before that window, as a long OIDC token after `Bearer ` or a long
+/// `?access_token=` value in a URL can, it also looks for the secret that
+/// holds the run, up to `max_secret_lookback` bytes back: once, from
+/// `secret_prefix_room_bytes` before the run's start, and inside the run only
+/// where a key can start. So a long run costs one walk over it, not a search
+/// at each of its bytes.
+fn secretEndsLine(line: []const u8) bool {
+    const window_start = line.len -| secret_line_end_window_bytes;
+    const tail = line[window_start..];
+    var spans: SecretSpans = .{ .text = tail };
+    var last_end: ?usize = null;
+    while (spans.next()) |span| last_end = span.prefix_end + span.value_len;
+    if (last_end == tail.len) return true;
+    // A line no longer than the window was read whole.
+    if (window_start == 0) return false;
+    var run_start = line.len;
+    const lowest = line.len -| max_secret_lookback;
+    // Whether the run holds a byte that ends a key's name, after which a key
+    // can start inside the run.
+    var key_break_in_run = false;
+    while (run_start > lowest and inSecretRun(line[run_start - 1])) {
+        run_start -= 1;
+        if (!isAssignmentKeyChar(line[run_start])) key_break_in_run = true;
+    }
+    if (run_start >= window_start + secret_prefix_room_bytes) return false;
+    // From room for a prefix such as `Bearer ` before the run, through the
+    // run up to the window. Inside the run a secret can start only after a
+    // byte that cannot be part of a key's name, such as `?`, `&`, `/`, or `.`:
+    // every match rejects a start right after one that can.
+    const walk_end = @min(line.len, if (key_break_in_run) window_start + secret_prefix_room_bytes else run_start + 1);
+    var at = run_start -| secret_prefix_room_bytes;
+    while (at < walk_end) : (at += 1) {
+        if (at > run_start and isAssignmentKeyChar(line[at - 1])) continue;
+        const span = findSecretSpan(line, at) orelse continue;
+        if (span.prefix_end + span.value_len == line.len) return true;
+    }
+    return false;
+}
+
+test "joinLinesInsideSecrets rebuilds a secret that a line break splits" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const head = "sk-ant-api03-" ++ repeat("A", 40);
+    try std.testing.expectEqualStrings(
+        "Here is my key " ++ head ++ "BBBB thanks",
+        try joinLinesInsideSecrets(arena, "Here is my key " ++ head ++ "\nBBBB thanks"),
+    );
+    // A key on its own line keeps the break before it, so it is still found.
+    try std.testing.expectEqualStrings(
+        "Here is my key\n" ++ head ++ "BBBB thanks",
+        try joinLinesInsideSecrets(arena, "Here is my key\n" ++ head ++ "\r\nBBBB thanks"),
+    );
+    // An indented next line joins too, without its indent.
+    try std.testing.expectEqualStrings(
+        "  1) Paste it?\n     " ++ head ++ "BBBB done",
+        try joinLinesInsideSecrets(arena, "  1) Paste it?\n     " ++ head ++ "\n     BBBB done"),
+    );
+    // A key split over three lines joins whole.
+    try std.testing.expectEqualStrings(
+        head ++ "BBBBCCCC done",
+        try joinLinesInsideSecrets(arena, head ++ "\nBBBB\nCCCC done"),
+    );
+    try std.testing.expectEqualStrings(
+        "Use this header\nBearer HEADPART1234567890TAIL done",
+        try joinLinesInsideSecrets(arena, "Use this header\nBearer HEADPART1234567890\nTAIL done"),
+    );
+    // Lines that hold no secret stay as they are.
+    const kept = "one line\nnext line\nthe key is\nhere";
+    try std.testing.expectEqual(kept.ptr, (try joinLinesInsideSecrets(arena, kept)).ptr);
+}
+
+test "joinLinesInsideSecrets stops joining past the longest secret it needs whole" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Two thousand lines of key bytes after a key: the joins stop once the
+    // joined part passes `max_cut_short_secret_len`, so the work stays linear.
+    var text: std.ArrayList(u8) = .empty;
+    try text.appendSlice(arena, "sk-ant-api03-" ++ repeat("A", 40));
+    for (0..2000) |_| try text.appendSlice(arena, "\n" ++ repeat("A", 15));
+    const joined = try joinLinesInsideSecrets(arena, text.items);
+    const first_break = std.mem.findScalar(u8, joined, '\n').?;
+    try std.testing.expect(first_break > max_cut_short_secret_len);
+    try std.testing.expect(first_break < 2 * max_cut_short_secret_len);
+}
+
+/// `text` with the parts of secrets that start a line after a break masked. A
+/// break is a line feed, with or without a carriage return, or its JSON escape
+/// (`\n`, `\r\n`), since tool payloads keep JSON text. After a break and the
+/// next line's indent:
+///
+/// - A secret of its own reads `[redacted]` here, because `maskSecrets`, which
+///   looks at the byte before a secret, misses one after the `n` of an escaped
+///   break.
+/// - Otherwise, where a secret that masking finds before the break ends at it,
+///   the run of secret bytes that starts the next line reads `[redacted]`, and
+///   so does each further line the run reaches whole, up to
+///   `max_cut_short_secret_len` bytes.
+///
+/// The part before the break is left to `maskSecrets`, and a secret whose part
+/// before the break is too short to be found is not masked here. Returns
+/// `text` when it masks nothing; otherwise the result is allocated in `arena`.
+pub fn maskSecretTailsAfterBreaks(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var copied: usize = 0;
+    var line_start: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        const break_len = lineBreakLen(text, i);
+        if (break_len == 0) {
+            i += 1;
+            continue;
+        }
+        const next = indentEnd(text, i + break_len);
+        if (next >= text.len or !inSecretRun(text[next])) {
+            i += break_len;
+            line_start = i;
+            continue;
+        }
+        // A secret that starts inside the next line's first run, after the
+        // `.` or `:` of a name, is lost only where that run reads as a tail;
+        // elsewhere `maskSecrets` finds it, so only the line's start is read.
+        const ends_secret = secretEndsLine(text[line_start..i]);
+        const starts: usize = if (ends_secret) max_cut_short_secret_len else 1;
+        if (payloadLineSecretSpan(text, next, starts)) |span| {
+            const value_start = next + span.prefix_end;
+            try out.appendSlice(arena, text[copied..value_start]);
+            try out.appendSlice(arena, "[redacted]");
+            copied = value_start + span.value_len;
+            // A shell value goes on after its closing quote, as `KEY='a'b`
+            // is `ab`, so secret bytes right after that quote are masked too.
+            if (isQuotedValue(text, next, span) and copied + 1 < text.len and
+                text[copied] == text[value_start - 1] and inSecretRun(text[copied + 1]))
+            {
+                var run_end = copied + 1;
+                while (run_end < text.len and inSecretRun(text[run_end])) run_end += 1;
+                try out.append(arena, text[copied]);
+                try out.appendSlice(arena, "[redacted]");
+                copied = run_end;
+            }
+            i = copied;
+            // The secret's own line, so a split tail after it is masked too.
+            line_start = next;
+            continue;
+        }
+        if (!ends_secret) {
+            i += break_len;
+            line_start = i;
+            continue;
+        }
+        try out.appendSlice(arena, text[copied..next]);
+        var run_start = next;
+        var masked_bytes: usize = 0;
+        while (true) {
+            var run_end = run_start;
+            while (run_end < text.len and inSecretRun(text[run_end])) run_end += 1;
+            try out.appendSlice(arena, "[redacted]");
+            masked_bytes += run_end - run_start;
+            copied = run_end;
+            const chain_break = lineBreakLen(text, run_end);
+            if (chain_break == 0 or masked_bytes > max_cut_short_secret_len) break;
+            const chain_next = indentEnd(text, run_end + chain_break);
+            if (chain_next >= text.len or !inSecretRun(text[chain_next]) or
+                lineSecretSpan(text, chain_next, lineEnd(text, chain_next), max_cut_short_secret_len) != null) break;
+            try out.appendSlice(arena, text[run_end..chain_next]);
+            run_start = chain_next;
+        }
+        i = copied;
+        line_start = copied;
+    }
+    if (copied == 0) return text;
+    try out.appendSlice(arena, text[copied..]);
+    return out.items;
+}
+
+/// The length of the line break at `at` in `text`: a line feed, a carriage
+/// return and line feed, or the JSON escape of either; 0 when none starts there.
+fn lineBreakLen(text: []const u8, at: usize) usize {
+    const rest = text[at..];
+    if (std.mem.startsWith(u8, rest, "\n")) return 1;
+    if (std.mem.startsWith(u8, rest, "\r\n")) return 2;
+    if (std.mem.startsWith(u8, rest, "\\n")) return 2;
+    if (std.mem.startsWith(u8, rest, "\\r\\n")) return 4;
+    return 0;
+}
+
+/// The first byte at or after `at` past a line's indent: spaces, tabs, the JSON
+/// escape of a tab (`\t`), since tool payloads keep JSON text, and the rule
+/// (`│`) a code block or a quote draws before each line.
+fn indentEnd(text: []const u8, at: usize) usize {
+    const rule = "\xe2\x94\x82";
+    var end = at;
+    while (end < text.len) {
+        if (text[end] == ' ' or text[end] == '\t') {
+            end += 1;
+        } else if (std.mem.startsWith(u8, text[end..], "\\t")) {
+            end += 2;
+        } else if (std.mem.startsWith(u8, text[end..], rule)) {
+            end += rule.len;
+        } else break;
+    }
+    return end;
+}
+
+/// Whether the transcript line that starts at `at` in `text` starts a secret
+/// of its own, as `lineSecretSpan` finds one. Transcript text breaks only at
+/// real line feeds, where every secret ends, so it is read to its end.
+fn startsOwnSecret(text: []const u8, at: usize) bool {
+    return lineSecretSpan(text, at, text.len, max_cut_short_secret_len) != null;
+}
+
+/// The first secret that masking finds in `text[at..end]` that starts in its
+/// first run of secret bytes, at most `starts` bytes in, with its offsets
+/// counted from `at`. The text is read from `at`, so a byte before it, such
+/// as the `n` of an escaped break, does not hide the secret. Inside the run a
+/// secret starts only after a byte that cannot be part of a key's name, such
+/// as the `.` of `CFG.API_KEY=` or the `:` of `Authorization:Bearer`.
+/// `max_cut_short_secret_len` starts cover any real name's prefix, so a long
+/// run costs no more than a short one.
+fn lineSecretSpan(text: []const u8, at: usize, end: usize, starts: usize) ?SecretSpan {
+    const line = text[at..end];
+    const last_start = @min(line.len, starts);
+    var start: usize = 0;
+    while (start < last_start and inSecretRun(line[start])) : (start += 1) {
+        if (start > 0 and isAssignmentKeyChar(line[start - 1])) continue;
+        if (findSecretSpan(line, start)) |span| return span;
+    }
+    return null;
+}
+
+/// The secret `lineSecretSpan` finds at the start of the tool payload line at
+/// `at` in `text`. It reads the line up to its end, so an unquoted value does
+/// not run past a JSON-escaped break into the next line's `Bearer` or key.
+/// Two secrets can hold a break and are read on past the line's end: a URL's
+/// credentials, to their `@`, and a quoted value that reaches the line's end,
+/// to its quote, but only up to a later line that starts a secret of its own,
+/// whose opening quote that quote can be. A URL's credentials end at the next
+/// `/` and a quoted value at the next quote of its kind, so each byte is read
+/// about twice.
+fn payloadLineSecretSpan(text: []const u8, at: usize, starts: usize) ?SecretSpan {
+    const end = lineEnd(text, at);
+    const span = lineSecretSpan(text, at, end, starts) orelse return matchesBasicAuthUrl(text[at..], 0);
+    if (at + span.prefix_end + span.value_len < end or !isQuotedValue(text, at, span)) return span;
+    var whole = lineSecretSpan(text, at, text.len, starts) orelse return span;
+    if (!isQuotedValue(text, at, whole)) return span;
+    const value_start = at + whole.prefix_end;
+    var scan = end;
+    while (scan < value_start + whole.value_len) : (scan += 1) {
+        const break_len = lineBreakLen(text, scan);
+        if (break_len == 0) continue;
+        const next = indentEnd(text, scan + break_len);
+        if (next < text.len and lineSecretSpan(text, next, lineEnd(text, next), max_cut_short_secret_len) != null) {
+            whole.value_len = scan - value_start;
+            break;
+        }
+    }
+    return whole;
+}
+
+/// Whether `span`, found from `at` in `text`, is a quoted assignment value.
+fn isQuotedValue(text: []const u8, at: usize, span: SecretSpan) bool {
+    const value_start = at + span.prefix_end;
+    if (!std.mem.eql(u8, span.kind, "assignment") or value_start == 0) return false;
+    return text[value_start - 1] == '\'' or text[value_start - 1] == '"';
+}
+
+/// Where the tool payload line that holds `at` in `text` ends: at the next
+/// line break, as `lineBreakLen` reads one, or at the end of `text`.
+fn lineEnd(text: []const u8, at: usize) usize {
+    var end = at;
+    while (end < text.len and lineBreakLen(text, end) == 0) end += 1;
+    return end;
+}
+
+test "maskSecretTailsAfterBreaks masks the part of a secret after a line break" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const head = "sk-ant-api03-" ++ repeat("A", 40);
+    try std.testing.expectEqualStrings(
+        "{\"answer\":\"" ++ head ++ "\\n[redacted] ok\"}",
+        try maskSecretTailsAfterBreaks(arena, "{\"answer\":\"" ++ head ++ "\\nTAIL6677 ok\"}"),
+    );
+    try std.testing.expectEqualStrings(
+        head ++ "\r\n   [redacted] ok",
+        try maskSecretTailsAfterBreaks(arena, head ++ "\r\n   TAIL6677 ok"),
+    );
+    try std.testing.expectEqualStrings(
+        "Bearer HEADPART1234567890\\r\\n[redacted]\\n[redacted] end",
+        try maskSecretTailsAfterBreaks(arena, "Bearer HEADPART1234567890\\r\\nTAIL1\\nTAIL2 end"),
+    );
+    try std.testing.expectEqualStrings(
+        "{\"answer\":\"" ++ head ++ "\\n\\t[redacted] ok\"}",
+        try maskSecretTailsAfterBreaks(arena, "{\"answer\":\"" ++ head ++ "\\n\\tTAILESCTAB1 ok\"}"),
+    );
+    // A break after text that is not a secret, or an escaped backslash, stays.
+    const kept = "one line\nnext line\\nmore\\\\nTAIL";
+    try std.testing.expectEqual(kept.ptr, (try maskSecretTailsAfterBreaks(arena, kept)).ptr);
+}
+
+test "a secret whose key starts inside the first run of the next line stays masked" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const head = "sk-ant-api03-" ++ repeat("A", 40);
+    // Tool payloads, as `/trace` masks them: the key or `Bearer` starts after
+    // the `.` or `:` of a name, not at the line's start.
+    try std.testing.expectEqualStrings(
+        "{\"command\":\"echo ok # " ++ head ++ "\\nCFG.API_KEY='[redacted]'\"}",
+        try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok # " ++ head ++ "\\nCFG.API_KEY='LEAKB1CFGKEY11111'\"}"),
+    );
+    try std.testing.expectEqualStrings(
+        "{\"command\":\"echo ok # " ++ head ++ "\\nAuthorization:[redacted]\"}",
+        try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok # " ++ head ++ "\\nAuthorization:Bearer LEAKB2AUTHBEARER22222\"}"),
+    );
+    // The third line of a split secret's chain.
+    const chain = try maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, head ++ "\nTAIL1\nCFG.API_KEY='CHAIN3LEAK999'"));
+    try std.testing.expect(std.mem.find(u8, chain, "CHAIN3LEAK999") == null);
+    try std.testing.expect(std.mem.find(u8, chain, "TAIL1") == null);
+    // Transcript text: the break before such a line stays, so the second
+    // secret keeps its key and is found.
+    const cfg_line = head ++ "\nCFG.API_KEY='LEAKB3TCFGKEY33333'";
+    try std.testing.expectEqual(cfg_line.ptr, (try joinLinesInsideSecrets(arena, cfg_line)).ptr);
+    const bearer_line = "API_KEY=FIRSTSECRET12345\nAuthorization:Bearer LEAKB4TAUTHBEARER44444";
+    try std.testing.expectEqual(bearer_line.ptr, (try joinLinesInsideSecrets(arena, bearer_line)).ptr);
+}
+
+test "a quoted value or a URL's credentials stay whole across an escaped break" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const head = "sk-ant-api03-" ++ repeat("A", 40);
+    const masked = "{\"command\":\"echo ok\\nDATABASE_URL='[redacted]'\"}";
+    // A quoted value runs to its closing quote, over an escaped break or an
+    // escaped backslash before an `n`.
+    for ([_][]const u8{
+        "{\"command\":\"echo ok\\nDATABASE_URL='postgres://u:p@h\\npart2 LEAKDBMULTI111'\"}",
+        "{\"command\":\"echo ok\\nDATABASE_URL='postgres://u:p@h\\\\npart2 LEAKDBESC222'\"}",
+        "{\"command\":\"echo ok\\nDATABASE_URL='postgres://u:p@h\\npart2;LEAKDBSEMI333'\"}",
+        "{\"command\":\"echo ok\\nDATABASE_URL='postgres://u:p@h\\r\\npart2 LEAKDBCRLF'\"}",
+    }) |input| {
+        try std.testing.expectEqualStrings(masked, try maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, input)));
+    }
+    // A quote left open stops before the next line's own secret, whose
+    // opening quote would otherwise close it.
+    try std.testing.expectEqualStrings(
+        "{\"command\":\"echo ok\\nAPI_KEY='[redacted]\\nTOKEN='[redacted]'\"}",
+        try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok\\nAPI_KEY='FIRSTOPEN1\\nTOKEN='LEAKSECONDQ22'\"}"),
+    );
+    // The shell reads the bytes right after a closing quote as part of the
+    // same value.
+    try std.testing.expectEqualStrings(
+        "{\"command\":\"echo ok\\nAPI_KEY='[redacted]'[redacted] KP\"}",
+        try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok\\nAPI_KEY='FAKEJ1Q'FAKEJ2Q KP\"}"),
+    );
+    // An escaped backslash before an `n` reads as a break too, so a second
+    // quoted value after it is its own secret, at a line's start or not.
+    for ([_][]const u8{
+        "{\"command\":\"echo ok\\nAPI_KEY='FAKEA1Q\\\\nTOKEN='FAKEA2Q' KP\"}",
+        "{\"command\":\"echo ok\\nAPI_KEY='FAKEF1Q\\\\\\\\\\\\nTOKEN='FAKEF2Q' KP\"}",
+        "{\"command\":\"API_KEY='FAKES1Q\\\\nTOKEN='FAKES2Q' KP\"}",
+        "{\"command\":\"export API_KEY='FAKET1Q\\\\nTOKEN='FAKET2Q' KP\"}",
+        "{\"command\":\"echo ok; API_KEY='FAKEK1Q\\\\nTOKEN='FAKEK2Q' KP\"}",
+        "{\"command\":\"echo ok && API_KEY='FAKEU1Q\\\\nTOKEN='FAKEU2Q' ./run\"}",
+    }) |input| {
+        const out = try maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, input));
+        for ([_][]const u8{ "1Q", "2Q" }) |marker| try std.testing.expect(std.mem.find(u8, out, marker) == null);
+        try std.testing.expect(std.mem.find(u8, out, "KP") != null or std.mem.find(u8, out, "./run") != null);
+    }
+    // A URL's credentials read on to their `@` over what reads as a break.
+    try std.testing.expectEqualStrings(
+        "{\"command\":\"echo ok # [redacted]\\nhttps://[redacted]@example.com\"}",
+        try maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok # " ++ head ++ "\\nhttps://user:pass\\\\nLEAKURL555@example.com\"}")),
+    );
+    // In transcript text a backslash and an `n` are two bytes, not a break,
+    // so the URL on the next line keeps its own line.
+    const url_line = head ++ "\nhttps://user:pass\\nLEAKURL444T@example.com";
+    try std.testing.expectEqual(url_line.ptr, (try joinLinesInsideSecrets(arena, url_line)).ptr);
+}
+
+test "maskSecretTailsAfterBreaks reads a payload of short assignment lines in linear time" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A `.env` file written through a tool call: an unquoted value per line,
+    // with no whitespace for the value to end at. Reading each line's value
+    // to the payload's end costs seconds here; reading it to its line's end
+    // costs milliseconds.
+    const max_elapsed_ms = 2000;
+    for ([_][]const u8{ "\\nAPI_KEY=a", "\\nCFG.API_KEY=a", "\\nDATABASE_URL='a" }) |line| {
+        var text: std.ArrayList(u8) = .empty;
+        try text.appendSlice(arena, "sk-ant-api03-" ++ repeat("A", 40));
+        while (text.items.len < 512 * 1024) try text.appendSlice(arena, line);
+        const started = std.Io.Timestamp.now(std.testing.io, .awake);
+        const masked = try maskSecretTailsAfterBreaks(arena, text.items);
+        try std.testing.expect(started.untilNow(std.testing.io, .awake).toMilliseconds() < max_elapsed_ms);
+        try std.testing.expect(std.mem.find(u8, masked, "a\\n") == null);
+    }
+}
+
+test "an unquoted value after an escaped break stops at the next escaped break" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings(
+        "{\"command\":\"echo ok\\nDATABASE_URL=[redacted]\\n[redacted]\"}",
+        try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok\\nDATABASE_URL=postgres://u:LEAKB5DBPASS555@h\\nBearer LEAKB5DBBEARER555555\"}"),
+    );
+    try std.testing.expectEqualStrings(
+        "{\"command\":\"echo ok\\nAPI_KEY=[redacted]\\nAPI_KEY='[redacted]'\"}",
+        try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok\\nAPI_KEY=FIRST1234\\nAPI_KEY='LEAKB6SECONDKEY66666'\"}"),
+    );
+    // The break before the next line stays. Its first run reads as the
+    // tail of a value that the break splits, as after any secret that ends
+    // its line.
+    try std.testing.expectEqualStrings(
+        "{\"command\":\"echo ok\\nAPI_KEY=[redacted]\\n  [redacted] done\"}",
+        try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok\\nAPI_KEY=SECRET123\\n  echo done\"}"),
+    );
+}
+
+test "split secret joins keep a secret that starts the next line and reach past a rule and a long token" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const head = "sk-ant-api03-" ++ repeat("A", 40);
+    // A break before a secret that starts the next line stays, so masking
+    // still sees its `Bearer ` or `API_KEY=` prefix.
+    for ([_][]const u8{
+        "key " ++ head ++ "\n  Bearer SECONDTOKEN1234567890 ok",
+        "key " ++ head ++ "\n  API_KEY='SECONDPASSWORD12345' ok",
+        // After an escaped break the byte before the secret is the `n`.
+        "{\"command\":\"true '" ++ head ++ "\\n  Bearer SECONDTOKEN1234567890'\"}",
+        "{\"command\":\"echo ok # " ++ head ++ "\\nBearer SECONDTOKEN1234567890\\nAPI_KEY='SECONDPASSWORD12345'\"}",
+    }) |text| {
+        try std.testing.expectEqual(text.ptr, (try joinLinesInsideSecrets(arena, text)).ptr);
+        const masked = try maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, text));
+        try std.testing.expect(std.mem.find(u8, masked, "SECOND") == null);
+        try std.testing.expect(std.mem.find(u8, masked, "key ") != null or std.mem.find(u8, masked, "command") != null);
+    }
+    // That secret's own split tail is still joined and masked.
+    const chain = head ++ "\nBearer HEADPART1234567890\nTAIL1 end";
+    try std.testing.expectEqualStrings(head ++ "\nBearer HEADPART1234567890TAIL1 end", try joinLinesInsideSecrets(arena, chain));
+    try std.testing.expectEqualStrings(head ++ "\n[redacted]\n[redacted] end", try maskSecretTailsAfterBreaks(arena, chain));
+    // A code block or a quote draws a rule before each line.
+    try std.testing.expectEqualStrings(
+        "\xe2\x94\x82 key " ++ head ++ "TAIL2",
+        try joinLinesInsideSecrets(arena, "\xe2\x94\x82 key " ++ head ++ "\n\xe2\x94\x82 TAIL2"),
+    );
+    // A token longer than the end of the line that was read before.
+    const long = "Bearer " ++ repeat("J", 1100);
+    try std.testing.expectEqualStrings(long ++ "TAIL3 ok", try joinLinesInsideSecrets(arena, long ++ "\nTAIL3 ok"));
+    try std.testing.expectEqualStrings(long ++ "\n[redacted] ok", try maskSecretTailsAfterBreaks(arena, long ++ "\nTAIL3 ok"));
+    // A long value whose key starts inside the run, after `?`, `&`, or `.`.
+    for ([_][]const u8{
+        "https://example.com/cb?access_token=" ++ repeat("V", 1500),
+        "https://example.com/cb?a=1&access_token=" ++ repeat("V", 1500),
+        "export CFG.API_KEY=" ++ repeat("V", 1500),
+    }) |head_line| {
+        const text = try std.mem.concat(arena, u8, &.{ head_line, "\nTAIL4 ok" });
+        const joined = try std.mem.concat(arena, u8, &.{ head_line, "TAIL4 ok" });
+        const masked = try std.mem.concat(arena, u8, &.{ head_line, "\n[redacted] ok" });
+        try std.testing.expectEqualStrings(joined, try joinLinesInsideSecrets(arena, text));
+        try std.testing.expectEqualStrings(masked, try maskSecretTailsAfterBreaks(arena, text));
+    }
+}
+
 /// How far back from a cut marker `maskSecretsCutShort` looks for the start
 /// of a secret: longer than any key or token `maskSecrets` needs whole.
 const max_cut_short_secret_len = 512;
@@ -1310,19 +1934,19 @@ const max_cut_short_secret_len = 512;
 /// secret only whole, so it would leave the start of one that the cut
 /// shortened unmasked. Returns `text` when nothing is masked; otherwise the
 /// result is allocated in `arena`.
-pub fn maskSecretsCutShort(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+pub fn maskSecretsCutShort(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
     return maskCutShortMarkers(arena, try maskSecrets(arena, text));
 }
 
 /// `maskSecretsCutShort`, and each whole secret value it masks is put in
 /// `values`, for `maskSecretPieces` to find the pieces a wrap leaves of them.
-pub fn maskSecretsCutShortCollect(arena: std.mem.Allocator, text: []const u8, values: *SecretValues) ![]const u8 {
+pub fn maskSecretsCutShortCollect(arena: std.mem.Allocator, text: []const u8, values: *SecretValues) std.mem.Allocator.Error![]const u8 {
     return maskCutShortMarkers(arena, try maskSecretsWith(arena, text, values));
 }
 
 /// The cut-marker pass of `maskSecretsCutShort`, over text that `maskSecrets`
 /// has already masked. It is kept apart so the collecting entry point shares it.
-fn maskCutShortMarkers(arena: std.mem.Allocator, masked: []const u8) ![]const u8 {
+fn maskCutShortMarkers(arena: std.mem.Allocator, masked: []const u8) std.mem.Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var copied: usize = 0;
     var changed = false;
@@ -1919,6 +2543,45 @@ test "isModelSafeText rejects nul bytes and invalid utf-8" {
     try std.testing.expect(isModelSafeText("hello"));
     try std.testing.expect(!isModelSafeText("hello\x00world"));
     try std.testing.expect(!isModelSafeText("\xff"));
+}
+
+test "incompleteUtf8Tail counts the bytes of a sequence the buffer cut short" {
+    const cases = [_]struct { bytes: []const u8, tail: usize }{
+        .{ .bytes = "", .tail = 0 },
+        .{ .bytes = "plain", .tail = 0 },
+        .{ .bytes = "a\xd0", .tail = 1 },
+        .{ .bytes = "a\xd0\xaf", .tail = 0 },
+        .{ .bytes = "a\xe2", .tail = 1 },
+        .{ .bytes = "a\xe2\x82", .tail = 2 },
+        .{ .bytes = "a\xe2\x82\xac", .tail = 0 },
+        .{ .bytes = "a\xf0", .tail = 1 },
+        .{ .bytes = "a\xf0\x9f", .tail = 2 },
+        .{ .bytes = "a\xf0\x9f\x98", .tail = 3 },
+        .{ .bytes = "a\xf0\x9f\x98\x80", .tail = 0 },
+        // A byte that never starts a sequence is not a tail, and neither is a
+        // buffer that ends in continuation bytes alone.
+        .{ .bytes = "a\xff", .tail = 0 },
+        .{ .bytes = "a\xf8\x80", .tail = 0 },
+        .{ .bytes = "\x9f", .tail = 0 },
+        .{ .bytes = "\x9f\x9f\x9f", .tail = 0 },
+        .{ .bytes = "a\xf0\x9f\x9f\x9f", .tail = 0 },
+        // The lead of an earlier sequence is out of reach of the last three.
+        .{ .bytes = "\xf0\x9f\x98\x80\xd0", .tail = 1 },
+    };
+    for (cases) |case| try std.testing.expectEqual(case.tail, incompleteUtf8Tail(case.bytes));
+}
+
+test "incompleteUtf8Tail agrees with every cut of every character width" {
+    const characters = [_][]const u8{ "\xd0\xaf", "\xe2\x82\xac", "\xf0\x9f\x98\x80" };
+    for (characters) |character| {
+        for (1..character.len + 1) |cut| {
+            var buffer: [1 + 4]u8 = undefined;
+            buffer[0] = 'a';
+            @memcpy(buffer[1..][0..cut], character[0..cut]);
+            const expected = if (cut == character.len) 0 else cut;
+            try std.testing.expectEqual(expected, incompleteUtf8Tail(buffer[0 .. 1 + cut]));
+        }
+    }
 }
 
 test "sanitizeModelText returns replacement text for unsafe input" {
@@ -3458,4 +4121,27 @@ test "dupeValidUtf8 escapes only bytes outside valid sequences" {
     defer alloc.free(fixed);
     try std.testing.expectEqualStrings("a\\xff\\xfe\x00\\xc3(b\\xed\\xa0\\x80", fixed);
     try std.testing.expect(std.unicode.utf8ValidateSlice(fixed));
+}
+
+test "FXC-2296: maskSecrets and maskSecretsWith return OutOfMemory and never WriteFailed" {
+    const Sweep = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            var values: SecretValues = .{};
+            defer {
+                values.values.deinit(alloc);
+                values.seen.deinit(alloc);
+            }
+            const masked = maskSecretsWith(alloc, "https://user:secret@example.com/path?token=abc&next=1", &values) catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                return err;
+            };
+            defer alloc.free(masked);
+            try std.testing.expect(std.mem.find(u8, masked, "secret") == null);
+            try std.testing.expect(std.mem.find(u8, masked, "[redacted]") != null);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
+
+    const plain = try maskSecrets(std.testing.allocator, "plain safe text");
+    try std.testing.expectEqualStrings("plain safe text", plain);
 }

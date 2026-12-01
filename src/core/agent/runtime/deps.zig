@@ -30,6 +30,7 @@ const WorkerEvent = worker_runtime.WorkerEvent;
 const DeferredToolCompletion = tool_contracts.DeferredToolCompletion;
 const DiffEntryPayload = tool_contracts.DiffEntryPayload;
 const ToolCallValidationResult = tool_contracts.ToolCallValidationResult;
+const ToolCallValidationTexts = tool_contracts.ToolCallValidationTexts;
 const ToolExecutionRequest = tool_contracts.ToolExecutionRequest;
 const ToolExecutionResult = tool_contracts.ToolExecutionResult;
 const TransportPublicationOutcome = tool_contracts.TransportPublicationOutcome;
@@ -192,7 +193,18 @@ pub const TextEmission = union(enum) {
     assistant_source: []const u8,
     assistant_rendered: []const u8,
     assistant_restarted: []const u8,
+    /// fx's own text about the turn, such as a notice that it resends.
     operational: []const u8,
+    /// Operational text that says why the turn failed, sent as the turn
+    /// ends. A host shows it as `operational` text; ACP keeps it an agent
+    /// message even for a client that shows notices, since a client may
+    /// ignore notices (`tests/tla/acp/AcpNotices.tla` FailureReportIsMessage).
+    turn_failure: []const u8,
+    /// Operational text fx saves as the assistant's reply, such as "Done."
+    /// for a reply with no text. A host shows it as `operational` text; ACP
+    /// keeps it an agent message so the turn matches what session/load
+    /// replays (`tests/tla/acp/AcpNotices.tla` ConversationStaysMessages).
+    saved_reply: []const u8,
 };
 
 /// Accent colors for diff add/remove markers. Named fields so the two styles
@@ -213,6 +225,15 @@ pub const RefreshedGatewayCredential = struct {
     gateway_team: ?[]u8 = null,
     /// That team's slug, which fx shows the user.
     gateway_team_label: ?[]u8 = null,
+};
+
+/// The tone a hook's notice shows with. A failure or a dropped answer is a warning; the rest are neutral.
+pub const HookNoticeTone = enum { neutral, warning };
+
+/// One hook notice with the tone it shows with.
+pub const HookNotice = struct {
+    tone: HookNoticeTone,
+    text: []const u8,
 };
 
 /// The provider and model a waiting request continues with, as the worker
@@ -299,6 +320,7 @@ pub const AgentRuntimeDeps = struct {
     append_runtime_context: *const fn (ctx: *anyopaque, arena: Allocator, model: []const u8, messages: *std.ArrayList(ChatMessage)) anyerror!void,
     append_static_context: ?*const fn (ctx: *anyopaque, arena: Allocator, messages: *std.ArrayList(ChatMessage)) anyerror!void = null,
     validate_tool_call: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall) anyerror!ToolCallValidationResult = null,
+    validate_tool_call_texts: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall) anyerror!ToolCallValidationTexts = null,
     snapshot_mcp_definition: ?*const fn (*anyopaque, Allocator, []const u8, types.McpToolBinding) anyerror!@import("../../tooling/tool_mcp_runtime.zig").DefinitionSnapshot = null,
     /// Resolves a model call naming a live MCP tool that this step did not
     /// advertise. A returned definition is advertised before admission, so
@@ -333,6 +355,12 @@ pub const AgentRuntimeDeps = struct {
     /// pieces on disk yet. Null on hosts that never resume a request, which
     /// keep no record.
     save_recovery_record: ?*const fn (ctx: *anyopaque, record: types.RecoveryRecordWrite) anyerror!bool = null,
+    /// `append_turn_piece` writes to a session log, which keeps the turn
+    /// open until its end is written: a failure that ends the turn with no
+    /// reply ends it there as failed (`tests/tla/recovery/Resume.tla`
+    /// EndFail). False on a host whose store ends such a turn itself, as the
+    /// libfx journal does with `turn_progress_cleared`.
+    session_log_turns: bool = false,
     /// Marks the open turn as one that stopped between steps for its host,
     /// after its record was saved clean, so the next launch continues it as
     /// the same turn (`tests/tla/recovery/Resume.tla` Hold). Null on
@@ -386,15 +414,24 @@ pub const AgentRuntimeDeps = struct {
     push_tool_lifecycle: *const fn (ctx: *anyopaque, event: types.ToolLifecycleEvent) anyerror!void = discardToolLifecycle,
     push_diff_block: *const fn (ctx: *anyopaque, payload: DiffEntryPayload) anyerror!void,
     push_system_notice: *const fn (ctx: *anyopaque, text: []const u8) anyerror!void,
+    /// The text that ends a turn on an error, such as a provider's error
+    /// event. A host that sets no hook shows it as a system notice. ACP sets
+    /// one to keep it an agent message, since a client may ignore a notice
+    /// and this text is then the only reason the turn ended
+    /// (`tests/tla/acp/AcpNotices.tla` NoTurnEndingNotice).
+    push_turn_failure_notice: ?*const fn (ctx: *anyopaque, text: []const u8) anyerror!void = null,
     push_interactive_notice: ?*const fn (ctx: *anyopaque, notice: types.SemanticNotice) anyerror!void = null,
     /// Source-limit notices use a session-scoped deduplicating path when the
     /// host provides one; ordinary system notices remain unaffected.
     push_context_notice: ?*const fn (ctx: *anyopaque, text: []const u8) anyerror!void = null,
+    /// Shows a hook's notice with its tone, under topic `hooks`. Null: the notice goes to `push_system_notice`.
+    push_hook_notice: ?*const fn (ctx: *anyopaque, tone: HookNoticeTone, text: []const u8) anyerror!void = null,
     /// A notice the person should see once in a live session, however many
     /// turns repeat its cause. The host shows it where they read the
     /// transcript and drops a text it has already shown. Null: the host has
-    /// no session to remember it in, and the notice is not shown.
-    push_session_notice: ?*const fn (ctx: *anyopaque, text: []const u8) anyerror!void = null,
+    /// no session to remember it in, and the notice is not shown. The topic
+    /// labels the notice where the host shows it, such as `effort`.
+    push_session_notice: ?*const fn (ctx: *anyopaque, topic: []const u8, text: []const u8) anyerror!void = null,
     push_route_recovery_status: *const fn (ctx: *anyopaque, status: types.RouteRecoveryStatus) anyerror!void = discardRouteRecoveryStatus,
     /// Saves a recovery status in the session log's open turn, as a
     /// `model_recovery` item. `RequestRecovery` calls it when the status's
@@ -439,18 +476,24 @@ pub const AgentRuntimeDeps = struct {
     /// cannot tell, and capability drops stay quiet.
     model_catalog_failure: ?*const fn (ctx: *anyopaque) ?model_catalog.FailureCategory = null,
     format_tool_execution_error: *const fn (ctx: *anyopaque, arena: Allocator, tool_name: []const u8, err: anyerror) anyerror![]const u8,
-    record_tool_call_rejected: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, model_output: []const u8, command_result_json: ?[]const u8) anyerror!void = null,
+    record_tool_call_rejected: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, command_result_json: ?[]const u8) anyerror!void = null,
     /// Records a call that reached the tool's own preflight/content checks and
     /// failed them (never denied, never fully executed its effect). Kept
     /// distinct from record_tool_call_rejected so diagnostics do not report
     /// content failures as permission rejections.
-    record_tool_call_failed: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, model_output: []const u8, command_result_json: ?[]const u8) anyerror!void = null,
+    record_tool_call_failed: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, command_result_json: ?[]const u8) anyerror!void = null,
     report_usage: ?*const fn (ctx: *anyopaque, usage: types.Usage) void = null,
     report_inner_tool_usage: ?*const fn (ctx: *anyopaque, tool_name: []const u8, usage: types.ToolUsage) void = null,
     // Accent for the +N / -N counts in a committed file's status line.
     // Captured by value at construction; that is safe only while the marker
     // colors never change after startup (they are theme-independent).
     diff_marker_styles: DiffMarkerStyles = .{},
+
+    /// Shows a hook's notice with its tone. Without `push_hook_notice`, the text goes out as a system notice.
+    pub fn pushHookNotice(self: *const AgentRuntimeDeps, tone: HookNoticeTone, text: []const u8) !void {
+        if (self.push_hook_notice) |push| return push(self.ctx, tone, text);
+        return self.push_system_notice(self.ctx, text);
+    }
 
     pub fn pushContextNotice(self: *const AgentRuntimeDeps, text: []const u8) !void {
         if (self.push_context_notice) |push| return push(self.ctx, text);
@@ -461,6 +504,17 @@ pub const AgentRuntimeDeps = struct {
     pub fn pushWarningNotice(self: *const AgentRuntimeDeps, text: []const u8) !void {
         if (self.push_interactive_notice) |push| return push(self.ctx, .{ .topic = "", .tone = .warning, .body = text });
         return self.push_system_notice(self.ctx, text);
+    }
+
+    pub fn pushTurnFailureNotice(self: *const AgentRuntimeDeps, text: []const u8) !void {
+        if (self.push_turn_failure_notice) |push| return push(self.ctx, text);
+        return self.push_system_notice(self.ctx, text);
+    }
+
+    /// A turn failure that a host without a turn-failure hook shows as a warning.
+    pub fn pushTurnFailureWarning(self: *const AgentRuntimeDeps, text: []const u8) !void {
+        if (self.push_turn_failure_notice) |push| return push(self.ctx, text);
+        return self.pushWarningNotice(text);
     }
 
     pub fn executeToolCall(self: *const AgentRuntimeDeps, request: ToolExecutionRequest) !ToolExecutionResult {

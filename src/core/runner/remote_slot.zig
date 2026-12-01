@@ -325,13 +325,19 @@ test "U3: two threads give one owner and one waiter, and the waiter sees the des
     defer slot.destroy();
     var flight: Flight = .{ .slot = slot, .dest = first_destination };
 
-    const owner_thread = try std.Thread.spawn(.{}, Flight.owner, .{&flight});
-    flight.owner_began.waitUncancelable(io);
-    const waiter_thread = try std.Thread.spawn(.{}, Flight.waiter, .{&flight});
-    flight.waiter_began.waitUncancelable(io);
-    flight.release_owner.set(io);
-    owner_thread.join();
-    waiter_thread.join();
+    // Both threads join once when this block ends, so a failing step below
+    // cannot join one twice. A failed waiter spawn releases the owner first, so
+    // its join cannot hang.
+    {
+        const owner_thread = try std.Thread.spawn(.{}, Flight.owner, .{&flight});
+        defer owner_thread.join();
+        flight.owner_began.waitUncancelable(io);
+        errdefer flight.release_owner.set(io);
+        const waiter_thread = try std.Thread.spawn(.{}, Flight.waiter, .{&flight});
+        defer waiter_thread.join();
+        flight.waiter_began.waitUncancelable(io);
+        flight.release_owner.set(io);
+    }
 
     try testing.expect(flight.failure == null);
     try testing.expectEqual(Begin.owner, flight.owner_begin);
@@ -493,17 +499,24 @@ test "R1.5: the mutex is free while a setup's own work runs" {
     try slot.recordMark("session-a", 5, .declined);
 
     var owner: OwnerWork = .{ .slot = slot };
-    const owner_thread = try std.Thread.spawn(.{}, OwnerWork.run, .{&owner});
-    owner.working.waitUncancelable(io);
-
+    // Both threads join once when this block ends, so a failing step below
+    // cannot join one twice. A failed reader spawn releases the owner first, so
+    // its join cannot hang.
+    var reader_wait: anyerror!void = {};
     var reader: Reader = .{ .slot = slot };
-    const reader_thread = try std.Thread.spawn(.{}, Reader.run, .{&reader});
-    const reader_done = reader.done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
-    owner.release.set(io);
-    owner_thread.join();
-    reader_thread.join();
+    {
+        const owner_thread = try std.Thread.spawn(.{}, OwnerWork.run, .{&owner});
+        defer owner_thread.join();
+        owner.working.waitUncancelable(io);
 
-    try reader_done;
+        errdefer owner.release.set(io);
+        const reader_thread = try std.Thread.spawn(.{}, Reader.run, .{&reader});
+        defer reader_thread.join();
+        reader_wait = reader.done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+        owner.release.set(io);
+    }
+
+    try reader_wait;
     try testing.expectEqual(Begin.wait, reader.begin);
     try testing.expectEqual(setup.Mark.declined, reader.mark);
 }

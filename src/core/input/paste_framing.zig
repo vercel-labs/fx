@@ -12,7 +12,26 @@ pub const Owner = enum {
     question_freeform,
     approval_amendment,
     auth_code,
+    /// The `/login` key field or a device sign-in. Its text goes to the key
+    /// field when the paste ends; a device sign-in has no text field.
+    auth_picker,
 };
+
+/// How long a sign-in paste may wait for its next read. A paste that waits
+/// longer has lost its end marker, so it ends and the person's keys are
+/// their own again.
+const sign_in_stall_ms: i64 = 1000;
+
+/// Whether `owner` holds a secret, which the paste wipes when it ends.
+fn holdsSecret(owner: Owner) bool {
+    return owner == .auth_code or owner == .auth_picker;
+}
+
+/// Whether a paste owned by `owner` ends once it stalls. Only sign-in pastes
+/// do: their whole text is a secret, so a stalled one is dropped, not sent.
+fn endsWhenStalled(owner: Owner) bool {
+    return holdsSecret(owner);
+}
 
 pub const InputLimits = struct {
     composer_bytes: usize = 8 * 1024 * 1024,
@@ -28,7 +47,7 @@ pub const InputLimits = struct {
     pub fn forOwner(self: InputLimits, owner: Owner) usize {
         return switch (owner) {
             .composer => self.composer_bytes,
-            .none, .decision_prompt, .question_freeform, .approval_amendment, .auth_code => self.decision_bytes,
+            .none, .decision_prompt, .question_freeform, .approval_amendment, .auth_code, .auth_picker => self.decision_bytes,
         };
     }
 };
@@ -48,6 +67,7 @@ pub const ResetReason = union(enum) {
     input_limit: Owner,
     invalid_utf8,
     new_paste_stale_state,
+    stalled,
 };
 
 pub const BoundaryState = enum {
@@ -75,7 +95,7 @@ fn acceptsPastedByte(owner: Owner, byte: u8) bool {
         .composer => byte == '\r' or byte == '\n' or byte == '\t' or is_printable,
         .question_freeform => byte == '\r' or byte == '\n' or is_printable,
         .approval_amendment => byte == '\r' or byte == '\n' or byte == '\t' or is_printable,
-        .auth_code => is_printable,
+        .auth_code, .auth_picker => is_printable,
         .none, .decision_prompt => false,
     };
 }
@@ -95,6 +115,12 @@ pub const State = struct {
     /// Payload bytes the paste carried before the owner's filter, excluding its
     /// end marker. A paste of only dropped bytes is not an empty paste.
     carried_bytes: usize = 0,
+    /// When a delivery last brought this paste new bytes, from the caller's
+    /// clock, and how many bytes the paste had seen then.
+    last_bytes_ms: i64 = 0,
+    seen_bytes_at_last: usize = 0,
+    /// Every byte the paste has seen, its end marker included.
+    seen_bytes: usize = 0,
     buffer: std.ArrayList(u8) = .empty,
 
     pub fn deinit(self: *State, alloc: Allocator) void {
@@ -112,6 +138,26 @@ pub const State = struct {
         self.buffer_limit = max_buffer_len;
     }
 
+    /// Records that the open paste started at `now_ms`.
+    pub fn noteStarted(self: *State, now_ms: i64) void {
+        self.last_bytes_ms = now_ms;
+        self.seen_bytes_at_last = self.seen_bytes;
+    }
+
+    /// Whether the open paste ends at `now_ms` because no bytes came for too
+    /// long. Each check that finds new bytes since the last one moves the
+    /// paste's clock to `now_ms`, so the clock follows the bytes however the
+    /// caller reads and settles them.
+    pub fn stalled(self: *State, now_ms: i64) bool {
+        if (!self.active() or !endsWhenStalled(self.owner)) return false;
+        if (self.boundary == .end_candidate) return false;
+        if (self.seen_bytes != self.seen_bytes_at_last) {
+            self.noteStarted(now_ms);
+            return false;
+        }
+        return now_ms - self.last_bytes_ms >= sign_in_stall_ms;
+    }
+
     pub fn ingestDecodedSlice(
         self: *State,
         alloc: Allocator,
@@ -119,6 +165,7 @@ pub const State = struct {
     ) Allocator.Error!void {
         std.debug.assert(self.boundary == .capturing);
         if (self.owner == .none) return;
+        self.seen_bytes +|= bytes.len;
         for (bytes) |byte| {
             try self.captureByte(alloc, byte);
         }
@@ -129,6 +176,7 @@ pub const State = struct {
         alloc: Allocator,
         byte: u8,
     ) Allocator.Error!void {
+        self.seen_bytes +|= 1;
         switch (self.boundary) {
             .capturing => {},
             .end_candidate => {
@@ -140,7 +188,7 @@ pub const State = struct {
         switch (self.owner) {
             .none => return,
             .decision_prompt => {},
-            .composer, .question_freeform, .approval_amendment, .auth_code => {
+            .composer, .question_freeform, .approval_amendment, .auth_code, .auth_picker => {
                 if (byte == 0x1b) {
                     self.end_candidate_buffer_len = self.buffer.items.len;
                     self.end_candidate_overflow_bytes = self.overflow_bytes;
@@ -154,7 +202,7 @@ pub const State = struct {
         switch (self.owner) {
             .none => {},
             .decision_prompt => self.decision_bytes -|= paste_end_marker.len,
-            .composer, .question_freeform, .approval_amendment, .auth_code => {
+            .composer, .question_freeform, .approval_amendment, .auth_code, .auth_picker => {
                 self.buffer.items.len = @min(
                     self.buffer.items.len,
                     self.end_candidate_buffer_len,
@@ -181,7 +229,7 @@ pub const State = struct {
         return switch (self.owner) {
             .none => 0,
             .decision_prompt => self.decision_bytes,
-            .composer, .question_freeform, .approval_amendment, .auth_code => self.buffer.items.len,
+            .composer, .question_freeform, .approval_amendment, .auth_code, .auth_picker => self.buffer.items.len,
         };
     }
 
@@ -212,17 +260,17 @@ pub const State = struct {
 
     pub fn finishSecretHandled(self: *State) void {
         self.clearRetainingCapacity();
-        if (self.buffer.capacity > 0) @memset(self.buffer.allocatedSlice(), 0);
+        if (self.buffer.capacity > 0) std.crypto.secureZero(u8, self.buffer.allocatedSlice());
     }
 
     pub fn resetSecretWithTrace(self: *State, reason: ResetReason) void {
-        std.debug.assert(self.owner == .auth_code);
+        std.debug.assert(holdsSecret(self.owner));
         self.resetWithTrace(reason);
     }
 
     /// Logs any discarded capture before returning to the inactive state.
     pub fn resetWithTrace(self: *State, reason: ResetReason) void {
-        const clear_secret = self.owner == .auth_code;
+        const clear_secret = holdsSecret(self.owner);
         switch (reason) {
             .finalize_failed => |failure| {
                 if (self.buffer.items.len > 0) {
@@ -234,14 +282,12 @@ pub const State = struct {
                 }
             },
             .input_limit => |owner| {
-                const dropped_bytes = if (owner == .composer)
-                    self.attemptedBytes()
-                else
-                    self.buffer.items.len;
+                // The whole paste is dropped, so the trace counts every byte
+                // it brought, past the limit too (R3.8).
                 debug_trace.logf(
                     "input",
                     "{s} paste dropped bytes={d} reason=input_limit",
-                    .{ ownerLabel(owner), dropped_bytes },
+                    .{ ownerLabel(owner), self.carried_bytes },
                 );
             },
             .invalid_utf8 => {
@@ -253,6 +299,11 @@ pub const State = struct {
                     );
                 }
             },
+            .stalled => debug_trace.logf(
+                "input",
+                "{s} paste dropped bytes={d} reason=stalled",
+                .{ ownerLabel(self.owner), self.carried_bytes },
+            ),
             .new_paste_stale_state => {
                 if (self.decision_bytes > 0) {
                     debug_trace.logf(
@@ -276,7 +327,7 @@ pub const State = struct {
                         "decision prompt paste dropped bytes={d} reason={s}",
                         .{ self.decision_bytes, resetReasonName(reason) },
                     ),
-                    .composer, .question_freeform, .approval_amendment, .auth_code => {
+                    .composer, .question_freeform, .approval_amendment, .auth_code, .auth_picker => {
                         if (self.buffer.items.len > 0) {
                             debug_trace.logf(
                                 "input",
@@ -292,7 +343,7 @@ pub const State = struct {
 
         self.clearRetainingCapacity();
         if (clear_secret and self.buffer.capacity > 0) {
-            @memset(self.buffer.allocatedSlice(), 0);
+            std.crypto.secureZero(u8, self.buffer.allocatedSlice());
         }
     }
 
@@ -307,6 +358,9 @@ pub const State = struct {
         self.buffer_limit = std.math.maxInt(usize);
         self.decision_bytes = 0;
         self.carried_bytes = 0;
+        self.last_bytes_ms = 0;
+        self.seen_bytes_at_last = 0;
+        self.seen_bytes = 0;
         self.buffer.clearRetainingCapacity();
     }
 
@@ -318,21 +372,29 @@ pub const State = struct {
         switch (self.owner) {
             .none => return,
             .decision_prompt => self.decision_bytes +|= 1,
-            .composer, .question_freeform, .approval_amendment, .auth_code => {
+            .composer, .question_freeform, .approval_amendment, .auth_code, .auth_picker => {
                 self.carried_bytes +|= 1;
                 const captured_byte: u8 = if (self.owner == .question_freeform and byte == '\t')
                     ' '
                 else
                     byte;
-                if (acceptsPastedByte(self.owner, captured_byte)) {
-                    if (self.buffer.items.len < self.buffer_limit) {
-                        try self.buffer.append(alloc, captured_byte);
-                    } else {
-                        self.overflow_bytes +|= 1;
-                    }
-                }
+                if (acceptsPastedByte(self.owner, captured_byte)) try self.keepByte(alloc, captured_byte);
             },
         }
+    }
+
+    /// Keeps a byte the owner takes, or counts it past the buffer's limit.
+    fn keepByte(self: *State, alloc: Allocator, byte: u8) Allocator.Error!void {
+        if (self.buffer.items.len >= self.buffer_limit) {
+            self.overflow_bytes +|= 1;
+            return;
+        }
+        // A secret's buffer takes its whole limit up front, so growth never
+        // gives back a block that held part of it.
+        if (holdsSecret(self.owner) and self.buffer.capacity < self.buffer_limit) {
+            try self.buffer.ensureTotalCapacityPrecise(alloc, self.buffer_limit);
+        }
+        try self.buffer.append(alloc, byte);
     }
 
     fn advanceEndMatcher(self: *State, byte: u8) bool {
@@ -360,6 +422,7 @@ fn resetReasonName(reason: ResetReason) []const u8 {
         .input_limit => "input_limit",
         .invalid_utf8 => "invalid_utf8",
         .new_paste_stale_state => "new_paste_stale_state",
+        .stalled => "stalled",
     };
 }
 
@@ -370,6 +433,7 @@ fn ownerLabel(owner: Owner) []const u8 {
         .question_freeform => "question freeform",
         .approval_amendment => "approval amendment",
         .auth_code => "authorization code",
+        .auth_picker => "sign-in",
     };
 }
 
@@ -381,6 +445,45 @@ pub fn traceUnsupportedBytes(owner: Owner, carried_bytes: usize) void {
         "{s} paste dropped bytes={d} reason=unsupported_bytes",
         .{ ownerLabel(owner), carried_bytes },
     );
+}
+
+test "a sign-in paste stalls only after a second with no bytes, however its bytes are read" {
+    var state: State = .{};
+    defer state.deinit(std.testing.allocator);
+    state.begin(.auth_picker, 1 << 20);
+    state.noteStarted(1_000);
+    // A long paste streams for three seconds with no settle between its
+    // reads; each check finds new bytes, so the paste never stalls.
+    var now: i64 = 1_000;
+    while (now < 4_000) : (now += 500) {
+        try state.consumeByte(std.testing.allocator, 'k');
+        try std.testing.expect(!state.stalled(now));
+    }
+    // The last bytes came at `now - 500`. Checks that find no new bytes
+    // move nothing, so the paste stalls a second after them.
+    try std.testing.expect(!state.stalled(now));
+    try std.testing.expect(!state.stalled(now + 499));
+    try std.testing.expect(state.stalled(now + 500));
+
+    // A composer paste never ends on a stall.
+    state.begin(.composer, 64);
+    state.noteStarted(0);
+    try std.testing.expect(!state.stalled(60_000));
+}
+
+test "a secret paste takes its whole buffer before its first byte, so growth frees no part of it" {
+    for ([_]Owner{ .auth_code, .auth_picker }) |owner| {
+        var state: State = .{};
+        defer state.deinit(std.testing.allocator);
+        state.begin(owner, 300);
+        try state.consumeByte(std.testing.allocator, 'k');
+        const first = state.buffer.allocatedSlice().ptr;
+        try std.testing.expect(state.buffer.capacity >= 300);
+        for (0..299) |_| try state.consumeByte(std.testing.allocator, 'k');
+        try std.testing.expectEqual(first, state.buffer.allocatedSlice().ptr);
+        state.beginHandling();
+        state.finishSecretHandled();
+    }
 }
 
 test "authorization code paste zeroes retained capacity after handling and reset" {
@@ -877,6 +980,9 @@ fn fuzzPasteFraming(_: void, smith: *std.testing.Smith) anyerror!void {
     try expectOwnerLawsOnInput(.question_freeform, fuzz_prompt_limit_bytes, input);
     try expectOwnerLawsOnInput(.approval_amendment, fuzz_prompt_limit_bytes, input);
     try expectOwnerLawsOnInput(.auth_code, fuzz_prompt_limit_bytes, input);
+    try expectOwnerLawsOnInput(.auth_picker, fuzz_prompt_limit_bytes, input);
+    // A full key field has no room left.
+    try expectOwnerLawsOnInput(.auth_picker, 0, input);
     try expectOwnerLawsOnInput(.decision_prompt, fuzz_prompt_limit_bytes, input);
 }
 

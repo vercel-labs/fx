@@ -171,7 +171,7 @@ Accepted endpoints are:
 
 URLs with embedded credentials or fragments are rejected. Arbitrary HTTPS hosts, non-loopback HTTP hosts, and other schemes are rejected. Loopback HTTP exists only for local development and deterministic tests.
 
-Keep the validation in `sdk/engine.js`, `src/napi_core_main.zig`, and `streamable_http.validateEndpoint()` aligned. Loosening only one layer creates inconsistent behavior and may create a server-side request forgery path for callers using the low-level addon directly.
+Keep the gateway rules in `sdk/engine.js` and `src/napi_core_main.zig` aligned. The native check first applies `http_config.validateEndpoint()`, the shared MCP endpoint rule, and then its own gateway rules: only the canonical URL over HTTPS, and an explicit port on loopback HTTP. The MCP rule accepts loopback HTTP with no port, so both gateway checks keep the explicit-port rule themselves, separate from `http_config.validateEndpoint()`. Loosening only one layer creates inconsistent behavior and may create a server-side request forgery path for callers using the low-level addon directly.
 
 ## Resource limits and backpressure
 
@@ -317,8 +317,9 @@ CI and publication also run the package resilience matrix with a bounded
 lifecycle, tool, and concurrent workload. CI's SDK package guards job also
 checks which of libfx's modules Node.js loads with and without the native
 addon, what agent-only and terminal browser bundles carry, the package sizes
-against `sdk/tests/package-size-budgets.json`, and the manifest and types with
-publint and attw. Longer soak runs remain manual.
+against the ceilings in `sdk/tests/package-size-ceilings.json` and against the
+sizes measured on the base commit (`sdk/tests/package-size-rules.mjs`), and the
+manifest and types with publint and attw. Longer soak runs remain manual.
 The Next and Vercel harnesses retain completed scenarios and structured errors
 when qualification fails, and report success only after cleanup succeeds.
 

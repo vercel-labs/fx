@@ -565,6 +565,12 @@ pub const Server = struct {
         return if (r.stdio) r.proc.spawn_error else null;
     }
 
+    /// Why the last HTTP request never went out because its trusted roots
+    /// did not load, if it did not. The engine shows it in the server's status.
+    pub fn rootsError(r: *Server) ?anyerror {
+        return if (r.stdio) null else r.client.rootsError();
+    }
+
     /// Drops the link and everything on it: the process stops, or the
     /// session ends with a DELETE nobody waits for and detection starts over.
     /// The tool list stays until the next one; a sign-in stays too.

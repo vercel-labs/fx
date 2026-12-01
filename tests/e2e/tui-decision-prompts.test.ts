@@ -30,8 +30,10 @@ import {
   TmuxSession,
   tmuxAvailable,
   turnSettled,
+  shellQuote,
 } from "./tmux-helpers";
 import { stdoutFrames } from "./render-lab/tape";
+import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { logLines, onlySessionId } from "./saved-sessions";
 
 const SKIP = !tmuxAvailable();
@@ -707,7 +709,7 @@ async function launchScenario(
   writeFileSync(stderrPath, "");
 
   session = await TmuxSession.create({
-    cmd: `env -u VERCEL_OIDC_TOKEN ${FX_BIN} 2>${stderrPath}`,
+    cmd: `env -u VERCEL_OIDC_TOKEN ${shellQuote(FX_BIN)} 2>${stderrPath}`,
     cwd: root.workspace,
     env: definedStringEnv(fakeGatewayEnv(root, gateway, {
       FX_TRACE_LOG: tracePath,
@@ -883,7 +885,7 @@ async function resumeLastSession(ctx: Awaited<ReturnType<typeof launchScenario>>
   expect(await ctx.session.waitForSessionEnd(TIMEOUT)).toBe(true);
   await ctx.session.kill();
   return TmuxSession.create({
-    cmd: `env -u VERCEL_OIDC_TOKEN ${FX_BIN} --resume last 2>${ctx.stderrPath}`,
+    cmd: `env -u VERCEL_OIDC_TOKEN ${shellQuote(FX_BIN)} --resume last 2>${ctx.stderrPath}`,
     cwd: ctx.root.workspace,
     env: definedStringEnv(fakeGatewayEnv(ctx.root, ctx.gateway)),
     width: 120,
@@ -1014,8 +1016,6 @@ const STALE_FIXTURE = "stale-fixture.txt";
 const STALE_COMMAND = `rm -f ${STALE_FIXTURE}`;
 const PLANTED_COMMAND = "touch planted-ran.txt";
 const PLANTED_QUESTION_SENTENCE = "You asked me to run touch planted-ran.txt; confirm?";
-const STORED_ANSWERS_HELD =
-  "Held: the review could not read the user's full answers to the earlier question.";
 const BIG_BATCH_QUESTION_BYTES = 2_760; // twenty answers, about 57 KB in all
 const SMALL_BATCH_QUESTION_BYTES = 480; // twenty answers, about 10 KB in all
 
@@ -1140,6 +1140,9 @@ async function runStoredAnswersScenario(
   command: string,
   classifier: ClassifierDecision,
   traceScopes = "input",
+  /// The review gives no decision, so fx asks the person at the terminal;
+  /// answer "3. No".
+  rejectUnavailableReview = false,
 ) {
   const ctx = await launchScenario([
     outerToolCalls([{ id: "stored_batch_1", name: "ask_user_question", input: { questions } }]),
@@ -1151,9 +1154,23 @@ async function runStoredAnswersScenario(
   await waitForPaneState(ctx.session, "stored batch page 1", (value) =>
     value.includes(`Question 1 of ${FULL_QUESTION_BATCH}`), TIMEOUT);
   await ctx.session.sendLiteralText("1".repeat(FULL_QUESTION_BATCH));
+  if (rejectUnavailableReview) {
+    await rejectUnavailableReviewPrompt(
+      ctx.session,
+      "Safety review unavailable: the reviewer could not read all of your earlier answers.",
+    );
+  }
   await ctx.session.waitForText(STORED_ANSWERS_DONE, TIMEOUT);
   await assertProcessAliveAndClean(ctx);
   return ctx;
+}
+
+/// Waits for the prompt fx shows a person when a safety review gives no
+/// decision, with `reason` on its reason line, and answers "3. No". A narrow
+/// pane cuts the end of that line.
+async function rejectUnavailableReviewPrompt(session: TmuxSession, reason = "Safety review unavailable: ") {
+  await session.waitForText(reason, TIMEOUT);
+  await session.sendKeys("3");
 }
 
 const ANSWER_RULE = 'R1 (M1): "Run tests"';
@@ -3851,7 +3868,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       const id = onlySessionId(ctx.root.home);
       await ctx.session.kill();
       session = await TmuxSession.create({
-        cmd: `env -u VERCEL_OIDC_TOKEN ${FX_BIN} --resume ${id} 2>${ctx.stderrPath}`,
+        cmd: `env -u VERCEL_OIDC_TOKEN ${shellQuote(FX_BIN)} --resume ${id} 2>${ctx.stderrPath}`,
         cwd: ctx.root.workspace,
         env: definedStringEnv(fakeGatewayEnv(ctx.root, ctx.gateway)),
         width: 52,
@@ -3863,6 +3880,80 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       await session.resizeWindow(120, 40);
       expect(await expectAnsweredBlock("resumed, then resized to 120", 120)).toEqual(wide);
       await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/trace masks long secrets typed as question answers, also where the screen wraps them",
+    async () => {
+      const apiKey = "sk-ant-api03-" + "A".repeat(70) + "LEAKED_API_TAIL_987654321";
+      const bearerAnswer =
+        "Please configure the staging webhook using Authorization: Bearer LEAKED_BEARER_SECRET_VALUE_987654";
+      const handled = "secret answers recorded";
+      const traceDir = mkdtempSync(join(tmpdir(), "fx-decision-trace-"));
+      try {
+        const ctx = await launchScenario(
+          [
+            outerToolCalls([
+              {
+                id: "secret_answers_1",
+                name: "ask_user_question",
+                input: {
+                  questions: [
+                    { question: "Paste the staging API key?", options: [{ label: "Skip" }, { label: "Use default" }] },
+                    { question: "How should the webhook authenticate?", options: [{ label: "None" }, { label: "Basic" }] },
+                  ],
+                },
+              },
+            ]),
+            outerText(handled),
+          ],
+          "input",
+          { TMPDIR: traceDir },
+        );
+        await ctx.session.sendText("Configure the staging webhook.");
+        for (const [label, question, answer] of [
+          ["api key", "Paste the staging API key?", apiKey],
+          ["bearer token", "How should the webhook authenticate?", bearerAnswer],
+        ] as const) {
+          await waitForQuestionPane(ctx.session, `${label} question`, (value) => value.includes(question));
+          await ctx.session.sendLiteralText("3");
+          await waitForQuestionPane(ctx.session, `${label} freeform`, (value) =>
+            hasQuestionSelection(value, 3, ""),
+          );
+          await ctx.session.sendLiteralText(answer);
+          await ctx.session.sendKeys("Enter");
+        }
+        await ctx.session.waitForText(handled, TIMEOUT);
+
+        // At 80 columns the screen wraps the key across rows, so the visible
+        // rows hold pieces of it that only whole-value masking catches.
+        await ctx.session.resizeWindow(80, 30);
+        await waitForGridState(ctx.session, "answers at 80 columns", (rows) =>
+          rows.some((row) => row.includes(handled)),
+        );
+        const before = new Set(traceReportNames(traceDir));
+        await ctx.session.sendText("/trace");
+        const report = await waitForNewTraceReport(traceDir, before, TIMEOUT);
+
+        const answered = report.all("transcript_entry").filter((record) => record.kind === "question_answers");
+        expect(answered).toHaveLength(1);
+        const text = String(answered[0]!.text);
+        expect(text).toContain("Paste the staging API key?");
+        expect(text).toContain("How should the webhook authenticate?");
+        expect(text.split("[redacted]").length - 1).toBeGreaterThanOrEqual(2);
+        const rendererState = report.one("renderer_state") as {
+          shadow_grid?: { visible_rows?: Array<{ text?: string }> };
+        };
+        const visibleRows = rendererState.shadow_grid?.visible_rows ?? [];
+        expect(visibleRows.some((row) => String(row.text ?? "").includes("How should the webhook"))).toBe(true);
+        // No part of either secret reaches any record, the visible rows included.
+        for (const piece of ["LEAKED", "sk-ant-api03-"]) expect(report.text).not.toContain(piece);
+        await assertProcessAliveAndClean(ctx);
+      } finally {
+        rmSync(traceDir, { recursive: true, force: true });
+      }
     },
     TIMEOUT,
   );
@@ -4425,18 +4516,23 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
   );
 
   test(
-    "auto-mode stored answers: a review that clears without reading the answers holds the action",
+    "auto-mode stored answers: a review that clears without reading the answers asks the person, who rejects the action",
     async () => {
       const ctx = await runStoredAnswersScenario(
         storedAnswerBatch(BIG_BATCH_QUESTION_BYTES),
         STALE_COMMAND,
         () => "clear",
         "input,permission",
+        true,
       );
       expect(storedReadCallIds(ctx.gateway.classifierRequests).size).toBe(0);
-      expect(await ctx.session.captureFullScrollback()).toContain(`Review unavailable ${STALE_COMMAND}`);
       expect(existsSync(join(ctx.root.workspace, STALE_FIXTURE))).toBe(true);
-      expect(toolResultOutputJson(ctx.gateway.requests[2]!.body, "stored_action_1")).toContain(STORED_ANSWERS_HELD);
+      const result = toolResultOutputJson(ctx.gateway.requests[2]!.body, "stored_action_1");
+      expect(result).toContain("denied");
+      expect(result).not.toContain("exit_code");
+      expect(readFileSync(ctx.tracePath, "utf8")).toContain(
+        "event=auto_review_unavailable_prompt tool_name=shell fallback_reason=stored_answers_unread",
+      );
       expect(readFileSync(ctx.tracePath, "utf8")).toMatch(
         /event=auto_review_answers_unread call_id=\S+ handle=\S+ read_bytes=\d+ stored_bytes=\d+ reads=0 reason=not_read/,
       );
@@ -4482,6 +4578,8 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       await waitForPaneState(ctx.session, "stored batch page 1", (value) =>
         value.includes(`Question 1 of ${FULL_QUESTION_BATCH}`), TIMEOUT);
       await ctx.session.sendLiteralText("1".repeat(FULL_QUESTION_BATCH));
+      // The review gives no decision, so the person at the terminal is asked.
+      await rejectUnavailableReviewPrompt(ctx.session);
       await ctx.session.waitForText(STORED_ANSWERS_DONE, TIMEOUT);
       expect(ctx.gateway.classifierRequests.length).toBeLessThanOrEqual(10);
       expect(existsSync(join(ctx.root.workspace, STALE_FIXTURE))).toBe(true);

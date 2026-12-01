@@ -160,6 +160,10 @@ pub fn tokenOf(definition: *const definitions.Definition, request: streams.Model
     return token;
 }
 
+fn firstResponseMs(definition: *const definitions.Definition) u32 {
+    return definition.timeouts.first_response_ms orelse default_first_response_ms;
+}
+
 /// Sends `payload` to the connection's request URL and reads the reply with
 /// `consume`. A wait that runs out ends this attempt
 /// (`tests/tla/configured_provider/ConfiguredDeadlines.tla`); request recovery
@@ -211,6 +215,9 @@ fn postAndClassify(
         if (err == error.Timeout or err == error.StreamStalled) {
             debug_trace.logf("gateway", "event=configured_wait_ran_out connection={s} setting={s} err={s}", .{ definition.id, wait.setting(), @errorName(err) });
         }
+        if (err == error.Timeout and wait == .awaiting_head) {
+            request.attempt_evidence.expired_wait = .{ .wait = wait, .connection = definition.id, .bound_ms = firstResponseMs(definition) };
+        }
         return err;
     };
 }
@@ -244,7 +251,7 @@ fn post(
     wait.* = .awaiting_head;
     const http = &opened.request;
     var watch: client_mod.ConnectionWatch = .init(.{
-        .timeout_ms = timeouts.first_response_ms orelse default_first_response_ms,
+        .timeout_ms = firstResponseMs(definition),
         // The connection's own bound holds for every request on it. Without
         // one, a request with a deadline of its own needs no stall window.
         .stall_timeout_ms = if (timeouts.stall_ms) |stall_ms| stall_ms else client_mod.ConnectionWatch.bodyStallTimeoutMs(request.deadline),
@@ -769,8 +776,8 @@ const ok_http_answer = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCo
 const unauthorized_http_answer = "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 22\r\nConnection: close\r\n\r\n{\"error\":\"bad token!\"}";
 
 test "configured command auth sends helper token as Bearer with helper headers" {
-    command_auth.shutdown();
-    defer command_auth.shutdown();
+    command_auth.resetForTest();
+    defer command_auth.resetForTest();
 
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -806,8 +813,8 @@ test "configured command auth sends helper token as Bearer with helper headers" 
 }
 
 test "configured command auth marks 401 for replay and next send reruns helper" {
-    command_auth.shutdown();
-    defer command_auth.shutdown();
+    command_auth.resetForTest();
+    defer command_auth.resetForTest();
 
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -852,8 +859,8 @@ test "configured command auth marks 401 for replay and next send reruns helper" 
 }
 
 test "configured command auth keeps settings headers ahead of matching helper headers" {
-    command_auth.shutdown();
-    defer command_auth.shutdown();
+    command_auth.resetForTest();
+    defer command_auth.resetForTest();
 
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -891,8 +898,8 @@ test "configured command auth keeps settings headers ahead of matching helper he
 }
 
 test "configured command auth failing helper returns ConfiguredCommandAuthFailed" {
-    command_auth.shutdown();
-    defer command_auth.shutdown();
+    command_auth.resetForTest();
+    defer command_auth.resetForTest();
 
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -916,8 +923,8 @@ test "configured command auth failing helper returns ConfiguredCommandAuthFailed
 }
 
 test "configured command auth fetchModelIds sends token and drops cached token on 401" {
-    command_auth.shutdown();
-    defer command_auth.shutdown();
+    command_auth.resetForTest();
+    defer command_auth.resetForTest();
 
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -971,8 +978,8 @@ test "configured command auth fetchModelIds sends token and drops cached token o
 }
 
 test "configured command auth masks token and helper header values in error detail" {
-    command_auth.shutdown();
-    defer command_auth.shutdown();
+    command_auth.resetForTest();
+    defer command_auth.resetForTest();
 
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

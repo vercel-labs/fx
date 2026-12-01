@@ -14,9 +14,12 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
+const child_wait = @import("../shared/child_wait.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const net_connect = @import("../shared/net_connect.zig");
+const poll_once = @import("../shared/poll_once.zig");
 const self_exe = @import("../shared/self_exe.zig");
+const signal_storm = @import("../shared/testing_signal_storm.zig");
 const owner = @import("owner.zig");
 const owner_test_controls = @import("owner_test_controls.zig");
 const wire = @import("owner_wire.zig");
@@ -196,13 +199,17 @@ pub const Client = struct {
                 .events = std.posix.POLL.IN,
                 .revents = 0,
             }};
-            const ready = std.posix.poll(&fds, @intCast(@min(left, std.math.maxInt(i32)))) catch |err| {
+            const outcome = poll_once.pollOnce(&fds, left) catch |err| {
                 debug_trace.logf("mcp-owner", "event=owner_ready_dropped reason=poll err={s}", .{@errorName(err)});
                 return .eof;
             };
-            if (ready == 0) {
-                debug_trace.logf("mcp-owner", "event=owner_ready_dropped reason=timeout", .{});
-                return .timeout;
+            switch (outcome) {
+                .interrupted => continue,
+                .timed_out => {
+                    debug_trace.logf("mcp-owner", "event=owner_ready_dropped reason=timeout", .{});
+                    return .timeout;
+                },
+                .ready => {},
             }
             if (fds[0].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL) != 0) {
                 if (fds[0].revents & std.posix.POLL.NVAL != 0) {
@@ -286,15 +293,8 @@ pub const Client = struct {
     /// and one already reaped, or that no longer waits for its parent, is
     /// dropped: either way nothing waits for it any more.
     fn reapSpawned(c: *Client) void {
-        var i: usize = 0;
-        while (i < c.spawned.items.len) {
-            const pid: std.c.pid_t = @intCast(c.spawned.items[i]);
-            if (std.c.waitpid(pid, null, std.c.W.NOHANG) == 0) {
-                i += 1;
-                continue;
-            }
-            _ = c.spawned.swapRemove(i);
-        }
+        var system: child_wait.SystemWaitpid = .{};
+        dropReaped(&c.spawned, &system);
     }
 
     /// Connects, sends hello, and checks the owner's welcome version. The
@@ -348,8 +348,8 @@ pub const Client = struct {
             const left = deadline - c.now();
             if (left <= 0) return error.SharingUnavailable;
             var fds = [_]std.posix.pollfd{.{ .fd = stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-            const ready = std.posix.poll(&fds, @intCast(@min(left, std.math.maxInt(i32)))) catch return error.SharingUnavailable;
-            if (ready > 0) return;
+            const outcome = poll_once.pollOnce(&fds, left) catch return error.SharingUnavailable;
+            if (outcome == .ready) return;
         }
     }
 
@@ -479,7 +479,120 @@ fn readExact(io: std.Io, stream: std.Io.net.Stream, buffer: []u8) !void {
     }
 }
 
+/// Drops from `spawned` each owner that is no longer running: one the wait
+/// reaped, or one that no longer waits for this process. An interrupted wait
+/// is asked again (`child_wait.pollExit`), so a running owner stays.
+/// `waiter.waitpid` makes one non-blocking call; tests pass a fake.
+fn dropReaped(spawned: *std.ArrayList(std.c.pid_t), waiter: anytype) void {
+    var i: usize = 0;
+    while (i < spawned.items.len) {
+        var status: c_int = undefined;
+        switch (child_wait.pollExit(spawned.items[i], &status, waiter)) {
+            .still_running => i += 1,
+            .exited, .failed => _ = spawned.swapRemove(i),
+        }
+    }
+}
+
 const testing = std.testing;
+
+/// Replays one owner's waitpid replies in order and counts the calls. Past
+/// the end it reports ECHILD, so a loop that asks too often shows in `calls`.
+const FakeOwnerWaitpid = struct {
+    replies: []const child_wait.WaitpidResult,
+    calls: usize = 0,
+
+    pub fn waitpid(self: *FakeOwnerWaitpid, _: std.posix.pid_t, _: *c_int) child_wait.WaitpidResult {
+        self.calls += 1;
+        if (self.calls > self.replies.len) return .{ .waited = -1, .err = .CHILD };
+        return self.replies[self.calls - 1];
+    }
+};
+
+/// Runs `dropReaped` on one spawned owner, pid 7, against `replies`, and
+/// returns the owners it keeps. The caller frees the list.
+fn ownersKeptAfter(fake: *FakeOwnerWaitpid) !std.ArrayList(std.c.pid_t) {
+    var spawned: std.ArrayList(std.c.pid_t) = .empty;
+    errdefer spawned.deinit(testing.allocator);
+    try spawned.append(testing.allocator, 7);
+    dropReaped(&spawned, fake);
+    return spawned;
+}
+
+test "an owner wait that a signal interrupted asks again and keeps a running owner" {
+    var fake = FakeOwnerWaitpid{ .replies = &.{
+        .{ .waited = -1, .err = .INTR },
+        .{ .waited = 0, .err = .SUCCESS },
+    } };
+    var kept = try ownersKeptAfter(&fake);
+    defer kept.deinit(testing.allocator);
+    try testing.expectEqualSlices(std.c.pid_t, &.{7}, kept.items);
+    try testing.expectEqual(@as(usize, 2), fake.calls);
+}
+
+test "an owner wait that a signal interrupted asks again and drops an exited owner" {
+    var fake = FakeOwnerWaitpid{ .replies = &.{
+        .{ .waited = -1, .err = .INTR },
+        .{ .waited = 7, .err = .SUCCESS },
+    } };
+    var kept = try ownersKeptAfter(&fake);
+    defer kept.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), kept.items.len);
+    try testing.expectEqual(@as(usize, 2), fake.calls);
+}
+
+test "an owner wait that finds no child to wait for drops the owner" {
+    var fake = FakeOwnerWaitpid{ .replies = &.{.{ .waited = -1, .err = .CHILD }} };
+    var kept = try ownersKeptAfter(&fake);
+    defer kept.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), kept.items.len);
+    try testing.expectEqual(@as(usize, 1), fake.calls);
+}
+
+test "an owner wait that finds the owner still running keeps it" {
+    var fake = FakeOwnerWaitpid{ .replies = &.{.{ .waited = 0, .err = .SUCCESS }} };
+    var kept = try ownersKeptAfter(&fake);
+    defer kept.deinit(testing.allocator);
+    try testing.expectEqualSlices(std.c.pid_t, &.{7}, kept.items);
+    try testing.expectEqual(@as(usize, 1), fake.calls);
+}
+
+/// Replays each of pids 1 to 5 its own waitpid replies and counts its calls.
+/// Past a pid's replies it reports ECHILD.
+const FakeOwnersWaitpid = struct {
+    replies: [6][]const child_wait.WaitpidResult,
+    calls: [6]usize = @splat(0),
+
+    pub fn waitpid(self: *FakeOwnersWaitpid, pid: std.posix.pid_t, _: *c_int) child_wait.WaitpidResult {
+        const index: usize = @intCast(pid);
+        self.calls[index] += 1;
+        const replies = self.replies[index];
+        if (self.calls[index] > replies.len) return .{ .waited = -1, .err = .CHILD };
+        return replies[self.calls[index] - 1];
+    }
+};
+
+test "dropping reaped owners asks each owner once a removal moves it and keeps only the running ones" {
+    const running: child_wait.WaitpidResult = .{ .waited = 0, .err = .SUCCESS };
+    const interrupted: child_wait.WaitpidResult = .{ .waited = -1, .err = .INTR };
+    var fake = FakeOwnersWaitpid{ .replies = .{
+        &.{},
+        &.{running},
+        &.{.{ .waited = 2, .err = .SUCCESS }},
+        &.{ interrupted, running },
+        &.{.{ .waited = -1, .err = .CHILD }},
+        &.{ interrupted, .{ .waited = 5, .err = .SUCCESS } },
+    } };
+    var spawned: std.ArrayList(std.c.pid_t) = .empty;
+    defer spawned.deinit(testing.allocator);
+    try spawned.appendSlice(testing.allocator, &.{ 1, 2, 3, 4, 5 });
+
+    dropReaped(&spawned, &fake);
+
+    // Removing 2 moves 5 into its slot, and removing 5 moves 4 there.
+    try testing.expectEqualSlices(std.c.pid_t, &.{ 1, 3 }, spawned.items);
+    try testing.expectEqualSlices(usize, &.{ 0, 1, 1, 2, 1, 2 }, &fake.calls);
+}
 
 /// The most a session queues from the owner: two frames of the largest size
 /// the owner can send, as the owner's own per-connection queue holds. Past it
@@ -891,12 +1004,13 @@ test "a spawned owner connects right after signaling ready with no retry sleep" 
     owner_test_controls.on_ready_outcome = Harness.onReadyOutcome;
     owner_test_controls.sleep_ms_hook = Harness.onSleep;
     defer {
+        // Join the owner thread before clearing the hooks it reads.
+        Harness.cleanup(testing.io);
         owner_test_controls.spawn_hook = null;
         owner_test_controls.on_listening_hook = null;
         owner_test_controls.on_connect_attempt = null;
         owner_test_controls.on_ready_outcome = null;
         owner_test_controls.sleep_ms_hook = null;
-        Harness.cleanup(testing.io);
     }
 
     var woken: u8 = 0;
@@ -1228,4 +1342,66 @@ test "ensureReady returns SharingUnavailable and traces owner_ready_dropped when
     try testing.expect(std.mem.find(u8, trace, "event=owner_ready_dropped reason=timeout") != null);
     try testing.expect(std.mem.find(u8, trace, "event=owner_ready ") == null);
     try testing.expect(std.mem.find(u8, trace, "event=owner_ready_eof") == null);
+}
+
+/// Fails with the time it took when a wait with a 300 ms deadline, under a
+/// signal storm, ran for 1 s or more.
+fn expectStormWaitEnded(started_ms: i64, what: []const u8) !void {
+    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
+    testing.expect(elapsed_ms < 1_000) catch |err| {
+        std.debug.print("the {s} took {d} ms against its 300 ms deadline\n", .{ what, elapsed_ms });
+        return err;
+    };
+}
+
+test "the wait for a spawned owner's ready byte keeps its deadline while signals interrupt it" {
+    const alloc = testing.allocator;
+    const home = try shortHome(alloc, "ready-storm");
+    defer {
+        removeTestDir(home);
+        alloc.free(home);
+    }
+    var woken: u8 = 0;
+    const wake: Wake = .{ .context = &woken, .wake = wakeNothing };
+    var client = try Client.init(testing.io, alloc, home, false, wake);
+    defer client.deinit();
+    var ends: [2]std.posix.fd_t = undefined;
+    if (std.c.pipe(&ends) != 0) return error.PipeFailed;
+    defer _ = std.c.close(ends[1]);
+    // The wait closes the read end.
+    const read_end: std.Io.File = .{ .handle = ends[0], .flags = .{ .nonblocking = false } };
+
+    var storm: signal_storm.Storm = .{};
+    try storm.start();
+    defer storm.stop();
+    const started_ms = io_mod.milliTimestamp();
+    try testing.expectEqual(Client.ReadyOutcome.timeout, client.waitReadyPipe(read_end, client.now() + 300));
+    try expectStormWaitEnded(started_ms, "ready wait");
+}
+
+test "the wait for the owner's welcome keeps its deadline while signals interrupt it" {
+    const alloc = testing.allocator;
+    const home = try shortHome(alloc, "welcome-storm");
+    defer {
+        removeTestDir(home);
+        alloc.free(home);
+    }
+    var woken: u8 = 0;
+    const wake: Wake = .{ .context = &woken, .wake = wakeNothing };
+    var client = try Client.init(testing.io, alloc, home, false, wake);
+    defer client.deinit();
+    var handles: [2]std.posix.fd_t = undefined;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &handles) != 0) return error.SocketPairFailed;
+    defer for (handles) |fd| {
+        _ = std.c.close(fd);
+    };
+    // An owner that took the hello and never answers.
+    const stream: std.Io.net.Stream = .{ .socket = .{ .handle = handles[0], .address = .{ .ip4 = .loopback(0) } } };
+
+    var storm: signal_storm.Storm = .{};
+    try storm.start();
+    defer storm.stop();
+    const started_ms = io_mod.milliTimestamp();
+    try testing.expectError(error.SharingUnavailable, client.waitReadable(stream, client.now() + 300));
+    try expectStormWaitEnded(started_ms, "welcome wait");
 }

@@ -23,7 +23,8 @@ const login_words = @import("login_words.zig");
 const runtime_mod = @import("runtime.zig");
 const mcp = @import("../../mcp/mcp.zig");
 const mcp_call_client = @import("mcp_call_client.zig");
-const ui_terminal = @import("../../ui/terminal/terminal.zig");
+const terminal_hangup = @import("../shared/terminal_hangup.zig");
+const login_flow = @import("../auth/login_flow.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const Host = @import("host.zig").Host;
 
@@ -346,15 +347,16 @@ pub fn writeUsage(w: *Writer, surface: Surface, verb: ?Verb) Writer.Error!void {
             \\  list prints every tool of SERVER and search the tools that best
             \\  match QUERY, one per line: the name, a tab, and the description.
             \\  help prints the arguments TOOL takes and what it does.
-            \\  Works only in a command that fx's shell tool runs, while that shell
-            \\  call runs, so check a slow job with one short shell call per check,
-            \\  not one long loop. Asks permission as a direct call of TOOL would;
-            \\  list, search, and help need none and show only the tools that agent
-            \\  may use.
+            \\  Works only in a command that fx's shell tool runs, until that command
+            \\  ends. When the shell call returns first, the command's calls wait
+            \\  until a shell interact checks on it, for up to 2 minutes. Asks
+            \\  permission as a direct call of TOOL would; list, search, and help
+            \\  need none and show only the tools that agent may use.
             \\  Exits 0 on success, 1 when the call fails, 2 for a usage mistake,
-            \\  3 outside a running fx shell call, 4 when too many calls are
-            \\  running, 5 when permission is not granted, and 6 when the tool
-            \\  returns an error.
+            \\  3 outside a command fx's shell tool runs, after that command ends,
+            \\  after 2 minutes with no shell call checking on it, or against another
+            \\  fx version, 4 when too many calls are running, 5 when permission is
+            \\  not granted, and 6 when the tool returns an error.
             \\
         , .{ p, p, p, p }),
     }
@@ -593,12 +595,13 @@ fn isProfileConfigError(err: anyerror) bool {
     return std.mem.startsWith(u8, @errorName(err), "McpConfig");
 }
 
-const Paths = struct { profile: []const u8, project: []const u8 };
+const Paths = struct { profile: []const u8, project: []const u8, mods_dir: []const u8 = "" };
 
 fn paths(c: Context, arena: Allocator) !Paths {
     return .{
         .profile = try profile_paths.mcpConfigPath(arena, c.home),
         .project = try std.Io.Dir.path.join(arena, &.{ c.workspace_root, ".mcp.json" }),
+        .mods_dir = try profile_paths.modsDir(arena, c.home),
     };
 }
 
@@ -609,8 +612,28 @@ fn fileLabel(file: config_file.File) []const u8 {
     };
 }
 
-fn sourceFile(status: Status) config_file.File {
-    return if (status.source == .workspace) .project else .profile;
+fn sourceLabel(arena: Allocator, status: Status) Allocator.Error![]const u8 {
+    return switch (status.source) {
+        .workspace => ".mcp.json",
+        .profile, .acp => profile_paths.displayText("~/.fx/mcp.json"),
+        .mod => arena.print("mod {s}", .{try safe(arena, status.mod_name orelse "unknown")}),
+    };
+}
+
+fn sourceToken(status: Status) []const u8 {
+    return switch (status.source) {
+        .workspace => "project",
+        .mod => "mod",
+        .profile, .acp => "profile",
+    };
+}
+
+fn sourceFilePath(arena: Allocator, status: Status, p: Paths) Allocator.Error![]const u8 {
+    return switch (status.source) {
+        .workspace => p.project,
+        .profile, .acp => p.profile,
+        .mod => std.Io.Dir.path.join(arena, &.{ p.mods_dir, status.mod_name orelse "unknown", "mod.json" }),
+    };
 }
 
 fn list(c: Context, arena: Allocator, json: bool) !u8 {
@@ -622,7 +645,7 @@ fn list(c: Context, arena: Allocator, json: bool) !u8 {
     if (host) |h| try writeNotes(c, h);
     const p = try paths(c, arena);
     if (json) {
-        try writeListJson(c.out, statuses, p);
+        try writeListJson(c.out, arena, statuses, p);
         return 0;
     }
     if (statuses.len == 0) {
@@ -760,7 +783,7 @@ fn writeList(w: *Writer, arena: Allocator, statuses: []const Status) !void {
     const rows = try arena.alloc([4][]const u8, statuses.len);
     var widths: [3]usize = .{ headers[0].len, headers[1].len, headers[2].len };
     for (statuses, rows) |s, *row| {
-        row.* = .{ try safe(arena, s.name), fileLabel(sourceFile(s)), @tagName(s.transport), try statusText(arena, s) };
+        row.* = .{ try safe(arena, s.name), try sourceLabel(arena, s), @tagName(s.transport), try statusText(arena, s) };
         for (0..3) |k| widths[k] = @max(widths[k], text_utils.terminalSafeVisibleWidth(row[k]));
     }
     try writeRow(w, headers, widths);
@@ -775,14 +798,14 @@ fn writeRow(w: *Writer, row: [4][]const u8, widths: [3]usize) !void {
     try w.print("{s}\n", .{row[3]});
 }
 
-fn writeListJson(w: *Writer, statuses: []const Status, p: Paths) !void {
+fn writeListJson(w: *Writer, arena: Allocator, statuses: []const Status, p: Paths) !void {
     var jw: std.json.Stringify = .{ .writer = w };
     try jw.beginObject();
     try jw.objectField("servers");
     try jw.beginArray();
     for (statuses) |s| {
         try jw.beginObject();
-        try writeStatusFields(&jw, s, p);
+        try writeStatusFields(&jw, arena, s, p);
         try jw.objectField("tools");
         try jw.write(if (s.state == .ready) @as(?usize, s.tools) else null);
         try jw.endObject();
@@ -792,14 +815,17 @@ fn writeListJson(w: *Writer, statuses: []const Status, p: Paths) !void {
     try w.writeByte('\n');
 }
 
-fn writeStatusFields(jw: *std.json.Stringify, s: Status, p: Paths) !void {
-    const file = sourceFile(s);
+fn writeStatusFields(jw: *std.json.Stringify, arena: Allocator, s: Status, p: Paths) !void {
     try jw.objectField("name");
     try jw.write(s.name);
     try jw.objectField("source");
-    try jw.write(@tagName(file));
+    try jw.write(sourceToken(s));
+    if (s.source == .mod) {
+        try jw.objectField("mod");
+        try jw.write(s.mod_name);
+    }
     try jw.objectField("file");
-    try jw.write(if (file == .project) p.project else p.profile);
+    try jw.write(try sourceFilePath(arena, s, p));
     try jw.objectField("transport");
     try jw.write(@tagName(s.transport));
     try jw.objectField("status");
@@ -869,7 +895,7 @@ fn show(c: Context, arena: Allocator, name: []const u8, json: bool) !u8 {
     if (json) {
         var jw: std.json.Stringify = .{ .writer = c.out };
         try jw.beginObject();
-        try writeStatusFields(&jw, status, p);
+        try writeStatusFields(&jw, arena, status, p);
         try jw.objectField("version");
         try jw.write(status.version);
         try jw.objectField("url");
@@ -899,7 +925,7 @@ fn show(c: Context, arena: Allocator, name: []const u8, json: bool) !u8 {
         try w.print("  transport  {s}\n", .{@tagName(status.transport)});
         if (server.url) |u| try w.print("  url        {s}\n", .{try safe(arena, u)});
         if (server.command) |cmd| try w.print("  command    {s}\n", .{try safe(arena, cmd)});
-        try w.print("  source     {s}\n", .{fileLabel(sourceFile(status))});
+        try w.print("  source     {s}\n", .{try sourceLabel(arena, status)});
         if (status.last_error) |e| try w.print("  error      {s}\n", .{try safe(arena, e)});
         if (status.needs_login) try w.print("  next       {s} login {s}\n", .{ c.surface.prog(), try safe(arena, name) });
         if (status.state == .waiting_for_approval) try w.print("  next       {s} approve {s}\n", .{ c.surface.prog(), try safe(arena, name) });
@@ -938,7 +964,10 @@ fn findServer(host: *Host, name: []const u8) ?@import("config.zig").Server {
 
 /// A tool's description, first line only.
 pub fn toolDescription(arena: Allocator, raw: []const u8) !?[]const u8 {
-    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch return null;
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
     if (value != .object) return null;
     const d = value.object.get("description") orelse return null;
     if (d != .string) return null;
@@ -975,6 +1004,8 @@ fn add(c: Context, arena: Allocator, name: []const u8, file: config_file.File, e
         }
         signInAfterAdd(c, arena, name) catch |err| {
             debug_trace.logf("mcp", "MCP sign-in after add failed server={s} err={s}", .{ name, @errorName(err) });
+            // A hung-up terminal ends the command quietly, as it does for `login`.
+            if (err == error.TerminalHungUp) return err;
             try c.err.print("Couldn't check whether {s} needs a login: {s}. {s} login {s} signs in.\n", .{ name, describe(err), c.surface.prog(), name });
         };
     }
@@ -1285,6 +1316,8 @@ fn login(c: Context, arena: Allocator, name: []const u8, browser: bool) !u8 {
         try c.err.print("{s} runs a command, so it has no login.\n", .{try safe(arena, name)});
         return 1;
     }
+    // A browser opens only into a live terminal (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    if (open and c.surface == .cli and terminal_hangup.terminalHungUp(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
     if (try beginLogin(c, arena, host, server, name, open)) |code| return code;
     // The shell's host reports the address and the outcome in the transcript.
     if (c.surface == .shell) return 0;
@@ -1317,6 +1350,7 @@ fn waitForLogin(c: Context, arena: Allocator, host: *Host, waiter: *Waiter, open
     const name = waiter.name;
     var line: std.ArrayList(u8) = .empty;
     while (true) {
+        if (c.surface == .cli) try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
         var done: ?bool = null;
         var unchecked = false;
         var url: ?[]const u8 = null;
@@ -1374,7 +1408,14 @@ fn waitForLogin(c: Context, arena: Allocator, host: *Host, waiter: *Waiter, open
 fn readPasted(arena: Allocator, line: *std.ArrayList(u8)) !?[]const u8 {
     var fds = [_]std.posix.pollfd{.{ .fd = std.posix.STDIN_FILENO, .events = std.posix.POLL.IN, .revents = 0 }};
     if (try std.posix.poll(&fds, 100) == 0) return null;
-    return readPastedFrom(arena, line, std.posix.STDIN_FILENO, std.posix.read, ui_terminal.terminalGone, sleepPasteSlice);
+    return readPastedFrom(arena, line, std.posix.STDIN_FILENO, std.posix.read, pasteReadGone, sleepPasteSlice);
+}
+
+/// Whether a paste read that failed, or ended, means the terminal hung up. End of
+/// file is no read error, so only the hang-up check decides it.
+fn pasteReadGone(fd: std.posix.fd_t, err: anyerror) bool {
+    if (err == error.EndOfStream) return terminal_hangup.terminalInputGone(fd);
+    return terminal_hangup.terminalGone(fd, err);
 }
 
 /// Reads what waits on `fd` and takes a complete line from it. Test seam for the read, the hang-up check, and the wait.
@@ -1385,8 +1426,9 @@ fn readPastedFrom(arena: Allocator, line: *std.ArrayList(u8), fd: std.posix.fd_t
         sleepFn();
         return null;
     };
-    // stdin closed: wait for the browser instead.
+    // stdin closed: wait for the browser instead, unless the terminal hung up.
     if (n == 0) {
+        if (goneFn(fd, error.EndOfStream)) return error.TerminalHungUp;
         sleepFn();
         return null;
     }
@@ -1473,6 +1515,15 @@ test "a complete pasted line is returned without its line break, without sleepin
     try testing.expectEqual(@as(usize, 0), CountingSleep.calls);
 }
 
+test "FXC-2568: a paste read at end of file on a terminal that hung up ends the login as a hang-up, without sleeping" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var line: std.ArrayList(u8) = .empty;
+    CountingSleep.calls = 0;
+    try testing.expectError(error.TerminalHungUp, readPastedFrom(arena_state.allocator(), &line, std.posix.STDIN_FILENO, readNothing, goneYes, CountingSleep.sleep));
+    try testing.expectEqual(@as(usize, 0), CountingSleep.calls);
+}
+
 fn parseCli(arena: Allocator, args: []const []const u8) !Parsed {
     return parse(arena, .cli, args);
 }
@@ -1500,6 +1551,18 @@ test "a verb that fails for another reason says it in fx's words and exits 1" {
     defer err.deinit();
     try testing.expectEqual(@as(u8, 1), reportFailure(&err.writer, .cli, error.OutOfMemory));
     try testing.expectEqualStrings("fx mcp: out of memory\n", err.written());
+}
+
+test "FXC-2450: toolDescription returns OutOfMemory when the tool JSON parse runs out of memory" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var failing = std.testing.FailingAllocator.init(arena.allocator(), .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, toolDescription(failing.allocator(), "{\"description\":\"Reads a file.\"}"));
+    try std.testing.expect(failing.has_induced_failure);
+
+    const first_line = (try toolDescription(arena.allocator(), "{\"description\":\"Reads a file.\\nMore.\"}")).?;
+    try std.testing.expectEqualStrings("Reads a file.", first_line);
+    try std.testing.expectEqual(@as(?[]const u8, null), try toolDescription(arena.allocator(), "not json"));
 }
 
 test "a server name is letters, digits, underscores, and hyphens" {
@@ -1714,7 +1777,7 @@ test "list lines up its columns and keeps hostile names inert" {
     , out.written());
 
     var json: Writer.Allocating = .init(a);
-    try writeListJson(&json.writer, statuses[0..1], .{ .profile = "/h/.fx/mcp.json", .project = "/w/.mcp.json" });
+    try writeListJson(&json.writer, a, statuses[0..1], .{ .profile = "/h/.fx/mcp.json", .project = "/w/.mcp.json" });
     try testing.expectEqualStrings(
         \\{"servers":[{"name":"context7","source":"profile","file":"/h/.fx/mcp.json","transport":"http","status":"ready","error":null,"tools_error":null,"tools_left_out":null,"tools":2}]}
         \\
@@ -1743,7 +1806,7 @@ test "a refused tool list shows in the status, the JSON and a line of show, and 
 
     // `error` still says a server is down, and this one is not; `status` and `tools` keep their meaning.
     var json: Writer.Allocating = .init(a);
-    try writeListJson(&json.writer, statuses[0..2], .{ .profile = "/h/.fx/mcp.json", .project = "/w/.mcp.json" });
+    try writeListJson(&json.writer, a, statuses[0..2], .{ .profile = "/h/.fx/mcp.json", .project = "/w/.mcp.json" });
     try testing.expectEqualStrings(
         \\{"servers":[{"name":"none","source":"profile","file":"/h/.fx/mcp.json","transport":"stdio","status":"ready","error":null,"tools_error":"\"tools\" is not a list","tools_left_out":null,"tools":0},{"name":"older","source":"profile","file":"/h/.fx/mcp.json","transport":"stdio","status":"ready","error":null,"tools_error":"\"tools\" is not a list","tools_left_out":null,"tools":3}]}
         \\
@@ -1972,7 +2035,7 @@ test "tools fx left out are said once, in the same words, by show's line and the
     escaped.name = "escaped";
     const statuses = [_]Status{ kept, one, mixed, escaped };
     var json: Writer.Allocating = .init(a);
-    try writeListJson(&json.writer, &statuses, .{ .profile = "/h/.fx/mcp.json", .project = "/w/.mcp.json" });
+    try writeListJson(&json.writer, a, &statuses, .{ .profile = "/h/.fx/mcp.json", .project = "/w/.mcp.json" });
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, json.written(), .{});
     const servers = parsed.object.get("servers").?.array.items;
     try testing.expect(servers[0].object.get("tools_left_out").? == .null);
@@ -1985,4 +2048,27 @@ test "tools fx left out are said once, in the same words, by show's line and the
     const left_escaped = servers[3].object.get("tools_left_out").?.object;
     try testing.expectEqual(@as(i64, 1), left_escaped.get("count").?.integer);
     try testing.expectEqualStrings("a name is written with an escape", left_escaped.get("reason").?.string);
+}
+
+test "list and show format mod servers with mod <name> text and source/mod/file JSON" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const statuses = [_]Status{
+        .{ .name = "fs", .source = .mod, .mod_name = "alpha", .transport = .stdio, .state = .ready, .tools = 2 },
+        .{ .name = "evil", .source = .mod, .mod_name = "a\x1b[31mb", .transport = .http, .state = .idle },
+    };
+    var text: Writer.Allocating = .init(a);
+    try writeList(&text.writer, a, &statuses);
+    try testing.expect(std.mem.find(u8, text.written(), "mod alpha") != null);
+    try testing.expect(std.mem.findScalar(u8, text.written(), 0x1b) == null);
+    try testing.expectEqualStrings("mod alpha", try sourceLabel(a, statuses[0]));
+
+    var json: Writer.Allocating = .init(a);
+    try writeListJson(&json.writer, a, statuses[0..1], .{ .profile = "/h/.fx/mcp.json", .project = "/w/.mcp.json", .mods_dir = "/h/.fx/mods" });
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, json.written(), .{});
+    const entry = parsed.object.get("servers").?.array.items[0].object;
+    try testing.expectEqualStrings("mod", entry.get("source").?.string);
+    try testing.expectEqualStrings("alpha", entry.get("mod").?.string);
+    try testing.expectEqualStrings("/h/.fx/mods/alpha/mod.json", entry.get("file").?.string);
 }

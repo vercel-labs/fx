@@ -1,6 +1,7 @@
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const net_proxy = @import("../shared/net_proxy.zig");
 const helpers = @import("upgrade_helpers.zig");
 const update_target = @import("update_target.zig");
 
@@ -113,6 +114,10 @@ pub fn isDevelopmentBuildPath(path: []const u8) bool {
 /// only (`tests/tla/recovery/RestartWait.tla`).
 pub const RestartWait = enum {
     none,
+    /// A prompt was sent while the restart waited, so the turns go on: fx
+    /// restarts at the next moment Ctrl+G would restart at once. Ctrl+G
+    /// cancels.
+    when_idle,
     /// The running turns stop at their next step boundary and hold there;
     /// a second Ctrl+G cancels.
     waiting,
@@ -147,6 +152,13 @@ pub const AutoUpgrade = struct {
     /// Main loop only. Ctrl+G accepted the upgrade while turns ran
     /// (`app_upgrade_runtime` `collectUpgradeFacts`).
     restart: RestartWait = .none,
+    /// Main loop only. A prompt sent while `restart` is `.releasing` was told
+    /// it waits for the restart, so another Enter does not say it again
+    /// (`app_upgrade_runtime` `writeHeldPromptNotice`).
+    held_prompt_noted: bool = false,
+    /// Main loop only. Ctrl+G pressed while `restart` is `.releasing` was told
+    /// the restart is under way, so another press does not say it again.
+    releasing_noted: bool = false,
     /// Main loop only. Timestamp of the last key press routed to the app.
     last_user_input_ms: ?i64 = null,
     /// Main loop only. Timestamp when `state` was first observed as `.ready`.
@@ -262,6 +274,7 @@ pub const AutoUpgrade = struct {
 
     pub fn statusLabel(self: *AutoUpgrade, buf: []u8) []const u8 {
         if (self.restart == .waiting) return restart_wait_label;
+        if (self.restart == .when_idle) return "update ready · restarts when idle · ctrl+g cancels";
         const state = self.getState();
         switch (state) {
             .downloading => {
@@ -390,7 +403,7 @@ pub const AutoUpgrade = struct {
         target: update_target.Target,
         cdn_base: []const u8,
     ) InstallError!void {
-        var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
+        var client = net_proxy.newClient(alloc);
         defer client.deinit();
 
         const tmp_base: []const u8 = io_mod.getenv("TMPDIR") orelse "/tmp";
@@ -753,6 +766,15 @@ test "statusLabel waiting returns empty" {
     var buf: [64]u8 = undefined;
     const label = au.statusLabel(&buf);
     try std.testing.expectEqual(@as(usize, 0), label.len);
+}
+
+test "a restart a prompt put off until idle says so, and an exit before it drops its relaunch" {
+    var au = AutoUpgrade{};
+    var buf: [64]u8 = undefined;
+    try au.requestRelaunch("/tmp/fx-upgraded");
+    au.restart = .when_idle;
+    try std.testing.expectEqualStrings("update ready · restarts when idle · ctrl+g cancels", au.statusLabel(&buf));
+    try std.testing.expect(au.takeRelaunchRequest() == null);
 }
 
 test "statusLabel checking returns empty" {
