@@ -711,7 +711,131 @@ test "proxy URL: plain HTTP uses std's absolute-form request, never std's CONNEC
     try std.testing.expect(!route.proxy.supports_connect);
 }
 
-test "CONNECT head: credentials go only in Proxy-Authorization, and none are sent without them" {
+fn fuzzProxyUrl(_: void, smith: *std.testing.Smith) anyerror!void {
+    var buffer: [max_proxy_url_bytes + 64]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    const value = buffer[0..len];
+    var route: Route = .{};
+    switch (parseInto(&route, value)) {
+        .ok => {
+            // A URL that parses names a host and a plain proxy, and keeps its
+            // parts inside the route's own buffers.
+            try std.testing.expect(value.len <= max_proxy_url_bytes);
+            try std.testing.expect(route.proxy.host.bytes.len > 0);
+            try std.testing.expectEqual(Protocol.plain, route.proxy.protocol);
+            const host_start = @intFromPtr(&route.host_buf);
+            try std.testing.expect(@intFromPtr(route.proxy.host.bytes.ptr) >= host_start);
+            try std.testing.expect(@intFromPtr(route.proxy.host.bytes.ptr) + route.proxy.host.bytes.len <= host_start + route.host_buf.len);
+            if (route.proxy.authorization) |authorization| {
+                try std.testing.expect(std.mem.startsWith(u8, authorization, "Basic "));
+                const start = @intFromPtr(&route.authorization_buf);
+                try std.testing.expect(@intFromPtr(authorization.ptr) >= start);
+                try std.testing.expect(@intFromPtr(authorization.ptr) + authorization.len <= start + route.authorization_buf.len);
+            }
+        },
+        // A refused URL is the other allowed outcome.
+        .invalid => {},
+        .unsupported_scheme => |scheme| try std.testing.expect(scheme.len > 0),
+    }
+}
+
+test "a proxy URL parses into a route or is refused on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzProxyUrl, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "http://proxy.example.com:8080",
+            "socks5://user:p%40ss@proxy.example.com:1080",
+            "https://proxy.example.com:8443",
+            "http://[::1]:8080",
+            "proxy.example.com:3128",
+            "",
+            "http://",
+            "http://user:pa:ss@proxy.example.com:8080/",
+        }) ++ @import("fuzz_corpus").proxy_url.*),
+    });
+}
+
+fn fuzzProxyNoProxy(_: void, smith: *std.testing.Smith) anyerror!void {
+    var list_buffer: [max_no_proxy_bytes + 64]u8 = undefined;
+    const list_len: usize = @intCast(smith.slice(&list_buffer));
+    var host_buffer: [64]u8 = undefined;
+    const host_len: usize = @intCast(smith.slice(&host_buffer));
+    const list = list_buffer[0..list_len];
+    const host = host_buffer[0..host_len];
+
+    const kept = wholeEntriesLen(list, max_no_proxy_bytes);
+    // A value that fits is kept whole; one that does not is cut after a comma,
+    // never inside an entry: the comma itself is not kept.
+    try std.testing.expect(kept <= @min(list.len, max_no_proxy_bytes));
+    try std.testing.expect(kept == list.len or kept == 0 or list[kept] == ',');
+    // Cutting entries can only lose bypass rules, never add one.
+    if (bypasses(list[0..kept], host)) try std.testing.expect(bypasses(list, host));
+    // A host bypasses because it is loopback, because an entry names it or a
+    // parent domain of it, or because of `*`.
+    if (bypasses(list, host)) {
+        const trimmed = std.mem.trim(u8, host, "[]");
+        try std.testing.expect(isLoopback(trimmed) or namedBy(list, trimmed));
+    }
+}
+
+/// Whether `list` holds an entry that names `host`, as `bypasses` reads one:
+/// `*`, or the host itself or a parent domain of it.
+fn namedBy(list: []const u8, host: []const u8) bool {
+    var entries = std.mem.splitScalar(u8, list, ',');
+    while (entries.next()) |raw| {
+        const entry = std.mem.trim(u8, raw, " \t");
+        if (entry.len == 0) continue;
+        if (std.mem.eql(u8, entry, "*")) return true;
+        if (std.mem.findAny(u8, entry, "/:") != null) continue;
+        const domain = std.mem.trimStart(u8, entry, ".");
+        if (domain.len == 0) continue;
+        if (std.ascii.eqlIgnoreCase(host, domain)) return true;
+        if (host.len > domain.len and std.ascii.endsWithIgnoreCase(host, domain) and host[host.len - domain.len - 1] == '.') return true;
+    }
+    return false;
+}
+
+test "a NO_PROXY value cuts only at a comma and never adds a bypass on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzProxyNoProxy, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "example.com,.internal.example.com",
+            "localhost,127.0.0.1,::1",
+            "*",
+            "proxy.test:8080,10.0.0.0/8",
+            "",
+            ",,,",
+            ".example.com",
+        }) ++ @import("fuzz_corpus").proxy_no_proxy.*),
+    });
+}
+
+fn fuzzProxyConnectReply(_: void, smith: *std.testing.Smith) anyerror!void {
+    var buffer: [max_reply_head_bytes + 64]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    const bytes = buffer[0..len];
+    var reader: std.Io.Reader = .fixed(bytes);
+    var head_buffer: [256]u8 = undefined;
+    const head = readReplyHead(&reader, &head_buffer, null) catch return;
+    // A head that reads ends at its blank line, and nothing after it is read.
+    try std.testing.expect(std.mem.endsWith(u8, head, "\r\n\r\n"));
+    try std.testing.expectEqual(bytes.len - head.len, reader.bufferedLen());
+    // The status is either a three-digit code or nothing at all.
+    if (replyStatus(head)) |status| try std.testing.expect(status >= 100 and status <= 999);
+}
+
+test "a CONNECT reply head is read to its blank line or refused on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzProxyConnectReply, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "HTTP/1.1 200 Connection established\r\n\r\n",
+            "HTTP/1.0 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic\r\n\r\n\x16\x03\x01",
+            "HTTP/1.1 502\r\n\r\n",
+            "SSH-2.0-OpenSSH_9.0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\n",
+            "",
+        }) ++ @import("fuzz_corpus").proxy_connect_reply.*),
+    });
+}
+
+test "CONNECT head: the credentials go only in Proxy-Authorization, and none are sent without them" {
     var buf: [256]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try writeConnect(&w, "api.example.com", 443, "Basic dXNlcjpzZWNyZXQ=");
