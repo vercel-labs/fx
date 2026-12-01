@@ -623,6 +623,15 @@ test "validateRequest frees duplicated batch close names when list append fails"
     );
 }
 
+test "a subagent request model up to the durable model bound is accepted and a longer one is refused" {
+    const alloc = std.testing.allocator;
+    const accepted_model: [300]u8 = @splat('m');
+    var request = try validateRequest(alloc, .{ .message = .{ .agent = "a", .message = "t", .model = &accepted_model } });
+    defer request.deinit(alloc);
+    const refused_model: [1025]u8 = @splat('m');
+    try std.testing.expectError(error.InvalidModel, validateRequest(alloc, .{ .message = .{ .agent = "a", .message = "t", .model = &refused_model } }));
+}
+
 test "an empty optional string is refused here, so only the decoder treats one as absent" {
     const alloc = std.testing.allocator;
     const plain: MessageInput = .{ .agent = "reviewer", .message = "review this" };

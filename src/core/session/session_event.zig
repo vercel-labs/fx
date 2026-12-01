@@ -527,7 +527,7 @@ pub fn validateConversationEventShape(event: ConversationEvent, schema_version: 
             if (schema_version == 1 and (value.text.len == 0 or value.provider_replay != null)) return rejectInvalidConversationEvent("assistant-schema-v1");
             try validateOptionalConversationText(value.text);
             if (value.provider_replay) |replay| {
-                try validateConversationIdentity(replay.source.model);
+                try validateConversationIdentityWithin(replay.source.model, types.ProviderReplay.max_source_model_bytes);
                 if (replay.parts_json.len == 0 or replay.parts_json.len > types.ProviderReplay.max_bytes or
                     !std.unicode.utf8ValidateSlice(replay.parts_json)) return rejectInvalidConversationEvent("assistant-replay-parts");
             }
@@ -674,7 +674,11 @@ fn validateOptionalConversationText(text: []const u8) ConversationTransitionErro
 }
 
 fn validateConversationIdentity(value: []const u8) ConversationTransitionError!void {
-    if (types.ConversationIdentity.invalidReason(value) != null) {
+    try validateConversationIdentityWithin(value, types.ConversationIdentity.max_bytes);
+}
+
+fn validateConversationIdentityWithin(value: []const u8, max: usize) ConversationTransitionError!void {
+    if (types.ConversationIdentity.invalidReasonWithin(value, max) != null) {
         return rejectInvalidConversationEvent("identity");
     }
 }
@@ -3403,6 +3407,42 @@ test "a model call record keeps a model ID up to the model ID bound, edge spaces
     var long_provider = base;
     long_provider.provider = text_utils.repeat("p", types.model_call_text_max_bytes + 1);
     try std.testing.expectError(error.InvalidConversationEvent, validateConversationEventShape(.{ .model_call = long_provider }, conversation_schema_version));
+}
+
+test "a provider replay keeps a model ID up to the model ID bound and refuses a longer one" {
+    const parts = "[{\"type\":\"reasoning\",\"text\":\"kept\"}]";
+    inline for (.{ 256, 257, 300, durable_model.max_bytes }) |length| {
+        const replay: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = text_utils.repeat("m", length) }, .parts_json = parts };
+        try validateConversationEventShape(.{ .assistant = .{ .text = "done", .provider_replay = replay } }, conversation_schema_version);
+    }
+    const too_long: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = text_utils.repeat("m", durable_model.max_bytes + 1) }, .parts_json = parts };
+    try std.testing.expectError(error.InvalidConversationEvent, validateConversationEventShape(.{ .assistant = .{ .text = "done", .provider_replay = too_long } }, conversation_schema_version));
+}
+
+test "a provider replay accepts every model ID that ConversationIdentity accepts, up to the replay bound" {
+    const parts = "[{\"type\":\"reasoning\",\"text\":\"kept\"}]";
+    const m256: [256]u8 = @splat('m');
+    const m1024: [1024]u8 = @splat('m');
+    const m1025: [1025]u8 = @splat('m');
+    const candidates = [_][]const u8{ "a", "a\nb", "a\x01b", "a\x7fb", "\x00", &m256, " leading", "trailing ", "\xc3\xa9", &m1024 };
+    var identity_accepted: usize = 0;
+    for (candidates) |model| {
+        const replay: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = model }, .parts_json = parts };
+        const event: ConversationEvent = .{ .assistant = .{ .text = "done", .provider_replay = replay } };
+        if (types.ConversationIdentity.invalidReason(model) == null) {
+            identity_accepted += 1;
+            try validateConversationEventShape(event, conversation_schema_version);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 9), identity_accepted);
+    for ([_][]const u8{ &m1024, "a\nb", "\x00" }) |model| {
+        const replay: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = model }, .parts_json = parts };
+        try validateConversationEventShape(.{ .assistant = .{ .text = "done", .provider_replay = replay } }, conversation_schema_version);
+    }
+    for ([_][]const u8{ "", "\xff", &m1025 }) |model| {
+        const replay: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = model }, .parts_json = parts };
+        try std.testing.expectError(error.InvalidConversationEvent, validateConversationEventShape(.{ .assistant = .{ .text = "done", .provider_replay = replay } }, conversation_schema_version));
+    }
 }
 
 test "conversation transition validates sequence tool identity and checkpoint safety" {
