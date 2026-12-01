@@ -2768,13 +2768,36 @@ test "FXC-2444: readFileToEnd makes no second reservation after a short read" {
     try writeTempFile(tmp.dir, "near-chunk.bin", &bytes);
     var file = try tmp.dir.openFile(getIo(), "near-chunk.bin", .{});
     defer file.close(getIo());
-    var counting: testing_allocator.Counting = .{};
+    // Counts allocations on `no_resize`, so no allocation grows or shrinks in
+    // place on any platform: the first step's reservation is one allocation and
+    // the owned copy at the end is the other. A second reservation after the
+    // short read would be a third.
+    const CountAllocs = struct {
+        allocs: usize = 0,
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+        }
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.allocs += 1;
+            return testing_allocator.no_resize.rawAlloc(len, alignment, ret_addr);
+        }
+        fn resize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
+            return false;
+        }
+        fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+            return null;
+        }
+        fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            testing_allocator.no_resize.rawFree(memory, alignment, ret_addr);
+        }
+    };
+    var counting: CountAllocs = .{};
     const data = try readFileToEnd(counting.allocator(), &file, 64 * 1024);
     defer counting.allocator().free(data);
     try std.testing.expectEqualSlices(u8, &bytes, data);
-    // One reservation for the first step is about 1.5 chunks. A second
-    // reservation after the short read would push the total past two chunks.
-    try std.testing.expect(counting.requested_bytes < 2 * 8192);
+    try std.testing.expectEqual(@as(usize, 2), counting.allocs);
 }
 
 /// Holds each standard stream the parent left closed open on /dev/null,
