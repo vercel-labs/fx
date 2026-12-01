@@ -296,13 +296,10 @@ fn bodyCutShort(content_length: ?u64, chunked: bool, received: u64) bool {
     return received < expected;
 }
 
-/// These readers use the bytes as sent, so std must refuse an answer whose
-/// Content-Encoding is anything but identity.
-const identity_only_accept_encoding = blk: {
-    var accept: @FieldType(std.http.Client.Request, "accept_encoding") = @splat(false);
-    accept[@backingInt(std.http.ContentEncoding.identity)] = true;
-    break :blk accept;
-};
+/// Every encoding accepted while a head is read. A redirect head's body is
+/// never read, and the final answer's encoding is checked at the end of the
+/// redirect loop, so std must not refuse a redirect that names one.
+const any_encoding: @FieldType(std.http.Client.Request, "accept_encoding") = @splat(true);
 
 fn fetchTextBounded(
     client: *std.http.Client,
@@ -383,6 +380,15 @@ fn openFailure(err: anyerror) GetError {
     return if (err == error.Canceled) error.Cancelled else error.Failed;
 }
 
+/// The statuses fx follows, as std follows them. A 304 is not one, even with a
+/// `Location`: it says the answer did not change (RFC 9110 section 15.4.5).
+fn isRedirect(status: std.http.Status) bool {
+    return switch (status) {
+        .moved_permanently, .found, .see_other, .temporary_redirect, .permanent_redirect => true,
+        else => false,
+    };
+}
+
 /// Sends a GET for `url` in `req` and reads the answer's head, following up
 /// to `max_upgrade_redirects` redirects. Each hop is a new request opened with
 /// `net_proxy.open`, so it takes the proxy route of its own host, with the
@@ -408,16 +414,23 @@ fn getFollowingRedirects(
             else => error.Failed,
         };
         req.* = net_proxy.open(client, .GET, uri, upgrade_request_options) catch |err| return openFailure(err);
-        req.accept_encoding = identity_only_accept_encoding;
+        req.accept_encoding = any_encoding;
         if (req.connection) |conn| setRecvTimeout(conn);
         publishConnection(control, req);
         const response = sendAndReceiveHead(req) catch {
-            clearConnection(control);
-            req.deinit();
+            abandon(control, req);
             return error.Failed;
         };
+        if (!isRedirect(response.head.status) or redirects == max_upgrade_redirects) {
+            // The callers read the bytes as sent, so an answer in another
+            // encoding is refused here rather than given to them.
+            if (response.head.content_encoding != .identity) {
+                abandon(control, req);
+                return error.Failed;
+            }
+            return response;
+        }
         const location = response.head.location orelse return response;
-        if (response.head.status.class() != .redirect or redirects == max_upgrade_redirects) return response;
         // The head lives in the connection's buffer, so the location is
         // copied out before the request ends.
         const copied = location.len <= unused.len;
@@ -428,6 +441,13 @@ fn getFollowingRedirects(
         uri = uri.resolveInPlace(location.len, &unused) catch return error.Failed;
         redirects += 1;
     }
+}
+
+/// Ends a request whose answer is refused, and the cancel slot that names it,
+/// so the client's pool holds nothing of it.
+fn abandon(control: TransferControl, req: *std.http.Client.Request) void {
+    clearConnection(control);
+    req.deinit();
 }
 
 fn sendAndReceiveHead(req: *std.http.Client.Request) !std.http.Client.Response {
@@ -850,6 +870,65 @@ test "an upgrade transfer whose request is canceled ends as a cancel" {
     try std.testing.expectEqual(error.Cancelled, openFailure(error.Canceled));
     try std.testing.expectEqual(error.Failed, openFailure(error.ProxyConnectFailed));
     try std.testing.expectEqual(error.Failed, openFailure(error.ConnectionRefused));
+}
+
+test "upgrade check follows a redirect head that names an encoding, and refuses a final answer in one" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var version: OneAnswerServer = .{};
+    try version.start("HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\n0.4.10\n");
+    defer version.deinit();
+    const version_base = try version.url(alloc);
+    defer alloc.free(version_base);
+    // A redirect whose head names gzip, as a CDN may: fx follows it, because
+    // it never reads that answer's body.
+    const redirect = try alloc.print(
+        "HTTP/1.1 302 Found\r\nLocation: {s}/latest.txt\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        .{version_base},
+    );
+    defer alloc.free(redirect);
+    var releases: OneAnswerServer = .{};
+    try releases.start(redirect);
+    defer releases.deinit();
+    const base = try releases.url(alloc);
+    defer alloc.free(base);
+    var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
+    defer client.deinit();
+    var target = try fetchTarget(alloc, .stable, base, .{});
+    defer target.deinit(alloc);
+    try std.testing.expectEqualStrings("0.4.10", target.version());
+
+    // The answer fx does read must be the bytes as sent.
+    var encoded: OneAnswerServer = .{};
+    try encoded.start("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 7\r\nConnection: close\r\n\r\n0.4.10\n");
+    defer encoded.deinit();
+    const encoded_base = try encoded.url(alloc);
+    defer alloc.free(encoded_base);
+    try std.testing.expectError(error.FetchFailed, fetchTarget(alloc, .stable, encoded_base, .{}));
+}
+
+test "upgrade check does not follow a 304 that names a location" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var target: OneAnswerServer = .{};
+    try target.start("HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\n0.4.10\n");
+    defer target.deinit();
+    const target_base = try target.url(alloc);
+    defer alloc.free(target_base);
+    const not_modified = try alloc.print(
+        "HTTP/1.1 304 Not Modified\r\nLocation: {s}/latest.txt\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        .{target_base},
+    );
+    defer alloc.free(not_modified);
+    var releases: OneAnswerServer = .{};
+    try releases.start(not_modified);
+    defer releases.deinit();
+    const base = try releases.url(alloc);
+    defer alloc.free(base);
+
+    try std.testing.expectError(error.FetchFailed, fetchTarget(alloc, .stable, base, .{}));
+    // A 304 says the answer did not change, so nothing after it is asked.
+    try std.testing.expectEqualStrings("", try target.requestHead());
 }
 
 test "upgrade check takes a whole latest.txt answer" {
