@@ -1703,10 +1703,7 @@ pub fn Runtime(comptime App: type) type {
                 _ = app.input_runtime.restoreModelPickerDraft(app.alloc);
                 closed = true;
             }
-            if (app.input_runtime.model_picker_draft != null) {
-                debug_trace.logf("input", "model picker closed and its query cleared reason={s} query_bytes={d}", .{ reason, app.input_runtime.edit_state.input.items.len });
-            }
-            if (app.input_runtime.restoreShortcutModelPickerDraft(app.alloc)) closed = true;
+            if (app_commands.Handlers(App).giveBackShortcutModelPickerDraft(app, reason)) closed = true;
             return closed;
         }
 

@@ -1381,13 +1381,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                 // A Ctrl+P flow gives its draft back first, so the draft set
                 // aside below is the person's and not the catalog's query. A
                 // card picker already open keeps the draft it set aside.
-                const InputRuntime = @TypeOf(app.input_runtime);
-                if (comptime @hasField(InputRuntime, "model_picker_draft")) {
-                    // The catalog's query was cleared and traced above.
-                    if (app.input_runtime.model_picker_draft != null) {
-                        _ = app.input_runtime.restoreShortcutModelPickerDraft(app.alloc);
-                    }
-                }
+                _ = app_commands.Handlers(App).giveBackShortcutModelPickerDraft(app, reason);
                 app.input_runtime.stashModelPickerDraft();
             }
             try openCurrentModelPicker(app);
