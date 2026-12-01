@@ -1,0 +1,45 @@
+name: ctrlg probe (temporary)
+on: pull_request
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [isolated, whole-file]
+    name: probe ${{ matrix.mode }}
+    runs-on: macos-15
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.1"
+          use-cache: false
+      - run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+      - run: |
+          command -v tmux >/dev/null 2>&1 || brew install tmux
+          printf 'set-option -g history-limit 100000\n' > "$HOME/.tmux.conf"
+      - run: bun install --frozen-lockfile
+        working-directory: tests/e2e
+      - name: Run
+        working-directory: tests/e2e
+        shell: bash
+        env:
+          FX_SOUND: "0"
+        run: |
+          set +e
+          left() { echo "--- fx processes left: $(pgrep -fl 'install/fx|zig-out/bin/fx' | wc -l | tr -d ' ')"; pgrep -fl 'install/fx|zig-out/bin/fx' | head -5; }
+          if [ "${{ matrix.mode }}" = isolated ]; then
+            for i in $(seq 1 15); do
+              echo "=== round $i"
+              bun test tui-resume.test.ts -t "upgrade ctrl-g (put off by a prompt|while a subagent runs a long shell loop)" 2>&1 | grep -E '^\((pass|fail)\)|Timed out|ended|exit status|stderr|^ +[0-9]+ (pass|fail)$' | head -30
+              left
+            done
+          else
+            bun test tui-resume.test.ts 2>&1 | grep -E '^\(fail\)|Timed out|has ended|exit status|stderr \(last|^ +[0-9]+ (pass|fail|skip)$' -A6 | head -120
+            left
+          fi
+          exit 0
