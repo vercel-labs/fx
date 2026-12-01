@@ -16,11 +16,59 @@ const checksum_max_bytes: usize = 4096;
 const Channel = update_target.Channel;
 const Target = update_target.Target;
 
-fn setRecvTimeout(conn: *std.http.Client.Connection) void {
-    const sock = conn.stream_writer.stream.socket.handle;
-    const timeout = std.posix.timeval{ .sec = recv_timeout_sec, .usec = 0 };
-    std.posix.setsockopt(sock, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeout)) catch {};
-}
+/// How long a transfer may read nothing before it is stopped.
+const idle_timeout_ms: i64 = recv_timeout_sec * std.time.ms_per_s;
+
+/// The longest a test waits for a signal before it fails.
+const test_wait_seconds = 5;
+
+/// Stops a transfer that reads nothing for its idle timeout, by shutting down
+/// the socket it published in a `TransferInterrupt`. A socket receive timeout
+/// used to do this, but a blocking read that times out comes back as `EAGAIN`,
+/// which std reports as a programmer bug: a Debug build panics on it
+/// (RULES.md R3.1).
+const IdleWatch = struct {
+    slot: ?*TransferInterrupt = null,
+    /// When the transfer last read something, or started.
+    last_ms: std.atomic.Value(i64) = .init(0),
+    idle_ms: i64 = idle_timeout_ms,
+    stopped: std.atomic.Value(bool) = .init(false),
+    future: ?std.Io.Future(@typeInfo(@TypeOf(run)).@"fn".return_type.?) = null,
+
+    /// How long one wait between checks lasts, so a stop is read promptly.
+    const check_ms: u32 = 200;
+
+    fn start(w: *IdleWatch, slot: ?*TransferInterrupt, idle: i64) void {
+        const held = slot orelse return;
+        w.* = .{ .slot = held, .idle_ms = idle, .last_ms = .init(io_mod.milliTimestamp()) };
+        w.future = io_mod.getIo().concurrent(run, .{w}) catch null;
+    }
+
+    /// Says the transfer is still reading, so a slow answer is not stopped.
+    fn touch(w: *IdleWatch) void {
+        if (w.slot == null) return;
+        w.last_ms.store(io_mod.milliTimestamp(), .monotonic);
+    }
+
+    fn stop(w: *IdleWatch) void {
+        w.stopped.store(true, .release);
+        // The transfer has its answer; a cancel that does not land fails nothing.
+        if (w.future) |*f| f.cancel(io_mod.getIo()) catch {};
+        w.future = null;
+    }
+
+    fn run(w: *IdleWatch) std.Io.Cancelable!void {
+        const io = io_mod.getIo();
+        while (!w.stopped.load(.acquire)) {
+            // The wait between checks, so a stop is read within one of them.
+            try io.sleep(.{ .nanoseconds = @as(i96, check_ms) * std.time.ns_per_ms }, .awake);
+            if (w.stopped.load(.acquire)) return;
+            if (io_mod.milliTimestamp() - w.last_ms.load(.monotonic) < w.idle_ms) continue;
+            if (w.slot) |slot| slot.interrupt();
+            return;
+        }
+    }
+};
 
 pub const cdn_base = "https://releases.fx.sh";
 
@@ -194,6 +242,8 @@ const InterruptedReadServer = struct {
     /// before it reads.
     published: std.atomic.Value(bool) = .init(false),
     woke_ms: std.atomic.Value(i64) = .init(0),
+    /// Set once the read woke, so a test waits on it instead of a clock.
+    woke: std.Io.Event = .unset,
 
     /// Listens on a free loopback port and starts the thread. The server
     /// must not move until `deinit` returns.
@@ -232,6 +282,7 @@ const InterruptedReadServer = struct {
         // Blocks until the interrupt shuts the socket down.
         _ = stream_reader.interface.takeByte() catch {};
         self.woke_ms.store(io_mod.milliTimestamp(), .release);
+        self.woke.set(z);
     }
 };
 
@@ -308,6 +359,9 @@ fn fetchTextBounded(
     max_bytes: usize,
     control: TransferControl,
 ) ![]u8 {
+    var watch: IdleWatch = .{};
+    watch.start(control.interrupt, idle_timeout_ms);
+    defer watch.stop();
     var location_buf: [redirect_location_bytes]u8 = undefined;
     var req: std.http.Client.Request = undefined;
     var response = getFollowingRedirects(client, url, &location_buf, control, &req) catch |err| return switch (err) {
@@ -331,6 +385,7 @@ fn fetchTextBounded(
         if (controlCancelled(control)) return error.Cancelled;
         const n = body_reader.readSliceShort(&chunk) catch return error.FetchFailed;
         if (n == 0) break;
+        watch.touch();
         if (n > max_bytes -| out.writer.buffered().len) return error.FetchFailed;
         out.writer.writeAll(chunk[0..n]) catch return error.FetchFailed;
         if (n < chunk.len) {
@@ -415,7 +470,6 @@ fn getFollowingRedirects(
         };
         req.* = net_proxy.open(client, .GET, uri, upgrade_request_options) catch |err| return openFailure(err);
         req.accept_encoding = any_encoding;
-        if (req.connection) |conn| setRecvTimeout(conn);
         publishConnection(control, req);
         const response = sendAndReceiveHead(req) catch {
             abandon(control, req);
@@ -461,6 +515,9 @@ pub fn downloadFileStreaming(client: *std.http.Client, url: []const u8, dest_pat
 
 pub fn downloadFileStreamingWithProgress(client: *std.http.Client, url: []const u8, dest_path: []const u8, progress: ?DownloadProgress, control: TransferControl) !void {
     if (controlCancelled(control)) return error.Cancelled;
+    var watch: IdleWatch = .{};
+    watch.start(control.interrupt, idle_timeout_ms);
+    defer watch.stop();
     var file = std.Io.Dir.createFileAbsolute(io_mod.getIo(), dest_path, .{}) catch return error.DownloadFailed;
     defer file.close(io_mod.getIo());
 
@@ -489,6 +546,7 @@ pub fn downloadFileStreamingWithProgress(client: *std.http.Client, url: []const 
         if (controlCancelled(control)) return error.Cancelled;
         const n = body_reader.readSliceShort(&copy_buf) catch return error.DownloadFailed;
         if (n == 0) break;
+        watch.touch();
         file_writer.interface.writeAll(copy_buf[0..n]) catch return error.DownloadFailed;
         downloaded += n;
         if (progress) |p| p.update(p.ctx, downloaded, total);
@@ -929,6 +987,190 @@ test "upgrade check does not follow a 304 that names a location" {
     try std.testing.expectError(error.FetchFailed, fetchTarget(alloc, .stable, base, .{}));
     // A 304 says the answer did not change, so nothing after it is asked.
     try std.testing.expectEqualStrings("", try target.requestHead());
+}
+
+test "a watch stops a transfer that reads nothing after its idle timeout" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const zio = io_mod.getIo();
+    var reader: InterruptedReadServer = .{};
+    try reader.start();
+    defer reader.deinit();
+    const client = try reader.connect();
+    defer client.close(zio);
+    if (!testing_listener.waitFor(&reader.published, 5_000)) return error.TestConnectionNotPublished;
+
+    var watch: IdleWatch = .{};
+    watch.start(&reader.slot, 300);
+    defer watch.stop();
+    const started = std.Io.Clock.Timestamp.now(zio, .awake);
+    // The watch shuts the socket down after 300 ms of no reading, which ends
+    // the server's read.
+    reader.woke.waitTimeout(zio, .{ .duration = .{ .raw = .fromSeconds(test_wait_seconds), .clock = .awake } }) catch return error.TestWatchNeverFired;
+    try std.testing.expect(started.untilNow(zio).raw.toMilliseconds() >= 300);
+}
+
+test "a watch leaves a transfer that keeps reading alone" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const zio = io_mod.getIo();
+    var reader: InterruptedReadServer = .{};
+    try reader.start();
+    defer reader.deinit();
+    const client = try reader.connect();
+    defer client.close(zio);
+    if (!testing_listener.waitFor(&reader.published, 5_000)) return error.TestConnectionNotPublished;
+
+    var watch: IdleWatch = .{};
+    watch.start(&reader.slot, 400);
+    defer watch.stop();
+    // A transfer that reads something every 200 ms is never stopped, however
+    // long it takes.
+    for (0..5) |_| {
+        io_mod.sleep(200 * std.time.ns_per_ms);
+        watch.touch();
+    }
+    try std.testing.expectEqual(@as(i64, 0), reader.woke_ms.load(.acquire));
+    // Once it reads nothing, the watch stops it.
+    reader.woke.waitTimeout(zio, .{ .duration = .{ .raw = .fromSeconds(test_wait_seconds), .clock = .awake } }) catch return error.TestWatchNeverFired;
+}
+
+test "upgrade download follows a redirect and saves the archive" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const payload = try alloc.alloc(u8, 500);
+    defer alloc.free(payload);
+    @memset(payload, 'x');
+    const answer = try alloc.print("HTTP/1.1 200 OK\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{s}", .{payload});
+    defer alloc.free(answer);
+    var archive: OneAnswerServer = .{};
+    try archive.start(answer);
+    defer archive.deinit();
+    const archive_base = try archive.url(alloc);
+    defer alloc.free(archive_base);
+    const redirect = try alloc.print(
+        "HTTP/1.1 302 Found\r\nLocation: {s}/fx.tar.gz\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        .{archive_base},
+    );
+    defer alloc.free(redirect);
+    var releases: OneAnswerServer = .{};
+    try releases.start(redirect);
+    defer releases.deinit();
+    const releases_base = try releases.url(alloc);
+    defer alloc.free(releases_base);
+    const url = try alloc.print("{s}/fx.tar.gz", .{releases_base});
+    defer alloc.free(url);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const dest = try std.Io.Dir.path.join(alloc, &.{ root, "fx.tar.gz" });
+    defer alloc.free(dest);
+    var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
+    defer client.deinit();
+
+    try downloadFileStreaming(&client, url, dest, .{});
+    const saved = try readAbsoluteFile(alloc, dest);
+    defer alloc.free(saved);
+    try std.testing.expectEqual(@as(usize, 500), saved.len);
+}
+
+/// A row of loopback servers, each redirecting to the next, whose last one
+/// answers the version: `redirects` hops, then the answer.
+const Chain = struct {
+    alloc: Allocator,
+    servers: []OneAnswerServer,
+    answers: []?[]u8,
+    started: usize = 0,
+
+    fn start(alloc: Allocator, redirects: usize) !Chain {
+        const servers = try alloc.alloc(OneAnswerServer, redirects + 1);
+        errdefer alloc.free(servers);
+        const answers = try alloc.alloc(?[]u8, redirects + 1);
+        for (servers) |*server| server.* = .{};
+        for (answers) |*answer| answer.* = null;
+        var chain: Chain = .{ .alloc = alloc, .servers = servers, .answers = answers };
+        errdefer chain.deinit();
+        // From the last, so each redirect can name the next one's port.
+        var index = servers.len;
+        while (index > 0) {
+            index -= 1;
+            if (index == servers.len - 1) {
+                try servers[index].start("HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\n0.4.10\n");
+                chain.started += 1;
+                continue;
+            }
+            answers[index] = try alloc.print(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{d}/latest.txt\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                .{servers[index + 1].server.socket.address.getPort()},
+            );
+            try servers[index].start(answers[index].?);
+            chain.started += 1;
+        }
+        return chain;
+    }
+
+    fn url(c: *Chain, alloc: Allocator) ![]u8 {
+        return alloc.print("http://127.0.0.1:{d}/latest.txt", .{c.servers[0].server.socket.address.getPort()});
+    }
+
+    fn deinit(c: *Chain) void {
+        for (c.answers) |answer| if (answer) |a| c.alloc.free(a);
+        for (c.servers[0..c.started]) |*server| server.deinit();
+        c.alloc.free(c.answers);
+        c.alloc.free(c.servers);
+    }
+};
+
+test "upgrade check follows three redirects and refuses a fourth" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
+    defer client.deinit();
+
+    // Three redirects reach the version.
+    var three = try Chain.start(alloc, max_upgrade_redirects);
+    defer three.deinit();
+    const three_url = try three.url(alloc);
+    defer alloc.free(three_url);
+    var target = try fetchTarget(alloc, .stable, three_url, .{});
+    defer target.deinit(alloc);
+    try std.testing.expectEqualStrings("0.4.10", target.version());
+
+    // One more is one too many.
+    var four = try Chain.start(alloc, max_upgrade_redirects + 1);
+    defer four.deinit();
+    const four_url = try four.url(alloc);
+    defer alloc.free(four_url);
+    try std.testing.expectError(error.FetchFailed, fetchTarget(alloc, .stable, four_url, .{}));
+}
+
+test "an upgrade check refuses a redirect that names no location, or one too long to keep" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    // Nothing says where the answer moved.
+    var unnamed: OneAnswerServer = .{};
+    try unnamed.start("HTTP/1.1 302 Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    defer unnamed.deinit();
+    const unnamed_base = try unnamed.url(alloc);
+    defer alloc.free(unnamed_base);
+    try std.testing.expectError(error.FetchFailed, fetchTarget(alloc, .stable, unnamed_base, .{}));
+
+    // A location longer than the room kept for a location and its URL.
+    const long = try alloc.alloc(u8, redirect_location_bytes + 512);
+    defer alloc.free(long);
+    @memset(long, 'a');
+    @memcpy(long[0.."http://127.0.0.1/".len], "http://127.0.0.1/");
+    const answer = try alloc.print(
+        "HTTP/1.1 302 Found\r\nLocation: {s}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        .{long},
+    );
+    defer alloc.free(answer);
+    var oversized: OneAnswerServer = .{};
+    try oversized.start(answer);
+    defer oversized.deinit();
+    const oversized_base = try oversized.url(alloc);
+    defer alloc.free(oversized_base);
+    try std.testing.expectError(error.FetchFailed, fetchTarget(alloc, .stable, oversized_base, .{}));
 }
 
 test "upgrade check takes a whole latest.txt answer" {

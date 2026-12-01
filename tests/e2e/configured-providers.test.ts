@@ -2735,6 +2735,27 @@ describe("outbound proxy", () => {
       expect(readFileSync(tracePath, "utf8")).toContain("variable=NO_PROXY kept_bytes=4082");
     } finally { proxy.close(); f.close(); }
   }, 90000);
+  test("an upgrade redirect to a host in NO_PROXY goes direct, never through the proxy", async () => {
+    const proxy = recordingProxy();
+    const served: string[] = [];
+    const target = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        served.push(new URL(request.url).pathname);
+        return new Response("not a version\n");
+      },
+    });
+    const releases = redirectingReleases(`http://127.0.0.1:${target.port}/latest.txt`);
+    const f = fixture();
+    try {
+      // Both hosts are named by NO_PROXY, so neither hop may reach the proxy.
+      await upgrade(f, { FX_TEST_UPGRADE_BASE_URL: releases.url, HTTP_PROXY: proxy.url, NO_PROXY: "127.0.0.1" });
+      expect(served).toEqual(["/latest.txt"]);
+      expect(proxy.heads).toEqual([]);
+    } finally { releases.close(); target.stop(true); proxy.close(); f.close(); }
+  }, 60000);
+
 
   test("a proxy password reaches no stdout, stderr, or trace line", async () => {
     const proxy = recordingProxy();
