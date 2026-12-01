@@ -189,7 +189,8 @@ tmuxTest("reading the remain-on-exit format throws when tmux has no such pane or
 
 tmuxTest("a test that times out does not leave its tmux server or pane process after Bun exits", () => {
   const dir = mkdtempSync(join(tmpdir(), "fx-tmux-timeout-"));
-  const socketName = `fx-timeout-${process.pid}-${Date.now().toString(36)}`;
+  // A quote in the name checks that the generated test gets a JavaScript string, not shell text.
+  const socketName = `fx-timeout-'q-${process.pid}-${Date.now().toString(36)}`;
   const report = join(dir, "report.json");
   const helperUrl = pathToFileURL(join(import.meta.dir, "tmux-helpers.ts")).href;
   writeFileSync(
@@ -199,7 +200,7 @@ tmuxTest("a test that times out does not leave its tmux server or pane process a
       `import { test } from "bun:test";`,
       `import { TmuxSession } from ${JSON.stringify(helperUrl)};`,
       `test("body keeps waiting after its timeout", async () => {`,
-      `  const session = await TmuxSession.create({ cmd: "sleep 60", startupWaitMs: 300, socketName: ${shellQuote(socketName)} });`,
+      `  const session = await TmuxSession.create({ cmd: "sleep 60", startupWaitMs: 300, socketName: ${JSON.stringify(socketName)} });`,
       `  writeFileSync(${JSON.stringify(report)}, JSON.stringify({ name: session.name, pane: session.processPid() }));`,
       `  await session.waitForPane(() => false, 30_000);`,
       `}, 3_000);`,
@@ -385,7 +386,7 @@ tmuxTest("tmux launch scrubs stale overrides without storing explicit credential
         "}));\nawait Bun.sleep(5_000);\n",
     );
     session = await TmuxSession.create({
-      cmd: `${process.execPath} ${probePath}`,
+      cmd: `${shellQuote(process.execPath)} ${shellQuote(probePath)}`,
       startupWaitMs: 200,
       socketName,
       env: {
@@ -590,7 +591,7 @@ tmuxTest("pane environment does not poison a shared tmux server", async () => {
     );
 
     first = await TmuxSession.create({
-      cmd: `${process.execPath} ${probePath} ${firstResultPath}`,
+      cmd: `${shellQuote(process.execPath)} ${shellQuote(probePath)} ${shellQuote(firstResultPath)}`,
       socketName,
       startupWaitMs: 100,
       env: {
@@ -599,7 +600,7 @@ tmuxTest("pane environment does not poison a shared tmux server", async () => {
       },
     });
     second = await TmuxSession.create({
-      cmd: `${process.execPath} ${probePath} ${secondResultPath}`,
+      cmd: `${shellQuote(process.execPath)} ${shellQuote(probePath)} ${shellQuote(secondResultPath)}`,
       socketName,
       startupWaitMs: 100,
     });
@@ -661,7 +662,7 @@ tmuxTest("waitForReplyAndTurnEnd waits for the turn's end, not only the reply's 
   ].join("\n"));
   let session: TmuxSession | undefined;
   try {
-    session = await TmuxSession.create({ cmd: `/bin/sh ${scriptPath}`, startupWaitMs: 0 });
+    session = await TmuxSession.create({ cmd: `/bin/sh ${shellQuote(scriptPath)}`, startupWaitMs: 0 });
     await session.waitForPane(
       (pane) => pane.includes("REPLY_TEXT_DONE") && pane.includes("Generating ("),
       10_000,
@@ -786,7 +787,7 @@ tmuxTest("tmux launch drops an inherited FX_HOME unless the test passes one", as
         "await Bun.sleep(5_000);\n",
     );
     sessions.push(await TmuxSession.create({
-      cmd: `${process.execPath} ${probePath}`,
+      cmd: `${shellQuote(process.execPath)} ${shellQuote(probePath)}`,
       startupWaitMs: 200,
       socketName,
       env,

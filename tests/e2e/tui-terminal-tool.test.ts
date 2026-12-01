@@ -382,7 +382,7 @@ test.skipIf(!tmuxAvailable())(
     const row = async (prefix: string) =>
       (await session.capturePaneGrid()).map((line) => line.trimEnd()).find((line) => line.startsWith(prefix));
     await session.waitForText("CHECK_SHELL>", TIMEOUT);
-    await session.sendText(`${shellQuote(FX_BIN)} 2>${fixture.stderrPath}`);
+    await session.sendText(`${shellQuote(FX_BIN)} 2>${shellQuote(fixture.stderrPath)}`);
     await session.waitForStableComposer(TIMEOUT);
     await session.sendText("Start the script and check on it.");
 
@@ -409,7 +409,7 @@ test.skipIf(!tmuxAvailable())(
     // The resumed row says the same.
     const fxSessionIds = rootSessionIds(fixture.home);
     expect(fxSessionIds).toHaveLength(1);
-    await session.sendText(`clear; ${shellQuote(FX_BIN)} --resume ${fxSessionIds[0]} 2>>${fixture.stderrPath}`);
+    await session.sendText(`clear; ${shellQuote(FX_BIN)} --resume ${fxSessionIds[0]} 2>>${shellQuote(fixture.stderrPath)}`);
     await session.waitForText("session resumed", TIMEOUT);
     await session.waitForStableComposer(TIMEOUT);
     expect(await row("● Waited for ")).toBe("● Waited for python3 · 2 calls");
@@ -1035,7 +1035,7 @@ test.skipIf(!tmuxAvailable())(
     });
     sessions.push(session);
     await session.waitForText("RESUME_SHELL>", TIMEOUT);
-    await session.sendText(`${shellQuote(FX_BIN)} 2>${fixture.stderrPath}`);
+    await session.sendText(`${shellQuote(FX_BIN)} 2>${shellQuote(fixture.stderrPath)}`);
     await session.waitForStableComposer(TIMEOUT);
     await session.sendText("Run and observe the session.");
     await session.waitForReplyAndTurnEnd("RESUME_WIDTH_DONE", TIMEOUT);
@@ -1045,7 +1045,7 @@ test.skipIf(!tmuxAvailable())(
     const fxSessionIds = rootSessionIds(fixture.home);
     expect(fxSessionIds).toHaveLength(1);
 
-    await session.sendText(`${shellQuote(FX_BIN)} --resume ${fxSessionIds[0]} 2>>${fixture.stderrPath}`);
+    await session.sendText(`${shellQuote(FX_BIN)} --resume ${fxSessionIds[0]} 2>>${shellQuote(fixture.stderrPath)}`);
     await session.waitForText("session resumed", TIMEOUT);
     await session.waitForStableComposer(TIMEOUT);
 

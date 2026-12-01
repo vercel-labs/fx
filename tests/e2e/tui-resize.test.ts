@@ -1125,7 +1125,7 @@ async function runLargeSkillResizeAttempt(attempt: number): Promise<string> {
     [
       `cwd=${fixture.workspace}`,
       `HOME=${fixture.home}`,
-      `binary=${shellQuote(FX_BIN)}`,
+      `binary=${FX_BIN}`,
       "tmux_size=120x34",
       "tmux_remain_on_exit=on",
       `minimum_history_lines=${MINIMUM_RESIZE_HISTORY_LINES}`,
@@ -1327,7 +1327,7 @@ async function runRapidSkillResizeAttempt(
     [
       `cwd=${fixture.workspace}`,
       `HOME=${fixture.home}`,
-      `binary=${shellQuote(FX_BIN)}`,
+      `binary=${FX_BIN}`,
       `inter_resize_delay_ms=${delayMs}`,
       "tmux_size=120x34",
       "1. /skills list",
@@ -2418,7 +2418,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       writeFileSync(
         join(root, "commands.txt"),
         [
-          `binary=${shellQuote(FX_BIN)}`,
+          `binary=${FX_BIN}`,
           "tmux_size=120x36",
           "1. submit seed prompt",
           "2. submit effectful command prompt",
@@ -2983,7 +2983,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
         [
           `cwd=${workspace}`,
           `HOME=${home}`,
-          `binary=${shellQuote(FX_BIN)}`,
+          `binary=${FX_BIN}`,
           "tmux_size=120x34",
           "1. submit gated assistant request",
           "2. wait for active stream",
@@ -3113,7 +3113,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
         [
           `cwd=${workspace}`,
           `HOME=${home}`,
-          `binary=${shellQuote(FX_BIN)}`,
+          `binary=${FX_BIN}`,
           "tmux_size=120x34",
           "1. /permissions auto",
           "2. type / and assert /help selected",
@@ -3527,7 +3527,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
         [
           `cwd=${workspace}`,
           `HOME=${home}`,
-          `binary=${shellQuote(FX_BIN)}`,
+          `binary=${FX_BIN}`,
           "tmux_size=80x24",
           "resize=40x18",
           "prompt=34 ASCII cells + U+754C + U+1F642",
