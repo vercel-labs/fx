@@ -1087,7 +1087,9 @@ test "a waiter blocked by a process that left the group is cancelled after the g
     const escaped: std.posix.pid_t = for (0..2_000) |_| {
         if (tmp.dir.readFileAlloc(io_mod.getIo(), "escaped.pid", alloc, .limited(32))) |text| {
             defer alloc.free(text);
-            if (std.fmt.parseInt(std.posix.pid_t, text, 10)) |pid| break pid else |_| {}
+            if (std.fmt.parseInt(std.posix.pid_t, text, 10)) |pid| {
+                if (pid > 0) break pid;
+            } else |_| {}
         } else |_| {}
         io_mod.sleep(5 * std.time.ns_per_ms);
     } else return error.EscapedProcessDidNotStart;
@@ -1409,11 +1411,14 @@ test "a check killed at the deadline takes with it what it started in a group of
     const server: std.posix.pid_t = for (0..2_000) |_| {
         if (tmp.dir.readFileAlloc(io_mod.getIo(), "server.pid", alloc, .limited(32))) |text| {
             defer alloc.free(text);
-            if (std.fmt.parseInt(std.posix.pid_t, text, 10)) |pid| break pid else |_| {}
+            if (std.fmt.parseInt(std.posix.pid_t, text, 10)) |pid| {
+                if (pid > 0) break pid;
+            } else |_| {}
         } else |_| {}
         io_mod.sleep(5 * std.time.ns_per_ms);
     } else return error.ServerDidNotStart;
-    defer std.posix.kill(server, .KILL) catch {};
+    var server_alive = true;
+    defer if (server_alive) std.posix.kill(server, .KILL) catch {};
     const started = io_mod.milliTimestamp();
     try std.testing.expect(wait(started + 50, null, &.{probe}, &waiters, null) == null);
     // The pipe closed with the server, so no waiter needed the grace.
@@ -1422,6 +1427,7 @@ test "a check killed at the deadline takes with it what it started in a group of
     var gone = false;
     for (0..200) |_| {
         if (!try process_tree.processIsAlive(alloc, server)) {
+            server_alive = false;
             gone = true;
             break;
         }

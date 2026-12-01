@@ -18,6 +18,7 @@ import {
   hasEmptyComposer,
   isComposerLine,
   lastComposerLine,
+  shellQuote,
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
@@ -141,10 +142,6 @@ async function typeLiteral(active: TmuxSession, text: string): Promise<void> {
   await active.sendKeys(`-l ${shellQuote(text)}`);
 }
 
-function shellQuote(text: string): string {
-  return `'${text.replace(/'/g, "'\\''")}'`;
-}
-
 function hexSeq(text: string): string[] {
   return Array.from(new TextEncoder().encode(text), (byte) =>
     byte.toString(16).padStart(2, "0")
@@ -195,14 +192,42 @@ function rowHasBackgroundSgr(row: string): boolean {
   return /\x1b\[[0-9;:]*48[;:]/.test(row) || /\x1b\[(?:4[0-7]|10[0-7])m/.test(row);
 }
 
-// A sent message keeps its rail on the terminal background; the fill starts
-// right after the rail and runs to the right edge of the pane.
+// For each column of a captured row, whether it has a background color.
+function backgroundColumns(row: string, width: number): boolean[] {
+  const filled: boolean[] = [];
+  let background = false;
+  const pattern = /\x1b\[([0-9;:]*)m|\x1b\[[0-9;?]*[A-Za-z]|([^\x1b])/gu;
+  for (const match of row.matchAll(pattern)) {
+    if (match[1] !== undefined) {
+      const params = match[1] === "" ? ["0"] : match[1].split(/[;:]/);
+      for (let index = 0; index < params.length; index += 1) {
+        const value = Number(params[index]);
+        if (value === 0 || value === 49) background = false;
+        else if ((value >= 40 && value <= 47) || (value >= 100 && value <= 107)) background = true;
+        else if (value === 48) {
+          background = true;
+          index += params[index + 1] === "5" ? 2 : 4;
+        } else if (value === 38 || value === 58) {
+          index += params[index + 1] === "5" ? 2 : 4;
+        }
+      }
+    } else if (match[2] !== undefined) {
+      filled.push(background);
+    }
+  }
+  while (filled.length < width) filled.push(false);
+  return filled.slice(0, width);
+}
+
+// A sent message keeps its rail's column on the terminal background, and the
+// fill runs from the next column to the one before the right edge, leaving
+// the same one column there.
 function expectFilledAfterRail(row: string, width: number): void {
-  const rail = row.indexOf("┃");
-  expect(rail).toBeGreaterThanOrEqual(0);
-  expect(rowHasBackgroundSgr(row.slice(0, rail))).toBe(false);
-  expect(rowHasBackgroundSgr(row.slice(rail))).toBe(true);
-  expect([...stripAnsi(row)].length).toBe(width);
+  expect(stripAnsi(row).startsWith("┃")).toBe(true);
+  const filled = backgroundColumns(row, width);
+  expect(filled[0]).toBe(false);
+  expect(filled.slice(1, width - 1).every(Boolean)).toBe(true);
+  expect(filled[width - 1]).toBe(false);
 }
 
 test("selected slash row ignores the welcome header help hint", () => {
@@ -1408,9 +1433,7 @@ tmuxTest(
     await active.waitForPane((pane) => pane.includes("[Image 1]"), READY_TIMEOUT);
 
     expect(gateway?.requests).toHaveLength(0);
-    const composer = (await active.capturePaneGrid())
-      .filter(isComposerLine)
-      .at(-1);
+    const composer = lastComposerLine((await active.capturePaneGrid()).join("\n"));
     expect(composer).toContain("[Image 1]");
     expect(composer).not.toContain("/status");
     expectCleanStderr();
@@ -1826,31 +1849,66 @@ tmuxTest(
   TIMEOUT,
 );
 
+async function startRailSession(
+  label: string,
+  replies: string[],
+  settings?: Record<string, unknown>,
+): Promise<TmuxSession> {
+  testHome = mkdtempSync(join(tmpdir(), `fx-tui-${label}-`));
+  mkdirSync(join(testHome, ".fx"), { recursive: true });
+  if (settings) {
+    writeFileSync(join(testHome, ".fx", "settings.json"), JSON.stringify(settings));
+  }
+  const localGateway = startFakeGateway(replies.map((reply) => fakeGatewayFinalText(reply)));
+  gateway = localGateway;
+  const active = await TmuxSession.create({
+    cmd: shellQuote(FX_BIN),
+    env: {
+      HOME: testHome,
+      AI_GATEWAY_API_KEY: `fake-${label}-key`,
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_GATEWAY_BASE_URL: localGateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: localGateway.chatUrl,
+      FX_MODEL: FAKE_GATEWAY_MODEL,
+      FX_AUTO_UPGRADE: "0",
+    },
+    width: 80,
+    height: 24,
+  });
+  session = active;
+  await active.waitForComposer(READY_TIMEOUT);
+  return active;
+}
+
+function settingsValue(key: string): unknown {
+  return JSON.parse(readFileSync(join(testHome!, ".fx", "settings.json"), "utf8"))[key];
+}
+
+async function changeMessageBackground(active: TmuxSession, key: "Left" | "Right"): Promise<void> {
+  await active.sendText("/settings");
+  await active.waitForText("←→ change", READY_TIMEOUT);
+  await active.sendLiteral("message background");
+  await active.waitForPane(
+    (pane) => pane.includes("Message background") && !pane.includes("Status line context"),
+    READY_TIMEOUT,
+  );
+  const saved = "message background: saved";
+  const notices = (await active.capturePane()).split(saved).length;
+  await active.sendKeys(key);
+  // fx writes the file before it shows that it saved it.
+  await active.waitForPane((pane) => pane.split(saved).length > notices, READY_TIMEOUT);
+  expect(settingsValue("message_background")).toBe(key === "Right");
+  await active.sendKeys("Escape");
+  await active.waitForPane(
+    (pane) => hasEmptyComposer(pane) && !pane.includes("←→ change"),
+    READY_TIMEOUT,
+  );
+}
+
 tmuxTest(
-  "current composer and submitted prompt use connected rails, with a fill behind the submitted prompt only",
+  "current composer and submitted prompt use connected rails",
   async () => {
-    testHome = mkdtempSync(join(tmpdir(), "fx-tui-current-rails-"));
-    mkdirSync(join(testHome, ".fx"), { recursive: true });
-    const localGateway = startFakeGateway([
-      fakeGatewayFinalText("CURRENT_RAIL_MOCK_OK"),
-    ]);
-    gateway = localGateway;
-    const active = await TmuxSession.create({
-      cmd: shellQuote(FX_BIN),
-      env: {
-        HOME: testHome,
-        AI_GATEWAY_API_KEY: "fake-current-rail-key",
-        VERCEL_OIDC_TOKEN: undefined,
-        FX_GATEWAY_BASE_URL: localGateway.baseUrl,
-        FX_GATEWAY_CHAT_URL: localGateway.chatUrl,
-        FX_MODEL: FAKE_GATEWAY_MODEL,
-        FX_AUTO_UPGRADE: "0",
-      },
-      width: 80,
-      height: 24,
-    });
-    session = active;
-    await active.waitForComposer(READY_TIMEOUT);
+    const active = await startRailSession("current-rails", ["CURRENT_RAIL_MOCK_OK"]);
 
     const lines = Array.from(
       { length: 10 },
@@ -1877,14 +1935,15 @@ tmuxTest(
       (pane) => pane.includes("CURRENT_RAIL_MOCK_OK") && pane.includes("┃"),
       20_000,
     );
-    expect(localGateway.requests.length).toBe(1);
-    const request = JSON.parse(localGateway.requests[0]!.body).prompt as Array<{
+    expect(gateway!.requests.length).toBe(1);
+    const request = JSON.parse(gateway!.requests[0]!.body).prompt as Array<{
       role: string;
       content: Array<{ type: string; text?: string }>;
     }>;
     const user = request.findLast((message) => message.role === "user");
     expect(user?.content[0]?.text).toBe(submission);
 
+    // The message background is off by default: the rail only, as before.
     const transcript = await active.capturePaneEscapes();
     const first = rowWithVisiblePredicate(
       transcript,
@@ -1894,16 +1953,120 @@ tmuxTest(
       transcript,
       (visible) => visible.includes(lines.at(-1)!),
     );
-    expectFilledAfterRail(first, 80);
-    expectFilledAfterRail(last, 80);
-    expect(first).toContain("\x1b[38;5;255m┃");
-    expect(stripAnsi(first).startsWith(`┃ ${lines[0]}`)).toBe(true);
+    expect(rowHasBackgroundSgr(first)).toBe(false);
+    expect(rowHasBackgroundSgr(last)).toBe(false);
+    expect(first).toContain(`\x1b[38;5;255m┃\x1b[39m \x1b[1m${lines[0]}`);
     expect(stripAnsi(last).trimStart().startsWith("┃ ")).toBe(true);
 
     await active.sendText("/quit");
   },
   60_000,
 );
+
+tmuxTest(
+  "message_background in settings.json fills sent prompts between the rail column and the last column, wrapped and after a resize",
+  async () => {
+    const active = await startRailSession("message-background", ["FILLED_REPLY_OK"], {
+      message_background: true,
+    });
+    const prompt = "FILLED_PROMPT " + "the quick brown fox jumps over the lazy dog ".repeat(3).trim();
+    await typeLiteral(active, prompt);
+    await active.sendKeys("Enter");
+    await active.waitForText("FILLED_REPLY_OK", 20_000);
+
+    for (const width of [80, 50]) {
+      if (width !== 80) {
+        await active.resizeWindow(width, 24);
+        await active.waitForPane((pane) => pane.includes("FILLED_REPLY_OK"), READY_TIMEOUT);
+      }
+      const escapes = await active.capturePaneEscapes();
+      const rows = escapes.split("\n");
+      const start = rows.findIndex((row) => stripAnsi(row).startsWith("┃ FILLED_PROMPT"));
+      expect(start).toBeGreaterThanOrEqual(0);
+      let count = 0;
+      for (let index = start; index < rows.length && stripAnsi(rows[index]!).startsWith("┃ "); index += 1) {
+        expectFilledAfterRail(rows[index]!, width);
+        count += 1;
+      }
+      // The prompt wraps at both widths.
+      expect(count).toBeGreaterThan(1);
+      // The composer has no fill.
+      const composer = rows.findLast((row) => isComposerLine(stripAnsi(row)));
+      expect(composer).toBeDefined();
+      expect(rowHasBackgroundSgr(composer!)).toBe(false);
+    }
+    await active.sendText("/quit");
+  },
+  60_000,
+);
+
+tmuxTest(
+  "/settings turns the message background on and off, repaints the sent prompt at once, and saves it in settings.json",
+  async () => {
+    const active = await startRailSession("message-background-toggle", ["TOGGLE_REPLY_OK"]);
+    await typeLiteral(active, "TOGGLE_PROMPT");
+    await active.sendKeys("Enter");
+    await active.waitForText("TOGGLE_REPLY_OK", 20_000);
+    const promptRow = async () =>
+      rowWithVisiblePredicate(await active.capturePaneEscapes(), (visible) =>
+        visible.startsWith("┃ TOGGLE_PROMPT"),
+      );
+    expect(rowHasBackgroundSgr(await promptRow())).toBe(false);
+
+    await changeMessageBackground(active, "Right");
+    expectFilledAfterRail(await promptRow(), 80);
+
+    await changeMessageBackground(active, "Left");
+    expect(rowHasBackgroundSgr(await promptRow())).toBe(false);
+    await active.sendText("/quit");
+  },
+  60_000,
+);
+
+tmuxTest(
+  "with NO_COLOR the sent prompt has no fill even with message_background on",
+  async () => {
+    testHome = mkdtempSync(join(tmpdir(), "fx-tui-message-background-no-color-"));
+    mkdirSync(join(testHome, ".fx"), { recursive: true });
+    writeFileSync(join(testHome, ".fx", "settings.json"), JSON.stringify({ message_background: true }));
+    const localGateway = startFakeGateway([
+      fakeGatewayFinalText("NO_COLOR_REPLY_1"),
+      fakeGatewayFinalText("NO_COLOR_REPLY_2"),
+    ]);
+    gateway = localGateway;
+    const active = await TmuxSession.create({
+      cmd: shellQuote(FX_BIN),
+      env: {
+        HOME: testHome,
+        NO_COLOR: "1",
+        AI_GATEWAY_API_KEY: "fake-no-color-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_GATEWAY_BASE_URL: localGateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: localGateway.chatUrl,
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_AUTO_UPGRADE: "0",
+      },
+      width: 80,
+      height: 12,
+    });
+    session = active;
+    await active.waitForComposer(READY_TIMEOUT);
+    for (const prompt of ["NO_COLOR_P1", "NO_COLOR_P2"]) {
+      await typeLiteral(active, prompt);
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => pane.includes(prompt) && hasEmptyComposer(pane), 20_000);
+    }
+    await active.resizeWindow(60, 12);
+    await active.waitForPane((pane) => pane.includes("NO_COLOR_P2"), READY_TIMEOUT);
+    const scrollback = await active.captureFullScrollbackEscapes();
+    for (const row of scrollback.split("\n")) {
+      if (stripAnsi(row).includes("NO_COLOR_P")) expect(rowHasBackgroundSgr(row)).toBe(false);
+    }
+    await active.sendText("/quit");
+  },
+  60_000,
+);
+
 tmuxTest(
   "wrapped slash prefix keeps current rail composer precedence and preserves selection",
   async () => {

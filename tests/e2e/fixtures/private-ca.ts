@@ -1,9 +1,9 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-/// A private CA in `dir` and a server certificate for `san` that it signs,
-/// made with openssl. fx trusts the CA through `SSL_CERT_FILE`, so a test can
-/// answer for a host name it never resolves.
+/** A private CA in `dir` and a server certificate for `san` that it signs,
+ * made with openssl. fx trusts the CA through `SSL_CERT_FILE`, so a test can
+ * answer for a host name it never resolves. */
 export function makePrivateCa(dir: string, san = "DNS:model.test") {
   const run = (args: string[]) => {
     const result = Bun.spawnSync(["openssl", ...args], { cwd: dir, stderr: "pipe" });

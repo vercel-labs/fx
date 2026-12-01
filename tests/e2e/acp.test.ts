@@ -19813,3 +19813,93 @@ test("ACP ends a kept failed turn, a failed request after a tool step, with end_
   });
   await expectKeptFailedTurn([fakeShellRun("tool_1", "echo one"), badRequest], ["tool_1"]);
 }, 45000);
+
+test(
+  "FXC-2245: ACP live tool_call_update and session/load replay show plain failure text while model and tool_result stay unchanged",
+  async () => {
+    const root = createIsolatedRoot("fx-acp-fxc2245-");
+    let step = 0;
+    const gateway = startDynamicFakeGateway(() => {
+      step += 1;
+      if (step === 1) {
+        return fakeGatewayToolCall("call_glob_quote", "glob_files", { pattern: "*", path: 'nowhere"dir' });
+      }
+      return finalText("FXC2245_ACP_DONE");
+    });
+
+    let client: AcpClient | undefined;
+    let reloaded: AcpClient | undefined;
+    try {
+      client = await AcpClient.create({
+        cwd: root.workspace,
+        env: fakeGatewayEnv(root, gateway),
+      });
+      const sessionId = await startAutoSession(client);
+
+      const live = await runPrompt(client, 'Search nowhere"dir for files.', TIMEOUT);
+      expect(live.promptResult.result.stopReason).toBe("end_turn");
+
+      const liveUpdates = live.messages
+        .filter((n: any) => n.params?.update?.sessionUpdate === "tool_call_update" && n.params?.update?.toolCallId === "call_glob_quote")
+        .map((n: any) => JSON.stringify(n.params.update));
+      expect(liveUpdates.some((u: string) => u.includes('Path not found: nowhere\\"dir'))).toBe(true);
+      expect(liveUpdates.some((u: string) => u.includes("nowhere&quot;dir"))).toBe(false);
+
+      // Model still sees scalar-encoded failure text byte for byte.
+      expect(gateway.requests.length).toBeGreaterThanOrEqual(2);
+      expect(gateway.requests[1]!.body).toContain("Path not found: nowhere&quot;dir");
+      expect(gateway.requests[1]!.body).not.toContain('Path not found: nowhere\\"dir');
+
+      client.endStdin();
+      expect(await client.waitForExit()).toBe(0);
+      client = undefined;
+
+      // Saved tool_result piece keeps main's exact bytes (no display_output field);
+      // tool_display_output item is written beside it.
+      const logPath = join(root.home, ".fx", "sessions", "v2", sessionId, "log.jsonl");
+      const logBytes = readFileSync(logPath, "utf8");
+      const toolResultLines = logBytes.split("\n").filter((l) => l.includes('"type":"tool_result"'));
+      expect(toolResultLines.length).toBeGreaterThanOrEqual(1);
+      for (const line of toolResultLines) {
+        expect(line).not.toContain('"display_output":');
+      }
+      expect(logBytes).toContain('"type":"tool_display_output"');
+
+      // ACP session/load replays plain text as well.
+      reloaded = await AcpClient.create({
+        cwd: root.workspace,
+        env: fakeGatewayEnv(root, gateway),
+      });
+      await reloaded.request("initialize", { protocolVersion: 1 }, 10);
+      reloaded.send({
+        jsonrpc: "2.0",
+        id: 11,
+        method: "session/load",
+        params: { sessionId, mcpServers: [] },
+      });
+      const replayedMessages: any[] = [];
+      let loaded: any = null;
+      const deadline = Date.now() + TIMEOUT;
+      while (Date.now() < deadline) {
+        const msg = await reloaded.readLine(Math.min(30_000, Math.max(1_000, deadline - Date.now()))) as any;
+        if (msg.id === 11 && (msg.result !== undefined || msg.error !== undefined)) {
+          loaded = msg;
+          break;
+        }
+        replayedMessages.push(msg);
+      }
+      expect(loaded?.error).toBeUndefined();
+      const replayedUpdates = replayedMessages
+        .filter((n: any) => n.params?.update?.sessionUpdate === "tool_call_update" && n.params?.update?.toolCallId === "call_glob_quote")
+        .map((n: any) => JSON.stringify(n.params.update));
+      expect(replayedUpdates.some((u: string) => u.includes('Path not found: nowhere\\"dir'))).toBe(true);
+      expect(replayedUpdates.some((u: string) => u.includes("nowhere&quot;dir"))).toBe(false);
+    } finally {
+      await client?.close();
+      await reloaded?.close();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT,
+);

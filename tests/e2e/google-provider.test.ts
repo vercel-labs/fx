@@ -644,9 +644,18 @@ describe("Google provider (Gemini API key)", () => {
           cwd: f.workspace,
           env: {
             ...f.env,
-            // No test base URL: the real Gemini host name is used, and only
-            // the proxy can reach it, because it never resolves here.
+            // No test base URL: fx targets the real Gemini host name, which
+            // only this run's proxy reaches, because it answers for it.
             FX_TEST_GEMINI_BASE_URL: undefined,
+            // This run's proxy is the only one: another proxy name would win
+            // over `HTTPS_PROXY`, and a bypass would reach the real host.
+            https_proxy: undefined,
+            HTTP_PROXY: undefined,
+            http_proxy: undefined,
+            ALL_PROXY: undefined,
+            all_proxy: undefined,
+            NO_PROXY: undefined,
+            no_proxy: undefined,
             HTTPS_PROXY: `http://proxyuser:${proxyPassword}@${proxy.url.slice("http://".length)}`,
             SSL_CERT_FILE: pki.caPath,
             FX_DEBUG_REVIEW_RECORD: "1",
@@ -665,6 +674,7 @@ describe("Google provider (Gemini API key)", () => {
         .map((line) => JSON.parse(line));
       expect(records.map((record) => record.result)).toEqual(["permanent_failure"]);
       expect(proxy.seen.refusals).toBe(1);
+      expect(proxy.seen.targets).toContain("CONNECT generativelanguage.googleapis.com:443 HTTP/1.1");
       expect(reviewsReachedServer).toBe(0);
       const trace = readFileSync(tracePath, "utf8");
       expect(trace).toContain("event=auto_review_transport result=permanent_failure reason=transport_error error=ProxyAuthenticationRequired");

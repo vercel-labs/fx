@@ -701,18 +701,18 @@ test "a refusal is seen up to the longest code written as escapes, and not past 
     var longest: usize = 0;
     for (refresh_refusals) |refusal| longest = @max(longest, refusal.len);
     try testing.expectEqual(longest, longest_refusal);
-    try testing.expectEqual(@as(usize, 128), longest_refusal * 6 + 2);
+    try testing.expectEqual(@as(usize, 128), longest_written_refusal);
     for (refresh_refusals) |refusal| {
         const body = try a.print("{{\"error\":{s}}}", .{try allEscaped(a, refusal)});
         try testing.expectEqualStrings(refusal, try refusedWith(400, body));
     }
     // The longest one, with an escape for each byte, is exactly 128 bytes long: seen.
     const edge = try allEscaped(a, "invalid_refresh_token");
-    try testing.expectEqual(longest_refusal * 6 + 2, edge.len);
+    try testing.expectEqual(longest_written_refusal, edge.len);
     try testing.expectEqualStrings("invalid_refresh_token", try refusedWith(400, try a.print("{{\"error\":{s}}}", .{edge})));
     // One byte more is 129 bytes: a code too long to be any of them, so the tokens stay.
     const past = try a.print("\"{s}x\"", .{edge[1 .. edge.len - 1]});
-    try testing.expectEqual(longest_refusal * 6 + 3, past.len);
+    try testing.expectEqual(longest_written_refusal + 1, past.len);
     try testing.expect(refreshRefusal(400, try a.print("{{\"error\":{s}}}", .{past})) == null);
 }
 
