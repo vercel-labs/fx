@@ -33,6 +33,7 @@ import {
   fakeGatewayTitleDefault,
   heldFakeGatewayFinalText,
   isVolatileTokenStatusRow,
+  shellQuote,
   startDynamicFakeGateway,
   TITLE_GENERATION_MARKER,
   TmuxSession,
@@ -410,10 +411,6 @@ function startFakeGateway(
   };
   gateways.push(gateway);
   return gateway;
-}
-
-function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
 function writeTerminalOwnershipFixture(path: string) {
@@ -2339,7 +2336,7 @@ describe("effect-aware command permissions", () => {
       });
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),

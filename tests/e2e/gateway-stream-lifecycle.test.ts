@@ -3581,7 +3581,7 @@ describe("gateway stream lifecycle", () => {
     let tui: TmuxSession | null = null;
     try {
       tui = await TmuxSession.create({
-        cmd: binary,
+        cmd: shellQuote(binary),
         cwd: root.workspace,
         env: fixtureEnv(root, gateway, join(root.root, "trace.log")),
         stderrPath,
@@ -3611,7 +3611,7 @@ describe("gateway stream lifecycle", () => {
       rmSync(skillDirectory, { recursive: true, force: true });
       const resumeStderr = join(root.root, "resume-stderr.log");
       tui = await TmuxSession.create({
-        cmd: `${binary} --resume last`,
+        cmd: `${shellQuote(binary)} --resume last`,
         cwd: root.workspace,
         env: fixtureEnv(root, gateway, join(root.root, "resume-trace.log")),
         stderrPath: resumeStderr,
@@ -3722,7 +3722,7 @@ describe("gateway stream lifecycle", () => {
         let tui: TmuxSession | null = null;
         try {
           tui = await TmuxSession.create({
-            cmd: binary,
+            cmd: shellQuote(binary),
             cwd: root.workspace,
             isolated: true,
             remainOnExit: true,

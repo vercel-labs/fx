@@ -40,6 +40,7 @@ import {
   paneExitMatches,
   paneStatusFromTmux,
   parseSingleChildPid,
+  shellQuote,
   startDynamicFakeGateway,
   TMUX_NO_CONFIG,
   TmuxSession,
@@ -1499,4 +1500,54 @@ test("lastComposerLine returns the final unindented composer line or undefined",
   expect(lastComposerLine("┃ first   \r\n  body\r\n┃ second   \r\n")).toBe("┃ second");
   expect(lastComposerLine("  ┃ item\n  ┃ second")).toBeUndefined();
   expect(lastComposerLine("┃ search\n  ┃ item")).toBe("┃ search");
+});
+
+test("shellQuote wraps a plain path in single quotes", () => {
+  expect(shellQuote("/Users/example/fx")).toBe("'/Users/example/fx'");
+});
+
+test("shellQuote keeps a path with spaces as one shell word", () => {
+  expect(shellQuote("/tmp/fx space/bin/fx")).toBe("'/tmp/fx space/bin/fx'");
+});
+
+test("shellQuote closes, escapes, and reopens the quotes around a single quote", () => {
+  expect(shellQuote("/tmp/it's/fx")).toBe("'/tmp/it'\\''s/fx'");
+});
+
+test("shellQuote of an empty string is an empty quoted word", () => {
+  expect(shellQuote("")).toBe("''");
+});
+
+test("shellQuote reaches /bin/sh unchanged for spaces, quotes, and expansions", () => {
+  const hostile = "/tmp/fx space 'quote' (1) [a] $HOME `id` $(id) *";
+  const printed = execFileSync("/bin/sh", ["-c", `printf %s ${shellQuote(hostile)}`], { encoding: "utf8" });
+  expect(printed).toBe(hostile);
+});
+
+tmuxTest("TmuxSession.create launches its default cmd exactly as shellQuote(FX_BIN)", async () => {
+  const socketName = `fx-default-cmd-${process.pid}-${Date.now().toString(36)}`;
+  const home = mkdtempSync(join(tmpdir(), "fx-default-cmd-home-"));
+  const env = { FX_HOME: join(home, "profile") };
+  const sessions: TmuxSession[] = [];
+  // The start command names its own session in the exit-status path, so the
+  // name is masked before the default launch and the explicit launch compare.
+  const startCommand = (session: TmuxSession) =>
+    execFileSync(
+      "tmux",
+      ["-L", socketName, ...TMUX_NO_CONFIG, "display-message", "-p", "-t", session.name, "#{pane_start_command}"],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    ).trim().replaceAll(session.name, "SESSION");
+  try {
+    const defaulted = await TmuxSession.create({ startupWaitMs: 0, socketName, env });
+    sessions.push(defaulted);
+    const explicit = await TmuxSession.create({ cmd: shellQuote(FX_BIN), startupWaitMs: 0, socketName, env });
+    sessions.push(explicit);
+    expect(startCommand(defaulted)).toBe(startCommand(explicit));
+  } finally {
+    for (const session of sessions) await session.kill();
+    try {
+      execFileSync("tmux", ["-L", socketName, "kill-server"], { stdio: "pipe" });
+    } catch {}
+    rmSync(home, { recursive: true, force: true });
+  }
 });

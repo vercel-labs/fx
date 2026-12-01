@@ -7,7 +7,7 @@ import { loadsPreloadedLibraries } from "./preloaded-libraries";
 import { completion, createConfiguredProviderFixture as fixture, toolCompletion } from "./fixtures/chat-completions";
 import { collectFiles, runGit, waitForCondition } from "./fixtures/shared-helpers";
 import { PtySession } from "./pty-session";
-import { TmuxSession, tmuxAvailable } from "./tmux-helpers";
+import { shellQuote, TmuxSession, tmuxAvailable } from "./tmux-helpers";
 
 const TIMEOUT_MS = 30_000;
 const MODEL = "glm-model";
@@ -120,10 +120,6 @@ function isModLink(f: Fixture, name: string): boolean {
   } catch {
     return false;
   }
-}
-
-function shellQuote(text: string): string {
-  return `'${text.replaceAll("'", `'\\''`)}'`;
 }
 
 /** The fx command in a shell that prints an exit marker, so a tmux test can wait for the outcome. */

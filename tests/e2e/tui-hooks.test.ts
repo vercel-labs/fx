@@ -13,6 +13,7 @@ import {
   fakeGatewaySse,
   fakeGatewayToolCall,
   fakeShellRun,
+  shellQuote,
   startDynamicFakeGateway,
   startFakeGateway,
   TmuxSession,
@@ -128,7 +129,7 @@ async function launchGateway(
   resume?: string,
 ): Promise<Shell> {
   const session = await TmuxSession.create({
-    cmd: resume ? `${FX_BIN} --resume ${resume}` : undefined,
+    cmd: resume ? `${shellQuote(FX_BIN)} --resume ${resume}` : undefined,
     cwd: fixture.workspace,
     stderrPath: join(fixture.root, "stderr.log"),
     isolated: true,
