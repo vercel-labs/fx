@@ -66,6 +66,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
+const testing_fifo = @import("../shared/testing_fifo.zig");
 const safe_git = @import("../shell_command/safe_git.zig");
 const indexer = @import("../indexer/indexer.zig");
 const policy = @import("workspace_capture.zig");
@@ -1879,7 +1880,7 @@ fn removeTemporaryStores(io: std.Io, store_dir: []const u8) void {
 /// Copies `from` to `to` through a temporary file and gives the copy the
 /// original's modification time.
 fn copyPreservingTime(arena: Allocator, io: std.Io, from: []const u8, to: []const u8) !void {
-    var source = try std.Io.Dir.openFileAbsolute(io, from, .{});
+    var source = try io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), from, .follow);
     defer source.close(io);
     const stat = try source.stat(io);
     const bytes = try io_mod.readFileToEnd(arena, &source, max_index_bytes);
@@ -2985,6 +2986,29 @@ fn captureBesideFifo(repos: TestRepos, repo: Repository, fifo: []const u8, budge
     const started: std.Io.Clock.Timestamp = .now(testing.io, .awake);
     const outcome = try capture(repos.arena, request);
     return .{ outcome, started.durationTo(.now(testing.io, .awake)).raw.toMilliseconds() };
+}
+
+test "FXC-2533: copyPreservingTime refuses a FIFO index at once instead of waiting for a writer" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const fifo = try std.Io.Dir.path.joinZ(alloc, &.{ root, "index.fifo" });
+    defer alloc.free(fifo);
+    try testing_fifo.makeFifo(fifo.ptr);
+    const to = try std.Io.Dir.path.join(alloc, &.{ root, "index.copy" });
+    defer alloc.free(to);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(fifo.ptr);
+    defer guard.finish();
+
+    const result = copyPreservingTime(arena_state.allocator(), std.testing.io, fifo, to);
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try std.testing.expectError(error.DurablePathUnsafe, result);
 }
 
 test "capture store: dirty worktree matches the user's git, restores byte for byte and leaves the repository untouched" {

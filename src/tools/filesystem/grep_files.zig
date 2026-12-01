@@ -4,6 +4,7 @@ const glob_pattern = @import("../../core/workspace/glob_pattern.zig");
 const grep_search = @import("../../core/workspace/grep_search.zig");
 const tool_files = @import("../../core/workspace/tool_files.zig");
 const io_mod = @import("../../core/shared/io.zig");
+const testing_fifo = @import("../../core/shared/testing_fifo.zig");
 const mem_utils = @import("../../core/shared/mem_utils.zig");
 const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
 const pathing = @import("../../core/workspace/pathing.zig");
@@ -909,6 +910,61 @@ test "FXC-2428: context read of a match swapped for a FIFO returns no context wi
     defer arena_state.deinit();
     const content = try readContextContent(arena_state.allocator(), path);
     if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try std.testing.expect(content == null);
+}
+
+test "FXC-2533: context_lines shows the lines around a match in a workspace symlink to a regular file" {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+    const target = try writeTempFile(alloc, &tmp, "target.txt", "one\nneedle here\nthree\n");
+    defer alloc.free(target);
+    try tmp.dir.symLink(std.testing.io, "target.txt", "link.txt", .{ .is_directory = false });
+
+    var result = try dispatchGrepFilesRaw(alloc, workspace, "{\"pattern\":\"needle\",\"path\":\".\",\"include\":\"link.txt\",\"context_lines\":1}");
+    defer result.deinit(alloc);
+
+    try std.testing.expectEqual(.success, result.status);
+    try std.testing.expectEqualStrings(
+        "[grep] 1 matches for needle\n" ++
+            "   link.txt:1- one\n" ++
+            " - link.txt:2: needle here\n" ++
+            "   link.txt:3- three\n",
+        result.body,
+    );
+}
+
+test "FXC-2533: a symlink to a FIFO gives no context lines and does not hang" {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+    const fifo = try std.Io.Dir.path.joinZ(alloc, &.{ workspace, "pipe" });
+    defer alloc.free(fifo);
+    try testing_fifo.makeFifo(fifo.ptr);
+    try tmp.dir.symLink(std.testing.io, "pipe", "trap.txt", .{ .is_directory = false });
+    const link = try std.Io.Dir.path.join(alloc, &.{ workspace, "trap.txt" });
+    defer alloc.free(link);
+
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(fifo.ptr);
+    defer guard.finish();
+
+    var result = try dispatchGrepFilesRaw(alloc, workspace, "{\"pattern\":\"needle\",\"path\":\".\",\"include\":\"trap.txt\",\"context_lines\":1}");
+    defer result.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const content = try readContextContent(arena_state.allocator(), link);
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+
+    try std.testing.expectEqualStrings("[grep] no matches for needle\n", result.body);
     try std.testing.expect(content == null);
 }
 
