@@ -149,6 +149,9 @@ pub fn writeModelCallNotice(
         .tone = full_transcript_metadata.modelCallTone(record),
         .body = body.written(),
         .visibility = .full_only,
+        // The line can show well after the call settled, once fx knows
+        // what came of it; it keeps the call's time, as a resume shows it.
+        .at_ms = record.at_ms,
     });
 }
 

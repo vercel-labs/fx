@@ -3765,7 +3765,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const rows = full.split("\n").map((row) => row.trimEnd());
       expect(full).not.toContain("Error ·");
       expect(rows.filter((row) => /^  \d\d:\d\d:\d\d · unavailable · retrying \(try 2\)$/.test(row))).toHaveLength(1);
-      expect(rows.filter((row) => row === "    gateway · gpt-5.5 · retrying in 4 s · no gen ID returned")).toHaveLength(1);
+      expect(rows.filter((row) => row === "    gateway · gpt-5.5 · server asked to wait 4 s · no gen ID returned")).toHaveLength(1);
       expect(rows.filter((row) => /^  \d\d:\d\d:\d\d · gpt-5\.5 · \d+\.\d s · in \d+ · out \d+ · recovered on try 2 · no gen ID returned$/.test(row))).toHaveLength(1);
       await session.sendKeys("C-o");
       await session.waitForComposer(TIMEOUT);

@@ -2891,7 +2891,7 @@ pub const Session = struct {
         // send, so a turn's first write already carries it
         // (`tests/tla/recovery/Resume.tla` CrashLoopAsks).
         var tail: std.ArrayList(sm.Event) = .empty;
-        if (try self.recoveryItem(a, record)) |piece| try tail.append(a, .{ .item = piece });
+        try self.appendRecoveryItems(a, &tail, record);
         if (!self.turn_open or start < pieces.encoded.len) {
             // A skip happens only before the first write, so `start` is 0 then.
             const written = try withoutSkipped(a, pieces.events, pieces.encoded, skip);
@@ -2984,8 +2984,10 @@ pub const Session = struct {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
-        const piece = (try self.recoveryItem(a, record)) orelse return false;
-        _ = try self.write(&.{.{ .item = piece }});
+        var items: std.ArrayList(sm.Event) = .empty;
+        try self.appendRecoveryItems(a, &items, record);
+        if (items.items.len == 0) return false;
+        _ = try self.write(items.items);
         return true;
     }
 
@@ -3245,13 +3247,19 @@ pub const Session = struct {
         _ = try self.write(&.{.{ .item = .{ .type = model_recovery_type, .data = out.written() } }});
     }
 
-    fn recoveryItem(self: *Session, a: Allocator, record: types.RecoveryRecordWrite) !?sm.Piece {
+    /// The record's item, and after it, when the write goes before a send
+    /// fx made on its own, that send's `own_resend` item. The record keeps
+    /// the form every fx reads (`parseRecoveryRecord`).
+    fn appendRecoveryItems(self: *Session, a: Allocator, items: *std.ArrayList(sm.Event), record: types.RecoveryRecordWrite) !void {
         const bytes: []u8 = switch (record) {
-            .keep => return null,
-            .save => |value| try a.print("{{\"record\":\"{x}\"}}", .{&value}),
+            .keep => return,
+            .save => |value| try a.print("{{\"record\":\"{x}\"}}", .{&value.record}),
             .clear => try a.dupe(u8, "{\"record\":null}"),
         };
-        return try self.itemAs(a, recovery_type, bytes);
+        try items.append(a, .{ .item = try self.itemAs(a, recovery_type, bytes) });
+        if (record != .save) return;
+        const try_number = record.save.own_resend_try orelse return;
+        try items.append(a, .{ .item = try self.itemAs(a, own_resend_type, try a.print("{{\"try\":{d}}}", .{try_number})) });
     }
 
     /// The model request a crash or a close left unfinished in the newest
@@ -6992,6 +7000,7 @@ noinline fn replay(
                     // nothing of what that turn continues. A request's recovery
                     // status (`saveModelRecovery`) decides nothing either.
                     const is_record = std.mem.eql(u8, piece.type, recovery_type) or
+                        std.mem.eql(u8, piece.type, own_resend_type) or
                         std.mem.eql(u8, piece.type, model_recovery_type);
                     if (!is_record) yield_item = false;
                     // The next turn's first piece is not its prompt: the held
@@ -7007,6 +7016,17 @@ noinline fn replay(
                     }
                     // The recovery module's record, which only a launch reads.
                     if (std.mem.eql(u8, piece.type, recovery_type)) continue;
+                    // fx sent the request again on its own: the failed call
+                    // before it says so in Ctrl+O, even if that send never
+                    // settled because fx died.
+                    if (std.mem.eql(u8, piece.type, own_resend_type)) {
+                        if (parseOwnResend(pa, try src.pieceData(pa, piece))) |try_number| {
+                            builder.noteOwnResend(try_number);
+                        } else {
+                            debug_trace.logf("session", "event=sessions_v2_own_resend_unreadable session={s} dropped=retry_try", .{src.id});
+                        }
+                        continue;
+                    }
                     // A workspace capture, evidence beside the conversation (D98).
                     if (std.mem.eql(u8, piece.type, workspace_capture_type)) continue;
                     // A model request's recovery status, for reading the log.
@@ -7701,6 +7721,20 @@ const recovery_type = "recovery";
 /// failed, why, how long fx waited, and how it ended. No reader of the
 /// conversation reads it. Older builds drop the piece as an unknown item.
 const model_recovery_type = "model_recovery";
+
+/// `{"try":N}`: the send the write goes before is try N, which the recovery
+/// module made on its own after a failure. It follows that write's
+/// `recovery` item, so a resume names the failed call before it
+/// `retrying (try N)` even when fx died before the send settled. Older
+/// builds drop the piece as an unknown item.
+const own_resend_type = "own_resend";
+
+/// The try of an `own_resend` item, or null for one fx cannot read.
+fn parseOwnResend(arena: Allocator, data: []const u8) ?u32 {
+    const OwnResend = struct { @"try": u32 };
+    const parsed = json_decode.parseFromSliceLeaky(OwnResend, arena, data, .{ .ignore_unknown_fields = true }) catch return null;
+    return if (parsed.@"try" > 1) parsed.@"try" else null;
+}
 /// The bytes of a `recovery` piece's record; null for a cleared one or one
 /// that does not parse, which the recovery module treats as no record.
 fn parseRecoveryRecord(data: []const u8) ?[32]u8 {
@@ -9193,9 +9227,9 @@ test "a send's record rides with the turn's first write, and a reopen finds the 
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     const user: types.UserTurn = .{ .text = @constCast("go") };
     // Nothing is written until the turn's first pieces are.
-    try testing.expect(!try s.saveRecovery(.{ .save = @splat(0x11) }));
-    try s.appendProgressWithRecord(user, .{}, null, .{}, .{ .save = @splat(0x22) });
-    try testing.expect(try s.saveRecovery(.{ .save = @splat(0x33) }));
+    try testing.expect(!try s.saveRecovery(.{ .save = .{ .record = @splat(0x11) } }));
+    try s.appendProgressWithRecord(user, .{}, null, .{}, .{ .save = .{ .record = @splat(0x22) } });
+    try testing.expect(try s.saveRecovery(.{ .save = .{ .record = @splat(0x33) } }));
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
     try testing.expectEqual(@as(usize, 2), try countItems(t.store.manager, id, recovery_type));
@@ -9211,6 +9245,42 @@ test "a send's record rides with the turn's first write, and a reopen finds the 
     defer restored.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 1), restored.history.len);
     try testing.expectEqualStrings("go", restored.history[0].interrupted.user.text);
+}
+
+test "the write before fx's own retry keeps its try for the failed call before it when fx dies" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    const user: types.UserTurn = .{ .text = @constCast("go") };
+    var calls = [_]types.ModelCallRecord{
+        .{ .at_ms = 1, .outcome = .failed, .provider = "gateway", .model = "m", .failure = "unavailable" },
+        .{ .at_ms = 2, .outcome = .failed, .provider = "gateway", .model = "m", .failure = "invalid_request" },
+    };
+    // The first try fails and is saved; then the write before fx sends the
+    // request again on its own, as try 2.
+    try s.appendProgressWithRecord(user, .{ .model_calls = calls[0..1] }, null, .{}, .{ .save = .{ .record = @splat(0x22) } });
+    try s.appendProgressWithRecord(user, .{ .model_calls = calls[0..1] }, null, .{}, .{ .save = .{ .record = @splat(0x33), .own_resend_try = 2 } });
+    // Try 2 fails too, and the user's answer sends try 3: no try of fx's own.
+    try s.appendProgressWithRecord(user, .{ .model_calls = &calls }, null, .{}, .{ .save = .{ .record = @splat(0x44) } });
+    try testing.expectEqual(@as(usize, 3), try countItems(t.store.manager, s.id(), recovery_type));
+    try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, s.id(), own_resend_type));
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    // fx dies with try 3 on the wire: nothing more is written.
+    s.close();
+
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    defer r.close();
+    // The send's record keeps the form every fx reads.
+    try testing.expectEqual(@as([32]u8, @splat(0x44)), (try r.interruptedRequest()).?.record.?);
+    var restored = try r.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    const saved = restored.history[0].interrupted.execution.model_calls;
+    try testing.expectEqual(@as(usize, 2), saved.len);
+    try testing.expectEqual(@as(?u32, 2), saved[0].next_try);
+    try testing.expectEqual(@as(?u32, null), saved[1].next_try);
 }
 
 test "an unfinished newest turn is interrupted unless another fx has the session open" {
@@ -9247,7 +9317,7 @@ test "a cleared record leaves the turn resumable without one" {
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     const user: types.UserTurn = .{ .text = @constCast("run it") };
-    try s.appendProgressWithRecord(user, .{}, null, .{}, .{ .save = @splat(0x44) });
+    try s.appendProgressWithRecord(user, .{}, null, .{}, .{ .save = .{ .record = @splat(0x44) } });
     // The response arrived: its tool call runs with no request in flight.
     try testing.expect(try s.saveRecovery(.clear));
     const call: types.ToolCall = .{ .id = "call_1", .name = "bash", .arguments_json = "{}" };
@@ -9300,8 +9370,8 @@ test "a yielded turn is found as yielded, and a later piece clears it" {
     const user: types.UserTurn = .{ .text = @constCast("work") };
     // Nothing is open yet, so nothing is marked.
     try testing.expect(!try s.markYielded());
-    try s.appendProgressWithRecord(user, .{}, null, .{}, .{ .save = @splat(0x55) });
-    try testing.expect(try s.saveRecovery(.{ .save = @splat(0x66) }));
+    try s.appendProgressWithRecord(user, .{}, null, .{}, .{ .save = .{ .record = @splat(0x55) } });
+    try testing.expect(try s.saveRecovery(.{ .save = .{ .record = @splat(0x66) } }));
     try testing.expect(try s.markYielded());
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
@@ -9317,7 +9387,7 @@ test "a yielded turn is found as yielded, and a later piece clears it" {
     const s2 = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     try s2.appendProgress(user, .{}, .{});
     try testing.expect(try s2.markYielded());
-    try testing.expect(try s2.saveRecovery(.{ .save = @splat(0x77) }));
+    try testing.expect(try s2.saveRecovery(.{ .save = .{ .record = @splat(0x77) } }));
     const id2 = try testing.allocator.dupe(u8, s2.id());
     defer testing.allocator.free(id2);
     s2.close();
@@ -12087,8 +12157,8 @@ test "workspace capture: a recovery record is not saved into a failed turn left 
     defer s.close();
     try leaveStaleTurn(s, &failing);
     // The host takes the record with the fresh turn's first write instead.
-    try testing.expect(!try s.saveRecovery(.{ .save = @splat(7) }));
-    try s.appendProgressWithRecord(.{ .text = @constCast("two") }, .{}, null, .{}, .{ .save = @splat(7) });
+    try testing.expect(!try s.saveRecovery(.{ .save = .{ .record = @splat(7) } }));
+    try s.appendProgressWithRecord(.{ .text = @constCast("two") }, .{}, null, .{}, .{ .save = .{ .record = @splat(7) } });
     try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, s.id(), superseded_type));
     try testing.expect(s.turn_open and !s.turn_stale);
 }

@@ -76,6 +76,16 @@ pub const TurnFinalizationGuard = struct {
     /// whose clean record keeps the turn open for the next launch
     /// (`tests/tla/recovery/Resume.tla` Close).
     request_closed: bool = false,
+    /// Shows the Ctrl+O lines of the running step's calls that still wait,
+    /// so every line of the turn comes before its end, where a resume shows
+    /// them (`tests/tla/full_detail/FullDetailOrder.tla` ReplayMatchesSaved).
+    /// The step sets it while it runs (`orchestrator.zig` `CallRows`).
+    waiting_rows: ?WaitingRows = null,
+
+    pub const WaitingRows = struct {
+        ctx: *anyopaque,
+        show: *const fn (ctx: *anyopaque) void,
+    };
 
     pub fn init(
         deps: *const AgentRuntimeDeps,
@@ -244,6 +254,10 @@ pub const TurnFinalizationGuard = struct {
             return;
         }
 
+        if (self.waiting_rows) |rows| {
+            self.waiting_rows = null;
+            rows.show(rows.ctx);
+        }
         self.cleanup_agent_terminal_leases();
         // Decided before the report, since a prompt typed once the turn is
         // reported can join its ending as steering. The stops start after

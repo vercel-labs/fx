@@ -951,7 +951,7 @@ fn appendSemanticNoticeEntry(
     clearAssistantTail(self, alloc);
     try self.notebook.entries.append(alloc, .{ .semantic_notice = .{
         .id = entry_id,
-        .created_at_ms = io_mod.milliTimestamp(),
+        .created_at_ms = owned.at_ms orelse io_mod.milliTimestamp(),
         .topic = owned.topic,
         .tone = owned.tone,
         .body = owned.body,
@@ -970,6 +970,52 @@ pub fn appendSemanticNoticeAtomic(
     notice: types.SemanticNotice,
 ) !u32 {
     return appendSemanticNoticeAtomicPinned(self, alloc, notice, false);
+}
+
+/// Appends a notice that shows only in the full transcript, such as a model
+/// call's line. One that comes after a turn's cancellation line, which fx
+/// writes as the person presses Esc, belongs to that turn, as the line of
+/// a call that settled as it stopped does, so it goes just above that line:
+/// every line of a stopped turn shows above its end, as a resume shows them
+/// (`tests/tla/full_detail/FullDetailOrder.tla` ReplayMatchesSaved). It
+/// shows nothing inline, so no row the terminal holds moves.
+fn appendFullOnlyNoticeAtomic(
+    self: anytype,
+    alloc: Allocator,
+    notice: types.SemanticNotice,
+) !u32 {
+    std.debug.assert(notice.body.len > 0 and notice.visibility == .full_only);
+    try self.assertCanMutateTranscript();
+
+    var shadow = try cloneMutationState(self, alloc);
+    defer shadow.deinit(alloc);
+
+    const entry_id = try appendSemanticNoticeEntry(&shadow, alloc, notice, false);
+    const entries = shadow.notebook.entries.items;
+    if (entries.len >= 2 and isTurnCancellation(entries[entries.len - 2])) {
+        std.mem.swap(TranscriptEntry, &entries[entries.len - 2], &entries[entries.len - 1]);
+    }
+    try pruneOrphanedCommandState(&shadow, alloc);
+    try rebuildTranscriptCacheFromEntries(
+        &shadow,
+        alloc,
+        "full-only notice append",
+    );
+    shadow.recomputeCursorFromTranscript();
+    requestTranscriptPaint(&shadow);
+
+    try commitAuthoritativeRecordedMutationState(
+        self,
+        &shadow,
+        alloc,
+        "atomic_full_only_notice_append",
+        .preserve_same_epoch,
+    );
+    return entry_id;
+}
+
+fn isTurnCancellation(entry: TranscriptEntry) bool {
+    return entry == .raw_bytes and entry.raw_bytes.class == .turn_cancellation;
 }
 
 /// Appends a semantic notice the producer intends to replace in place later.
@@ -3520,7 +3566,10 @@ pub fn writeNotice(
 ) !void {
     if (notice.body.len == 0) return;
     if (record) {
-        _ = try appendSemanticNoticeAtomic(self, alloc, notice);
+        _ = if (notice.visibility == .full_only)
+            try appendFullOnlyNoticeAtomic(self, alloc, notice)
+        else
+            try appendSemanticNoticeAtomic(self, alloc, notice);
         return;
     }
 
