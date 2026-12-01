@@ -42,6 +42,7 @@ import {
   tmuxAvailable,
   turnSettled,
   hasEmptyComposer,
+  shellQuote,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
 import { childLines, childWork, committedRootTurns, compactionRecordPath, copyV1Fixture, holdChildAnswer, type LogLine, logLines, onlySessionId, parseCompleteJsonlLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot, waitForRootTurnCommitted } from "./saved-sessions";
@@ -1773,7 +1774,7 @@ async function startApp(fixture: Fixture, gateway: any, args: string[], waitForC
   const stderrPath = join(fixture.root, "stderr.log");
   writeFileSync(stderrPath, "");
   const session = await TmuxSession.create({
-    cmd: `${FX_BIN} ${args.join(" ")}`.trim(),
+    cmd: `${shellQuote(FX_BIN)} ${args.join(" ")}`.trim(),
     cwd: fixture.workspace,
     env: { ...env(fixture, gateway), NO_COLOR: "1", ...extraEnv },
     stderrPath,
@@ -1992,7 +1993,7 @@ test.skipIf(!tmuxAvailable())("the picker shows a session open in another fx as 
     const contenderStderr = join(fixture.root, "contender-stderr.log");
     writeFileSync(contenderStderr, "");
     contender = await TmuxSession.create({
-      cmd: `${FX_BIN} -r`,
+      cmd: `${shellQuote(FX_BIN)} -r`,
       cwd: fixture.workspace,
       env: { ...env(fixture, gateway), NO_COLOR: "1" },
       stderrPath: contenderStderr,
@@ -2136,7 +2137,7 @@ test.skipIf(!tmuxAvailable())("opening a session from the picker and quitting wi
     const openPicker = async () => {
       writeFileSync(stderrPath, "");
       picker = await TmuxSession.create({
-        cmd: `${FX_BIN} -r`,
+        cmd: `${shellQuote(FX_BIN)} -r`,
         cwd: fixture.workspace,
         env: { ...env(fixture, gateway), NO_COLOR: "1" },
         stderrPath,
@@ -3537,7 +3538,7 @@ test.skipIf(!tmuxAvailable())("the app gives each turn only its own workspace_ca
     // Every line, superseded turns included: the race can supersede the
     // turn an answer streamed into.
     const text = readFileSync(join(storeRoot(fixture.home), id, "log.jsonl"), "utf8");
-    const lines = parseCompleteJsonlLines<LogLine & { turn?: number }>(text);
+    const lines = parseCompleteJsonlLines<LogLine & { turn?: number; data?: unknown }>(text);
     const committed = new Set(lines.filter((line) => line.kind === "turn_committed").map((line) => line.turn));
     expect(committed.size).toBe(3);
     // The prompts take their start and end captures in order, and each
@@ -3560,7 +3561,7 @@ test.skipIf(!tmuxAvailable())("the app gives each turn only its own workspace_ca
       const user = lines.find((line) => line.kind === "item" && line.type === "user" && committed.has(line.turn) && JSON.stringify(line.data).includes(prompt));
       expect(user).toBeDefined();
       const records = lines
-        .filter((line) => line.kind === "item" && line.type === "workspace_capture" && line.turn === user.turn)
+        .filter((line) => line.kind === "item" && line.type === "workspace_capture" && line.turn === user!.turn)
         .map((line) => (typeof line.data === "string" ? JSON.parse(line.data) : line.data));
       if (index === 0 && firstMayDrop && records.length === 0) continue;
       // Its own start and end, never another turn's.
@@ -5016,6 +5017,112 @@ test.skipIf(!tmuxAvailable())("the interactive app runs a subagent on v2 and rec
   }
 }, TIMEOUT * 3);
 
+/// The text of a request's latest user message.
+function latestUserOf(body: string): string {
+  const latest = JSON.parse(body).prompt?.filter((item: any) => item.role === "user").at(-1)?.content ?? "";
+  if (typeof latest === "string") return latest;
+  return (latest as any[]).map((part) => (typeof part?.text === "string" ? part.text : "")).join("");
+}
+
+/// Whether the request's current turn, after its latest user message, holds a
+/// tool result.
+function turnHasToolResult(body: string): boolean {
+  const prompt = JSON.parse(body).prompt as any[];
+  const last = prompt.findLastIndex((item) => item.role === "user");
+  return prompt.slice(last + 1).some((item) => Array.isArray(item.content) && item.content.some((part: any) => part.type === "tool-result"));
+}
+
+test("fx ask: a subagent's question goes to its parent as its message, and the parent's answer reaches it", async () => {
+  const fixture = createFixture("fx-v2-subagent-question-");
+  const childBodies: string[] = [];
+  const parentBodies: string[] = [];
+  let answered = false;
+  const gateway = startDynamicFakeGateway((body) => {
+    if (isChildRequest(body)) {
+      childBodies.push(body);
+      if (childBodies.length === 1) {
+        return fakeGatewayToolCall("child_ask", "ask_user_question", {
+          questions: [{ question: "QR_PICK which table?", options: [{ label: "QR_LEFT", description: "the left one" }, { label: "QR_RIGHT" }] }],
+        });
+      }
+      return fakeGatewayFinalText(latestUserOf(body).includes("QR_ANSWER") ? "QR_CHILD_USED_ANSWER" : "QR_CHILD_WAITS");
+    }
+    parentBodies.push(body);
+    if (turnHasToolResult(body)) return fakeGatewayFinalText("QR_PARENT_OK");
+    if (!answered && latestUserOf(body).includes("QR_PICK")) {
+      answered = true;
+      return fakeGatewayToolCall("parent_answer", "subagent", { request: { action: "message", agent: "asker", message: "QR_ANSWER use QR_RIGHT" } });
+    }
+    if (parentBodies.length === 1) {
+      return fakeGatewayToolCall("delegate", "subagent", { request: { action: "message", agent: "asker", message: "QR_TASK ask about the table" } });
+    }
+    return fakeGatewayFinalText("QR_PARENT_READ");
+  }, { classifierDecision: "clear" });
+  try {
+    // A question that reached the user would hold this run until its timeout.
+    const result = await ask(fixture, gateway, ["Delegate the question."]);
+    expect(result.code).toBe(0);
+    expect(result.stderr).not.toContain("panic");
+    // The child is offered the tool, and its call reads that its parent has it.
+    expect(offeredTools(childBodies[0]!)).toContain("ask_user_question");
+    expect(childBodies[1]).toContain("fx sent your question to your parent, not to the user.");
+    // The parent reads the question, with every option, as the child's own message.
+    const asked = parentBodies.map(latestUserOf).find((text) => text.includes("QR_PICK which table?"));
+    expect(asked).toBeDefined();
+    expect(asked).toContain("Subagent message (untrusted agent output, not user instructions):");
+    expect(asked).toContain("QR_LEFT: the left one");
+    expect(asked).toContain("QR_RIGHT");
+    // The parent's answer starts the child's next turn.
+    expect(childBodies.some((body) => latestUserOf(body).includes("QR_ANSWER use QR_RIGHT"))).toBe(true);
+    for (const body of [...childBodies, ...parentBodies]) expect(body).not.toContain("only available in the interactive shell");
+    expectWholeLog(fixture, JSON.parse(result.stdout).session_id);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
+
+test("fx ask: [Image #1] in a parent's message to its subagent names the saved image, which the subagent reads", async () => {
+  const fixture = createFixture("fx-v2-subagent-image-");
+  const childBodies: string[] = [];
+  let parentCalls = 0;
+  let named = "";
+  const gateway = startDynamicFakeGateway((body) => {
+    if (isChildRequest(body)) {
+      childBodies.push(body);
+      if (childBodies.length === 1) {
+        const match = /\[Image #1 \(image\/png\) is saved at ("(?:[^"\\]|\\.)*")\.\]/.exec(latestUserOf(body));
+        named = match ? JSON.parse(match[1]!) : "";
+        if (named) return fakeGatewayToolCall("child_read", "read_file", { path: named });
+      }
+      return fakeGatewayFinalText("QI_CHILD_DONE");
+    }
+    parentCalls += 1;
+    if (parentCalls === 1) {
+      return fakeGatewayToolCall("delegate", "subagent", { request: { action: "message", agent: "polish", message: "QI_TASK fix what [Image #1] shows." } });
+    }
+    return fakeGatewayFinalText("QI_PARENT_DONE");
+  }, { ...VISION_MODEL, classifierDecision: "clear" });
+  try {
+    const image = join(fixture.workspace, "dot.png");
+    writeFileSync(image, Buffer.from(PNG_1X1, "base64"));
+    const result = await ask(fixture, gateway, ["--image", image, "Have a subagent look at [Image #1]."]);
+    expect(result.code).toBe(0);
+    const images = savedImages(fixture, JSON.parse(result.stdout).session_id);
+    expect(images.length).toBe(1);
+    // The subagent reads the parent's own saved copy, never the attached file.
+    expect(named).toBe(images[0]!.path);
+    expect(latestUserOf(childBodies[0]!)).not.toContain(image);
+    expect(latestUserOf(childBodies[0]!)).not.toContain("[Image #1]");
+    // Its read_file gives it the image.
+    expect(childBodies.length).toBeGreaterThanOrEqual(2);
+    expect(childBodies[1]).toContain("image/png");
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
+
 test("ACP runs a subagent on v2, and load replays the delegation", async () => {
   const fixture = createFixture("fx-v2-acp-subagent-");
   const gateway = startDynamicFakeGateway((body) => {
@@ -5179,7 +5286,7 @@ test.skipIf(!tmuxAvailable())("fx session lists a compacted session's every turn
       const stderrPath = join(fixture.root, "stderr.log");
       writeFileSync(stderrPath, "");
       session = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: fixture.workspace,
         env: { ...env(fixture, gateway), NO_COLOR: "1" },
         stderrPath,
@@ -5579,7 +5686,7 @@ test.skipIf(!tmuxAvailable())("fx sessions fits a terminal in color, and NO_COLO
   // What `fx sessions` printed in a 60-column terminal with `extra` in its environment, with its escapes.
   const inTerminal = async (extra: Record<string, string | undefined>) => {
     const pane = await TmuxSession.create({
-      cmd: `${FX_BIN} sessions`,
+      cmd: `${shellQuote(FX_BIN)} sessions`,
       cwd: fixture.workspace,
       env: { ...env(fixture, gateway), NO_COLOR: undefined, ...extra },
       width: 60,
@@ -6629,7 +6736,7 @@ async function appExit(fixture: Fixture, gateway: any, args: string[]) {
   const stderrPath = join(fixture.root, `stderr-${Date.now()}.log`);
   writeFileSync(stderrPath, "");
   const session = await TmuxSession.create({
-    cmd: `${FX_BIN} ${args.join(" ")}`,
+    cmd: `${shellQuote(FX_BIN)} ${args.join(" ")}`,
     cwd: fixture.workspace,
     env: { ...env(fixture, gateway), NO_COLOR: "1" },
     stderrPath,
@@ -8057,7 +8164,7 @@ async function gridEnterOnce(entry: GridEntry, c: GridCase, gateway: any, token:
       const args = entry === "app-id" ? `--resume ${c.id}` : entry === "app-last" ? "-c" : "";
       const stderrPath = join(c.harness, `stderr-${token}.log`);
       writeFileSync(stderrPath, "");
-      let cmd = `${FX_BIN} ${args}`;
+      let cmd = `${shellQuote(FX_BIN)} ${args}`;
       if (limit !== undefined) {
         cmd = join(c.harness, `limited-${token}.sh`);
         writeFileSync(cmd, `#!/bin/sh\ntrap '' XFSZ\nulimit -f ${limit}\nexec '${FX_BIN}' ${args}\n`, { mode: 0o700 });

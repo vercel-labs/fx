@@ -55,6 +55,12 @@ const TOKEN_BREAKS_TABLE =
   "| TSE_BUILD_JOBS=4 node tsec/scripts/native.ts | Pass (exit 0) | 58 C units compiled and linked cleanly into native tsec (8.0 MB) |\n" +
   "| TSE_BUILD_JOBS=4 node tsec/test/run.ts --only native-const-prim-arrays,native-cow-clone,native-export-inline,cache-gc,native-stats-line,native-fast-split,build-run305,d307 | Pass (exit 0) | All 8 sections passed (O2 -Werror, ASan+UBSan live 0, 8-thread TSan 0 races, --c-dir, nm -u inline proof, cache-gc 28/28, native-stats-line 213 checks) |\n" +
   "| node tsec/test/run.ts --only query | Pass (exit 0) | All query and query layout checks passed (nullable own + --cow-reachable) |\n";
+const PATH_COLUMN_TABLE =
+  "| Gap | Why it's needed | Where in the repository |\n" +
+  "|---|---|---|\n" +
+  "| 1. Close and label issues | The agent cannot close issues (completed / not_planned / duplicate) or add and remove labels to track triage state. It also needs a token profile that can write issues. | src/board-agent/github-writes.ts, src/board-agent/app/agent/tools/, src/board-agent/app/agent/lib/github-writes.ts |\n" +
+  "| 2. Approval policy for scheduled writes | Scheduled runs block every write except comments and reviews. Closing issues on a schedule needs a channel-approved policy (for example, verified completed or duplicate issues up to a daily cap) plus Approve and Deny cards for not_planned or risky actions. | src/board-agent/app/agent/lib/github-writes.ts, src/board-agent/convention-approval.ts (pattern for Slack cards) |\n" +
+  "| 3. Fix review friction | Reviewers must respect replies and dismissals. | src/review/github/ |\n";
 
 const roots: string[] = [];
 const gateways: Array<{ stop(): void }> = [];
@@ -919,7 +925,7 @@ describe("fx ask presentation", () => {
 
       const session = await TmuxSession.create({
         isolated: true,
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
         width: 82,
@@ -1124,6 +1130,48 @@ describe("fx ask presentation", () => {
       expect(new Set(grid.map((line) => line.length)).size).toBe(1);
       expect(Math.max(...grid.map((line) => line.length))).toBeLessThanOrEqual(100);
       expect(scrollback.split("Pass (exit 0)").length - 1).toBe(4);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TTY tables keep a path column's longest path whole beside wrapping prose",
+    async () => {
+      const root = createRoot();
+      const gateway = startFakeGateway([fakeGatewayFinalText(PATH_COLUMN_TABLE)]);
+      gateways.push(gateway);
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--no-save", "Render the path table fixture."]),
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
+        width: 241,
+        height: 40,
+        remainOnExit: true,
+        stderrPath,
+      });
+      sessions.push(session);
+
+      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      const scrollback = await session.captureFullScrollback();
+      const lines = scrollback.split("\n").map((line) => line.trimEnd());
+      const grid = lines.filter((line) => /^\s*[┌│├└]/.test(line));
+      const top = lines.find((line) => line.includes("┌")) ?? "";
+      const segments = top.trim().replace(/^┌/, "").replace(/┐$/, "").split("┬").map((segment) => segment.length);
+      expect(segments).toEqual([41, 145, 49]);
+      const pathCells = grid.map((line) => line.split("│").at(-2)?.trim() ?? "");
+      expect(pathCells.filter((cell) => cell.includes("github-writes.ts"))).toEqual([
+        "src/board-agent/github-writes.ts,",
+        "src/board-agent/app/agent/lib/github-writes.ts",
+        "src/board-agent/app/agent/lib/github-writes.ts,",
+      ]);
+      expect(pathCells.filter((cell) => /^[,.;:)]+$/.test(cell))).toEqual([]);
+      expect(new Set(grid.map((line) => line.length)).size).toBe(1);
+      expect(Math.max(...grid.map((line) => line.length))).toBeLessThanOrEqual(241);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TIMEOUT,

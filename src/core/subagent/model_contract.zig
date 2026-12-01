@@ -112,6 +112,7 @@ pub const Action = enum { message, wait, status, stop, close, approve, deny };
 /// The name a subagent gives its own parent in `message{agent}`. No child
 /// can be named it.
 pub const parent_agent = "parent";
+pub const max_message_bytes = domain.max_message_bytes;
 
 pub const MessageInput = struct {
     agent: []const u8,

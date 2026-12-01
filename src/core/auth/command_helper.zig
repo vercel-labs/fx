@@ -551,7 +551,7 @@ test "cancel stops what a running helper started" {
 fn backgroundChildScript(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir) ![]u8 {
     const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(dir);
-    return alloc.print("sleep 61 & echo $! > '{s}/bg.pid.part' && mv '{s}/bg.pid.part' '{s}/bg.pid'; exec sleep 60", .{ dir, dir, dir });
+    return alloc.print("sleep 61 & echo $! > '{s}/bg.pid'.$$.part && mv '{s}/bg.pid'.$$.part '{s}/bg.pid'; exec sleep 60", .{ dir, dir, dir });
 }
 
 /// Fails unless the helper's background child is gone within 2 seconds. A

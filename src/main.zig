@@ -925,9 +925,6 @@ const App = struct {
                 // with the startup instances, or once the picker has chosen.
                 if (picks) app.instances.restore_on_pick = true else app.instances.restore_pending = true;
                 SessionAppRuntime.syncTerminalTitle(&app, &app.main_agent);
-                if (comptime !host_target.is_wasm) {
-                    if (app.monitor_enabled) MonitorAppRuntime.noteLeftRunning(&app);
-                }
             } else if (launch.upgrade_relaunch) |relaunch| {
                 SessionAppRuntime.writeUpgradeNotice(&app, app_version, build_update_channel, relaunch.previous_revision orelse "", build_revision) catch |err|
                     debug_trace.logf("session", "event=upgrade_notice_unavailable err={s}", .{@errorName(err)});
@@ -2392,6 +2389,13 @@ const App = struct {
         );
     }
 
+    /// Whether `agent` runs monitors: only the main conversation does. The
+    /// main loop polls, saves, and stops only its monitors, so another
+    /// instance or a subagent never gets the tool.
+    pub fn runsMonitors(self: *const App, agent: *const agents.Agent) bool {
+        return !host_target.is_wasm and self.monitor_enabled and agent == &self.main_agent;
+    }
+
     fn snapshotModelToolProjectionForRules(
         self: *App,
         agent: *agents.Agent,
@@ -2412,8 +2416,7 @@ const App = struct {
             .permission_mode = permission_mode,
             .permission_rules = permission_rules,
             .subagent_available = subagent_available,
-            // Monitors run for the main conversation only.
-            .monitor_available = !host_target.is_wasm and self.monitor_enabled and agent.child_run == null,
+            .monitor_available = self.runsMonitors(agent),
             .subagent_profiles = subagent_profiles,
             .behind_toolbox = self.toolbox_behind.slice(),
         }, .{ .runner = self.sandbox_policy != null });
@@ -12826,7 +12829,7 @@ test "a worker's model picker that opens over /help closes it and sets the draft
     // A shortcut bound to /help opened help over the draft, and help is
     // still open when the card's "Switch to another model" asks for the
     // picker.
-    app.input_runtime.help_menu.open();
+    app.input_runtime.openHelpMenu();
     const handlers = app_callbacks.Bindings(App).workerEventHandlers(&payer.agent);
 
     try handlers.open_model_picker(handlers.ctx);
@@ -12877,7 +12880,7 @@ test "a wait card's Change model that opens over /help closes it and sets the dr
     try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
     // A shortcut bound to /help opened help over the draft before the
     // refused request's card showed.
-    app.input_runtime.help_menu.open();
+    app.input_runtime.openHelpMenu();
 
     try app.openModelPickerFor(&refuser.agent);
 
@@ -12885,6 +12888,39 @@ test "a wait card's Change model that opens over /help closes it and sets the dr
     try std.testing.expect(app.model_choice_target == &refuser.agent);
     try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqualStrings("keep my draft", app.input_runtime.card_model_picker_draft.?.edit.input.items);
+}
+
+test "a typed /help query never becomes the draft when a card's model picker or the agent list replaces help" {
+    const alloc = std.testing.allocator;
+    const Opener = enum { card_model_picker, agent_list };
+    for ([_]Opener{ .card_model_picker, .agent_list }) |opener| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        defer app.instances.agents_menu.deinit(alloc);
+        const refuser = try addTestChildAgent(&app, "refuser-id");
+        refuser.name = try alloc.dupe(u8, "refuser");
+        // A typed `/help` opens over an empty composer, and "mo" is its query.
+        app.input_runtime.openHelpMenu();
+        try app.input_runtime.textReplacementState().replace(alloc, "mo");
+
+        switch (opener) {
+            .card_model_picker => {
+                try app.openModelPickerFor(&refuser.agent);
+                try std.testing.expectEqualStrings("", app.input_runtime.card_model_picker_draft.?.edit.input.items);
+            },
+            .agent_list => {
+                try app.openAgentsMenu();
+                try std.testing.expect(App.AgentsAppRuntime.closeMenu(&app));
+                try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+            },
+        }
+        try std.testing.expect(!app.input_runtime.help_menu.active);
+    }
 }
 
 const HelpShortcutDraft = enum { typed, browsed };
